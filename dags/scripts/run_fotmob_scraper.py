@@ -28,6 +28,7 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from scrapers.fotmob.match_refresh import MATCH_SETTLE_MARGIN, match_refresh, match_time, source_observed_at
 from scrapers.fotmob.domain import ScopeRef, SeasonBundle
+from scrapers.fotmob.wave_memory import WaveMap, WaveStore, compact_late_bundle
 from scrapers.fotmob.interruption import FotMobTerminated
 from scrapers.fotmob.shared_rate_limiter import (
     FOTMOB_SHARED_RPM as FOTMOB_SHARED_RPM_CEILING,
@@ -786,6 +787,37 @@ def _unconfirmed_gap_matches(
     return sorted(unconfirmed)
 
 
+def _bundle_debt_counts(
+    bundles: Iterable[Any],
+    repository: Any,
+    now: datetime,
+) -> dict[tuple[int, str], int]:
+    """Shared debt calculation over an iterable of optional bundles."""
+
+    if not getattr(repository, "manifest_index_loaded", False):
+        logger.warning(
+            "FotMob debt queue: manifest index is not preloaded, "
+            "scope debt is skipped"
+        )
+        return {}
+    from scrapers.fotmob.transport import canonicalize_target
+
+    counts: dict[tuple[int, str], int] = {}
+    for bundle in bundles:
+        if bundle is None:
+            continue
+        identity = tuple(bundle.scope.identity[:2])
+        counts[identity] = 0
+        for match in bundle.matches:
+            if match_refresh(match, None, now).kind != "primary":
+                continue
+            target = canonicalize_target("matchDetails", {"matchId": str(match.get("match_id"))})
+            observed = source_observed_at(repository.latest_match_source(target.target_key))
+            if match_refresh(match, observed, now).kind == "primary":
+                counts[identity] += 1
+    return counts
+
+
 def _scope_debt_counts(
     discovery_results: Iterable[Any],
     repository: Any,
@@ -800,29 +832,14 @@ def _scope_debt_counts(
     превратились бы в 135 тыс. запросов к Trino, поэтому гейт обязателен.
     """
 
-    if not getattr(repository, "manifest_index_loaded", False):
-        logger.warning(
-            "FotMob debt queue: manifest index is not preloaded, "
-            "scope debt is skipped"
-        )
-        return {}
-    from scrapers.fotmob.transport import canonicalize_target
-
-    counts: dict[tuple[int, str], int] = {}
-    for discovered in discovery_results:
-        bundle = getattr(discovered, "selected_bundle", None)
-        if bundle is None:
-            continue
-        identity = tuple(bundle.scope.identity[:2])
-        counts[identity] = 0
-        for match in bundle.matches:
-            if match_refresh(match, None, now).kind != "primary":
-                continue
-            target = canonicalize_target("matchDetails", {"matchId": str(match.get("match_id"))})
-            observed = source_observed_at(repository.latest_match_source(target.target_key))
-            if match_refresh(match, observed, now).kind == "primary":
-                counts[identity] += 1
-    return counts
+    return _bundle_debt_counts(
+        (
+            getattr(discovered, "selected_bundle", None)
+            for discovered in discovery_results
+        ),
+        repository,
+        now,
+    )
 
 
 def _scope_attempt_payload(state, *, plan_signature: str | None = None) -> dict[str, Any]:
@@ -1411,6 +1428,16 @@ def deterministic_target_batch_id_for_catalog(service, catalog):
 
 def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, Any]]:
     """Run source-native discovery and a deterministic, budgeted work plan."""
+    with WaveStore() as wave_store:
+        return _run_native_wave(
+            args, service=service, raw_store=raw_store, wave_store=wave_store,
+        )
+
+
+def _run_native_wave(
+    args, *, service=None, raw_store=None, wave_store,
+) -> tuple[int, dict[str, Any]]:
+    """Run source-native discovery and a deterministic, budgeted work plan."""
 
     # An empty publication id means a ceremony-free run: no guard is active
     # and none is required.
@@ -1743,8 +1770,14 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
     requested_competition_ids = explicit_ids | daily_competition_ids
     entities = _selected_native_entities(args)
 
-    match_bundles = {}
-    if "matches" in entities and args.mode not in {"replay", "discover"}:
+    bounded_wave = automatic_catalog and args.mode == "refresh" and "matches" in entities
+
+    match_bundles = WaveMap(wave_store) if bounded_wave else {}
+
+    def _recover_stored_match_bundles():
+        # Nested helper so grouped/rows/row/bundle all expire before catalog
+        # processing; group order and the single stored_match_rows call are
+        # identical to the inline version.
         grouped = {}
         for row in service.repository.stored_match_rows():
             identity = (int(row["competition_id"]), str(row["source_season_key"]))
@@ -1762,8 +1795,17 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
             # season-budget gate can hide it. This pass cannot schedule HTTP.
             if any(service._recover_match_fetch(match) is not None for match in rows):
                 operations.append(service.sync_match_payloads(bundle, phase="recovery"))
+            if bounded_wave:
+                # Bound historical early match data after recovery.
+                match_bundles[identity] = compact_late_bundle(bundle)
 
-    catalog = service.discover_catalog()
+    if "matches" in entities and args.mode not in {"replay", "discover"}:
+        _recover_stored_match_bundles()
+
+    if bounded_wave:
+        catalog = service.discover_catalog(wave_store=wave_store)
+    else:
+        catalog = service.discover_catalog()
     operations.append(catalog.operation)
     if catalog.discovery is None:
         _, payload = finish()
@@ -1863,7 +1905,7 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
     operations.append(discovery_plan)
 
     seasons = []
-    selected_fetches = {}
+    selected_fetches = WaveMap(wave_store) if bounded_wave else {}
     max_attempts = max(1, int(getattr(service.transport, "max_attempts", 1)))
     discovery_capacity = service.ledger.remaining_requests // max_attempts
     budget_deferred = candidates[discovery_capacity:]
@@ -1882,28 +1924,65 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
             targets=discovery_plan.metadata["budget_deferred_competition_ids"],
             reason="request budget deferred competition discovery",
         )
-    candidate_profile_payloads = {
-        item.competition.competition_id: catalog.profile_payloads[
-            item.competition.competition_id
-        ]
-        for item in candidates
-        if item.competition.competition_id in catalog.profile_payloads
-    }
-    discovery_results = service.discover_competitions(
-        candidates,
-        profile_payloads=candidate_profile_payloads,
-    )
-    revalidated_by_id = {
-        discovered.competition.competition_id: discovered.classification
-        for discovered in discovery_results
-    }
-    for discovered in discovery_results:
-        operations.append(discovered.operation)
-        seasons.extend(discovered.seasons)
-        if discovered.selected_bundle is not None and discovered.fetch is not None:
-            selected_fetches[discovered.selected_bundle.scope.identity[:2]] = (
-                discovered.fetch
+    if bounded_wave:
+        # WaveProfiles membership/keys are cheap: never materialize a dict.
+        # Bounded discovery returns a ONE-SHOT iterable, consumed exactly once
+        # below for both classification and action/season metadata.
+        discovery_results = service.discover_competitions(
+            candidates,
+            profile_payloads=catalog.profile_payloads,
+            wave_store=wave_store,
+        )
+        revalidated_by_id = {}
+        selected_scope_identities = []
+        for discovered in discovery_results:
+            competition_id = discovered.competition.competition_id
+            revalidated_by_id[competition_id] = discovered.classification
+            operations.append(discovered.operation)
+            seasons.extend(discovered.seasons)
+            bundle = discovered.selected_bundle
+            if bundle is None:
+                continue
+            identity = tuple(bundle.scope.identity[:2])
+            # Keep only the selected calendar scope and COMPLETE matches rows.
+            match_bundles[identity] = SeasonBundle(
+                bundle.scope, details={}, capabilities={}, matches=bundle.matches,
             )
+            selected_scope_identities.append(identity)
+            if discovered.fetch is None:
+                continue
+            if competition_id in catalog.profile_payloads:
+                # Previously probed catalog root: reuse the stored fetch offset.
+                selected_fetches.link(
+                    identity,
+                    catalog.profile_payloads.fetches.offset(str(competition_id)),
+                )
+            else:
+                # Freshly re-fetched cached profile: insert normally.
+                selected_fetches[identity] = discovered.fetch
+    else:
+        candidate_profile_payloads = {
+            item.competition.competition_id: catalog.profile_payloads[
+                item.competition.competition_id
+            ]
+            for item in candidates
+            if item.competition.competition_id in catalog.profile_payloads
+        }
+        discovery_results = service.discover_competitions(
+            candidates,
+            profile_payloads=candidate_profile_payloads,
+        )
+        revalidated_by_id = {
+            discovered.competition.competition_id: discovered.classification
+            for discovered in discovery_results
+        }
+        for discovered in discovery_results:
+            operations.append(discovered.operation)
+            seasons.extend(discovered.seasons)
+            if discovered.selected_bundle is not None and discovered.fetch is not None:
+                selected_fetches[discovered.selected_bundle.scope.identity[:2]] = (
+                    discovered.fetch
+                )
 
     if revalidated_by_id:
         classifications = [
@@ -2011,11 +2090,23 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
     # долг не спрашивают — ни чтения индекса, ни подсчёта.
     scope_debt: dict[tuple[int, str], int] = {}
     if automatic_catalog and mode == RunMode.DAILY:
-        scope_debt = _scope_debt_counts(
-            discovery_results,
-            service.repository,
-            datetime.now(timezone.utc).replace(tzinfo=None),
-        )
+        if bounded_wave:
+            # Lazy iterator over selected discovered identities only: raw
+            # stored-only scopes never enter the debt queue.
+            scope_debt = _bundle_debt_counts(
+                (
+                    match_bundles.get(identity)
+                    for identity in selected_scope_identities
+                ),
+                service.repository,
+                datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+        else:
+            scope_debt = _scope_debt_counts(
+                discovery_results,
+                service.repository,
+                datetime.now(timezone.utc).replace(tzinfo=None),
+            )
 
     contract_scopes: tuple[tuple[int, str], ...] = ()
     if automatic_catalog:
@@ -2197,10 +2288,13 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
     planning_observed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     refresh_scopes = set()
     if "matches" in entities and mode not in {RunMode.REPLAY, RunMode.DISCOVER}:
-        for discovered in discovery_results:
-            if discovered.selected_bundle is not None:
-                bundle = discovered.selected_bundle
-                match_bundles[tuple(bundle.scope.identity[:2])] = bundle
+        if not bounded_wave:
+            # Bounded mode already stored the selected bundles while consuming
+            # the one-shot discovery iterable; do not re-iterate it here.
+            for discovered in discovery_results:
+                if discovered.selected_bundle is not None:
+                    bundle = discovered.selected_bundle
+                    match_bundles[tuple(bundle.scope.identity[:2])] = bundle
         for identity, bundle in match_bundles.items():
             states = [service.match_refresh_state(match, planning_observed_at) for match in bundle.matches]
             if any(state.kind == "late" for state in states):
@@ -2897,7 +2991,14 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
 
         context = (item, bundle, scope_operations, player_ids, calendar_unavailable, observed_at)
         if bundle is not None and "matches" in entities and mode != RunMode.REPLAY:
-            late_bundles.append(context)
+            if bounded_wave:
+                offset = wave_store.dump(compact_late_bundle(bundle))
+                late_bundles.append(
+                    (item, offset, scope_operations, player_ids,
+                     calendar_unavailable, observed_at)
+                )
+            else:
+                late_bundles.append(context)
             # Decide whether to continue primary collection from its own result.
             # Completion and the attempt journal wait for the late pass.
             scope_ok = all(op.ok and not _outstanding_targets(op) for op in scope_operations)
@@ -3137,6 +3238,8 @@ def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, A
 
     for context in late_bundles:
         item, bundle, scope_operations, player_ids, calendar_unavailable, _ = context
+        if bounded_wave:
+            bundle = wave_store.load(bundle)
         late_operation = service.sync_match_payloads(
             bundle, phase="late", limit=args.match_limit or None,
         )

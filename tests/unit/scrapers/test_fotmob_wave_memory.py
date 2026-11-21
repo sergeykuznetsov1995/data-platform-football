@@ -1,0 +1,488 @@
+"""Focused unit tests for scrapers.fotmob.wave_memory (no host data)."""
+
+from __future__ import annotations
+
+import pickle
+import tempfile
+import weakref
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+import pytest
+
+from scrapers.fotmob.domain import ScopeDecision, ScopeRef, SeasonBundle
+from scrapers.fotmob.planner import RunMode, TransportBudget
+from scrapers.fotmob.repository import MemoryFotMobRepository
+from scrapers.fotmob.service import FotMobIngestService
+from scrapers.fotmob.transport import canonicalize_target
+from scrapers.fotmob.wave_memory import (
+    WaveMap,
+    WaveProfiles,
+    WaveStore,
+    compact_late_bundle,
+)
+
+from tests.unit.scrapers.test_fotmob_service import StubTransport, _competition_payload, _service
+
+
+# Structural stand-in for the frozen FetchResult used by the service: the
+# wave helpers only need a picklable object whose .data aliases .json_data.
+@dataclass(frozen=True, slots=True)
+class FetchStub:
+    json_data: Mapping[str, Any]
+
+    @property
+    def data(self) -> Mapping[str, Any]:
+        return self.json_data
+
+
+def test_file_is_opened_lazily_on_first_write() -> None:
+    with WaveStore() as store:
+        assert store._file is None  # no file before any write
+        offset = store.dump("x")
+        assert store._file is not None  # exactly one file, opened on demand
+        first = store._file
+        store.dump("y")
+        assert store._file is first  # still the same single file
+        assert isinstance(offset, int) and offset == 0
+    assert store._file is None  # closed on context exit
+
+
+def test_exact_type_round_trip() -> None:
+    values = [
+        42,
+        "text",
+        b"\x00\x01",
+        3.5,
+        None,
+        True,
+        {"a": [1, 2], "b": {"c": None}},
+        [1, "two", (3, 4)],
+        (1, ("nested", 2.0)),
+        ScopeRef(47, "2025/2026", "st-1"),
+    ]
+    with WaveStore() as store:
+        offsets = [store.dump(v) for v in values]
+        loaded = [store.load(o) for o in offsets]
+    for original, restored in zip(values, loaded):
+        assert type(restored) is type(original)
+        assert restored == original
+
+
+def test_interleaved_append_and_read_keeps_offsets_valid() -> None:
+    with WaveStore() as store:
+        off_a = store.dump({"n": 1})
+        off_b = store.dump({"n": 2})
+        assert store.load(off_a) == {"n": 1}  # read moves the file position
+        off_c = store.dump({"n": 3})  # append must seek to END first
+        assert store.load(off_b) == {"n": 2}
+        assert store.load(off_c) == {"n": 3}
+        assert store.load(off_a) == {"n": 1}  # earlier offsets stay valid
+        assert len({off_a, off_b, off_c}) == 3  # strictly distinct offsets
+
+
+def test_load_before_any_write_raises() -> None:
+    with WaveStore() as store:
+        with pytest.raises(ValueError):
+            store.load(0)
+
+
+def test_compact_late_bundle_keeps_only_late_data() -> None:
+    scope = ScopeRef(47, "2025/2026")
+    bundle = SeasonBundle(
+        scope=scope,
+        details={"name": "league"},
+        capabilities={"has_standings": True},
+        matches=({"id": 1}, {"id": 2}),
+        standings=({"row": 1},),
+        stages=({"stage": 1},),
+        playoffs=({"tie": 1},),
+        teams=({"team": 1}, {"team": 2}),
+        player_categories=("scorers",),
+        team_categories=("goals",),
+        json_paths=("/tmp/a.json",),
+        issues=("issue-1",),
+    )
+    compact = compact_late_bundle(bundle)
+    # Retained, identical and unshared copies of the original values.
+    assert compact.scope is scope
+    assert compact.matches == bundle.matches
+    assert compact.teams == bundle.teams
+    assert compact.player_categories == bundle.player_categories
+    assert compact.team_categories == bundle.team_categories
+    # Dropped.
+    assert compact.details == {}
+    assert compact.capabilities == {}
+    assert compact.standings == ()
+    assert compact.stages == ()
+    assert compact.playoffs == ()
+    assert compact.json_paths == ()
+    assert compact.issues == ()
+    # The original bundle is untouched (frozen dataclass semantics).
+    assert bundle.details == {"name": "league"}
+    assert bundle.standings == ({"row": 1},)
+    # The compact projection round-trips through the wave store exactly.
+    with WaveStore() as store:
+        assert store.load(store.dump(compact)) == compact
+
+
+def test_store_closes_file_when_block_raises() -> None:
+    store = WaveStore()
+    with pytest.raises(RuntimeError, match="boom"):
+        with store:
+            store.dump("payload")
+            opened = store._file
+            assert opened is not None
+            raise RuntimeError("boom")
+    assert store._file is None
+    assert opened.closed
+
+
+def test_write_failures_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Open failure (e.g. local tempdir problem) propagates untouched.
+    def _broken_open(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("no temp space")
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", _broken_open)
+    with WaveStore() as store:
+        with pytest.raises(OSError, match="no temp space"):
+            store.dump("x")
+    monkeypatch.undo()
+    # A failure while writing the pickled bytes propagates untouched.
+    failure = OSError("spool write failed")
+
+    def _broken_dump(*args: Any, **kwargs: Any) -> Any:
+        raise failure
+
+    monkeypatch.setattr(pickle, "dump", _broken_dump)
+    with WaveStore() as store:
+        with pytest.raises(OSError) as excinfo:
+            store.dump("x")
+        assert excinfo.value is failure  # exact original failure
+
+
+def test_wave_map_link_aliases_stored_bytes_without_appending() -> None:
+    with WaveStore() as store:
+        fetches = WaveMap(store)
+        fetches["47"] = FetchStub({"name": "league"})
+        end = store._file.seek(0, 2)  # type: ignore[union-attr]
+        base = fetches.offset("47")
+        fetches.link("48", base)  # alias the same bytes, no second dump
+        assert store._file.seek(0, 2) == end  # type: ignore[union-attr]
+        assert fetches.offset("48") == base
+        assert fetches["48"] == fetches["47"] == FetchStub({"name": "league"})
+        # The alias stays valid after further appends to the same file.
+        fetches["49"] = FetchStub({"name": "cup"})
+        assert fetches["48"] == FetchStub({"name": "league"})
+        assert len({fetches.offset(k) for k in ("47", "48", "49")}) == 2
+
+
+def test_wave_map_retains_exceptions_without_pickling() -> None:
+    class TransportError(RuntimeError):
+        def __reduce__(self) -> Any:  # pragma: no cover - must never run
+            raise AssertionError("transport exceptions must not be pickled")
+
+    try:
+        raise TransportError("transport blew up")
+    except TransportError as exc:
+        assert exc.__traceback__ is not None
+        with WaveStore() as store:
+            fetches = WaveMap(store)
+            fetches["bad"] = exc
+            assert store._file is None  # nothing was spooled for it
+            restored = fetches["bad"]
+            assert type(restored) is TransportError
+            assert str(restored) == "transport blew up"
+            assert restored.__traceback__ is None  # traceback cleared
+            with pytest.raises(KeyError):
+                fetches.offset("bad")  # exception keys have no offset
+            fetches["good"] = FetchStub({"ok": True})
+            assert type(fetches["good"]) is FetchStub
+            assert store._file is not None  # only real values hit the file
+
+
+def test_wave_map_live_keys_and_key_only_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with WaveStore() as store:
+        fetches = WaveMap(store)
+        fetches["a"] = FetchStub({"n": 1})
+        fetches["err"] = ValueError("nope")
+        fetches["a"] = FetchStub({"n": 2})  # live overwrite of a spooled key
+
+        def _no_load(offset: int) -> Any:  # pragma: no cover - must never run
+            raise AssertionError("containment/iteration must not load values")
+
+        monkeypatch.setattr(store, "load", _no_load)
+        assert "a" in fetches and "err" in fetches and "zz" not in fetches
+        assert list(fetches) == ["a", "err"]  # live keys only
+        assert len(fetches) == 2
+        monkeypatch.undo()
+        assert fetches["a"] == FetchStub({"n": 2})
+        del fetches["a"]
+        del fetches["err"]
+        assert len(fetches) == 0 and "a" not in fetches
+        with pytest.raises(KeyError):
+            fetches["a"]
+        with pytest.raises(KeyError):
+            del fetches["a"]
+
+
+def test_wave_profiles_view_maps_ids_to_lazy_payloads() -> None:
+    with WaveStore() as store:
+        fetches = WaveMap(store)
+        fetches["47"] = FetchStub({"name": "league"})
+        fetches["48"] = FetchStub({"name": "cup"})
+        profiles = WaveProfiles(fetches, store)
+        assert profiles.store is store and profiles.fetches is fetches
+        assert 47 in profiles and 48 in profiles and 49 not in profiles
+        assert len(profiles) == 2 and set(profiles) == {47, 48}
+        assert profiles[47] == {"name": "league"}  # FetchResult.data view
+        assert profiles.get(48) == {"name": "cup"}
+        assert profiles.get(49) is None
+        with pytest.raises(KeyError):
+            profiles[49]
+
+
+def test_bounded_wave_reuses_male_then_revalidates_female_same_repository():
+    competition_id = 47
+    all_leagues = {
+        "countries": [
+            {"leagues": [{"id": competition_id, "name": "Premier League"}]}
+        ]
+    }
+    catalog_url = canonicalize_target("allLeagues").canonical_url
+    profile_url = canonicalize_target(
+        "leagues", {"id": competition_id}
+    ).canonical_url
+
+    with WaveStore() as wave_store:
+        service, transport, repository = _service(
+            {
+                catalog_url: all_leagues,
+                profile_url: _competition_payload(
+                    competition_id, "Premier League", gender="male"
+                ),
+            }
+        )
+        catalog = service.discover_catalog(wave_store=wave_store)
+        discovered = list(
+            service.discover_competitions(
+                catalog.classifications,
+                profile_payloads=catalog.profile_payloads,
+                wave_store=wave_store,
+            )
+        )
+
+        assert catalog.classifications[0].decision is ScopeDecision.INCLUDED
+        assert discovered[0].seasons
+        # First-seen male root is probed exactly once; the stored fetch is
+        # reused from the wave store, never re-requested.
+        assert sum(url == profile_url for url, _ in transport.calls) == 1
+
+        stale_view = catalog.profile_payloads
+
+        second_transport = StubTransport(
+            {
+                catalog_url: all_leagues,
+                profile_url: _competition_payload(
+                    competition_id, "Premier League", gender="female"
+                ),
+            }
+        )
+        second_service = FotMobIngestService(
+            transport=second_transport,
+            repository=repository,
+            budget=TransportBudget(max_requests=100, max_direct_bytes=10_000_000),
+            run_id="bounded-female-revalidation",
+        )
+        cached = second_service.discover_catalog(wave_store=wave_store)
+        assert isinstance(cached.profile_payloads, WaveProfiles)
+        assert len(cached.profile_payloads) == 0
+        rediscovered = list(
+            second_service.discover_competitions(
+                cached.classifications,
+                profile_payloads=cached.profile_payloads,
+                wave_store=wave_store,
+            )
+        )
+
+        # Cached male evidence was revalidated against the fresh female
+        # profile: excluded, no seasons, no season fan-out commits.
+        assert rediscovered[0].classification.decision is ScopeDecision.EXCLUDED
+        assert rediscovered[0].classification.policy_rule == "exclude_female"
+        assert rediscovered[0].seasons == ()
+        assert sum(url == profile_url for url, _ in second_transport.calls) == 1
+        assert not any(
+            commit.run_id == "bounded-female-revalidation"
+            and commit.target_type == "competition_seasons"
+            for commit in repository.commits
+        )
+
+        # A stale/foreign view from an older generation of the same store must
+        # fail closed instead of reusing obsolete male evidence.
+        with pytest.raises(ValueError):
+            list(
+                second_service.discover_competitions(
+                    cached.classifications,
+                    profile_payloads=stale_view,
+                    wave_store=wave_store,
+                )
+            )
+        # A new catalog generation on the same service invalidates even its
+        # own previously returned view.
+        second_service.discover_catalog(wave_store=wave_store)
+        with pytest.raises(ValueError):
+            list(
+                second_service.discover_competitions(
+                    cached.classifications,
+                    profile_payloads=cached.profile_payloads,
+                    wave_store=wave_store,
+                )
+            )
+
+
+def test_bounded_wave_caps_live_root_fetches_during_collection():
+    class NonRetainingTransport(StubTransport):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.fetch_refs = []
+            self.peak_live = 0
+
+        def _get(self, endpoint, params, replay=False):
+            result = super()._get(endpoint, params, replay=replay)
+            self._results.clear()
+            if endpoint == "leagues":
+                self.fetch_refs.append(weakref.ref(result))
+                self.peak_live = max(self.peak_live, sum(ref() is not None for ref in self.fetch_refs))
+            return result
+
+    competition_ids = [11, 22, 33, 44, 55, 66, 77, 88]
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [
+                {
+                    "leagues": [
+                        {"id": cid, "name": "League %s" % cid}
+                        for cid in competition_ids
+                    ]
+                }
+            ]
+        }
+    }
+    for cid in competition_ids:
+        responses[
+            canonicalize_target("leagues", {"id": cid}).canonical_url
+        ] = _competition_payload(cid, "League %s" % cid)
+
+    max_workers = 2
+    transport = NonRetainingTransport(responses)
+    service = FotMobIngestService(
+        transport=transport,
+        repository=MemoryFotMobRepository(),
+        mode=RunMode.DAILY,
+        budget=TransportBudget(max_requests=100, max_direct_bytes=10_000_000),
+        run_id="bounded-live-count",
+        max_workers=max_workers,
+    )
+
+    with WaveStore() as wave_store:
+        catalog = service.discover_catalog(wave_store=wave_store)
+        seen_ids = []
+        max_live = 0
+        for discovered in service.discover_competitions(
+            catalog.classifications,
+            profile_payloads=catalog.profile_payloads,
+            wave_store=wave_store,
+        ):
+            seen_ids.append(discovered.competition.competition_id)
+            live = sum(ref() is not None for ref in transport.fetch_refs)
+            max_live = max(max_live, live)
+
+    # Bounded collection spills to the wave store: only the in-flight batch of
+    # FetchResults may stay live, never one per discovered scope.
+    assert max_live <= 3 * max_workers
+    assert transport.peak_live <= 3 * max_workers
+    # Every scope is still discovered exactly once, in catalog order.
+    assert seen_ids == competition_ids
+
+
+def test_bounded_wave_preexisting_ban_submits_no_profile_fetch():
+    class BannedTransport(StubTransport):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.stop_reason = "ban"
+
+    competition_ids = [11, 22, 33, 44]
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [
+                {
+                    "leagues": [
+                        {"id": cid, "name": "League %s" % cid}
+                        for cid in competition_ids
+                    ]
+                }
+            ]
+        }
+    }
+    profile_urls = set()
+    for cid in competition_ids:
+        url = canonicalize_target("leagues", {"id": cid}).canonical_url
+        profile_urls.add(url)
+        responses[url] = _competition_payload(cid, "League %s" % cid)
+
+    transport = BannedTransport(responses)
+    service = FotMobIngestService(
+        transport=transport,
+        repository=MemoryFotMobRepository(),
+        mode=RunMode.DAILY,
+        budget=TransportBudget(max_requests=100, max_direct_bytes=10_000_000),
+        run_id="bounded-preexisting-ban",
+        max_workers=2,
+    )
+
+    with WaveStore() as wave_store:
+        catalog = service.discover_catalog(wave_store=wave_store)
+        discovered = list(
+            service.discover_competitions(
+                catalog.classifications,
+                profile_payloads=catalog.profile_payloads,
+                wave_store=wave_store,
+            )
+        )
+
+    # The ban was advertised before the first bounded batch: no profile target
+    # may be submitted; every scope still surfaces once, in order, carrying an
+    # existing cancellation result instead of a synthetic first fetch.
+    assert not any(url in profile_urls for url, _ in transport.calls)
+    assert [d.competition.competition_id for d in discovered] == competition_ids
+    assert all(
+        d.fetch is None or getattr(d.fetch, "stop_reason", None) == "ban"
+        for d in discovered
+    )
+
+
+def test_native_refresh_closes_its_spool_when_catalog_raises(monkeypatch):
+    from dags.scripts import run_fotmob_scraper as runner
+    from tests.unit.scrapers.test_run_fotmob_scraper import _run_native_admitted
+
+    service, _, _ = _service({})
+    handles = []
+
+    def interrupted_catalog(*, wave_store):
+        wave_store.dump("synthetic calendar")
+        handles.append(wave_store._file)
+        raise OSError("interrupted catalog")
+
+    monkeypatch.setattr(service, "discover_catalog", interrupted_catalog)
+    args = runner._argument_parser().parse_args([
+        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--entities", "season,matches", "--run-id", "spool-cleanup",
+    ])
+    try:
+        with pytest.raises(OSError, match="interrupted catalog"):
+            _run_native_admitted(runner, args, service=service)
+    finally:
+        runner._deactivate_native_service(service)
+    assert len(handles) == 1 and handles[0].closed
