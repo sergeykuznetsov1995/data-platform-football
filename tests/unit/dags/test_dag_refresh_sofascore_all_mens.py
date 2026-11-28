@@ -589,6 +589,59 @@ def test_pending_partitions_skip_only_the_season_a_moved_match_was_refused_in(
 
 
 @pytest.mark.unit
+def test_pending_partitions_count_a_shared_season_s_matches_for_their_own_season_only(
+    clean_env, monkeypatch
+):
+    """#2468: Copa Paraguay 2026 is source season 98037 and 95576, and both write
+    into SS-13614/2026.  A finished match of 95576 that is not captured is the
+    debt of the 95576 scope alone; the 98037 scope never selects it."""
+    import duckdb
+    import sqlglot
+
+    module = _load_dag_module(monkeypatch)
+    conn = duckdb.connect()
+    conn.execute("ATTACH ':memory:' AS iceberg")
+    conn.execute("CREATE SCHEMA iceberg.bronze")
+    conn.execute(
+        "CREATE TABLE iceberg.bronze.sofascore_schedule (league VARCHAR, season VARCHAR,"
+        " game_id BIGINT, season_id DOUBLE, status_type VARCHAR,"
+        " start_timestamp BIGINT, changes_change_timestamp BIGINT)"
+    )
+    conn.execute(
+        "CREATE TABLE iceberg.bronze.sofascore_match_capture_status"
+        " (league VARCHAR, season VARCHAR, match_id VARCHAR, capture_complete BOOLEAN)"
+    )
+    conn.execute(
+        "CREATE TABLE iceberg.bronze.sofascore_rejected_rows"
+        " (league VARCHAR, season VARCHAR, reason_code VARCHAR, natural_key VARCHAR)"
+    )
+    conn.execute(
+        "INSERT INTO iceberg.bronze.sofascore_schedule VALUES"
+        " ('SS-13614', '2026', 16201000, 98037.0, 'finished', 1000, NULL),"
+        " ('SS-13614', '2026', 16201001, 98037.0, 'finished', 1000, NULL),"
+        " ('SS-13614', '2026', 16201002, 98037.0, 'notstarted', 9999, NULL),"
+        " ('SS-13614', '2026', 16401000, 95576.0, 'finished', 1000, NULL),"
+        " ('SS-13614', '2026', 16401001, 95576.0, 'finished', 1000, NULL),"
+        " ('SS-13614', '2026', 16401002, 95576.0, 'finished', 1000, NULL)"
+    )
+    conn.execute(
+        # Everything of 98037 and two of the three matches of 95576 are captured.
+        "INSERT INTO iceberg.bronze.sofascore_match_capture_status VALUES"
+        " ('SS-13614', '2026', '16201000', true),"
+        " ('SS-13614', '2026', '16201001', true),"
+        " ('SS-13614', '2026', '16401000', true),"
+        " ('SS-13614', '2026', '16401001', true)"
+    )
+    sql = sqlglot.transpile(module.PENDING_PARTITIONS_SQL, read="trino", write="duckdb")[0]
+    rows = sorted(
+        (league, season, pending, source)
+        for league, season, pending, _, _, source, _ in conn.execute(sql).fetchall()
+    )
+
+    assert rows == [("SS-13614", "2026", 1, 95576)]
+
+
+@pytest.mark.unit
 def test_pending_partitions_query_joins_finished_games_without_complete_capture(
     clean_env, monkeypatch
 ):
