@@ -2,9 +2,11 @@
 
 import base64
 import hashlib
+import json
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call as mock_call
@@ -3363,3 +3365,462 @@ def test_detached_upgrade_request_keeps_fatal_policy_latch():
     assert stats["network_policy_failed"] is True
     assert stats["network_policy_failure"] == "unrouted_http_response"
     assert stats["unobserved_reserved_bytes"] == UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+
+
+def _stuck_challenge_page() -> MagicMock:
+    """A warm-up page that stays on the Cloudflare interstitial."""
+
+    page = MagicMock()
+    page.title.return_value = "Just a moment..."
+    page.url = "https://fbref.com/en/?challenge_secret=do-not-log"
+    page.frames = [
+        SimpleNamespace(
+            url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x"
+                "?ray=do-not-log"
+        )
+    ]
+    page.evaluate.return_value = False  # never a <table>
+    page.content.return_value = (
+        "<html><head><title>Just a moment...</title></head>"
+        "<script>window._cf_chl_opt = {};</script></body></html>"
+    )
+    return page
+
+
+def _warmup_verdicts(caplog):
+    return [
+        json.loads(record.getMessage().split("CAMOUFOX_WARMUP_VERDICT:", 1)[1])
+        for record in caplog.records
+        if "CAMOUFOX_WARMUP_VERDICT:" in record.getMessage()
+    ]
+
+
+@pytest.mark.unit
+def test_warmup_verdict_describes_a_stuck_challenge_without_address_or_query(
+    caplog,
+):
+    """One structured line per attempt says what "did not satisfy" cannot:
+    a shell was seen, the title and hostnames, the WebSocket hosts and the
+    lease exit as a hash plus country — never a path, query or address."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _stuck_challenge_page()
+    transport._attempt_index = 1
+    transport._exit_hash = "0123456789abcdef"
+    transport._exit_country = "US"
+    transport._attempt_websocket_hosts = {"challenges.cloudflare.com"}
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["attempt"] == 2
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["exit_hash"] == "0123456789abcdef"
+    assert verdict["exit_country"] == "US"
+    assert verdict["challenge_seen"] is True
+    assert verdict["has_table"] is False
+    assert verdict["clicks"] == 0
+    assert verdict["title"] == "Just a moment..."
+    assert verdict["host"] == "fbref.com"
+    assert verdict["frame_hosts"] == ["challenges.cloudflare.com"]
+    assert verdict["websocket_hosts"] == ["challenges.cloudflare.com"]
+    assert verdict["cf_markers"] == ["just a moment", "cf_chl_opt"]
+    assert verdict["solve_seconds"] < 2
+    assert "do-not-log" not in caplog.text
+    assert "challenge_secret" not in caplog.text
+
+
+@pytest.mark.unit
+def test_warmup_verdict_is_also_written_for_a_passed_challenge(caplog):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = MagicMock()
+    page.title.return_value = "FBref"
+    page.url = "https://fbref.com/en/"
+    page.frames = [SimpleNamespace(url="https://challenges.cloudflare.com/x")]
+    page.evaluate.return_value = True
+    page.content.return_value = "<html><body><table><tr><td>x</td></tr></table></body></html>"
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        html = transport._solve_current_page()
+
+    assert "<table>" in html
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "passed"
+    assert verdict["challenge_seen"] is True
+    assert verdict["has_table"] is True
+    assert verdict["cf_markers"] is None  # the DOM is only re-read on failure
+    assert transport.cf_challenges_passed == 1
+
+
+@pytest.mark.unit
+def test_solve_loop_stops_once_the_attempt_is_already_fatal(caplog):
+    """A latched network-policy failure ends the attempt whatever the DOM
+    shows next. The loop used to wait out the whole solve deadline on a
+    session that fetch() was going to discard anyway."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _stuck_challenge_page()
+    transport._latch_unexpected_network("unrouted_websocket_upgrade")
+    transport.CF_SOLVE_TIMEOUT_S = 5.0
+    transport.POLL_INTERVAL_S = 0.05
+
+    started = time.monotonic()
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    assert time.monotonic() - started < 2.0
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "network_policy"
+    assert verdict["polls"] == 1
+    assert verdict["challenge_seen"] is False
+    assert verdict["network_policy_failure"] == "unrouted_websocket_upgrade"
+    # A fatal session is not a Cloudflare verdict and is not counted as one;
+    # here the latch predates this solve, so no failure name is invented.
+    assert transport._last_solve_failure is None
+    assert transport.cf_challenges_failed == 0
+
+
+@pytest.mark.unit
+def test_websocket_diagnostics_keep_the_hostname_only(caplog):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    request = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/cdn-cgi/challenge-platform/h"
+            "?ray=do-not-log",
+        redirected_from=None,
+    )
+    request.is_navigation_request.return_value = False
+
+    with caplog.at_level("ERROR"):
+        transport._on_response(_Response(request, {}, status=101))
+
+    assert transport._attempt_websocket_hosts == {"challenges.cloudflare.com"}
+    assert "host=challenges.cloudflare.com" in caplog.text
+    assert "do-not-log" not in caplog.text
+
+    routed = CamoufoxFbrefTransport(geoip=False)
+    websocket = SimpleNamespace(
+        url="wss://fbref.com/socket?token=do-not-log", close=MagicMock()
+    )
+    with caplog.at_level("ERROR"):
+        routed._on_unexpected_websocket(websocket)
+    assert routed._attempt_websocket_hosts == {"fbref.com"}
+    assert "aborted the session (host=fbref.com)" in caplog.text
+    assert "do-not-log" not in caplog.text
+
+
+@pytest.mark.unit
+def test_exit_and_hostname_helpers_never_expose_the_address():
+    assert camoufox_runtime._exit_identity_hash("203.0.113.7") == (
+        hashlib.sha256(b"203.0.113.7").hexdigest()[:16]
+    )
+    assert camoufox_runtime._exit_identity_hash("2001:0DB8:0:0:0:0:0:1") == (
+        camoufox_runtime._exit_identity_hash("2001:db8::1")
+    )
+    assert camoufox_runtime._exit_identity_hash("not-an-address") is None
+    assert camoufox_runtime._exit_identity_hash(None) is None
+    # The pinned GeoLite file is absent in a unit environment: a lookup is
+    # "unknown", never an error.
+    assert camoufox_runtime._exit_country("203.0.113.7") is None
+    assert camoufox_runtime._exit_country("") is None
+
+    hostname = camoufox_runtime._diagnostic_hostname
+    assert hostname("wss://Challenges.Cloudflare.com/x?q=do-not-log") == (
+        "challenges.cloudflare.com"
+    )
+    assert hostname("https://user:pw@fbref.com/en/?x=do-not-log") == "fbref.com"
+    assert hostname(None) is None
+    assert hostname("http://[bad") is None
+    assert hostname(MagicMock()) is None
+
+
+@pytest.mark.unit
+def test_remember_exit_keeps_a_hash_and_country_and_survives_a_broken_lookup(
+    monkeypatch,
+):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    monkeypatch.setattr(
+        camoufox_runtime, "_exit_country", lambda address: "DE"
+    )
+    transport._remember_exit("203.0.113.7")
+    assert transport._exit_hash == hashlib.sha256(b"203.0.113.7").hexdigest()[:16]
+    assert transport._exit_country == "DE"
+
+    def broken_lookup(address):
+        raise RuntimeError("geo database unreadable")
+
+    monkeypatch.setattr(camoufox_runtime, "_exit_country", broken_lookup)
+    transport._remember_exit("203.0.113.7")
+    assert transport._exit_hash is None
+    assert transport._exit_country is None
+
+
+def _install_fake_geoip(monkeypatch, open_database):
+    """A stand-in maxminddb module plus a clean module-level reader cache."""
+
+    monkeypatch.setitem(sys.modules, "maxminddb", MagicMock(open_database=open_database))
+    monkeypatch.setattr(camoufox_runtime, "_EXIT_COUNTRY_READER", None)
+    monkeypatch.setattr(camoufox_runtime, "_EXIT_COUNTRY_CACHE", {})
+
+
+@pytest.mark.unit
+def test_exit_country_opens_the_pinned_file_once_and_reads_the_iso_code(
+    monkeypatch,
+):
+    """The plain maxminddb reader takes no ``locales`` option (that belongs to
+    geoip2): passing one raised TypeError, which the diagnostic swallowed and
+    would have logged as "unknown" for the whole process."""
+
+    reader = MagicMock()
+    reader.get.side_effect = lambda ip: (
+        {"country": {"iso_code": "DE"}} if ip == "203.0.113.7" else {}
+    )
+    open_database = MagicMock(return_value=reader)
+    _install_fake_geoip(monkeypatch, open_database)
+
+    assert camoufox_runtime._exit_country("203.0.113.7") == "DE"
+    assert camoufox_runtime._exit_country("203.0.113.7") == "DE"  # cached
+    assert camoufox_runtime._exit_country("203.0.113.8") is None
+    open_database.assert_called_once_with(
+        str(camoufox_runtime.FBREF_CAMOUFOX_GEOIP_DATABASE_PATH)
+    )
+    assert reader.get.call_count == 2
+
+
+@pytest.mark.unit
+def test_exit_country_does_not_remember_a_failed_lookup(monkeypatch):
+    """An unreadable file is retried on the next attempt, not cached as
+    "unknown" for the rest of the process."""
+
+    reader = MagicMock()
+    reader.get.return_value = {"country": {"iso_code": "US"}}
+    open_database = MagicMock(
+        side_effect=[FileNotFoundError("no database yet"), reader]
+    )
+    _install_fake_geoip(monkeypatch, open_database)
+
+    assert camoufox_runtime._exit_country("203.0.113.7") is None
+    assert camoufox_runtime._exit_country("203.0.113.7") == "US"
+    assert open_database.call_count == 2
+
+
+@pytest.mark.unit
+def test_fetch_keeps_each_attempt_verdict_to_its_own_facts(caplog):
+    """A rotation starts a new attempt: nothing of the previous attempt's
+    solve diagnostics or traffic may leak into the next verdict line."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.MAX_PROXY_ROTATIONS = 1
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+    transport._page = _stuck_challenge_page()
+    # Traffic of an earlier attempt: fetch() must start its own snapshot.
+    transport._network_requests_started = 12
+    transport._bytes_total = 9_000
+    navigations = []
+
+    def navigate(url):
+        navigations.append(url)
+        if len(navigations) == 1:
+            transport._network_requests_started += 2
+            transport._bytes_total += 4_000
+            return
+        raise RuntimeError("Target closed")
+
+    transport._navigate_with_one_manual_redirect = navigate  # type: ignore[method-assign]
+    transport._restart = lambda: setattr(  # type: ignore[method-assign]
+        transport, "_page", _stuck_challenge_page()
+    )
+
+    with caplog.at_level("INFO"):
+        assert transport.fetch("https://fbref.com/en/") is None
+
+    first, second = _warmup_verdicts(caplog)
+    assert (first["verdict"], first["attempt"]) == ("cloudflare", 1)
+    assert first["challenge_seen"] is True
+    assert first["cf_markers"] == ["just a moment", "cf_chl_opt"]
+    assert (first["attempt_requests"], first["attempt_bytes"]) == (2, 4_000)
+    assert first["title"] == "Just a moment..."
+    assert (second["verdict"], second["attempt"]) == ("goto_failed", 2)
+    assert second["challenge_seen"] is None
+    assert second["cf_markers"] is None
+    assert second["solve_seconds"] is None
+    assert (second["attempt_requests"], second["attempt_bytes"]) == (0, 0)
+    assert second["title"] is None  # a failed navigation: the page is not asked
+    assert "do-not-log" not in caplog.text
+
+
+@pytest.mark.unit
+def test_fetch_starts_a_new_traffic_snapshot_on_a_warm_page():
+    """A fetch() that reuses the live page never calls _start(): its attempt
+    deltas must not carry the traffic of an earlier attempt."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = MagicMock()
+    transport._attempt_baseline = (0, 0, 0, 0)  # stale, from an earlier attempt
+    transport._network_requests_started = 7
+    transport._bytes_total = 1_000
+    transport._navigate_with_one_manual_redirect = MagicMock()  # type: ignore[method-assign]
+    transport._solve_current_page = MagicMock(  # type: ignore[method-assign]
+        return_value="<html><table></table></html>"
+    )
+
+    assert transport.fetch("https://fbref.com/en/") is not None
+    assert transport._attempt_baseline == (7, 1_000, 0, 0)
+
+
+@pytest.mark.unit
+def test_fetch_names_a_redirect_loop_as_redirect_blocked(caplog):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = MagicMock()
+    transport._navigate_with_one_manual_redirect = MagicMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("NS_ERROR_REDIRECT_LOOP")
+    )
+
+    with caplog.at_level("INFO"):
+        assert transport.fetch("https://fbref.com/en/") is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "redirect_blocked"
+    assert transport._last_solve_failure == "redirect_blocked"
+
+
+@pytest.mark.unit
+def test_a_fatal_latch_on_a_clean_page_is_not_counted_as_a_challenge(caplog):
+    """No challenge shell was ever seen, so a session that turns fatal while a
+    real page is read is neither a challenge attempt nor worth another poll."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = MagicMock()
+    page.frames = [SimpleNamespace(url="https://fbref.com/en/")]
+    page.evaluate.side_effect = [False, True, True]  # no shell, then a table
+
+    def content_turns_fatal():
+        transport._abort_session_for_byte_budget("test_while_reading")
+        return "<html><body><table><tr><td>x</td></tr></table></body></html>"
+
+    page.content.side_effect = content_turns_fatal
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 5.0
+    transport.POLL_INTERVAL_S = 0.05
+
+    started = time.monotonic()
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    assert time.monotonic() - started < 2.0
+    (verdict,) = _warmup_verdicts(caplog)
+    assert (verdict["verdict"], verdict["polls"]) == ("network_policy", 1)
+    assert verdict["challenge_seen"] is False
+    assert transport.cf_challenge_attempts == 0
+    assert transport.cf_challenges_failed == 0
+
+
+@pytest.mark.unit
+def test_solve_loop_stops_when_the_budget_fails_between_polls(caplog):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = _stuck_challenge_page()
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 5.0
+    transport.POLL_INTERVAL_S = 0.05
+
+    def budget_fails(*_args, **_kwargs):
+        transport._byte_budget_exhausted = True
+        return False
+
+    page.evaluate.side_effect = budget_fails
+
+    started = time.monotonic()
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    assert time.monotonic() - started < 2.0
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "network_policy"
+    assert verdict["polls"] == 2
+    assert verdict["challenge_seen"] is True
+    assert verdict["cf_markers"] == ["just a moment", "cf_chl_opt"]
+    assert transport.cf_challenges_failed == 0
+
+
+@pytest.mark.unit
+def test_a_session_that_turns_fatal_while_the_page_is_read_is_not_a_pass(
+    caplog,
+):
+    """``has_table`` was true when polled, but the policy latch fired while the
+    DOM was read: the attempt is fatal, so it must not be logged or counted as
+    a passed challenge."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = _stuck_challenge_page()
+    page.evaluate.return_value = True
+
+    def content_turns_fatal():
+        transport._latch_unexpected_network("unrouted_websocket_upgrade")
+        return "<html><body><table><tr><td>x</td></tr></table></body></html>"
+
+    page.content.side_effect = content_turns_fatal
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 5.0
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "network_policy"
+    assert verdict["has_table"] is True
+    assert transport.cf_challenges_passed == 0
+    assert transport.cf_challenges_failed == 0
+    assert transport._last_solve_failure == "network_policy"
+
+
+@pytest.mark.unit
+def test_document_statuses_are_noted_before_any_accounting_decision():
+    transport = CamoufoxFbrefTransport(geoip=False)
+    unrouted = MagicMock(
+        resource_type="document", url="https://fbref.com/en/", redirected_from=None
+    )
+    unrouted.is_navigation_request.return_value = True
+    # An unrouted document latches the policy; its status is still a fact of
+    # the attempt.
+    transport._on_response(_Response(unrouted, {}, status=403))
+    assert transport._attempt_document_statuses == [403]
+    assert transport.traffic_stats()["network_policy_failed"] is True
+
+    other = CamoufoxFbrefTransport(geoip=False)
+    asset = MagicMock(
+        resource_type="xhr",
+        url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x",
+        redirected_from=None,
+    )
+    other._on_response(_Response(asset, {}, status=200))
+    assert other._attempt_document_statuses == []
+
+
+@pytest.mark.unit
+def test_fetch_logs_a_verdict_when_a_start_fails_without_a_policy_failure(
+    caplog,
+):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.MAX_PROXY_ROTATIONS = 1
+    transport._page = None
+
+    def start():
+        raise RuntimeError("launch timed out")
+
+    transport._start = start  # type: ignore[method-assign]
+
+    with caplog.at_level("INFO"):
+        assert transport.fetch("https://fbref.com/en/") is None
+
+    verdicts = _warmup_verdicts(caplog)
+    assert [v["verdict"] for v in verdicts] == ["start_failed", "start_failed"]
+    assert [v["attempt"] for v in verdicts] == [1, 2]
+    assert verdicts[0]["title"] is None
