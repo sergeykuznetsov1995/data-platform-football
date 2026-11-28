@@ -96,6 +96,25 @@ _APPROVED_MATCH_SOURCE_REVISION = MappingProxyType(
     }
 )
 
+# #2473: owner-approved source correction for one season dataset, backed by the
+# published snapshot and the per-game diff of the new one. WhoScored dropped the
+# four incidents of match 2040137 (played 2026-11-25, 2:1; its match page keeps
+# every event) from the playoff schedule on 2026-11-28 and kept it dropped. This
+# authorizes only that transition of the snapshot published in ``old_batch_id``:
+# every other game must keep at least its published rows, and once the smaller
+# snapshot is published the pin matches nothing.
+_APPROVED_SCOPE_SOURCE_REVISION = MappingProxyType(
+    {
+        "issue": 2473,
+        "identity": ("WS-233-85", "2026", "whoscored_match_incidents"),
+        "old_batch_id": "wss2-8543ab75bb379088d8439e5e1a2288baf4d1d3b4026c05be8050b770129656fb",
+        "old_count": 1774,
+        "game_id": 2040137,
+        "game_before": 4,
+        "game_after": 0,
+    }
+)
+
 
 MATCH_MANIFEST_TABLE = "whoscored_match_ingest_manifest"
 PREVIEW_MANIFEST_TABLE = "whoscored_preview_ingest_manifest"
@@ -4788,46 +4807,39 @@ class WhoScoredRepository:
                 f"scope batch {batch_id}/{table}: cleanup kept={kept}, expected={expected}"
             )
 
+    def _published_scope_game_rows(
+        self, *, table: str, league: str, season: str, previous_filter: str
+    ) -> tuple[str, dict[str, int]]:
+        """Batch id and rows per game of the latest published snapshot of ``table``."""
+        published = self.trino.execute_query(
+            f"SELECT batch_id FROM {self._scope_manifest} "
+            f"WHERE league = {_sql_string(league)} "
+            f"AND season = {_sql_string(season)} "
+            f"AND {previous_filter} AND state = 'success' "
+            "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
+        )
+        batch_id = str(published[0][0]) if published and published[0] else ""
+        if not batch_id:
+            return "", {}
+        counts = self.trino.execute_query(
+            f"SELECT CAST(game_id AS varchar), CAST(COUNT(*) AS varchar) "
+            f"FROM {table} WHERE league = {_sql_string(league)} "
+            f"AND season = {_sql_string(season)} "
+            f"AND _scope_batch_id = {_sql_string(batch_id)} GROUP BY game_id"
+        )
+        return batch_id, {str(game): int(number) for game, number in counts}
+
     def _shrunk_games_detail(
         self,
-        *,
-        table: str,
-        league: str,
-        season: str,
-        previous_filter: str,
+        old: Mapping[str, int],
         new_rows: Sequence[Mapping[str, Any]],
+        *,
         limit: int = 20,
     ) -> str:
-        """#2473: name the games whose row count dropped in a rejected snapshot.
+        """#2473: name the games whose row count dropped against ``old``.
 
-        Diagnostics only: the answer never decides whether the guard fires. A
-        failure of either read query leaves the original guard message.
+        Diagnostics only: the answer never decides whether the guard fires.
         """
-        try:
-            published = self.trino.execute_query(
-                f"SELECT batch_id FROM {self._scope_manifest} "
-                f"WHERE league = {_sql_string(league)} "
-                f"AND season = {_sql_string(season)} "
-                f"AND {previous_filter} AND state = 'success' "
-                "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
-            )
-            batch_id = str(published[0][0]) if published and published[0] else ""
-            if not batch_id:
-                return ""
-            counts = self.trino.execute_query(
-                f"SELECT CAST(game_id AS varchar), CAST(COUNT(*) AS varchar) "
-                f"FROM {table} WHERE league = {_sql_string(league)} "
-                f"AND season = {_sql_string(season)} "
-                f"AND _scope_batch_id = {_sql_string(batch_id)} GROUP BY game_id"
-            )
-            old = {str(game): int(number) for game, number in counts}
-        except Exception as exc:
-            logger.warning(
-                "WhoScored completeness guard detail unavailable for %s (%s)",
-                table,
-                type(exc).__name__,
-            )
-            return ""
         new: dict[str, int] = {}
         for row in new_rows:
             if row.get("game_id") is not None:
@@ -4846,6 +4858,44 @@ class WhoScoredRepository:
         if len(dropped) > limit:
             shown += f", (+{len(dropped) - limit} more)"
         return f"; games with fewer rows: [{shown}]"
+
+    def _approved_scope_source_revision(
+        self,
+        *,
+        table: str,
+        league: str,
+        season: str,
+        published: tuple[str, Mapping[str, int]],
+        new_rows: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """#2473: whether the no-shrink guard may accept one approved transition.
+
+        The approval names the published snapshot being replaced and the single
+        game whose rows the source removed. Every other game must keep at least
+        its published rows. Any other difference leaves the guard in charge.
+        """
+        pin = _APPROVED_SCOPE_SOURCE_REVISION
+        if (league, season, table) != pin["identity"]:
+            return False
+        batch_id, old = published
+        game = str(pin["game_id"])
+        new: dict[str, int] = {}
+        for row in new_rows:
+            if row.get("game_id") is None:
+                return False
+            key = str(int(row["game_id"]))
+            new[key] = new.get(key, 0) + 1
+        return (
+            batch_id == pin["old_batch_id"]
+            and sum(old.values()) == pin["old_count"]
+            and old.get(game) == pin["game_before"]
+            and new.get(game, 0) == pin["game_after"]
+            and all(
+                new.get(other, 0) >= before
+                for other, before in old.items()
+                if other != game
+            )
+        )
 
     @_lock_scope_commit
     def commit_scope_bundle(
@@ -5139,15 +5189,45 @@ class WhoScoredRepository:
             ):
                 if table == "whoscored_schedule":
                     raise ScheduleCompletenessError(new_count=new_count, old_count=old_count)
-                detail = (
-                    self._shrunk_games_detail(
-                        table=table,
-                        league=league,
-                        season=season,
-                        previous_filter=previous_filter,
-                        new_rows=row_sources.get(table, []),
+                published: Optional[tuple[str, dict[str, int]]] = None
+                if table in SCOPE_GAME_ROW_TABLES:
+                    try:
+                        published = self._published_scope_game_rows(
+                            table=table,
+                            league=league,
+                            season=season,
+                            previous_filter=previous_filter,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "WhoScored completeness guard detail unavailable for %s (%s)",
+                            table,
+                            type(exc).__name__,
+                        )
+                if published is not None and self._approved_scope_source_revision(
+                    table=table,
+                    league=league,
+                    season=season,
+                    published=published,
+                    new_rows=row_sources.get(table, []),
+                ):
+                    pin = _APPROVED_SCOPE_SOURCE_REVISION
+                    logger.info(
+                        "approved source revision issue=%s league=%s season=%s table=%s "
+                        "game=%s rows=%s->%s published_batch=%s",
+                        pin["issue"],
+                        league,
+                        season,
+                        table,
+                        pin["game_id"],
+                        pin["game_before"],
+                        pin["game_after"],
+                        pin["old_batch_id"],
                     )
-                    if table in SCOPE_GAME_ROW_TABLES
+                    continue
+                detail = (
+                    self._shrunk_games_detail(published[1], row_sources.get(table, []))
+                    if published is not None and published[0]
                     else ""
                 )
                 raise ValueError(
