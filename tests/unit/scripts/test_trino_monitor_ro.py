@@ -423,6 +423,19 @@ def test_extract_fotmob_read_operations_matches_load_meter_edge_cases():
     )
     assert client._extract_fotmob_read_operations(stage_sql) == meter.parse_sql(stage_sql, ()).operations
 
+    # Normal function calls like substr(x, 1, 4) and trim(x) have no expression-level
+    # FROM keyword and must still emit receipts matching load_meter.parse_sql.
+    for normal_sql in (
+        "SELECT substr(source_season_key, 1, 4), trim(CAST(match_id AS varchar)) FROM iceberg.bronze.fotmob_matches_current",
+        "SELECT 'FROM' FROM iceberg.bronze.fotmob_matches_current",
+    ):
+        parsed = meter.parse_sql(normal_sql, ())
+        assert parsed.unparsed is False, normal_sql
+        assert client._extract_fotmob_read_operations(normal_sql) == (
+            ("iceberg.bronze.fotmob_matches_current", "scan_read"),
+        )
+        assert client._extract_fotmob_read_operations(normal_sql) == parsed.operations
+
     # Constructs rejected as unparsed by load_meter.parse_sql must return ()
     # so trino_monitor_ro never emits an unobserved_receipt.
     unparsed_queries = [
@@ -432,6 +445,7 @@ def test_extract_fotmob_read_operations_matches_load_meter_edge_cases():
         "SELECT EXTRACT(YEAR FROM now()) FROM iceberg.bronze.fotmob_matches",
         "SELECT TRIM(' ' FROM CAST(match_id AS varchar)) FROM iceberg.bronze.fotmob_matches",
         "SELECT SUBSTRING(CAST(match_id AS varchar) FROM 1 FOR 3) FROM iceberg.bronze.fotmob_matches",
+        "SELECT match_id IS DISTINCT FROM 0 FROM iceberg.bronze.fotmob_matches",
         "SELECT * FROM iceberg.bronze.fotmob_matches, iceberg.bronze.fotmob_competitions",
         "SELECT * FROM (VALUES 1) AS one(x) LEFT JOIN iceberg.bronze.fotmob_matches ON true",
     ]

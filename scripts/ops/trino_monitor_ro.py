@@ -171,6 +171,7 @@ def _extract_fotmob_read_operations(sql):
     """
     from sqlglot import exp
     from sqlglot.dialects.trino import Trino
+    from sqlglot.tokens import TokenType
 
     identifier = r"[A-Za-z_][A-Za-z0-9_]*"
     show_tables = (rf"\s*SHOW\s+TABLES\s+FROM\s+{identifier}\.{identifier}"
@@ -178,12 +179,22 @@ def _extract_fotmob_read_operations(sql):
     if re.fullmatch(show_tables, sql, flags=re.IGNORECASE):
         return ()
 
-    statements = Trino().parse(sql)
+    dialect = Trino()
+    statements = dialect.parse(sql)
     if len(statements) != 1 or not isinstance(
         statements[0], (exp.Select, exp.Union, exp.Intersect, exp.Except)
     ):
         return ()
     root = statements[0]
+    # Reject expression-level FROM tokens (EXTRACT(... FROM ...), TRIM(... FROM ...),
+    # SUBSTRING(... FROM ...), IS DISTINCT FROM) that load_meter's raw FROM scanner
+    # may mark unparsed, while allowing substr(x, 1, 4) and trim(x).
+    from_tokens = sum(
+        1 for tok in dialect.tokenize(sql) if tok.token_type == TokenType.FROM
+    )
+    from_clauses = sum(1 for _ in root.find_all(exp.From))
+    if from_tokens != from_clauses:
+        return ()
     for node in root.walk():
         if isinstance(
             node,
@@ -193,9 +204,6 @@ def _extract_fotmob_read_operations(sql):
                 exp.MatchRecognize,
                 exp.Unnest,
                 exp.Lateral,
-                exp.Extract,
-                exp.Trim,
-                exp.Substring,
             ),
         ):
             return ()
