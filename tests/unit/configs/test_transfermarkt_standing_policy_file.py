@@ -37,8 +37,8 @@ def test_committed_policy_parses_into_a_standing_policy():
     assert policy.dag_id == STANDING_POLICY_DAG_ID
     assert policy.dag_id == 'dag_ingest_transfermarkt'
     assert len(policy.policy_hash) == 64
-    # Policy v8 preserves existing caps and includes referee and rumour targets.
-    assert policy.policy_version == 8
+    # Policy v8 added referee and rumour targets; v9 keeps its caps and names.
+    assert policy.policy_version == 9
     assert 'iceberg.ops.transfermarkt_season_close_v1' in policy.allowed_write_tables
     assert 'iceberg.ops.transfermarkt_referee_receipts_v1' in policy.allowed_write_tables
     assert 'iceberg.bronze.transfermarkt_referee_profiles' in policy.allowed_write_tables
@@ -75,6 +75,21 @@ def test_committed_policy_covers_both_write_modes():
         'iceberg.bronze.transfermarkt_rumour_observations',
         'iceberg.ops.transfermarkt_rumour_receipts_v1',
     } <= allowed
+
+
+def test_committed_policy_covers_every_table_the_new_collector_writes():
+    from dags.scripts import run_transfermarkt_bronze_cycle as cycle
+    from scrapers.transfermarkt import core, native_writer
+
+    policy = load_standing_policy(POLICY_PATH)
+    tables = {'iceberg.bronze.' + name for name in core.CORE_TABLES.values()}
+    tables.update({native_writer.CORE_RECEIPTS_TABLE, native_writer.CORE_PAGES_TABLE})
+    # The scheduled cycle refuses a table the policy does not name before its first write.
+    assert len(tables) == 37
+    assert tables <= set(policy.allowed_write_tables)
+    cycle._check_grant(policy, tables)
+    with pytest.raises(ValueError, match='does not cover'):
+        cycle._check_grant(policy, tables | {'iceberg.bronze.transfermarkt_not_approved'})
 
 
 def test_committed_policy_authorizes_staff_writes():
@@ -116,7 +131,7 @@ def test_backfill_policy_is_native_only_and_matches_the_same_scope_caps():
 
 
 @pytest.mark.parametrize('path,version,approved', [
-    (POLICY_PATH, 8, datetime(2026, 11, 20, 17, 18, 44, tzinfo=timezone.utc)),
+    (POLICY_PATH, 9, datetime(2026, 11, 28, 16, 16, 33, tzinfo=timezone.utc)),
     (BACKFILL_POLICY_PATH, 4, datetime(2026, 10, 28, tzinfo=timezone.utc)),
 ])
 def test_committed_policy_renewal_has_twelve_calendar_months(path, version, approved):

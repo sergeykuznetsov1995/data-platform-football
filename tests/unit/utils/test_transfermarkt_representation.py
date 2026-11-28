@@ -88,9 +88,11 @@ class RepresentationWriter(MemoryWriter):
 @pytest.fixture
 def representation_policy(monkeypatch, tmp_path):
     policy = json.loads(Path('dags/configs/transfermarkt/standing_approval_policy.json').read_text())
+    # The standing policy names the representation table since version 9; a
+    # repeated name is refused, so only what is missing is added.
     policy['allowed_write_tables'] += [
-        representation.REPRESENTATION_TABLE,
-        representation.REPRESENTATION_RECEIPTS_TABLE,
+        table for table in (representation.REPRESENTATION_TABLE, representation.REPRESENTATION_RECEIPTS_TABLE)
+        if table not in policy['allowed_write_tables']
     ]
     policy['expires_at'] = '2999-01-01T00:00:00Z'
     path = tmp_path / 'representation-policy.json'
