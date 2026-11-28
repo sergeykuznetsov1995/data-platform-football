@@ -2930,6 +2930,67 @@ def test_incidents_shrink_with_a_second_lost_game_stays_rejected(caplog):
 
 
 @pytest.mark.unit
+def test_approved_scope_revision_is_spent_once_the_smaller_snapshot_is_published():
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+    published_after = ("wss2-" + "d" * 64, {"2040138": 1770})
+
+    # The approved snapshot is now the published one: a further shrink is a
+    # new correction that nobody approved.
+    assert _approved_revision(
+        repository,
+        published=published_after,
+        rows=[{"game_id": 2040138}] * 1769,
+    ) is False
+
+
+@pytest.mark.unit
+def test_schedule_guard_still_fires_beside_an_approved_incidents_shrink():
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1770)
+    ]
+    trino, writer, _physical, _queries = _pinned_storage(incidents)
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+    bundle = _pinned_bundle(incidents)
+    bundle["datasets"]["whoscored_schedule"] = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138}
+    ]
+
+    from scrapers.whoscored.repository import ScheduleCompletenessError
+
+    with pytest.raises(ScheduleCompletenessError):
+        repository.commit_scope_bundle(**bundle)
+
+    writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
+def test_incidents_shrink_stays_rejected_when_the_published_rows_cannot_be_read():
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1770)
+    ]
+    trino = MagicMock()
+    trino.execute_query.side_effect = [
+        [],
+        [('{"whoscored_schedule":2,"whoscored_match_incidents":1774}',)],
+        [(PINNED_BATCH,)],
+        RuntimeError("trino unavailable"),
+    ]
+    writer = MagicMock()
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+
+    with pytest.raises(ValueError) as caught:
+        repository.commit_scope_bundle(**_pinned_bundle(incidents))
+
+    assert str(caught.value) == (
+        "whoscored_match_incidents completeness guard: new=1770, old=1774, "
+        "published snapshot cannot shrink"
+    )
+    writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
 def test_missing_schedule_ids_are_read_only_and_bound_to_scope():
     trino = MagicMock()
     trino.execute_query.return_value = [(1990155,), (1990104,), (1990155,)]
