@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -987,7 +988,9 @@ def _salvage_flush() -> None:
     if service is None:
         return
     try:
-        tables = service.repository.flush()
+        # Аварийный слив не ждёт охлаждение N1/N2: ран уже падает, а отчёт
+        # нужен до systemd KILL (+30s после TERM).
+        tables = service.repository.flush(respect_min_interval=False)
         if tables:
             logger.warning("salvage flush persisted buffered commits: %s", tables)
     except Exception:
@@ -1074,6 +1077,13 @@ def _build_native_service(args, run_id: str):
         batch_size=args.commit_batch_size,
         max_buffered_rows=args.max_buffered_rows,
         write_guard=_writer_lock,
+        # Офлайн-реплей не пишет в производство и не должен платить паузой
+        # N1/N2; getattr закрывает узкие args-двойники без нового флага.
+        min_flush_interval_s=(
+            0.0
+            if args.mode == "replay"
+            else getattr(args, "min_flush_interval_s", 65.0)
+        ),
     )
     budget = TransportBudget(
         max_requests=args.max_requests,
@@ -3499,6 +3509,15 @@ def _argument_parser() -> argparse.ArgumentParser:
             "with --commit-batch-size > 1 (batch size 1 writes unbuffered)."
         ),
     )
+    parser.add_argument(
+        "--min-flush-interval-s",
+        type=float,
+        default=65.0,
+        help=(
+            "Minimum seconds between two flushes of the same physical table "
+            "(N1/N2 table budgets allow <=1 commit/min). 0 disables pacing."
+        ),
+    )
     parser.add_argument("--competition-limit", type=int, default=0)
     parser.add_argument("--season-limit", type=int, default=0)
     parser.add_argument("--match-limit", type=int, default=0)
@@ -3567,6 +3586,8 @@ def _validate_args(
             parser.error(f"{name} must be non-negative")
     if args.max_proxy_mib != 0:
         parser.error("--max-proxy-mib must remain 0 for the direct-only pipeline")
+    if not math.isfinite(args.min_flush_interval_s) or args.min_flush_interval_s < 0:
+        parser.error("--min-flush-interval-s must be a finite non-negative number")
     if args.next_build_id and not re.fullmatch(r"[A-Za-z0-9_-]+", args.next_build_id):
         parser.error("--next-build-id contains unsupported characters")
     if args.workers > 16:

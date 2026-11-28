@@ -68,6 +68,7 @@ from .repository import (
     ManifestStatus,
     TableRows,
     TargetCommit,
+    deterministic_target_batch_id,
     utc_now,
 )
 from .raw_store import RawStoreError
@@ -965,7 +966,14 @@ class FotMobIngestService:
                 ManifestStatus.NOT_MODIFIED,
             }
         ):
-            previous = self.repository.latest_success(fetch.target_key)
+            # competition_profile and competition_seasons share the /leagues?id=
+            # target_key, so profile revalidation would shadow competition_seasons
+            # if checked by target_key alone.
+            previous = (
+                self.repository.latest_entity_success(target_type, entity_id)
+                if target_type == "competition_seasons" and entity_id is not None
+                else self.repository.latest_success(fetch.target_key)
+            )
             if (
                 not force_dataset_write
                 and previous
@@ -1955,22 +1963,66 @@ class FotMobIngestService:
         if preload is None:
             return self._discover_fetched_group(classifications, fetched)
         output: list[CompetitionDiscoveryResult] = []
-        for offset in range(0, len(classifications), DISCOVERY_INVENTORY_SCOPES):
-            group = classifications[offset : offset + DISCOVERY_INVENTORY_SCOPES]
-            scopes = []
-            # Hints cover only the declared season. Discovery still validates each payload.
-            for item in group:
-                cid = item.competition.competition_id
-                value = fetched.get(str(cid))
-                if not isinstance(value, FetchResult) or not value.ok or not isinstance(value.data, Mapping):
-                    continue
+        # Hints cover only the declared season. Discovery still validates each payload.
+        group: list[ScopeClassification] = []
+        scopes: list[tuple[int, str]] = []
+        for item in classifications:
+            group.append(item)
+            cid = item.competition.competition_id
+            value = fetched.get(str(cid))
+            if (
+                isinstance(value, FetchResult)
+                and value.ok
+                and isinstance(value.data, Mapping)
+            ):
                 details = value.data.get("details")
                 season = details.get("selectedSeason") if isinstance(details, Mapping) else None
-                if type(season) is int or (isinstance(season, str) and season):
+                if (type(season) is int or (isinstance(season, str) and season)) and (
+                    self._seasons_datasets_will_be_written(cid, value)
+                ):
                     scopes.append((cid, str(season)))
-            with preload(scopes):
+            if len(scopes) >= DISCOVERY_INVENTORY_SCOPES:
+                with preload(scopes):
+                    output.extend(self._discover_fetched_group(group, fetched))
+                group = []
+                scopes = []
+        if group:
+            # The tail pays a grouped read only when it can share one.
+            if len(scopes) >= 2:
+                with preload(scopes):
+                    output.extend(self._discover_fetched_group(group, fetched))
+            else:
                 output.extend(self._discover_fetched_group(group, fetched))
         return output
+
+    def _seasons_datasets_will_be_written(
+        self, competition_id: int, value: FetchResult
+    ) -> bool:
+        """Would discover_competition actually write season datasets here?
+
+        A 304/byte-identical root re-validates the payload but the repository
+        skips its physical datasets once the exact deterministic season batch
+        is already published.  Keying on ``("competition_seasons", cid)``
+        keeps this check consistent with ``_commit_for_fetch`` even after
+        ``_revalidate_included_profile`` commits a ``competition_profile``
+        observation under the same ``/leagues?id=`` target_key (#2126).
+        """
+
+        if (
+            not getattr(self.repository, "manifest_index_loaded", False)
+            or value.content_hash is None
+        ):
+            return True
+        expected_batch_id = deterministic_target_batch_id(
+            value.target_key,
+            value.content_hash,
+            PARSER_VERSION,
+            f"seasons-parser:{SEASONS_PARSER_VERSION}",
+        )
+        previous = self.repository.latest_entity_success(
+            "competition_seasons", competition_id
+        )
+        return not (previous and previous.get("batch_id") == expected_batch_id)
 
     def _discover_fetched_group(
         self, classifications: Sequence[ScopeClassification], fetched: Mapping[str, FetchResult | Exception],

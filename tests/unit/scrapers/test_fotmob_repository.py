@@ -3753,3 +3753,308 @@ def test_single_squad_lookup_delegates_to_batch(monkeypatch):
     )
     assert repository.current_squad_player_ids(7) == {99}
     assert calls == [[7]]
+
+
+def _attempt_preload_row(
+    target_key,
+    batch_id,
+    target_type,
+    entity_id,
+    *,
+    status="retryable_failure",
+    completed="2026-07-10 00:00:00",
+    run_id="run-preloaded",
+    error_code="http_error",
+    parser_version=PARSER_VERSION,
+):
+    return (
+        target_key,
+        batch_id,
+        "c" * 64,
+        "file:///raw/x.gz",
+        parser_version,
+        status,
+        False,
+        completed,
+        completed,
+        "{}",
+        "{}",
+        error_code,
+        run_id,
+        target_type,
+        entity_id,
+    )
+
+
+def test_preloaded_manifest_answers_latest_entity_attempt_without_trino_queries():
+    class AttemptPreloadTrino(PreloadTrino):
+        def __init__(self, attempt_rows):
+            super().__init__([])
+            self.attempt_rows = attempt_rows
+
+        def execute_query(self, sql):
+            self.queries.append(sql)
+            if "run_id, target_type, entity_id" in sql:
+                return self.attempt_rows
+            if "WHERE target_type =" in sql and "run_id = 'specific-run'" in sql:
+                return [
+                    (
+                        "https://example/match/42",
+                        "fm1-run-specific",
+                        "c" * 64,
+                        "file:///raw/x.gz",
+                        PARSER_VERSION,
+                        ManifestStatus.NOT_AVAILABLE.value,
+                        False,
+                        "2026-07-11 00:00:00",
+                        "2026-07-11 00:00:00",
+                        "{}",
+                        "{}",
+                        "source_data_not_found",
+                        "specific-run",
+                    )
+                ]
+            return []
+
+    class AttemptPreloadWriter(RecordingWriter):
+        def __init__(self, attempt_rows):
+            super().__init__()
+            self.trino = AttemptPreloadTrino(attempt_rows)
+
+        def _get_trino_manager(self):
+            return self.trino
+
+    writer = AttemptPreloadWriter(
+        [
+            _attempt_preload_row(
+                "https://example/match/42",
+                "fm1-drift",
+                "match",
+                "42",
+                status=ManifestStatus.SCHEMA_DRIFT.value,
+                completed="2026-07-10 01:00:00",
+                run_id="run-1",
+                error_code="schema_drift",
+            ),
+            _attempt_preload_row(
+                "https://example/match/43",
+                "fm1-na",
+                "match",
+                "43",
+                status=ManifestStatus.NOT_AVAILABLE.value,
+                completed="2026-07-10 02:00:00",
+                run_id="run-2",
+                error_code="source_data_not_found",
+            ),
+        ]
+    )
+    repository = FotMobRepository(writer=writer, batch_size=50)
+    repository.preload_manifest_index()
+    queries_after_preload = len(writer.trino.queries)
+
+    first = repository.latest_entity_attempt("match", 42)
+    assert first is not None
+    assert first["status"] == ManifestStatus.SCHEMA_DRIFT.value
+    assert first["run_id"] == "run-1"
+    # Returned dict must be a copy so mutating it does not corrupt the cache.
+    first["status"] = "mutated"
+    assert repository.latest_entity_attempt("match", 42)["status"] == ManifestStatus.SCHEMA_DRIFT.value
+    assert repository.latest_entity_attempt("match", 43)["error_code"] == "source_data_not_found"
+    assert repository.latest_entity_attempt("match", 999) is None
+    assert len(writer.trino.queries) == queries_after_preload
+
+    # Pending and flushed failure commits update the attempt index with no reads.
+    repository.record(
+        _commit(
+            run_id="run-3",
+            target_type="match",
+            entity_id="42",
+            target_key="https://example/match/42",
+            status=ManifestStatus.RETRYABLE_FAILURE,
+            error_code="timeout",
+            completed_at=datetime(2026, 7, 10, 3, 0, 0),
+        )
+    )
+    assert repository.latest_entity_attempt("match", 42)["run_id"] == "run-3"
+    repository.flush()
+    queries_after_flush = len(writer.trino.queries)
+    after_flush = repository.latest_entity_attempt("match", 42)
+    assert after_flush is not None
+    assert after_flush["status"] == ManifestStatus.RETRYABLE_FAILURE.value
+    assert after_flush["run_id"] == "run-3"
+    assert len(writer.trino.queries) == queries_after_flush
+
+    # Aborted attempts also stay visible via _index_committed without Trino reads.
+    repository.record(
+        _commit(
+            run_id="run-4",
+            target_type="match",
+            entity_id="44",
+            target_key="https://example/match/44",
+            status=ManifestStatus.SUCCESS,
+            completed_at=datetime(2026, 7, 10, 4, 0, 0),
+        )
+    )
+    repository.abort("sigterm")
+    queries_after_abort = len(writer.trino.queries)
+    aborted = repository.latest_entity_attempt("match", 44)
+    assert aborted is not None
+    assert aborted["status"] == ManifestStatus.INTERRUPTED.value
+    assert aborted["run_id"] == "run-4"
+    assert len(writer.trino.queries) == queries_after_abort
+
+    # Explicit run_id still queries Trino as before.
+    specific = repository.latest_entity_attempt("match", 42, run_id="specific-run")
+    assert specific is not None
+    assert specific["run_id"] == "specific-run"
+    assert len(writer.trino.queries) == queries_after_abort + 1
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"competition_id": "varchar", "probe_attempt_count": "integer"},
+        ["competition_id", "PROBE_ATTEMPT_COUNT"],
+    ],
+)
+def test_ensure_schema_skips_probe_attempt_count_alter_when_column_exists(columns):
+    writer = ViewWriter()
+    writer.trino.columns = columns
+
+    FotMobRepository(writer=writer).ensure_schema()
+
+    assert len(writer.trino.sql) == 3
+    assert not any("ADD COLUMN IF NOT EXISTS probe_attempt_count" in sql for sql in writer.trino.sql)
+
+
+def test_ensure_schema_invalidates_column_cache_when_migrating_probe_attempt_count():
+    writer = ViewWriter()
+    writer.trino._column_cache = {
+        ("bronze", "fotmob_competition_scope_observations"): {"competition_id": "varchar"},
+        ("bronze", "fotmob_matches"): {"match_id": "varchar"},
+    }
+
+    FotMobRepository(writer=writer).ensure_schema()
+
+    assert len(writer.trino.sql) == 4
+    assert ("bronze", "fotmob_competition_scope_observations") not in writer.trino._column_cache
+    assert ("bronze", "fotmob_matches") in writer.trino._column_cache
+
+
+def test_min_flush_interval_defers_auto_flush_and_paces_explicit_flush():
+    from contextlib import contextmanager
+
+    for bad in (-1, -0.01, True, False, float("nan"), float("inf"), "5"):
+        if bad is False:
+            with pytest.raises(ValueError, match="min_flush_interval_s"):
+                FotMobRepository(writer=RecordingWriter(), min_flush_interval_s=bad)
+        else:
+            with pytest.raises(ValueError, match="min_flush_interval_s"):
+                FotMobRepository(writer=RecordingWriter(), min_flush_interval_s=bad)
+
+    now = [100.0]
+    events = []
+    guard_active = [False]
+
+    def fake_clock():
+        return now[0]
+
+    def fake_sleep(seconds):
+        assert not guard_active[0], "must never sleep while holding write_guard"
+        events.append(("sleep", round(seconds, 3)))
+        now[0] += seconds
+
+    @contextmanager
+    def fake_guard():
+        guard_active[0] = True
+        events.append(("guard_enter", round(now[0], 3)))
+        try:
+            yield object()
+        finally:
+            guard_active[0] = False
+            events.append(("guard_exit", round(now[0], 3)))
+
+    class TimedWriter(RecordingWriter):
+        def write_dataframe(self, df, **kwargs):
+            # Simulate a 5s Trino write so cooldown starts at write completion.
+            now[0] += 5.0
+            return super().write_dataframe(df, **kwargs)
+
+    writer = TimedWriter()
+    repo = FotMobRepository(
+        writer=writer,
+        batch_size=1,
+        max_buffered_rows=3,
+        write_guard=fake_guard,
+        min_flush_interval_s=65.0,
+        clock=fake_clock,
+        sleep=fake_sleep,
+    )
+
+    row_a = {"competition_id": "47", "source_season_key": "2026", "match_id": "1"}
+    row_b = {"competition_id": "47", "source_season_key": "2026", "match_id": "2"}
+    row_c = {"competition_id": "47", "source_season_key": "2026", "match_id": "3"}
+    other_row = {"team_id": "10", "member_type": "player", "member_id": "7", "snapshot_date": "2026-07-11"}
+
+    # First commit flushes immediately at t=100 -> finishes at t=105 (manifest at t=110).
+    assert repo.commit(
+        _commit(target_key="m1", content_hash="1" * 64),
+        [TableRows("fotmob_matches", [row_a], "matches")],
+    )
+    assert len(writer.calls) == 2
+    assert not any(kind == "sleep" for kind, _ in events)
+
+    # At t=120 (only 15s since fotmob_matches completed at 105), auto-flush defers with NO sleep.
+    now[0] = 120.0
+    assert repo.commit(
+        _commit(target_key="m2", content_hash="2" * 64),
+        [TableRows("fotmob_matches", [row_b], "matches")],
+    ) == []
+    assert len(writer.calls) == 2
+    assert not any(kind == "sleep" for kind, _ in events)
+
+    # Explicit flush sleeps remaining 50s (65 - (120 - 105)) BEFORE entering write_guard.
+    assert repo.flush()
+    assert ("sleep", 50.0) in events
+    sleep_idx = events.index(("sleep", 50.0))
+    assert events[sleep_idx + 1][0] == "guard_enter"
+    assert len(writer.calls) == 4
+
+    # Disjoint table flushes immediately without waiting for fotmob_matches cooldown.
+    disjoint_start = len(events)
+    assert repo.commit(
+        _commit(target_type="team", entity_id="10", target_key="t1", content_hash="3" * 64),
+        [TableRows("fotmob_squad_snapshots", [other_row], "squad_snapshots")],
+    )
+    assert not any(kind == "sleep" for kind, _ in events[disjoint_start:])
+
+    # Manifest-only flush never waits on physical-table cooldowns.
+    manifest_start = len(events)
+    assert repo.commit(_commit(target_key="m-only", content_hash="4" * 64, status=ManifestStatus.NOT_AVAILABLE))
+    assert not any(kind == "sleep" for kind, _ in events[manifest_start:])
+
+    # max_buffered_rows cannot be deferred: it flushes and sleeps outside write_guard.
+    max_start = len(events)
+    assert repo.commit(
+        _commit(target_key="m3", content_hash="5" * 64),
+        [TableRows("fotmob_matches", [row_a, row_b, row_c], "matches")],
+    )
+    assert any(kind == "sleep" for kind, _ in events[max_start:])
+
+    # Emergency flush(respect_min_interval=False) never sleeps.
+    assert repo.commit(
+        _commit(target_key="m4", content_hash="6" * 64),
+        [TableRows("fotmob_matches", [row_c], "matches")],
+    ) == []
+    salvage_start = len(events)
+    assert repo.flush(respect_min_interval=False)
+    assert not any(kind == "sleep" for kind, _ in events[salvage_start:])
+
+    # Once cooldown has elapsed, commit() auto-flushes again with no sleep.
+    now[0] += 70.0
+    after_start = len(events)
+    assert repo.commit(
+        _commit(target_key="m5", content_hash="7" * 64),
+        [TableRows("fotmob_matches", [row_c], "matches")],
+    )
+    assert not any(kind == "sleep" for kind, _ in events[after_start:])

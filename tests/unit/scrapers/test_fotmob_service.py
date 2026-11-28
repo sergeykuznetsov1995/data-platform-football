@@ -460,7 +460,7 @@ def test_catalog_discovery_reads_published_inventory_in_small_groups(monkeypatch
     trino = SqliteInventory()
     repo = FotMobRepository(writer=SeedWriter(trino), batch_size=1000)
     # Every root needs its datasets processed, as after its profile was refreshed.
-    monkeypatch.setattr(repo, "latest_success", lambda target_key: None)
+    monkeypatch.setattr(repo, "latest_entity_success", lambda target_type, entity_id: None)
     service.repository = repo
     trino.db.execute("INSERT INTO fotmob_ingest_manifest VALUES ('published', ?, 'success')", (PARSER_VERSION,))
     paths = inventory_json_paths(next(iter(responses.values())))
@@ -3802,3 +3802,127 @@ def test_1290_ban_cancels_pending_queue_and_preserves_report_reason():
     assert payload["stop_reason"] == "ban"
     assert payload["blocked_until"]
     assert payload["complete"] is False and payload["status"] == "incomplete"
+
+
+def test_catalog_discovery_skips_unchanged_competitions_in_inventory_preload():
+    from scrapers.fotmob.domain import CompetitionScopeEvidence
+    from scrapers.fotmob.repository import (
+        DISCOVERY_INVENTORY_SCOPES,
+        deterministic_target_batch_id,
+    )
+    from scrapers.fotmob.service import SEASONS_PARSER_VERSION
+
+    classifications = []
+    responses = {}
+    # 20 competitions total: only 8 are changed, 12 are already published at exact batch_id.
+    changed_cids = {2, 5, 7, 10, 12, 15, 17, 19}
+    for cid in range(1, 21):
+        name = f"League {cid}"
+        ref = CompetitionRef(cid, name)
+        classifications.append(
+            ScopeClassification(ref, ScopeDecision.INCLUDED, "included", "test")
+        )
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = (
+            _competition_payload(cid, name)
+        )
+    service, _, _ = _service(responses)
+    trino = SqliteInventory()
+    repo = FotMobRepository(writer=SeedWriter(trino), batch_size=1000)
+    service.repository = repo
+    trino.db.execute(
+        "INSERT INTO fotmob_ingest_manifest VALUES ('published', ?, 'success')",
+        (PARSER_VERSION,),
+    )
+    paths = inventory_json_paths(next(iter(responses.values())))
+    inventory, _ = service._inventory_rows("league_season", paths)
+    trino.db.executemany(
+        "INSERT INTO fotmob_field_inventory VALUES ('league_season', ?, '2025/2026', ?, ?, 'published')",
+        [
+            (str(item.competition.competition_id), row["json_path"], row["disposition"])
+            for item in classifications
+            for row in inventory
+        ],
+    )
+
+    # Mark manifest index preloaded with unchanged competitions already published.
+    repo._preloaded = True
+    for cid in range(1, 21):
+        if cid in changed_cids:
+            continue
+        target = canonicalize_target("leagues", {"id": cid})
+        fetch = service.transport.fetch_json("leagues", {"id": cid})
+        expected_batch = deterministic_target_batch_id(
+            target.target_key,
+            fetch.content_hash,
+            PARSER_VERSION,
+            f"seasons-parser:{SEASONS_PARSER_VERSION}",
+        )
+        repo._entity_index[("competition_seasons", str(cid))] = {
+            "target_key": target.target_key,
+            "batch_id": expected_batch,
+            "content_hash": fetch.content_hash,
+            "parser_version": PARSER_VERSION,
+            "status": ManifestStatus.SUCCESS.value,
+        }
+
+    # Simulate discover_catalog() having populated _catalog_refs/_catalog_evidence
+    # so discover_competition() runs _revalidate_included_profile() and commits a
+    # fresh competition_profile manifest under the same /leagues?id= target_key.
+    service._catalog_refs = {
+        c.competition.competition_id: c.competition for c in classifications
+    }
+    service._catalog_evidence = {
+        c.competition.competition_id: CompetitionScopeEvidence(
+            competition_id=c.competition.competition_id,
+            catalog_name=c.competition.name,
+            profile_name=c.competition.name,
+            source_gender="male",
+            source_age_group="senior",
+            source_type="league",
+            probe_status=ProbeStatus.SUCCESS,
+            decision=ScopeDecision.INCLUDED,
+            reason="included",
+            policy_rule="test",
+            classifier_version="test",
+            profile_target_key=canonicalize_target("leagues", {"id": c.competition.competition_id}).target_key,
+            profile_content_hash="0" * 64,
+            catalog_fingerprint="fp",
+            authoritative_miss_count=0,
+            next_probe_at=None,
+            observed_at=datetime(2026, 7, 10),
+        )
+        for c in classifications
+    }
+
+    results = service.discover_competitions(classifications)
+    assert [r.competition.competition_id for r in results] == [
+        c.competition.competition_id for c in classifications
+    ]
+    assert all(r.operation.ok and r.seasons for r in results)
+    # Prove _revalidate_included_profile actually wrote competition_profile under
+    # the shared /leagues?id= target_key (which would shadow latest_success).
+    assert any(row["target_type"] == "competition_profile" for row in repo._pending_manifest)
+    # 8 changed competitions with DISCOVERY_INVENTORY_SCOPES=6 -> 2 grouped reads (6 + 2),
+    # and ZERO per-scope _seed_scope_keys fallbacks for the 12 unchanged competitions!
+    expected_groups = (len(changed_cids) + DISCOVERY_INVENTORY_SCOPES - 1) // DISCOVERY_INVENTORY_SCOPES
+    assert len(trino.queries) == expected_groups
+    assert all("SELECT DISTINCT i.competition_id" in q for q in trino.queries)
+    # Unchanged competitions must not re-queue competition_seasons rows.
+    queued_season_cids = {
+        int(row["competition_id"])
+        for (table, _, _), rows in repo._pending.items()
+        if table == "fotmob_competition_seasons"
+        for row in rows
+    }
+    assert queued_season_cids == changed_cids
+
+    # When <=1 competition changed, zero grouped discovery_inventory reads and
+    # zero per-scope fallback reads for unchanged roots are issued.
+    trino.queries.clear()
+    only_one = classifications[:4]  # cids 1,2,3,4 -> only cid=2 is changed
+    results_one = service.discover_competitions(only_one)
+    assert [r.competition.competition_id for r in results_one] == [
+        c.competition.competition_id for c in only_one
+    ]
+    assert not any("SELECT DISTINCT i.competition_id" in q for q in trino.queries)
+    trino.db.close()
