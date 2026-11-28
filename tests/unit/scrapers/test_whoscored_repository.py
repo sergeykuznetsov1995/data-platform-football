@@ -2778,6 +2778,218 @@ def test_incidents_shrink_keeps_plain_guard_message_when_detail_is_unavailable()
     writer.write_dataframe.assert_not_called()
 
 
+PINNED_BATCH = "wss2-8543ab75bb379088d8439e5e1a2288baf4d1d3b4026c05be8050b770129656fb"
+PINNED_OLD = {"2040137": 4, "2040138": 1770}
+
+
+def _approved_revision(repository, *, published=(PINNED_BATCH, PINNED_OLD), rows=None, **identity):
+    arguments = {
+        "table": "whoscored_match_incidents",
+        "league": "WS-233-85",
+        "season": "2026",
+    }
+    arguments.update(identity)
+    if rows is None:
+        rows = [{"game_id": 2040138}] * 1770
+    return repository._approved_scope_source_revision(
+        published=published, new_rows=rows, **arguments
+    )
+
+
+@pytest.mark.unit
+def test_approved_scope_revision_accepts_exactly_the_pinned_transition():
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+
+    assert _approved_revision(repository) is True
+    # Other games may grow: the approval only covers the one that shrank.
+    assert _approved_revision(
+        repository, rows=[{"game_id": 2040138}] * 1770 + [{"game_id": 2040139}]
+    ) is True
+    repository.trino.execute_query.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("case", "published", "rows", "identity"),
+    [
+        ("other-league", (PINNED_BATCH, PINNED_OLD), None, {"league": "WS-252-9"}),
+        ("other-table", (PINNED_BATCH, PINNED_OLD), None, {"table": "whoscored_match_bets"}),
+        ("other-published-batch", ("wss2-" + "c" * 64, PINNED_OLD), None, {}),
+        ("other-published-total", (PINNED_BATCH, {"2040137": 4, "2040138": 1771}), None, {}),
+        ("game-had-other-rows", (PINNED_BATCH, {"2040137": 3, "2040138": 1771}), None, {}),
+        ("game-keeps-a-row", (PINNED_BATCH, PINNED_OLD), [{"game_id": 2040137}] + [{"game_id": 2040138}] * 1769, {}),
+        ("another-game-loses-rows", (PINNED_BATCH, PINNED_OLD), [{"game_id": 2040138}] * 1769, {}),
+        ("row-without-game", (PINNED_BATCH, PINNED_OLD), [{"game_id": 2040138}] * 1770 + [{"entity_key": "x"}], {}),
+        ("nothing-published", ("", {}), None, {}),
+    ],
+)
+def test_approved_scope_revision_rejects_any_other_difference(case, published, rows, identity):
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+
+    assert _approved_revision(repository, published=published, rows=rows, **identity) is False
+
+
+def _pinned_bundle(incidents):
+    base = {"league": "WS-233-85", "season": "2026"}
+    return {
+        "league": "WS-233-85",
+        "season": "2026",
+        "entity_group": "season",
+        "datasets": {
+            "whoscored_schedule": [dict(base, game_id=2040137), dict(base, game_id=2040138)],
+            "whoscored_match_incidents": incidents,
+        },
+        "distinct_keys": {
+            "whoscored_schedule": "game_id",
+            "whoscored_match_incidents": "entity_key",
+        },
+        "payload_sha256": "a" * 64,
+        "raw_uris": ["s3://raw/schedule.json.gz"],
+    }
+
+
+def _pinned_storage(incidents):
+    """Trino and writer fakes for one season commit on top of the pinned snapshot."""
+    base = {"league": "WS-233-85", "season": "2026"}
+    rows_by_table = {
+        "whoscored_schedule": [dict(base, game_id=2040137), dict(base, game_id=2040138)],
+        "whoscored_match_incidents": incidents,
+    }
+    physical: dict[str, int] = {}
+    queries: list[str] = []
+
+    def execute_query(sql):
+        queries.append(sql)
+        if sql.startswith("SELECT entity_counts_json, dataset_states_json"):
+            return []
+        if sql.startswith("SELECT entity_counts_json FROM"):
+            return [('{"whoscored_schedule":2,"whoscored_match_incidents":1774}',)]
+        if sql.startswith("SELECT batch_id FROM"):
+            return [(PINNED_BATCH,)]
+        if sql.startswith("SELECT CAST(game_id AS varchar)"):
+            return [(game, str(count)) for game, count in PINNED_OLD.items()]
+        if sql.startswith("SELECT COUNT(*) FROM"):
+            table = sql.split(" FROM ", 1)[1].split(" ", 1)[0].rsplit(".", 1)[-1]
+            return [(physical.get(table, 0),)]
+        return []
+
+    trino = MagicMock()
+    trino.execute_query.side_effect = execute_query
+    writer = MagicMock()
+
+    def write_dataframe(frame, *, table, **_kwargs):
+        physical[table] = int(len(frame))
+
+    writer.write_dataframe.side_effect = write_dataframe
+    return trino, writer, physical, queries
+
+
+@pytest.mark.unit
+def test_incidents_shrink_is_published_for_the_approved_transition(caplog):
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1770)
+    ]
+    trino, writer, physical, queries = _pinned_storage(incidents)
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+
+    with caplog.at_level("INFO"):
+        batch_id = repository.commit_scope_bundle(**_pinned_bundle(incidents))
+
+    assert batch_id.startswith("wss2-")
+    assert physical["whoscored_match_incidents"] == 1770
+    assert physical["whoscored_schedule"] == 2
+    # The published rows were read once, bound to the league, the season and the batch.
+    read = [sql for sql in queries if sql.startswith("SELECT CAST(game_id AS varchar)")]
+    assert len(read) == 1
+    assert (
+        "FROM whoscored_match_incidents WHERE league = 'WS-233-85' AND season = '2026' "
+        "AND _scope_batch_id = '" + PINNED_BATCH + "' GROUP BY game_id" in read[0]
+    )
+    assert "approved source revision issue=2473 league=WS-233-85 season=2026" in caplog.text
+    assert "game=2040137 rows=4->0" in caplog.text
+
+
+@pytest.mark.unit
+def test_incidents_shrink_with_a_second_lost_game_stays_rejected(caplog):
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1769)
+    ]
+    trino, writer, physical, _queries = _pinned_storage(incidents)
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+
+    with caplog.at_level("INFO"), pytest.raises(ValueError) as caught:
+        repository.commit_scope_bundle(**_pinned_bundle(incidents))
+
+    assert "approved source revision" not in caplog.text
+    assert str(caught.value).endswith(
+        "; games with fewer rows: [2040137:4->0, 2040138:1770->1769]"
+    )
+    writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
+def test_approved_scope_revision_is_spent_once_the_smaller_snapshot_is_published():
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+    published_after = ("wss2-" + "d" * 64, {"2040138": 1770})
+
+    # The approved snapshot is now the published one: a further shrink is a
+    # new correction that nobody approved.
+    assert _approved_revision(
+        repository,
+        published=published_after,
+        rows=[{"game_id": 2040138}] * 1769,
+    ) is False
+
+
+@pytest.mark.unit
+def test_schedule_guard_still_fires_beside_an_approved_incidents_shrink():
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1770)
+    ]
+    trino, writer, _physical, _queries = _pinned_storage(incidents)
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+    bundle = _pinned_bundle(incidents)
+    bundle["datasets"]["whoscored_schedule"] = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138}
+    ]
+
+    from scrapers.whoscored.repository import ScheduleCompletenessError
+
+    with pytest.raises(ScheduleCompletenessError):
+        repository.commit_scope_bundle(**bundle)
+
+    writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
+def test_incidents_shrink_stays_rejected_when_the_published_rows_cannot_be_read():
+    incidents = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040138, "entity_key": f"2040138:incidents[{i}]"}
+        for i in range(1770)
+    ]
+    trino = MagicMock()
+    trino.execute_query.side_effect = [
+        [],
+        [('{"whoscored_schedule":2,"whoscored_match_incidents":1774}',)],
+        [(PINNED_BATCH,)],
+        RuntimeError("trino unavailable"),
+    ]
+    writer = MagicMock()
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+
+    with pytest.raises(ValueError) as caught:
+        repository.commit_scope_bundle(**_pinned_bundle(incidents))
+
+    assert str(caught.value) == (
+        "whoscored_match_incidents completeness guard: new=1770, old=1774, "
+        "published snapshot cannot shrink"
+    )
+    writer.write_dataframe.assert_not_called()
+
+
 @pytest.mark.unit
 def test_missing_schedule_ids_are_read_only_and_bound_to_scope():
     trino = MagicMock()
