@@ -2,7 +2,9 @@
 
 The host watchdog scripts are not tracked. Their excerpts carry the "before"
 side of every hunk, so the patches are applied to an exact copy and the
-resulting calls are exercised without Trino.
+resulting calls are exercised without Trino. The excerpts are fragments, not
+modules: they are stored as .txt because the ClubElo auto-delivery compiles
+every new .py under a ClubElo path.
 """
 
 from pathlib import Path
@@ -48,8 +50,8 @@ def apply(patch_text, before):
 def patched(name):
     patch = DEPLOY / name
     return apply(patch.read_text(encoding="utf-8"),
-                 (FIXTURES / ("morning_report.excerpt.py" if name.startswith("morning")
-                              else "clubelo_stall_watch.excerpt.py")).read_text(encoding="utf-8"))
+                 (FIXTURES / ("morning_report.excerpt.txt" if name.startswith("morning")
+                              else "clubelo_stall_watch.excerpt.txt")).read_text(encoding="utf-8"))
 
 
 def test_morning_report_helpers_keep_the_shared_client_by_default():
@@ -109,8 +111,8 @@ def test_patches_carry_no_credentials(name):
 
 def test_patches_apply_with_both_tools(tmp_path):
     """The host uses GNU patch; the first meter installation used git apply."""
-    for name, source in (("morning-report-2132-source-identity.patch", "morning_report.excerpt.py"),
-                         ("stall-watch-2132-source-identity.patch", "clubelo_stall_watch.excerpt.py")):
+    for name, source in (("morning-report-2132-source-identity.patch", "morning_report.excerpt.txt"),
+                         ("stall-watch-2132-source-identity.patch", "clubelo_stall_watch.excerpt.txt")):
         patch = DEPLOY / name
         assert not [line for line in patch.read_text(encoding="utf-8").splitlines() if line != line.rstrip()]
         script = "morning_report.py" if source.startswith("morning") else "clubelo_stall_watch.py"
