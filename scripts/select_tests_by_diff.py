@@ -9,12 +9,14 @@ Mapping convention (basename stem search across all of tests/unit, because
 test layout is cross-directory, e.g. dags/scripts/run_sofascore_scraper.py ->
 tests/unit/scrapers/test_run_sofascore_scraper.py):
 
-    scrapers/<src>/<module>.py -> test_<src>_<module>.py / test_<module>.py
-    dags/dag_<name>.py         -> tests/unit/dags/test_dag_<name>.py
-    dags/utils/<module>.py     -> tests/unit/**/test_<module>*.py
-    dags/scripts/<x>.py        -> tests/unit/**/test_<x>*.py
-    scripts/<x>.py             -> tests/unit/scripts/test_<x>*.py
-    dags/sql/**/<x>.sql[.j2]   -> tests/unit/sql/test_<x>_*.py
+    scrapers/<src>/<module>.py             -> test_<src>_<module>.py / test_<module>.py
+    dags/dag_<name>.py                     -> tests/unit/dags/test_dag_<name>.py
+    dags/utils/<module>.py                 -> tests/unit/**/test_<module>*.py
+    dags/scripts/<x>.py                    -> tests/unit/**/test_<x>*.py
+    scripts/<x>.py                         -> tests/unit/scripts/test_<x>*.py
+    dags/sql/**/<x>.sql[.j2]               -> tests/unit/sql/test_<x>_*.py
+    tests/fixtures/<src>/**                -> tests/unit/**/*<src>*.py
+    deploy/<src>/**/*.{py,sh,patch,sql*}   -> tests/unit/**/*<src>*.py
 
 CLI contract:
     --base REF    explicit diff base (three-dot diff semantics)
@@ -58,6 +60,24 @@ R_SHORT_STEM = "short-stem"
 R_NO_TEST_MAPPING = "no-test-mapping"
 R_UNMAPPED_PATH = "unmapped-path"
 
+KNOWN_SOURCES: tuple[str, ...] = (
+    "clubelo",
+    "espn",
+    "fbref",
+    "fotmob",
+    "sofascore",
+    "transfermarkt",
+    "understat",
+    "whoscored",
+)
+
+
+def _source_prefix(name: str) -> str | None:
+    for src in KNOWN_SOURCES:
+        if name == src or name.startswith(f"{src}_"):
+            return src
+    return None
+
 
 def derive_stem(basename: str) -> str | None:
     """Strip known code suffixes; None when the basename is not code."""
@@ -89,11 +109,12 @@ def classify(path: str) -> tuple[str, str]:
         ("none", "")      documentation/process change; contributes nothing
     """
     parts = _parts(path)
+    norm = "/".join(parts)
     basename = parts[-1] if parts else path
 
     if basename == "conftest.py":
         return "full", R_CONFTEST
-    if path == "pyproject.toml":
+    if norm == "pyproject.toml":
         return "full", R_PYTEST_CONFIG
     if basename.startswith("requirements") and (
         basename.endswith(".txt") or basename.endswith(".in")
@@ -101,7 +122,7 @@ def classify(path: str) -> tuple[str, str]:
         return "full", R_REQUIREMENTS
     if parts and parts[0] == "requirements":
         return "full", R_REQUIREMENTS
-    if path == "scripts/select_tests_by_diff.py":
+    if norm == "scripts/select_tests_by_diff.py":
         return "full", R_TEST_SELECTOR
     if len(parts) > 1 and parts[:2] == [".github", "workflows"]:
         return "full", R_WORKFLOW
@@ -120,6 +141,11 @@ def classify(path: str) -> tuple[str, str]:
         "tests",
     ):
         return "full", R_PACKAGE_INIT
+    if len(parts) >= 3 and parts[0] == "tests" and parts[1] == "fixtures":
+        src = _source_prefix(parts[2])
+        if src is not None:
+            return "map", src
+        return "full", R_FIXTURES
     if "fixtures" in parts:
         return "full", R_FIXTURES
     if parts and parts[0] == "configs":
@@ -134,7 +160,7 @@ def classify(path: str) -> tuple[str, str]:
         and basename.startswith("test_")
         and basename.endswith(".py")
     ):
-        return "test", path
+        return "test", norm
     if parts and parts[0] == "tests":
         return "full", R_TESTS_NON_UNIT
 
@@ -148,8 +174,17 @@ def classify(path: str) -> tuple[str, str]:
 
     if parts and parts[0] in ("docs", ".github"):
         return "none", ""
-    if basename.endswith(".md") or path in ("LICENSE", ".gitignore"):
+    if basename.endswith(".md") or norm in ("LICENSE", ".gitignore"):
         return "none", ""
+
+    if len(parts) >= 3 and parts[0] == "deploy":
+        src = _source_prefix(parts[1])
+        if (
+            src is not None
+            and basename not in ("__init__.py", "conftest.py")
+            and basename.endswith((".py", ".sh", ".patch", ".sql", ".sql.j2"))
+        ):
+            return "map", src
 
     return "full", R_UNMAPPED_PATH
 
@@ -179,8 +214,8 @@ def select_tests(changed: list[str], available: list[str]):
         if kind == "full":
             triggers.append((path, value))
         elif kind == "test":
-            if path in available:
-                selected.add(path)
+            if value in available:
+                selected.add(value)
         elif kind == "map":
             pattern = _match_pattern(value)
             matches = [t for t in available if pattern.search(test_body(t))]
