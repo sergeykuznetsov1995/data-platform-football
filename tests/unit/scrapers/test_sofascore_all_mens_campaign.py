@@ -106,6 +106,87 @@ def test_exact_scope_is_bound_to_one_pinned_ready_tournament_season(tmp_path):
 
 
 @pytest.mark.unit
+def test_exact_scope_lists_the_other_native_seasons_of_its_canonical_season(tmp_path):
+    """#2468: Copa Paraguay (13614) carries 98037 and 95576 under canonical
+    2026.  The exact scope names the other native seasons of ITS canonical
+    season: its committed-state DQ accepts their rows in the shared partition
+    and fails closed on any other season.  A season that owns its canonical
+    season alone lists none."""
+    document = _snapshot()
+    seasons = document["tournaments"][0]["seasons"]
+    seasons.append({
+        **seasons[0], "source_season_id": 95576, "source_name": "League 25/26 B",
+    })
+    seasons.append({
+        **seasons[0], "source_season_id": 90001, "canonical_season": "2425",
+        "start_year": 2024,
+    })
+    unsigned = dict(document)
+    unsigned.pop("snapshot_id")
+    document["snapshot_id"] = hashlib.sha256(json.dumps(
+        unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(document), encoding="utf-8")
+
+    first = load_exact_scope(snapshot, tournament_id=17, source_season_id=76986)
+    second = load_exact_scope(snapshot, tournament_id=17, source_season_id=95576)
+    alone = load_exact_scope(snapshot, tournament_id=17, source_season_id=90001)
+
+    assert first["shared_source_season_ids"] == (95576,)
+    assert second["shared_source_season_ids"] == (76986,)
+    assert alone["shared_source_season_ids"] == ()
+    # The knowledge is advisory, not an identity input: it stays out of the
+    # scope digest, so run ids, evidence records and signed plans keep theirs.
+    for scope in (first, second, alone):
+        identity = {
+            key: value for key, value in scope.items()
+            if key not in ("scope_digest", "shared_source_season_ids")
+        }
+        assert scope["scope_digest"] == _digest(identity)
+    paths = render_scope_overlays(first, tmp_path / "scope")
+    assert paths.registry_path.is_file()
+
+
+@pytest.mark.unit
+def test_exact_scope_keeps_excluded_sibling_and_skips_malformed_sibling_ids(tmp_path):
+    """#2468: a sibling season mapped to the same canonical season stays in
+    ``shared_source_season_ids`` even if its metadata is ``excluded`` (e.g.,
+    ``SS-799/2526`` with 95403 ready and 76139 excluded), while malformed
+    sibling ids are ignored instead of failing the scope."""
+    document = _snapshot()
+    seasons = document["tournaments"][0]["seasons"]
+    seasons.extend([
+        {
+            **seasons[0],
+            "source_season_id": 76139,
+            "metadata_status": "excluded",
+            "team_count": None,
+            "team_count_evidence": {
+                "type": "source_team_ids_unavailable",
+                "endpoint": "/unique-tournament/17/season/76139/teams",
+                "reason": "schema_error",
+            },
+        },
+        {**seasons[0], "source_season_id": 95576, "source_name": "League 25/26 B"},
+        {**seasons[0], "source_season_id": "bad"},
+        {**seasons[0], "source_season_id": True},
+        {**seasons[0], "source_season_id": 0},
+    ])
+    unsigned = dict(document)
+    unsigned.pop("snapshot_id")
+    document["snapshot_id"] = hashlib.sha256(json.dumps(
+        unsigned, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(document), encoding="utf-8")
+
+    scope = load_exact_scope(snapshot, tournament_id=17, source_season_id=76986)
+
+    assert scope["shared_source_season_ids"] == (95576, 76139)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "change, expected",
     [

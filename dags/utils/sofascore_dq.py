@@ -191,6 +191,10 @@ class ActiveRegistryPartition:
     season: str
     source_tournament_id: int
     source_season_id: int
+    # The other native source seasons the registry maps to the same canonical
+    # season (#2468).  Empty for a season that owns its canonical season alone,
+    # which is every registry partition of the daily ingest.
+    shared_source_season_ids: tuple[int, ...] = ()
 
 
 def _coverage_path(path: str | os.PathLike[str] | None = None) -> Path:
@@ -1439,6 +1443,20 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _source_id_number(expected: str | int) -> int:
+    """A source id as the positive integer its text must spell out."""
+
+    if isinstance(expected, bool):
+        raise ValueError("expected source ID must be a positive integer")
+    try:
+        expected_id = int(expected)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("expected source ID must be a positive integer") from exc
+    if expected_id <= 0 or str(expected).strip() != str(expected_id):
+        raise ValueError("expected source ID must be a positive integer")
+    return expected_id
+
+
 def _numeric_source_id_mismatch(column: str, expected: str | int) -> str:
     """Render a type-stable source-ID mismatch predicate.
 
@@ -1450,20 +1468,76 @@ def _numeric_source_id_mismatch(column: str, expected: str | int) -> str:
     mismatch.
     """
 
+    expected_id = _source_id_number(expected)
     if not re.fullmatch(
         r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?", column
     ):
         raise ValueError(f"unsafe source-ID column: {column!r}")
-    if isinstance(expected, bool):
-        raise ValueError("expected source ID must be a positive integer")
-    try:
-        expected_id = int(expected)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("expected source ID must be a positive integer") from exc
-    if expected_id <= 0 or str(expected).strip() != str(expected_id):
-        raise ValueError("expected source ID must be a positive integer")
     numeric = f"TRY_CAST({column} AS double)"
     return f"{numeric} IS NULL OR {numeric} <> CAST({expected_id} AS double)"
+
+
+def _allowed_source_seasons(
+    source_season_id: str | int, shared_source_season_ids: Sequence[str | int] = ()
+) -> tuple[str, ...]:
+    """The scope's own source season and the other native seasons of its
+    canonical season, as positive integers, the scope's own first.
+
+    #2468: one canonical season may be written by several native source
+    seasons (Copa Paraguay 2026 is 98037 and 95576).  A row that names any of
+    them belongs to the partition; a row under any other season is foreign.
+    """
+
+    own = _source_id_number(source_season_id)
+    if not isinstance(shared_source_season_ids, (list, tuple)):
+        raise ValueError("shared source season ids must be a sequence of positive integers")
+    allowed = [own]
+    for item in shared_source_season_ids:
+        number = _source_id_number(item)
+        if number == own:
+            raise ValueError(
+                "shared source season ids must not name the scope's own source season"
+            )
+        if number not in allowed:
+            allowed.append(number)
+    return tuple(str(number) for number in allowed)
+
+
+def _source_id_outside_set(column: str, allowed: Sequence[str]) -> str:
+    """A row's ``column`` names none of ``allowed``.
+
+    One mismatch predicate per allowed id keeps the comparison numeric, so a
+    legacy DOUBLE column never goes through its scientific-notation text.  For
+    a single allowed id this is exactly the plain mismatch predicate.
+    """
+
+    mismatches = [_numeric_source_id_mismatch(column, item) for item in allowed]
+    if len(mismatches) == 1:
+        return mismatches[0]
+    return " AND ".join(f"({mismatch})" for mismatch in mismatches)
+
+
+# Bronze tables that say which native source season wrote each row through
+# ``source_season_id``.  Schedule and events carry a season gate of their own;
+# the capture status has no lineage column.
+SOURCE_SEASON_LINEAGE_TABLES = (
+    "bronze.sofascore_league_table",
+    "bronze.sofascore_rounds",
+    "bronze.sofascore_cup_trees",
+    "bronze.sofascore_participants",
+    "bronze.sofascore_referee_profile",
+    "bronze.sofascore_event_participants",
+    "bronze.sofascore_lineups",
+    "bronze.sofascore_incidents",
+    "bronze.sofascore_player_ratings",
+    "bronze.sofascore_event_player_stats",
+    "bronze.sofascore_match_stats",
+    "bronze.sofascore_event_shotmap",
+    "bronze.sofascore_venue",
+    "bronze.sofascore_player_universe",
+    "bronze.sofascore_player_profile",
+    "bronze.sofascore_player_season_stats",
+)
 
 
 def _required_endpoint_completeness_parts(
@@ -1484,6 +1558,11 @@ def _required_endpoint_completeness_parts(
         "source_tournament_sql": _sql_literal(str(source_tournament_id)),
         "source_season_sql": _sql_literal(str(source_season_id)),
         "schedule_scope": f"s.league = {league_sql} AND s.season = {season_sql}",
+        # #2468: the matches whose schedule row names the scope's own source
+        # season.  The partition may also hold the finished matches of another
+        # native season of the same canonical season; they are that season's
+        # scope to capture, and its manifest that proves them closed.
+        "own_schedule_rows": f"NOT ({_numeric_source_id_mismatch('s.season_id', source_season_id)})",
         "endpoint_values": ", ".join(
             f"({_sql_literal(endpoint)})" for endpoint in required_endpoints
         ),
@@ -1503,27 +1582,54 @@ def build_partition_dq_queries(
     source_season_id: str | int,
     *,
     contract: Mapping[str, Any] | None = None,
+    shared_source_season_ids: Sequence[str | int] = (),
 ) -> list[DQQuery]:
     """Build Trino-ready gates for the production post-normalization callback.
 
     The engine executes each scalar query and compares the first value with the
     declared expectation.  The pure validators above remain the pre-write and
     replay path; these SQL checks protect the committed Iceberg state.
+
+    ``shared_source_season_ids`` (#2468) names the other native source seasons
+    the registry maps to the scope's canonical season.  With it the season
+    gates and the partition-level ``unknown_source_season_rows`` gates accept a
+    row under any of those seasons, while the required-endpoint completeness
+    gate still speaks for the scope's own matches alone.  Without it the
+    allowed set is the scope's own season and the gates read as they always did.
     """
+    allowed_source_seasons = _allowed_source_seasons(
+        source_season_id, shared_source_season_ids
+    )
 
     doc = contract or load_coverage_contract()
+    uncontracted = [
+        table_name for table_name in SOURCE_SEASON_LINEAGE_TABLES
+        if table_name not in doc["tables"]
+    ]
+    if uncontracted:
+        raise SofaScoreContractError(
+            "source-season lineage tables are missing from the contract: "
+            f"{uncontracted}"
+        )
     league_sql = _sql_literal(league)
     season_sql = _sql_literal(str(season))
     source_tournament_sql = _sql_literal(str(source_tournament_id))
     source_season_sql = _sql_literal(str(source_season_id))
-    schedule_season_mismatch = _numeric_source_id_mismatch(
-        "season_id", source_season_id
+    # A row under any season the registry maps to this canonical season belongs
+    # to the partition (#2468); under any other season it is a mismatch.
+    schedule_season_mismatch = _source_id_outside_set("season_id", allowed_source_seasons)
+    event_lineage_season_mismatch = _source_id_outside_set(
+        "source_season_id", allowed_source_seasons
     )
-    event_lineage_season_mismatch = _numeric_source_id_mismatch(
-        "source_season_id", source_season_id
+    event_payload_season_mismatch = _source_id_outside_set(
+        "season_id", allowed_source_seasons
     )
-    event_payload_season_mismatch = _numeric_source_id_mismatch(
-        "season_id", source_season_id
+    # With one allowed season the two halves forced lineage and payload to be
+    # the same season.  With several that no longer follows, so it is stated.
+    event_season_disagreement = (
+        ""
+        if len(allowed_source_seasons) == 1
+        else " OR (TRY_CAST(source_season_id AS double) <> TRY_CAST(season_id AS double))"
     )
     scope = f"league = {league_sql} AND season = {season_sql}"
     ss_scope = f"ss.league = {league_sql} AND ss.season = {season_sql}"
@@ -1650,10 +1756,28 @@ def build_partition_dq_queries(
                 sql=(
                     "SELECT COUNT(*) FROM iceberg.bronze.sofascore_events "
                     f"WHERE {scope} AND (({event_lineage_season_mismatch}) OR "
-                    f"({event_payload_season_mismatch}))"
+                    f"({event_payload_season_mismatch}){event_season_disagreement})"
                 ),
                 expected_value=0,
             ),
+            # #2468: the partition, not the scope.  Every row that states a
+            # source season must name one the registry maps to this canonical
+            # season.  A row with no lineage column filled predates it and is
+            # no evidence of a foreign season: the spine gates above still
+            # refuse a seasonless schedule or event row, as they always did.
+            *[
+                DQQuery(
+                    name=f"unknown_source_season_rows[{table_name}]",
+                    sql=(
+                        f"SELECT COUNT(*) FROM iceberg.{table_name} "
+                        f"WHERE {scope} AND source_season_id IS NOT NULL "
+                        "AND trim(CAST(source_season_id AS varchar)) <> '' "
+                        f"AND ({_source_id_outside_set('source_season_id', allowed_source_seasons)})"
+                    ),
+                    expected_value=0,
+                )
+                for table_name in SOURCE_SEASON_LINEAGE_TABLES
+            ],
             *[
                 DQQuery(
                     name=f"{check_name}_season_mismatches",
@@ -1764,6 +1888,7 @@ def build_partition_dq_queries(
     endpoint_values = completeness["endpoint_values"]
     endpoint_names = completeness["endpoint_names"]
     accepted_states = completeness["accepted_states"]
+    own_schedule_rows = completeness["own_schedule_rows"]
     queries.append(
         DQQuery(
             name="required_endpoint_completeness",
@@ -1773,7 +1898,8 @@ def build_partition_dq_queries(
                 "CAST(s.game_id AS varchar) AS target_id, e.endpoint FROM "
                 "iceberg.bronze.sofascore_schedule s CROSS JOIN "
                 f"required_endpoints e WHERE {schedule_scope} AND "
-                "s.status_type = 'finished'), ranked_manifest AS (SELECT "
+                f"s.status_type = 'finished' AND {own_schedule_rows}), "
+                "ranked_manifest AS (SELECT "
                 "target_id, endpoint, status, ROW_NUMBER() OVER (PARTITION BY "
                 "target_id, endpoint ORDER BY updated_at DESC, attempts DESC) AS rn "
                 "FROM iceberg.ops.sofascore_capture_manifest WHERE "
@@ -1801,7 +1927,8 @@ def _bronze_required_endpoint_completeness_sql(parts: Mapping[str, str]) -> str:
         f"{parts['endpoint_values']}), expected AS (SELECT DISTINCT s.league, "
         "s.season, CAST(s.game_id AS varchar) AS target_id, e.endpoint FROM "
         "iceberg.bronze.sofascore_schedule s CROSS JOIN required_endpoints e "
-        f"WHERE {parts['schedule_scope']} AND s.status_type = 'finished'), "
+        f"WHERE {parts['schedule_scope']} AND s.status_type = 'finished' "
+        f"AND {parts['own_schedule_rows']}), "
         "rejected_matches AS (SELECT DISTINCT r.league, r.season, "
         "json_extract_scalar(r.row_json, '$.match_id') AS match_id FROM "
         "iceberg.bronze.sofascore_rejected_rows r WHERE r.league = "
@@ -1832,6 +1959,7 @@ def build_bronze_partition_dq_queries(
     contract: Mapping[str, Any] | None = None,
     require_complete: bool = True,
     require_player_universe: bool = True,
+    shared_source_season_ids: Sequence[str | int] = (),
 ) -> list[DQQuery]:
     """Build the Bronze-readable committed-state gates for one partition.
 
@@ -1842,7 +1970,8 @@ def build_bronze_partition_dq_queries(
     only when a quarantined match in ``iceberg.bronze.sofascore_rejected_rows``
     proves the rejection.  ``require_complete=False`` omits the completeness
     gate for partial refreshes.  ``require_player_universe=False`` leaves the
-    player-universe gate to the separate players lane.
+    player-universe gate to the separate players lane.  ``shared_source_season_ids``
+    is the allowed set of #2468 and reaches ``build_partition_dq_queries`` unchanged.
     """
 
     parts = _required_endpoint_completeness_parts(
@@ -1859,6 +1988,7 @@ def build_bronze_partition_dq_queries(
         source_tournament_id,
         source_season_id,
         contract=contract,
+        shared_source_season_ids=shared_source_season_ids,
     ):
         lowered = query.sql.lower()
         if "iceberg.silver" in lowered or "iceberg.gold" in lowered:
@@ -1917,7 +2047,11 @@ def run_committed_partition_dq(
     *,
     contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute every committed-state gate for one active registry partition."""
+    """Execute every committed-state gate for one active registry partition.
+
+    The allowed source seasons of #2468 travel inside ``partition``: every
+    caller that has a scope hands its ``shared_source_season_ids`` in it.
+    """
 
     if not isinstance(partition, ActiveRegistryPartition):
         raise TypeError("partition must be ActiveRegistryPartition")
@@ -1927,6 +2061,7 @@ def run_committed_partition_dq(
         partition.source_tournament_id,
         partition.source_season_id,
         contract=contract,
+        shared_source_season_ids=partition.shared_source_season_ids,
     )
     results = []
     violations = []
@@ -1970,6 +2105,7 @@ def run_committed_partition_dq(
         "season": partition.season,
         "source_tournament_id": partition.source_tournament_id,
         "source_season_id": partition.source_season_id,
+        "shared_source_season_ids": list(partition.shared_source_season_ids),
         "checks": len(results),
         "results": results,
     }
@@ -2001,7 +2137,8 @@ def run_bronze_partition_dq(
     partition report carries violations and errors so a caller can aggregate
     a complete picture.  A SQL exception still stops the remaining queries
     because their results could no longer be trusted, while scalar
-    mismatches keep accumulating for the full report.
+    mismatches keep accumulating for the full report.  The allowed source
+    seasons of #2468 travel inside ``partition``.
     """
 
     if not isinstance(partition, ActiveRegistryPartition):
@@ -2014,6 +2151,7 @@ def run_bronze_partition_dq(
         contract=contract,
         require_complete=require_complete,
         require_player_universe=require_player_universe,
+        shared_source_season_ids=partition.shared_source_season_ids,
     )
     results: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
@@ -2058,6 +2196,7 @@ def run_bronze_partition_dq(
         "season": partition.season,
         "source_tournament_id": partition.source_tournament_id,
         "source_season_id": partition.source_season_id,
+        "shared_source_season_ids": list(partition.shared_source_season_ids),
         "status": "failed" if violations or errors else "success",
         "checks": len(queries),
         "results": results,
@@ -2143,13 +2282,40 @@ def _scope_positive_int(scope: Mapping[str, Any], key: str) -> int:
 
 
 def _scope_active_registry_partition(scope: Any) -> ActiveRegistryPartition:
-    """Validate one capture-scope mapping and derive its partition identity."""
+    """Validate one capture-scope mapping and derive its partition identity.
 
+    ``shared_source_season_ids`` is what ``load_exact_scope`` read out of the
+    campaign snapshot: the other native seasons of the scope's canonical
+    season (#2468).  It is absent for a season that owns its canonical season
+    alone and for every scope built before #2468.
+    """
+
+    league = str(_scope_identity_value(scope, "capture_key"))
+    season = str(_scope_identity_value(scope, "canonical_season"))
+    source_tournament_id = _scope_positive_int(scope, "tournament_id")
+    source_season_id = _scope_positive_int(scope, "source_season_id")
+    shared = scope.get("shared_source_season_ids")
+    if shared is None:
+        shared = ()
+    if not isinstance(shared, (list, tuple)):
+        raise SofaScoreContractError(
+            "scope.shared_source_season_ids must be a sequence of positive integers"
+        )
+    shared_ids = []
+    for item in shared:
+        number = _scope_positive_int({"shared": item}, "shared")
+        if number == source_season_id:
+            raise SofaScoreContractError(
+                "scope.shared_source_season_ids must not name the scope's own source season"
+            )
+        if number not in shared_ids:
+            shared_ids.append(number)
     return ActiveRegistryPartition(
-        league=str(_scope_identity_value(scope, "capture_key")),
-        season=str(_scope_identity_value(scope, "canonical_season")),
-        source_tournament_id=_scope_positive_int(scope, "tournament_id"),
-        source_season_id=_scope_positive_int(scope, "source_season_id"),
+        league=league,
+        season=season,
+        source_tournament_id=source_tournament_id,
+        source_season_id=source_season_id,
+        shared_source_season_ids=tuple(shared_ids),
     )
 
 

@@ -9,7 +9,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -112,6 +112,11 @@ def _snapshot_digest(document: Mapping[str, Any]) -> str:
 def _scope_digest(scope: Mapping[str, Any]) -> str:
     unsigned = dict(scope)
     unsigned.pop("scope_digest", None)
+    # #2468: which other native seasons share the scope's canonical season is
+    # knowledge for the committed-state DQ, not an identity input.  A scope
+    # that learns of one keeps its digest, and with it its run id and evidence
+    # records.
+    unsigned.pop("shared_source_season_ids", None)
     return _digest(unsigned)
 
 
@@ -389,7 +394,39 @@ def load_exact_scope(
     if scope["kind"] not in {"league", "cup"}:
         raise CampaignScopeError("tournament kind must be league or cup")
     scope["scope_digest"] = _scope_digest(scope)
+    scope["shared_source_season_ids"] = _shared_source_season_ids(
+        seasons, wanted_season=wanted_season, canonical=canonical
+    )
     return scope
+
+
+def _shared_source_season_ids(
+    seasons: Sequence[Any] | None, *, wanted_season: int, canonical: str
+) -> tuple[int, ...]:
+    """The other native seasons of a tournament under one canonical season.
+
+    #2468: Copa Paraguay 2026 is source season 98037 and 95576, and both write
+    their own rows into the one canonical partition.  The committed-state DQ
+    of a scope reads this list to tell the neighbour's rows from a foreign
+    season, so each scope validates its own rows and every row of the
+    partition must name a season of this list or the scope's own.  Newest
+    first, like the snapshot.  A sibling whose id is not a positive integer
+    can never name a season a row carries and is skipped, so it cannot fail
+    the scope the way a malformed scope season does.
+    """
+
+    shared = set()
+    for sibling in seasons or []:
+        season_id = sibling.get("source_season_id") if isinstance(sibling, Mapping) else None
+        if (
+            isinstance(season_id, int)
+            and not isinstance(season_id, bool)
+            and season_id > 0
+            and season_id != wanted_season
+            and str(sibling.get("canonical_season") or "").strip() == canonical
+        ):
+            shared.add(season_id)
+    return tuple(sorted(shared, reverse=True))
 
 
 PENDING_SEASON_TEAM_COUNT = 1
