@@ -5014,7 +5014,7 @@ class TestFotmobNativeRunner:
         rc = mod.main()
 
         assert rc == 1
-        service.repository.flush.assert_called_once_with()
+        service.repository.flush.assert_called_once_with(respect_min_interval=False)
         assert mod._ACTIVE_NATIVE_SERVICE is None
         assert json.loads(out.read_text())["complete"] is False
 
@@ -5909,3 +5909,40 @@ class TestFotmobDebtQueue:
             ]
         )
         return _run_native_admitted(mod, args, service=service)
+
+    @pytest.mark.unit
+    def test_min_flush_interval_cli_validation_and_mode_wiring(self, monkeypatch, capsys):
+        mod = self._module()
+        parser = mod._argument_parser()
+
+        default_args = parser.parse_args(["--mode", "discover"])
+        assert default_args.min_flush_interval_s == 65.0
+        assert mod._validate_args(parser, default_args) is None
+
+        zero_args = parser.parse_args(["--mode", "discover", "--min-flush-interval-s", "0"])
+        assert zero_args.min_flush_interval_s == 0.0
+        assert mod._validate_args(parser, zero_args) is None
+
+        for bad in ("-1", "nan", "inf"):
+            bad_args = parser.parse_args(["--mode", "discover", "--min-flush-interval-s", bad])
+            with pytest.raises(SystemExit):
+                mod._validate_args(parser, bad_args)
+            assert "--min-flush-interval-s" in capsys.readouterr().err
+
+        captured = []
+
+        class StubRepo:
+            def __init__(self, **kwargs):
+                captured.append(kwargs["min_flush_interval_s"])
+
+            def ensure_schema(self):
+                return None
+
+        monkeypatch.setattr("scrapers.fotmob.repository.FotMobRepository", StubRepo)
+        monkeypatch.setattr("scrapers.fotmob.raw_store.FotMobRawStore.from_env", lambda optional=False: object())
+        monkeypatch.setattr(mod, "_with_shared_rpm_ceiling", lambda limiter, workers: limiter)
+        monkeypatch.setattr("scrapers.fotmob.trino_instrumentation.FotMobIcebergWriter", lambda run_id: object())
+
+        mod._build_native_service(parser.parse_args(["--mode", "daily"]), "run-daily")
+        mod._build_native_service(parser.parse_args(["--mode", "replay"]), "run-replay")
+        assert captured == [65.0, 0.0]

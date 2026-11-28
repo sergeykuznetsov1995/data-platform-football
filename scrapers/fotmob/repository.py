@@ -151,6 +151,9 @@ SUCCESS_STATES = frozenset(
 TERMINAL_OBSERVATION_STATES = frozenset(
     {*SUCCESS_STATES, ManifestStatus.NOT_AVAILABLE.value}
 )
+# The exhaustive scheduler journal, failures included: latest_entity_attempt
+# answers backoff/cooldown decisions from it, not just from publishable states.
+ALL_MANIFEST_STATUSES = frozenset({status.value for status in ManifestStatus})
 
 
 class RepositoryWriter(Protocol):
@@ -1020,7 +1023,25 @@ class FotMobRepository:
         batch_size: int = 1,
         max_buffered_rows: int = 20_000,
         write_guard: Optional[Callable[[], ContextManager[Any]]] = None,
+        min_flush_interval_s: float = 0.0,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        # N1/N2 pacing (#2126): every violation of the <=1 commit/min table
+        # budgets came from one run flushing the same physical table twice
+        # inside a single UTC minute. The cooldown is per physical table, so
+        # disjoint tables still flush immediately.
+        if (
+            isinstance(min_flush_interval_s, bool)
+            or not isinstance(min_flush_interval_s, (int, float))
+            or not math.isfinite(min_flush_interval_s)
+            or min_flush_interval_s < 0
+        ):
+            raise ValueError("min_flush_interval_s must be non-negative")
+        self.min_flush_interval_s = float(min_flush_interval_s)
+        self._clock = clock
+        self._sleep = sleep
+        self._last_table_flush_at: dict[str, float] = {}
         self.writer = writer or IcebergWriter(catalog=catalog)
         # Межпроцессная единственность писателя bronze держится ровно на время
         # физической записи, а не на весь ран: между записями замка нет, поэтому
@@ -1082,6 +1103,11 @@ class FotMobRepository:
         self._match_source_index: Optional[dict[str, dict[str, Any]]] = None
         self._manifest_index: dict[str, dict[str, Any]] = {}
         self._entity_index: dict[tuple[str, str], dict[str, Any]] = {}
+        # The all-status attempt journal is a separate index: match backoff
+        # reads it per match (3.6k queries/day in production), and preloading
+        # the newest attempt per (target_type, entity_id) once makes those
+        # reads free without widening the publishable-state indexes.
+        self._attempt_entity_index: dict[tuple[str, str], dict[str, Any]] = {}
         self._run_manifest_index: dict[str, dict[str, Any]] = {}
         self._run_entity_index: dict[tuple[str, str], dict[str, Any]] = {}
         self._preloaded_run_id: Optional[str] = None
@@ -1183,6 +1209,26 @@ class FotMobRepository:
             delete_filter=delete_filter,
             **({"merge_keys": merge_keys} if merge_keys else {}),
         )
+
+    def _pending_flush_wait_s(self) -> float:
+        """Seconds until every pending physical table may be flushed again.
+
+        Only tables that are both pending NOW and were flushed by this process
+        participate: a table absent from the buffer has nothing to pace, and a
+        table never flushed here has no cooldown to honour yet.
+        """
+
+        if self.min_flush_interval_s <= 0 or not self._pending:
+            return 0.0
+        now = self._clock()
+        wait_s = 0.0
+        for table in {key[0] for key in self._pending}:
+            last = self._last_table_flush_at.get(table)
+            if last is not None:
+                wait_s = max(
+                    wait_s, self.min_flush_interval_s - (now - last)
+                )
+        return max(0.0, wait_s)
 
     def commit(
         self,
@@ -1306,10 +1352,18 @@ class FotMobRepository:
             self._pending_rows += len(rows)
         self._pending_manifest.append(manifest_row)
         self._index_pending(manifest_row)
-        if (
-            len(self._pending_manifest) >= self.batch_size
-            or self._pending_rows >= self.max_buffered_rows
+        if self._pending_rows >= self.max_buffered_rows:
+            # The row-budget barrier cannot be deferred: memory grows with
+            # every buffered target, so flush (sleeping out the cooldown).
+            return self.flush()
+        if len(self._pending_manifest) >= self.batch_size and (
+            self._pending_flush_wait_s() > 0
         ):
+            # Defer the batch-size auto-flush until the per-table cooldown
+            # elapses; the next commit after the interval (or an explicit
+            # flush()) drains the buffer without breaking table pacing.
+            return []
+        if len(self._pending_manifest) >= self.batch_size:
             return self.flush()
         return []
 
@@ -1498,6 +1552,25 @@ class FotMobRepository:
         entity_id = manifest_row.get("entity_id")
         if (
             self._preloaded
+            and parser_version == PARSER_VERSION
+            and status in ALL_MANIFEST_STATUSES
+            and entity_id is not None
+        ):
+            # Failures/interruptions/exclusions are attempts too, and this
+            # block must run before the terminal-state early return below so
+            # flush()/abort() commits stay visible to latest_entity_attempt.
+            key = (str(manifest_row.get("target_type")), str(entity_id))
+            view = {column: manifest_row.get(column) for column in self._READ_COLUMNS}
+            view["run_id"] = manifest_row.get("run_id")
+            previous = self._attempt_entity_index.get(key)
+            if previous is None or (
+                _completed_at_key(view), str(view.get("batch_id") or "")
+            ) >= (
+                _completed_at_key(previous), str(previous.get("batch_id") or "")
+            ):
+                self._attempt_entity_index[key] = view
+        if (
+            self._preloaded
             and parser_version in {PARSER_VERSION, LEGACY_PARSER_VERSION}
             and status in TERMINAL_OBSERVATION_STATES
             and entity_id is not None
@@ -1555,6 +1628,7 @@ class FotMobRepository:
         trino = manager_getter()
         if not trino.table_exists(self.schema, MANIFEST_TABLE):
             self._raw_entity_index = {}
+            self._attempt_entity_index = {}
             self._run_manifest_index = {}
             self._run_entity_index = {}
             self._preloaded_run_id = normalized_run_id
@@ -1674,6 +1748,54 @@ class FotMobRepository:
             self._raw_entity_index[key] = _newer_raw_entity_view(
                 self._raw_entity_index.get(key), view
             )
+        # The newest attempt per entity across ALL statuses backs
+        # latest_entity_attempt; without this preload it cost one manifest
+        # round-trip per match in production (3,649 queries/day).
+        safe_statuses = ", ".join(f"'{status.value}'" for status in ManifestStatus)
+        attempt_rows = trino.execute_query(
+            f"""
+            SELECT {columns}, run_id, target_type, entity_id
+            FROM (
+                SELECT {columns}, run_id, target_type, entity_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY target_type, entity_id
+                           ORDER BY completed_at DESC, batch_id DESC
+                       ) AS rn
+                FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                WHERE parser_version = '{safe_version}'
+                  AND status IN ({safe_statuses})
+                  AND entity_id IS NOT NULL
+            )
+            WHERE rn = 1
+            """
+        )
+        self._attempt_entity_index = {}
+        for row in attempt_rows:
+            if len(row) == width + 3:
+                view = dict(zip(self._READ_COLUMNS, row[:width]))
+                view["run_id"] = row[width]
+                target_type, entity_id = row[width + 1], row[width + 2]
+            elif len(row) == width + 2:
+                # Older test doubles return the pre-attempt-index row shape.
+                view = dict(zip(self._READ_COLUMNS, row[:width]))
+                view["run_id"] = None
+                target_type, entity_id = row[width], row[width + 1]
+            else:
+                continue
+            if (
+                view.get("parser_version") != PARSER_VERSION
+                or view.get("status") not in ALL_MANIFEST_STATUSES
+                or entity_id is None
+            ):
+                continue
+            key = (str(target_type), str(entity_id))
+            previous = self._attempt_entity_index.get(key)
+            if previous is None or (
+                _completed_at_key(view), str(view.get("batch_id") or "")
+            ) >= (
+                _completed_at_key(previous), str(previous.get("batch_id") or "")
+            ):
+                self._attempt_entity_index[key] = view
         self._preloaded = True
         return sum(view.get("status") in SUCCESS_STATES for view in self._manifest_index.values())
 
@@ -2123,7 +2245,7 @@ class FotMobRepository:
             self._rebuild_pending_indexes()
         return paths
 
-    def flush(self) -> list[str]:
+    def flush(self, *, respect_min_interval: bool = True) -> list[str]:
         """Flush buffered targets, retrying a lost Iceberg snapshot race (#1199).
 
         Retrying the whole flush — not one physical write — is what makes the
@@ -2153,6 +2275,14 @@ class FotMobRepository:
             raise RuntimeError("FotMob repository was interrupted; retry abort or start a new attempt")
         if not self._pending and not self._pending_manifest:
             return []
+        # Пауза N1/N2 держится ДО захвата замка писателя: спать, держа общий
+        # bronze-замок, — значит блокировать каждого другого писателя на всё
+        # время охлаждения. Аварийный вызов (respect_min_interval=False)
+        # пропускает ожидание: ран уже падает, задержка его не лечит.
+        if respect_min_interval and not self._interrupted:
+            wait_s = self._pending_flush_wait_s()
+            if wait_s > 0:
+                self._sleep(wait_s)
         paths: list[str] = []
         # Замок берётся на всю петлю ретраев: сверка пачек перед записью должна
         # видеть согласованное хранилище, иначе чужой flush между сверкой и
@@ -2209,19 +2339,26 @@ class FotMobRepository:
         self._overwrite_batches = {}
         for key in list(self._pending):
             buffered_before = len(self._pending.get(key, ()))
-            self._reconcile_pending_table(key)
+            try:
+                self._reconcile_pending_table(key)
+            finally:
+                # Measure N1/N2 cooldown from query completion ("end" in load_meter).
+                self._last_table_flush_at[key[0]] = self._clock()
             if len(self._pending.get(key, ())) < buffered_before:
                 paths.append(self._qualified_table(key[0]))
         for key in list(self._pending):
             table, entity_type, partition_cols = key
             rows = self._pending[key]
-            path = self._write(
-                table,
-                rows,
-                entity_type=entity_type,
-                partition_cols=partition_cols,
-                delete_filter=self._orphan_delete_filter(table),
-            )
+            try:
+                path = self._write(
+                    table,
+                    rows,
+                    entity_type=entity_type,
+                    partition_cols=partition_cols,
+                    delete_filter=self._orphan_delete_filter(table),
+                )
+            finally:
+                self._last_table_flush_at[table] = self._clock()
             if path:
                 paths.append(path)
             # A returned write is an atomic Iceberg commit. Clear it now so a
@@ -2359,12 +2496,26 @@ class FotMobRepository:
                 ) WITH (partitioning = ARRAY['competition_id'])
                 """
             )
-            trino._execute(
-                f"""
-                ALTER TABLE {self.catalog}.{self.schema}.{SCOPE_OBSERVATIONS_TABLE}
-                ADD COLUMN IF NOT EXISTS probe_attempt_count INTEGER
-                """
-            )
+            get_columns = getattr(trino, "get_table_columns", None)
+            # The unconditional ALTER ran on every run while the column has
+            # existed for ages, surfacing as commit_mismatch in the load meter.
+            if (
+                not callable(get_columns)
+                or "probe_attempt_count"
+                not in {
+                    str(column).lower()
+                    for column in get_columns(self.schema, SCOPE_OBSERVATIONS_TABLE)
+                }
+            ):
+                column_cache = getattr(trino, "_column_cache", None)
+                if isinstance(column_cache, dict):
+                    column_cache.pop((self.schema, SCOPE_OBSERVATIONS_TABLE), None)
+                trino._execute(
+                    f"""
+                    ALTER TABLE {self.catalog}.{self.schema}.{SCOPE_OBSERVATIONS_TABLE}
+                    ADD COLUMN IF NOT EXISTS probe_attempt_count INTEGER
+                    """
+                )
             trino._execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS {self.catalog}.{self.schema}.fotmob_heatmap_player_identities (
@@ -2912,6 +3063,22 @@ class FotMobRepository:
             pending_view["run_id"] = newest.get("run_id")
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
+        if self._preloaded and normalized_run_id is None:
+            # The preloaded all-status journal is authoritative: a key absent
+            # from it was never attempted, so no Trino round-trip is needed.
+            indexed = self._attempt_entity_index.get((normalized_type, normalized_id))
+            durable_view = dict(indexed) if indexed is not None else None
+            if pending_view is None:
+                return durable_view
+            if durable_view is None:
+                return pending_view
+            return max(
+                (pending_view, durable_view),
+                key=lambda view: (
+                    _completed_at_key(view),
+                    str(view.get("batch_id") or ""),
+                ),
+            )
         if manager_getter is None:
             return pending_view
         trino = manager_getter()
@@ -3681,7 +3848,7 @@ class MemoryFotMobRepository:
     def abort(self, reason: str) -> list[str]:
         return []
 
-    def flush(self) -> list[str]:
+    def flush(self, *, respect_min_interval: bool = True) -> list[str]:
         return []
 
     def commit(
