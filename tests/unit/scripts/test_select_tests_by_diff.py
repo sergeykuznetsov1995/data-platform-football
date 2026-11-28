@@ -47,11 +47,15 @@ def _load_module():
 mod = _load_module()
 
 AVAILABLE = [
+    'tests/unit/dags/test_dag_espn_current.py',
     'tests/unit/dags/test_dag_ingest_fbref.py',
     'tests/unit/dags/test_transfermarkt_registry_publish.py',
+    'tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
     'tests/unit/scrapers/test_base_scraper.py',
+    'tests/unit/scrapers/test_clubelo_trino_load_meter.py',
     'tests/unit/scrapers/test_fbref_html_parser.py',
     'tests/unit/scrapers/test_run_sofascore_scraper.py',
+    'tests/unit/scrapers/test_transfermarkt_attendance.py',
     'tests/unit/scripts/test_audit_silver_charter.py',
     'tests/unit/sql/test_dim_competition_render.py',
     'tests/unit/sql/test_espn_match_silver.py',
@@ -100,6 +104,34 @@ AVAILABLE = [
         # a changed unit test selects itself
         ('tests/unit/scripts/test_audit_silver_charter.py',
          ['tests/unit/scripts/test_audit_silver_charter.py']),
+        # source-scoped top-level fixtures
+        ('tests/fixtures/transfermarkt/attendance/with_league_table.html',
+         ['tests/unit/dags/test_transfermarkt_registry_publish.py',
+          'tests/unit/scrapers/test_transfermarkt_attendance.py']),
+        ('tests/fixtures/sofascore_season_76986_rounds.json',
+         ['tests/unit/scrapers/test_run_sofascore_scraper.py']),
+        ('tests/fixtures/sofascore_scope_767_69577/x.json',
+         ['tests/unit/scrapers/test_run_sofascore_scraper.py']),
+        # source-scoped deploy code, scripts, and patches
+        ('deploy/espn/dags/dag_espn_current.py',
+         ['tests/unit/dags/test_dag_espn_current.py',
+          'tests/unit/sql/test_espn_match_events_silver.py',
+          'tests/unit/sql/test_espn_match_silver.py']),
+        ('deploy/clubelo/trino_load_meter.py',
+         ['tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
+          'tests/unit/scrapers/test_clubelo_trino_load_meter.py']),
+        ('deploy/clubelo/clubelo_trino_ro.sh',
+         ['tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
+          'tests/unit/scrapers/test_clubelo_trino_load_meter.py']),
+        ('deploy/clubelo/x.patch',
+         ['tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
+          'tests/unit/scrapers/test_clubelo_trino_load_meter.py']),
+        ('deploy/clubelo/x.sql.j2',
+         ['tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
+          'tests/unit/scrapers/test_clubelo_trino_load_meter.py']),
+        # leading ./ path segments are normalized before classify/test lookup
+        ('./tests/unit/scripts/test_audit_silver_charter.py',
+         ['tests/unit/scripts/test_audit_silver_charter.py']),
     ],
 )
 def test_mapping_selects_expected_tests(changed, expected):
@@ -132,12 +164,17 @@ def test_mapping_selects_expected_tests(changed, expected):
         ('tests/unit/configs/__init__.py', 'package-init'),
         ('tests/unit/fixtures/raw_payload.json', 'fixtures'),
         ('tests/unit/dags/fixtures/mini.html', 'fixtures'),
+        ('tests/fixtures/bronze_schemas.json', 'fixtures'),
         ('configs/medallion/leagues.yaml', 'configs'),
         ('configs/transfermarkt/registry_policy.json', 'configs'),
         ('dags/plugins/whoscored_bootstrap_timetable.py', 'dag-plugins'),
         ('tests/integration/test_real_requests.py', 'tests-non-unit'),
         ('tests/integration/scrapers/conftest.py', 'conftest'),
         ('deploy/fotmob/docker-compose.yml', 'unmapped-path'),
+        ('deploy/clubelo/__init__.py', 'unmapped-path'),
+        ('deploy/shared_writer/writer.py', 'unmapped-path'),
+        ('deploy/shared_dependencies/x.py', 'unmapped-path'),
+        ('./scripts/select_tests_by_diff.py', 'test-selector'),
         ('docker/images/airflow/Dockerfile', 'unmapped-path'),
         ('compose.yaml', 'unmapped-path'),
         ('Makefile', 'unmapped-path'),
@@ -185,9 +222,15 @@ def test_code_without_tests_escalates():
     assert payload == [('scrapers/espn/new_module.py', 'no-test-mapping')]
 
 
+def test_source_fixture_without_tests_escalates():
+    verdict, payload = mod.select_tests(['tests/fixtures/understat/a.html'], AVAILABLE)
+    assert verdict == 'full'
+    assert payload == [('tests/fixtures/understat/a.html', 'no-test-mapping')]
+
+
 def test_docs_and_github_contribute_nothing():
     verdict, payload = mod.select_tests(
-        ['README.md', 'docs/design/x.md', '.github/ISSUE_TEMPLATE/task.md'],
+        ['README.md', 'docs/design/x.md', '.github/ISSUE_TEMPLATE/task.md', 'deploy/espn/README.md'],
         AVAILABLE,
     )
     assert verdict == 'list'
@@ -293,6 +336,14 @@ def test_multiple_full_triggers_all_reported_sorted_by_path():
         ('pyproject.toml', 'pytest-config'),
         ('tests/unit/dags/conftest.py', 'conftest'),
     ]
+
+
+def test_full_wins_over_mappable_code_paths():
+    verdict, payload = mod.select_tests(
+        ['scrapers/fbref/html_parser.py', 'pyproject.toml'], AVAILABLE
+    )
+    assert verdict == 'full'
+    assert payload == [('pyproject.toml', 'pytest-config')]
 
 
 # ---------------------------------------------------------------------------

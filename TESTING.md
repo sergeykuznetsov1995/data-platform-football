@@ -37,11 +37,25 @@ env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS \
 
 ## Unit suite и обязательные CI
 
-Между итерациями и перед PR запускай затронутые тесты, детерминированно выбранные
-`scripts/select_tests_by_diff.py` по diff ветки. Вердикт FULL означает полный локальный suite
-по команде ниже; workflows и сам selector всегда вызывают FULL. Обязательный CI `unit-suite`
-использует тот же selector: маленькая изолированная правка получает focused tests, а не полный
-suite. Тест изменённого поведения обязателен и не заменяется одним наличием fixture.
+На общем сервере обязательным локальным runner является `dpf-pytest`: он сериализует
+тяжёлые прогоны `tests/unit` через `flock`-очередь, запускает их с `nice -n 10` и
+`ionice -c3`, отключает автозагрузку плагинов (`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`)
+и блокирует запуск из production-деревьев. Не запускай на хосте несколько локальных
+`tests/unit` в обход `dpf-pytest`. Вне общего сервера (где `dpf-pytest` не установлен)
+используй эквивалентный вызов: `env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p
+no:cacheprovider ...`.
+
+Между итерациями и перед PR запускай локально только затронутые тесты, детерминированно
+выбранные `scripts/select_tests_by_diff.py` по diff ветки (`tests/fixtures/<src>/**` и
+`deploy/<src>/**/*.{py,sh,patch,sql,sql.j2}` также маппятся на тесты `<src>`, тогда
+как общие `tests/fixtures/bronze_schemas.json`, `configs/**`, `deploy/shared_writer/**`
+и `deploy/shared_dependencies/**` дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
+запускай только для high-risk общего кода или проверок host-only пломб WhoScored;
+если переменные боевого окружения хоста мешают тестам, очищай среду через
+`env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root`. Обязательный CI `unit-suite`
+использует тот же selector: маленькая изолированная правка получает focused tests, а не
+полный suite. Тест изменённого поведения обязателен и не заменяется одним наличием fixture.
 
 Ночной workflow `.github/workflows/nightly-unit-suite.yml` прогоняет полный suite на master
 и открывает issue при падении. В следующий рабочий цикл проверь его сбой или пропуск по SHA:
@@ -54,10 +68,10 @@ low-risk правки идут обычным маршрутом. Пропуще
 
 ```bash
 # focused-набор по diff ветки (staged+unstaged; новые файлы: сначала git add -N .)
-mapfile -t targets < <(python3 scripts/select_tests_by_diff.py --worktree --pytest-args) || exit 1
-if ((${#targets[@]})); then
-  env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-    python -m pytest -q "${targets[@]}"
+selector_out="$(python3 scripts/select_tests_by_diff.py --worktree --pytest-args)" || exit 1
+if [[ -n "$selector_out" ]]; then
+  mapfile -t targets <<< "$selector_out"
+  dpf-pytest -q "${targets[@]}"
 else
   echo "затронутых unit-тестов нет"
 fi
@@ -71,9 +85,9 @@ Airflow намеренно отсутствует: unit DAG-тесты испо�
 python3.12 -m venv .venv-test
 .venv-test/bin/python -m pip install -r requirements-ci.txt
 .venv-test/bin/python -m pip check
-env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS \
-  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
-  .venv-test/bin/python -m pytest -q -p no:cacheprovider tests/unit
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root \
+  DPF_TEST_PYTHON=.venv-test/bin/python \
+  dpf-pytest -q tests/unit
 ```
 
 Полный suite содержит проверки предпосылок рабочего хоста. На другом компьютере
