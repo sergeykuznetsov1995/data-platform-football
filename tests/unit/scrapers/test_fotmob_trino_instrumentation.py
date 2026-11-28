@@ -461,7 +461,7 @@ def test_actual_heartbeat_cancels_cursor_and_latches_manager_loss(monkeypatch):
     from scrapers.fotmob import writer_lock as locks
     monkeypatch.delenv("TRINO_PASSWORD", raising=False)
     connection = SimpleNamespace(owns=True)
-    monkeypatch.setattr(locks, "_query", lambda conn, *args: (conn.owns,))
+    monkeypatch.setattr(locks, "_query_owned", lambda conn, *args: (conn.owns,))
     lease = locks.WriterLease(connection, 12, heartbeat_seconds=.01)
     canceled = threading.Event()
     calls = []
