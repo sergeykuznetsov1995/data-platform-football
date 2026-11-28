@@ -30,6 +30,7 @@ import base64
 import hashlib
 import importlib
 import ipaddress
+import json
 import logging
 import os
 import stat
@@ -221,6 +222,65 @@ def _proxy_url_with_credentials(proxy: Optional[dict]) -> Optional[str]:
     if parsed.port is not None:
         netloc += f":{parsed.port}"
     return urlunsplit((parsed.scheme, netloc, "", "", ""))
+
+
+def _diagnostic_hostname(url: Optional[str]) -> Optional[str]:
+    """Hostname only — never a path, query or credential — for diagnostics."""
+
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return None
+    return host.lower()[:253] if host else None
+
+
+def _exit_identity_hash(address: object) -> Optional[str]:
+    """SHA-256 prefix of an exit address; the address itself stays out of logs."""
+
+    try:
+        normalized = ipaddress.ip_address(
+            str(address or "").strip()
+        ).compressed
+    except ValueError:
+        return None
+    return hashlib.sha256(normalized.encode("ascii")).hexdigest()[:16]
+
+
+_EXIT_COUNTRY_READER: Optional[object] = None
+_EXIT_COUNTRY_CACHE: Dict[str, Optional[str]] = {}
+
+
+def _exit_country(address: object) -> Optional[str]:
+    """Best-effort ISO country of the exit from the pinned local GeoLite file.
+
+    Purely diagnostic: a missing reader or database yields ``None`` and never
+    affects the warm-up verdict. The file is opened once per process, and only
+    answered lookups are cached, so an unreadable database is retried rather
+    than remembered as "unknown".
+    """
+
+    global _EXIT_COUNTRY_READER
+
+    key = str(address or "").strip()
+    if not key:
+        return None
+    if key in _EXIT_COUNTRY_CACHE:
+        return _EXIT_COUNTRY_CACHE[key]
+    try:
+        if _EXIT_COUNTRY_READER is None:
+            import maxminddb  # lazy: diagnostic only, never on the verdict path
+
+            _EXIT_COUNTRY_READER = maxminddb.open_database(
+                str(FBREF_CAMOUFOX_GEOIP_DATABASE_PATH)
+            )
+        record = _EXIT_COUNTRY_READER.get(key) or {}
+    except Exception:  # noqa: BLE001 — diagnostics must not break a warm-up
+        return None
+    country = (record.get("country") or {}).get("iso_code") or None
+    _EXIT_COUNTRY_CACHE[key] = country
+    return country
 
 
 class GeoIPTransportError(RuntimeError):
@@ -651,6 +711,15 @@ class CamoufoxFbrefTransport:
         self.cf_challenges_passed = 0
         self.cf_challenges_failed = 0
         self._last_solve_failure: Optional[str] = None
+        # Warm-up verdict diagnostics: one structured line per attempt. The
+        # exit is a hash plus an ISO country, never an address.
+        self._exit_hash: Optional[str] = None
+        self._exit_country: Optional[str] = None
+        self._attempt_index = 0
+        self._attempt_baseline: Optional[tuple] = None
+        self._attempt_websocket_hosts: set = set()
+        self._attempt_document_statuses: list = []
+        self._last_solve_diagnostics: Optional[dict] = None
         # Env-tunables: script blocking + page-count restart
         # (Firefox memory creep on 380+-page backfills). A restart costs a
         # full CF cold-start (~4 MB measured) — keep the limit high.
@@ -752,6 +821,10 @@ class CamoufoxFbrefTransport:
         # Headers are fingerprint facts from one exact browser/proxy session.
         # Never let a restart hand an old session's headers to a fresh cookie.
         self._browser_navigation_headers = {}
+        # A restart is a new lease: no exit of the previous attempt carries
+        # over into the next verdict line.
+        self._exit_hash = None
+        self._exit_country = None
         if self._browser_finalize_error is not None:
             raise RuntimeError(
                 "Camoufox browser finalization previously failed; reuse disabled"
@@ -839,6 +912,7 @@ class CamoufoxFbrefTransport:
             self._unobserved_reserved_bytes += GEOIP_BYTE_RESERVATION_BYTES
             try:
                 geoip = self._geoip_resolver(self._proxy)
+                self._remember_exit(geoip)
             except Exception as exc:
                 # A lookup failure already spent its one paid request. Do not
                 # rotate leases and silently repeat it inside this transport.
@@ -1686,8 +1760,11 @@ class CamoufoxFbrefTransport:
         """
 
         self._latch_unexpected_network("unexpected_websocket_handshake")
+        self._remember_websocket_host(getattr(websocket, "url", None))
         logger.error(
-            "Camoufox unexpected WebSocket handshake aborted the session"
+            "Camoufox unexpected WebSocket handshake aborted the session "
+            "(host=%s)",
+            _diagnostic_hostname(getattr(websocket, "url", None)) or "-",
         )
         try:
             websocket.close(
@@ -1695,6 +1772,133 @@ class CamoufoxFbrefTransport:
             )
         except Exception:  # noqa: BLE001 — the tripwire stays latched
             logger.debug("WebSocket tripwire close failed", exc_info=True)
+
+    def _remember_websocket_host(self, url: Optional[str]) -> None:
+        """Note the hostname of a WebSocket the page asked for (diagnostics)."""
+
+        host = _diagnostic_hostname(url)
+        if host:
+            self._attempt_websocket_hosts.add(host)
+
+    def _snapshot_attempt_baseline(self) -> None:
+        """Start this attempt's own traffic: the next lease's geo-IP lookup
+        included when the snapshot precedes the restart that creates it."""
+
+        self._attempt_baseline = (
+            self._network_requests_started,
+            self._bytes_total,
+            self._blocked_count,
+            self._budget_blocked_count,
+        )
+
+    def _remember_exit(self, geoip: object) -> None:
+        """Keep a hash and the country of this lease's exit for the verdict line."""
+
+        try:
+            self._exit_hash = _exit_identity_hash(geoip)
+            self._exit_country = _exit_country(geoip)
+        except Exception:  # noqa: BLE001 — diagnostics never fail a lease
+            self._exit_hash = None
+            self._exit_country = None
+
+    def _page_diagnostic_facts(self) -> dict:
+        """What the page looked like when an attempt ended: title and hostnames."""
+
+        facts: dict = {"title": None, "host": None, "frame_hosts": []}
+        try:
+            title = self._page.title()
+            facts["title"] = title[:80] if isinstance(title, str) and title else None
+        except Exception:  # noqa: BLE001 — page may be closing
+            pass
+        try:
+            facts["host"] = _diagnostic_hostname(self._page.url)
+        except Exception:  # noqa: BLE001 — page may be closing
+            pass
+        try:
+            hosts = {
+                host
+                for host in (
+                    _diagnostic_hostname(getattr(frame, "url", None))
+                    for frame in self._page.frames
+                )
+                if host
+            }
+            facts["frame_hosts"] = sorted(hosts)[:8]
+        except Exception:  # noqa: BLE001 — frames can detach mid-navigation
+            pass
+        return facts
+
+    def _note_document_status(self, req, response) -> None:
+        """HTTP statuses of this attempt's document responses (diagnostics)."""
+
+        try:
+            if req.resource_type == "document":
+                status = self._response_status(response)
+                if (
+                    isinstance(status, int)
+                    and len(self._attempt_document_statuses) < 6
+                ):
+                    self._attempt_document_statuses.append(status)
+        except Exception:  # noqa: BLE001 — diagnostics never touch accounting
+            pass
+
+    def _log_warmup_verdict(self, verdict: str, *, page_alive: bool = False) -> None:
+        """One structured line per warm-up attempt.
+
+        Carries the facts that the "did not satisfy" wording cannot: whether a
+        challenge shell was seen, the final title and hostnames, the WebSocket
+        hosts the page asked for, and the lease exit as a hash and country.
+        Hostnames and counters only — no address, path, query or challenge
+        token. Page facts are read only for a page that is still answering:
+        after a failed navigation or a killed browser a ``title()`` call could
+        hang on the wedged renderer. Logging failures never change the verdict.
+        """
+
+        try:
+            solve = self._last_solve_diagnostics or {}
+            baseline = self._attempt_baseline
+            payload = {
+                "attempt": self._attempt_index + 1,
+                "verdict": verdict,
+                "exit_hash": self._exit_hash,
+                "exit_country": self._exit_country,
+                "challenge_seen": solve.get("challenge_seen"),
+                "polls": solve.get("polls"),
+                "clicks": solve.get("clicks"),
+                "solve_seconds": solve.get("solve_seconds"),
+                "has_table": solve.get("has_table"),
+                "cf_markers": solve.get("cf_markers"),
+                "document_statuses": list(self._attempt_document_statuses),
+                "websocket_hosts": sorted(self._attempt_websocket_hosts)[:4],
+                "network_policy_failure": self._network_policy_failure,
+                # This attempt's own traffic, then the transport totals.
+                "attempt_requests": (
+                    self._network_requests_started - baseline[0]
+                    if baseline is not None else None
+                ),
+                "attempt_bytes": (
+                    self._bytes_total - baseline[1]
+                    if baseline is not None else None
+                ),
+                "attempt_blocked": (
+                    self._blocked_count - baseline[2]
+                    if baseline is not None else None
+                ),
+                "transport_requests_started": self._network_requests_started,
+                "transport_blocked": self._blocked_count,
+                "transport_budget_blocked": self._budget_blocked_count,
+                "transport_bytes_total": self._bytes_total,
+            }
+            if page_alive:
+                payload.update(self._page_diagnostic_facts())
+            else:
+                payload.update({"title": None, "host": None, "frame_hosts": []})
+            logger.info(
+                "CAMOUFOX_WARMUP_VERDICT:%s",
+                json.dumps(payload, ensure_ascii=True, sort_keys=True),
+            )
+        except Exception:  # noqa: BLE001 — diagnostics stay non-fatal
+            logger.debug("warm-up verdict diagnostic failed", exc_info=True)
 
     def _latch_unexpected_network(self, reason: str) -> None:
         """Permanently charge and reject traffic outside context routing."""
@@ -2014,7 +2218,7 @@ class CamoufoxFbrefTransport:
         headers = self._response_headers(response)
         logger.error(
             "Camoufox response missed route admission "
-            "(status=%s resource=%s navigation=%s "
+            "(status=%s resource=%s navigation=%s host=%s "
             "same_url_inflight=%d same_url_settled=%d "
             "same_guid_inflight=%s same_guid_settled=%s "
             "same_guid_routed_failure=%s same_guid_late_response=%s "
@@ -2025,6 +2229,7 @@ class CamoufoxFbrefTransport:
             self._response_status(response),
             resource_type,
             self._is_navigation_request(req),
+            _diagnostic_hostname(url) or "-",
             len(self._inflight_ids_by_url.get(url or "", ())),
             len(self._settled_failed_ids_by_url.get(url or "", ())),
             bool(
@@ -2075,6 +2280,7 @@ class CamoufoxFbrefTransport:
         if req is None:
             self._latch_unexpected_network("response_without_request")
             return
+        self._note_document_status(req, response)
         reservation_key = self._reservation_key(req)
         if reservation_key is None:
             accounting = self._consume_settled_failed_request(req)
@@ -2105,6 +2311,7 @@ class CamoufoxFbrefTransport:
             except Exception:  # noqa: BLE001 — detached request is not proof
                 websocket_upgrade = False
             if websocket_upgrade:
+                self._remember_websocket_host(self._request_url(req))
                 self._latch_unexpected_network("unrouted_websocket_upgrade")
             else:
                 self._reject_unrouted_request()
@@ -2324,9 +2531,12 @@ class CamoufoxFbrefTransport:
         challenge shell instead of the ~500 KB page).
         """
         self._last_solve_failure = None
+        self._last_solve_diagnostics = None
+        started = time.monotonic()
         deadline = time.time() + self.CF_SOLVE_TIMEOUT_S
         clicks = 0
         polls = 0
+        has_table = False
         # A challenge "attempt" is counted only when a CF shell is actually
         # observed (iframe or interstitial markers) — a plain warm-page nav
         # is NOT an attempt, so passed/attempts stays a real solve rate.
@@ -2334,6 +2544,11 @@ class CamoufoxFbrefTransport:
         while time.time() < deadline:
             time.sleep(self.POLL_INTERVAL_S)
             polls += 1
+            if self._hard_network_failure_latched():
+                # fetch() discards this attempt whatever the DOM shows next:
+                # waiting out the deadline only spends wall time on a session
+                # that is already fatal.
+                break
             if not challenge_seen and self._challenge_shell_present():
                 challenge_seen = True
                 self.cf_challenge_attempts += 1
@@ -2351,10 +2566,22 @@ class CamoufoxFbrefTransport:
                 except Exception:  # noqa: BLE001
                     pass
                 html = self._page.content()
+                if self._hard_network_failure_latched():
+                    # The session turned fatal while the DOM was read. This is
+                    # not a challenge to count, click or wait for.
+                    break
                 # Sanity: never return a challenge shell as success.
                 if not is_cloudflare_blocked(html):
                     if challenge_seen:
                         self.cf_challenges_passed += 1
+                    self._last_solve_diagnostics = {
+                        "challenge_seen": challenge_seen,
+                        "polls": polls,
+                        "clicks": clicks,
+                        "has_table": True,
+                        "solve_seconds": round(time.monotonic() - started, 1),
+                    }
+                    self._log_warmup_verdict("passed", page_alive=True)
                     return html
                 if not challenge_seen:
                     # Shell markers without the iframe still mean a challenge.
@@ -2363,12 +2590,39 @@ class CamoufoxFbrefTransport:
             if polls >= self.CLICK_AFTER_POLLS and clicks < self.CLICK_ATTEMPTS:
                 if self._click_turnstile():
                     clicks += 1
-        if challenge_seen:
+        if self._hard_network_failure_latched():
+            # The latch already names the failure. A session killed by policy
+            # or budget is not a Cloudflare verdict and is not counted as one.
+            pass
+        elif challenge_seen:
             self.cf_challenges_failed += 1
             self._last_solve_failure = 'cloudflare'
         else:
             self._last_solve_failure = 'page_contract'
+        self._last_solve_diagnostics = {
+            "challenge_seen": challenge_seen,
+            "polls": polls,
+            "clicks": clicks,
+            "has_table": has_table,
+            "solve_seconds": round(time.monotonic() - started, 1),
+            "cf_markers": self._page_cf_markers(),
+        }
+        self._log_warmup_verdict(
+            "network_policy"
+            if self._hard_network_failure_latched()
+            else self._last_solve_failure,
+            page_alive=True,
+        )
         return None
+
+    def _page_cf_markers(self) -> list:
+        """Names of the Cloudflare markers in the current DOM (diagnostics)."""
+
+        try:
+            html = (self._page.content() or "").lower()
+        except Exception:  # noqa: BLE001 — page may be closing
+            return []
+        return [marker for marker in _CF_MARKERS if marker in html]
 
     def _lifecycle_action(self, action, label: str) -> bool:
         """Start/restart under the same bounded failure policy as navigation."""
@@ -2451,15 +2705,27 @@ class CamoufoxFbrefTransport:
                 "Camoufox session page limit reached (%d) — restarting to cap "
                 "Firefox memory", self._pages_this_session)
             self._lifecycle_action(self._restart, 'page-limit restart')
+        self._snapshot_attempt_baseline()
 
         for attempt in range(self.MAX_PROXY_ROTATIONS + 1):
+            self._attempt_index = attempt
+            # Every fact in the verdict line belongs to this attempt alone.
+            self._last_solve_diagnostics = None
+            self._attempt_websocket_hosts = set()
+            self._attempt_document_statuses = []
             if self._page is None:
                 if not self._lifecycle_action(self._start, 'start'):
                     if (
                         self._hard_network_failure_latched()
                         or self._geoip_lookup_failed
                     ):
+                        self._log_warmup_verdict(
+                            "network_policy"
+                            if self._hard_network_failure_latched()
+                            else "geoip_lookup_failed"
+                        )
                         break
+                    self._log_warmup_verdict("start_failed")
                     continue
             try:
                 # FBrefFetcher uses Camoufox only for its clearance bootstrap,
@@ -2470,6 +2736,13 @@ class CamoufoxFbrefTransport:
                 logger.warning("Camoufox goto failed (attempt %d): %s",
                                attempt + 1, e)
                 error_type = _navigation_error_type(e)
+                self._log_warmup_verdict(
+                    "network_policy"
+                    if self._hard_network_failure_latched()
+                    else "redirect_blocked"
+                    if self._redirect_blocked or error_type == "redirect_blocked"
+                    else "goto_failed"
+                )
                 if self._hard_network_failure_latched():
                     break
                 if self._redirect_blocked or error_type == "redirect_blocked":
@@ -2479,13 +2752,16 @@ class CamoufoxFbrefTransport:
                 if error_type in {'timeout', 'network'}:
                     self._record_proxy_result(False, error_type)
                 if attempt < self.MAX_PROXY_ROTATIONS:
+                    self._snapshot_attempt_baseline()
                     self._lifecycle_action(self._restart, 'restart')
                 continue
 
             if self._hard_network_failure_latched():
+                self._log_warmup_verdict("network_policy")
                 break
             if self._redirect_blocked:
                 self._last_solve_failure = "redirect_blocked"
+                self._log_warmup_verdict("redirect_blocked")
                 break
 
             # CF challenge counters live in _solve_current_page — only navs
@@ -2498,12 +2774,20 @@ class CamoufoxFbrefTransport:
             except Exception as e:  # noqa: BLE001 — killed browser raises here
                 logger.warning("Camoufox solve failed (attempt %d): %s",
                                attempt + 1, e)
+                self._log_warmup_verdict(
+                    "network_policy"
+                    if self._hard_network_failure_latched()
+                    else "redirect_blocked"
+                    if self._redirect_blocked
+                    else "solve_failed"
+                )
                 if self._redirect_blocked:
                     self._last_solve_failure = "redirect_blocked"
                     break
                 if self._hard_network_failure_latched():
                     break
                 if attempt < self.MAX_PROXY_ROTATIONS:
+                    self._snapshot_attempt_baseline()
                     self._lifecycle_action(self._restart, 'restart')
                 continue
             if self._hard_network_failure_latched():
@@ -2528,6 +2812,7 @@ class CamoufoxFbrefTransport:
             if failure_type == 'cloudflare':
                 self._record_proxy_result(False, failure_type)
             if attempt < self.MAX_PROXY_ROTATIONS:
+                self._snapshot_attempt_baseline()
                 self._lifecycle_action(self._restart, 'restart')
 
         if self._hard_network_failure_latched() and self._cm is not None:
