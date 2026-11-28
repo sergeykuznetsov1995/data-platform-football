@@ -67,6 +67,13 @@ MAINTENANCE_PROCEDURE_RE = re.compile(
     r"\s+EXECUTE\s+(?a:optimize|expire_snapshots|remove_orphan_files)\s*\(",
     re.IGNORECASE | re.DOTALL,
 )
+# Iceberg expire_snapshots and remove_orphan_files clean metadata/files without
+# adding a row to $snapshots, whereas optimize commits a replace snapshot.
+NON_SNAPSHOT_MAINTENANCE_PROCEDURE_RE = re.compile(
+    rf"^\s*ALTER\s+TABLE\s+{_SQL_IDENTIFIER}(?:\s*\.\s*{_SQL_IDENTIFIER}){{0,2}}"
+    r"\s+EXECUTE\s+(?a:expire_snapshots|remove_orphan_files)\s*\(",
+    re.IGNORECASE | re.DOTALL,
+)
 MAINTENANCE_JOBS = ("compaction", "janitor", "morning_report")
 OPERATION_FIELDS = {"commit": "commits", "scan_read": "scan_reads", "scan_write": "scan_writes"}
 
@@ -700,6 +707,7 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
     tables = set(discovered_tables(name for beat in relevant for name in beat.get("discovered_tables", [])))
     counts: Counter[tuple[str, str, str, str]] = Counter()
     procedure_ops: Counter[tuple[str, str]] = Counter()
+    non_snapshot_procedure_commits: Counter[str] = Counter()
     evidence: dict[tuple[str, str, str, str], set[str]] = {}
     unparsed_queries = 0
     unparsed_fotmob = False
@@ -714,14 +722,23 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
         snapshots = [record, *repeat_records.get(query_id, [])]
         operations, user_attr, uncertain = _query_work(snapshots, parsed, tables)
         unparsed_fotmob |= uncertain
+        sql_body = "" if parsed.unparsed else sql[_skip_sql_trivia(sql, 0):]
         maintenance_procedure = (
             user_attr == "platform" and parsed.stmt_type == "alter_write"
             and not parsed.unparsed and not uncertain
-            and MAINTENANCE_PROCEDURE_RE.match(sql[_skip_sql_trivia(sql, 0):]) is not None
+            and MAINTENANCE_PROCEDURE_RE.match(sql_body) is not None
             and all(snapshot["query"] == sql for snapshot in snapshots)
+        )
+        non_snapshot_procedure = (
+            maintenance_procedure
+            and NON_SNAPSHOT_MAINTENANCE_PROCEDURE_RE.match(sql_body) is not None
         )
         if maintenance_procedure:
             procedure_ops.update(operations.keys())
+        if non_snapshot_procedure:
+            for table, op in operations:
+                if op == "commit" and not is_ephemeral_stage(table):
+                    non_snapshot_procedure_commits[table] += 1
         if maintenance_registry is not None and operations and user_attr != SOURCE_USER:
             observed[query_id] = {
                 "user": record.get("user"), "source": record.get("source"), "user_attr": user_attr,
@@ -733,6 +750,8 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
             if maintenance_procedure:
                 # A receipt for this query can corroborate the same operations.
                 observed[query_id]["maintenance_procedure"] = True
+            if non_snapshot_procedure:
+                observed[query_id]["non_snapshot_maintenance"] = True
         for (table, operation), polls in operations.items():
             key = (minute_utc(instant), table, user_attr, operation)
             counts[key] += 1
@@ -771,7 +790,10 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
         peak_evidence[norm] = f"{worst[0]}@{worst[1]}" if worst else None
     checks = []
     for table in sorted({key[1] for key in counts if key[3] == "commit" and not is_ephemeral_stage(key[1])}):
-        sql_commits = sum(value for key, value in counts.items() if key[1] == table and key[3] == "commit")
+        sql_commits = (
+            sum(value for key, value in counts.items() if key[1] == table and key[3] == "commit")
+            - non_snapshot_procedure_commits[table]
+        )
         snapshots = None if snapshot_counts is None else snapshot_counts.get(table)
         if snapshots is not None and (type(snapshots) is not int or snapshots < 0):
             raise ValueError("snapshot counts must be nonnegative integers")
@@ -796,6 +818,7 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
         "unknown_ops_total": sum(row["commits"] + row["scans_total"] for row in unknown_rows),
         "tables": day_rows, "platform_activity": platform_rows, "unknown_activity": unknown_rows,
         "maintenance_procedure_ops": {"platform": [[table, op, count] for (table, op), count in sorted(procedure_ops.items())]},
+        "non_snapshot_maintenance_commits": {"platform": [[table, count] for table, count in sorted(non_snapshot_procedure_commits.items())]},
         "peak_evidence": peak_evidence, "commit_checks": checks,
         "commit_check_complete": all(row["match"] is not None for row in checks),
         "commit_mismatch": any(row["match"] is False for row in checks),
@@ -863,20 +886,47 @@ def _maintenance_procedure_counts(report: Mapping[str, Any], raw: Counter) -> Co
     return counts
 
 
-def _observed_procedure_ids(report: Mapping[str, Any], counts: Counter) -> set[str]:
+def _non_snapshot_maintenance_commits(report: Mapping[str, Any], procedure_counts: Counter) -> Counter[str]:
+    stored = report.get("non_snapshot_maintenance_commits", {"platform": []})
+    if not isinstance(stored, dict) or set(stored) != {"platform"} or not isinstance(stored["platform"], list):
+        raise ValueError("invalid_non_snapshot_maintenance_commits")
+    counts: Counter[str] = Counter()
+    for item in stored["platform"]:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("invalid_non_snapshot_maintenance_commits")
+        table, count = item
+        if (not _valid_operation(table, "commit") or is_ephemeral_stage(table)
+                or type(count) is not int or not 0 < count <= procedure_counts[("platform", table, "commit")]
+                or table in counts):
+            raise ValueError("invalid_non_snapshot_maintenance_commits")
+        counts[table] = count
+    return counts
+
+
+def _observed_procedure_ids(report: Mapping[str, Any], counts: Counter, non_snapshot_counts: Counter[str]) -> set[str]:
     """Cross-check the optional receipt census before combining the two deductions."""
     procedure_ids = set()
     census: Counter = Counter()
+    non_snapshot_census: Counter[str] = Counter()
     for query_id, query in report["maintenance_evidence"]["observed"].items():
         flag = query.get("maintenance_procedure", False)
+        non_snapshot = query.get("non_snapshot_maintenance", False)
+        if type(non_snapshot) is not bool or (non_snapshot and flag is not True):
+            raise ValueError("invalid_non_snapshot_maintenance_observation")
         if flag is False:
             continue
         if flag is not True or query["user_attr"] != "platform" or query.get("stmt_type") != "alter_write":
             raise ValueError("invalid_maintenance_procedure_observation")
         procedure_ids.add(query_id)
         census.update(("platform", table, op) for table, op in query["operations"])
+        if non_snapshot:
+            for table, op in query["operations"]:
+                if op == "commit" and not is_ephemeral_stage(table):
+                    non_snapshot_census[table] += 1
     if census != counts:
         raise ValueError("maintenance_procedure_counts_mismatch")
+    if non_snapshot_census != non_snapshot_counts:
+        raise ValueError("non_snapshot_maintenance_commits_mismatch")
     return procedure_ids
 
 
@@ -894,6 +944,8 @@ def evaluate_day(report: Mapping[str, Any]) -> dict[str, Any]:
                     raw[attr, row["table"], op] += row[field]
         result[f"{attr}_activity"] = rows
         result[f"{attr}_ops_total"] = sum(row["commits"] + row["scans_total"] for row in rows)
+    procedure_counts = _maintenance_procedure_counts(result, raw)
+    non_snapshot_commits = _non_snapshot_maintenance_commits(result, procedure_counts)
     sql_commits: Counter[str] = Counter()
     for row in result["tables"]:
         if row["commits"] and not is_ephemeral_stage(row["table"]):
@@ -907,8 +959,9 @@ def evaluate_day(report: Mapping[str, Any]) -> dict[str, Any]:
         snapshots = checks_by_table.get(table, {}).get("snapshot_commits")
         if snapshots is not None and (type(snapshots) is not int or snapshots < 0):
             raise ValueError("snapshot counts must be nonnegative integers")
-        difference = None if snapshots is None else snapshots - sql_commits[table]
-        checks.append({"table": table, "sql_commits": sql_commits[table], "snapshot_commits": snapshots,
+        expected_commits = sql_commits[table] - non_snapshot_commits[table]
+        difference = None if snapshots is None else snapshots - expected_commits
+        checks.append({"table": table, "sql_commits": expected_commits, "snapshot_commits": snapshots,
                        "difference": difference, "match": None if difference is None else difference == 0})
     result["commit_checks"] = checks
     result["commit_check_complete"] = all(check["match"] is not None for check in checks)
@@ -940,7 +993,6 @@ def evaluate_day(report: Mapping[str, Any]) -> dict[str, Any]:
                     result["peak_evidence"][norm] = None
         verdicts[norm] = {"pass": value <= threshold, "value": value, "threshold": label, "evidence": proof}
     foreign = result["platform_ops_total"] + result["unknown_ops_total"]
-    procedure_counts = _maintenance_procedure_counts(result, raw)
     blocking = raw.copy()
     blocking.subtract(procedure_counts)
     result["maintenance_procedure_ops_total"] = sum(procedure_counts.values())
@@ -953,8 +1005,7 @@ def evaluate_day(report: Mapping[str, Any]) -> dict[str, Any]:
         except ValueError as exc:
             result["maintenance_error"] = str(exc)
         else:
-            if "maintenance_procedure_ops" in result:
-                procedure_ids = _observed_procedure_ids(result, procedure_counts)
+            procedure_ids = _observed_procedure_ids(result, procedure_counts, non_snapshot_commits)
     for query_id, operations in deductions.items():
         if query_id not in procedure_ids:
             blocking.subtract(("platform", table, op) for table, op in operations)

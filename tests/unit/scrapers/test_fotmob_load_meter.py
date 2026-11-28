@@ -499,19 +499,26 @@ def test_unparsed_sql_without_source_name_does_not_block_pass():
     assert report["pass"]
 
 
-@pytest.mark.parametrize("sql", [
-    EXPIRE_SNAPSHOTS,
-    f"ALTER TABLE {MATCHES} EXECUTE optimize()",
-    f"ALTER TABLE {MATCHES} EXECUTE remove_orphan_files(retention_threshold => '3d')",
+@pytest.mark.parametrize(("sql", "expected_snapshots"), [
+    (EXPIRE_SNAPSHOTS, 0),
+    (f"ALTER TABLE {MATCHES} EXECUTE optimize()", 2),
+    (f"ALTER TABLE {MATCHES} EXECUTE remove_orphan_files(retention_threshold => '3d')", 0),
 ])
-def test_n5_deducts_platform_procedure_operations(sql):
+def test_n5_deducts_platform_procedure_operations(sql, expected_snapshots):
     parsed = meter.parse_sql(sql, TABLES)
     assert not parsed.unparsed and parsed.stmt_type == "alter_write"
     records = list(build_day({"queries": {0: [(sql, "airflow")] * 2}}))
     first = next(row for row in records if row["grain"] == "snapshot")
     first.update(io_output_tables=[MATCHES], io_input_tables=[MATCHES])
-    _, report = meter.aggregate_day(records, DAY, snapshot_counts={MATCHES: 2})
+    _, report = meter.aggregate_day(records, DAY, snapshot_counts={MATCHES: expected_snapshots})
     assert report["maintenance_procedure_ops"] == {"platform": [[MATCHES, "commit", 2], [MATCHES, "scan_write", 1]]}
+    assert report["non_snapshot_maintenance_commits"] == (
+        {"platform": []} if expected_snapshots else {"platform": [[MATCHES, 2]]}
+    )
+    assert report["commit_checks"] == [{
+        "table": MATCHES, "sql_commits": expected_snapshots,
+        "snapshot_commits": expected_snapshots, "difference": 0, "match": True,
+    }]
     assert report["maintenance_procedure_ops_total"] == report["platform_ops_total"] == 3
     assert report["blocking_ops_total"] == report["verdicts"]["N5"]["value"] == 0
     assert report["pass"] and report["foreign_load"]
@@ -534,9 +541,10 @@ def test_n5_foreign_writes_without_procedure_deductions(sql, user, attr, ops):
 
 def test_n5_deducts_only_the_platform_procedure_on_a_mixed_day():
     queries = {0: [(EXPIRE_SNAPSHOTS, "airflow"), (EXPIRE_SNAPSHOTS, "other"), (INSERT, "airflow")]}
-    _, report = report_for({"queries": queries}, {MATCHES: 3})
+    _, report = report_for({"queries": queries}, {MATCHES: 2})
     assert (report["platform_ops_total"], report["unknown_ops_total"]) == (2, 1)
     assert report["maintenance_procedure_ops"] == {"platform": [[MATCHES, "commit", 1]]}
+    assert report["non_snapshot_maintenance_commits"] == {"platform": [[MATCHES, 1]]}
     assert report["maintenance_procedure_ops_total"] == 1
     assert report["pass_reasons"] == ["N5"]
     assert report["blocking_ops_total"] == report["verdicts"]["N5"]["value"] == 2
@@ -562,6 +570,7 @@ def test_saved_day_without_procedure_counts_deducts_zero():
     _, report = report_for({"queries": {0: [(EXPIRE_SNAPSHOTS, "airflow")]}}, {MATCHES: 1})
     del report["maintenance_procedure_ops"]
     del report["maintenance_procedure_ops_total"]
+    del report["non_snapshot_maintenance_commits"]
     checked = meter.evaluate_day(report)
     assert checked["maintenance_procedure_ops_total"] == 0
     assert checked["blocking_ops_total"] == checked["platform_ops_total"] == 1
@@ -1152,3 +1161,137 @@ def test_rotation_sweeps_a_root_once_an_hour_in_one_process(tmp_path, monkeypatc
     assert not other.exists()  # the throttle is per root
     meter._rotate(tmp_path / "a", start + meter.ROTATE_INTERVAL)
     assert not late.exists()
+
+
+def test_non_snapshot_maintenance_procedures_reconcile_s7_without_hiding_snapshots():
+    remove_orphans = f"ALTER TABLE {MATCHES} EXECUTE remove_orphan_files(retention_threshold => '3d')"
+    optimize = f"ALTER TABLE {MATCHES} EXECUTE optimize(file_size_threshold => '128MB')"
+    queries = {
+        0: [(INSERT, "src_fotmob")],
+        1: [(optimize, "airflow"), (EXPIRE_SNAPSHOTS, "airflow"), (remove_orphans, "airflow")],
+    }
+    # 1 INSERT + 1 optimize = 2 Iceberg snapshots; expire_snapshots and remove_orphan_files create 0.
+    _, report = report_for({"queries": queries}, {MATCHES: 2})
+    assert report["pass"] and not report["commit_mismatch"]
+    assert report["non_snapshot_maintenance_commits"] == {"platform": [[MATCHES, 2]]}
+    assert report["commit_checks"] == [{
+        "table": MATCHES, "sql_commits": 2, "snapshot_commits": 2, "difference": 0, "match": True,
+    }]
+
+    # A table that ONLY ran expire_snapshots + remove_orphan_files still requires S7 == 0:
+    # 0 snapshots passes; 1 hidden snapshot still fails with commit_mismatch; missing S7 fails commit_check_missing.
+    only_housekeeping = {0: [(EXPIRE_SNAPSHOTS, "airflow"), (remove_orphans, "airflow")]}
+    _, zero_snap = report_for({"queries": only_housekeeping}, {MATCHES: 0})
+    assert zero_snap["pass"] and zero_snap["commit_checks"][0]["sql_commits"] == 0
+    _, unexpected_snap = report_for({"queries": only_housekeeping}, {MATCHES: 1})
+    assert unexpected_snap["pass_reasons"] == ["commit_mismatch"]
+    assert unexpected_snap["commit_checks"][0]["difference"] == 1
+    _, missing_s7 = report_for({"queries": only_housekeeping}, {})
+    assert missing_s7["pass_reasons"] == ["commit_check_missing"]
+
+    # Non-platform (src_fotmob / unknown) expire_snapshots is NEVER exempted from S7.
+    _, src_expire = report_for({"queries": {0: [(EXPIRE_SNAPSHOTS, "src_fotmob")]}}, {MATCHES: 0})
+    assert src_expire["non_snapshot_maintenance_commits"] == {"platform": []}
+    assert src_expire["pass_reasons"] == ["commit_mismatch"]
+
+
+def test_non_snapshot_maintenance_commits_validation_is_fail_closed():
+    optimize = f"ALTER TABLE {MATCHES} EXECUTE optimize()"
+    _, report = report_for({"queries": {0: [(INSERT, "src_fotmob"), (optimize, "airflow")]}}, {MATCHES: 2})
+
+    # Cannot exceed verified maintenance_procedure_ops commits.
+    inflated = json.loads(meter.json_text(report))
+    inflated["non_snapshot_maintenance_commits"] = {"platform": [[MATCHES, 2]]}
+    with pytest.raises(ValueError, match="invalid_non_snapshot_maintenance_commits"):
+        meter.evaluate_day(inflated)
+
+    # Cannot claim non-snapshot commits when maintenance_procedure_ops is absent.
+    orphaned = json.loads(meter.json_text(report))
+    del orphaned["maintenance_procedure_ops"]
+    orphaned["non_snapshot_maintenance_commits"] = {"platform": [[MATCHES, 1]]}
+    with pytest.raises(ValueError, match="invalid_non_snapshot_maintenance_commits"):
+        meter.evaluate_day(orphaned)
+
+    # Invalid types / shapes / duplicate tables / zero counts all fail closed.
+    for bad in (
+        {"unknown": []},
+        {"platform": [[MATCHES, 0]]},
+        {"platform": [[MATCHES, True]]},
+        {"platform": [[MATCHES, 1], [MATCHES, 1]]},
+        {"platform": [[f"{MATCHES}__stg_abcdef", 1]]},
+    ):
+        tampered = json.loads(meter.json_text(report))
+        tampered["non_snapshot_maintenance_commits"] = bad
+        with pytest.raises(ValueError, match="invalid_non_snapshot_maintenance_commits"):
+            meter.evaluate_day(tampered)
+
+    # With maintenance_evidence present, observed non_snapshot_maintenance flags must match counts.
+    registry = {"day_utc": DAY, "receipts": []}
+    records = list(build_day({"queries": {0: [(EXPIRE_SNAPSHOTS, "airflow")]}}))
+    _, with_evidence = meter.aggregate_day(records, DAY, snapshot_counts={MATCHES: 0}, maintenance_registry=registry)
+    assert with_evidence["pass"]
+    # Idempotence of evaluate_day when non_snapshot_maintenance_commits is non-empty.
+    assert meter.evaluate_day(meter.evaluate_day(with_evidence)) == with_evidence
+
+    mismatch = json.loads(meter.json_text(with_evidence))
+    mismatch["non_snapshot_maintenance_commits"] = {"platform": []}
+    with pytest.raises(ValueError, match="non_snapshot_maintenance_commits_mismatch"):
+        meter.evaluate_day(mismatch)
+
+    # Deleting non_snapshot_maintenance_commits must NOT hide a real S7 mismatch.
+    deleted_key = json.loads(meter.json_text(with_evidence))
+    del deleted_key["non_snapshot_maintenance_commits"]
+    deleted_key["commit_checks"][0]["snapshot_commits"] = 1
+    with pytest.raises(ValueError, match="non_snapshot_maintenance_commits_mismatch"):
+        meter.evaluate_day(deleted_key)
+
+    # Deleting BOTH summary fields even with a corroborating receipt must fail closed.
+    qid = next(row["query_id"] for row in records if row["grain"] == "snapshot")
+    receipt_registry = {
+        "day_utc": DAY,
+        "receipts": [maintenance_receipt(
+            query_id=qid,
+            sql_sha256=hashlib.sha256(EXPIRE_SNAPSHOTS.encode("utf-8")).hexdigest(),
+            operations=[[MATCHES, "commit"]],
+        )],
+    }
+    _, with_receipt = meter.aggregate_day(records, DAY, snapshot_counts={MATCHES: 0}, maintenance_registry=receipt_registry)
+    assert with_receipt["pass"]
+    stripped_both = json.loads(meter.json_text(with_receipt))
+    del stripped_both["maintenance_procedure_ops"]
+    del stripped_both["non_snapshot_maintenance_commits"]
+    stripped_both["commit_checks"][0]["snapshot_commits"] = 1
+    with pytest.raises(ValueError, match="maintenance_procedure_counts_mismatch"):
+        meter.evaluate_day(stripped_both)
+
+    # Non-boolean observation flags (0, 1, "true") and non_snapshot without maintenance_procedure fail closed.
+    for bad_flag, proc_flag in ((0, True), (1, True), ("true", True), (True, False)):
+        bad_obs = json.loads(meter.json_text(with_evidence))
+        bad_obs["maintenance_evidence"]["observed"][qid]["maintenance_procedure"] = proc_flag
+        bad_obs["maintenance_evidence"]["observed"][qid]["non_snapshot_maintenance"] = bad_flag
+        with pytest.raises(ValueError, match="invalid_non_snapshot_maintenance_observation"):
+            meter.evaluate_day(bad_obs)
+
+
+def test_unterminated_leading_comment_does_not_crash_aggregate_day():
+    records = list(build_day({"queries": {0: [("/* unterminated comment", "other")]}}))
+    _, report = meter.aggregate_day(records, DAY, snapshot_counts={})
+    assert report["unparsed_queries"] == 1
+    assert report["pass"]
+
+
+def test_cli_aggregate_still_queries_s7_for_housekeeping_only_table(tmp_path, monkeypatch, capsys):
+    write_raw(tmp_path / "raw", build_day({"queries": {0: [(EXPIRE_SNAPSHOTS, "airflow")]}}))
+    queried_tables = []
+
+    def fake_poll(root, *, snapshot_day=None, snapshot_tables=(), **_kwargs):
+        queried_tables.extend(snapshot_tables)
+        return {"day_utc": snapshot_day, "checked_at": "2026-11-02T00:05:00Z", "counts": {MATCHES: 0}, "errors": {}}
+
+    monkeypatch.setattr(meter, "poll", fake_poll)
+    assert meter.main(["aggregate", "--root", str(tmp_path), "--day", DAY]) == 0
+    assert queried_tables == [MATCHES]
+    assert meter.main(["verdict", "--root", str(tmp_path), "--day", DAY]) == 0
+    capsys.readouterr()
+    assert meter.main(["line", "--root", str(tmp_path), "--day", DAY]) == 0
+    assert "verdict=PASS" in capsys.readouterr().out
