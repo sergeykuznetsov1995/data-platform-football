@@ -16687,6 +16687,101 @@ def test_schedule_recovery_seeds_europa_league_qualifiers(tmp_path):
     assert control.frontier["fbref:competition:86"]["state"] == "queued"
 
 
+class _TargetedReconcileControl(FakeControl):
+    """FakeControl whose reconciler records the rows it was narrowed to."""
+
+    def __init__(self, raw_store=None):
+        super().__init__(raw_store)
+        self.scope_reconciles = []
+
+    def reconcile_frontier_scope(self, *, source="fbref", target_ids=None):
+        assert source == "fbref"
+        self.scope_reconciles.append(
+            None if target_ids is None else list(target_ids)
+        )
+        return super().reconcile_frontier_scope(source=source)
+
+
+def test_schedule_recovery_reconciles_only_the_targets_it_wrote(tmp_path):
+    """#1958: a repaired row narrows the sweep instead of repeating it."""
+    pipeline, control, row, record, _ = _schedule_recovery_fixture(
+        tmp_path, control_cls=_TargetedReconcileControl)
+
+    # Saved raw seeds the schedule link.
+    pipeline.recover_schedule_discovery(limit=1)
+    # A never-fetched edition queues its own registry URL.
+    row.update(logical_refresh_id=None, root_state=None)
+    control.frontier.clear()
+    result = pipeline.recover_schedule_discovery(limit=1)
+
+    assert result["results"][0]["reason"] == "season_queued"
+    assert control.scope_reconciles == [
+        ["fbref:schedule:9:2024-2025"], [record.target_id],
+    ]
+
+
+def test_schedule_recovery_preflight_reconciles_only_upserted_quarantine(tmp_path):
+    """#1958: the preflight sweep covers upserted rows only, or does not run."""
+    pipeline, control, row, record, _ = _schedule_recovery_fixture(
+        tmp_path, control_cls=_TargetedReconcileControl)
+    control.list_schedule_recovery_seasons = lambda **kw: []
+    eligible = {
+        "target_id": "fbref:season_stats:9:2024-2025:standard",
+        "page_kind": "season_stats",
+        "canonical_url": "https://fbref.com/en/comps/9/2024-2025/standard/Stats",
+        "source_ids": dict(record.source_ids), "priority": 5,
+        "state": "quarantined", "last_error_class": "ScopeQuarantined",
+        "last_error_message": "noncurrent_season", "historical_eligible": True,
+    }
+    # A parser verdict is not ours to reopen: the preflight never upserts it.
+    parser_verdict = dict(
+        eligible, target_id="fbref:season_stats:9:2024-2025:shooting",
+        canonical_url="https://fbref.com/en/comps/9/2024-2025/shooting/Stats",
+        last_error_class="ParserError", historical_eligible=False,
+    )
+    control.frontier[eligible["target_id"]] = dict(eligible)
+    control.frontier[parser_verdict["target_id"]] = dict(parser_verdict)
+    control.list_schedule_recovery_quarantine = lambda **kw: [eligible, parser_verdict]
+
+    result = pipeline.recover_all_schedule_discovery()
+
+    assert control.scope_reconciles == [[eligible["target_id"]]]
+    assert [item["error_class"] for item in result["quarantines"]] == [None, "ParserError"]
+    # Nothing upserted is nothing to reconcile, not a full-frontier sweep.
+    control.scope_reconciles.clear()
+    control.list_schedule_recovery_quarantine = lambda **kw: [parser_verdict]
+    pipeline.recover_all_schedule_discovery()
+    assert control.scope_reconciles == []
+
+
+def test_scope_reconcile_keeps_legacy_control_without_target_ids(tmp_path):
+    """#1958: a callee predating the keyword still gets its full-frontier call."""
+    raw = _raw_store(tmp_path)
+    control = FakeControl(raw)
+    pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
+    calls = []
+
+    def reconcile_frontier_scope(*, source="fbref"):
+        calls.append(source)
+        return {"reopened": 0}
+
+    control.reconcile_frontier_scope = reconcile_frontier_scope
+
+    assert pipeline._reconcile_frontier_scope(target_ids=["a", "b"]) == {"reopened": 0}
+    assert calls == ["fbref"]
+    control.reconcile_frontier_scope = lambda **kwargs: calls.append(kwargs)
+    assert pipeline._reconcile_frontier_scope(target_ids=["a"]) is None
+    assert pipeline._reconcile_frontier_scope() is None
+    assert calls[-2:] == [
+        {"source": "fbref", "target_ids": ["a"]}, {"source": "fbref"},
+    ]
+    # A deferred wave still defers: its closing full sweep covers the targets.
+    with pipeline._deferred_scope_reconcile():
+        assert pipeline._reconcile_frontier_scope(target_ids=["a"]) is None
+        assert len(calls) == 3
+    assert calls[-1] == {"source": "fbref"}
+
+
 @pytest.mark.parametrize(("verdict", "counter"), [
     ("scheduled", "incomplete_match_settled"),
     ("superseded", "incomplete_match_settled"),

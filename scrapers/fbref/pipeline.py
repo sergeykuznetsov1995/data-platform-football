@@ -9,6 +9,7 @@ every parsing and replay method consumes an immutable raw manifest.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -361,6 +362,28 @@ def _out_of_scope_seed_reason(link: DiscoveredPageLink) -> Optional[str]:
     ):
         return "squad_subkind"
     return None
+
+
+def _accepts_keyword_argument(func: Callable, name: str) -> bool:
+    """Report whether ``func`` can be called with ``name=...``.
+
+    A callee that predates the keyword keeps its old call instead of failing
+    on a TypeError (#1958).
+    """
+
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    if parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(
+        item.kind is inspect.Parameter.VAR_KEYWORD
+        for item in parameters.values()
+    )
 
 
 def _bounded_int(
@@ -5195,16 +5218,26 @@ class FBrefPipeline:
             self._reconcile_frontier_scope()
         return len(seeded_targets), len(skipped_targets)
 
-    def _reconcile_frontier_scope(self) -> Optional[Mapping[str, int]]:
+    def _reconcile_frontier_scope(
+        self, *, target_ids: Optional[Sequence[object]] = None
+    ) -> Optional[Mapping[str, int]]:
         if self._scope_reconcile_deferred:
+            # The wave's closing full sweep covers these targets too.
             self._scope_reconcile_pending = True
             return None
         reconcile_scope = getattr(
             self.control, "reconcile_frontier_scope", None
         )
-        if reconcile_scope is not None:
-            return reconcile_scope(source="fbref")
-        return None
+        if reconcile_scope is None:
+            return None
+        kwargs: dict[str, object] = {"source": "fbref"}
+        if target_ids is not None and _accepts_keyword_argument(
+            reconcile_scope, "target_ids"
+        ):
+            # Only the rows this caller just wrote; a full-frontier sweep per
+            # repaired page is what timed prepare_history_campaign out.
+            kwargs["target_ids"] = target_ids
+        return reconcile_scope(**kwargs)
 
     @contextmanager
     def _deferred_scope_reconcile(self):
