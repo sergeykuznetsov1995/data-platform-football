@@ -189,7 +189,7 @@ class TestFBrefBoundedModes:
 
 @pytest.mark.integration
 @pytest.mark.parametrize("hour,batches,budget", [
-    (0, 9, 10800), (6, 20, 16200), (12, 9, 10800), (18, 9, 10800),
+    (0, 9, 10800), (6, 9, 10800), (12, 20, 16200), (18, 9, 10800),
 ])
 def test_real_airflow_native_window_templates(fbref_dags, hour, batches, budget):
     from datetime import datetime, timedelta, timezone

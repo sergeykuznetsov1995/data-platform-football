@@ -275,8 +275,8 @@ def _render_live_profile(loaded_dag, *, interval_end=None, conf=None, params=Non
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour,batches,budget", [(0, 9, 10800), (6, 20, 16200),
-                                                (12, 9, 10800), (18, 9, 10800)])
+@pytest.mark.parametrize("hour,batches,budget", [(0, 9, 10800), (6, 9, 10800),
+                                                (12, 20, 16200), (18, 9, 10800)])
 def test_native_render_selects_interval_end_profile(loaded_dag, hour, batches, budget):
     from datetime import datetime, timezone
 
@@ -290,10 +290,11 @@ def test_native_render_selects_interval_end_profile(loaded_dag, hour, batches, b
 
 @pytest.mark.unit
 @pytest.mark.parametrize("end,batches,budget", [
-    ("2026-10-01T08:00:00+02:00", 20, 16200),
-    ("2026-10-01T06:00:00+02:00", 9, 10800),
+    ("2026-10-01T14:00:00+02:00", 20, 16200),
+    ("2026-10-01T12:00:00+02:00", 9, 10800),
     ("2026-09-30T20:00:00-04:00", 9, 10800),
-    ("2026-10-01T06:00:00", 20, 16200),
+    ("2026-10-01T12:00:00", 20, 16200),
+    ("2026-10-01T06:00:00", 9, 10800),
 ])
 def test_native_render_normalizes_interval_to_utc(loaded_dag, end, batches, budget):
     from datetime import datetime
