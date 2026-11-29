@@ -311,7 +311,7 @@ def test_refresh_incremental_move_delete_and_checkpoint(db, monkeypatch):
     assert db.db.execute("SELECT count(*) FROM fotmob_c1_inputs WHERE kind='day' AND complete").fetchone() == (8,)
 
 
-@pytest.mark.parametrize("failure", ["stage", "merge", "snapshot"])
+@pytest.mark.parametrize("failure", ["stage", "merge", "checkpoint"])
 def test_failed_refresh_cannot_publish_partial_generation(db, monkeypatch, failure):
     setup_scope(db)
     manifest(db, "cal")
@@ -319,22 +319,24 @@ def test_failed_refresh_cannot_publish_partial_generation(db, monkeypatch, failu
     harness = SnapshotHarness(db, monkeypatch)
     harness.capture()
     c1.refresh(db, first_day="2026-10-20", last_day="2026-10-27")
-    before = db.db.execute("SELECT * FROM fotmob_c1_inputs ORDER BY ALL").fetchall()
+    expected = db.db.execute("SELECT * FROM fotmob_c1_inputs ORDER BY ALL").fetchall()
     manifest(db, "gone", status="not_available", when="2026-10-23 12:00:00")
     harness.capture()
     execute = db.execute_query
     def fail(sql):
+        nonlocal expected
         if failure == "stage" and sql.startswith("INSERT INTO iceberg.bronze.fotmob_c1_inputs__stg_"):
             raise RuntimeError("injected stage failure")
         if failure == "merge" and sql.startswith("MERGE"):
             raise RuntimeError("injected merge failure")
-        if failure == "snapshot" and sql.startswith("INSERT INTO iceberg.bronze.fotmob_c1_inputs__stg_"):
-            harness.version += 1
+        if failure == "checkpoint" and sql.startswith("INSERT INTO iceberg.bronze.fotmob_c1_inputs__stg_"):
+            db.db.execute("UPDATE fotmob_c1_inputs SET generation='concurrent' WHERE kind='checkpoint'")
+            expected = db.db.execute("SELECT * FROM fotmob_c1_inputs ORDER BY ALL").fetchall()
         return execute(sql)
     db.execute_query = fail
     with pytest.raises(RuntimeError):
         c1.refresh(db)
-    assert db.db.execute("SELECT * FROM fotmob_c1_inputs ORDER BY ALL").fetchall() == before
+    assert db.db.execute("SELECT * FROM fotmob_c1_inputs ORDER BY ALL").fetchall() == expected
 
 
 def test_new_day_reads_only_new_window(db, monkeypatch):

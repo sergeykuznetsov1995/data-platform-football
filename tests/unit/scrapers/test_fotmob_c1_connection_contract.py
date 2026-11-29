@@ -160,7 +160,11 @@ def test_run_refresh_rejects_conf_before_construction_or_lock(monkeypatch, conf)
 
 
 @pytest.mark.unit
-def test_run_refresh_retries_snapshot_invalidation(monkeypatch):
+@pytest.mark.parametrize("message", [
+    "C1 source snapshots changed during refresh",
+    "C1 checkpoint changed during refresh",
+])
+def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
     from types import SimpleNamespace
 
     monkeypatch.delenv("TRINO_SRC_FOTMOB_PASSWORD", raising=False)
@@ -180,7 +184,7 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch):
         calls.append(None)
         staging.append(id(stage_manager))
         if len(calls) < c1.C1_REFRESH_ATTEMPTS:
-            raise RuntimeError("C1 source snapshots changed during refresh")
+            raise RuntimeError(message)
         return {"generation": "g", "seasons": 0, "rows": 1}
 
     monkeypatch.setattr(c1, "refresh", refresh)
@@ -189,6 +193,20 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch):
     assert len(calls) == c1.C1_REFRESH_ATTEMPTS
     # Every attempt stages candidates on the same never-leased manager.
     assert len(set(staging)) == 1 and staging[0] is not None
+
+    # The retry budget stays bounded: the last transient failure propagates.
+    exhausted = RuntimeError(message)
+    calls.clear()
+
+    def refresh_exhausted(manager, *, writer_lock, stage_manager=None):
+        calls.append(None)
+        raise exhausted
+
+    monkeypatch.setattr(c1, "refresh", refresh_exhausted)
+    with pytest.raises(RuntimeError) as caught:
+        c1.run_refresh(dag_run=SimpleNamespace(conf={}))
+    assert caught.value is exhausted
+    assert len(calls) == c1.C1_REFRESH_ATTEMPTS
 
     fatal = RuntimeError("C1 requires an approved bootstrap")
     calls.clear()

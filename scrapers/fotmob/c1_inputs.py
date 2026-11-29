@@ -38,6 +38,7 @@ C1_WAVE_WAIT_SECONDS = 600.0
 C1_WAVE_POLL_SECONDS = 60.0
 C1_WAVE_PROBE_ATTEMPTS = 3
 C1_REFRESH_ATTEMPTS = 3
+C1_METADATA_PIN_ATTEMPTS = 5
 _sleep = time.sleep
 COLUMNS = (
     "deadline_day", "competition_id", "source_season_key", "match_id", "kind",
@@ -871,15 +872,42 @@ def _write_lease(manager, writer_lock):
             manager.set_write_authority(None)
 
 
-def _require_pinned(manager, expected):
-    """Reject work computed from snapshots that a source has since replaced.
+def _read_controls(manager):
+    return list(manager.execute_query(
+        f"SELECT competition_id, source_season_key, match_id, kind, generation, complete, "
+        f"checkpoint_json FROM {TABLE} WHERE deadline_day=DATE '{CONTROL_DAY}' "
+        "AND kind IN ('checkpoint','checkpoint_part')"
+    ))
 
-    Metadata is read outside time travel, so a mixed inventory must never be
-    published. Checking before the candidate reads and before the lease avoids
-    doing, or holding under the wave, work that is already doomed.
+
+def _require_checkpoint_unchanged(manager, expected_controls):
+    """Reject a publication that would overwrite or roll back another C1 run."""
+    current = _read_controls(manager)
+    if (Counter(tuple(row) for row in current)
+            != Counter(tuple(row) for row in expected_controls)):
+        raise RuntimeError("C1 checkpoint changed during refresh")
+
+
+def _pin_file_inventories(manager, *, bootstrap):
+    """Pin MATCHES/PAYLOADS around the live ``$files`` inventory reads.
+
+    Trino Iceberg ``$files`` reads the live snapshot, whereas every later C1
+    read (scope, seasons, manifest delta, closure, candidates, inputs) uses
+    ``FOR VERSION AS OF`` on the returned pins. Only a MATCHES/PAYLOADS commit
+    inside this short bracket can mix the inventory: MANIFEST, SCOPE and SEASONS
+    are read through time travel only, and a commit after the bracket is the
+    next refresh's delta. A busy wave lane is retried before any closure work
+    runs. Bootstrap already holds the writer lease: one bracket.
     """
-    if snapshots(manager) != expected:
-        raise RuntimeError("C1 source snapshots changed during refresh")
+    attempts = 1 if bootstrap else C1_METADATA_PIN_ATTEMPTS
+    for _ in range(attempts):
+        before = snapshots(manager)
+        files = {table: partition_fingerprints(manager, table)
+                 for table in (MATCHES, PAYLOADS)}
+        after = snapshots(manager)
+        if all(after[table] == before[table] for table in (MATCHES, PAYLOADS)):
+            return before, files
+    raise RuntimeError("C1 source snapshots changed during refresh")
 
 
 def refresh(
@@ -909,11 +937,7 @@ def refresh(
         if first_day <= CONTROL_DAY or last_day < first_day:
             raise ValueError("invalid C1 bootstrap range")
         manager.execute_query(f"CREATE TABLE IF NOT EXISTS {TABLE} {DDL}")
-    controls = manager.execute_query(
-        f"SELECT competition_id, source_season_key, match_id, kind, generation, complete, "
-        f"checkpoint_json FROM {TABLE} WHERE deadline_day=DATE '{CONTROL_DAY}' "
-        "AND kind IN ('checkpoint','checkpoint_part')"
-    )
+    controls = _read_controls(manager)
     previous = None if bootstrap else _read_checkpoint(controls)
     if previous is not None and (
         previous.get("contract_version") != CONTRACT_VERSION
@@ -924,13 +948,12 @@ def refresh(
         first_day = date.fromisoformat(previous["first_day"])
         last_day = max(date.fromisoformat(previous["last_day"]),
                        datetime.now(timezone.utc).date() - timedelta(days=1))
-    before = snapshots(manager)
+    # Keep the $files bracket free of the slower time-traveled reads below.
+    before, files = _pin_file_inventories(manager, bootstrap=bootstrap)
     semantic = {
         "scope": scope_decisions(manager, before),
         "seasons": seasons_latest(manager, before),
     }
-    files = {table: partition_fingerprints(manager, table)
-             for table in (MATCHES, PAYLOADS)}
     all_pairs = set(files[MATCHES])
     # A legacy checkpoint gets one full pass while retaining its evidence for
     # deletions and shared-ID closure. The same MERGE upgrades its detector.
@@ -1022,8 +1045,6 @@ def refresh(
     # Cache future eligible matches too. A new deadline day only needs its
     # completeness marker; its inputs were populated on the last source commit.
     if affected:
-        if not bootstrap:
-            _require_pinned(manager, before)
         candidates_stage = PREFIX + "fotmob_c1_candidates__stg_" + uuid4().hex
         staging.execute_query(
             f"CREATE TABLE {candidates_stage} AS "
@@ -1066,8 +1087,9 @@ def refresh(
         if key not in replacements:
             replacements[key] = (*key, *([None] * 7), generation, False, None)
     stage = PREFIX + "fotmob_c1_inputs__stg_" + uuid4().hex
+    # Another C1 run already published: fail now instead of waiting for the lease.
     if not bootstrap:
-        _require_pinned(manager, before)
+        _require_checkpoint_unchanged(manager, controls)
     with _write_lease(manager, writer_lock):
         publisher = manager if bootstrap else _HoldDeadlineManager(manager)
         created = published = False
@@ -1075,9 +1097,9 @@ def refresh(
             publisher.execute_query(f"CREATE TABLE {stage} {DDL}")
             created = True
             _stage_rows(publisher, stage, replacements.values())
-            # Metadata was read outside time travel; reject a mixed file inventory.
-            # Source commits during a lost lease can never advance our checkpoint.
-            _require_pinned(publisher, before)
+            # A concurrent C1 publication (a lost lease) must never be
+            # overwritten or rolled back by this MERGE.
+            _require_checkpoint_unchanged(publisher, controls)
             publisher.execute_query(merge_sql(stage))
             published = True
         finally:
@@ -1117,10 +1139,11 @@ def run_refresh(**context):
     # Candidate staging is private to the run and never leases. A refresh
     # manager refuses lease-free mutations after its first publication.
     staging = build_manager()
-    # Saturated wave lanes can invalidate the pinned source snapshots while
-    # this refresh politely waits for the publication lease; the failed attempt
-    # publishes nothing, so retry from freshly pinned snapshots instead of
-    # burning the whole slot. The task deadline still bounds the loop.
+    # A saturated wave lane can keep moving MATCHES/PAYLOADS metadata through
+    # every pin bracket, and a concurrent C1 run can publish under a lost
+    # lease; the failed attempt publishes nothing, so retry from freshly pinned
+    # snapshots instead of burning the whole slot. The task deadline still
+    # bounds the loop.
     attempts = C1_REFRESH_ATTEMPTS
     while True:
         attempts -= 1
@@ -1129,5 +1152,8 @@ def run_refresh(**context):
                 manager, writer_lock=build_writer_lock(), stage_manager=staging,
             )
         except RuntimeError as error:
-            if attempts <= 0 or "snapshots changed" not in str(error):
+            message = str(error)
+            if attempts <= 0 or not (
+                "snapshots changed" in message or "checkpoint changed" in message
+            ):
                 raise

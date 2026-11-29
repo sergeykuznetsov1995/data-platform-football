@@ -813,9 +813,9 @@ def test_refresh_locks_only_shared_writes_and_unbinds_released_lease(monkeypatch
     )
     publication = [event for event in events if event[0] == "publication"]
     assert publication and all(event[1] and event[2] for event in publication)
-    # Bootstrap pins and republishes under its single lease.
+    # One $files bracket: outside the lease for a refresh, under bootstrap's.
     assert [event[1] for event in events if event[0] == "snapshots"] == (
-        [True, True] if bootstrap else [False, False, False, True]
+        [True, True] if bootstrap else [False, False]
     )
     if bootstrap:
         assert any(
@@ -823,53 +823,193 @@ def test_refresh_locks_only_shared_writes_and_unbinds_released_lease(monkeypatch
         )
 
 
-def test_refresh_fails_fast_when_a_source_commit_precedes_candidate_reads(monkeypatch):
+def test_refresh_publishes_pinned_snapshot_when_wave_commits_after_files_pin(monkeypatch):
     pair = ("10", "2026/27")
     manager = ClosureManager([pair], changed={pair})
     setup_refresh(monkeypatch, manager)
-    controls = list(manager.controls)
-    current, moved = dict(manager.current), {**manager.current, c1.MANIFEST: 555}
+    pinned, inventory = dict(manager.current), {t: dict(v) for t, v in manager.files.items()}
+    state = SimpleNamespace(committed=False)
     pins = []
+    execute_query = manager.execute_query
+
+    def wave_commits_after_the_pin(sql):
+        result = execute_query(sql)
+        if sql.startswith(FORWARD) and not state.committed:
+            # Closure, candidate reads and the publication lease all run after
+            # the wave committed to every source.
+            state.committed = True
+            manager.current.update({c1.MANIFEST: 555, c1.MATCHES: 556, c1.PAYLOADS: 557})
+            manager.files[c1.MATCHES] = {pair: "wave"}
+        return result
 
     def snapshots(_):
         pins.append(None)
-        return dict(current if len(pins) == 1 else moved)
+        return dict(manager.current)
 
     monkeypatch.setattr(c1, "snapshots", snapshots)
+    manager.execute_query = wave_commits_after_the_pin
+    result = c1.refresh(manager)
 
-    # The wave committed while the closure was read: candidates and inputs
-    # computed from the old pins could never be published.
-    with pytest.raises(RuntimeError, match="C1 source snapshots changed during refresh"):
-        c1.refresh(manager, writer_lock=lambda: pytest.fail("a stale refresh must not lease"))
-
+    # Every read after the pin time-travels, so a later wave cannot undo it.
     assert len(pins) == 2
-    assert manager.writes == []
-    assert list(manager.controls) == controls
+    assert result["seasons"] == 1 and result["rows"] > 0
+    assert sum(sql.startswith("MERGE INTO ") for sql in manager.writes) == 1
+    checkpoint = c1._read_checkpoint(manager.controls)
+    assert checkpoint["snapshots"] == pinned != manager.current
+    assert c1._decoded_pairs(checkpoint["files"][c1.MATCHES]) == inventory[c1.MATCHES]
+    assert c1._decoded_pairs(checkpoint["files"][c1.PAYLOADS]) == inventory[c1.PAYLOADS]
 
 
-def test_refresh_fails_fast_before_leasing_when_pins_moved_during_candidate_reads(monkeypatch):
+@pytest.mark.parametrize("table", [c1.MATCHES, c1.PAYLOADS])
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_refresh_retries_short_metadata_pin_when_matches_or_payloads_commit_during_files_read(
+    monkeypatch, table, exhausted,
+):
+    pair = ("10", "2026/27")
+    manager = ClosureManager([pair], changed={pair})
+    manager.current[table] = OLD
+    setup_refresh(monkeypatch, manager)
+    controls = list(manager.controls)
+    waves = c1.C1_METADATA_PIN_ATTEMPTS if exhausted else 1
+    brackets = waves if exhausted else waves + 1
+    commits, events = [], []
+    inventories, execute_query = c1.partition_fingerprints, manager.execute_query
+
+    def wave_commits_during_files_read(_, read_table):
+        events.append(("files", read_table))
+        files = inventories(_, read_table)
+        if read_table == table and len(commits) < waves:
+            # The commit lands once this table's $files inventory was read.
+            commits.append(None)
+            # OLD -> NEW on the first commit keeps the fake closure's versions.
+            manager.current[table] = NEW + len(commits) - 1
+        return files
+
+    def snapshots(_):
+        events.append("snapshots")
+        return dict(manager.current)
+
+    def record(sql):
+        events.append("query")
+        return execute_query(sql)
+
+    @contextmanager
+    def write_lease():
+        events.append("lease")
+        yield
+
+    monkeypatch.setattr(c1, "partition_fingerprints", wave_commits_during_files_read)
+    monkeypatch.setattr(c1, "snapshots", snapshots)
+    manager.execute_query = record
+    manager.set_write_authority = lambda value: None
+    bracket = ["snapshots", ("files", c1.MATCHES), ("files", c1.PAYLOADS), "snapshots"]
+
+    if exhausted:
+        with pytest.raises(RuntimeError, match="C1 source snapshots changed during refresh"):
+            c1.refresh(manager, writer_lock=write_lease)
+        assert len(commits) == c1.C1_METADATA_PIN_ATTEMPTS
+        assert manager.writes == [] and manager.closure == [] and manager.staged == []
+        assert list(manager.controls) == controls
+        # Nothing but the brackets ran: no read, closure, staging or lease.
+        assert events == ["query"] + bracket * brackets
+    else:
+        result = c1.refresh(manager, writer_lock=write_lease)
+        assert result["seasons"] == 1 and len(commits) == 1
+        assert sum(sql.startswith("MERGE INTO ") for sql in manager.writes) == 1
+        assert c1._read_checkpoint(manager.controls)["snapshots"] == manager.current
+        # The unstable bracket is retried alone; closure starts once it is stable.
+        assert events[:1 + 4 * brackets] == ["query"] + bracket * brackets
+        assert events[1 + 4 * brackets] == "query"
+        assert events.count("lease") == 1
+
+
+def test_refresh_ignores_manifest_commit_during_files_read(monkeypatch):
     pair = ("10", "2026/27")
     manager = ClosureManager([pair], changed={pair})
     setup_refresh(monkeypatch, manager)
-    current, moved = dict(manager.current), {**manager.current, c1.MANIFEST: 555}
-    state = SimpleNamespace(committed=False)
+    pinned, pins, semantic = dict(manager.current), [], []
+    inventories = c1.partition_fingerprints
+
+    def wave_commits_during_files_read(_, table):
+        manager.current[c1.MANIFEST] += 1
+        return inventories(_, table)
+
+    def snapshots(_):
+        pins.append(None)
+        return dict(manager.current)
+
+    def semantic_reader(state):
+        def read(_, before):
+            semantic.append(dict(before))
+            return dict(state)
+        return read
+
+    monkeypatch.setattr(c1, "partition_fingerprints", wave_commits_during_files_read)
+    monkeypatch.setattr(c1, "snapshots", snapshots)
+    monkeypatch.setattr(c1, "scope_decisions", semantic_reader(manager.scope_decisions))
+    monkeypatch.setattr(c1, "seasons_latest", semantic_reader(manager.seasons_latest))
+
+    result = c1.refresh(manager)
+
+    # MANIFEST is only read through time travel: its commit cannot mix $files.
+    assert len(pins) == 2
+    assert semantic == [pinned, pinned]
+    assert result["seasons"] == 1
+    assert sum(sql.startswith("MERGE INTO ") for sql in manager.writes) == 1
+    assert c1._read_checkpoint(manager.controls)["snapshots"] == pinned
+    assert manager.current[c1.MANIFEST] == pinned[c1.MANIFEST] + 2
+
+
+@pytest.mark.parametrize("under_lease", [False, True])
+def test_refresh_rejects_publication_when_c1_checkpoint_changes_concurrently(monkeypatch, under_lease):
+    pair = ("10", "2026/27")
+    manager = ClosureManager([pair], changed={pair})
+    setup_refresh(monkeypatch, manager)
+    # A concurrent C1 publication lands during the candidate reads, or under
+    # the lease right before MERGE.
+    trigger = (
+        "INSERT INTO " if under_lease
+        else "CREATE TABLE " + c1.PREFIX + "fotmob_c1_candidates__stg_"
+    )
     execute_query = manager.execute_query
 
-    def wave_commits_during_candidate_reads(sql):
+    def concurrent_c1_publishes(sql):
         result = execute_query(sql)
-        if sql.startswith("CREATE TABLE "):
-            state.committed = True
+        if sql.startswith(trigger):
+            manager.controls = [(*row[:4], "concurrent", *row[5:]) for row in manager.controls]
         return result
 
-    monkeypatch.setattr(c1, "snapshots", lambda _: dict(moved if state.committed else current))
-    manager.execute_query = wave_commits_during_candidate_reads
+    manager.execute_query = concurrent_c1_publishes
 
-    with pytest.raises(RuntimeError, match="C1 source snapshots changed during refresh"):
-        c1.refresh(manager, writer_lock=lambda: pytest.fail("a stale refresh must not lease"))
+    if not under_lease:
+        with pytest.raises(RuntimeError, match="C1 checkpoint changed during refresh"):
+            c1.refresh(manager, writer_lock=lambda: pytest.fail("a stale refresh must not lease"))
 
-    # Only the private candidate table was touched; no publication stage exists.
-    assert len(manager.writes) == 2
-    assert all("fotmob_c1_candidates__stg_" in sql for sql in manager.writes)
+        # Only the private candidate table was touched; no publication stage exists.
+        assert len(manager.writes) == 2
+        assert all("fotmob_c1_candidates__stg_" in sql for sql in manager.writes)
+        assert manager.staged == []
+    else:
+        authority, events = SimpleNamespace(), []
+        manager.set_write_authority = lambda value: events.append(value)
+
+        @contextmanager
+        def write_lease():
+            events.append("acquire")
+            try:
+                yield authority
+            finally:
+                events.append("release")
+
+        with pytest.raises(RuntimeError, match="C1 checkpoint changed during refresh"):
+            c1.refresh(manager, writer_lock=write_lease)
+        assert events == ["acquire", authority, None, "release"]
+        publication = [sql for sql in manager.writes if "fotmob_c1_inputs__stg_" in sql]
+        assert [sql.split()[0] for sql in publication] == ["CREATE", "INSERT", "DROP"]
+
+    # The concurrent publication is neither overwritten nor rolled back.
+    assert not any(sql.startswith("MERGE INTO ") for sql in manager.writes)
+    assert [row[4] for row in manager.controls] == ["concurrent"]
 
 
 def test_refresh_stages_candidates_on_the_unleased_staging_manager(monkeypatch):
@@ -940,17 +1080,21 @@ def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch)
     monkeypatch.setattr(c1, "manifest_changes", lambda *_: iter(()))
 
     current, moved = dict(database.current), {**database.current, c1.MANIFEST: 555}
+    checkpoint = json.loads(database.controls[0][-1])
     state = SimpleNamespace(committed=False)
     monkeypatch.setattr(c1, "snapshots", lambda _: dict(moved if state.committed else current))
     execute_query = database.execute_query
 
-    def wave_commits_while_c1_holds_the_lease(sql):
+    def concurrent_c1_publishes_under_the_lease(sql):
         result = execute_query(sql)
-        if sql.startswith("INSERT INTO "):
+        if sql.startswith("INSERT INTO ") and not state.committed:
+            # The wave committed and another C1 run published it under a lost lease.
             state.committed = True
+            database.controls = [(None, None, None, "checkpoint", "concurrent", True,
+                                  json.dumps({**checkpoint, "snapshots": moved}))]
         return result
 
-    database.execute_query = wave_commits_while_c1_holds_the_lease
+    database.execute_query = concurrent_c1_publishes_under_the_lease
 
     class Authority:
         held = False
@@ -978,8 +1122,9 @@ def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch)
     monkeypatch.setattr(c1, "wait_for_wave", lambda: None)
     monkeypatch.setattr(c1, "build_writer_lock", lambda: writer_lock)
 
-    # 28.11 01:30 UTC: the first publication saw the wave commit under its
-    # lease; the retry then failed with WriterLockBusy on its candidate table.
+    # 28.11 01:30 UTC: the first publication failed under its lease; the retry
+    # then failed with WriterLockBusy on its candidate table. That first failure
+    # is now a concurrent C1 publication under a lost lease.
     result = c1.run_refresh(dag_run=SimpleNamespace(conf={}))
 
     assert result["rows"] > 0 and not authority.held
