@@ -7623,7 +7623,7 @@ class ControlStore:
         with self._transaction() as cursor:
             cursor.execute(
                 """
-                SELECT status FROM fbref_control.crawl_run
+                SELECT status, metadata FROM fbref_control.crawl_run
                 WHERE run_id = %s FOR UPDATE
                 """,
                 (run,),
@@ -7631,9 +7631,7 @@ class ControlStore:
             crawl_run = _fetchone(cursor)
             if crawl_run is None or crawl_run["status"] not in {"pending", "running"}:
                 raise StateConflict(f"Run {run} cannot accept a due cohort")
-            cursor.execute(
-                _frontier_scope_cte_for_candidates(
-                    """        SELECT candidate_frontier.target_id
+            candidate_sql = """        SELECT candidate_frontier.target_id
         FROM fbref_control.page_frontier AS candidate_frontier
         WHERE (
                 candidate_frontier.state IN ('queued', 'retry')
@@ -7651,7 +7649,81 @@ class ControlStore:
                OR candidate_frontier.page_kind = ANY(%s::text[]))
           AND (%s::text[] IS NULL
                OR candidate_frontier.refresh_policy = ANY(%s::text[]))"""
+            candidate_params: tuple = ()
+            metadata = crawl_run.get("metadata")
+            if isinstance(metadata, Mapping) and "history_campaign" in metadata:
+                # A history campaign pins whole seasons, and its per-row
+                # ``history_seasons`` fence in ``eligible`` costs minutes over
+                # every due historical page (#1958).  Resolve the same
+                # membership once instead: a target belongs to a pinned season
+                # through its own ``source_ids`` or a provenance edge, under the
+                # canonical season id or one of its aliases.  This candidate set
+                # must stay a superset of that fence.
+                pinned_seasons = sorted({
+                    (str(item["competition_id"]), str(item["season_id"]))
+                    for item in (metadata.get("history_seasons") or ())
+                    if isinstance(item, Mapping)
+                    and item.get("competition_id") is not None
+                    and item.get("season_id") is not None
+                })
+                if not pinned_seasons:
+                    # No pinned season means no target can satisfy the fence.
+                    return []
+                cursor.execute(
+                    "SELECT competition_id, alias FROM fbref_control.season_alias "
+                    "WHERE source = 'fbref' "
+                    "AND (competition_id, season_id) IN "
+                    "(SELECT * FROM unnest(%s::text[], %s::text[]))",
+                    (
+                        [competition_id for competition_id, _ in pinned_seasons],
+                        [season_id for _, season_id in pinned_seasons],
+                    ),
                 )
+                key_pairs = sorted(
+                    set(pinned_seasons)
+                    | {
+                        (str(row["competition_id"]), str(row["alias"]))
+                        for row in _fetchall(cursor)
+                    }
+                )
+                key_cids = [competition_id for competition_id, _ in key_pairs]
+                key_sids = [season_id for _, season_id in key_pairs]
+                candidate_sql = """        SELECT DISTINCT candidate_frontier.target_id
+        FROM (
+            SELECT f.target_id
+            FROM fbref_control.page_frontier AS f
+            JOIN unnest(%s::text[], %s::text[]) AS pin(competition_id, season_key)
+              ON f.source = 'fbref'
+             AND f.source_ids ->> 'competition_id' = pin.competition_id
+             AND f.source_ids ->> 'season_id' = pin.season_key
+            UNION
+            SELECT e.child_target_id AS target_id
+            FROM fbref_control.frontier_provenance AS e
+            JOIN unnest(%s::text[], %s::text[]) AS pin(competition_id, season_key)
+              ON e.carried_competition_id = pin.competition_id
+             AND e.carried_season_id = pin.season_key
+        ) AS pinned_targets
+        JOIN fbref_control.page_frontier AS candidate_frontier
+          ON candidate_frontier.target_id = pinned_targets.target_id
+        WHERE (
+                candidate_frontier.state IN ('queued', 'retry')
+                OR (
+                    candidate_frontier.state = 'fetched'
+                    AND candidate_frontier.next_fetch_at IS NOT NULL
+                    AND candidate_frontier.next_fetch_at <= clock_timestamp()
+                )
+            )
+          AND (candidate_frontier.next_fetch_at IS NULL
+               OR candidate_frontier.next_fetch_at <= clock_timestamp())
+          AND (candidate_frontier.retry_after IS NULL
+               OR candidate_frontier.retry_after <= clock_timestamp())
+          AND (%s::text[] IS NULL
+               OR candidate_frontier.page_kind = ANY(%s::text[]))
+          AND (%s::text[] IS NULL
+               OR candidate_frontier.refresh_policy = ANY(%s::text[]))"""
+                candidate_params = (key_cids, key_sids, key_cids, key_sids)
+            cursor.execute(
+                _frontier_scope_cte_for_candidates(candidate_sql)
                 + f"""
                 , sla(page_kind, sla_seconds) AS (
                     VALUES {_PAGE_KIND_SLA_VALUES}
@@ -7789,6 +7861,7 @@ class ControlStore:
                 FOR UPDATE OF frontier SKIP LOCKED
                 """,
                 (
+                    *candidate_params,
                     kinds,
                     kinds,
                     policies,
