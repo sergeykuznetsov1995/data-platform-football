@@ -6401,18 +6401,42 @@ class ControlStore:
         self,
         *,
         source: str = "fbref",
+        target_ids: Optional[Sequence[object]] = None,
     ) -> dict[str, int]:
         """Fail closed on scope and reopen only our own resolved quarantine.
 
         This reconciliation changes frontier scheduling state only.  Immutable
         raw fetches, manifests, and Bronze datasets remain available for audit
         and parser replay.
+
+        ``target_ids`` limits both statements to those frontier rows (#1958);
+        each candidate gets the verdict the full-frontier form produces.  An
+        empty sequence changes nothing and runs no SQL.
         """
         normalized_source = _text(source, "source")
+        cte_sql = _FRONTIER_SCOPE_CTE
+        target_filter_sql = ""
+        params: tuple[object, ...] = (normalized_source,)
+        if target_ids is not None:
+            normalized_targets = sorted(
+                {_text(item, "target_id") for item in target_ids}
+            )
+            if not normalized_targets:
+                return {"reopened": 0, "quarantined": 0, "total": 0}
+            cte_sql = _frontier_scope_cte_for_candidates(
+                "SELECT DISTINCT target_id FROM unnest(%s::text[])"
+                " AS target(target_id)"
+            )
+            # The candidate joins narrow scope_rollup only: without this
+            # filter every other frontier row would read as unresolved_scope.
+            target_filter_sql = (
+                "\n                      AND frontier.target_id = ANY(%s)"
+            )
+            params = (normalized_targets, normalized_source, normalized_targets)
         with self._transaction() as cursor:
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
-                + """
+                cte_sql
+                + f"""
                 , classified AS (
                     SELECT frontier.target_id,
                            CASE
@@ -6441,7 +6465,7 @@ class ControlStore:
                     LEFT JOIN scope_rollup AS scope
                       ON scope.target_id = frontier.target_id
                     WHERE frontier.source = %s
-                      AND frontier.page_kind <> 'competition_index'
+                      AND frontier.page_kind <> 'competition_index'{target_filter_sql}
                 )
                 UPDATE fbref_control.page_frontier AS frontier
                 SET state = 'queued', next_fetch_at = clock_timestamp(),
@@ -6455,13 +6479,13 @@ class ControlStore:
                   AND frontier.last_error_class = 'ScopeQuarantined'
                 RETURNING frontier.target_id
                 """,
-                (normalized_source,),
+                params,
             )
             reopened = len(_fetchall(cursor))
 
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
-                + """
+                cte_sql
+                + f"""
                 , classified AS (
                     SELECT frontier.target_id,
                            CASE
@@ -6490,7 +6514,7 @@ class ControlStore:
                     LEFT JOIN scope_rollup AS scope
                       ON scope.target_id = frontier.target_id
                     WHERE frontier.source = %s
-                      AND frontier.page_kind <> 'competition_index'
+                      AND frontier.page_kind <> 'competition_index'{target_filter_sql}
                 )
                 UPDATE fbref_control.page_frontier AS frontier
                 SET state = 'quarantined', next_fetch_at = NULL,
@@ -6512,7 +6536,7 @@ class ControlStore:
                   )
                 RETURNING classified.reason
                 """,
-                (normalized_source,),
+                params,
             )
             counts: dict[str, int] = {"reopened": reopened, "quarantined": 0}
             for row in _fetchall(cursor):

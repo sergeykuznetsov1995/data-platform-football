@@ -63,6 +63,7 @@ def recover_all_schedules(pipeline) -> dict:
                   if row.get("last_http_status") in _REDIRECT_STATUSES]
     if redirected:
         pipeline.control.park_redirected_targets(redirected)
+    reconcile_target_ids = []
     for row in inventory:
         # The reconciler alone can clear a resolved scope verdict.
         if (
@@ -75,7 +76,11 @@ def recover_all_schedules(pipeline) -> dict:
                 canonical_url=row["canonical_url"], source_ids=row["source_ids"],
                 refresh_policy="historical_once", priority=row["priority"],
             ))
-    pipeline._reconcile_frontier_scope()
+            reconcile_target_ids.append(row["target_id"])
+    # Only an upserted row can have changed its verdict (#1958).  Nothing
+    # upserted means nothing to reconcile, not a full-frontier sweep.
+    if reconcile_target_ids:
+        pipeline._reconcile_frontier_scope(target_ids=reconcile_target_ids)
     quarantines = []
     for row in inventory:
         installed = pipeline.control.get_frontier_target(row["target_id"])
@@ -248,7 +253,7 @@ def recover_schedules(pipeline, *, limit: int = 25, after=None) -> dict:
                 pipeline.control.upsert_frontier_target(
                     frontier_target(target, historical=not row["is_current"])
                 )
-                pipeline._reconcile_frontier_scope()
+                pipeline._reconcile_frontier_scope(target_ids=[target.target_id])
                 installed = pipeline.control.get_frontier_target(target.target_id)
                 result["reason"] = "season_" + installed["state"]
                 result["detail"] = installed.get("last_error_message")
@@ -300,7 +305,8 @@ def recover_schedules(pipeline, *, limit: int = 25, after=None) -> dict:
             for schedule in dataset.records
         ]
         # Reuse the atomic target/provenance writer and the existing fail-closed
-        # scope reconciliation. Upsert alone must never reopen parser quarantine.
+        # scope reconciliation, narrowed to the links it just wrote (#1958).
+        # Upsert alone must never reopen parser quarantine.
         from scrapers.fbref.pipeline import (
             _FrontierSeedCandidate,
             page_target_from_link,
@@ -333,7 +339,9 @@ def recover_schedules(pipeline, *, limit: int = 25, after=None) -> dict:
                 provenance_install_id="schedule-recovery-v1",
                 reconcile_after=False,
             )
-        pipeline._reconcile_frontier_scope()
+        pipeline._reconcile_frontier_scope(
+            target_ids=[page_target_from_link(link).target_id for link in links]
+        )
         installed = pipeline.control.get_frontier_target(
             page_target_from_link(links[0]).target_id
         )

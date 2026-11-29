@@ -3030,6 +3030,86 @@ def test_schedule_recovery_parked_class_is_outside_reconcile_backfill_and_claim(
     assert "quarantined" not in claim
 
 
+def _scope_reconcile_probe(seen):
+    def handler(sql, params):
+        seen.append((sql, params))
+        if "SET state = 'queued'" in sql:
+            return [{"target_id": "player:1"}], 1
+        if "SET state = 'quarantined'" in sql:
+            return [{"reason": "invalid_season"}], 1
+        raise AssertionError(sql)
+
+    return handler
+
+
+def test_scope_reconciliation_targets_only_requested_frontier_rows():
+    """#1958: the narrowed sweep keeps the shared rollup and both fences."""
+    seen = []
+    store = ControlStore(
+        "postgresql://test/db", connection_factory=FakeFactory(_scope_reconcile_probe(seen)),
+    )
+
+    # Normalized, deduplicated and ordered like every other array parameter.
+    assert store.reconcile_frontier_scope(target_ids=[" b ", "a", "b"]) == {
+        "reopened": 1, "quarantined": 1, "invalid_season": 1, "total": 1,
+    }
+
+    reopen_sql, quarantine_sql = (sql for sql, _params in seen)
+    assert [params for _sql, params in seen] == [
+        (["a", "b"], "fbref", ["a", "b"]),
+        (["a", "b"], "fbref", ["a", "b"]),
+    ]
+    for sql in (reopen_sql, quarantine_sql):
+        assert sql.startswith(
+            "WITH scope_candidates AS MATERIALIZED ( "
+            "SELECT DISTINCT target_id FROM unnest(%s::text[]) AS target(target_id) ),"
+        )
+        assert "JOIN scope_candidates AS candidate ON candidate.target_id = frontier.target_id" in sql
+        assert "JOIN scope_candidates AS candidate ON candidate.target_id = edge.child_target_id" in sql
+        # scope_candidates narrows scope_rollup alone: without this filter every
+        # other frontier row would read as unresolved_scope and be quarantined.
+        assert sql.count("frontier.target_id = ANY(%s)") == 1
+        assert (
+            "AND frontier.page_kind <> 'competition_index'"
+            " AND frontier.target_id = ANY(%s) )"
+        ) in sql
+    assert "AND frontier.last_error_class = 'ScopeQuarantined'" in reopen_sql
+    assert "frontier.state NOT IN ('leased', 'dead')" in quarantine_sql
+
+
+def test_scope_reconciliation_without_targets_keeps_the_full_frontier_sweep():
+    seen = []
+    store = ControlStore(
+        "postgresql://test/db", connection_factory=FakeFactory(_scope_reconcile_probe(seen)),
+    )
+
+    store.reconcile_frontier_scope()
+
+    full_cte = " ".join(_FRONTIER_SCOPE_CTE.split())
+    assert [params for _sql, params in seen] == [("fbref",), ("fbref",)]
+    for sql, _params in seen:
+        assert sql.startswith(full_cte)
+        assert "scope_candidates" not in sql
+        assert "frontier.target_id = ANY(%s)" not in sql
+
+
+def test_scope_reconciliation_with_empty_targets_runs_no_sql():
+    def handler(sql, _params):
+        raise AssertionError(sql)
+
+    factory = FakeFactory(handler)
+    store = ControlStore("postgresql://test/db", connection_factory=factory)
+
+    assert store.reconcile_frontier_scope(target_ids=[]) == {
+        "reopened": 0, "quarantined": 0, "total": 0,
+    }
+    assert factory.connections == []
+    # A blank id is rejected, never widened into a full-frontier sweep.
+    with pytest.raises(ValueError, match="target_id must not be empty"):
+        store.reconcile_frontier_scope(target_ids=[" "])
+    assert factory.connections == []
+
+
 def test_history_campaign_counts_parked_redirect_as_done_not_remaining():
     from scrapers.fbref.history import HistoryCampaign
 

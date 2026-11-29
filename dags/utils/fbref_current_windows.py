@@ -29,7 +29,7 @@ def current_window_profile(data_interval_end=None) -> dict[str, int]:
         end = data_interval_end
         if end.tzinfo is None:
             end = end.replace(tzinfo=timezone.utc)
-        if end.astimezone(timezone.utc).hour == 6:
+        if end.astimezone(timezone.utc).hour == 12:
             return {
                 "max_batches": CURRENT_MAX_BATCHES,
                 "wave_deadline_seconds": CURRENT_WAVE_DEADLINE_SECONDS,
@@ -54,10 +54,10 @@ def current_window_reservations(now: datetime):
             )
 
 
-# History slices open where a current reservation ends (04:30, 16:30, 22:30 UTC)
+# History slices open where a current reservation ends (04:30, 10:30, 22:30 UTC)
 # and admit a run for 30 minutes. Pages per slice are bounded by the measured
 # projection against the next reservation (#1958); growth needs a PR.
-HISTORY_SLICE_HOURS_UTC = (4, 16, 22)
+HISTORY_SLICE_HOURS_UTC = (4, 10, 22)
 HISTORY_SLICE_START_MINUTE = 30
 HISTORY_SLICE_ADMISSION_MINUTES = 30
 HISTORY_SCHEDULE = (
