@@ -4093,7 +4093,7 @@ def test_history_guard_blocks_active_reserved_windows(hour, offset_seconds):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour", [0, 12, 18])
+@pytest.mark.parametrize("hour", [0, 6, 18])
 def test_history_guard_opens_at_small_reservation_end(hour):
     from datetime import timedelta
 
@@ -4107,8 +4107,8 @@ def test_history_guard_opens_at_small_reservation_end(hour):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("at", ["2026-10-01T11:59:59+00:00", "2026-10-01T12:00:00+00:00"])
-def test_history_guard_large_reservation_joins_noon_window(at):
+@pytest.mark.parametrize("at", ["2026-10-01T17:59:59+00:00", "2026-10-01T18:00:00+00:00"])
+def test_history_guard_large_reservation_joins_evening_window(at):
     from airflow.exceptions import AirflowFailException
 
     with pytest.raises(AirflowFailException, match="reserved ingest window"):
@@ -4119,7 +4119,7 @@ def test_history_guard_large_reservation_joins_noon_window(at):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour", [0, 12, 18])
+@pytest.mark.parametrize("hour", [0, 6, 18])
 def test_history_guard_next_window_deadline_exact_boundary(hour):
     from datetime import timedelta
     from airflow.exceptions import AirflowFailException

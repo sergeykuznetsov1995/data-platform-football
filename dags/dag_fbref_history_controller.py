@@ -65,7 +65,7 @@ BACKFILL_BYTE_LIMIT_MB = FBREF_PRODUCTION_BYTE_LIMIT_MB
 DEFAULT_SHARD_SIZE = 1
 MAX_SHARD_SIZE = 1
 BACKFILL_MAX_BATCHES = HISTORY_MAX_BATCHES
-# One limit for the run, its lock TTL and the lock wait: a 04:30/16:30/22:30
+# One limit for the run, its lock TTL and the lock wait: a 04:30/10:30/22:30
 # start ends by the 45-minute margin before the next current window.
 HISTORY_RUN_TIMEOUT = timedelta(minutes=45)
 
@@ -146,7 +146,7 @@ with DAG(
 
     One new controller, initially paused and disabled by FBREF_HISTORY_CONTROLLER_ENABLED.
     No launch before accepted current prerequisites and explicit authorization.
-    UTC slices at 04:30, 16:30 and 22:30 (admission until :00) advance one season
+    UTC slices at 04:30, 10:30 and 22:30 (admission until :00) advance one season
     with up to twelve live pages plus one recovery page per slice; the measured
     projection admits about ten, ~30 pages a day. Growth needs a PR.
     Start-year order: 2026 through 2017 across the full adult men's registry,

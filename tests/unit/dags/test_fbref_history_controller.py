@@ -16,7 +16,7 @@ def test_new_identity_paused_one_controller_with_all_writer_pool_and_absolute_pr
     settings = module.dag._dag_kwargs
     assert module.dag.dag_id == "dag_fbref_history_controller"
     assert settings["is_paused_upon_creation"] is True
-    assert module.dag.schedule == "30 4,16,22 * * *"
+    assert module.dag.schedule == "30 4,10,22 * * *"
     assert settings["start_date"].utcoffset() == timedelta(0)
     assert settings["max_active_runs"] == settings["max_active_tasks"] == 1
     assert settings["dagrun_timeout"] == timedelta(minutes=45)
@@ -416,7 +416,7 @@ def _slice_clock(monkeypatch, at, page_seconds=180):
 
 @pytest.mark.parametrize(
     "at",
-    ["04:30", "04:59", "16:30", "16:59", "22:30", "22:59"],
+    ["04:30", "04:59", "10:30", "10:59", "22:30", "22:59"],
 )
 def test_history_admission_opens_in_each_of_three_slices(monkeypatch, at):
     now = datetime.fromisoformat(f"2026-10-09T{at}+00:00")
@@ -428,12 +428,16 @@ def test_history_admission_opens_in_each_of_three_slices(monkeypatch, at):
     )
 
 
-@pytest.mark.parametrize("at", ["04:29:59", "05:00", "12:00", "16:29", "17:00", "22:29:59", "23:00"])
+@pytest.mark.parametrize(
+    "at",
+    ["04:29:59", "05:00", "10:29", "11:00", "12:00", "16:30",
+     "22:29:59", "23:00"],
+)
 def test_history_admission_refuses_outside_the_three_slices(monkeypatch, at):
     from airflow.exceptions import AirflowFailException
 
     _slice_clock(monkeypatch, datetime.fromisoformat(f"2026-10-09T{at}+00:00"))
-    with pytest.raises(AirflowFailException, match="04:30-05:00, 16:30-17:00, 22:30-23:00"):
+    with pytest.raises(AirflowFailException, match="04:30-05:00, 10:30-11:00, 22:30-23:00"):
         tasks.guard_fbref_history_slice()
 
 
@@ -443,7 +447,7 @@ def test_history_admission_refuses_outside_the_three_slices(monkeypatch, at):
         # 04:31 + 10 min setup leaves 34 min to 05:15: 11 pages of 3 min,
         # one of them reserved for the slice's recovery batch.
         ("04:31", 180, 12, 10, "05:15"),
-        ("16:30", 180, 12, 10, "17:15"),
+        ("10:30", 180, 12, 10, "11:15"),
         ("22:30", 180, 12, 10, "23:15"),
         ("04:31", 600, 12, 2, "05:15"),
         ("04:31", 180, 3, 3, "05:15"),
