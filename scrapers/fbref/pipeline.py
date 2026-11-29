@@ -329,6 +329,22 @@ MAX_CLEARANCE_EXHAUSTED_TARGETS = 5
 # the next one.  Passing a retry delay here would be a lie: that argument is
 # ignored on the requeue path, and store.py is sealed.
 CLEARANCE_EXHAUSTED_RETRY_DELAY_SECONDS = 0
+# A ``geo-ip-transport`` failure is not a clearance the source rejected: the
+# exit never connected for the geo-IP probe, so the browser never started and
+# the page was never judged.  Counting it against the refresh streak above let
+# one dead exit defer a current-enrichment target outright, so it draws on its
+# own budget instead.  That budget is per target: it exhausts after
+# MAX_CONSECUTIVE_GEOIP_FAILURES dead exits, and a rejected clearance in
+# between does not hand any of them back.  Only a fetched page, the target's
+# own non-session verdict (say HTTP 500), or its exhaustion starts the next
+# target from zero.  So a target mixing the two failures ends on whichever
+# limit it reaches first, within MAX_CONSECUTIVE_GEOIP_FAILURES +
+# MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1 paid sessions rather than their
+# product.  Once the run has seen MAX_GEOIP_FAILURES_PER_RUN of them every
+# further one exhausts its target at once: a pool of dead exits still fails
+# closed, only on its own evidence.
+MAX_CONSECUTIVE_GEOIP_FAILURES = MAX_CONSECUTIVE_CLEARANCE_REFRESHES
+MAX_GEOIP_FAILURES_PER_RUN = 24
 # One production parse batch may consume the accepted 20 seconds per match for
 # all 25 targets (500s). Add 100s for scheduler/strict-close variance, and
 # finalize before entering that offline gap whenever the 115-minute local
@@ -1102,6 +1118,13 @@ class _LiveFetchSession:
     fetcher: Optional[object] = None
     session_id: Optional[str] = None
     consecutive_clearance_refreshes: int = 0
+    # Dead exits (``geo-ip-transport``) are counted apart from the refresh
+    # streak: one says nothing about whether the source accepts a clearance.
+    # Unlike that streak this count is per target, and a rejected clearance
+    # does not reset it: only a fetched page, the target's own non-session
+    # verdict, or its exhaustion does.
+    consecutive_geoip_failures: int = 0
+    total_geoip_failures: int = 0
     # Targets that used up their re-solves back to back, with no page fetched
     # in between.  One such target is evidence about that page; a streak of
     # them is evidence about the source.
@@ -3867,6 +3890,7 @@ class FBrefPipeline:
                     )
                     live_session.consecutive_clearance_refreshes = 0
                     live_session.clearance_exhausted_targets = 0
+                    live_session.consecutive_geoip_failures = 0
                     if _streak_before != (0, 0):
                         _record_streak_transition(
                             lease, "success", _streak_before, (0, 0)
@@ -4054,7 +4078,26 @@ class FBrefPipeline:
                             live_session.consecutive_clearance_refreshes,
                             live_session.clearance_exhausted_targets,
                         )
-                        live_session.consecutive_clearance_refreshes += 1
+                        # A dead exit never reached the browser, so it is not a
+                        # clearance the source rejected: it draws on its own
+                        # per-target budget and leaves this target's re-solves
+                        # intact.  Neither count is cleared by the other kind
+                        # of failure: a rejection between dead exits must not
+                        # hand the target its dead-exit budget back, or a
+                        # target alternating the two would buy up to
+                        # (MAX_CONSECUTIVE_GEOIP_FAILURES + 1) x
+                        # (MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1) sessions
+                        # instead of ending on whichever limit it reaches first.
+                        is_geoip_transport = (
+                            getattr(exc, "diagnostic_class", None)
+                            == "geo-ip-transport"
+                            and exc.session_failure_reason is None
+                        )
+                        if is_geoip_transport:
+                            live_session.consecutive_geoip_failures += 1
+                            live_session.total_geoip_failures += 1
+                        else:
+                            live_session.consecutive_clearance_refreshes += 1
                         _record_streak_transition(
                             lease,
                             "session_failure",
@@ -4064,12 +4107,23 @@ class FBrefPipeline:
                                 live_session.clearance_exhausted_targets,
                             ),
                         )
-                        clearance_streak_exhausted = (
-                            exc.session_failure_reason is not None
-                            or (not historical and lease.page_kind in CURRENT_ENRICHMENT)
-                            or live_session.consecutive_clearance_refreshes
-                            > MAX_CONSECUTIVE_CLEARANCE_REFRESHES
-                        )
+                        if is_geoip_transport:
+                            clearance_streak_exhausted = (
+                                live_session.consecutive_geoip_failures
+                                > MAX_CONSECUTIVE_GEOIP_FAILURES
+                                or live_session.total_geoip_failures
+                                > MAX_GEOIP_FAILURES_PER_RUN
+                            )
+                        else:
+                            clearance_streak_exhausted = (
+                                exc.session_failure_reason is not None
+                                or (
+                                    not historical
+                                    and lease.page_kind in CURRENT_ENRICHMENT
+                                )
+                                or live_session.consecutive_clearance_refreshes
+                                > MAX_CONSECUTIVE_CLEARANCE_REFRESHES
+                            )
                         result.requeued_dead_clearance += 1
                         if settings.persistent_http_session:
                             # Page/failure evidence is durable above.  Close the
@@ -4178,10 +4232,27 @@ class FBrefPipeline:
                         )
                         live_session.clearance_requests = allowed_requests
                         live_session.clearance_bytes = allowed_bytes
+                        # The two budgets are counted apart, so a dead exit
+                        # reports its own: its line would otherwise read
+                        # "consecutive refresh 0/4" on every re-solve.
+                        if is_geoip_transport:
+                            streak_note = (
+                                "geo-ip retry "
+                                f"{live_session.consecutive_geoip_failures}/"
+                                f"{MAX_CONSECUTIVE_GEOIP_FAILURES}, run "
+                                f"{live_session.total_geoip_failures}/"
+                                f"{MAX_GEOIP_FAILURES_PER_RUN}"
+                            )
+                        else:
+                            streak_note = (
+                                "consecutive refresh "
+                                f"{live_session.consecutive_clearance_refreshes}/"
+                                f"{MAX_CONSECUTIVE_CLEARANCE_REFRESHES}"
+                            )
                         logger.warning(
                             "FBref clearance failed (%s, HTTP %s) — %s %s "
                             "and the session is being re-solved on a fresh "
-                            "proxy (consecutive refresh %d/%d)",
+                            "proxy (%s)",
                             exc.error_class,
                             exc.http_status,
                             lease.target_id,
@@ -4190,8 +4261,7 @@ class FBrefPipeline:
                                 if clearance_streak_exhausted
                                 else "stays in this run"
                             ),
-                            live_session.consecutive_clearance_refreshes,
-                            MAX_CONSECUTIVE_CLEARANCE_REFRESHES,
+                            streak_note,
                         )
                         if clearance_downgraded:
                             logger.warning(
@@ -4251,6 +4321,7 @@ class FBrefPipeline:
                             )
                             live_session.clearance_exhausted_targets += 1
                             live_session.consecutive_clearance_refreshes = 0
+                            live_session.consecutive_geoip_failures = 0
                             _record_streak_transition(
                                 lease,
                                 "target_exhausted",
@@ -4331,6 +4402,10 @@ class FBrefPipeline:
                             break
                         leases.insert(lease_index + 1, retry_leases[0])
                     else:
+                        # Whatever the verdict below, it is this target's own
+                        # and finishes it here: its dead exits are not evidence
+                        # against the next target.
+                        live_session.consecutive_geoip_failures = 0
                         moved = _moved_page_failure(exc)
                         match_not_found = _transient_match_not_found(
                             lease.page_kind,

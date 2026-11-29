@@ -84,6 +84,8 @@ from scrapers.fbref.pipeline import (
     CLEARANCE_EXHAUSTED_RETRY_DELAY_SECONDS,
     MAX_CLEARANCE_EXHAUSTED_TARGETS,
     MAX_CONSECUTIVE_CLEARANCE_REFRESHES,
+    MAX_CONSECUTIVE_GEOIP_FAILURES,
+    MAX_GEOIP_FAILURES_PER_RUN,
 )
 from scrapers.fbref.discovery import (
     CalendarType,
@@ -17195,7 +17197,7 @@ def test_red_wave_failure_matrix_covers_every_claimed_target_and_class(
                         "diagnostic_class": "geo-ip-transport",
                     }
                 ]
-                * (MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1)
+                * (MAX_CONSECUTIVE_GEOIP_FAILURES + 1)
             ),
             *(
                 [
@@ -17288,7 +17290,7 @@ def test_red_wave_failure_matrix_covers_every_claimed_target_and_class(
     )
     exhausted_classes = {
         9: ["geo-ip-transport"]
-        * (MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1),
+        * (MAX_CONSECUTIVE_GEOIP_FAILURES + 1),
         12: ["http-403"] * MAX_CONSECUTIVE_CLEARANCE_REFRESHES
         + ["unrouted-websocket-101"],
         13: ["warm-session"] * 2
@@ -17321,28 +17323,45 @@ def test_red_wave_failure_matrix_covers_every_claimed_target_and_class(
         *(_row(number, exhausted_classes[number]) for number in exhausted_numbers),
         _failure_matrix_row(fourteen),
     ]
-    assert wave.streak_transitions == [
-        transition
-        for index, number in enumerate(exhausted_numbers)
-        for transition in (
-            *(
+
+    def _exhausted_transitions(index, number):
+        attempts = [make_lease(number), *exhausted_epochs[number]]
+        if number == 9:
+            # A dead exit draws on its own streak, so the published refresh
+            # counter never moves for this target.  It is exhausted all the
+            # same, by MAX_CONSECUTIVE_GEOIP_FAILURES dead exits in a row.
+            failures = [
+                _failure_matrix_streak(
+                    "session_failure", lease, (0, index), (0, index)
+                )
+                for lease in attempts
+            ]
+            exhausted_from = 0
+        else:
+            failures = [
                 _failure_matrix_streak(
                     "session_failure",
                     lease,
                     (count, index),
                     (count + 1, index),
                 )
-                for count, lease in enumerate(
-                    [make_lease(number), *exhausted_epochs[number]]
-                )
-            ),
+                for count, lease in enumerate(attempts)
+            ]
+            exhausted_from = MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1
+        return [
+            *failures,
             _failure_matrix_streak(
                 "target_exhausted",
-                exhausted_epochs[number][-1],
-                (MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1, index),
+                attempts[-1],
+                (exhausted_from, index),
                 (0, index + 1),
             ),
-        )
+        ]
+
+    assert wave.streak_transitions == [
+        transition
+        for index, number in enumerate(exhausted_numbers)
+        for transition in _exhausted_transitions(index, number)
     ]
     document = wave.as_dict()
     assert json.loads(json.dumps(document)) == document
@@ -17435,6 +17454,569 @@ def test_failure_matrix_records_success_after_re_solve_and_streak_reset(
         _failure_matrix_streak("session_failure", first, (0, 0), (1, 0)),
         _failure_matrix_streak("success", retry, (1, 0), (0, 0)),
     ]
+    document = result.as_dict()
+    assert json.loads(json.dumps(document)) == document
+
+
+_GEOIP_TRANSPORT_FAILURE = {
+    "error_class": "clearance_failed",
+    "diagnostic_class": "geo-ip-transport",
+}
+_REJECTED_CLEARANCE = {
+    "error_class": "http_status",
+    "http_status": 403,
+    "wire_bytes": 200,
+    "target_requests": 1,
+    "http_status_history": (403,),
+    "latency_ms": 100,
+}
+_CLEARANCE_FAILED = {"error_class": "clearance_failed"}
+# The page was judged and the source failed on it: the target's own verdict.
+_TARGET_LOCAL_FAILURE = {
+    "error_class": "http_status",
+    "http_status": 500,
+    "wire_bytes": 200,
+    "target_requests": 1,
+    "http_status_history": (500,),
+    "latency_ms": 100,
+}
+
+
+def _geoip_lease(run_id, number, epoch=1, *, page_kind="competition"):
+    """A lease whose ``epoch`` numbers its attempts across re-solves."""
+
+    if page_kind == "season":
+        canonical_url = (
+            "https://fbref.com/en/comps/9/2025-2026/"
+            "2025-2026-Premier-League-Stats"
+        )
+        source_ids = {"competition_id": "9", "season_id": "2025-2026"}
+    else:
+        canonical_url = f"https://fbref.com/en/comps/{number}/history/x-Seasons"
+        source_ids = {"competition_id": str(number)}
+    return TargetLease(
+        attempt_id=str(uuid.UUID(int=750_000 + number * 100 + epoch)),
+        run_id=run_id,
+        target_id=f"fbref:{page_kind}:{number}",
+        logical_refresh_id=str(uuid.UUID(int=850_000 + number)),
+        canonical_url=canonical_url,
+        page_kind=page_kind,
+        source_ids=source_ids,
+        claim_token=str(uuid.UUID(int=950_000 + number * 100 + epoch)),
+        lease_epoch=epoch,
+        attempt_number=epoch,
+        leased_by="worker-1",
+        lease_expires_at=NOW + timedelta(minutes=10),
+    )
+
+
+class _StreakSnapshotFetcher(_FailureMatrixScriptedFetcher):
+    """The scripted fetcher, recording the session streaks before each page."""
+
+    def __init__(self, events, actions, live_session, snapshots):
+        super().__init__(events, actions)
+        self._live_session = live_session
+        self._snapshots = snapshots
+
+    def fetch(self, url, **kwargs):
+        self._snapshots.append((
+            self._live_session.consecutive_clearance_refreshes,
+            self._live_session.consecutive_geoip_failures,
+            self._live_session.total_geoip_failures,
+        ))
+        return super().fetch(url, **kwargs)
+
+
+def _geoip_wave(
+    tmp_path,
+    *,
+    run_id,
+    claims,
+    actions,
+    page_kinds,
+    shard_size,
+    request_limit=1600,
+    byte_limit=400 * 1024 * 1024,
+):
+    """Script one wave and expose the streaks its decisions were made on.
+
+    ``snapshots`` holds ``(refreshes, dead exits in a row, dead exits this
+    run)`` as the live session stood before each page attempt, so a test reads
+    the counters directly instead of inferring them from the outcome.
+    """
+
+    raw = _raw_store(tmp_path)
+    control = BudgetAwareFakeControl(raw)
+    control.run.update(request_limit=request_limit, byte_limit=byte_limit)
+    live_session = _LiveFetchSession()
+    claims = iter(claims)
+    control.claim_targets = lambda *args, **kwargs: next(claims)
+    snapshots = []
+
+    def factory(*_args):
+        return _StreakSnapshotFetcher(
+            control.events, actions, live_session, snapshots
+        )
+
+    pipeline = FBrefPipeline(
+        control,
+        raw,
+        generic_writer=FakeWriter(),
+        fetcher_factory=factory,
+        sleep=lambda _: None,
+        clock=lambda: NOW,
+    )
+
+    def run():
+        return pipeline.fetch_wave(
+            run_id,
+            worker_id="worker-1",
+            page_kinds=page_kinds,
+            settings=PipelineSettings(
+                run_type="current",
+                request_limit=request_limit,
+                byte_limit=byte_limit,
+                shard_size=shard_size,
+                request_reservation_bytes=4 * 1024 * 1024,
+                domain_interval_seconds=DEFAULT_DOMAIN_INTERVAL_SECONDS,
+            ),
+            _live_session=live_session,
+        )
+
+    return SimpleNamespace(
+        control=control,
+        live_session=live_session,
+        snapshots=snapshots,
+        run=run,
+        claims=claims,
+    )
+
+
+def test_geoip_transport_blips_leave_the_clearance_refreshes_intact(tmp_path):
+    """A dead exit is not a clearance the source rejected.
+
+    Four geo-ip-transport failures in a row used to spend four of the target's
+    re-solves, so the very next 403 deferred it.  Now they draw on their own
+    streak: the target keeps all MAX_CONSECUTIVE_CLEARANCE_REFRESHES of its
+    own, survives four dead exits *and* four rejections and comes back on its
+    ninth attempt.  That is four attempts more than the failure matrix has
+    slots for; the overflow is dropped, never an IndexError.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    dead_exits = MAX_CONSECUTIVE_GEOIP_FAILURES
+    refreshes = MAX_CONSECUTIVE_CLEARANCE_REFRESHES
+    attempts = [_geoip_lease(run_id, 9, epoch) for epoch in range(1, 10)]
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[[lease] for lease in attempts],
+        actions=iter(
+            [_GEOIP_TRANSPORT_FAILURE] * dead_exits
+            + [_REJECTED_CLEARANCE] * refreshes
+            + [None]
+        ),
+        page_kinds=["competition"],
+        shard_size=1,
+        request_limit=400,
+        byte_limit=100 * 1024 * 1024,
+    )
+
+    result = wave.run()
+
+    assert result.fetched == 1
+    assert result.failures == []
+    assert result.deferred_session_failures == 0
+    assert result.requeued_dead_clearance == dead_exits + refreshes
+    # Every failure kept the target in this run; none handed it back.
+    assert [
+        kwargs["session_retry"] for _, kwargs in wave.control.failed
+    ] == [True] * (dead_exits + refreshes)
+    assert next(wave.claims, None) is None
+    # The session as it stood before each of the nine attempts: a dead exit
+    # never moves the first column, and a rejection never resets the second.
+    assert wave.snapshots == [
+        *[(0, count, count) for count in range(dead_exits)],
+        *[(count, dead_exits, dead_exits) for count in range(refreshes + 1)],
+    ]
+    # The matrix has one slot per attempt a single streak could buy; the four
+    # attempts after that -- three rejections and the success -- have none.
+    assert result.failure_matrix == [
+        _failure_matrix_row(
+            attempts[0],
+            initial=_failure_matrix_cell(
+                "failed", "geo-ip-transport", attempts[0].attempt_id
+            ),
+            re_solve_1=_failure_matrix_cell(
+                "failed", "geo-ip-transport", attempts[1].attempt_id
+            ),
+            re_solve_2=_failure_matrix_cell(
+                "failed", "geo-ip-transport", attempts[2].attempt_id
+            ),
+            re_solve_3=_failure_matrix_cell(
+                "failed", "geo-ip-transport", attempts[3].attempt_id
+            ),
+            re_solve_4=_failure_matrix_cell(
+                "failed", "http-403", attempts[4].attempt_id
+            ),
+        )
+    ]
+    assert result.streak_transitions == [
+        # Recorded, but moving neither published counter.
+        *(
+            _failure_matrix_streak("session_failure", lease, (0, 0), (0, 0))
+            for lease in attempts[:dead_exits]
+        ),
+        *(
+            _failure_matrix_streak(
+                "session_failure", lease, (count, 0), (count + 1, 0)
+            )
+            for count, lease in enumerate(attempts[dead_exits:-1])
+        ),
+        _failure_matrix_streak("success", attempts[-1], (refreshes, 0), (0, 0)),
+    ]
+    # A productive page clears both streaks; the run-wide count only grows.
+    assert wave.live_session.consecutive_clearance_refreshes == 0
+    assert wave.live_session.consecutive_geoip_failures == 0
+    assert wave.live_session.total_geoip_failures == dead_exits
+
+
+@pytest.mark.parametrize(
+    ("failure", "diagnostic_class", "stays_in_run"),
+    [
+        (_GEOIP_TRANSPORT_FAILURE, "geo-ip-transport", True),
+        # Without the dead-exit signature the same verdict is about the
+        # clearance itself, and a current-enrichment page is still deferred at
+        # once.
+        ({"error_class": "clearance_failed"}, "clearance-failed", False),
+    ],
+)
+def test_one_geoip_transport_failure_does_not_exhaust_a_current_enrichment_page(
+    tmp_path, failure, diagnostic_class, stays_in_run
+):
+    """One dead exit must not cost a current-enrichment page its run.
+
+    ``season`` pages are not retried on a rejected clearance: the first
+    session failure defers them, because a source that refuses a fresh
+    clearance will refuse the next one too.  A dead exit says nothing of the
+    kind -- no browser ever started -- so it gets the re-solve any other page
+    gets.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    first, retry = (
+        _geoip_lease(run_id, 9, epoch, page_kind="season") for epoch in (1, 2)
+    )
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[[first], [retry]],
+        actions=iter([failure, None]),
+        page_kinds=["season"],
+        shard_size=1,
+        request_limit=400,
+        byte_limit=100 * 1024 * 1024,
+    )
+
+    result = wave.run()
+
+    [(lease, kwargs)] = wave.control.failed
+    assert lease is first
+    # ``session_retry`` keeps the target in this run; its absence means it was
+    # handed back to the queue.
+    assert kwargs.get("session_retry", False) is stays_in_run
+    assert result.fetched == int(stays_in_run)
+    assert result.deferred_session_failures == int(not stays_in_run)
+    assert result.failure_matrix == [
+        _failure_matrix_row(
+            first,
+            initial=_failure_matrix_cell(
+                "failed", diagnostic_class, first.attempt_id
+            ),
+            **(
+                {"re_solve_1": _failure_matrix_cell(
+                    "success", None, retry.attempt_id
+                )}
+                if stays_in_run
+                else {}
+            ),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "dead_exits",
+    [MAX_CONSECUTIVE_GEOIP_FAILURES, MAX_CONSECUTIVE_GEOIP_FAILURES + 1],
+)
+def test_consecutive_geoip_transport_failures_exhaust_a_target_at_their_limit(
+    tmp_path, dead_exits
+):
+    """Dead exits draw on their own streak, bounded exactly like the refreshes.
+
+    MAX_CONSECUTIVE_GEOIP_FAILURES in a row still leaves the target in this
+    run; one more returns it to the queue.  The limit is the refresh streak's
+    own on purpose, so a dead pool costs a target the same number of paid
+    sessions a rejecting source does.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    attempts = [
+        _geoip_lease(run_id, 9, epoch)
+        for epoch in range(1, dead_exits + 2)
+    ]
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[[lease] for lease in attempts],
+        actions=iter([_GEOIP_TRANSPORT_FAILURE] * dead_exits + [None]),
+        page_kinds=["competition"],
+        shard_size=1,
+        request_limit=400,
+        byte_limit=100 * 1024 * 1024,
+    )
+
+    result = wave.run()
+
+    exhausted = dead_exits > MAX_CONSECUTIVE_GEOIP_FAILURES
+    assert result.fetched == int(not exhausted)
+    assert result.deferred_session_failures == int(exhausted)
+    assert result.requeued_dead_clearance == dead_exits
+    # Re-solves up to the limit keep the target in this run; the dead exit
+    # past it hands the target back instead of buying another session.
+    assert [
+        kwargs.get("session_retry", False) for _, kwargs in wave.control.failed
+    ] == [True] * (dead_exits - int(exhausted)) + [False] * int(exhausted)
+    if exhausted:
+        assert wave.control.failed[-1][1]["requeue"] is True
+        assert (
+            wave.control.failed[-1][1]["retry_delay_seconds"]
+            == CLEARANCE_EXHAUSTED_RETRY_DELAY_SECONDS
+        )
+
+
+@pytest.mark.parametrize(
+    ("dead_exits_per_rejection", "expected"),
+    [
+        pytest.param(
+            1,
+            # A dead exit, a rejection, a dead exit, ...: the count climbs
+            # straight through the rejections and ends the target on the
+            # ninth attempt.
+            [
+                (attempt // 2, (attempt + 1) // 2, (attempt + 1) // 2)
+                for attempt in range(2 * MAX_CONSECUTIVE_GEOIP_FAILURES + 1)
+            ],
+            id="alternating",
+        ),
+        pytest.param(
+            MAX_CONSECUTIVE_GEOIP_FAILURES,
+            # A burst of dead exits, then a rejection: every rejection used to
+            # hand back the whole burst.
+            [
+                (0, count, count)
+                for count in range(MAX_CONSECUTIVE_GEOIP_FAILURES + 1)
+            ]
+            + [(1, MAX_CONSECUTIVE_GEOIP_FAILURES, MAX_CONSECUTIVE_GEOIP_FAILURES)],
+            id="dead-exits-then-rejection",
+        ),
+    ],
+)
+def test_rejections_do_not_hand_a_target_its_geoip_budget_back(
+    tmp_path, dead_exits_per_rejection, expected
+):
+    """A rejected clearance does not reset the target's dead-exit count.
+
+    The two failures draw on separate budgets and clear neither, so a target
+    mixing them ends on whichever limit it reaches first: five dead exits and
+    at most four rejections, nine attempts in all.  Clearing the dead-exit
+    count on every rejection used to let one target buy
+    (MAX_CONSECUTIVE_GEOIP_FAILURES + 1) x (MAX_CONSECUTIVE_CLEARANCE_REFRESHES
+    + 1) sessions -- 25 when four dead exits precede each rejection.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    bound = MAX_CONSECUTIVE_GEOIP_FAILURES + MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1
+    # Enough rejections to exhaust the target through the refresh limit, which
+    # is what the reset used to require: the wave, not the script, has to be
+    # what stops the target.
+    actions = (
+        [_GEOIP_TRANSPORT_FAILURE] * dead_exits_per_rejection
+        + [_CLEARANCE_FAILED]
+    ) * (MAX_CONSECUTIVE_CLEARANCE_REFRESHES + 1)
+    attempts = [
+        _geoip_lease(run_id, 9, epoch) for epoch in range(1, len(actions) + 1)
+    ]
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[[lease] for lease in attempts],
+        actions=iter(actions),
+        page_kinds=["competition"],
+        shard_size=1,
+        request_limit=400,
+        byte_limit=100 * 1024 * 1024,
+    )
+
+    result = wave.run()
+
+    # (refreshes, dead exits of this target, dead exits this run) before each
+    # attempt: every rejection is still under its own limit, so it is the
+    # fifth dead exit that ends the target.
+    assert len(wave.snapshots) <= bound
+    assert wave.snapshots == expected
+    assert next(wave.claims, None) is not None
+    assert result.fetched == 0
+    assert result.requeued_dead_clearance == len(expected)
+    assert result.deferred_session_failures == 1
+    assert [
+        kwargs.get("session_retry", False) for _, kwargs in wave.control.failed
+    ] == [True] * (len(expected) - 1) + [False]
+    assert wave.control.failed[-1][1]["requeue"] is True
+
+
+def test_target_local_failure_starts_the_next_target_with_a_fresh_geoip_budget(
+    tmp_path,
+):
+    """The dead-exit count is its target's own, not a verdict on the pool.
+
+    Four dead exits and then an HTTP 500 finish the first target on its own
+    page.  The second starts from zero and gets all
+    MAX_CONSECUTIVE_GEOIP_FAILURES + 1 of its attempts instead of being handed
+    back on its first dead exit; only the run-wide count keeps the first
+    target's.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    dead_exits = MAX_CONSECUTIVE_GEOIP_FAILURES
+    # Five attempts each: four dead exits, then the verdict that ends the
+    # target.
+    first = [_geoip_lease(run_id, 9, epoch) for epoch in range(1, dead_exits + 2)]
+    second = [
+        _geoip_lease(run_id, 12, epoch) for epoch in range(1, dead_exits + 2)
+    ]
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[
+            # The wave owns every target up front; only re-solves are claimed
+            # one at a time, between the attempts of the target they belong to.
+            [first[0], second[0]],
+            *([lease] for lease in first[1:]),
+            *([lease] for lease in second[1:]),
+        ],
+        actions=iter(
+            [_GEOIP_TRANSPORT_FAILURE] * dead_exits
+            + [_TARGET_LOCAL_FAILURE]
+            + [_GEOIP_TRANSPORT_FAILURE] * (dead_exits + 1)
+        ),
+        page_kinds=["competition"],
+        shard_size=2,
+    )
+
+    result = wave.run()
+
+    # (refreshes, dead exits of this target, dead exits this run) before each
+    # attempt: the HTTP 500 starts the second target from zero, and the
+    # run-wide count is the only one that keeps the first target's dead exits.
+    assert wave.snapshots == [
+        *[(0, count, count) for count in range(dead_exits)],
+        (0, dead_exits, dead_exits),
+        *[(0, count, dead_exits + count) for count in range(dead_exits + 1)],
+    ]
+    assert result.fetched == 0
+    assert result.failures == []
+    assert result.deferred_target_failures == ["fbref:competition:9:http_status"]
+    assert result.deferred_session_failures == 1
+    assert result.requeued_dead_clearance == 2 * dead_exits + 1
+    # The HTTP 500 is the first target's own verdict: it hands the target back
+    # without a re-solve, exactly as the second target's last dead exit does.
+    assert [
+        kwargs.get("session_retry", False) for _, kwargs in wave.control.failed
+    ] == [True] * dead_exits + [False] + [True] * dead_exits + [False]
+
+
+def test_run_wide_geoip_transport_failures_exhaust_every_later_target(tmp_path):
+    """The dead-exit streak is bounded per run as well as per target.
+
+    A pool whose exits are mostly dead can keep every target under its own
+    streak indefinitely: four dead exits, one lucky page, four more.  Once the
+    run has seen MAX_GEOIP_FAILURES_PER_RUN of them the next one defers its
+    target at once, whatever that target's own streak looks like, and the wave
+    ends through the ordinary MAX_CLEARANCE_EXHAUSTED_TARGETS streak.
+    """
+
+    run_id = str(uuid.UUID(int=1))
+    per_target = MAX_CONSECUTIVE_GEOIP_FAILURES
+    lucky, remainder = divmod(MAX_GEOIP_FAILURES_PER_RUN, per_target)
+    # Targets that stay under their own streak and still come back, absorbing
+    # exactly the run-wide allowance between them.
+    blips = [per_target] * lucky + ([remainder] if remainder else [])
+    lucky_claims = [
+        [
+            _geoip_lease(run_id, 10 + index, epoch)
+            for epoch in range(1, count + 2)
+        ]
+        for index, count in enumerate(blips)
+    ]
+    unlucky_claims = [
+        [_geoip_lease(run_id, 50 + index)]
+        for index in range(MAX_CLEARANCE_EXHAUSTED_TARGETS)
+    ]
+    actions = iter(
+        [
+            action
+            for count in blips
+            for action in [_GEOIP_TRANSPORT_FAILURE] * count + [None]
+        ]
+        + [_GEOIP_TRANSPORT_FAILURE] * MAX_CLEARANCE_EXHAUSTED_TARGETS
+    )
+    wave = _geoip_wave(
+        tmp_path,
+        run_id=run_id,
+        claims=[
+            # The wave owns every target up front; only re-solves are claimed
+            # one at a time, between the attempts of the target they belong to.
+            [claim[0] for claim in lucky_claims + unlucky_claims],
+            *([lease] for claim in lucky_claims for lease in claim[1:]),
+        ],
+        actions=actions,
+        page_kinds=["competition"],
+        shard_size=len(blips) + MAX_CLEARANCE_EXHAUSTED_TARGETS,
+    )
+
+    with pytest.raises(
+        FetchWaveError, match="clearance_session_refreshes_exhausted="
+    ) as excinfo:
+        wave.run()
+
+    result = excinfo.value.result
+    assert result.fetched == len(blips)
+    assert result.deferred_session_failures == MAX_CLEARANCE_EXHAUSTED_TARGETS
+    assert (
+        result.requeued_dead_clearance
+        == MAX_GEOIP_FAILURES_PER_RUN + MAX_CLEARANCE_EXHAUSTED_TARGETS
+    )
+    # (refreshes, dead exits in a row, dead exits this run) before each
+    # attempt.  A lucky target's fetched page clears its dead-exit streak; an
+    # unlucky one starts from a streak the previous target's exhaustion had
+    # just cleared, and is deferred on that single dead exit anyway.  No page
+    # in the wave ever spent a clearance refresh.
+    expected = []
+    seen = 0
+    for count in blips:
+        expected += [(0, streak, seen + streak) for streak in range(count + 1)]
+        seen += count
+    assert seen == MAX_GEOIP_FAILURES_PER_RUN
+    expected += [
+        (0, 0, seen + index)
+        for index in range(MAX_CLEARANCE_EXHAUSTED_TARGETS)
+    ]
+    assert wave.snapshots == expected
+    assert [
+        transition["after"]["clearance_exhausted_targets"]
+        for transition in result.streak_transitions
+        if transition["event"] == "target_exhausted"
+    ] == list(range(1, MAX_CLEARANCE_EXHAUSTED_TARGETS + 1))
     document = result.as_dict()
     assert json.loads(json.dumps(document)) == document
 

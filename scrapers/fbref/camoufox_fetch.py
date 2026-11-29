@@ -136,8 +136,15 @@ _SERVER_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 GEOIP_REQUEST_RESERVATION = 1
 GEOIP_LOOKUP_URL = "https://api.ipify.org"
 GEOIP_RESPONSE_LIMIT_BYTES = 64
-GEOIP_CONNECT_TIMEOUT_SECONDS = 3.0
-GEOIP_READ_TIMEOUT_SECONDS = 3.0
+# Each deadline must outlast the proxy hop in front of the lookup. At its
+# defaults fbref_proxy_filter gives a lease 5.0s to connect upstream and then
+# 4.0s for the provider to answer with headers (9.0s together); a 3.0s client
+# deadline gave up while the filter was still willing to serve the lease and
+# filed a slow-but-live exit as ``geo-ip-transport``. One dead exit now costs at
+# most 20s; how many of those a target and a run may spend is bounded
+# separately in the pipeline.
+GEOIP_CONNECT_TIMEOUT_SECONDS = 10.0
+GEOIP_READ_TIMEOUT_SECONDS = 10.0
 GEOIP_BYTE_RESERVATION_BYTES = (
     BROWSER_REQUEST_FIXED_OVERHEAD_BYTES + GEOIP_RESPONSE_LIMIT_BYTES
 )
