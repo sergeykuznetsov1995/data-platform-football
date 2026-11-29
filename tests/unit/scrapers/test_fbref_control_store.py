@@ -806,7 +806,7 @@ def test_due_cohort_uses_explicit_publication_admission_tiers():
     selected = {}
 
     def handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             selected["run_sql"] = sql
             return [{"status": "running"}], 1
         if "SELECT frontier.target_id" in sql:
@@ -859,7 +859,7 @@ def test_due_cohort_promotes_spine_starved_past_its_freshness_sla():
     selected = {}
 
     def handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             return [{"status": "running"}], 1
         if "SELECT frontier.target_id" in sql:
             selected["sql"] = sql
@@ -902,7 +902,7 @@ def test_due_cohort_rechecks_cross_run_membership_after_frontier_lock():
     inserted = []
 
     def handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             return [{"status": "running"}], 1
         if "SELECT frontier.target_id" in sql:
             return [
@@ -1066,7 +1066,7 @@ def test_due_cohort_scope_is_narrowed_to_due_candidates():
     seen = {}
 
     def handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             return [{"status": "running"}], 1
         if "SELECT frontier.target_id" in sql:
             seen["sql"] = sql
@@ -1125,6 +1125,201 @@ def test_due_cohort_scope_is_narrowed_to_due_candidates():
     )
 
 
+def _due_cohort_handler(run_row, seen, aliases=()):
+    """Answer the run fence, the alias lookup and an empty due cohort."""
+
+    def handler(sql, params):
+        if sql.startswith("SELECT status, metadata FROM fbref_control.crawl_run"):
+            return [run_row], 1
+        if "FROM fbref_control.season_alias" in sql:
+            seen["alias_sql"] = sql
+            seen["alias_params"] = params
+            return [
+                {"competition_id": competition_id, "alias": alias}
+                for competition_id, alias in aliases
+            ], len(aliases)
+        if "SELECT frontier.target_id" in sql:
+            seen["sql"] = sql
+            seen["params"] = params
+            return [], 0
+        if "SELECT COALESCE(max(ordinal)" in sql:
+            return [{"next_ordinal": 0}], 1
+        raise AssertionError(sql)
+
+    return handler
+
+
+def _scope_candidates(sql):
+    """Return the ``scope_candidates`` CTE of a captured admission statement."""
+    return sql[: sql.index("declared_scope AS (")]
+
+
+_CAMPAIGN_RUN_ROW = {
+    "status": "running",
+    "metadata": {
+        "history_campaign": "adult-men-2026-v1",
+        "history_seasons": [{"competition_id": "25", "season_id": "2026"}],
+    },
+}
+
+
+def test_history_campaign_due_cohort_pins_scope_candidates_to_the_pinned_season():
+    run_id = str(uuid.uuid4())
+    campaign = {}
+    ordinary = {}
+
+    def admit(run_row, seen):
+        store = ControlStore(
+            "postgresql://airflow:pw@postgres/airflow",
+            connection_factory=FakeFactory(
+                _due_cohort_handler(run_row, seen, aliases=[("25", "2025-2026")])
+            ),
+        )
+        assert (
+            store.create_due_run_cohort(
+                run_id,
+                page_kinds=("match",),
+                refresh_policies=("historical_once",),
+                limit=5,
+            )
+            == []
+        )
+
+    admit(_CAMPAIGN_RUN_ROW, campaign)
+    admit({"status": "running", "metadata": {}}, ordinary)
+
+    # The pinned canonical season is widened by its aliases once, instead of
+    # evaluating the per-row history_seasons fence over every due page.
+    assert campaign["alias_sql"] == (
+        "SELECT competition_id, alias FROM fbref_control.season_alias "
+        "WHERE source = 'fbref' AND (competition_id, season_id) IN "
+        "(SELECT * FROM unnest(%s::text[], %s::text[]))"
+    )
+    assert campaign["alias_params"] == (["25"], ["2026"])
+    assert "alias_sql" not in ordinary
+
+    sql = campaign["sql"]
+    pinned = _scope_candidates(sql)
+    assert pinned[: pinned.index("WHERE (")] == (
+        "WITH scope_candidates AS MATERIALIZED ( "
+        "SELECT DISTINCT candidate_frontier.target_id FROM ( "
+        "SELECT f.target_id FROM fbref_control.page_frontier AS f "
+        "JOIN unnest(%s::text[], %s::text[]) AS pin(competition_id, season_key) "
+        "ON f.source = 'fbref' "
+        "AND f.source_ids ->> 'competition_id' = pin.competition_id "
+        "AND f.source_ids ->> 'season_id' = pin.season_key UNION "
+        "SELECT e.child_target_id AS target_id "
+        "FROM fbref_control.frontier_provenance AS e "
+        "JOIN unnest(%s::text[], %s::text[]) AS pin(competition_id, season_key) "
+        "ON e.carried_competition_id = pin.competition_id "
+        "AND e.carried_season_id = pin.season_key ) AS pinned_targets "
+        "JOIN fbref_control.page_frontier AS candidate_frontier "
+        "ON candidate_frontier.target_id = pinned_targets.target_id "
+    )
+    # The frontier and the provenance lookups each take the canonical season
+    # id together with every alias of it, as positional key pairs.
+    keys = (["25", "25"], ["2025-2026", "2026"])
+    filters = (["match"], ["match"], ["historical_once"], ["historical_once"])
+    assert campaign["params"][:4] == (*keys, *keys)
+    # The due predicates and the whole statement behind the candidate CTE are
+    # the ordinary admission verbatim: membership is still decided by the same
+    # fence, only over the pinned candidates.
+    unpinned = _scope_candidates(ordinary["sql"])
+    assert pinned[pinned.index("WHERE (") :] == unpinned[unpinned.index("WHERE (") :]
+    assert sql[len(pinned) :] == ordinary["sql"][len(unpinned) :]
+    assert campaign["params"][4:8] == filters == ordinary["params"][:4]
+    assert campaign["params"][8:] == ordinary["params"][4:]
+    assert "JOIN scope_candidates AS cohort_candidate" in sql
+    assert "jsonb_array_elements(campaign_run.metadata->'history_seasons')" in sql
+    assert "FOR UPDATE OF frontier SKIP LOCKED" in sql
+
+
+@pytest.mark.parametrize("metadata", [
+    {"history_campaign": "adult-men-2026-v1", "history_seasons": []},
+    {"history_campaign": "adult-men-2026-v1"},
+    {
+        "history_campaign": "adult-men-2026-v1",
+        "history_seasons": [{"competition_id": "25"}, {"season_id": "2026"}, "25/2026"],
+    },
+])
+def test_history_campaign_due_cohort_without_pinned_seasons_admits_nothing(metadata):
+    factory = FakeFactory(
+        _due_cohort_handler({"status": "running", "metadata": metadata}, {})
+    )
+
+    cohort = ControlStore(
+        "postgresql://airflow:pw@postgres/airflow",
+        connection_factory=factory,
+    ).create_due_run_cohort(str(uuid.uuid4()), limit=5)
+
+    # No page can satisfy the history_seasons fence without a pinned season,
+    # so neither the alias lookup nor the admission statement is issued.
+    assert cohort == []
+    assert [sql for sql, _ in factory.connections[0].fake_cursor.executions] == [
+        "SELECT status, metadata FROM fbref_control.crawl_run "
+        "WHERE run_id = %s FOR UPDATE"
+    ]
+
+
+@pytest.mark.parametrize("run_row", [
+    {"status": "running"},
+    {"status": "running", "metadata": None},
+    {"status": "running", "metadata": {}},
+    {
+        "status": "running",
+        "metadata": {"history_seasons": [{"competition_id": "25", "season_id": "2026"}]},
+    },
+])
+def test_ordinary_due_cohort_keeps_the_unpinned_scope_candidates(run_row):
+    run_id = str(uuid.uuid4())
+    seen = {}
+
+    assert (
+        ControlStore(
+            "postgresql://airflow:pw@postgres/airflow",
+            connection_factory=FakeFactory(_due_cohort_handler(run_row, seen)),
+        ).create_due_run_cohort(run_id, limit=5)
+        == []
+    )
+
+    # Only a history campaign is pinned: an ordinary run still scopes every
+    # due page and issues no season lookup.
+    assert "alias_sql" not in seen
+    assert "pinned_targets" not in seen["sql"]
+    assert _scope_candidates(seen["sql"]) == (
+        "WITH scope_candidates AS MATERIALIZED ( "
+        "SELECT candidate_frontier.target_id "
+        "FROM fbref_control.page_frontier AS candidate_frontier WHERE ( "
+        "candidate_frontier.state IN ('queued', 'retry') OR ( "
+        "candidate_frontier.state = 'fetched' "
+        "AND candidate_frontier.next_fetch_at IS NOT NULL "
+        "AND candidate_frontier.next_fetch_at <= clock_timestamp() ) ) "
+        "AND (candidate_frontier.next_fetch_at IS NULL "
+        "OR candidate_frontier.next_fetch_at <= clock_timestamp()) "
+        "AND (candidate_frontier.retry_after IS NULL "
+        "OR candidate_frontier.retry_after <= clock_timestamp()) "
+        "AND (%s::text[] IS NULL OR candidate_frontier.page_kind = ANY(%s::text[])) "
+        "AND (%s::text[] IS NULL OR candidate_frontier.refresh_policy = ANY(%s::text[])) ), "
+    )
+    assert seen["params"] == (
+        None,
+        None,
+        None,
+        None,
+        [kind for kind in DISCOVERY_SPINE_PAGE_KINDS if kind != "season"],
+        [kind for kind in DISCOVERY_SPINE_PAGE_KINDS if kind != "season"],
+        list(OTHER_PUBLICATION_CRITICAL_PAGE_KINDS),
+        None,
+        None,
+        None,
+        None,
+        run_id,
+        run_id,
+        run_id,
+        5,
+    )
+
+
 def test_no_frontier_scope_cte_scans_the_whole_provenance_on_the_claim_path():
     """Neither batch operator may walk provenance without a candidate fence."""
 
@@ -1137,7 +1332,7 @@ def test_no_frontier_scope_cte_scans_the_whole_provenance_on_the_claim_path():
     cohort_seen = {}
 
     def cohort_handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             return [{"status": "running"}], 1
         if "SELECT frontier.target_id" in sql:
             cohort_seen["sql"] = sql
@@ -2694,7 +2889,7 @@ def test_1325_due_and_claim_cap_old_cohorts_and_small_budget(limit, cap):
     seen = {}
     run_id = str(uuid.uuid4())
     def handler(sql, params):
-        if "SELECT status FROM fbref_control.crawl_run" in sql:
+        if "SELECT status, metadata FROM fbref_control.crawl_run" in sql:
             return [{"status": "running"}], 1
         if "END AS admission_tier" in sql:
             seen["due"] = sql
