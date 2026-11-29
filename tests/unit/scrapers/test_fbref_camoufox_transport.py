@@ -21,7 +21,9 @@ from scrapers.fbref.camoufox_fetch import (
     CamoufoxFbrefTransport,
     FIREFOX_METERED_NETWORK_PREFS,
     GEOIP_BYTE_RESERVATION_BYTES,
+    GEOIP_CONNECT_TIMEOUT_SECONDS,
     GEOIP_LOOKUP_URL,
+    GEOIP_READ_TIMEOUT_SECONDS,
     GEOIP_REQUEST_RESERVATION,
     GeoIPTransportError,
     UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES,
@@ -2362,12 +2364,44 @@ def test_geoip_resolver_is_one_bounded_attempt_without_redirects(monkeypatch):
     # incomparable with the declared one, and that comparison is the only
     # detector this lookup has for a body cut short without an exception.
     assert call.kwargs["headers"]["Accept-Encoding"] == "identity"
-    assert isinstance(call.kwargs["timeout"], tuple)
+    # The lookup is bounded by exactly these two deadlines, so the constants
+    # below are what the transport really waits for -- not a documentation
+    # figure.
+    assert call.kwargs["timeout"] == (
+        GEOIP_CONNECT_TIMEOUT_SECONDS,
+        GEOIP_READ_TIMEOUT_SECONDS,
+    )
     response.raw.read.assert_called_once_with(65, decode_content=True)
     response.close.assert_called_once_with()
     assert session.trust_env is False
     assert session.mount.call_count == 2
     session.close.assert_called_once_with()
+
+
+@pytest.mark.unit
+def test_geoip_timeouts_outlast_the_proxy_filter_lease_hop():
+    """Each deadline must exceed what the proxy filter may spend on the lease.
+
+    fbref_proxy_filter bounds a lease at LEASE_UPSTREAM_CONNECT_TIMEOUT_SECONDS
+    to connect upstream plus LEASE_PROVIDER_HEAD_TIMEOUT_SECONDS for the
+    provider to answer with headers. A client deadline under that sum gives up
+    while the filter is still willing to serve the lease, and the lookup is
+    then filed as ``geo-ip-transport`` -- indistinguishable from an exit that
+    never answered at all.  The sum is read from the filter itself, so the two
+    sides cannot drift apart unnoticed.
+    """
+    from scripts.fbref_proxy.filter_proxy import (
+        LEASE_PROVIDER_HEAD_TIMEOUT_SECONDS,
+        LEASE_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+    )
+
+    lease_hop = (
+        LEASE_UPSTREAM_CONNECT_TIMEOUT_SECONDS + LEASE_PROVIDER_HEAD_TIMEOUT_SECONDS
+    )
+    # Pinned at the threshold rather than the current value: the constants may
+    # only move away from it, never back under it.
+    assert GEOIP_CONNECT_TIMEOUT_SECONDS >= lease_hop
+    assert GEOIP_READ_TIMEOUT_SECONDS >= lease_hop
 
 
 def _install_pinned_geoip_database(monkeypatch, tmp_path, raw=b"pinned-geolite"):
