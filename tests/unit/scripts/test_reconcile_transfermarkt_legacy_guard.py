@@ -6,13 +6,12 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from dags.scripts import reconcile_transfermarkt_legacy_guard as rec
-from scrapers.transfermarkt import core, native_writer, write_journal
+from scrapers.transfermarkt import native_writer, write_journal
 
 
 OLD_INTENT = "ae92bab8a4dbb864178bc98682a4c0549fc5c38307b91fc36f76338b025a61d6"
@@ -25,6 +24,16 @@ NEXT_RUN = "tm-core-ff0bb6dc786f8c3f008e7616de1b7eb5"
 NEXT_DIGEST = native_writer._digest({"plans": [NEXT_PLAN_HASH], "run_id": NEXT_RUN})
 
 TABLE = "transfermarkt_transfer_events"
+
+
+def _snapshot_tree(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
 
 
 class FakeCursor:
@@ -48,7 +57,18 @@ class FakeCursor:
             else:
                 (run_id,) = params
                 self._rows = [
-                    (r["receipt_id"], r["plan_sha256"], r["run_id"], r["target_table"], "transfer_events", "[]", None, "", None, "")
+                    (
+                        r["receipt_id"],
+                        r["plan_sha256"],
+                        r["run_id"],
+                        r["target_table"],
+                        "transfer_events",
+                        "[]",
+                        None,
+                        "",
+                        None,
+                        "",
+                    )
                     for r in self._conn.ops_receipts
                     if r["run_id"] == run_id
                 ]
@@ -92,27 +112,39 @@ class FakeTrinoConnection:
         self,
         *,
         ops_receipts: list[dict[str, Any]] | None = None,
-        snapshots: list[tuple[int, datetime, str]] | None = None,
+        snapshots: list[tuple[int, int | None, datetime, str]] | None = None,
         snapshot_rows: dict[int, list[tuple[str, tuple[Any, ...]]]] | None = None,
         current_rows: list[tuple[str, tuple[Any, ...]]] | None = None,
     ) -> None:
         self.ops_receipts = ops_receipts or []
-        self.snapshots = snapshots if snapshots is not None else [
-            (4717147627253217446, datetime(2026, 11, 22, 6, 40, 10, tzinfo=timezone.utc), "append"),
-            (4790902486473785087, datetime(2026, 11, 22, 6, 40, 12, tzinfo=timezone.utc), "append"),
-            (1163268074107578789, datetime(2026, 11, 22, 7, 44, 51, tzinfo=timezone.utc), "overwrite"),
-            (1779063516647346965, datetime(2026, 11, 22, 7, 44, 54, tzinfo=timezone.utc), "append"),
-        ]
-        self.snapshot_rows = snapshot_rows if snapshot_rows is not None else {
-            4717147627253217446: [],
-            4790902486473785087: [(OLD_RUN, ("192279",))],
-            1163268074107578789: [(NEXT_RUN, ("192279",))],
-            1779063516647346965: [(NEXT_RUN, ("192279",)), (NEXT_RUN, ("262749",))],
-        }
-        self.current_rows = current_rows if current_rows is not None else [
-            (NEXT_RUN, ("192279",)),
-            (NEXT_RUN, ("262749",)),
-        ]
+        self.snapshots = (
+            snapshots
+            if snapshots is not None
+            else [
+                (4717147627253217446, None, datetime(2026, 11, 22, 6, 40, 10, tzinfo=timezone.utc), "append"),
+                (4790902486473785087, 4717147627253217446, datetime(2026, 11, 22, 6, 40, 12, tzinfo=timezone.utc), "append"),
+                (1163268074107578789, 4790902486473785087, datetime(2026, 11, 22, 7, 44, 51, tzinfo=timezone.utc), "overwrite"),
+                (1779063516647346965, 1163268074107578789, datetime(2026, 11, 22, 7, 44, 54, tzinfo=timezone.utc), "append"),
+            ]
+        )
+        self.snapshot_rows = (
+            snapshot_rows
+            if snapshot_rows is not None
+            else {
+                4717147627253217446: [],
+                4790902486473785087: [(OLD_RUN, ("192279",))],
+                1163268074107578789: [(NEXT_RUN, ("192279",))],
+                1779063516647346965: [(NEXT_RUN, ("192279",)), (NEXT_RUN, ("262749",))],
+            }
+        )
+        self.current_rows = (
+            current_rows
+            if current_rows is not None
+            else [
+                (NEXT_RUN, ("192279",)),
+                (NEXT_RUN, ("262749",)),
+            ]
+        )
         self.closed = False
 
     def cursor(self) -> FakeCursor:
@@ -168,7 +200,9 @@ def _setup_nov22_journal(
     before_snapshot: int | None = None,
     include_corroborating: bool = True,
     old_status: str = "finished",
+    interleave_corroborating: bool = False,
 ) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     journal_dir = tmp_path / "write-journal"
     monkeypatch.setenv("TM_CORE_WRITE_JOURNAL_DIR", str(journal_dir))
     lock_file = tmp_path / "writer.lock"
@@ -180,14 +214,15 @@ def _setup_nov22_journal(
     lines: list[dict[str, Any]] = [
         {"digest": OLD_INTENT, "identity": {"digest": OLD_DIGEST, "run_id": OLD_RUN}, "status": "pending"},
     ]
+    if include_corroborating and interleave_corroborating:
+        # NEXT_INTENT starts BEFORE OLD_INTENT finishes!
+        lines.append({"digest": NEXT_INTENT, "identity": {"digest": NEXT_DIGEST, "run_id": NEXT_RUN}, "status": "pending"})
     if old_status == "finished":
         lines.append({"digest": OLD_INTENT, "status": "finished"})
-
     if include_corroborating:
-        lines.extend([
-            {"digest": NEXT_INTENT, "identity": {"digest": NEXT_DIGEST, "run_id": NEXT_RUN}, "status": "pending"},
-            {"digest": NEXT_INTENT, "status": "finished"},
-        ])
+        if not interleave_corroborating:
+            lines.append({"digest": NEXT_INTENT, "identity": {"digest": NEXT_DIGEST, "run_id": NEXT_RUN}, "status": "pending"})
+        lines.append({"digest": NEXT_INTENT, "status": "finished"})
     _write_index_lines(journal_dir, lines)
     _record_anchor(
         OLD_DIGEST,
@@ -234,8 +269,9 @@ def _make_transfer_plan(player_id: str) -> native_writer.NativeWritePlan:
     )
 
 
-def test_dry_run_discovers_exact_nov22_scope_without_writing(tmp_path, monkeypatch):
+def test_dry_run_discovers_exact_nov22_scope_without_mutating_journal(tmp_path, monkeypatch):
     journal_dir = _setup_nov22_journal(tmp_path, monkeypatch)
+    before_tree = _snapshot_tree(journal_dir)
     conn = FakeTrinoConnection()
 
     plan = rec.discover_legacy_guard_plan(conn, intent_digest=OLD_INTENT)
@@ -254,9 +290,8 @@ def test_dry_run_discovers_exact_nov22_scope_without_writing(tmp_path, monkeypat
     assert plan["inventory_record"]["acknowledgement"] == (
         rec.MISSING_ACK_SENTINEL_PREFIX + OLD_INTENT
     )
-    # Dry-run must not mutate disk.
-    assert not (journal_dir / "guard-inventories" / f"{OLD_INTENT}.json").exists()
-    assert not (journal_dir / "legacy-scopes" / TABLE / f"{OLD_INTENT}.json").exists()
+    # Dry-run MUST leave every file under journal_dir untouched (including finished-identities/).
+    assert _snapshot_tree(journal_dir) == before_tree
 
 
 def test_apply_publishes_guards_and_native_writer_enforces_exact_fencing(tmp_path, monkeypatch):
@@ -266,7 +301,7 @@ def test_apply_publishes_guards_and_native_writer_enforces_exact_fencing(tmp_pat
     unrelated = _make_transfer_plan("999999")
     fenced = _make_transfer_plan("192279")
 
-    # Also register NEXT_INTENT's own legacy guard so only OLD_INTENT is under test.
+    # Register NEXT_INTENT's own legacy guard so only OLD_INTENT is under test.
     next_guard = {
         TABLE: {
             "table": TABLE,
@@ -291,11 +326,11 @@ def test_apply_publishes_guards_and_native_writer_enforces_exact_fencing(tmp_pat
             conn, [unrelated], set(), run_id="fresh-run"
         )
 
-    # Run audited discovery + apply.
     plan = rec.discover_legacy_guard_plan(conn, intent_digest=OLD_INTENT)
     result = rec.apply_legacy_guard_plan(plan, require_shared_lock=True)
     assert result["applied"] is True
     assert result["fenced_scopes"] == ['[["player_id","192279"]]']
+    assert Path(result["migrated_path"]).exists()
 
     # Re-running discovery or apply must refuse overwrite.
     with pytest.raises(ValueError, match="already exists"):
@@ -342,6 +377,82 @@ def test_non_null_before_snapshot_and_extra_scopes(tmp_path, monkeypatch):
     ]
 
 
+def test_fail_closed_for_replace_mode_table_and_non_append_window_snapshot(tmp_path, monkeypatch):
+    journal_dir = tmp_path / "wj-replace"
+    monkeypatch.setenv("TM_CORE_WRITE_JOURNAL_DIR", str(journal_dir))
+    _write_index_lines(
+        journal_dir,
+        [
+            {"digest": OLD_INTENT, "identity": {"digest": OLD_DIGEST, "run_id": OLD_RUN}, "status": "pending"},
+            {"digest": OLD_INTENT, "status": "finished"},
+        ],
+    )
+    _record_anchor(OLD_DIGEST, {"transfermarkt_squad_memberships": None})
+    with pytest.raises(ValueError, match="only 'merge' tables"):
+        rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
+
+    # Non-append (overwrite/delete) snapshot inside window must fail closed.
+    _setup_nov22_journal(tmp_path / "wj-op", monkeypatch)
+    overwrite_conn = FakeTrinoConnection(
+        snapshots=[
+            (4717147627253217446, None, datetime(2026, 11, 22, 6, 40, 10, tzinfo=timezone.utc), "append"),
+            (4790902486473785087, 4717147627253217446, datetime(2026, 11, 22, 6, 40, 12, tzinfo=timezone.utc), "overwrite"),
+        ]
+    )
+    with pytest.raises(ValueError, match="only 'append' snapshots"):
+        rec.discover_legacy_guard_plan(
+            overwrite_conn, intent_digest=OLD_INTENT, corroborating_intent=NEXT_INTENT
+        )
+
+
+def test_fail_closed_on_expired_root_or_broken_parent_lineage(tmp_path, monkeypatch):
+    _setup_nov22_journal(tmp_path / "wj-exp", monkeypatch, before_snapshot=None)
+    # Earliest surviving snapshot has a non-null parent_id (expired root!).
+    expired_root_conn = FakeTrinoConnection(
+        snapshots=[
+            (4717147627253217446, 9999999999, datetime(2026, 11, 22, 6, 40, 10, tzinfo=timezone.utc), "append"),
+            (4790902486473785087, 4717147627253217446, datetime(2026, 11, 22, 6, 40, 12, tzinfo=timezone.utc), "append"),
+        ]
+    )
+    with pytest.raises(ValueError, match="Broken or expired"):
+        rec.discover_legacy_guard_plan(
+            expired_root_conn, intent_digest=OLD_INTENT, corroborating_intent=NEXT_INTENT
+        )
+
+    # Non-null before_snapshot with broken intermediate parent link.
+    _setup_nov22_journal(tmp_path / "wj-broken", monkeypatch, before_snapshot=4717147627253217446)
+    broken_chain_conn = FakeTrinoConnection(
+        snapshots=[
+            (4717147627253217446, None, datetime(2026, 11, 22, 6, 40, 10, tzinfo=timezone.utc), "append"),
+            (4790902486473785087, 8888888888, datetime(2026, 11, 22, 6, 40, 12, tzinfo=timezone.utc), "append"),
+        ]
+    )
+    with pytest.raises(ValueError, match="Broken or expired"):
+        rec.discover_legacy_guard_plan(
+            broken_chain_conn, intent_digest=OLD_INTENT, corroborating_intent=NEXT_INTENT
+        )
+
+
+def test_fail_closed_when_corroborating_intent_started_before_target_finished(tmp_path, monkeypatch):
+    _setup_nov22_journal(tmp_path, monkeypatch, interleave_corroborating=True)
+    with pytest.raises(ValueError, match="No verified corroborating intent anchor"):
+        rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
+
+
+def test_fail_closed_when_later_snapshot_leaks_uncorroborated_scope(tmp_path, monkeypatch):
+    _setup_nov22_journal(tmp_path, monkeypatch)
+    leak_later_conn = FakeTrinoConnection(
+        snapshot_rows={
+            4717147627253217446: [],
+            4790902486473785087: [(OLD_RUN, ("192279",))],
+            1163268074107578789: [(OLD_RUN, ("777777",)), (NEXT_RUN, ("192279",))],
+            1779063516647346965: [(NEXT_RUN, ("192279",)), (NEXT_RUN, ("262749",))],
+        }
+    )
+    with pytest.raises(ValueError, match="Later snapshot .* uncorroborated scopes"):
+        rec.discover_legacy_guard_plan(leak_later_conn, intent_digest=OLD_INTENT)
+
+
 @pytest.mark.parametrize(
     "bad_scope",
     [
@@ -362,8 +473,8 @@ def test_invalid_extra_scope_rejected(tmp_path, monkeypatch, bad_scope):
         )
 
 
-def test_fail_closed_when_intent_missing_or_pending(tmp_path, monkeypatch):
-    journal_dir = _setup_nov22_journal(tmp_path, monkeypatch, old_status="pending")
+def test_fail_closed_when_intent_missing_pending_or_completed(tmp_path, monkeypatch):
+    journal_dir = _setup_nov22_journal(tmp_path / "wj-p", monkeypatch, old_status="pending")
     (journal_dir / f"{OLD_INTENT}.json").write_text(
         json.dumps({"identity": {"digest": OLD_DIGEST, "run_id": OLD_RUN}}),
         encoding="utf-8",
@@ -371,21 +482,23 @@ def test_fail_closed_when_intent_missing_or_pending(tmp_path, monkeypatch):
     conn = FakeTrinoConnection()
     with pytest.raises(ValueError, match="not found"):
         rec.discover_legacy_guard_plan(conn, intent_digest="0" * 64)
-    # Pending intents are excluded from guard_history() or rejected if non-finished.
-    with pytest.raises(ValueError, match="not found|expected 'finished'"):
+    with pytest.raises(ValueError, match="expected 'finished'"):
+        rec.discover_legacy_guard_plan(conn, intent_digest=OLD_INTENT)
+
+    # Finished in index.jsonl, but pending intent file still exists on disk.
+    journal_dir2 = _setup_nov22_journal(tmp_path / "wj-f", monkeypatch, old_status="finished")
+    (journal_dir2 / f"{OLD_INTENT}.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="Pending intent file still exists"):
         rec.discover_legacy_guard_plan(conn, intent_digest=OLD_INTENT)
 
 
-def test_fail_closed_when_local_receipt_exists(tmp_path, monkeypatch):
-    _setup_nov22_journal(tmp_path, monkeypatch)
+def test_fail_closed_when_local_or_ops_receipt_exists(tmp_path, monkeypatch):
+    _setup_nov22_journal(tmp_path / "wj-loc", monkeypatch)
     _record_verified_receipt(OLD_DIGEST, OLD_RUN)
-    conn = FakeTrinoConnection()
     with pytest.raises(ValueError, match="Local receipt already exists"):
-        rec.discover_legacy_guard_plan(conn, intent_digest=OLD_INTENT)
+        rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
 
-
-def test_fail_closed_when_bound_ops_receipt_exists(tmp_path, monkeypatch):
-    _setup_nov22_journal(tmp_path, monkeypatch)
+    _setup_nov22_journal(tmp_path / "wj-ops", monkeypatch)
     plan_hash = "c" * 64
     bound_id = native_writer._receipt_id(plan_hash, OLD_RUN, OLD_DIGEST)
     conn = FakeTrinoConnection(
@@ -433,15 +546,12 @@ def test_fail_closed_when_multi_table_anchor_or_unknown_table(tmp_path, monkeypa
         rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
 
 
-def test_fail_closed_when_no_verified_corroborating_anchor(tmp_path, monkeypatch):
-    _setup_nov22_journal(tmp_path, monkeypatch, include_corroborating=False)
+def test_fail_closed_when_corroborating_missing_or_unbound(tmp_path, monkeypatch):
+    _setup_nov22_journal(tmp_path / "wj-nocor", monkeypatch, include_corroborating=False)
     with pytest.raises(ValueError, match="No verified corroborating intent anchor"):
         rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
 
-
-def test_fail_closed_when_corroborating_receipt_unbound(tmp_path, monkeypatch):
-    _setup_nov22_journal(tmp_path, monkeypatch, include_corroborating=True)
-    # Tamper receipt's run_id so acknowledgement_bound returns False.
+    _setup_nov22_journal(tmp_path / "wj-unb", monkeypatch, include_corroborating=True)
     rcpt_path = write_journal._record_path("receipts", NEXT_DIGEST)
     rcpt_path.unlink()
     _record_verified_receipt(NEXT_DIGEST, "wrong-run-id")
@@ -460,13 +570,50 @@ def test_fail_closed_when_observed_scopes_empty_or_uncorroborated_current_scope(
     leak_conn = FakeTrinoConnection(
         current_rows=[(OLD_RUN, ("192279",)), (OLD_RUN, ("777777",))],
     )
-    with pytest.raises(ValueError, match="uncorroborated scopes"):
+    with pytest.raises(ValueError, match="Current table .* uncorroborated scopes"):
         rec.discover_legacy_guard_plan(leak_conn, intent_digest=OLD_INTENT)
 
 
-def test_apply_requires_shared_writer_lock(tmp_path, monkeypatch):
+def test_apply_refuses_preexisting_legacy_or_migrated_record_without_writing_inventory(
+    tmp_path, monkeypatch
+):
+    journal_dir = _setup_nov22_journal(tmp_path / "wj-leg", monkeypatch)
+    plan = rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
+    # Pre-create a conflicting legacy-scopes record.
+    write_journal._immutable_record(
+        write_journal._record_path(f"legacy-scopes/{TABLE}", OLD_INTENT),
+        {"table": TABLE, "digest": OLD_DIGEST, "warehouse": OLD_DIGEST, "scopes": ['[["player_id","1"]]']},
+    )
+    with pytest.raises(ValueError, match="legacy-scopes/.* already exists"):
+        rec.apply_legacy_guard_plan(plan, require_shared_lock=True)
+    # guard-inventories MUST NOT have been written!
+    assert not (journal_dir / "guard-inventories" / f"{OLD_INTENT}.json").exists()
+
+    journal_dir2 = _setup_nov22_journal(tmp_path / "wj-mig", monkeypatch)
+    plan2 = rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
+    write_journal._immutable_record(
+        write_journal._record_path("migrated-scopes", OLD_INTENT),
+        {"digest": OLD_DIGEST, "intent": OLD_INTENT},
+    )
+    with pytest.raises(ValueError, match="migrated-scopes record already exists"):
+        rec.apply_legacy_guard_plan(plan2, require_shared_lock=True)
+    assert not (journal_dir2 / "guard-inventories" / f"{OLD_INTENT}.json").exists()
+
+
+def test_apply_rejects_extra_guard_table_and_missing_shared_lock(tmp_path, monkeypatch):
     _setup_nov22_journal(tmp_path, monkeypatch)
     plan = rec.discover_legacy_guard_plan(FakeTrinoConnection(), intent_digest=OLD_INTENT)
+
+    tampered = json.loads(json.dumps(plan))
+    tampered["inventory_record"]["guards"]["transfermarkt_market_value_points"] = {
+        "table": "transfermarkt_market_value_points",
+        "digest": OLD_DIGEST,
+        "warehouse": OLD_DIGEST,
+        "scopes": ['[["player_id","192279"]]'],
+    }
+    with pytest.raises(ValueError, match="must target exactly"):
+        rec.apply_legacy_guard_plan(tampered, require_shared_lock=True)
+
     monkeypatch.delenv("TM_WRITER_LOCK_SHARED_FILE_ID", raising=False)
     with pytest.raises(RuntimeError, match="shared writer lock"):
         rec.apply_legacy_guard_plan(plan, require_shared_lock=True)
@@ -500,7 +647,6 @@ def test_cli_dry_run_apply_and_error(tmp_path, monkeypatch, capsys):
     assert out2["mode"] == "apply"
     assert out2["result"]["applied"] is True
 
-    # Missing intent exits 1 cleanly.
     with pytest.raises(SystemExit) as excinfo:
         rec.main(["--intent", "0" * 64])
     assert excinfo.value.code == 1
