@@ -1283,6 +1283,17 @@ class FBrefTypedBronzeWriter:
         validated = self._validate_match_batch(materialized)
         return self._persist_validated_match_batch(validated)
 
+    def _execute_replacement(self, sql: str) -> None:
+        execute_replacement = getattr(self.manager, "_execute_replacement", None)
+        if callable(execute_replacement):
+            execute_replacement(sql)
+            return
+        execute_committing = getattr(self.manager, "_execute_committing", None)
+        if callable(execute_committing):
+            execute_committing(sql)
+            return
+        self.manager.execute_query(sql)
+
     def persist_table_snapshot(
         self,
         result: DatasetParseResult,
@@ -1359,7 +1370,7 @@ class FBrefTypedBronzeWriter:
         # The insert branch can therefore be replayed without duplicating rows.
         names = ", ".join(f'"{name}"' for name in columns)
         values = ", ".join(f's."{name}"' for name in columns)
-        self.manager._execute_replacement(
+        self._execute_replacement(
             f"MERGE INTO {qualified} t USING (SELECT false AS remove_scope, {names} FROM {qualified_stage} "
             f"UNION ALL SELECT true AS remove_scope, {names} FROM (SELECT * FROM {qualified_stage} LIMIT 1)) s "
             f"ON s.remove_scope AND t.source_target_id = s.source_target_id AND {predicate('t.')} "

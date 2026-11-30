@@ -459,3 +459,113 @@ def test_table_only_roster_edition_replays_the_same_target_and_preserves_its_oth
         "SELECT source_target_id, source_season_id, season, player FROM bronze.fbref_squad_roster "
         "ORDER BY source_season_id, player"
     ) == [(TARGET, "2024", 2024, "Former"), (TARGET, "2025", 2025, "Two")]
+
+
+def test_persist_table_snapshot_falls_back_to_execute_committing_when_replacement_hook_missing():
+    base = LocalTables()
+    committed: list[str] = []
+
+    class LegacyCommittingManager:
+        catalog = base.catalog
+
+        def table_exists(self, schema, table):
+            return base.table_exists(schema, table)
+
+        def arrow_schema_to_trino(self, schema):
+            return base.arrow_schema_to_trino(schema)
+
+        def create_iceberg_table(self, schema, table, columns, partition_columns=None):
+            return base.create_iceberg_table(schema, table, columns, partition_columns)
+
+        def get_table_columns(self, schema, table):
+            return base.get_table_columns(schema, table)
+
+        def add_column(self, schema, table, column, column_type):
+            return base.add_column(schema, table, column, column_type)
+
+        def insert_dataframe(self, schema, table, df, *, column_types):
+            return base.insert_dataframe(schema, table, df, column_types=column_types)
+
+        def execute_query(self, sql):
+            return base.execute_query(sql)
+
+        def _execute_committing(self, sql):
+            committed.append(sql)
+            base.db.execute(sql)
+
+        def drop_table(self, schema, table, if_exists=True):
+            return base.drop_table(schema, table, if_exists=if_exists)
+
+    manager = LegacyCommittingManager()
+    writer = FBrefTypedBronzeWriter(manager)
+    url = f"https://fbref.com/en/squads/{SQUAD_ID}/Atlas-Stats"
+    parsed, season = parse_squad_roster_html(
+        _roster([("1234abcd", "One"), ("abcd1234", "Two")]),
+        squad_id=SQUAD_ID,
+        canonical_url=url,
+    )
+    assert writer.persist_table_snapshot(
+        parsed,
+        context=None,
+        source_target_id=TARGET,
+        season_id=season,
+        run_id="legacy-committing",
+    ) == {"squad_roster": 2}
+    assert len(committed) == 1
+    assert "MERGE INTO" in committed[0]
+    assert manager.execute_query(
+        "SELECT player FROM bronze.fbref_squad_roster ORDER BY player"
+    ) == [("One",), ("Two",)]
+
+
+def test_persist_table_snapshot_falls_back_to_execute_query_when_committing_hooks_missing():
+    base = LocalTables()
+    executed: list[str] = []
+
+    class MinimalQueryManager:
+        catalog = base.catalog
+
+        def table_exists(self, schema, table):
+            return base.table_exists(schema, table)
+
+        def arrow_schema_to_trino(self, schema):
+            return base.arrow_schema_to_trino(schema)
+
+        def create_iceberg_table(self, schema, table, columns, partition_columns=None):
+            return base.create_iceberg_table(schema, table, columns, partition_columns)
+
+        def get_table_columns(self, schema, table):
+            return base.get_table_columns(schema, table)
+
+        def add_column(self, schema, table, column, column_type):
+            return base.add_column(schema, table, column, column_type)
+
+        def insert_dataframe(self, schema, table, df, *, column_types):
+            return base.insert_dataframe(schema, table, df, column_types=column_types)
+
+        def execute_query(self, sql):
+            executed.append(sql)
+            return base.execute_query(sql)
+
+        def drop_table(self, schema, table, if_exists=True):
+            return base.drop_table(schema, table, if_exists=if_exists)
+
+    manager = MinimalQueryManager()
+    writer = FBrefTypedBronzeWriter(manager)
+    url = f"https://fbref.com/en/squads/{SQUAD_ID}/Atlas-Stats"
+    parsed, season = parse_squad_roster_html(
+        _roster([("1234abcd", "One")]),
+        squad_id=SQUAD_ID,
+        canonical_url=url,
+    )
+    assert writer.persist_table_snapshot(
+        parsed,
+        context=None,
+        source_target_id=TARGET,
+        season_id=season,
+        run_id="minimal-query",
+    ) == {"squad_roster": 1}
+    assert any("MERGE INTO" in sql for sql in executed)
+    assert base.execute_query(
+        "SELECT player FROM bronze.fbref_squad_roster ORDER BY player"
+    ) == [("One",)]
