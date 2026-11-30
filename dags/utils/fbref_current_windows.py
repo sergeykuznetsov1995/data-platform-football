@@ -54,12 +54,18 @@ def current_window_reservations(now: datetime):
             )
 
 
-# History slices open where a current reservation ends (04:30, 10:30, 22:30 UTC)
-# and admit a run for 30 minutes. Pages per slice are bounded by the measured
-# projection against the next reservation (#1958); growth needs a PR.
+# History slices open where a current reservation ends (04:30, 10:30, 22:30 UTC).
+# Run entry and lock acquisition are admitted for 30 minutes (:30-:00), keeping
+# entry_end + HISTORY_RUN_TIMEOUT (60 min) <= the next current slot (:00).
+# Already-running slices that finish preflight/recovery past :00 may still
+# re-admit live waves up to 45 minutes (:30-:15), leaving >= 15 min for the
+# post-wave tail before the 30-minute safety margin (:30). Pages per slice are
+# bounded by the measured projection against the next reservation (#1958);
+# growth needs a PR.
 HISTORY_SLICE_HOURS_UTC = (4, 10, 22)
 HISTORY_SLICE_START_MINUTE = 30
 HISTORY_SLICE_ADMISSION_MINUTES = 30
+HISTORY_SLICE_WAVE_ADMISSION_MINUTES = 45
 HISTORY_SCHEDULE = (
     f"{HISTORY_SLICE_START_MINUTE} "
     + ",".join(map(str, HISTORY_SLICE_HOURS_UTC))
@@ -74,7 +80,9 @@ HISTORY_WAVE_DEADLINE_SECONDS = 35 * 60
 RECOVERY_WAVE_DEADLINE_SECONDS = 25 * 60
 
 
-def history_slice_window(now: datetime):
+def history_slice_window(
+    now: datetime, *, admission_minutes: int = HISTORY_SLICE_ADMISSION_MINUTES
+):
     """Return (start, admission_end) of the slice containing ``now``, else None.
 
     Naive datetimes are interpreted as UTC, never the worker's local timezone.
@@ -85,7 +93,7 @@ def history_slice_window(now: datetime):
         start = at.replace(
             hour=hour, minute=HISTORY_SLICE_START_MINUTE, second=0, microsecond=0
         )
-        end = start + timedelta(minutes=HISTORY_SLICE_ADMISSION_MINUTES)
+        end = start + timedelta(minutes=int(admission_minutes))
         if start <= at < end:
             return start, end
     return None

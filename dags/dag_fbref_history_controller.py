@@ -66,8 +66,9 @@ DEFAULT_SHARD_SIZE = 1
 MAX_SHARD_SIZE = 1
 BACKFILL_MAX_BATCHES = HISTORY_MAX_BATCHES
 # One limit for the run, its lock TTL and the lock wait: a 04:30/10:30/22:30
-# start ends by the 45-minute margin before the next current window.
-HISTORY_RUN_TIMEOUT = timedelta(minutes=45)
+# start ends by the 30-minute margin (05:30/11:30/23:30 UTC) before the next
+# current window (06:00/12:00/00:00 UTC).
+HISTORY_RUN_TIMEOUT = timedelta(minutes=60)
 
 AIRFLOW_RUN_ID = "{{ run_id }}"
 DAG_ID = "{{ dag.dag_id }}"
@@ -146,18 +147,20 @@ with DAG(
 
     One new controller, initially paused and disabled by FBREF_HISTORY_CONTROLLER_ENABLED.
     No launch before accepted current prerequisites and explicit authorization.
-    UTC slices at 04:30, 10:30 and 22:30 (admission until :00) advance one season
-    with up to twelve live pages plus one recovery page per slice; the measured
-    projection admits about ten, ~30 pages a day. Growth needs a PR.
+    UTC slices at 04:30, 10:30 and 22:30 (entry admission until :00; post-setup
+    wave re-admission until :15) advance one season with up to twelve live pages
+    plus one recovery page per slice; growth needs a PR.
     Start-year order: 2026 through 2017 across the full adult men's registry,
     then deeper. Missing and current-owned seasons remain
     visible; current refresh owns its pages. Never launch the old driver alongside
     this DAG. Retries retain pinned membership and recover committed raw.
     Every writer shares the one-slot FBref pool. Current tasks and lock waiters
     precede history; waiting sensors reschedule. Admission rechecks after waiting,
-    refuses unknown timing and includes measured fetch+parse duration.
-    Forty-five-minute run/lock limits and a 45-minute margin protect four current
-    reservations. History stays nonpublishing. Silver is outside this controller.
+    refuses unknown timing and includes measured fetch+parse duration plus a
+    15-minute post-wave audit/validation tail.
+    Sixty-minute run/lock limits (capped by the slice deadline) and a 30-minute
+    margin protect four current reservations. History stays nonpublishing.
+    Silver is outside this controller.
     """,
 ) as dag:
     choose_mode = BranchPythonOperator(

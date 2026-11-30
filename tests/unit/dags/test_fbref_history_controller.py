@@ -19,7 +19,7 @@ def test_new_identity_paused_one_controller_with_all_writer_pool_and_absolute_pr
     assert module.dag.schedule == "30 4,10,22 * * *"
     assert settings["start_date"].utcoffset() == timedelta(0)
     assert settings["max_active_runs"] == settings["max_active_tasks"] == 1
-    assert settings["dagrun_timeout"] == timedelta(minutes=45)
+    assert settings["dagrun_timeout"] == timedelta(minutes=60)
     assert settings["default_args"]["pool"] == tasks.FBREF_SCRAPER_POOL
     assert settings["default_args"]["priority_weight"] == 10
     assert settings["default_args"]["weight_rule"] == "absolute"
@@ -28,7 +28,7 @@ def test_new_identity_paused_one_controller_with_all_writer_pool_and_absolute_pr
     assert settings["params"]["max_batches"]._kw["maximum"] == 12
     assert settings["params"]["shard_size"]._kw["maximum"] == 1
     lock = module.acquire_publication_lock._init_kwargs
-    assert lock["op_kwargs"]["ttl_seconds"] == lock["timeout"] == 45 * 60
+    assert lock["op_kwargs"]["ttl_seconds"] == lock["timeout"] == 60 * 60
     live = module.live_waves._init_kwargs
     assert live["op_kwargs"]["deadline_seconds"] == 35 * 60
     assert live["execution_timeout"] == timedelta(minutes=40)
@@ -441,17 +441,45 @@ def test_history_admission_refuses_outside_the_three_slices(monkeypatch, at):
         tasks.guard_fbref_history_slice()
 
 
+@pytest.mark.parametrize("at", ["05:15", "11:15", "23:15"])
+def test_history_wave_readmission_closes_at_quarter_past(monkeypatch, at):
+    from airflow.exceptions import AirflowFailException
+
+    _slice_clock(monkeypatch, datetime.fromisoformat(f"2026-10-09T{at}+00:00"))
+    with pytest.raises(AirflowFailException, match="04:30-05:15, 10:30-11:15, 22:30-23:15"):
+        tasks.guard_fbref_history_slice(include_setup=False)
+
+
+def test_history_publication_lock_ttl_is_capped_by_slice_deadline(monkeypatch):
+    # A late-starting run at 04:55 has 60m dagrun_timeout (05:55) and 3600s
+    # nominal TTL, but its lock TTL must stop at the 05:30 slice deadline (35m).
+    now = datetime(2026, 10, 9, 4, 55, tzinfo=timezone.utc)
+    _slice_clock(monkeypatch, now)
+    acquire = MagicMock(return_value={"acquired": True})
+    monkeypatch.setattr(tasks, "acquire_fbref_publication_lock", acquire)
+
+    assert tasks.wait_fbref_publication_lock(
+        airflow_run_id="scheduled__late",
+        dag_id="dag_fbref_history_controller",
+        ttl_seconds=60 * 60,
+        dag_run=SimpleNamespace(start_date=now),
+        dag=SimpleNamespace(dagrun_timeout=timedelta(minutes=60)),
+    ) is True
+    assert acquire.call_args.kwargs["ttl_seconds"] == 35 * 60
+
+
 @pytest.mark.parametrize(
     "at,page_seconds,ceiling,admitted,deadline",
     [
-        # 04:31 + 10 min setup leaves 34 min to 05:15: 11 pages of 3 min,
-        # one of them reserved for the slice's recovery batch.
-        ("04:31", 180, 12, 10, "05:15"),
-        ("10:30", 180, 12, 10, "11:15"),
-        ("22:30", 180, 12, 10, "23:15"),
-        ("04:31", 600, 12, 2, "05:15"),
-        ("04:31", 180, 3, 3, "05:15"),
-        ("04:59", 180, 12, 1, "05:15"),
+        # 04:31 + 10 min setup leaves 49 min to 05:30: capped at ceiling 12.
+        ("04:31", 180, 12, 12, "05:30"),
+        ("10:30", 180, 12, 12, "11:30"),
+        ("22:30", 180, 12, 12, "23:30"),
+        # 04:31 + 10 min setup leaves 49 min to 05:30: 4 pages of 10 min, 1 for recovery -> 3.
+        ("04:31", 600, 12, 3, "05:30"),
+        ("04:31", 180, 3, 3, "05:30"),
+        # 04:59 + 10 min setup leaves 21 min to 05:30: 7 pages of 3 min, 1 for recovery -> 6.
+        ("04:59", 180, 12, 6, "05:30"),
     ],
 )
 def test_history_admission_picks_largest_batch_count_before_the_deadline(
@@ -467,7 +495,7 @@ def test_history_admission_picks_largest_batch_count_before_the_deadline(
         verdict["deadline"]
     )
     if admitted < ceiling:
-        # One more batch would cross "next ingest window - 45 min".
+        # One more batch would cross "next ingest window - 30 min".
         from airflow.exceptions import AirflowFailException
 
         with pytest.raises(AirflowFailException, match="next ingest window"):
@@ -483,7 +511,7 @@ def test_history_admission_picks_largest_batch_count_before_the_deadline(
 def test_history_admission_with_no_room_admits_zero_and_refuses(monkeypatch):
     from airflow.exceptions import AirflowFailException
 
-    _slice_clock(monkeypatch, datetime(2026, 10, 9, 4, 59, tzinfo=timezone.utc), 600)
+    _slice_clock(monkeypatch, datetime(2026, 10, 9, 4, 59, tzinfo=timezone.utc), 1200)
     with pytest.raises(AirflowFailException, match="next ingest window"):
         tasks.guard_fbref_history_slice()
 
@@ -491,7 +519,7 @@ def test_history_admission_with_no_room_admits_zero_and_refuses(monkeypatch):
 def test_history_live_waves_run_only_the_admitted_batches_before_the_deadline(
     monkeypatch,
 ):
-    _slice_clock(monkeypatch, datetime(2026, 10, 9, 22, 45, tzinfo=timezone.utc))
+    _slice_clock(monkeypatch, datetime(2026, 10, 9, 23, 4, 44, tzinfo=timezone.utc))
     monkeypatch.setenv(tasks.LEGACY_SCRAPER_PYTHON_ENV, sys.executable)
     captured = {}
 
@@ -521,9 +549,11 @@ def test_history_live_waves_run_only_the_admitted_batches_before_the_deadline(
         deadline_seconds=35 * 60,
     )
     command = captured["command"]
-    # 22:45 + 10 min setup leaves 20 min to 23:15: 6 pages, one for recovery.
-    assert command[command.index("--max-batches") + 1] == "5"
-    assert command[command.index("--deadline-seconds") + 1] == "1800.0"
+    # 23:04:44 + 15 min post-wave tail leaves 10m16s to 23:30: 3 pages of 3 min,
+    # and wave deadline stops at 23:15 (616s) so audit/freshness/validate/release
+    # keep the full 15-minute tail before 23:30.
+    assert command[command.index("--max-batches") + 1] == "3"
+    assert command[command.index("--deadline-seconds") + 1] == "616.0"
 
 
 @pytest.mark.parametrize(
@@ -615,7 +645,7 @@ def test_first_history_live_waves_use_canary_limits_by_rule(monkeypatch, present
         command[command.index("--byte-limit-mb") + 1],
     ) == limits
     assert result["canary_first_run"] is (not present)
-    assert result["admitted_batches"] == 10
+    assert result["admitted_batches"] == 12
 
 
 def test_history_timing_presence_counts_only_measured_pages():

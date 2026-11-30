@@ -39,8 +39,10 @@ from scrapers.fbref.settings import (
 
 from utils.fbref_current_windows import (
     HISTORY_MAX_BATCHES,
+    HISTORY_SLICE_ADMISSION_MINUTES,
     HISTORY_SLICE_HOURS_UTC,
     HISTORY_SLICE_START_MINUTE,
+    HISTORY_SLICE_WAVE_ADMISSION_MINUTES,
     HISTORY_WAVE_DEADLINE_SECONDS,
     RECOVERY_WAVE_DEADLINE_SECONDS,
     current_window_reservations,
@@ -604,8 +606,11 @@ def _require_fbref_publication_mode(run: Mapping[str, object]) -> None:
 # run, acquiring its publication lock, or issuing a paid request. Current
 # ingest acquires its lock after readiness and control-run initialization.
 # Admission estimates cannot replace runtime lock/queue coordination (#1328).
-FBREF_HISTORY_WINDOW_MARGIN_MINUTES = 45
+FBREF_HISTORY_WINDOW_MARGIN_MINUTES = 30
 FBREF_HISTORY_WINDOW_OVERHEAD_MINUTES = 30
+# Post-wave tail covers audit_raw_integrity (~4.5m), validate_current_scope_freshness
+# (~6-7m), validate_run, and checkpoint/lock release (~2-3m; ~12m41s-14m observed).
+HISTORY_POST_WAVE_OVERHEAD_MINUTES = 15
 
 
 def _normalize_shard_size(value: object) -> int:
@@ -2264,13 +2269,18 @@ def run_fbref_live_waves(
                 "History slice must stay one page per batch, at most "
                 f"{HISTORY_MAX_BATCHES} batches, with a bounded deadline"
             )
-        # Re-admit at wave start: queue/setup time shrinks the slice, so the
-        # batch count and deadline are recomputed now, not taken from 22:30.
-        admission = guard_fbref_history_slice(max_batches=normalized_batches)
+        # Re-admit at wave start: setup and raw recovery have already finished,
+        # so reserve only post-wave audit/validation/lock-release overhead and
+        # recompute both batch count and wave deadline against the slice cutoff.
+        admission = guard_fbref_history_slice(
+            max_batches=normalized_batches,
+            include_setup=False,
+        )
         normalized_batches = min(normalized_batches, admission["admitted_batches"])
-        remaining = (
-            datetime.fromisoformat(admission["deadline"]) - datetime.now(timezone.utc)
-        ).total_seconds()
+        wave_cutoff = datetime.fromisoformat(admission["deadline"]) - timedelta(
+            minutes=HISTORY_POST_WAVE_OVERHEAD_MINUTES
+        )
+        remaining = (wave_cutoff - datetime.now(timezone.utc)).total_seconds()
         deadline_seconds = min(float(deadline_seconds), max(remaining, 1.0))
         request_limit, byte_limit_mb, canary = _history_run_limits(
             request_limit,
@@ -3209,14 +3219,19 @@ __all__ = [
 
 def wait_fbref_publication_lock(*, airflow_run_id, dag_id, ttl_seconds, **context):
     """Sensor poke commits queue position then returns its worker/pool slot."""
+    history_admission = None
     if dag_id == "dag_fbref_history_controller":
-        guard_fbref_history_slice()
+        history_admission = guard_fbref_history_slice()
     ttl = int(ttl_seconds)
+    now = datetime.now(timezone.utc)
+    if isinstance(history_admission, dict) and history_admission.get("deadline"):
+        slice_deadline = datetime.fromisoformat(history_admission["deadline"])
+        ttl = min(ttl, int((slice_deadline - now).total_seconds()))
     dag_run = context.get("dag_run")
     dag = context.get("dag")
     if dag_run is not None and dag is not None and dag_run.start_date is not None:
         deadline = dag_run.start_date + dag.dagrun_timeout
-        ttl = min(ttl, int((deadline - datetime.now(timezone.utc)).total_seconds()))
+        ttl = min(ttl, int((deadline - now).total_seconds()))
     if ttl < 60:
         from airflow.exceptions import AirflowFailException
         raise AirflowFailException("No run duration remains for a publication lock")
@@ -3225,28 +3240,60 @@ def wait_fbref_publication_lock(*, airflow_run_id, dag_id, ttl_seconds, **contex
     return bool(result.get("acquired") or result.get("idempotent"))
 
 
-def guard_fbref_history_slice(*, max_batches=HISTORY_MAX_BATCHES, **_context):
+def _format_history_slice_windows(admission_minutes: int) -> str:
+    base = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    windows = []
+    for hour in HISTORY_SLICE_HOURS_UTC:
+        start = base.replace(hour=hour, minute=HISTORY_SLICE_START_MINUTE)
+        end = start + timedelta(minutes=int(admission_minutes))
+        windows.append(f"{start:%H:%M}-{end:%H:%M}")
+    return ", ".join(windows)
+
+
+def guard_fbref_history_slice(
+    *, max_batches=HISTORY_MAX_BATCHES, include_setup: bool = True, **_context
+):
     """Admit the largest live batch count whose projection fits the slice.
 
-    One extra page is reserved for the single recovery batch of the slice.
-    ``admitted_batches`` caps run_live_waves; zero admits nothing.
+    When ``include_setup`` is True (run entry / lock wait), admission closes at
+    ``HISTORY_SLICE_ADMISSION_MINUTES`` (:30-:00), one extra page is reserved
+    for the recovery batch, and ``HISTORY_SETUP_SECONDS`` is charged.
+    When ``include_setup`` is False (re-admission at ``run_live_waves`` after
+    setup and raw recovery already finished), admission stays open until
+    ``HISTORY_SLICE_WAVE_ADMISSION_MINUTES`` (:30-:15) and only the measured
+    post-wave tail (``HISTORY_POST_WAVE_OVERHEAD_MINUTES``) and live pages are
+    charged. ``admitted_batches`` caps run_live_waves; zero admits nothing.
     """
     _require_history_controller_enabled()
     from airflow.exceptions import AirflowFailException
     now = datetime.now(timezone.utc)
-    if history_slice_window(now) is None:
-        windows = ", ".join(f"{hour:02d}:30-{hour + 1:02d}:00" for hour in HISTORY_SLICE_HOURS_UTC)
+    admission_minutes = (
+        HISTORY_SLICE_ADMISSION_MINUTES
+        if include_setup
+        else HISTORY_SLICE_WAVE_ADMISSION_MINUTES
+    )
+    if history_slice_window(now, admission_minutes=admission_minutes) is None:
+        windows = _format_history_slice_windows(admission_minutes)
         raise AirflowFailException(f"FBref history admission is restricted to UTC windows {windows}")
     ceiling = _normalize_live_batch_count(max_batches)
     from scrapers.fbref.history import HistoryCampaign, HISTORY_SETUP_SECONDS
     measured = HistoryCampaign(_control_store()).page_seconds()
+    overhead_minutes = (
+        HISTORY_SETUP_SECONDS // 60
+        if include_setup
+        else HISTORY_POST_WAVE_OVERHEAD_MINUTES
+    )
+    extra_recovery_pages = 1 if include_setup else 0
     refusal = None
     for admitted in range(ceiling, 0, -1):
         try:
-            verdict = guard_fbref_history_window(max_batches=admitted + 1, shard_size=1,
-                overhead_minutes=HISTORY_SETUP_SECONDS // 60,
+            verdict = guard_fbref_history_window(
+                max_batches=admitted + extra_recovery_pages,
+                shard_size=1,
+                overhead_minutes=overhead_minutes,
                 now=now,
-                measured_page_seconds=measured)
+                measured_page_seconds=measured,
+            )
         except AirflowFailException as exc:
             refusal = exc
             continue
