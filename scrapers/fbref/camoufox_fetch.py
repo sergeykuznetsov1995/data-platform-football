@@ -121,6 +121,22 @@ UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES = (
     + BROWSER_UNDECLARED_BODY_RESERVATION_BYTES
 )
 
+# Cloudflare's managed Turnstile challenge upgrades a small WebSocket on
+# challenges.cloudflare.com during warm-up (14/14 observed unrouted 101s in
+# production). Firefox reports the HTTP 101 upgrade outside context.route(),
+# while fbref_proxy_filter still meters every wire byte on the TLS tunnel and
+# FBrefFetcher closes the browser before waiting for drain. Admit only exact
+# Cloudflare challenge hosts up to strict per-attempt/per-session caps,
+# conservatively reserving UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES and
+# 1 request against the client-side budget; every other host or cap overrun
+# remains fail-closed.
+CLOUDFLARE_CHALLENGE_WEBSOCKET_HOSTS = frozenset({
+    "challenges.cloudflare.com",
+    "turnstile.cloudflare.com",
+})
+MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_ATTEMPT = 2
+MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_SESSION = 4
+
 # Firefox is kept at zero automatic redirects because it does not re-enter
 # context.route() for server-redirect hops. The bootstrap may still follow one
 # proved same-origin HTTPS Location by issuing a second explicit page.goto();
@@ -665,6 +681,14 @@ class CamoufoxFbrefTransport:
         # same escaped request a second time.
         self._unrouted_response_request_urls: Dict[int, Optional[str]] = {}
         self._unrouted_response_ids_by_url: Dict[str, list] = {}
+        # Admitted Cloudflare challenge WebSockets stay open until teardown, so
+        # retain their exact GUID/object identity (no URL fallback) for the
+        # browser session to absorb duplicate 101/finish/fail callbacks without
+        # letting any other unrouted request reuse the URL or object id().
+        self._admitted_cf_ws_request_urls: Dict[int, Optional[str]] = {}
+        self._admitted_cf_ws_ids_by_url: Dict[str, list] = {}
+        self._admitted_cf_ws_request_guids: Dict[int, str] = {}
+        self._admitted_cf_ws_request_objects: Dict[int, object] = {}
         # Firefox can emit requestfailed just before the response callback for
         # the same routed request. Keep that settled identity until the late
         # response arrives so it cannot be mistaken for a routing bypass.
@@ -725,6 +749,8 @@ class CamoufoxFbrefTransport:
         self._attempt_index = 0
         self._attempt_baseline: Optional[tuple] = None
         self._attempt_websocket_hosts: set = set()
+        self._attempt_cloudflare_websockets = 0
+        self._cloudflare_challenge_websockets = 0
         self._attempt_document_statuses: list = []
         self._last_solve_diagnostics: Optional[dict] = None
         # Env-tunables: script blocking + page-count restart
@@ -1339,6 +1365,28 @@ class CamoufoxFbrefTransport:
             self._unrouted_response_ids_by_url,
         )
 
+    def _remember_admitted_cloudflare_websocket(self, req) -> None:
+        self._remember_request_marker(
+            req,
+            self._admitted_cf_ws_request_urls,
+            self._admitted_cf_ws_ids_by_url,
+            self._admitted_cf_ws_request_guids,
+            self._admitted_cf_ws_request_objects,
+        )
+
+    def _is_admitted_cloudflare_websocket(self, req) -> bool:
+        return (
+            self._request_marker_key(
+                req,
+                self._admitted_cf_ws_request_urls,
+                self._admitted_cf_ws_ids_by_url,
+                self._admitted_cf_ws_request_guids,
+                request_objects=self._admitted_cf_ws_request_objects,
+                allow_url_fallback=False,
+            )
+            is not None
+        )
+
     def _remember_settled_failed_request(
         self,
         req,
@@ -1521,6 +1569,10 @@ class CamoufoxFbrefTransport:
         self._intentional_abort_ids_by_url.clear()
         self._unrouted_response_request_urls.clear()
         self._unrouted_response_ids_by_url.clear()
+        self._admitted_cf_ws_request_urls.clear()
+        self._admitted_cf_ws_ids_by_url.clear()
+        self._admitted_cf_ws_request_guids.clear()
+        self._admitted_cf_ws_request_objects.clear()
         self._settled_failed_request_urls.clear()
         self._settled_failed_ids_by_url.clear()
         self._settled_failed_request_guids.clear()
@@ -1786,6 +1838,116 @@ class CamoufoxFbrefTransport:
         host = _diagnostic_hostname(url)
         if host:
             self._attempt_websocket_hosts.add(host)
+
+    @staticmethod
+    def _is_cloudflare_challenge_websocket_url(url: Optional[str]) -> bool:
+        """True only for standard-port ASCII TLS WebSocket upgrades to Cloudflare challenge hosts."""
+
+        if not isinstance(url, str) or not url.strip():
+            return False
+        try:
+            parsed = urlsplit(url.strip())
+            port = parsed.port
+        except (TypeError, ValueError, UnicodeError):
+            return False
+        raw_scheme = parsed.scheme or ""
+        raw_hostname = parsed.hostname or ""
+        if not raw_scheme.isascii() or not raw_hostname.isascii():
+            return False
+        if raw_scheme.lower() not in {"https", "wss"}:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if port not in (None, 443):
+            return False
+        return raw_hostname.lower() in CLOUDFLARE_CHALLENGE_WEBSOCKET_HOSTS
+
+    def _try_admit_cloudflare_challenge_websocket(
+        self, req, url: Optional[str]
+    ) -> bool:
+        """Charge and admit a bounded Cloudflare challenge 101 WebSocket upgrade.
+
+        Returns True when the upgrade is handled (either admitted under the
+        session budgets or cleanly stopped by request/byte budget exhaustion).
+        Returns False for any non-Cloudflare host, redirected request, existing
+        policy/budget latch, or count cap overrun so the caller falls through
+        to the fail-closed ``unrouted_websocket_upgrade`` latch.
+        """
+
+        if (
+            self._network_policy_failed
+            or self._byte_budget_exhausted
+            or self._request_budget_exhausted
+        ):
+            return False
+        if not self._is_cloudflare_challenge_websocket_url(url):
+            return False
+        try:
+            redirected_from = getattr(req, "redirected_from", None)
+        except Exception:  # noqa: BLE001 — detached request is not proof
+            return False
+        if redirected_from is not None:
+            return False
+        if (
+            self._attempt_cloudflare_websockets
+            >= MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_ATTEMPT
+            or self._cloudflare_challenge_websockets
+            >= MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_SESSION
+        ):
+            return False
+
+        self._remember_admitted_cloudflare_websocket(req)
+        self._network_requests_started += 1
+        self._unobserved_reserved_bytes += (
+            UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+        )
+        self._attempt_cloudflare_websockets += 1
+        self._cloudflare_challenge_websockets += 1
+
+        request_exceeded = (
+            self._max_network_requests is not None
+            and self._network_requests_started > self._max_network_requests
+        )
+        byte_exceeded = False
+        total = (
+            self._bytes_total
+            + self._unobserved_reserved_bytes
+            + self._inflight_reserved_bytes
+        )
+        if self._max_network_bytes is not None and total > self._max_network_bytes:
+            byte_exceeded = True
+
+        if request_exceeded:
+            self._request_budget_exhausted = True
+            self._blocked_count += 1
+            if not byte_exceeded:
+                self._budget_blocked_count += 1
+            self._last_solve_failure = "request_budget"
+            logger.error(
+                "Camoufox request budget aborted the session on Cloudflare "
+                "challenge WebSocket upgrade (%d>%d)",
+                self._network_requests_started,
+                self._max_network_requests,
+            )
+
+        if byte_exceeded:
+            self._abort_session_for_byte_budget(
+                "cloudflare_websocket_budget_exceeded:"
+                f"{total}>{self._max_network_bytes}"
+            )
+
+        if not request_exceeded and not byte_exceeded:
+            logger.info(
+                "Camoufox admitted Cloudflare challenge WebSocket upgrade "
+                "(host=%s attempt=%d/%d session=%d/%d reserved_bytes=%d)",
+                _diagnostic_hostname(url) or "-",
+                self._attempt_cloudflare_websockets,
+                MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_ATTEMPT,
+                self._cloudflare_challenge_websockets,
+                MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_SESSION,
+                UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES,
+            )
+        return True
 
     def _snapshot_attempt_baseline(self) -> None:
         """Start this attempt's own traffic: the next lease's geo-IP lookup
@@ -2306,7 +2468,8 @@ class CamoufoxFbrefTransport:
                     self._late_response_accounting_by_guid[guid],
                 )
                 return
-            self._remember_unrouted_response(req)
+            if self._is_admitted_cloudflare_websocket(req):
+                return
             try:
                 navigation = req.is_navigation_request
                 navigation = navigation() if callable(navigation) else navigation
@@ -2318,9 +2481,14 @@ class CamoufoxFbrefTransport:
             except Exception:  # noqa: BLE001 — detached request is not proof
                 websocket_upgrade = False
             if websocket_upgrade:
-                self._remember_websocket_host(self._request_url(req))
+                req_url = self._request_url(req)
+                self._remember_websocket_host(req_url)
+                if self._try_admit_cloudflare_challenge_websocket(req, req_url):
+                    return
+                self._remember_unrouted_response(req)
                 self._latch_unexpected_network("unrouted_websocket_upgrade")
             else:
+                self._remember_unrouted_response(req)
                 self._reject_unrouted_request()
             try:
                 self._log_unrouted_response(response, req)
@@ -2362,6 +2530,7 @@ class CamoufoxFbrefTransport:
         if reservation_key is None:
             if (
                 self._consume_intentional_abort(req)
+                or self._is_admitted_cloudflare_websocket(req)
                 or self._consume_unrouted_response(req)
                 or self._is_duplicate_settled_failure(req)
                 or self._is_duplicate_settled_finish(req)
@@ -2450,6 +2619,8 @@ class CamoufoxFbrefTransport:
         if self._consume_intentional_abort(req):
             # Browser-owned cancellation happened before another socket could
             # be opened. Any original routed request was counted at admission.
+            return
+        if self._is_admitted_cloudflare_websocket(req):
             return
         if self._consume_unrouted_response(req):
             return
@@ -2719,6 +2890,7 @@ class CamoufoxFbrefTransport:
             # Every fact in the verdict line belongs to this attempt alone.
             self._last_solve_diagnostics = None
             self._attempt_websocket_hosts = set()
+            self._attempt_cloudflare_websockets = 0
             self._attempt_document_statuses = []
             if self._page is None:
                 if not self._lifecycle_action(self._start, 'start'):
@@ -2937,6 +3109,7 @@ class CamoufoxFbrefTransport:
             "redirect_blocked": self._redirect_blocked,
             "real_bytes_by_resource_type": dict(self._bytes_by_type),
             "blocked_count": self._blocked_count,
+            "cloudflare_challenge_websockets": self._cloudflare_challenge_websockets,
             "cf_challenge_attempts": self.cf_challenge_attempts,
             "cf_challenges_passed": self.cf_challenges_passed,
             "cf_challenges_failed": self.cf_challenges_failed,

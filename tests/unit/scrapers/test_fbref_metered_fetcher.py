@@ -1086,3 +1086,58 @@ def test_terminal_drain_uncertain_accounting_remains_fatal(caplog):
     assert "close HTTP 409" in caplog.text
     assert client.close_strict.called
     assert "escrow-backed close" in caplog.text
+
+
+def test_cloudflare_challenge_websocket_upgrade_allows_metered_clearance_and_closes_browser_before_drain():
+    from types import SimpleNamespace
+    from scrapers.fbref.camoufox_fetch import (
+        UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES,
+    )
+
+    events = []
+    client = _LeaseClient([250, 250, 250])
+    orig_wait_drained = client.wait_drained
+
+    def tracking_wait_drained(lease, **kw):
+        events.append("wait_drained")
+        return orig_wait_drained(lease, **kw)
+
+    client.wait_drained = tracking_wait_drained
+    fetcher = _fetcher(client)
+    fetcher.persistent_http_session = True
+    fetcher.begin_metered_session("cf-ws-clearance-session")
+
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    request = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/cdn-cgi/challenge-platform/ws",
+        redirected_from=None,
+    )
+    request.is_navigation_request.return_value = False
+
+    def bootstrap(_url):
+        transport._on_response(SimpleNamespace(request=request, status=101, headers={}))
+        return "<html><table><tr><td>ok</td></tr></table></html>"
+
+    transport.fetch = MagicMock(side_effect=bootstrap)
+    transport.get_clearance = MagicMock(return_value={
+        "cookies": {"cf_clearance": "ok"},
+        "user_agent": "Mozilla/5.0",
+        "headers": {},
+    })
+    transport.close = MagicMock(side_effect=lambda: events.append("transport_close"))
+    fetcher._transport = transport
+    fetcher._create_http_session = MagicMock(return_value=MagicMock())
+
+    fetcher.ensure_clearance()
+
+    assert events.index("transport_close") < events.index("wait_drained")
+    assert transport.traffic_stats()["cloudflare_challenge_websockets"] == 1
+    assert transport.traffic_stats()["unobserved_reserved_bytes"] >= (
+        UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+    )
+    assert fetcher._provider_total_bytes == 250
