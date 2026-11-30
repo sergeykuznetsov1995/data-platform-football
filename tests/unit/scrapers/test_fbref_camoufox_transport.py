@@ -3531,11 +3531,25 @@ def test_websocket_diagnostics_keep_the_hostname_only(caplog):
     )
     request.is_navigation_request.return_value = False
 
-    with caplog.at_level("ERROR"):
+    with caplog.at_level("INFO"):
         transport._on_response(_Response(request, {}, status=101))
 
     assert transport._attempt_websocket_hosts == {"challenges.cloudflare.com"}
     assert "host=challenges.cloudflare.com" in caplog.text
+    assert "do-not-log" not in caplog.text
+
+    caplog.clear()
+    disallowed = CamoufoxFbrefTransport(geoip=False)
+    bad_request = MagicMock(
+        resource_type="websocket",
+        url="wss://fbref.com/socket?ray=do-not-log",
+        redirected_from=None,
+    )
+    bad_request.is_navigation_request.return_value = False
+    with caplog.at_level("ERROR"):
+        disallowed._on_response(_Response(bad_request, {}, status=101))
+    assert disallowed._attempt_websocket_hosts == {"fbref.com"}
+    assert "host=fbref.com" in caplog.text
     assert "do-not-log" not in caplog.text
 
     routed = CamoufoxFbrefTransport(geoip=False)
@@ -3858,3 +3872,330 @@ def test_fetch_logs_a_verdict_when_a_start_fails_without_a_policy_failure(
     assert [v["verdict"] for v in verdicts] == ["start_failed", "start_failed"]
     assert [v["attempt"] for v in verdicts] == [1, 2]
     assert verdicts[0]["title"] is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "url, expected_host",
+    [
+        (
+            "wss://challenges.cloudflare.com/cdn-cgi/challenge-platform/ws?token=secret-value",
+            "challenges.cloudflare.com",
+        ),
+        (
+            "https://challenges.cloudflare.com:443/cdn-cgi/challenge-platform/ws",
+            "challenges.cloudflare.com",
+        ),
+        (
+            "wss://turnstile.cloudflare.com/turnstile/ws",
+            "turnstile.cloudflare.com",
+        ),
+    ],
+)
+def test_cloudflare_challenge_websocket_upgrade_is_admitted_and_charged(
+    url, expected_host, caplog
+):
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    req = MagicMock(resource_type="websocket", url=url, redirected_from=None)
+    req.is_navigation_request.return_value = False
+
+    with caplog.at_level("INFO"):
+        transport._on_response(_Response(req, {}, status=101))
+        # Later close/finish callbacks for the same upgrade must be absorbed.
+        transport._on_request_finished(req)
+
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is False
+    assert stats["network_policy_failure"] is None
+    assert stats["byte_budget_exhausted"] is False
+    assert stats["request_budget_exhausted"] is False
+    assert stats["cloudflare_challenge_websockets"] == 1
+    assert stats["real_requests_count"] == 1
+    assert stats["unobserved_reserved_bytes"] == UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+    assert transport._attempt_websocket_hosts == {expected_host}
+    assert "secret-value" not in caplog.text
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_failure_callback_is_absorbed():
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    req = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    req.is_navigation_request.return_value = False
+    req.failure.return_value = "NS_BINDING_ABORTED"
+
+    transport._on_response(_Response(req, {}, status=101))
+    transport._on_request_failed(req)
+
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is False
+    assert stats["cloudflare_challenge_websockets"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "url",
+    [
+        "wss://fbref.com/socket",
+        "wss://evil.challenges.cloudflare.com/ws",
+        "wss://challenges.cloudflare.com.evil.com/ws",
+        "ws://challenges.cloudflare.com/ws",
+        "http://challenges.cloudflare.com/ws",
+        "wss://challenges.cloudflare.com:8443/ws",
+        "wss://user:pass@challenges.cloudflare.com/ws",
+        "wss://challenge\u017f.cloudflare.com/ws",
+        "wss://turn\u017ftile.cloudflare.com/ws",
+        "",
+        None,
+    ],
+)
+def test_cloudflare_challenge_websocket_rejects_disallowed_urls(url):
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    req = MagicMock(resource_type="websocket", url=url, redirected_from=None)
+    req.is_navigation_request.return_value = False
+
+    transport._on_response(_Response(req, {}, status=101))
+
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is True
+    assert stats["network_policy_failure"] == "unrouted_websocket_upgrade"
+    assert stats["cloudflare_challenge_websockets"] == 0
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_rejects_redirected_or_detached_upgrade():
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    redirected = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=MagicMock(),
+    )
+    redirected.is_navigation_request.return_value = False
+    transport._on_response(_Response(redirected, {}, status=101))
+    assert transport.traffic_stats()["network_policy_failed"] is True
+    assert transport.traffic_stats()["network_policy_failure"] == "unrouted_websocket_upgrade"
+    assert transport.traffic_stats()["cloudflare_challenge_websockets"] == 0
+
+    class DetachedRedirectRequest:
+        resource_type = "websocket"
+        url = "wss://challenges.cloudflare.com/ws"
+
+        def is_navigation_request(self):
+            return False
+
+        @property
+        def redirected_from(self):
+            raise RuntimeError("detached")
+
+    transport2 = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    transport2._on_response(_Response(DetachedRedirectRequest(), {}, status=101))
+    assert transport2.traffic_stats()["network_policy_failed"] is True
+    assert transport2.traffic_stats()["network_policy_failure"] == "unrouted_websocket_upgrade"
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_pins_identity_against_duplicates_and_url_collisions():
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    admitted = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    admitted.is_navigation_request.return_value = False
+    admitted._impl_obj = SimpleNamespace(_guid="request@cf-ws-1")
+
+    # Duplicate 101 + duplicate finish/fail on the same admitted WS are absorbed once.
+    transport._on_response(_Response(admitted, {}, status=101))
+    transport._on_response(_Response(admitted, {}, status=101))
+    transport._on_request_finished(admitted)
+    transport._on_request_failed(admitted)
+    transport._on_request_failed(admitted)
+
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is False
+    assert stats["cloudflare_challenge_websockets"] == 1
+    assert stats["real_requests_count"] == 1
+    assert stats["unobserved_reserved_bytes"] == UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+
+    # A different unrouted request to the exact same URL must NOT match the pinned WS.
+    impostor = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    impostor._impl_obj = SimpleNamespace(_guid="request@cf-ws-2")
+    impostor.failure.return_value = "NS_ERROR_ABORT"
+    transport._on_request_failed(impostor)
+    assert transport.traffic_stats()["network_policy_failed"] is True
+    assert transport.traffic_stats()["network_policy_failure"] == "unrouted_http_failure"
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_simultaneous_request_and_byte_cap_counts_once():
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=4096,
+        max_network_requests=1,
+    )
+    transport._network_requests_started = 1
+    req = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    req.is_navigation_request.return_value = False
+    transport._on_response(_Response(req, {}, status=101))
+    stats = transport.traffic_stats()
+    assert stats["request_budget_exhausted"] is True
+    assert stats["byte_budget_exhausted"] is True
+    assert stats["budget_blocked_count"] == 1
+    assert stats["unobserved_reserved_bytes"] == UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_enforces_attempt_and_session_caps():
+    from scrapers.fbref.camoufox_fetch import (
+        MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_ATTEMPT,
+        MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_SESSION,
+    )
+
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+
+    def send_cf_ws():
+        req = MagicMock(
+            resource_type="websocket",
+            url="wss://challenges.cloudflare.com/ws",
+            redirected_from=None,
+        )
+        req.is_navigation_request.return_value = False
+        transport._on_response(_Response(req, {}, status=101))
+
+    for _ in range(MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_ATTEMPT):
+        send_cf_ws()
+    assert transport.traffic_stats()["network_policy_failed"] is False
+
+    # Exceeding per-attempt cap fails closed.
+    send_cf_ws()
+    assert transport.traffic_stats()["network_policy_failed"] is True
+    assert transport.traffic_stats()["network_policy_failure"] == "unrouted_websocket_upgrade"
+
+    # Fresh transport testing session-wide cap across multiple attempts.
+    transport2 = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    for i in range(MAX_CLOUDFLARE_CHALLENGE_WEBSOCKETS_PER_SESSION):
+        transport2._attempt_cloudflare_websockets = 0
+        req = MagicMock(
+            resource_type="websocket",
+            url=f"wss://challenges.cloudflare.com/ws/{i}",
+            redirected_from=None,
+        )
+        req.is_navigation_request.return_value = False
+        transport2._on_response(_Response(req, {}, status=101))
+    assert transport2.traffic_stats()["network_policy_failed"] is False
+
+    transport2._attempt_cloudflare_websockets = 0
+    over = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws/over",
+        redirected_from=None,
+    )
+    over.is_navigation_request.return_value = False
+    transport2._on_response(_Response(over, {}, status=101))
+    assert transport2.traffic_stats()["network_policy_failed"] is True
+    assert transport2.traffic_stats()["network_policy_failure"] == "unrouted_websocket_upgrade"
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_enforces_byte_and_request_budgets():
+    # Byte cap too small to fit the conservative reservation.
+    t_bytes = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=4096,
+        max_network_requests=20,
+    )
+    req = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    req.is_navigation_request.return_value = False
+    t_bytes._on_response(_Response(req, {}, status=101))
+    b_stats = t_bytes.traffic_stats()
+    assert b_stats["byte_budget_exhausted"] is True
+    assert "cloudflare_websocket_budget_exceeded" in str(b_stats["byte_budget_failure"])
+    assert b_stats["network_policy_failed"] is False
+    assert b_stats["unobserved_reserved_bytes"] == UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES
+
+    # Request cap exhausted.
+    t_reqs = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=1,
+    )
+    t_reqs._network_requests_started = 1
+    req2 = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    req2.is_navigation_request.return_value = False
+    t_reqs._on_response(_Response(req2, {}, status=101))
+    r_stats = t_reqs.traffic_stats()
+    assert r_stats["request_budget_exhausted"] is True
+    assert r_stats["network_policy_failed"] is False
+    assert r_stats["real_requests_count"] == 2
+
+
+@pytest.mark.unit
+def test_cloudflare_challenge_websocket_does_not_admit_after_request_budget_exhausted():
+    transport = CamoufoxFbrefTransport(
+        geoip=False,
+        max_network_bytes=16 * 1024 * 1024,
+        max_network_requests=20,
+    )
+    transport._request_budget_exhausted = True
+    req = MagicMock(
+        resource_type="websocket",
+        url="wss://challenges.cloudflare.com/ws",
+        redirected_from=None,
+    )
+    req.is_navigation_request.return_value = False
+    transport._on_response(_Response(req, {}, status=101))
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is True
+    assert stats["network_policy_failure"] == "unrouted_websocket_upgrade"
+    assert stats["cloudflare_challenge_websockets"] == 0
