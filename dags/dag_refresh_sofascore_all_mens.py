@@ -156,6 +156,16 @@ REFRESH_SECONDS_PER_MATCH = state.env_int(
     1,
     600,
 )
+# #2134: a refill child reserves REFRESH_RUNNER_STOP_MARGIN_SECONDS (300 s)
+# before its timeout and runs Bronze DQ (65 Trino queries) on exit.  Starting
+# a new refill scope with less remaining budget than that reserve + overhead +
+# one worst-case match allocation only kills the child mid-DQ and fails the
+# DagRun (observed 30.11 at 63 s and 67 s left).
+REFILL_MIN_SCOPE_BUDGET_S = (
+    state.REFRESH_RUNNER_STOP_MARGIN_SECONDS
+    + state.REFRESH_SCOPE_OVERHEAD_SECONDS
+    + REFRESH_SECONDS_PER_MATCH * state.REFRESH_ALLOCATION_OVERRUN_FACTOR
+)
 # Only an upper bound on the NUMBER of scopes now; the window decides how many
 # actually go.  A cut by this bound is logged by the planner.
 REFRESH_BATCH_SIZE = state.env_int(
@@ -1079,6 +1089,8 @@ def _refill_refresh_window(**context: Any) -> dict[str, Any]:
         return rows
 
     def plan(rows, budget, round_number):
+        if budget < REFILL_MIN_SCOPE_BUDGET_S:
+            return None
         snapshot = state.read_refresh_snapshot(SNAPSHOT_PATH, policy_path=POLICY_PATH)
         planned = state.plan_refresh_batch(
             snapshot, rows, batch_size=1, queue_mode=queue_mode,
@@ -1107,6 +1119,7 @@ def _refill_refresh_window(**context: Any) -> dict[str, Any]:
             budget_s=REFRESH_SCOPE_BUDGET.total_seconds(), now=time.time,
             max_scope_retries=REFILL_SCOPE_RETRIES,
             retry_pause_s=REFRESH_SCOPE_RETRY_DELAY.total_seconds(), sleep=time.sleep,
+            min_scope_s=REFILL_MIN_SCOPE_BUDGET_S,
             persist=lambda value: _atomic_json(report_path, {**value, "run_id": run_id}),
         )
     # #2134: also Airflow's task timeout, which is not an Exception.

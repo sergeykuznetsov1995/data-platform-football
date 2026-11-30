@@ -172,6 +172,75 @@ def test_refill_passes_its_retry_knobs_and_a_real_sleep(tmp_path, monkeypatch):
     assert seen['max_scope_retries'] == module.REFILL_SCOPE_RETRIES == 1
     assert seen['retry_pause_s'] == 600
     assert seen['sleep'] is module.time.sleep
+    assert seen['min_scope_s'] == module.REFILL_MIN_SCOPE_BUDGET_S
+
+
+def test_refill_stops_with_insufficient_headroom_below_min_scope_budget(tmp_path, monkeypatch):
+    # 30.11 regression: starting a refill child with 63-67 s left killed it
+    # mid-DQ and failed the entire DagRun.
+    module = _module()
+    initial = tmp_path / 'initial.json'
+    budget_s = module.REFRESH_SCOPE_BUDGET.total_seconds()
+    initial.write_text(json.dumps({
+        'status': 'partial', 'campaign_id': 'c', 'tournament_id': 8,
+        'source_season_id': 825, 'elapsed_s': budget_s - 67.0,
+    }))
+    env = {'SOFASCORE_CAMPAIGN_ACTION': 'refresh', 'SOFASCORE_SCOPE_KEY': 'c:8:825',
+           'SOFASCORE_SCOPE_RESULT_PATH': str(initial),
+           'SOFASCORE_REFRESH_WINDOW_DEADLINE_EPOCH': '15000'}
+    monkeypatch.setattr(module, 'RESULT_DIR', str(tmp_path))
+    monkeypatch.setattr(module.time, 'time', lambda: 1000)
+    monkeypatch.setattr(module, '_pending_refresh_partitions', lambda: [('SS-36', '2627', 1, None, 0, 96658)])
+    monkeypatch.setattr(module.state, 'plan_refresh_batch', lambda *a, **k: pytest.fail('must not plan below min budget'))
+    monkeypatch.setattr(module, '_execute_refill_scope', lambda env: pytest.fail('must not execute below min budget'))
+    result = module._refill_refresh_window(
+        run_id='run',
+        dag_run=SimpleNamespace(run_type='scheduled', get_task_instances=lambda: [
+            SimpleNamespace(task_id='run_refresh_scope', state='success')]),
+        ti=SimpleNamespace(xcom_pull=lambda task_ids: [{'env': env}]),
+    )
+    assert result['status'] == 'partial'
+    assert result['stop_reason'] == 'insufficient_headroom'
+    assert result['outcomes'] == []
+
+
+def test_refill_runs_scope_at_exact_min_scope_budget(tmp_path, monkeypatch):
+    module = _module()
+    initial = tmp_path / 'initial.json'
+    budget_s = module.REFRESH_SCOPE_BUDGET.total_seconds()
+    min_budget = module.REFILL_MIN_SCOPE_BUDGET_S
+    initial.write_text(json.dumps({
+        'status': 'partial', 'campaign_id': 'c', 'tournament_id': 8,
+        'source_season_id': 825, 'elapsed_s': budget_s - min_budget,
+    }))
+    env = {'SOFASCORE_CAMPAIGN_ACTION': 'refresh', 'SOFASCORE_SCOPE_KEY': 'c:8:825',
+           'SOFASCORE_SCOPE_RESULT_PATH': str(initial),
+           'SOFASCORE_REFRESH_WINDOW_DEADLINE_EPOCH': '15000'}
+    monkeypatch.setattr(module, 'RESULT_DIR', str(tmp_path))
+    monkeypatch.setattr(module.time, 'time', lambda: 1000)
+    monkeypatch.setattr(module.state, 'read_refresh_snapshot', lambda *a, **k: {'campaign_id': 'c'})
+    rows = [[('SS-36', '2627', 1, None, 0, 96658)], []]
+    monkeypatch.setattr(module, '_pending_refresh_partitions', lambda: rows.pop(0))
+    monkeypatch.setattr(module.state, 'plan_refresh_batch', lambda snapshot, pending, **kwargs: [{
+        'SOFASCORE_SCOPE_KEY': 'c:36:96658', 'SOFASCORE_TOURNAMENT_ID': '36',
+        'SOFASCORE_CANONICAL_SEASON': '2627', 'SOFASCORE_SOURCE_SEASON_ID': '96658',
+        'SOFASCORE_SCOPE_RUN_ID': kwargs['dag_run_id'] + '--36-96658',
+        'SOFASCORE_SCOPE_TIMEOUT_S': '735',
+    }])
+    executed = []
+    def execute(environment):
+        executed.append(environment)
+        return {'status': 'refreshed', 'elapsed_s': 80, 'scope_key': 'c:36:96658'}
+    monkeypatch.setattr(module, '_execute_refill_scope', execute)
+    result = module._refill_refresh_window(
+        run_id='run',
+        dag_run=SimpleNamespace(run_type='scheduled', get_task_instances=lambda: [
+            SimpleNamespace(task_id='run_refresh_scope', state='success')]),
+        ti=SimpleNamespace(xcom_pull=lambda task_ids: [{'env': env}]),
+    )
+    assert result['stop_reason'] == 'empty_queue'
+    assert len(executed) == 1
+    assert executed[0]['SOFASCORE_SCOPE_TIMEOUT_S'] == str(min_budget)
 
 
 def test_task_timeout_marks_the_refill_report_failed(tmp_path, monkeypatch):
