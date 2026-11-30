@@ -1050,3 +1050,67 @@ def test_standalone_siblings_and_disabled_optional_import(tmp_path):
                             env=env, cwd=tmp_path, check=True, capture_output=True, text=True)
     assert result.stdout.endswith(" INCOMPLETE report_unavailable\n")
     assert "bad-input" not in result.stdout
+
+
+def test_oversized_trino_event_streams_without_clubelo_dropped_gap_and_keeps_dq(tmp_path, clock):
+    root, primary = tmp_path / "club", tmp_path / "fm"
+    obj = receiver.EventReceiver(primary, clubelo_root=root)
+
+    def post_raw(raw: bytes, *, content_length: int | None = None):
+        hdr = str(len(raw) if content_length is None else content_length)
+        handler = Mock(receiver=obj, headers={"Content-Length": hdr}, rfile=io.BytesIO(raw))
+        receiver._PostHandler.do_POST(handler)
+        return handler
+
+    # 1. Oversized (>10 MiB) FotMob query bloated by metadata.plan/jsonPlan:
+    #    FotMob keeps the snapshot; ClubElo classifies it as unrelated with ZERO dropped_event gaps.
+    big_fotmob = event(
+        1, reads=("fotmob_matches",), user="src_fotmob",
+        sql="SELECT DISTINCT competition_id FROM iceberg.bronze.fotmob_matches WHERE match_id IN ('1','2')",
+        end=NOW.isoformat(),
+    )
+    big_fotmob["metadata"]["plan"] = "X" * (receiver.MAX_BODY_BYTES + 128_000)
+    big_fotmob["metadata"]["jsonPlan"] = '{"huge": "' + ("Y" * 128_000) + '"}'
+    raw_fotmob = json.dumps(big_fotmob).encode("utf-8")
+    assert len(raw_fotmob) > receiver.MAX_BODY_BYTES
+
+    h1 = post_raw(raw_fotmob)
+    h1.send_response.assert_called_once_with(201)
+    assert obj.health()["kept_total"] == 1
+    assert obj.health()["malformed_total"] == 0
+    assert query(root, "SELECT count(*) FROM gaps") == [(0,)]
+    assert obj.clubelo_health()["event_minutes"] == [int(NOW.timestamp())]
+
+    # Day still aggregates to PASS when covered alongside normal ClubElo activity — no false dropped_event!
+    assert send(obj, event(10, end=NOW.isoformat())) == ("filtered", 201)
+    coverage(root, day=NOW.date())
+    clock(NOW + club.DAY)
+    assert club.aggregate(root, NOW.date(), monitor(tmp_path, {TABLE: 0}, day=NOW.date()))["verdict"] == "PASS"
+
+    # 2. Oversized (>10 MiB) event that DOES write a ClubElo table as airflow:
+    #    DQ is NOT weakened — ClubElo records it and flags airflow_table_use.
+    clock(NOW)
+    big_clubelo = event(
+        2, reads=(), output=TABLE, user="airflow",
+        sql=f"INSERT INTO iceberg.bronze.{TABLE} VALUES (1)",
+        end=NOW.isoformat(),
+    )
+    big_clubelo["metadata"]["plan"] = "Z" * (receiver.MAX_BODY_BYTES + 128_000)
+    raw_clubelo = json.dumps(big_clubelo).encode("utf-8")
+    h2 = post_raw(raw_clubelo)
+    h2.send_response.assert_called_once_with(201)
+    assert obj.health()["filtered_total"] == 2
+    assert obj.health()["malformed_total"] == 0
+    assert query(root, "SELECT count(*) FROM gaps") == [(0,)]
+    clock(NOW + club.DAY)
+    report = club.aggregate(root, NOW.date(), monitor(tmp_path, {TABLE: 0}, day=NOW.date()))
+    assert report["verdict"] == "VIOLATION"
+    assert "airflow_table_use" in report["violations"]
+    assert "dropped_event" not in report["incomplete"]
+
+    # 3. Oversized truncated / over-hard-cap body still fails closed with dropped_event.
+    clock(NOW)
+    h3 = post_raw(raw_fotmob[:-10], content_length=len(raw_fotmob))
+    h3.send_response.assert_called_once_with(201)
+    assert obj.health()["malformed_total"] == 1
+    assert query(root, "SELECT count(*) FROM gaps WHERE reason='dropped_event'") != [(0,)]

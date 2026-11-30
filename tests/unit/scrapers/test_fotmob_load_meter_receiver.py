@@ -393,3 +393,105 @@ assert load_meter_receiver.handle_post_body(b'{}', tables=[], received_at='2026-
 """
     result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env={"PYTHONPATH": str(REPOSITORY), "PYTHONDONTWRITEBYTECODE": "1"}, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
+
+
+def test_decode_stream_projects_oversized_payload_and_preserves_utf8_escapes():
+    import io
+
+    # Place multi-byte UTF-8 and escapes across 64 KiB chunk boundaries in both skipped and kept strings.
+    prefix_pad = "x" * (receiver._STREAM_CHUNK_BYTES - 10)
+    plan_blob = prefix_pad + "привет\\u0020\"escaped\"\\n" + ("p" * 200_000)
+    query_text = "SELECT /* \u0442\u0435\u0441\u0442 \U0001f600 */ * FROM iceberg.bronze.fotmob_matches"
+    payload = event(
+        query_id="20261130_011800_10177_dyben",
+        query=query_text,
+        errorCode="USER_CANCELED",
+        ioMetadata={
+            "inputs": [
+                {"catalogName": "iceberg", "schema": "bronze", "table": "fotmob_matches", "columns": ["a", "b"] * 50},
+                "malformed-item",
+            ],
+            "output": {"catalogName": "iceberg", "schema": "bronze", "tableName": "fotmob_out", "extra": [1, 2, 3]},
+        },
+        statistics={"complete": False, "operatorSummaries": ["s" * 50_000], "cpuTime": "1.5s"},
+    )
+    payload["metadata"]["complete"] = True
+    payload["metadata"]["plan"] = plan_blob
+    payload["metadata"]["jsonPlan"] = {"nodes": [{"expr": "e" * 50_000, "count": -12.5e2, "ok": True, "nil": None}]}
+    payload["a" * 200] = {"ignored_huge_key": [1, 2, 3]}
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    projected, error, truncated = receiver._decode_stream(io.BytesIO(raw), len(raw), max_projected_bytes=receiver.MAX_BODY_BYTES)
+    assert (error, truncated) == ("", False)
+    assert projected == {
+        "metadata": {
+            "queryId": "20261130_011800_10177_dyben",
+            "query": query_text,
+            "queryState": "FINISHED",
+            "complete": True,
+        },
+        "context": {"user": "src_fotmob", "source": "trino_ui"},
+        "ioMetadata": {
+            "inputs": [
+                {"catalogName": "iceberg", "schema": "bronze", "table": "fotmob_matches"},
+                "malformed-item",
+            ],
+            "output": {"catalogName": "iceberg", "schema": "bronze", "tableName": "fotmob_out"},
+        },
+        "statistics": {"complete": False},
+        "failureInfo": {"errorCode": "USER_CANCELED"},
+        "createTime": "2026-11-01T00:00:00Z",
+        "executionStartTime": "2026-11-01T00:00:01Z",
+        "endTime": "2026-11-01T00:00:02Z",
+    }
+
+
+def test_decode_stream_rejects_malformed_truncated_and_excessive_inputs():
+    import io
+
+    # Hard stream cap and projected budget fail closed as too_large.
+    assert receiver._decode_stream(io.BytesIO(b"{}"), receiver.MAX_STREAM_BODY_BYTES + 1) == (None, "too_large", False)
+    big_query = json.dumps(event(query="SELECT '" + ("q" * 2000) + "'")).encode("utf-8")
+    assert receiver._decode_stream(io.BytesIO(big_query), len(big_query), max_projected_bytes=512) == (None, "too_large", False)
+
+    # Truncated mid-JSON and truncated in trailing whitespace both report truncated=True.
+    valid = json.dumps(event()).encode("utf-8")
+    assert receiver._decode_stream(io.BytesIO(valid[:-5]), len(valid)) == (None, "malformed", True)
+    assert receiver._decode_stream(io.BytesIO(valid + b"  "), len(valid) + 5) == (None, "malformed", True)
+
+    # Malformed syntax or invalid UTF-8 even inside skipped fields fails closed as malformed.
+    bad_payloads = [
+        b"[]",
+        b"{}",
+        b'{"metadata":{"plan":"bad\\qescape"}}',
+        b'{"metadata":{"plan":"raw\x00ctrl"}}',
+        b'{"metadata":{"plan":[1,2,]}}',
+        b'{"metadata":{"plan":01}}',
+        b'{"metadata":{"queryId":"q1"}} trailing',
+        b'{"metadata":{"plan":"\xff"}}',
+        b'{"metadata":{"plan":' + (b"[" * (receiver._MAX_JSON_DEPTH + 5)) + (b"]" * (receiver._MAX_JSON_DEPTH + 5)) + b"}}",
+    ]
+    for raw in bad_payloads:
+        if raw == b"{}":
+            assert receiver._decode_stream(io.BytesIO(raw), len(raw)) == ({}, "", False)
+            continue
+        assert receiver._decode_stream(io.BytesIO(raw), len(raw)) == (None, "malformed", False)
+
+
+def test_do_post_streams_oversized_fotmob_event_above_max_body_bytes(tmp_path):
+    import io
+    from unittest.mock import Mock
+
+    unit = receiver.EventReceiver(tmp_path)
+    payload = event(query_id="20261130_011800_10177_dyben", query=READ)
+    payload["metadata"]["plan"] = "P" * (receiver.MAX_BODY_BYTES + 200_000)
+    raw = json.dumps(payload).encode("utf-8")
+    assert len(raw) > receiver.MAX_BODY_BYTES
+
+    handler = Mock(receiver=unit, headers={"Content-Length": str(len(raw))}, rfile=io.BytesIO(raw))
+    receiver._PostHandler.do_POST(handler)
+    handler.send_response.assert_called_once_with(201)
+    health = unit.health()
+    assert (health["kept_total"], health["filtered_total"], health["malformed_total"]) == (1, 0, 0)
+    saved = meter.read_raw((tmp_path / "raw").glob("*.jsonl"))
+    assert len(saved) == 1 and saved[0]["query_id"] == "20261130_011800_10177_dyben"
