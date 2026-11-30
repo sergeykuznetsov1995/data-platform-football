@@ -85,6 +85,7 @@ from .repository import (
     WhoScoredScopeRowSpool,
     WhoScoredRepository,
     ScheduleCompletenessError,
+    IncidentsCompletenessError,
 )
 from .transport import (
     CachedPayload,
@@ -110,6 +111,29 @@ def _is_lower_sha256(value: str) -> bool:
     return len(value) == 64 and all(
         character in "0123456789abcdef" for character in value
     )
+
+
+def _retainable_incident_games(
+    exc: IncidentsCompletenessError,
+    schedule_by_id: Mapping[int, Mapping[str, Any]],
+) -> Optional[list[int]]:
+    """Games whose published incidents may be re-published (#WS-233-85).
+
+    Only a finished game (schedule ``status == 6``) whose published rows the
+    source dropped entirely is eligible. Any partial loss (some rows remain)
+    or a game absent from this run's schedule is an unresolved source fact the
+    caller must re-raise unchanged.
+    """
+    if not exc.published_batch_id or not exc.dropped_games:
+        return None
+    games: list[int] = []
+    for game_id, (_before, after) in exc.dropped_games.items():
+        row = schedule_by_id.get(int(game_id))
+        status = row.get("status") if row is not None else None
+        if after != 0 or row is None or status is None or int(status) != 6:
+            return None
+        games.append(int(game_id))
+    return games
 
 
 def _is_source_stage_statistics_unavailable(exc: WhoScoredTransportError) -> bool:
@@ -2480,27 +2504,93 @@ class WhoScoredIngestService:
                     else:
                         source_unavailable.add(table)
 
-                combined_hash = hashlib.sha256(
-                    json.dumps(sorted(payload_hashes), separators=(",", ":")).encode(
-                        "utf-8"
-                    )
-                ).hexdigest()
+                # #WS-233-85: an incidents shrink of finished games the source
+                # emptied is repaired once per refresh pass by re-publishing
+                # the retained rows of the previous snapshot.
+                incidents_retained = False
                 try:
-                    scope_batch_id = self.repository.commit_scope_bundle(
-                        league=self.scope.competition_id,
-                        season=self.scope.season_id,
-                        entity_group="season",
-                        datasets=datasets,
-                        distinct_keys=distinct_keys,
-                        payload_sha256=combined_hash,
-                        raw_uris=raw_uris,
-                        source_empty=source_empty,
-                        source_unavailable=source_unavailable,
-                        checked_stage_ids=(
-                            result.metadata["source_stage_ids"] + collected.source_stage_absent
-                        ),
-                        **({"require_schedule_game_ids": True} if refresh_months else {}),
-                    )
+                    while True:
+                        combined_hash = hashlib.sha256(
+                            json.dumps(
+                                sorted(payload_hashes), separators=(",", ":")
+                            ).encode("utf-8")
+                        ).hexdigest()
+                        try:
+                            scope_batch_id = self.repository.commit_scope_bundle(
+                                league=self.scope.competition_id,
+                                season=self.scope.season_id,
+                                entity_group="season",
+                                datasets=datasets,
+                                distinct_keys=distinct_keys,
+                                payload_sha256=combined_hash,
+                                raw_uris=raw_uris,
+                                source_empty=source_empty,
+                                source_unavailable=source_unavailable,
+                                checked_stage_ids=(
+                                    result.metadata["source_stage_ids"]
+                                    + collected.source_stage_absent
+                                ),
+                                **(
+                                    {"require_schedule_game_ids": True}
+                                    if refresh_months
+                                    else {}
+                                ),
+                            )
+                            break
+                        except IncidentsCompletenessError as exc:
+                            # #WS-233-85: WhoScored's playoff calendar empties the
+                            # incidents of finished games still present in the schedule.
+                            # Keep the strict no-shrink guard, but re-publish the rows
+                            # of the previous snapshot for games the source dropped
+                            # entirely — once per refresh pass, and only for a complete
+                            # drop of a finished game.
+                            if incidents_retained:
+                                raise
+                            emptied = _retainable_incident_games(exc, schedule_by_id)
+                            if not emptied:
+                                raise
+                            incidents_retained = True
+                            retained_rows, retained_uris, retained_sha256 = (
+                                self.repository.load_published_scope_incidents(
+                                    league=self.scope.competition_id,
+                                    season=self.scope.season_id,
+                                    batch_id=exc.published_batch_id,
+                                    game_ids=emptied,
+                                )
+                            )
+                            if not retained_rows:
+                                raise
+                            added_rows = 0
+                            for row in retained_rows:
+                                key = str(row.get("entity_key") or "")
+                                if key and key not in incident_by_key:
+                                    incident_by_key[key] = row
+                                    added_rows += 1
+                            if not added_rows:
+                                raise
+                            for uri in retained_uris:
+                                if uri and uri not in raw_uris:
+                                    raw_uris.append(uri)
+                            if retained_sha256 and retained_sha256 not in payload_hashes:
+                                payload_hashes.append(retained_sha256)
+                            datasets["whoscored_match_incidents"] = list(
+                                incident_by_key.values()
+                            )
+                            if incident_by_key:
+                                source_empty.discard("whoscored_match_incidents")
+                            result.metadata["incidents_shrink_retained"] = {
+                                "published_batch_id": exc.published_batch_id,
+                                "game_ids": sorted(emptied),
+                                "rows_retained": len(retained_rows),
+                            }
+                            logger.warning(
+                                "%s: retaining %s published incident rows of finished games "
+                                "%s emptied by the source (published batch %s)",
+                                self.scope.spec,
+                                len(retained_rows),
+                                sorted(emptied),
+                                exc.published_batch_id,
+                            )
                 except ScheduleCompletenessError as exc:
                     result.metadata["schedule_recheck"] = {
                         "attempted": refresh_months,
@@ -3107,7 +3197,13 @@ class WhoScoredIngestService:
                 attempt_no = int(candidate.attempt_no)
                 retry_after = None
                 if state == "retryable":
-                    delay_hours = min(6 * (2 ** min(attempt_no - 1, 3)), 48)
+                    if lane == "current":
+                        # A current-lane game sits inside the 24h SLA window:
+                        # 12h/24h/48h backoffs would skip it across the two
+                        # daily runs, so its ceiling stays at 3h/6h.
+                        delay_hours = min(3 * (2 ** min(attempt_no - 1, 1)), 6)
+                    else:
+                        delay_hours = min(6 * (2 ** min(attempt_no - 1, 3)), 48)
                     retry_after = datetime.now(timezone.utc).replace(
                         tzinfo=None
                     ) + timedelta(hours=delay_hours)
@@ -3201,7 +3297,13 @@ class WhoScoredIngestService:
                         else "retryable"
                     )
                     if state == "retryable":
-                        delay_hours = min(6 * (2 ** min(attempt_no - 1, 3)), 48)
+                        if lane == "current":
+                            # Same current-lane ceiling as the transport path:
+                            # a truncated final inside the SLA window must not
+                            # wait out a 12h+ backoff.
+                            delay_hours = min(3 * (2 ** min(attempt_no - 1, 1)), 6)
+                        else:
+                            delay_hours = min(6 * (2 ** min(attempt_no - 1, 3)), 48)
                         retry_after = datetime.now(timezone.utc).replace(
                             tzinfo=None
                         ) + timedelta(hours=delay_hours)

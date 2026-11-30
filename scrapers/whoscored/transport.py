@@ -629,8 +629,31 @@ def _browser_failure_blames_member(exc: WhoScoredTransportError) -> bool:
 
     An unsolved-challenge timeout and a broken proxy tunnel do. A crashed
     Chromium tab does not: its cure is a new browser session, not a new member.
+    FlareSolverr answers a crashed tab or a dead browser session with HTTP 500,
+    which the client raises as a plain error — so the message text is the only
+    evidence and is checked here too.
     """
-    return not isinstance(exc.__cause__, FlareSolverrTabCrashed)
+    if isinstance(exc.__cause__, FlareSolverrTabCrashed):
+        return False
+    text = str(exc).lower()
+    if any(marker in text for marker in _LOCAL_BROWSER_FAILURE_MARKERS):
+        return False
+    return True
+
+
+# FlareSolverr reports these browser-local conditions as HTTP 500 plain errors
+# instead of the typed tab-crash exception. Their cure is a fresh browser
+# session on the same member, never a pool rotation.
+_LOCAL_BROWSER_FAILURE_MARKERS = (
+    "tab crashed",
+    "target crashed",
+    "page crashed",
+    "renderer",
+    "invalid session id",
+    "session deleted",
+    "session not created",
+    "the session doesn't exist",
+)
 
 
 _CF_STRONG_BODY_MARKERS = (
@@ -1044,6 +1067,49 @@ def _is_whoscored_maintenance_page(content: bytes | str) -> bool:
         return False
     lowered = body.lower()
     return all(sentence in lowered for sentence in _WHOSCORED_MAINTENANCE_SENTENCES)
+
+
+_ISP_BLOCK_MAX_BYTES = 32_768
+# #WS-81-6: the Turkish BTK/Spor Toto censoring proxy answers the residential
+# pool egress with its own HTTP 200 block page instead of the origin.  Match
+# the observed page narrowly: it must name the block decision and the Turkish
+# blocking authority at the same time, and a real application payload
+# (``matchCentreData``) always wins over embedded prose.
+_ISP_BLOCK_DECISION_MARKERS = (
+    "erisime_engellenmis",
+    "erişime engellenmiştir",
+    "has been blocked by the decision",
+)
+_ISP_BLOCK_AUTHORITY_MARKERS = (
+    "spor toto",
+    "ihbarweb.org.tr",
+    "5237 sayılı",
+    "7258 sayılı",
+    "5326 sayılı",
+    "6415 sayılı",
+)
+
+
+def _is_isp_block_page(content: bytes | str) -> bool:
+    """Match the Turkish BTK/Spor Toto block page served through the pool."""
+
+    # Observed block pages are small static documents; anything past the bound
+    # is a real page, not a censoring shell.
+    if len(content) > _ISP_BLOCK_MAX_BYTES:
+        return False
+    body = (
+        content.decode("utf-8", errors="ignore")
+        if isinstance(content, bytes)
+        else content
+    )
+    if "matchCentreData" in body:
+        return False
+    # Normalize Turkish dotted capital İ (whose .lower() yields "i\u0307") so
+    # uppercase BTK headers still match the lowercase Turkish markers.
+    lowered = body.replace("\u0130", "i").lower().replace("i\u0307", "i")
+    return any(marker in lowered for marker in _ISP_BLOCK_DECISION_MARKERS) and any(
+        marker in lowered for marker in _ISP_BLOCK_AUTHORITY_MARKERS
+    )
 
 
 Validator = Callable[[TransportResponse], Optional[bool]]
@@ -2096,10 +2162,35 @@ class WhoScoredTransport:
                 except WhoScoredTransportError as exc:
                     if self._source_inconclusive(url):
                         raise
-                    retryable_direct = exc.retryable and exc.kind in {
-                        FailureKind.HTTP_STATUS,
-                        FailureKind.TIMEOUT,
-                    }
+                    isp_page = (
+                        exc.kind is FailureKind.PROXY
+                        and exc.retryable
+                        and rotation_candidate
+                    )
+                    if isp_page:
+                        # The censoring proxy answered for the origin: this
+                        # member's egress is blocked. Remember it for the next
+                        # page, and rotate now when a direct retry remains.
+                        self._remember_unsolved_member()
+                    isp_rotation = (
+                        isp_page
+                        and attempt + 1 < self.direct_http_attempts
+                        and self._rotate_after_unsolved_challenge(
+                            reason="an ISP/geo-block page on direct HTTP"
+                        )
+                    )
+                    if isp_rotation:
+                        # The next iteration of this direct loop uses the new
+                        # member immediately; do not re-run a fresh-member
+                        # direct phase if it later falls through to the browser.
+                        self._pool_rotation_pending = False
+                    retryable_direct = isp_rotation or (
+                        exc.retryable
+                        and exc.kind in {
+                            FailureKind.HTTP_STATUS,
+                            FailureKind.TIMEOUT,
+                        }
+                    )
                     if not retryable_direct or attempt + 1 >= self.direct_http_attempts:
                         raise
                     if (
@@ -2173,6 +2264,8 @@ class WhoScoredTransport:
                 ):
                     # #2473: another attempt on this member succeeds in 3-4 % of
                     # cases; the next member starts from its own direct route.
+                    # A rotation still spaces the physical restart (#WS-81).
+                    self._wait_before_browser_retry(attempt)
                     if before_network is not None:
                         before_network()
                     continue
@@ -2208,14 +2301,19 @@ class WhoScoredTransport:
                     if exc.kind is FailureKind.CONTENT:
                         self._store_response(key, browser)
                     raise
+                member_blaming_browser = (
+                    exc.kind is FailureKind.BROWSER
+                    and _browser_failure_blames_member(exc)
+                )
+                isp_block_browser = exc.kind is FailureKind.PROXY
                 if (
                     rotation_candidate
                     and exc.retryable
-                    and exc.kind is FailureKind.BROWSER
-                    and _browser_failure_blames_member(exc)
+                    and (member_blaming_browser or isp_block_browser)
                 ):
-                    # An unsolved-challenge timeout and a broken proxy tunnel both
-                    # arrive here; they describe the member, not the page.
+                    # An unsolved-challenge timeout, a broken proxy tunnel and
+                    # the censoring ISP block page all describe the member, not
+                    # the page.
                     self._remember_unsolved_member()
                 if (
                     exc.retryable
@@ -2224,6 +2322,7 @@ class WhoScoredTransport:
                         FailureKind.HTTP_STATUS,
                         FailureKind.TIMEOUT,
                         FailureKind.BROWSER,
+                        FailureKind.PROXY,
                     }
                     and attempt + 1 < self.direct_browser_attempts
                 ):
@@ -2233,12 +2332,24 @@ class WhoScoredTransport:
                     )
                     if (
                         rotation_candidate
-                        and exc.kind is FailureKind.BROWSER
-                        and _browser_failure_blames_member(exc)
+                        and member_blaming_browser
                         and self._rotate_after_unsolved_challenge(
                             reason="a browser failure in the solver"
                         )
                     ):
+                        # A rotation still spaces the physical restart (#WS-81).
+                        self._wait_before_browser_retry(attempt)
+                        if before_network is not None:
+                            before_network()
+                        continue
+                    if (
+                        rotation_candidate
+                        and isp_block_browser
+                        and self._rotate_after_unsolved_challenge(
+                            reason="an ISP/geo-block page in the browser"
+                        )
+                    ):
+                        self._wait_before_browser_retry(attempt)
                         if before_network is not None:
                             before_network()
                         continue
@@ -3657,6 +3768,18 @@ class WhoScoredTransport:
             raise WhoScoredTransportError(
                 "WhoScored maintenance page served as HTTP 200",
                 kind=FailureKind.HTTP_STATUS,
+                url=response.url,
+                route=response.route,
+                status_code=response.status_code,
+                retryable=True,
+            )
+        if response.status_code == 200 and _is_isp_block_page(response.content):
+            # The censoring proxy between the pool member and the origin
+            # replaced the document. The member's egress is blocked, not the
+            # source: retryable on another pool member, never cached.
+            raise WhoScoredTransportError(
+                "Proxy egress ISP/geo-block page served for WhoScored",
+                kind=FailureKind.PROXY,
                 url=response.url,
                 route=response.route,
                 status_code=response.status_code,

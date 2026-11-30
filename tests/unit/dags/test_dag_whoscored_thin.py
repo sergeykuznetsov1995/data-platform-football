@@ -84,6 +84,15 @@ def test_ingest_matches_has_eight_hour_timeout(ingest):
     assert daily._init_kwargs["execution_timeout"] == timedelta(hours=8)
 
 
+def test_discover_catalog_has_four_hour_timeout(ingest):
+    from datetime import timedelta
+
+    discover = _bash("discover_catalog")
+    # SCRAPER_ARGS gives 2h; the weekly Monday full catalog on a cold cache
+    # needs more headroom than the old 2h default.
+    assert discover._init_kwargs["execution_timeout"] == timedelta(hours=4)
+
+
 def test_daily_passes_only_prior_match_failures_to_the_runner(ingest):
     prior = {
         "schema_version": 3,
@@ -156,6 +165,34 @@ def test_daily_shares_turns_after_a_match_or_preview_failure(ingest, monkeypatch
         2, {england: ["schedule", "matches", "previews"]}
     )
     assert previous["entities"]["events"]["rows_written"] == 2
+
+
+@pytest.mark.unit
+def test_preview_first_scope_with_retryable_previews_still_runs_matches(
+    ingest, monkeypatch, tmp_path
+):
+    # A preview that only reported retryable items (no hard error) must not
+    # stop the scope before finished matches run: the match lane would
+    # otherwise wait 12 hours for its turn (#WS-81).
+    from tests.unit.scrapers.test_run_whoscored_scraper import _result, _run
+
+    england = "ENG-Premier League=2526"
+    args = ["daily", "--scope", england, "--skip-profiles", "--split-lanes", "true"]
+    monkeypatch.setenv("AIRFLOW_CTX_DAG_ID", "dag_ingest_whoscored")
+    monkeypatch.setenv("AIRFLOW_CTX_TASK_ID", "ingest_matches")
+    monkeypatch.setenv("AIRFLOW_CTX_TRY_NUMBER", "1")
+    monkeypatch.setenv("AIRFLOW_CTX_DAG_RUN_ID", "retryable-previews")
+    monkeypatch.setenv("WHOSCORED_PREVIEW_FIRST_SCOPES", england)
+    behaviors = {"previews": _result("previews", retryable=["456"])}
+
+    rc, _previous, service, _ = _run(monkeypatch, tmp_path, args, behaviors=behaviors)
+
+    assert rc == 2
+    assert [name for name, *_ in service.instances[0].calls] == [
+        "schedule",
+        "previews",
+        "matches",
+    ]
 
 
 def test_ingest_stages_is_a_separate_weekly_task(ingest):

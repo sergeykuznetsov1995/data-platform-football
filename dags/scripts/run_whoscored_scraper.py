@@ -1484,7 +1484,16 @@ def _run_service_operations(
                             )
                             if scope_record["errors"]:
                                 # Stop this scope on its first failed operation.
-                                break
+                                # Previews that only reported retryable items
+                                # (no hard error) still let finished matches run:
+                                # a retryable preview must not starve the match
+                                # lane for 12 hours (#WS-81).
+                                if not (
+                                    operation == "previews"
+                                    and not result.errors
+                                    and not getattr(result, "terminal", None)
+                                ):
+                                    break
                         except proxy_unavailable:
                             _collect_traffic(report, scope, service)
                             raise

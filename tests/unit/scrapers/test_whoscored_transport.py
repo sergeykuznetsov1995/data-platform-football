@@ -5538,3 +5538,316 @@ def test_cloudflare_challenge_markup_takes_priority_over_maintenance_text():
     assert result.route is TransportRoute.DIRECT_FLARESOLVERR
     assert len(direct.calls) == 1
     assert len(fs.get_calls) == 1
+
+
+# ------------------- Turkish ISP block page (#WS-81-6) ----------------------
+
+ISP_BLOCK_HTML = (
+    "<html><head><title>ERISIME_ENGELLENMIS</title></head><body>"
+    "<h1>Erisime_Engellenmis</h1>"
+    "<p>Bu internet adresine erisime engellenmistir. 6415 sayılı kanun "
+    "gereği Spor Toto Teşkilat Başkanlığı tarafından engellenmiştir. "
+    "Bilgi için: ihbarweb.org.tr</p></body></html>"
+).encode("utf-8")
+
+# FlareSolverr answers a crashed tab or a dead browser session with HTTP 500,
+# which the client raises as a plain FlareSolverrError (no typed cause).
+TAB_CRASHED_HTTP_500 = FlareSolverrError(
+    "FlareSolverr HTTP 500: Error: unhandled exception: Tab crashed"
+)
+INVALID_SESSION_HTTP_500 = FlareSolverrError(
+    "FlareSolverr HTTP 500: Error: invalid session id: session deleted"
+)
+
+
+def _isp_pool_transport(
+    monkeypatch, tmp_path, sessions, fs, *, http_attempts=2, attempts=3, **kwargs
+):
+    """A pooled transport with the challenge rotation enabled."""
+    pool = tmp_path / "pool.txt"
+    pool.write_text(
+        "".join(f"pool.example.io:{10000 + i}:poolu:poolpw\n" for i in range(3))
+    )
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    monkeypatch.setenv(transport_module.POOL_CHALLENGE_ROTATION_ENV, "1")
+    queue = list(sessions)
+    seen = []
+
+    def factory(proxy_url):
+        seen.append(proxy_url)
+        return queue.pop(0)
+
+    transport = WhoScoredTransport(
+        direct_fs_client=fs,
+        http_session_factory=factory,
+        direct_http_attempts=http_attempts,
+        direct_http_retry_backoff_seconds=0,
+        direct_browser_attempts=attempts,
+        browser_retry_backoff_seconds=0,
+        browser_retry_jitter_seconds=0,
+        context=TransportContext(transport_policy="direct_only"),
+        **kwargs,
+    )
+    return transport, seen
+
+
+@pytest.mark.unit
+def test_isp_block_page_detector_is_narrow():
+    from scrapers.whoscored.transport import _is_isp_block_page
+
+    assert _is_isp_block_page(ISP_BLOCK_HTML) is True
+    assert _is_isp_block_page(ISP_BLOCK_HTML.decode()) is True
+    # Decision prose without the blocking authority is ordinary drift.
+    assert _is_isp_block_page(
+        "<html><body>Erisime_Engellenmis: bu adrese erisime "
+        "engellenmistir.</body></html>"
+    ) is False
+    # Authority without the block decision is an ordinary Turkish page.
+    assert _is_isp_block_page(
+        "<html><body>Spor Toto bilgi merkezi: ihbarweb.org.tr ve "
+        "6415 sayılı kanun.</body></html>"
+    ) is False
+    # A real application payload always wins over embedded prose.
+    payload = ISP_BLOCK_HTML + b"<script>var matchCentreData = {}</script>"
+    assert _is_isp_block_page(payload) is False
+    # Anything past the bounded size is a real page, not a censoring shell.
+    assert _is_isp_block_page(ISP_BLOCK_HTML + b" " * 32_769) is False
+    assert _is_isp_block_page(b"<html></html>") is False
+
+
+@pytest.mark.unit
+def test_isp_block_page_on_direct_http_rotates_and_retries_the_new_member(
+    monkeypatch, tmp_path
+):
+    cache = KeyedMemoryRawCache()
+    fs = FakeFSClient()
+    transport, seen = _isp_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [
+            FakeHTTPSession(FakeHTTPResponse(200, ISP_BLOCK_HTML)),
+            FakeHTTPSession(FakeHTTPResponse(200, OK_HTML)),
+        ],
+        fs,
+        raw_cache=cache,
+    )
+
+    result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+
+    assert result.route is TransportRoute.DIRECT_HTTP
+    assert result.content == OK_HTML
+    assert len(seen) == 2 and seen[0] != seen[1]
+    # The blocked member is remembered so later pages leave it first.
+    assert sorted(transport_module._UNSOLVED_CHALLENGE_MEMBERS) == [seen[0]]
+    assert transport.stats.pool_rotations_cloudflare == 1
+    # The censoring page is never persisted to the raw cache.
+    assert [entry[1].content for entry in cache.stored] == [OK_HTML]
+
+
+@pytest.mark.unit
+def test_isp_block_page_direct_exhaustion_is_retryable_proxy(monkeypatch, tmp_path):
+    fs = FakeFSClient()
+    transport, seen = _isp_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(FakeHTTPResponse(200, ISP_BLOCK_HTML))],
+        fs,
+        http_attempts=1,
+    )
+
+    with pytest.raises(WhoScoredTransportError) as caught:
+        transport.fetch("https://www.whoscored.com/Matches/1/Live")
+
+    assert caught.value.kind is FailureKind.PROXY
+    assert caught.value.retryable is True
+    assert caught.value.status_code == 200
+    assert caught.value.kind is not FailureKind.CONTENT
+    assert "ISP/geo-block" in str(caught.value)
+    # No pool member was consumed, but the blocked one is remembered for the
+    # next page: the retry belongs to a later attempt on another member.
+    assert len(seen) == 1
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert sorted(transport_module._UNSOLVED_CHALLENGE_MEMBERS) == [seen[0]]
+
+
+@pytest.mark.unit
+def test_isp_block_page_in_browser_rotates_member_and_retries(monkeypatch, tmp_path):
+    cache = KeyedMemoryRawCache()
+    fs = FakeFSClient(
+        {"html": ISP_BLOCK_HTML.decode(), "status": 200},
+        {"html": OK_HTML.decode(), "status": 200},
+    )
+    transport, seen = _isp_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT), FakeHTTPSession(CF_DIRECT)],
+        fs,
+        raw_cache=cache,
+    )
+
+    result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+
+    assert result.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert result.content == OK_HTML
+    assert len(seen) == 2 and seen[0] != seen[1]
+    # The blocked member was remembered and left; the browser session moved
+    # with the rotation and the retry ran on the new member.
+    assert [proxy for _, proxy in fs.created] == [seen[0], seen[1]]
+    assert sorted(transport_module._UNSOLVED_CHALLENGE_MEMBERS) == [seen[0]]
+    assert transport.stats.pool_rotations_cloudflare == 1
+    # The censoring page is never persisted to the raw cache.
+    assert [entry[1].content for entry in cache.stored] == [OK_HTML]
+
+
+@pytest.mark.unit
+def test_isp_block_page_in_browser_without_rotation_keeps_the_retry_bounded(
+    monkeypatch, tmp_path
+):
+    # Without the rotation opt-in the retryable PROXY failure still retries
+    # the browser in place instead of failing the page outright.
+    pool = tmp_path / "pool.txt"
+    pool.write_text("pool.example.io:10000:poolu:poolpw\n")
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    fs = FakeFSClient(
+        {"html": ISP_BLOCK_HTML.decode(), "status": 200},
+        {"html": OK_HTML.decode(), "status": 200},
+    )
+    direct = FakeHTTPSession(CF_DIRECT)
+    transport, _ = _transport(direct, direct_fs=fs, attempts=2)
+
+    result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+
+    assert result.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert result.content == OK_HTML
+    assert len(fs.get_calls) == 2
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert transport_module._UNSOLVED_CHALLENGE_MEMBERS == {}
+
+
+@pytest.mark.unit
+def test_cached_isp_block_page_is_rejected_and_refetched_direct():
+    cache = MemoryRawCache(
+        CachedPayload(content=ISP_BLOCK_HTML, status_code=200, headers={})
+    )
+    direct = FakeHTTPSession(FakeHTTPResponse(content=OK_HTML))
+    fs = FakeFSClient()
+    transport, _ = _transport(direct, direct_fs=fs, raw_cache=cache)
+
+    result = transport.fetch(
+        "https://www.whoscored.com/Matches/1/Live",
+        cache_key="m1",
+        validator=_matchcentre_validator,
+    )
+
+    assert result.route is TransportRoute.DIRECT_HTTP
+    assert result.content == OK_HTML
+    assert len(direct.calls) == 1
+    assert fs.created == []
+    stats = transport.get_traffic_stats()
+    assert stats["cache_invalid"] == 1
+    assert stats["cache_hits"] == 0
+
+
+@pytest.mark.unit
+def test_isp_block_page_never_reaches_the_validator():
+    seen_validators = []
+    direct = FakeHTTPSession(FakeHTTPResponse(200, ISP_BLOCK_HTML))
+    fs = FakeFSClient()
+    transport, _ = _transport(direct, direct_fs=fs)
+
+    with pytest.raises(WhoScoredTransportError) as caught:
+        transport.fetch(
+            "https://www.whoscored.com/Matches/1/Live",
+            validator=lambda response: seen_validators.append(response) or True,
+        )
+
+    assert caught.value.kind is FailureKind.PROXY
+    assert seen_validators == []
+    # Without a pool to rotate, the same egress is not retried in place.
+    assert len(direct.calls) == 1
+    assert fs.created == []
+
+
+@pytest.mark.unit
+def test_http_500_tab_crash_and_dead_session_do_not_blame_the_pool_member(
+    monkeypatch, tmp_path
+):
+    # FlareSolverr answers a crashed tab or a dead session with HTTP 500 plain
+    # errors; their cure is a fresh browser session, never a pool rotation.
+    for browser_failure in (TAB_CRASHED_HTTP_500, INVALID_SESSION_HTTP_500):
+        fs = FakeFSClient(browser_failure, {"html": OK_HTML.decode(), "status": 200})
+        transport, seen = _isp_pool_transport(
+            monkeypatch,
+            tmp_path,
+            [FakeHTTPSession(CF_DIRECT)],
+            fs,
+        )
+
+        result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+
+        assert result.route is TransportRoute.DIRECT_FLARESOLVERR
+        assert len(seen) == 1
+        assert {proxy for _, proxy in fs.created} == set(seen)
+        assert transport.stats.pool_rotations_cloudflare == 0
+        assert transport_module._UNSOLVED_CHALLENGE_MEMBERS == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "failure_text",
+    [
+        "FlareSolverr HTTP 500: Error: unhandled exception: Tab crashed",
+        "FlareSolverr HTTP 500: Error: Target crashed while executing",
+        "FlareSolverr HTTP 500: Error: Page crashed",
+        "FlareSolverr HTTP 500: Error: renderer backend is gone",
+        "FlareSolverr HTTP 500: Error: invalid session id",
+        "FlareSolverr HTTP 500: Error: session deleted because the page crashed",
+        "FlareSolverr HTTP 500: Error: session not created: chrome failed to start",
+        "FlareSolverr HTTP 500: Error: the session doesn't exist anymore",
+    ],
+)
+def test_local_browser_failure_markers_keep_the_member(failure_text):
+    from scrapers.whoscored.transport import _browser_failure_blames_member
+
+    exc = WhoScoredTransportError(
+        failure_text,
+        kind=FailureKind.BROWSER,
+        url="https://www.whoscored.com/Matches/1/Live",
+        retryable=True,
+    )
+    assert _browser_failure_blames_member(exc) is False
+
+
+@pytest.mark.unit
+def test_member_blaming_browser_failures_are_still_recognized():
+    from scrapers.whoscored.transport import _browser_failure_blames_member
+
+    blamed = WhoScoredTransportError(
+        "FlareSolverr HTTP 500: Error solving the challenge. "
+        "Timeout after 60.0 seconds.",
+        kind=FailureKind.BROWSER,
+        url="https://www.whoscored.com/Matches/1/Live",
+        retryable=True,
+    )
+    assert _browser_failure_blames_member(blamed) is True
+    from scrapers.base.flaresolverr_client import FlareSolverrTabCrashed
+
+    typed_crash = WhoScoredTransportError(
+        "FlareSolverr tab crashed (cmd=request.get): target crashed",
+        kind=FailureKind.BROWSER,
+        url="https://www.whoscored.com/Matches/1/Live",
+        retryable=True,
+    )
+    typed_crash.__cause__ = FlareSolverrTabCrashed(str(typed_crash))
+    assert _browser_failure_blames_member(typed_crash) is False
+
+
+@pytest.mark.unit
+def test_isp_block_page_matches_turkish_uppercase_dotted_i():
+    from scrapers.whoscored.transport import _is_isp_block_page
+
+    html = (
+        "<html><body>WHOSCORED.COM ER\u0130\u015e\u0130ME ENGELLENM\u0130\u015eT\u0130R "
+        "SPOR TOTO TE\u015eK\u0130LAT BA\u015eKANLI\u011eI</body></html>"
+    ).encode("utf-8")
+    assert _is_isp_block_page(html) is True
