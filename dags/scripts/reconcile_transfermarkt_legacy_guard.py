@@ -462,9 +462,6 @@ def discover_legacy_guard_plan(
         )
 
     # Verify no later surviving snapshot (after corroborated_snapshot) introduces uncorroborated scopes.
-    window_and_before = set(window_snap_ids)
-    if before_snapshot is not None:
-        window_and_before.add(before_snapshot)
     corrob_idx = ordered_snapshot_ids.index(corroborated_snapshot)
     for later_snap_id in ordered_snapshot_ids[corrob_idx + 1 :]:
         later_rows = _query(
@@ -566,7 +563,7 @@ def apply_legacy_guard_plan(
     canonical_scopes = [
         _validate_extra_scope(s, contract["scope_columns"]) for s in guard["scopes"]
     ]
-    if canonical_scopes != sorted(set(canonical_scopes)):
+    if list(guard["scopes"]) != sorted(set(canonical_scopes)):
         raise ValueError("Inventory record guard scopes must be canonical, unique, and sorted")
     if inventory_record.get("acknowledgement") != MISSING_ACK_SENTINEL_PREFIX + intent_digest:
         raise ValueError("Inventory record acknowledgement must match missing-ack sentinel")
