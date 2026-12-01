@@ -3287,14 +3287,14 @@ def _single_replacement_scope_matches(connection, key, digest, entity, contract,
     return _receipt_cells(expected) == held
 
 
-def _missing_ack_overlaps(connection, identity, plans):
+def _missing_ack_overlaps(connection, identity, plans, *, inventories=None):
     """Exclude a table using anchors, or an edition using a complete, bound warehouse member."""
     digest = identity['digest']
     targets = set(write_journal.read_snapshot_anchors(digest)) - {_RECEIPTS_ANCHOR_NAME, _PAGES_ANCHOR_NAME}
     requested = {plan.table for plan in plans}
     # Separate finished attempts can share one warehouse identity. A
     # surviving full scope inventory for a table applies to all of them.
-    for inventory in write_journal.guard_inventories():
+    for inventory in (write_journal.guard_inventories() if inventories is None else inventories):
         if inventory['digest'] == digest:
             for plan in plans:
                 guard = inventory['guards'].get(plan.table)
@@ -3391,6 +3391,22 @@ def _finished_legacy_scopes(connection, plans, identities, *, run_id, acknowledg
     """
     verify_only = False
     requested = {plan.table for plan in plans}
+    inventories = None
+    inventory_fingerprints = None
+
+    def _ensure_inventories():
+        nonlocal inventories, inventory_fingerprints
+        if inventories is None:
+            inventories = list(write_journal.guard_inventories())
+            inventory_fingerprints = {}
+            for item in inventories:
+                inventory_fingerprints.setdefault(item['digest'], set()).add(item['acknowledgement'])
+
+    def _matches_inventory(digest_key, receipt_obj):
+        _ensure_inventories()
+        originals = inventory_fingerprints.get(digest_key)
+        return not originals or originals == {_digest(receipt_obj)}
+
     for entry in write_journal.guard_history():
         identity = entry.get('identity', {})
         if entry['status'] != 'finished':
@@ -3401,8 +3417,7 @@ def _finished_legacy_scopes(connection, plans, identities, *, run_id, acknowledg
             raise RuntimeError('finished pre-upgrade intent identity is still pending')
         receipt = write_journal.read_receipt(digest)
         bound = write_journal.acknowledgement_bound(digest, receipt, identity.get('run_id'), completion)
-        if completion and completion['terminal'] and bound and write_journal.acknowledgement_matches_inventory(
-                digest, receipt):
+        if completion and completion['terminal'] and bound and _matches_inventory(digest, receipt):
             continue
         migrated = write_journal._record_path('migrated-scopes', entry['digest'])
         migration = {'digest': digest, 'intent': entry['digest']}
@@ -3419,12 +3434,14 @@ def _finished_legacy_scopes(connection, plans, identities, *, run_id, acknowledg
                 if not bound or inventory['acknowledgement'] != _digest(receipt):
                     raise RuntimeError('finished pre-upgrade acknowledgement differs')
             continue
-        if receipt is not None and (not bound or not write_journal.acknowledgement_matches_inventory(digest, receipt)):
-            if _missing_ack_overlaps(connection, identity, plans):
+        if receipt is not None and (not bound or not _matches_inventory(digest, receipt)):
+            _ensure_inventories()
+            if _missing_ack_overlaps(connection, identity, plans, inventories=inventories):
                 raise RuntimeError('finished pre-upgrade acknowledgement differs')
             continue
         if receipt is None:
-            if not _missing_ack_overlaps(connection, identity, plans):
+            _ensure_inventories()
+            if not _missing_ack_overlaps(connection, identity, plans, inventories=inventories):
                 continue
             raise RuntimeError('finished pre-upgrade acknowledgement is still pending')
         if not receipt['plans']:
@@ -3468,8 +3485,11 @@ def _finished_legacy_scopes(connection, plans, identities, *, run_id, acknowledg
             guards[table] = {
                 'table': table, 'digest': digest, 'warehouse': warehouse['digest'],
                 'scopes': sorted(scopes)}
-        write_journal._immutable_record(inventory_path, {
-            **migration, 'acknowledgement': _digest(receipt), 'guards': guards})
+        record = {**migration, 'acknowledgement': _digest(receipt), 'guards': guards}
+        write_journal._immutable_record(inventory_path, record)
+        if inventories is not None:
+            inventories.append(record)
+            inventory_fingerprints.setdefault(digest, set()).add(record['acknowledgement'])
         _publish_scope_guards(migration, guards)
     bound_hashes, bound_digest = _bundle_identity(plans, run_id)
     keys = [_receipt_id(plan_hash, run_id, bound_digest) for plan_hash in bound_hashes]

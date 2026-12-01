@@ -11266,3 +11266,26 @@ def test_closing_historical_page_checks_held_capture(monkeypatch, replay, confli
         assert _r20_recover(db, writer, plans, replay) == ack
         assert not any(path.exists() for path in evidence)
         assert not writer.writes and not _r33_data_mutations(db, start, plans)
+
+
+def test_finished_legacy_scopes_loads_guard_inventories_once_per_call(monkeypatch):
+    """Avoid O(N*M) guard-inventories disk rescans across large finished histories."""
+    db = CoreDB()
+    for idx in range(5):
+        club = str(100 + idx)
+        assert write(db, [_club_plan(club, f'c-{club}', CLOCK)], run_id=f'run-{club}', clock=CLOCK)['verified']
+
+    calls = 0
+    real_guard_inventories = write_journal.guard_inventories
+
+    def counting_guard_inventories():
+        nonlocal calls
+        calls += 1
+        return real_guard_inventories()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(write_journal, 'guard_inventories', counting_guard_inventories)
+        target = _club_plan('200', 'c-200', LATER)
+        assert native_writer._finished_legacy_scopes(db, [target], set(), run_id='run-200') is False
+
+    assert calls == 1
