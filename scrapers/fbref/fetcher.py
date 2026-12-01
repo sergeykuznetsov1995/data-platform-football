@@ -458,6 +458,14 @@ class FBrefFetcher:
         self._bootstrap_stats: Optional[dict] = None
 
     def _create_transport(self) -> CamoufoxFbrefTransport:
+        # Match internal browser rotations to the solve attempts this session's
+        # request and byte caps can actually fund (e.g. a 1-solve / 4 MiB canary
+        # must return cleanly after attempt 1 instead of blowing its byte cap on
+        # attempt 2 inside the same lease).
+        budgeted_attempts = min(
+            max(1, self._max_browser_requests // DEFAULT_BROWSER_REQUESTS_PER_SOLVE),
+            max(1, self._max_browser_bytes // DEFAULT_BROWSER_BYTE_LIMIT_BYTES),
+        )
         return CamoufoxFbrefTransport(
             proxy_provider=self._next_proxy,
             geoip=True,
@@ -470,6 +478,7 @@ class FBrefFetcher:
             max_network_requests=self._max_browser_requests,
             max_network_bytes=self._max_browser_bytes,
             preemptive_proxy_auth=self._lease_client is not None,
+            max_proxy_rotations=budgeted_attempts - 1,
         )
 
     def __enter__(self) -> "FBrefFetcher":

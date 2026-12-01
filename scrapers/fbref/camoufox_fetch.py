@@ -615,6 +615,7 @@ class CamoufoxFbrefTransport:
             require_camoufox_geoip_database
         ),
         preemptive_proxy_auth: bool = False,
+        max_proxy_rotations: Optional[int] = None,
     ):
         # Either a rotating provider or a single fixed proxy dict.
         if proxy_provider is None and proxy is not None:
@@ -630,6 +631,14 @@ class CamoufoxFbrefTransport:
             raise ValueError("max_network_requests must be positive")
         if max_network_bytes is not None and int(max_network_bytes) <= 0:
             raise ValueError("max_network_bytes must be positive")
+        if max_proxy_rotations is not None:
+            if isinstance(max_proxy_rotations, bool) or int(max_proxy_rotations) < 0:
+                raise ValueError("max_proxy_rotations must be non-negative")
+            # A caller may tighten rotations to match its funded solve budget
+            # (e.g., 0 rotations for a 1-solve canary), never exceed the class ceiling.
+            self.MAX_PROXY_ROTATIONS = min(
+                self.MAX_PROXY_ROTATIONS, int(max_proxy_rotations)
+            )
         self._max_network_requests = (
             None if max_network_requests is None else int(max_network_requests)
         )
