@@ -10,7 +10,9 @@ no credentials, no network egress. A minute heartbeat is written by cron
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
+import re
 import sys
 import threading
 from collections import Counter
@@ -27,6 +29,10 @@ except ImportError:  # installed as sibling single-file copies
 
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
+MAX_STREAM_BODY_BYTES = 128 * 1024 * 1024
+_STREAM_CHUNK_BYTES = 64 * 1024
+_MAX_JSON_DEPTH = 128
+_MAX_NUMBER_CHARS = 4096
 RECEIVED_VIA = "http_event_listener"
 
 
@@ -111,6 +117,370 @@ def event_to_snapshot(event: Mapping[str, Any], *, tables: Sequence[str], receiv
         "io_input_tables": sorted({name.lower() for name in inputs}),
         "io_output_tables": sorted({name.lower() for name in outputs}), "received_via": RECEIVED_VIA,
     }
+
+
+class _StreamMalformed(Exception):
+    pass
+
+
+class _StreamTooLarge(Exception):
+    pass
+
+
+class _StreamTruncated(Exception):
+    pass
+
+
+_SKIP = object()
+_KEEP = object()
+
+
+class _ListSpec:
+    __slots__ = ("item_spec",)
+
+    def __init__(self, item_spec: Any):
+        self.item_spec = item_spec
+
+
+class _ObjectOrListSpec:
+    __slots__ = ("item_spec",)
+
+    def __init__(self, item_spec: Any):
+        self.item_spec = item_spec
+
+
+_IO_ENTRY_SPEC: dict[str, Any] = {
+    "catalogName": _KEEP,
+    "schema": _KEEP,
+    "table": _KEEP,
+    "tableName": _KEEP,
+}
+_EVENT_PROJECTION: dict[str, Any] = {
+    "metadata": {
+        "queryId": _KEEP,
+        "query": _KEEP,
+        "queryState": _KEEP,
+        "complete": _KEEP,
+    },
+    "query": _KEEP,
+    "context": {
+        "user": _KEEP,
+        "source": _KEEP,
+    },
+    "ioMetadata": {
+        "inputs": _ListSpec(_IO_ENTRY_SPEC),
+        "output": _ObjectOrListSpec(_IO_ENTRY_SPEC),
+    },
+    "statistics": {
+        "complete": _KEEP,
+    },
+    "failureInfo": {
+        "errorCode": _KEEP,
+    },
+    "createTime": _KEEP,
+    "executionStartTime": _KEEP,
+    "endTime": _KEEP,
+}
+
+_JSON_WS_RUN = re.compile(r"[ \t\r\n]+")
+_JSON_STR_RUN = re.compile(r'[^"\\\x00-\x1f]+')
+_JSON_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_NUM_CHARS = frozenset("0123456789eE+-.")
+_JSON_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_JSON_SIMPLE_ESCAPES = frozenset('"\\/bfnrt')
+
+
+class _JsonStreamProjector:
+    """Streaming RFC 8259 JSON parser that projects only meter-used fields.
+
+    Oversized Trino QueryCompletedEvent payloads (>MAX_BODY_BYTES) are bloated by
+    metadata.plan/jsonPlan/payload and statistics.operatorSummaries, which neither
+    FotMob nor ClubElo reads. Validating and discarding skipped subtrees on the fly
+    keeps peak memory bounded by max_projected_bytes without weakening DQ.
+    """
+
+    def __init__(self, stream: Any, length: int, *, max_projected_bytes: int = MAX_BODY_BYTES):
+        self.stream = stream
+        self.remaining = length
+        self.max_projected_bytes = max_projected_bytes
+        self.projected_bytes = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        self.buf = ""
+        self.pos = 0
+        self.eof = False
+        self.truncated = False
+
+    def _charge(self, amount: int) -> None:
+        self.projected_bytes += amount
+        if self.projected_bytes > self.max_projected_bytes:
+            raise _StreamTooLarge()
+
+    def _refill(self) -> bool:
+        while self.pos >= len(self.buf) and not self.eof:
+            if self.remaining <= 0:
+                tail = self.decoder.decode(b"", final=True)
+                self.eof = True
+                if tail:
+                    self.buf = tail
+                    self.pos = 0
+                    return True
+                return False
+            want = min(self.remaining, _STREAM_CHUNK_BYTES)
+            raw = self.stream.read(want)
+            if not raw:
+                self.truncated = True
+                self.eof = True
+                raise _StreamTruncated()
+            self.remaining -= len(raw)
+            text = self.decoder.decode(raw, final=(self.remaining == 0))
+            if self.remaining == 0:
+                self.eof = True
+            if text:
+                self.buf = text
+                self.pos = 0
+                return True
+        return self.pos < len(self.buf)
+
+    def _peek(self) -> str | None:
+        if self.pos < len(self.buf) or self._refill():
+            return self.buf[self.pos]
+        return None
+
+    def _next_char(self) -> str:
+        ch = self._peek()
+        if ch is None:
+            raise _StreamMalformed()
+        self.pos += 1
+        return ch
+
+    def _skip_ws(self) -> None:
+        while True:
+            match = _JSON_WS_RUN.match(self.buf, self.pos)
+            if match is not None:
+                self.pos = match.end()
+            if self.pos < len(self.buf):
+                return
+            if not self._refill():
+                return
+
+    def _consume_literal(self, expected: str) -> None:
+        for want in expected:
+            if self._next_char() != want:
+                raise _StreamMalformed()
+
+    def _read_string(self, *, keep: bool, max_raw: int | None = None) -> str | None:
+        parts: list[str] | None = [] if keep else None
+        raw_len = 0
+        if keep and max_raw is None:
+            self._charge(2)
+        while True:
+            match = _JSON_STR_RUN.match(self.buf, self.pos)
+            if match is not None:
+                start, end = match.span()
+                self.pos = end
+                if parts is not None:
+                    span_len = end - start
+                    if max_raw is not None and raw_len + span_len > max_raw:
+                        parts = None
+                    else:
+                        if max_raw is None:
+                            self._charge(span_len)
+                        raw_len += span_len
+                        parts.append(self.buf[start:end])
+            if self.pos >= len(self.buf):
+                if not self._refill():
+                    raise _StreamMalformed()
+                continue
+            ch = self.buf[self.pos]
+            if ch == '"':
+                self.pos += 1
+                if parts is None:
+                    return None
+                return json.loads('"' + "".join(parts) + '"')
+            if ch == "\\":
+                self.pos += 1
+                esc = self._next_char()
+                if esc in _JSON_SIMPLE_ESCAPES:
+                    token = "\\" + esc
+                elif esc == "u":
+                    digits = [self._next_char() for _ in range(4)]
+                    if not all(d in _JSON_HEX_CHARS for d in digits):
+                        raise _StreamMalformed()
+                    token = "\\u" + "".join(digits)
+                else:
+                    raise _StreamMalformed()
+                if parts is not None:
+                    if max_raw is not None and raw_len + len(token) > max_raw:
+                        parts = None
+                    else:
+                        if max_raw is None:
+                            self._charge(len(token))
+                        raw_len += len(token)
+                        parts.append(token)
+                continue
+            raise _StreamMalformed()
+
+    def _parse_number(self, *, keep: bool) -> Any:
+        chars: list[str] = []
+        while True:
+            ch = self._peek()
+            if ch is None or ch not in _JSON_NUM_CHARS:
+                break
+            self.pos += 1
+            if len(chars) >= _MAX_NUMBER_CHARS:
+                raise _StreamMalformed()
+            chars.append(ch)
+        token = "".join(chars)
+        if not _JSON_NUM_RE.fullmatch(token):
+            raise _StreamMalformed()
+        if not keep:
+            return None
+        self._charge(len(token) + 2)
+        return json.loads(token)
+
+    def _parse_object(self, spec: Any, depth: int) -> dict[str, Any] | None:
+        if depth > _MAX_JSON_DEPTH:
+            raise _StreamMalformed()
+        keep_obj = spec is not _SKIP
+        result: dict[str, Any] | None = {} if keep_obj else None
+        if keep_obj:
+            self._charge(2)
+        max_key_raw = (max((len(k) for k in spec), default=0) * 6) if isinstance(spec, dict) else None
+        self._skip_ws()
+        if self._peek() == "}":
+            self.pos += 1
+            return result
+        while True:
+            if self._next_char() != '"':
+                raise _StreamMalformed()
+            key = self._read_string(keep=keep_obj, max_raw=max_key_raw)
+            self._skip_ws()
+            if self._next_char() != ":":
+                raise _StreamMalformed()
+            if spec is _SKIP:
+                val_spec = _SKIP
+            elif spec is _KEEP:
+                val_spec = _KEEP
+            else:
+                val_spec = spec.get(key, _SKIP) if key is not None else _SKIP
+            value = self._parse_value(val_spec, depth)
+            if result is not None and val_spec is not _SKIP and key is not None:
+                if max_key_raw is not None:
+                    self._charge(len(key) + 4)
+                result[key] = value
+            self._skip_ws()
+            sep = self._next_char()
+            if sep == ",":
+                self._skip_ws()
+                continue
+            if sep == "}":
+                return result
+            raise _StreamMalformed()
+
+    def _parse_array(self, item_spec: Any, depth: int) -> list[Any] | None:
+        if depth > _MAX_JSON_DEPTH:
+            raise _StreamMalformed()
+        keep_arr = item_spec is not _SKIP
+        result: list[Any] | None = [] if keep_arr else None
+        if keep_arr:
+            self._charge(2)
+        self._skip_ws()
+        if self._peek() == "]":
+            self.pos += 1
+            return result
+        while True:
+            value = self._parse_value(item_spec, depth)
+            if result is not None:
+                result.append(value)
+            self._skip_ws()
+            sep = self._next_char()
+            if sep == ",":
+                self._skip_ws()
+                continue
+            if sep == "]":
+                return result
+            raise _StreamMalformed()
+
+    def _parse_value(self, spec: Any, depth: int) -> Any:
+        self._skip_ws()
+        ch = self._peek()
+        if ch is None:
+            raise _StreamMalformed()
+        if ch == "{":
+            self.pos += 1
+            if isinstance(spec, _ObjectOrListSpec):
+                obj_spec = spec.item_spec
+            elif isinstance(spec, _ListSpec):
+                obj_spec = _KEEP
+            else:
+                obj_spec = spec
+            return self._parse_object(obj_spec, depth + 1)
+        if ch == "[":
+            self.pos += 1
+            if isinstance(spec, (_ListSpec, _ObjectOrListSpec)):
+                arr_spec = spec.item_spec
+            elif spec is _SKIP:
+                arr_spec = _SKIP
+            else:
+                arr_spec = _KEEP
+            return self._parse_array(arr_spec, depth + 1)
+        if ch == '"':
+            self.pos += 1
+            return self._read_string(keep=(spec is not _SKIP))
+        if ch == "t":
+            self._consume_literal("true")
+            if spec is not _SKIP:
+                self._charge(4)
+                return True
+            return None
+        if ch == "f":
+            self._consume_literal("false")
+            if spec is not _SKIP:
+                self._charge(5)
+                return False
+            return None
+        if ch == "n":
+            self._consume_literal("null")
+            if spec is not _SKIP:
+                self._charge(4)
+            return None
+        if ch in "-0123456789":
+            return self._parse_number(keep=(spec is not _SKIP))
+        raise _StreamMalformed()
+
+    def parse_root(self) -> dict[str, Any]:
+        self._skip_ws()
+        if self._peek() != "{":
+            raise _StreamMalformed()
+        self.pos += 1
+        event = self._parse_object(_EVENT_PROJECTION, 1)
+        self._skip_ws()
+        if self._peek() is not None:
+            raise _StreamMalformed()
+        assert event is not None
+        return event
+
+
+def _decode_stream(
+    stream: Any,
+    length: int,
+    *,
+    max_stream_bytes: int = MAX_STREAM_BODY_BYTES,
+    max_projected_bytes: int = MAX_BODY_BYTES,
+) -> tuple[dict | None, str, bool]:
+    if length > max_stream_bytes:
+        return None, "too_large", False
+    if length <= 0:
+        return None, "malformed", False
+    projector = _JsonStreamProjector(stream, length, max_projected_bytes=max_projected_bytes)
+    try:
+        return projector.parse_root(), "", False
+    except _StreamTruncated:
+        return None, "malformed", True
+    except _StreamTooLarge:
+        return None, "too_large", False
+    except (_StreamMalformed, UnicodeDecodeError, ValueError):
+        return None, "malformed", projector.truncated
 
 
 def _decode(body: bytes) -> tuple[dict | None, str]:
@@ -221,15 +591,10 @@ class EventReceiver:
             self._cache_mtime = None  # retry on the next POST; keep the last good list
         return list(self._cache_tables)
 
-    def _primary_post(self, body, received_at):
-        event = None
+    def _record_primary(self, event, error, received_at):
         with self._lock:
             tables = self.tables()
-        if self._clubelo is None:
-            records, outcome = handle_post_body(body, tables=tables, received_at=received_at)
-        else:
-            event, error = _decode(body)
-            records, outcome = _primary(event, error, tables, received_at)
+        records, outcome = _primary(event, error, tables, received_at)
         with self._lock:
             if outcome == "kept":
                 self.kept_total += 1
@@ -242,6 +607,27 @@ class EventReceiver:
             else:
                 self.malformed_total += 1
         return outcome, event
+
+    def _primary_post(self, body, received_at):
+        event = None
+        if self._clubelo is None:
+            with self._lock:
+                tables = self.tables()
+            records, outcome = handle_post_body(body, tables=tables, received_at=received_at)
+            with self._lock:
+                if outcome == "kept":
+                    self.kept_total += 1
+                    self.last_event_at = received_at
+                    if records:
+                        path = append_records(self.root, records, now=datetime.now(meter.UTC))
+                        self.files.append(path.name)
+                elif outcome == "filtered":
+                    self.filtered_total += 1
+                else:
+                    self.malformed_total += 1
+            return outcome, event
+        event, error = _decode(body)
+        return self._record_primary(event, error, received_at)
 
     @contextmanager
     def _delivery(self, body, truncated=False):
@@ -273,8 +659,48 @@ class EventReceiver:
                 if not self._clubelo_pending[minute]:
                     del self._clubelo_pending[minute]
 
+    @contextmanager
+    def _delivery_stream(self, stream: Any, length: int):
+        received = datetime.now(meter.UTC)
+        received_at = meter.utc_text(received)
+        sink = self._clubelo
+        if sink is None:
+            event, error, truncated = _decode_stream(stream, length)
+            if truncated:
+                event, error = None, "malformed"
+            outcome, _ = self._record_primary(event, error, received_at)
+            yield outcome, 201
+            return
+        minute = int(received.replace(second=0, microsecond=0).timestamp())
+        with self._clubelo_lock:
+            self._clubelo_pending[minute] += 1
+        try:
+            event, error, truncated = _decode_stream(stream, length)
+            if truncated:
+                event, error = None, "malformed"
+            outcome, event = self._record_primary(event, error, received_at)
+            try:
+                yield outcome, 201  # HTTP acknowledges the persisted primary result here.
+            finally:
+                if truncated:
+                    self._clubelo_gap(received_at)
+                else:
+                    try:
+                        sink.capture(event, received.isoformat())
+                    except Exception:
+                        self._clubelo_gap(received_at)
+        finally:
+            with self._clubelo_lock:
+                self._clubelo_pending[minute] -= 1
+                if not self._clubelo_pending[minute]:
+                    del self._clubelo_pending[minute]
+
     def post(self, body: bytes) -> tuple[str, int]:
         with self._delivery(body) as result:
+            return result
+
+    def post_stream(self, stream: Any, length: int) -> tuple[str, int]:
+        with self._delivery_stream(stream, length) as result:
             return result
 
     def _clubelo_gap(self, received_at):
@@ -315,12 +741,18 @@ class _PostHandler(BaseHTTPRequestHandler):
         with ExitStack() as delivery:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(min(length, MAX_BODY_BYTES + 1)) if length > 0 else b""
-                if shared:
-                    truncated = len(body) < min(length, MAX_BODY_BYTES + 1)
-                    _, code = delivery.enter_context(self.receiver._delivery(body, truncated))
+                if length > MAX_BODY_BYTES:
+                    if shared:
+                        _, code = delivery.enter_context(self.receiver._delivery_stream(self.rfile, length))
+                    else:
+                        _, code = self.receiver.post_stream(self.rfile, length)
                 else:
-                    _, code = self.receiver.post(body)
+                    body = self.rfile.read(length) if length > 0 else b""
+                    if shared:
+                        truncated = length > 0 and len(body) < length
+                        _, code = delivery.enter_context(self.receiver._delivery(body, truncated))
+                    else:
+                        _, code = self.receiver.post(body)
             except Exception:
                 if shared:
                     delivery.callback(self.receiver.dropped)
