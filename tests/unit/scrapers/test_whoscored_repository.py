@@ -3247,10 +3247,15 @@ def test_discovered_catalog_persists_each_table_with_one_bulk_arrow_append():
 
 @pytest.mark.unit
 def test_match_candidates_reselect_isp_block_parse_failed_payloads():
-    # #WS-81-6: matches bricked by the Turkish BTK block page (stored as
-    # parse_failed under the current parser) become candidates again without
-    # a PARSER_VERSION or MATCH_AVAILABILITY_VERSION bump.
-    from scrapers.whoscored.repository import _ISP_BLOCK_PAYLOAD_SHA256S
+    # #WS-81-6 / #2473: matches bricked by the Turkish BTK block page or a
+    # Chrome New Tab page (stored as parse_failed under the current parser)
+    # become candidates again without a PARSER_VERSION or
+    # MATCH_AVAILABILITY_VERSION bump.
+    from scrapers.whoscored.repository import (
+        _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S,
+        _ISP_BLOCK_PAYLOAD_SHA256S,
+        _RECOVERABLE_PARSE_FAILED_SHA256S,
+    )
 
     trino = MagicMock()
     trino.execute_query.return_value = []
@@ -3261,8 +3266,12 @@ def test_match_candidates_reselect_isp_block_parse_failed_payloads():
     sql = trino.execute_query.call_args.args[0]
     assert "m.state = 'parse_failed'" in sql
     assert sql.count("m.payload_sha256 IN (") == 1
-    for sha in sorted(_ISP_BLOCK_PAYLOAD_SHA256S):
-        assert f"m.payload_sha256 IN ('{sha}')" in sql
+    expected_in = ", ".join(
+        f"'{sha}'" for sha in sorted(_RECOVERABLE_PARSE_FAILED_SHA256S)
+    )
+    assert f"m.payload_sha256 IN ({expected_in})" in sql
+    assert _ISP_BLOCK_PAYLOAD_SHA256S <= _RECOVERABLE_PARSE_FAILED_SHA256S
+    assert _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S <= _RECOVERABLE_PARSE_FAILED_SHA256S
     # The re-selection is part of the parse_failed branch, not a new verdict.
     assert "m.parser_version IS DISTINCT FROM" in sql
     assert "m.availability_version IS DISTINCT FROM" in sql

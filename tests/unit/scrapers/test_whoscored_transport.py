@@ -5851,3 +5851,109 @@ def test_isp_block_page_matches_turkish_uppercase_dotted_i():
         "SPOR TOTO TE\u015eK\u0130LAT BA\u015eKANLI\u011eI</body></html>"
     ).encode("utf-8")
     assert _is_isp_block_page(html) is True
+
+
+CHROME_NEW_TAB_HTML = (
+    b'<html dir="ltr" lang="en"><head><meta charset="utf-8">'
+    b'<title>New Tab</title></head><body>'
+    b'<cr-iconset name="ntp"><svg></svg></cr-iconset></body></html>'
+)
+
+
+@pytest.mark.unit
+def test_is_browser_internal_page_matches_chrome_ntp_narrowly():
+    from scrapers.whoscored.transport import _is_browser_internal_page
+
+    assert _is_browser_internal_page(CHROME_NEW_TAB_HTML) is True
+    assert _is_browser_internal_page(
+        "<html><head><title>New Tab</title></head>"
+        "<body>chrome://new-tab-page</body></html>"
+    ) is True
+    # Must never match a real WhoScored match page or an unrelated page.
+    assert _is_browser_internal_page(
+        CHROME_NEW_TAB_HTML + b"<script>matchCentreData = {};</script>"
+    ) is False
+    assert _is_browser_internal_page(
+        b"<html><head><title>New Tab</title></head><body>plain page</body></html>"
+    ) is False
+
+
+@pytest.mark.unit
+def test_chrome_new_tab_retries_on_fresh_session_without_blaming_member_or_caching(
+    monkeypatch, tmp_path
+):
+    cache = MemoryRawCache()
+    fs = FakeFSClient(
+        {"html": CHROME_NEW_TAB_HTML.decode(), "status": 200},
+        {"html": OK_HTML.decode(), "status": 200},
+    )
+    transport, seen = _isp_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs,
+    )
+    transport.raw_cache = cache
+
+    result = transport.fetch(
+        "https://www.whoscored.com/Matches/1985787/Live",
+        cache_key="m1985787",
+        validator=_matchcentre_validator,
+    )
+
+    assert result.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert result.content == OK_HTML
+    assert len(seen) == 1
+    assert len(fs.created) == 2
+    assert {proxy for _, proxy in fs.created} == set(seen)
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert transport_module._UNSOLVED_CHALLENGE_MEMBERS == {}
+    # Only the valid page was cached, never the New Tab page.
+    assert len(cache.stored) == 1
+    assert cache.stored[0][1].content == OK_HTML
+
+
+@pytest.mark.unit
+def test_chrome_new_tab_exhaustion_raises_retryable_browser_error_and_never_caches():
+    cache = MemoryRawCache()
+    direct = FakeHTTPSession(CF_DIRECT)
+    fs = FakeFSClient(
+        {"html": CHROME_NEW_TAB_HTML.decode(), "status": 200},
+        {"html": CHROME_NEW_TAB_HTML.decode(), "status": 200},
+    )
+    transport, _ = _transport(
+        direct, direct_fs=fs, raw_cache=cache, attempts=2
+    )
+
+    with pytest.raises(WhoScoredTransportError) as caught:
+        transport.fetch(
+            "https://www.whoscored.com/Matches/1985787/Live",
+            cache_key="m1985787",
+            validator=_matchcentre_validator,
+        )
+
+    assert caught.value.kind is FailureKind.BROWSER
+    assert caught.value.retryable is True
+    assert cache.stored == []
+
+
+@pytest.mark.unit
+def test_chrome_new_tab_poisoned_raw_cache_entry_is_ignored():
+    cache = MemoryRawCache(
+        CachedPayload(content=CHROME_NEW_TAB_HTML, status_code=200, headers={})
+    )
+    direct = FakeHTTPSession(FakeHTTPResponse(content=OK_HTML))
+    fs = FakeFSClient()
+    transport, _ = _transport(direct, direct_fs=fs, raw_cache=cache)
+
+    result = transport.fetch(
+        "https://www.whoscored.com/Matches/1985787/Live",
+        cache_key="m1985787",
+        validator=_matchcentre_validator,
+    )
+
+    assert result.route is TransportRoute.DIRECT_HTTP
+    assert result.content == OK_HTML
+    stats = transport.get_traffic_stats()
+    assert stats["cache_invalid"] == 1
+    assert stats["cache_hits"] == 0
