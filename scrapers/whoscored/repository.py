@@ -291,6 +291,18 @@ SCOPE_GAME_ROW_TABLES = frozenset({"whoscored_match_incidents"})
 _ISP_BLOCK_PAYLOAD_SHA256S = frozenset(
     {"f6e85b469fac044f7fdf0d9bca91d79f5cfdb873144bb7ed5ffd6fb17cbb5a30"}
 )
+# #2473: when whoscored_flaresolverr's /tmp tmpfs filled up on 2026-12-01,
+# Chromium aborted navigation and FlareSolverr returned its internal New Tab
+# page as HTTP 200; 12 matches (including 7 in WS-22-18=2627) were committed
+# as parse_failed with this payload. The transport now classifies it as a
+# retryable local browser fault (never cached); keep the SHA re-selectable so
+# those games recover without a parser bump.
+_BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S = frozenset(
+    {"7c3f5ccbb467cbb89d9d063c4aa934ff1060f7bc878a1f42dada8084813880af"}
+)
+_RECOVERABLE_PARSE_FAILED_SHA256S = (
+    _ISP_BLOCK_PAYLOAD_SHA256S | _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S
+)
 
 # Scope tables written through one PyIceberg Parquet append per batch instead
 # of chunked Trino VALUES inserts (a 10-minutes-per-scope Trino sleep on the
@@ -1414,8 +1426,10 @@ def _sql_string(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _isp_block_sha_list() -> str:
-    return ", ".join(_sql_string(sha) for sha in sorted(_ISP_BLOCK_PAYLOAD_SHA256S))
+def _recoverable_parse_failed_sha_list() -> str:
+    return ", ".join(
+        _sql_string(sha) for sha in sorted(_RECOVERABLE_PARSE_FAILED_SHA256S)
+    )
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -4252,7 +4266,7 @@ class WhoScoredRepository:
                                 {_sql_string(PARSER_VERSION)}
                             OR m.availability_version IS DISTINCT FROM
                                 {_sql_string(MATCH_AVAILABILITY_VERSION)}
-                            OR m.payload_sha256 IN ({_isp_block_sha_list()})
+                            OR m.payload_sha256 IN ({_recoverable_parse_failed_sha_list()})
                         )
                     ){reprobe_filter}
                     {failed_filter}

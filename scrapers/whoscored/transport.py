@@ -653,6 +653,7 @@ _LOCAL_BROWSER_FAILURE_MARKERS = (
     "session deleted",
     "session not created",
     "the session doesn't exist",
+    "internal new tab page",
 )
 
 
@@ -1109,6 +1110,34 @@ def _is_isp_block_page(content: bytes | str) -> bool:
     lowered = body.replace("\u0130", "i").lower().replace("i\u0307", "i")
     return any(marker in lowered for marker in _ISP_BLOCK_DECISION_MARKERS) and any(
         marker in lowered for marker in _ISP_BLOCK_AUTHORITY_MARKERS
+    )
+
+
+_BROWSER_INTERNAL_PAGE_MARKERS = (
+    '<cr-iconset name="ntp">',
+    "chrome://new-tab-page",
+    "chrome-search://",
+)
+
+
+def _is_browser_internal_page(content: bytes | str) -> bool:
+    """Match Chromium's internal New Tab page returned when navigation aborts.
+
+    Observed on 2026-12-01 when whoscored_flaresolverr's /tmp tmpfs filled up:
+    Chromium failed to navigate and FlareSolverr returned the blank New Tab
+    document as HTTP 200. Narrowly requires both ``<title>New Tab</title>``
+    and a Chrome NTP marker, and never matches pages carrying WhoScored data.
+    """
+    body = (
+        content.decode("utf-8", errors="ignore")
+        if isinstance(content, bytes)
+        else content
+    )
+    if "matchCentreData" in body:
+        return False
+    lowered = body[:100_000].lower()
+    return "<title>new tab</title>" in lowered and any(
+        marker in lowered for marker in _BROWSER_INTERNAL_PAGE_MARKERS
     )
 
 
@@ -3780,6 +3809,19 @@ class WhoScoredTransport:
             raise WhoScoredTransportError(
                 "Proxy egress ISP/geo-block page served for WhoScored",
                 kind=FailureKind.PROXY,
+                url=response.url,
+                route=response.route,
+                status_code=response.status_code,
+                retryable=True,
+            )
+        if response.status_code == 200 and _is_browser_internal_page(response.content):
+            # FlareSolverr returned Chromium's internal New Tab page as HTTP 200
+            # (e.g. after /tmp filled up and navigation aborted). Treat it as a
+            # retryable local browser fault: drop/recreate session, never cache,
+            # and do not blame the residential proxy member.
+            raise WhoScoredTransportError(
+                "Browser returned internal New Tab page instead of WhoScored",
+                kind=FailureKind.BROWSER,
                 url=response.url,
                 route=response.route,
                 status_code=response.status_code,
