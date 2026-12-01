@@ -725,6 +725,45 @@ def test_results_layout_breaks_fail_closed(results_html, old, new, check):
         parse_results(results_html.replace(old, new, 1))
 
 
+def _empty_result_row_cells(html: str, marker: str, empty: list[int]) -> str:
+    """Rewrite the /Results data row containing marker with the indexed <td> cells emptied."""
+    anchor = html.index(marker)
+    row_start = html.rindex('<tr><td class="l">', 0, anchor)
+    row_end = html.index("</tr>", anchor)
+    chunks = html[row_start:row_end].split("</td>")
+    for idx in empty:
+        chunks[idx] = chunks[idx][:chunks[idx].index(">") + 1]
+    return html[:row_start] + "</td>".join(chunks) + "</tr>" + html[row_end:]
+
+
+def test_results_blank_elo_columns_parse_as_none(results_html):
+    html = _empty_result_row_cells(results_html, "/barracas-central", empty=[2, 3, 4, 8, 9])
+    row = next(r for r in parse_results(html).rows if r["home_slug"] == "barracas-central")
+    assert (row["prior_delta"], row["prior_delta_sigma"], row["prior_delta_raw"]) == (None, None, "")
+    assert (row["hfa"], row["elo_pct"]) == (None, None)
+    assert (row["game_delta"], row["post_game_delta"], row["is_final"]) == (None, None, False)
+    assert row["ft"] is not None
+
+
+def test_results_missing_elo_pct_span_with_cell_text_fails_closed(results_html):
+    broken = re.sub(r'<span class="min1081">[^<]+</span>', "", results_html, count=1)
+    with pytest.raises(LayoutChanged, match="C3 results row 0: Elo %"):
+        parse_results(broken)
+
+
+@pytest.mark.parametrize("empty", [
+    [4],           # Prior Δ, HFA, Game Δ, Post-Game Δ all still filled
+    [3, 4, 8, 9],  # Prior Δ still filled
+    [2, 4, 8, 9],  # HFA still filled
+    [2, 3, 4, 9],  # Game Δ still filled
+    [2, 3, 4, 8],  # Post-Game Δ still filled
+])
+def test_results_blank_elo_pct_with_any_other_elo_cell_filled_fails_closed(results_html, empty):
+    html = _empty_result_row_cells(results_html, "/barracas-central", empty=empty)
+    with pytest.raises(LayoutChanged, match=r"C3 results row \d+: Elo %"):
+        parse_results(html)
+
+
 @pytest.mark.parametrize("day, teams, created, dates", [
     ("20261012", {"ALQ": "Al Quwa Al Jawiya"}, datetime(2026, 10, 12, 16, 19, 8),
      {date(2026, 10, 12)}),

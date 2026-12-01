@@ -846,7 +846,9 @@ def parse_results(html: str) -> ResultsPage:
         cells = [_text(td) for td in tds] + [""] * (10 - len(tds))
         home, away = _team(tds[0]), _team(tds[1])
         elo_pct = "".join(tds[4].xpath('./span[@class="min1081"]/text()')).strip()
-        if not elo_pct:
+        # An unrated match on /Results (e.g. 2026-12-01 row 91 Guadalajara–Pachuca)
+        # leaves all five Elo cells empty while keeping the score, as in club history.
+        if not elo_pct and (_text(tds[4]) or cells[2] or cells[3] or cells[8] or cells[9]):
             raise LayoutChanged(f"C3 results row {len(rows)}: Elo % (span.min1081) is empty")
         # "NEW" instead of a number: a club without a prior rating (25.09)
         prior, prior_sigma = (None, None) if cells[2] == "NEW" else _value_sigma(cells[2], "Prior Δ")
