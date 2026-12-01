@@ -11266,3 +11266,75 @@ def test_closing_historical_page_checks_held_capture(monkeypatch, replay, confli
         assert _r20_recover(db, writer, plans, replay) == ack
         assert not any(path.exists() for path in evidence)
         assert not writer.writes and not _r33_data_mutations(db, start, plans)
+
+
+def test_finished_legacy_scopes_loads_guard_inventories_once_per_call(monkeypatch):
+    """Avoid O(N*M) guard-inventories disk rescans across large finished histories."""
+    db = CoreDB()
+    for idx in range(5):
+        club = str(100 + idx)
+        assert write(db, [_club_plan(club, f'c-{club}', CLOCK)], run_id=f'run-{club}', clock=CLOCK)['verified']
+
+    calls = 0
+    real_guard_inventories = write_journal.guard_inventories
+
+    def counting_guard_inventories():
+        nonlocal calls
+        calls += 1
+        return real_guard_inventories()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(write_journal, 'guard_inventories', counting_guard_inventories)
+        target = _club_plan('200', 'c-200', LATER)
+        assert native_writer._finished_legacy_scopes(db, [target], set(), run_id='run-200') is False
+
+    assert calls == 1
+
+
+def test_finished_legacy_scopes_mid_loop_inventory_update_is_visible_without_rescan(monkeypatch):
+    """A guard inventory migrated mid-loop is immediately visible to later entries in the same call."""
+    db = CoreDB()
+    plan = _club_plan('11', 'c-11', CLOCK)
+    ack = write(db, [plan], run_id='run-legacy', clock=CLOCK)
+    digest = ack['plan_sha256']
+    for idx in range(3):
+        club = str(120 + idx)
+        assert write(db, [_club_plan(club, f'c-{club}', CLOCK)], run_id=f'run-{club}', clock=CLOCK)['verified']
+
+    # First entry migrates/writes guard-inventories/<intent1>.json mid-loop;
+    # second entry shares the same digest with an unbound run_id and enters
+    # _missing_ack_overlaps(..., inventories=inventories) in the same call.
+    intent1, intent2 = 'a' * 64, 'b' * 64
+    for intent, rid in ((intent1, 'run-legacy'), (intent2, 'wrong-run')):
+        with write_journal._index_path().open('a', encoding='utf-8') as fh:
+            fh.write(json.dumps({'digest': intent, 'identity': {'digest': digest, 'run_id': rid}, 'status': 'pending'}) + '\n')
+            fh.write(json.dumps({'digest': intent, 'status': 'finished'}) + '\n')
+
+    calls = 0
+    real_guard_inventories = write_journal.guard_inventories
+
+    def counting_guard_inventories():
+        nonlocal calls
+        calls += 1
+        return real_guard_inventories()
+
+    other = _club_plan('77', 'c-77', LATER)
+    with monkeypatch.context() as patch:
+        patch.setattr(write_journal, 'guard_inventories', counting_guard_inventories)
+        assert native_writer._finished_legacy_scopes(db, [other], set(), run_id='run-77') is False
+    assert calls == 1
+    assert write_journal._record_path('guard-inventories', intent1).exists()
+
+    # Subsequent call with a non-empty guard-inventories dir still scans once and fences club 11.
+    calls = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(write_journal, 'guard_inventories', counting_guard_inventories)
+        assert native_writer._finished_legacy_scopes(db, [other], set(), run_id='run-77') is False
+    assert calls == 1
+
+    # Tampered receipt must still be rejected against the cached inventory snapshot.
+    rcpt_path = write_journal._record_path('receipts', digest)
+    rcpt_path.unlink()
+    write_journal.record_receipt(digest, {**ack, 'committed_at': LATER})
+    with pytest.raises(RuntimeError, match='finished pre-upgrade acknowledgement differs'):
+        native_writer._finished_legacy_scopes(db, [plan], set(), run_id='run-next')
