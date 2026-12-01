@@ -3978,6 +3978,29 @@ def test_cloudflare_challenge_websocket_rejects_disallowed_urls(url):
 
 
 @pytest.mark.unit
+def test_max_proxy_rotations_bounds_attempts_without_inflating_class_ceiling():
+    single = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=0)
+    assert single.MAX_PROXY_ROTATIONS == 0
+
+    single._page = MagicMock()
+    single._navigate_with_one_manual_redirect = MagicMock()
+    single._solve_current_page = MagicMock(return_value=None)
+    single._last_solve_failure = "cloudflare"
+    single._restart = MagicMock()
+
+    assert single.fetch("https://fbref.com/en/") is None
+    assert single._navigate_with_one_manual_redirect.call_count == 1
+    assert single._restart.call_count == 0
+
+    clamped = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=99)
+    assert clamped.MAX_PROXY_ROTATIONS == CamoufoxFbrefTransport.MAX_PROXY_ROTATIONS
+
+    for bad in (-1, True, False):
+        with pytest.raises(ValueError, match="max_proxy_rotations"):
+            CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=bad)
+
+
+@pytest.mark.unit
 def test_cloudflare_challenge_websocket_rejects_redirected_or_detached_upgrade():
     transport = CamoufoxFbrefTransport(
         geoip=False,
@@ -4199,3 +4222,26 @@ def test_cloudflare_challenge_websocket_does_not_admit_after_request_budget_exha
     assert stats["network_policy_failed"] is True
     assert stats["network_policy_failure"] == "unrouted_websocket_upgrade"
     assert stats["cloudflare_challenge_websockets"] == 0
+
+
+@pytest.mark.unit
+def test_max_proxy_rotations_bounds_attempts_without_inflating_class_ceiling():
+    single = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=0)
+    assert single.MAX_PROXY_ROTATIONS == 0
+
+    single._page = MagicMock()
+    single._navigate_with_one_manual_redirect = MagicMock()
+    single._solve_current_page = MagicMock(return_value=None)
+    single._last_solve_failure = "cloudflare"
+    single._restart = MagicMock()
+
+    assert single.fetch("https://fbref.com/en/") is None
+    assert single._navigate_with_one_manual_redirect.call_count == 1
+    assert single._restart.call_count == 0
+
+    clamped = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=99)
+    assert clamped.MAX_PROXY_ROTATIONS == CamoufoxFbrefTransport.MAX_PROXY_ROTATIONS
+
+    for bad in (-1, True, False):
+        with pytest.raises(ValueError, match="max_proxy_rotations"):
+            CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=bad)

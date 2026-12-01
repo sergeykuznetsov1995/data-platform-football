@@ -1675,3 +1675,28 @@ def test_fetch_error_diagnostic_class_defaults_to_none():
     error = FetchError("x", error_class="http_status")
 
     assert error.diagnostic_class is None
+
+
+@pytest.mark.parametrize(
+    "req_limit,byte_limit,expected_rotations",
+    [
+        (DEFAULT_BROWSER_REQUEST_LIMIT, DEFAULT_BROWSER_BYTE_LIMIT, 0),
+        (DEFAULT_BROWSER_REQUEST_LIMIT * 2, DEFAULT_BROWSER_BYTE_LIMIT * 2, 1),
+        (DEFAULT_BROWSER_REQUEST_LIMIT * 4, DEFAULT_BROWSER_BYTE_LIMIT * 4, 3),
+        # Tighter of request or byte cap governs rotations.
+        (DEFAULT_BROWSER_REQUEST_LIMIT * 4, DEFAULT_BROWSER_BYTE_LIMIT, 0),
+        (DEFAULT_BROWSER_REQUEST_LIMIT, DEFAULT_BROWSER_BYTE_LIMIT * 4, 0),
+    ],
+)
+def test_create_transport_matches_rotations_to_funded_solve_budget(
+    monkeypatch, req_limit, byte_limit, expected_rotations
+):
+    constructor = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr("scrapers.fbref.fetcher.CamoufoxFbrefTransport", constructor)
+
+    fetcher = FBrefFetcher(
+        max_browser_requests=req_limit,
+        max_browser_bytes=byte_limit,
+    )
+    assert constructor.call_args.kwargs["max_proxy_rotations"] == expected_rotations
+    fetcher.close()
