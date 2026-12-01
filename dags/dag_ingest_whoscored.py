@@ -359,6 +359,9 @@ with DAG(
         ).format(root=RUNTIME_ROOT, runner=RUNNER, discovery=DISCOVERY_PATH),
         env=_TASK_ENV,
         append_env=True,
+        # SCRAPER_ARGS gives 2h; the weekly Monday full catalog on a cold
+        # Trino/SeaweedFS cache needs more headroom.
+        execution_timeout=timedelta(hours=4),
     )
 
     ingest_matches = BashOperator(

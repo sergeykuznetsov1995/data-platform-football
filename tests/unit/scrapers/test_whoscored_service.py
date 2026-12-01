@@ -1121,6 +1121,339 @@ def test_schedule_collects_observed_stages_when_source_drops_one(
     )
 
 
+def _schedule_collection(*, schedule_by_id, incident_by_key, bet_by_key=None):
+    now = datetime.now(timezone.utc)
+    dataset_names = ("standings", "forms", "streaks", "performance")
+    return SimpleNamespace(
+        today=now.date(),
+        active=True,
+        source_season_id=9001,
+        source_stage_absent=[],
+        stage_rows=[{"stage_id": 700}],
+        schedule_by_id=schedule_by_id,
+        incident_by_key=incident_by_key,
+        bet_by_key=bet_by_key or {},
+        season_dataset_rows={name: [] for name in dataset_names},
+        season_dataset_statuses={name: [] for name in dataset_names},
+        raw_uris=["s3://raw/season"],
+        payload_hashes=["a" * 64],
+        stage_statistics_urls={},
+    )
+
+
+def _retention_service(tmp_path, *, dropped_games, retained_rows, raise_twice=False):
+    from scrapers.whoscored.repository import IncidentsCompletenessError
+
+    service, repository, _ = _service(tmp_path)
+    published_batch = "wss2-" + "b" * 64
+    finished = {"status": 6, "date": datetime.now(timezone.utc) - timedelta(days=1)}
+    scheduled = {"status": 1, "date": datetime.now(timezone.utc) + timedelta(days=2)}
+    collected = _schedule_collection(
+        schedule_by_id={
+            2040137: dict(finished, stage_id=700),
+            2040138: dict(scheduled, stage_id=700),
+        },
+        # WS-233-85: the playoff calendar emptied the incidents of the
+        # finished Game-1 matches still present in the schedule.
+        incident_by_key={},
+    )
+    service._collect_season_schedule = lambda **_kwargs: collected
+    commits = []
+
+    def commit_scope_bundle(**snapshot):
+        captured = dict(snapshot)
+        captured["source_empty"] = set(snapshot.get("source_empty", ()))
+        captured["raw_uris"] = list(snapshot.get("raw_uris", ()))
+        captured["datasets"] = {
+            k: list(v) for k, v in snapshot.get("datasets", {}).items()
+        }
+        commits.append(captured)
+        if len(commits) == 1 or raise_twice:
+            raise IncidentsCompletenessError(
+                new_count=0,
+                old_count=2,
+                published_batch_id=published_batch,
+                dropped_games=dropped_games,
+            )
+        return "wss2-" + "c" * 64
+
+    repository.commit_scope_bundle = commit_scope_bundle
+    loads = []
+
+    def load_published_scope_incidents(**kwargs):
+        loads.append(kwargs)
+        return retained_rows, ["s3://raw/previous-season", "s3://raw/previous-month"], "b" * 64
+
+    repository.load_published_scope_incidents = load_published_scope_incidents
+    return service, repository, commits, loads, published_batch
+
+
+@pytest.mark.unit
+def test_schedule_retains_published_incidents_of_finished_games_dropped_to_zero(
+    tmp_path,
+):
+    service, repository, commits, loads, published_batch = _retention_service(
+        tmp_path,
+        dropped_games={2040137: (2, 0)},
+        retained_rows=[
+            {
+                "entity_key": "2040137:incidents[0]",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "game_id": 2040137,
+                "incident_type": "goal",
+            },
+            {
+                "entity_key": "2040137:incidents[1]",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "game_id": 2040137,
+                "incident_type": "card",
+            },
+        ],
+    )
+
+    result = service.sync_schedule()
+
+    assert result.status == "success", result.errors
+    assert result.errors == []
+    assert result.metadata["incidents_shrink_retained"] == {
+        "published_batch_id": published_batch,
+        "game_ids": [2040137],
+        "rows_retained": 2,
+    }
+    assert len(commits) == 2
+    # The first attempt was a strict empty snapshot; the retry re-publishes
+    # the retained rows instead of hiding them.
+    assert "whoscored_match_incidents" in commits[0]["source_empty"]
+    assert "whoscored_match_incidents" not in commits[1]["source_empty"]
+    retained = commits[1]["datasets"]["whoscored_match_incidents"]
+    assert [row["entity_key"] for row in retained] == [
+        "2040137:incidents[0]",
+        "2040137:incidents[1]",
+    ]
+    assert loads == [{
+        "league": "INT-World Cup",
+        "season": "2026",
+        "batch_id": published_batch,
+        "game_ids": [2040137],
+    }]
+    # The previous snapshot's raw identity joins the retry payload.
+    assert "s3://raw/previous-season" in commits[1]["raw_uris"]
+    assert "s3://raw/previous-month" in commits[1]["raw_uris"]
+    expected_hash = hashlib.sha256(
+        json.dumps(sorted({"a" * 64, "b" * 64}), separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert commits[1]["payload_sha256"] == expected_hash
+    assert result.committed_batches["scope"] == ["wss2-" + "c" * 64]
+
+
+@pytest.mark.unit
+def test_schedule_incident_retention_merges_without_overwriting_present_keys(
+    tmp_path,
+):
+    # A game whose incidents the source still reports keeps its fresh rows;
+    # only absent keys of emptied games are backfilled from the snapshot.
+    service, repository, commits, _loads, _published = _retention_service(
+        tmp_path,
+        dropped_games={2040137: (2, 0)},
+        retained_rows=[
+            {
+                "entity_key": "2040137:incidents[0]",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "game_id": 2040137,
+                "incident_type": "retained-goal",
+            },
+            {
+                "entity_key": "2040138:incidents[0]",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "game_id": 2040138,
+                "incident_type": "stale",
+            },
+        ],
+    )
+    collected = service._collect_season_schedule()
+    collected.incident_by_key = {
+        "2040138:incidents[0]": {
+            "entity_key": "2040138:incidents[0]",
+            "game_id": 2040138,
+            "incident_type": "fresh-goal",
+        }
+    }
+
+    result = service.sync_schedule()
+
+    assert result.status == "success", result.errors
+    retained = commits[1]["datasets"]["whoscored_match_incidents"]
+    by_key = {row["entity_key"]: row for row in retained}
+    assert by_key["2040138:incidents[0]"]["incident_type"] == "fresh-goal"
+    assert by_key["2040137:incidents[0]"]["incident_type"] == "retained-goal"
+    assert len(retained) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "dropped_games",
+    [
+        # Partial loss: the source kept one of two rows of a finished game.
+        {2040137: (2, 1)},
+        # The emptied game is absent from this run's schedule.
+        {2999999: (2, 0)},
+    ],
+)
+def test_schedule_refuses_incident_retention_without_a_full_finished_drop(
+    tmp_path, dropped_games
+):
+    service, repository, commits, loads, published_batch = _retention_service(
+        tmp_path,
+        dropped_games=dropped_games,
+        retained_rows=[],
+    )
+
+    result = service.sync_schedule()
+
+    assert result.status == "failed"
+    assert len(commits) == 1
+    assert loads == []
+    assert len(result.errors) == 1
+    assert "IncidentsCompletenessError" in result.errors[0]
+    assert "published snapshot cannot shrink" in result.errors[0]
+
+
+@pytest.mark.unit
+def test_schedule_refuses_incident_retention_for_an_unfinished_schedule_game(
+    tmp_path,
+):
+    # The dropped game sits in the schedule but is not finished yet: the
+    # calendar is still mutable, so the snapshot may legitimately change.
+    service, repository, commits, loads, _published = _retention_service(
+        tmp_path,
+        dropped_games={2040137: (2, 0)},
+        retained_rows=[],
+    )
+    collected = service._collect_season_schedule()
+    collected.schedule_by_id[2040137]["status"] = 1
+
+    result = service.sync_schedule()
+
+    assert result.status == "failed"
+    assert len(commits) == 1
+    assert loads == []
+    assert "published snapshot cannot shrink" in result.errors[0]
+
+
+@pytest.mark.unit
+def test_schedule_incident_retention_retries_at_most_once(tmp_path):
+    service, repository, commits, loads, published_batch = _retention_service(
+        tmp_path,
+        dropped_games={2040137: (2, 0)},
+        retained_rows=[
+            {
+                "entity_key": "2040137:incidents[0]",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "game_id": 2040137,
+            }
+        ],
+        raise_twice=True,
+    )
+
+    result = service.sync_schedule()
+
+    assert result.status == "failed"
+    assert len(commits) == 2
+    assert len(loads) == 1
+    assert result.metadata["incidents_shrink_retained"]["game_ids"] == [2040137]
+    assert "published snapshot cannot shrink" in result.errors[0]
+
+
+@pytest.mark.parametrize(
+    ("attempt_no", "delay_hours"),
+    [(1, 3), (2, 6), (3, 6), (7, 6)],
+)
+def test_current_lane_match_retry_backoff_caps_at_six_hours(
+    tmp_path, attempt_no, delay_hours
+):
+    # A current-lane game sits inside the 24h SLA window: 12h/24h/48h backoffs
+    # would skip it across the two daily runs, so its ceiling stays at 3h/6h.
+    service, repository, _ = _service(tmp_path)
+    candidate = replace(repository.list_match_candidates()[0], attempt_no=attempt_no)
+    repository.list_match_candidates = lambda *_args, **_kwargs: [candidate]
+    service.transport = _FailingTransport(
+        WhoScoredTransportError(
+            "origin timed out",
+            kind=FailureKind.TIMEOUT,
+            url="https://www.whoscored.com/Matches/123/Live",
+            route=TransportRoute.DIRECT_HTTP,
+            retryable=True,
+        )
+    )
+
+    before = datetime.utcnow()
+    result = service.sync_matches(lane="current")
+
+    assert result.status == "retryable"
+    failure = repository.failures[0]
+    assert failure.attempt_no == attempt_no
+    assert before + timedelta(hours=delay_hours) <= failure.retry_after
+    assert failure.retry_after <= before + timedelta(hours=delay_hours, seconds=2)
+
+
+@pytest.mark.parametrize(
+    ("attempt_no", "delay_hours"),
+    [(1, 6), (2, 12), (3, 24), (4, 48)],
+)
+def test_history_lane_match_retry_backoff_keeps_the_long_ceiling(
+    tmp_path, attempt_no, delay_hours
+):
+    service, repository, _ = _service(tmp_path)
+    candidate = replace(repository.list_match_candidates()[0], attempt_no=attempt_no)
+    repository.list_match_candidates = lambda *_args, **_kwargs: [candidate]
+    service.transport = _FailingTransport(
+        WhoScoredTransportError(
+            "origin timed out",
+            kind=FailureKind.TIMEOUT,
+            url="https://www.whoscored.com/Matches/123/Live",
+            route=TransportRoute.DIRECT_HTTP,
+            retryable=True,
+        )
+    )
+
+    before = datetime.utcnow()
+    result = service.sync_matches(lane="history")
+
+    assert result.status == "retryable"
+    failure = repository.failures[0]
+    assert before + timedelta(hours=delay_hours) <= failure.retry_after
+    assert failure.retry_after <= before + timedelta(hours=delay_hours, seconds=2)
+
+
+def test_current_lane_truncated_retry_backoff_caps_at_six_hours(tmp_path):
+    service, repository, _ = _service(tmp_path, html=_match_1995702_html())
+    candidate = replace(
+        repository.list_match_candidates()[0],
+        game_id=1995702,
+        match_is_opta=False,
+        attempt_no=2,
+        previous_failure_code="truncated",
+    )
+    repository.list_match_candidates = lambda *_args, **_kwargs: [candidate]
+    repository.validate_match_commit = WhoScoredRepository(
+        writer=MagicMock(), trino=MagicMock()
+    ).validate_match_commit
+
+    before = datetime.utcnow()
+    result = service.sync_matches(lane="current")
+
+    assert result.status == "retryable", result.as_dict()
+    failure = repository.failures[0]
+    assert failure.state == "retryable"
+    assert before + timedelta(hours=6) <= failure.retry_after
+    assert failure.retry_after <= before + timedelta(hours=6, seconds=2)
+
+
 def test_structured_rate_limit_is_wired_into_example_and_airflow_environment():
     root = Path(__file__).resolve().parents[3]
     env_example = (root / ".env.example").read_text(encoding="utf-8")

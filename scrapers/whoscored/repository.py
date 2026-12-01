@@ -283,6 +283,29 @@ SCOPE_SHRINKABLE_DATASET_TABLES = {"whoscored_match_bets"}
 # rejects their new snapshot, the error names the games whose row count dropped.
 SCOPE_GAME_ROW_TABLES = frozenset({"whoscored_match_incidents"})
 
+# #WS-81-6: the Turkish BTK/Spor Toto censoring proxy answered the pool egress
+# with its own block page for these payloads. They were stored as match pages
+# and committed as parse_failed, bricking the games without a source fact. The
+# transport now recognises the page (kind=PROXY, never cached); these payloads
+# stay re-selectable so the affected matches recover without a parser bump.
+_ISP_BLOCK_PAYLOAD_SHA256S = frozenset(
+    {"f6e85b469fac044f7fdf0d9bca91d79f5cfdb873144bb7ed5ffd6fb17cbb5a30"}
+)
+
+# Scope tables written through one PyIceberg Parquet append per batch instead
+# of chunked Trino VALUES inserts (a 10-minutes-per-scope Trino sleep on the
+# __stg_ tables and a 2-hour discover_catalog timeout do not buy correctness).
+_SCOPE_BULK_ARROW_TABLES = frozenset(
+    {
+        "whoscored_player_stage_stats",
+        "whoscored_team_stage_stats",
+        "whoscored_referee_stage_stats",
+        "whoscored_schedule",
+        "whoscored_match_incidents",
+        "whoscored_match_bets",
+    }
+)
+
 DEFAULT_SCOPE_WRITE_CHUNK_ROWS = 20_000
 MAX_SCOPE_WRITE_CHUNK_ROWS = 100_000
 _SPOOL_INSERT_BATCH_ROWS = 256
@@ -1128,6 +1151,38 @@ class ScheduleCompletenessError(ValueError):
         )
 
 
+class IncidentsCompletenessError(ValueError):
+    """A season incident snapshot would hide rows already published (#WS-233-85).
+
+    WhoScored's playoff calendar empties ``incidents`` of finished games that
+    stay in the schedule when later rounds appear. The strict no-shrink guard
+    still rejects the snapshot; the typed error carries the published batch and
+    the per-game diff so ``sync_schedule`` can retain the published rows of
+    games that dropped to zero instead of losing them.
+    """
+
+    def __init__(
+        self,
+        *,
+        new_count: int,
+        old_count: int,
+        detail: str = "",
+        published_batch_id: str = "",
+        dropped_games: Optional[Mapping[int, tuple[int, int]]] = None,
+    ) -> None:
+        self.new_count = new_count
+        self.old_count = old_count
+        self.published_batch_id = str(published_batch_id or "")
+        self.dropped_games = {
+            int(game): (int(before), int(after))
+            for game, (before, after) in (dropped_games or {}).items()
+        }
+        super().__init__(
+            f"whoscored_match_incidents completeness guard: new={new_count}, "
+            f"old={old_count}, published snapshot cannot shrink{detail}"
+        )
+
+
 def _lock_commit_sequence(method):
     """Serialize identical batch identities across Airflow task processes."""
 
@@ -1357,6 +1412,10 @@ def _validate_catalog_raw_provenance(
 
 def _sql_string(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
+
+
+def _isp_block_sha_list() -> str:
+    return ", ".join(_sql_string(sha) for sha in sorted(_ISP_BLOCK_PAYLOAD_SHA256S))
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -2664,6 +2723,10 @@ class WhoScoredRepository:
                 database=self.schema,
                 table=f"whoscored_{kind}",
                 source="whoscored",
+                # One PyIceberg Parquet append per table: ~135 chunked Trino
+                # VALUES inserts throttled by the shared TrinoBudget made the
+                # weekly discovery time out (2h) on a cold cache.
+                bulk_arrow=True,
             )
             rows = self.trino.execute_query(
                 f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_{kind} "
@@ -4189,6 +4252,7 @@ class WhoScoredRepository:
                                 {_sql_string(PARSER_VERSION)}
                             OR m.availability_version IS DISTINCT FROM
                                 {_sql_string(MATCH_AVAILABILITY_VERSION)}
+                            OR m.payload_sha256 IN ({_isp_block_sha_list()})
                         )
                     ){reprobe_filter}
                     {failed_filter}
@@ -4823,7 +4887,8 @@ class WhoScoredRepository:
             return "", {}
         counts = self.trino.execute_query(
             f"SELECT CAST(game_id AS varchar), CAST(COUNT(*) AS varchar) "
-            f"FROM {table} WHERE league = {_sql_string(league)} "
+            f"FROM {self.catalog}.{self.schema}.{table} "
+            f"WHERE league = {_sql_string(league)} "
             f"AND season = {_sql_string(season)} "
             f"AND _scope_batch_id = {_sql_string(batch_id)} GROUP BY game_id"
         )
@@ -4858,6 +4923,23 @@ class WhoScoredRepository:
         if len(dropped) > limit:
             shown += f", (+{len(dropped) - limit} more)"
         return f"; games with fewer rows: [{shown}]"
+
+    def _shrunk_game_counts(
+        self,
+        old: Mapping[str, int],
+        new_rows: Sequence[Mapping[str, Any]],
+    ) -> dict[int, tuple[int, int]]:
+        """Per-game before/after of every published game that lost rows."""
+        new: dict[str, int] = {}
+        for row in new_rows:
+            if row.get("game_id") is not None:
+                key = str(int(row["game_id"]))
+                new[key] = new.get(key, 0) + 1
+        return {
+            int(game): (before, new.get(game, 0))
+            for game, before in old.items()
+            if new.get(game, 0) < before
+        }
 
     def _approved_scope_source_revision(
         self,
@@ -5230,6 +5312,25 @@ class WhoScoredRepository:
                     if published is not None and published[0]
                     else ""
                 )
+                if table == "whoscored_match_incidents":
+                    # #WS-233-85: the typed error carries the published batch and
+                    # the per-game diff so the caller can retain the published
+                    # rows of games the source emptied instead of losing them.
+                    raise IncidentsCompletenessError(
+                        new_count=new_count,
+                        old_count=old_count,
+                        detail=detail,
+                        published_batch_id=(
+                            published[0] if published is not None else ""
+                        ),
+                        dropped_games=(
+                            self._shrunk_game_counts(
+                                published[1], row_sources.get(table, [])
+                            )
+                            if published is not None and published[0]
+                            else {}
+                        ),
+                    )
                 raise ValueError(
                     f"{table} completeness guard: new={new_count}, old={old_count}, "
                     f"published snapshot cannot shrink{detail}"
@@ -5241,8 +5342,8 @@ class WhoScoredRepository:
         chunk_rows = scope_write_chunk_rows_from_env()
         for table, source_rows in row_sources.items():
             table_lock = (
-                ("scope-table:whoscored_player_stage_stats",)
-                if table == "whoscored_player_stage_stats"
+                (f"scope-table:{table}",)
+                if table in _SCOPE_BULK_ARROW_TABLES
                 else ()
             )
             with self._commit_locks(table_lock):
@@ -5313,7 +5414,7 @@ class WhoScoredRepository:
                             ("season", "identity"),
                         ],
                         source="whoscored",
-                        bulk_arrow=(table == "whoscored_player_stage_stats"),
+                        bulk_arrow=(table in _SCOPE_BULK_ARROW_TABLES),
                     )
 
                 written = 0
@@ -5391,6 +5492,57 @@ class WhoScoredRepository:
                     expected=counts["whoscored_player_stage_stats"],
                 )
         return batch_id
+
+    def load_published_scope_incidents(
+        self,
+        *,
+        league: str,
+        season: str,
+        batch_id: str,
+        game_ids: Iterable[int],
+    ) -> tuple[list[dict[str, Any]], list[str], str]:
+        """Read the published incident rows of finished games from one batch.
+
+        #WS-233-85: when the source empties the incidents of finished games
+        that stay in the schedule, ``sync_schedule`` re-publishes these rows
+        with its new snapshot so the completeness guard keeps its promise.
+        Only the business columns of the physical contract are returned; the
+        storage metadata of the published batch stays behind.
+        """
+        ids = sorted({int(value) for value in game_ids})
+        if not batch_id or not ids:
+            return [], [], ""
+        manifest = self.trino.execute_query(
+            f"SELECT payload_sha256, raw_uris_json FROM {self._scope_manifest} "
+            f"WHERE league = {_sql_string(league)} "
+            f"AND season = {_sql_string(season)} "
+            f"AND batch_id = {_sql_string(batch_id)} AND state = 'success' "
+            "ORDER BY completed_at DESC LIMIT 1"
+        )
+        if not manifest or not manifest[0]:
+            return [], [], ""
+        payload_sha256 = str(manifest[0][0] or "")
+        try:
+            raw_uris = [str(uri) for uri in json.loads(str(manifest[0][1] or "[]"))]
+        except (TypeError, ValueError):
+            raw_uris = []
+        columns = sorted(
+            set(WHOSCORED_BUSINESS_COLUMN_CONTRACTS["whoscored_match_incidents"])
+            - _SCOPE_STORAGE_COLUMNS.keys()
+        )
+        id_filter = ", ".join(str(value) for value in ids)
+        rows = self.trino.execute_query(
+            f"SELECT {', '.join(columns)} "
+            f"FROM {self.catalog}.{self.schema}.whoscored_match_incidents "
+            f"WHERE league = {_sql_string(league)} "
+            f"AND season = {_sql_string(season)} "
+            f"AND _scope_batch_id = {_sql_string(batch_id)} "
+            f"AND game_id IN ({id_filter})"
+        )
+        retained = [
+            {column: value for column, value in zip(columns, row)} for row in rows
+        ]
+        return retained, raw_uris, payload_sha256
 
     def list_preview_candidates(
         self,

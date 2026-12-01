@@ -2751,8 +2751,8 @@ def test_incidents_shrink_names_the_games_with_fewer_rows():
     assert sql[2].startswith("SELECT batch_id FROM")
     assert "AND _scope_batch_id = 'wss2-" + "b" * 64 + "' GROUP BY game_id" in sql[3]
     assert (
-        "FROM whoscored_match_incidents WHERE league = 'WS-233-85' "
-        "AND season = '2026'" in sql[3]
+        "FROM iceberg.bronze.whoscored_match_incidents "
+        "WHERE league = 'WS-233-85' AND season = '2026'" in sql[3]
     )
     writer.write_dataframe.assert_not_called()
 
@@ -2903,7 +2903,8 @@ def test_incidents_shrink_is_published_for_the_approved_transition(caplog):
     read = [sql for sql in queries if sql.startswith("SELECT CAST(game_id AS varchar)")]
     assert len(read) == 1
     assert (
-        "FROM whoscored_match_incidents WHERE league = 'WS-233-85' AND season = '2026' "
+        "FROM iceberg.bronze.whoscored_match_incidents "
+        "WHERE league = 'WS-233-85' AND season = '2026' "
         "AND _scope_batch_id = '" + PINNED_BATCH + "' GROUP BY game_id" in read[0]
     )
     assert "approved source revision issue=2473 league=WS-233-85 season=2026" in caplog.text
@@ -2987,7 +2988,374 @@ def test_incidents_shrink_stays_rejected_when_the_published_rows_cannot_be_read(
         "whoscored_match_incidents completeness guard: new=1770, old=1774, "
         "published snapshot cannot shrink"
     )
+    from scrapers.whoscored.repository import IncidentsCompletenessError
+
+    assert isinstance(caught.value, IncidentsCompletenessError)
+    assert caught.value.published_batch_id == ""
+    assert caught.value.dropped_games == {}
     writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
+def test_incidents_shrink_raises_typed_error_carrying_the_published_diff():
+    # #WS-233-85: the guard stays strict, but the typed error names the
+    # published batch and the per-game before/after so sync_schedule can
+    # retain the published rows of games the source emptied.
+    from scrapers.whoscored.repository import IncidentsCompletenessError
+
+    trino = MagicMock()
+    trino.execute_query.side_effect = [
+        [],
+        [('{"whoscored_schedule":2,"whoscored_match_incidents":6}',)],
+        [("wss2-" + "b" * 64,)],
+        [("2040137", "4"), ("2040138", "2")],
+    ]
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    with pytest.raises(
+        IncidentsCompletenessError, match="published snapshot cannot shrink"
+    ) as caught:
+        repository.commit_scope_bundle(**_shrunk_incidents_bundle())
+
+    exc = caught.value
+    assert isinstance(exc, ValueError)
+    assert (exc.new_count, exc.old_count) == (2, 6)
+    assert exc.published_batch_id == "wss2-" + "b" * 64
+    assert exc.dropped_games == {2040137: (4, 0)}
+    assert str(exc).endswith("; games with fewer rows: [2040137:4->0]")
+
+
+@pytest.mark.unit
+def test_incidents_shrink_typed_error_names_partial_drops_too():
+    # A partial loss (some rows remain) must be visible in the diff so the
+    # service refuses to retain instead of re-publishing a smaller snapshot.
+    from scrapers.whoscored.repository import IncidentsCompletenessError
+
+    bundle = _shrunk_incidents_bundle()
+    bundle["datasets"]["whoscored_match_incidents"] = [
+        {"league": "WS-233-85", "season": "2026", "game_id": 2040137,
+         "entity_key": "2040137:incidents[0]"},
+        *[
+            {"league": "WS-233-85", "season": "2026", "game_id": 2040138,
+             "entity_key": f"2040138:incidents[{i}]"}
+            for i in range(2)
+        ],
+    ]
+    trino = MagicMock()
+    trino.execute_query.side_effect = [
+        [],
+        [('{"whoscored_schedule":2,"whoscored_match_incidents":6}',)],
+        [("wss2-" + "b" * 64,)],
+        [("2040137", "4"), ("2040138", "2")],
+    ]
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    with pytest.raises(IncidentsCompletenessError) as caught:
+        repository.commit_scope_bundle(**bundle)
+
+    assert caught.value.dropped_games == {2040137: (4, 1)}
+
+
+def _scope_storage_without_history():
+    """Trino and writer fakes for a fresh three-table scope commit."""
+    physical: dict[str, int] = {}
+    writes: list[tuple[str, dict]] = []
+
+    def execute_query(sql):
+        if sql.startswith("SELECT entity_counts_json, dataset_states_json"):
+            return []
+        if sql.startswith("SELECT entity_counts_json FROM"):
+            return []
+        if sql.startswith("SELECT COUNT(*) FROM"):
+            table = sql.split(" FROM ", 1)[1].split(" ", 1)[0].rsplit(".", 1)[-1]
+            return [(physical.get(table, 0),)]
+        raise AssertionError(sql)
+
+    trino = MagicMock()
+    trino.execute_query.side_effect = execute_query
+
+    def write_dataframe(frame, *, table, **kwargs):
+        writes.append((table, kwargs))
+        physical[table] = int(len(frame))
+
+    writer = MagicMock()
+    writer.write_dataframe.side_effect = write_dataframe
+    return trino, writer, writes
+
+
+@pytest.mark.unit
+def test_scope_bundle_writes_bulk_arrow_for_schedule_incidents_and_bets():
+    from scrapers.whoscored.repository import _SCOPE_BULK_ARROW_TABLES
+
+    assert _SCOPE_BULK_ARROW_TABLES == frozenset(
+        {
+            "whoscored_player_stage_stats",
+            "whoscored_team_stage_stats",
+            "whoscored_referee_stage_stats",
+            "whoscored_schedule",
+            "whoscored_match_incidents",
+            "whoscored_match_bets",
+        }
+    )
+    trino, writer, writes = _scope_storage_without_history()
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+    base = {"league": "INT-World Cup", "season": "2026"}
+    season_table = "whoscored_stage_standings"
+
+    batch_id = repository.commit_scope_bundle(
+        league="INT-World Cup",
+        season="2026",
+        entity_group="season",
+        datasets={
+            "whoscored_schedule": [dict(base, game_id=1)],
+            "whoscored_match_incidents": [
+                dict(base, game_id=1, entity_key="1:incidents[0]")
+            ],
+            "whoscored_match_bets": [dict(base, game_id=1, entity_key="1:offer0")],
+            season_table: [dict(base, entity_key="st-0")],
+        },
+        distinct_keys={
+            "whoscored_schedule": "game_id",
+            "whoscored_match_incidents": "entity_key",
+            "whoscored_match_bets": "entity_key",
+            season_table: "entity_key",
+        },
+        payload_sha256="a" * 64,
+        raw_uris=["s3://raw/schedule.json.gz"],
+    )
+
+    assert batch_id.startswith("wss2-")
+    written = {table: kwargs for table, kwargs in writes}
+    for table in (
+        "whoscored_schedule",
+        "whoscored_match_incidents",
+        "whoscored_match_bets",
+    ):
+        assert written[table]["bulk_arrow"] is True
+    # Season tables keep the chunked Trino write path.
+    assert written[season_table]["bulk_arrow"] is False
+    assert "bulk_arrow" not in written["whoscored_scope_ingest_manifest"]
+    # One PyIceberg append per business table instead of chunked inserts.
+    assert len(writes) == 5
+
+
+@pytest.mark.unit
+def test_discovered_catalog_persists_each_table_with_one_bulk_arrow_append():
+    from scrapers.whoscored.catalog import WhoScoredCatalog
+    from scrapers.whoscored.repository import CATALOG_MANIFEST_TABLE
+
+    rows = {
+        "competitions": (
+            {
+                "competition_id": "INT-World Cup",
+                "region_id": 247,
+                "tournament_id": 36,
+                "tournament_name": "World Cup",
+                "source_sex": 1,
+                "eligibility": "included",
+                "classification_reason": "source_sex_male_no_youth_marker",
+            },
+        ),
+        "seasons": (
+            {
+                "competition_id": "INT-World Cup",
+                "source_season_id": 9967,
+                "season_id": "2026",
+                "source_label": "World Cup 2026",
+                "season_format": "single_year",
+                "source_url": "https://www.whoscored.com/Seasons/9967",
+                "is_active": True,
+                "eligibility": "included",
+                "classification_reason": "source_season_menu",
+            },
+        ),
+        "stages": (
+            {
+                "competition_id": "INT-World Cup",
+                "league": "INT-World Cup",
+                "season": "2026",
+                "region_id": 247,
+                "tournament_id": 36,
+                "source_season_id": 9967,
+                "stage_id": 23752,
+                "stage": "Group stage",
+                "source_url": "https://www.whoscored.com/Seasons/9967/Stages/23752",
+                "eligibility": "included",
+                "classification_reason": "source_calendar",
+            },
+        ),
+    }
+    catalog = WhoScoredCatalog((), discovery_rows=rows)
+    payload_sha256 = catalog_payload_sha256(catalog.to_rows())
+    raw_inputs = [
+        {
+            "target_id": "whoscored:catalog:test:wsc2-bulk",
+            "url": "https://www.whoscored.com/",
+            "raw_uri": "s3://raw/wsc2-bulk.html.gz",
+            "sha256": "d" * 64,
+            "as_of_date": "2026-07-16",
+        }
+    ]
+    _raw_inputs_json, raw_sha256 = _catalog_raw_identity(
+        "wsc2-bulk", as_of=date(2026, 7, 16)
+    )
+    physical: dict[str, int] = {}
+    writes: list[tuple[str, dict]] = []
+
+    def execute_query(sql):
+        if sql.startswith("SELECT competitions_count"):
+            return []
+        if sql.startswith("SELECT COUNT(*)"):
+            table = sql.split(" FROM ", 1)[1].split(" ", 1)[0].rsplit(".", 1)[-1]
+            return [(physical.get(table, 0),)]
+        raise AssertionError(sql)
+
+    trino = MagicMock()
+    trino.execute_query.side_effect = execute_query
+
+    def write_dataframe(frame, *, table, **kwargs):
+        writes.append((table, kwargs))
+        physical[table] = int(len(frame))
+
+    writer = MagicMock()
+    writer.write_dataframe.side_effect = write_dataframe
+    repository = WhoScoredRepository(writer=writer, trino=trino)
+
+    batch_id = repository.persist_discovered_catalog(
+        catalog,
+        discovery_batch_id="wsc2-bulk",
+        raw_uri="s3://raw/catalog.html.gz",
+        payload_sha256=payload_sha256,
+        raw_inputs=raw_inputs,
+        raw_provenance_sha256=raw_sha256,
+        discovery_mode="full_history",
+        as_of_date=date(2026, 7, 16),
+        parent_catalog_batch_id=None,
+        parent_catalog_payload_sha256=None,
+        parent_catalog_raw_provenance_sha256=None,
+    )
+
+    assert batch_id == "wsc2-bulk"
+    written = {table: kwargs for table, kwargs in writes}
+    for table in ("whoscored_competitions", "whoscored_seasons", "whoscored_stages"):
+        # One PyIceberg Parquet append per table: ~135 chunked Trino VALUES
+        # inserts throttled by the shared TrinoBudget time the discovery out.
+        assert written[table]["bulk_arrow"] is True
+    assert "bulk_arrow" not in written[CATALOG_MANIFEST_TABLE]
+    assert len(writes) == 4
+
+
+@pytest.mark.unit
+def test_match_candidates_reselect_isp_block_parse_failed_payloads():
+    # #WS-81-6: matches bricked by the Turkish BTK block page (stored as
+    # parse_failed under the current parser) become candidates again without
+    # a PARSER_VERSION or MATCH_AVAILABILITY_VERSION bump.
+    from scrapers.whoscored.repository import _ISP_BLOCK_PAYLOAD_SHA256S
+
+    trino = MagicMock()
+    trino.execute_query.return_value = []
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    assert repository.list_match_candidates("WS-81-6", "2627") == []
+
+    sql = trino.execute_query.call_args.args[0]
+    assert "m.state = 'parse_failed'" in sql
+    assert sql.count("m.payload_sha256 IN (") == 1
+    for sha in sorted(_ISP_BLOCK_PAYLOAD_SHA256S):
+        assert f"m.payload_sha256 IN ('{sha}')" in sql
+    # The re-selection is part of the parse_failed branch, not a new verdict.
+    assert "m.parser_version IS DISTINCT FROM" in sql
+    assert "m.availability_version IS DISTINCT FROM" in sql
+
+
+@pytest.mark.unit
+def test_load_published_scope_incidents_reads_business_columns_of_the_published_batch():
+    from scrapers.whoscored.repository import _SCOPE_STORAGE_COLUMNS
+
+    storage_columns = (
+        "_scope_batch_id",
+        "_payload_sha256",
+        "_parser_version",
+        "_entity_type",
+        "batch_schema_fingerprint",
+        "_source",
+        "_ingested_at",
+        "_batch_id",
+    )
+    assert set(storage_columns) == set(_SCOPE_STORAGE_COLUMNS)
+    business_columns = sorted(
+        set(WHOSCORED_BUSINESS_COLUMN_CONTRACTS["whoscored_match_incidents"])
+        - set(storage_columns)
+    )
+    row_values = {column: f"v-{column}" for column in business_columns}
+    trino = MagicMock()
+    trino.execute_query.side_effect = [
+        [
+            (
+                "c" * 64,
+                json.dumps(["s3://raw/season", "s3://raw/month-1", "s3://raw/month-2"]),
+            )
+        ],
+        [tuple(row_values[column] for column in business_columns)],
+    ]
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    rows, raw_uris, payload_sha256 = repository.load_published_scope_incidents(
+        league="WS-233-85",
+        season="2026",
+        batch_id="wss2-" + "b" * 64,
+        game_ids=[2040138, 2040137, 2040138],
+    )
+
+    manifest_sql, rows_sql = (
+        call.args[0] for call in trino.execute_query.call_args_list
+    )
+    assert manifest_sql.startswith(
+        "SELECT payload_sha256, raw_uris_json FROM "
+        "iceberg.bronze.whoscored_scope_ingest_manifest"
+    )
+    assert "league = 'WS-233-85' AND season = '2026'" in manifest_sql
+    assert "batch_id = 'wss2-" + "b" * 64 + "'" in manifest_sql
+    assert "state = 'success'" in manifest_sql
+    assert rows_sql.startswith(f"SELECT {', '.join(business_columns)} ")
+    assert "FROM iceberg.bronze.whoscored_match_incidents" in rows_sql
+    assert "league = 'WS-233-85' AND season = '2026'" in rows_sql
+    assert "_scope_batch_id = 'wss2-" + "b" * 64 + "'" in rows_sql
+    assert "game_id IN (2040137, 2040138)" in rows_sql
+    assert raw_uris == ["s3://raw/season", "s3://raw/month-1", "s3://raw/month-2"]
+    assert payload_sha256 == "c" * 64
+    assert len(rows) == 1
+    assert set(rows[0]) == set(business_columns)
+    assert rows[0]["entity_key"] == "v-entity_key"
+    assert rows[0]["game_id"] == "v-game_id"
+    for column in storage_columns:
+        assert column not in rows[0]
+
+
+@pytest.mark.unit
+def test_load_published_scope_incidents_is_empty_without_batch_ids_or_manifest():
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+
+    assert repository.load_published_scope_incidents(
+        league="WS-233-85", season="2026", batch_id="", game_ids=[2040137]
+    ) == ([], [], "")
+    assert repository.load_published_scope_incidents(
+        league="WS-233-85",
+        season="2026",
+        batch_id="wss2-" + "b" * 64,
+        game_ids=(),
+    ) == ([], [], "")
+
+    trino = MagicMock()
+    trino.execute_query.return_value = []
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+    assert repository.load_published_scope_incidents(
+        league="WS-233-85",
+        season="2026",
+        batch_id="wss2-" + "b" * 64,
+        game_ids=[2040137],
+    ) == ([], [], "")
+    assert trino.execute_query.call_count == 1
 
 
 @pytest.mark.unit

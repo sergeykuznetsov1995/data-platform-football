@@ -1452,6 +1452,100 @@ def test_daily_stages_part_runs_only_the_stage_feeds(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
+def test_preview_retryable_does_not_block_matches_in_preview_first_daily_mode(
+    monkeypatch, tmp_path
+):
+    # #WS-81: a retryable preview (only retryable items, no hard error) must
+    # not stop the scope before finished matches run — the match lane would
+    # otherwise wait 12 hours for its next turn. Hard preview errors and
+    # schedule errors still stop the scope.
+    monkeypatch.setenv("WHOSCORED_PREVIEW_FIRST_SCOPES", "ENG-Premier League=2526")
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--scope",
+            "ENG-Premier League=2526",
+            "--skip-profiles",
+            "--split-lanes",
+            "true",
+        ],
+        behaviors={"previews": _result("previews", retryable=["456"])},
+    )
+
+    assert rc == 2
+    assert report["status"] == "retryable"
+    assert service_cls.instances[0].calls == [
+        ("schedule", None),
+        ("previews", None),
+        ("matches", runner.DAILY_MATCH_LIMIT_PER_SCOPE),
+    ]
+    preview_errors = [
+        item
+        for item in report["error_details"]
+        if item["entity"] == "previews" and item["retryable"]
+    ]
+    assert preview_errors
+
+
+@pytest.mark.unit
+def test_preview_hard_error_still_blocks_matches_in_preview_first_daily_mode(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("WHOSCORED_PREVIEW_FIRST_SCOPES", "ENG-Premier League=2526")
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--scope",
+            "ENG-Premier League=2526",
+            "--skip-profiles",
+            "--split-lanes",
+            "true",
+        ],
+        behaviors={"previews": _result("previews", errors=["previews exploded"])},
+    )
+
+    assert rc == 1
+    assert report["status"] == "failed"
+    assert service_cls.instances[0].calls == [
+        ("schedule", None),
+        ("previews", None),
+    ]
+
+
+@pytest.mark.unit
+def test_preview_terminal_error_still_blocks_matches_in_preview_first_daily_mode(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("WHOSCORED_PREVIEW_FIRST_SCOPES", "ENG-Premier League=2526")
+    terminal_preview = _result("previews")
+    terminal_preview.terminal = ["456"]
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--scope",
+            "ENG-Premier League=2526",
+            "--skip-profiles",
+            "--split-lanes",
+            "true",
+        ],
+        behaviors={"previews": terminal_preview},
+    )
+
+    assert rc == 1
+    assert report["status"] == "failed"
+    assert service_cls.instances[0].calls == [
+        ("schedule", None),
+        ("previews", None),
+    ]
+
+
+@pytest.mark.unit
 def test_daily_stages_part_is_skipped_outside_the_weekly_slot(monkeypatch, tmp_path):
     rc, report, service_cls, _ = _run(
         monkeypatch,
