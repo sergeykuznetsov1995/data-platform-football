@@ -263,6 +263,7 @@ class TestRunnerWiring:
         monkeypatch.delenv("TRINO_PASSWORD", raising=False)
 
         captured: dict = {}
+        signature_enabled: list[bool] = []
 
         class _Repository:
             def __init__(self, **kwargs):
@@ -270,7 +271,11 @@ class TestRunnerWiring:
 
         monkeypatch.setattr(repository_mod, "FotMobRepository", _Repository)
         monkeypatch.setattr(
-            transport_mod, "FotMobTransport", lambda **kwargs: SimpleNamespace(**kwargs)
+            transport_mod,
+            "FotMobTransport",
+            lambda **kwargs: SimpleNamespace(
+                enable_request_signature=lambda: signature_enabled.append(True), **kwargs
+            ),
         )
         monkeypatch.setattr(
             service_mod,
@@ -303,6 +308,8 @@ class TestRunnerWiring:
         assert isinstance(writer, FotMobIcebergWriter)
         assert writer.run_id == "run-from-parameter"
         assert captured["write_guard"] is mod._writer_lock
+        # /api/data/* is rejected without the x-mas signature (#2514).
+        assert signature_enabled == [True]
 
 class _Authority:
     def __init__(self):

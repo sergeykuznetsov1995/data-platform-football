@@ -662,13 +662,15 @@ def make_canonical_transport(
 
     raw_root = (artifact_dir.resolve() / "canonical-raw").as_uri()
     store = FotMobRawStore.from_uri(raw_root)
-    return FotMobTransport(
+    transport = FotMobTransport(
         store,
         timeout=timeout,
         max_attempts=max_attempts,
         max_retry_delay=max_retry_wait,
         rate_limiter=RateLimiter(requests_per_minute),
     )
+    transport.enable_request_signature()
+    return transport
 
 
 def write_raw_artifact(

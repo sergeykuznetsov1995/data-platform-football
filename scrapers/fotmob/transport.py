@@ -26,6 +26,20 @@ from scrapers.fotmob.raw_store import (
     RawStoreError,
     RawTargetNotFound,
 )
+from scrapers.fotmob.request_signature import (
+    MAS_BUNDLE_ORIGIN,
+    MAS_HEADER,
+    MAS_HOMEPAGE_URL,
+    MAS_REJECTED_HEADER,
+    MasParams,
+    MasRequestSigner,
+    MasSignature,
+    MasSourceError,
+    app_chunk_path,
+    mas_applies,
+    params_from_bundle,
+    relative_request_url,
+)
 
 
 FOTMOB_API_BASE = "https://www.fotmob.com/api/data"
@@ -121,6 +135,10 @@ class TransportStats:
     cache_hits: int = 0
     stale_replays: int = 0
     not_modified: int = 0
+    mas_signed: int = 0
+    mas_rejections: Mapping[str, int] = field(default_factory=dict)
+    mas_discovery_failures: int = 0
+    mas_last_error: Optional[str] = None
 
 
 def _iter_params(params: Optional[Params]) -> list[tuple[str, str]]:
@@ -261,6 +279,7 @@ class FotMobTransport:
         backoff_base: float = 1.0,
         jitter_seconds: float = 0.25,
         max_retry_delay: float = 60.0,
+        request_signer: Optional[MasRequestSigner] = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -272,6 +291,11 @@ class FotMobTransport:
         # must never inherit HTTP(S)_PROXY, ALL_PROXY or .netrc credentials.
         self.session.trust_env = False
         self.session.proxies.clear()
+        # Query parameters merged by the session would change the request line
+        # after it was signed.
+        session_params = getattr(self.session, "params", None)
+        if isinstance(session_params, dict):
+            session_params.clear()
         self.session.headers.update(
             {
                 "User-Agent": DEFAULT_USER_AGENT,
@@ -301,8 +325,13 @@ class FotMobTransport:
         self._stats_lock = threading.Lock()
         self._thread_attempts = threading.local()
         self._cancelled = threading.Event()
+        self.request_signer = request_signer
         self._stats: dict[str, Any] = {}
         self.reset_stats()
+
+    def enable_request_signature(self) -> None:
+        """Attach the ``x-mas`` web client signature (#2514) to ``/api/*`` requests."""
+        self.request_signer = MasRequestSigner(load_params=self._discover_mas_params)
 
     def cancel(self) -> None:
         """Interrupt retry/rate-limit waits and close pooled connections."""
@@ -436,6 +465,8 @@ class FotMobTransport:
                 "cache_hits": 0,
                 "stale_replays": 0,
                 "not_modified": 0,
+                "mas_signed": 0,
+                "mas_rejections": {},
             }
 
     def snapshot_stats(self) -> TransportStats:
@@ -443,6 +474,12 @@ class FotMobTransport:
             values = dict(self._stats)
             values["status_counts"] = dict(self._stats["status_counts"])
             values["outcome_counts"] = dict(self._stats["outcome_counts"])
+            values["mas_rejections"] = dict(self._stats["mas_rejections"])
+        if self.request_signer is not None:
+            (
+                values["mas_discovery_failures"],
+                values["mas_last_error"],
+            ) = self.request_signer.diagnostics()
         return TransportStats(**values)
 
     def thread_attempt_stats(self, *, reset: bool = False) -> dict[str, int]:
@@ -498,6 +535,62 @@ class FotMobTransport:
             if result.outcome == FetchOutcome.NOT_MODIFIED:
                 self._stats["not_modified"] += 1
         return result
+
+    def _discover_mas_params(self) -> MasParams:
+        """Read the signing constants from the two live web client documents."""
+        # ``fetch_document`` resets this thread's per-target counters; the
+        # caller's exception-path accounting must keep the attempts it made
+        # for its own target.
+        attempts = getattr(self._thread_attempts, "attempts", 0)
+        direct_bytes = getattr(self._thread_attempts, "direct_bytes", 0)
+        try:
+            html = self._mas_document(MAS_HOMEPAGE_URL)
+            chunk = self._mas_document(
+                urljoin(MAS_BUNDLE_ORIGIN, app_chunk_path(html))
+            )
+            return params_from_bundle(chunk)
+        finally:
+            self._thread_attempts.attempts = attempts
+            self._thread_attempts.direct_bytes = direct_bytes
+
+    def _mas_document(self, url: str) -> str:
+        document = self.fetch_document(url)
+        if not document.ok or document.body is None:
+            raise MasSourceError(
+                f"{urlsplit(url).path}: HTTP {document.http_status}: {document.error}"
+            )
+        try:
+            return document.body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MasSourceError(f"{urlsplit(url).path}: not UTF-8: {exc}") from exc
+
+    def _sign_request(
+        self,
+        signer: MasRequestSigner,
+        target: CanonicalTarget,
+        headers: Mapping[str, str],
+        params: MasParams,
+    ) -> tuple[dict[str, str], MasSignature]:
+        """Per-request headers for constants obtained from ``signer.prepare()``;
+        signing itself performs no I/O."""
+        request_headers = dict(headers)
+        signed = signer.sign(relative_request_url(target.canonical_url), params)
+        with self._stats_lock:
+            self._stats["mas_signed"] += 1
+        request_headers[MAS_HEADER] = signed.header
+        return request_headers, signed
+
+    def _mas_rejection(self, response) -> Optional[str]:
+        """Reason of an ``x-mas`` rejection of a signed-target request."""
+        if int(response.status_code) != 401:
+            return None
+        reason = response.headers.get(MAS_REJECTED_HEADER)
+        if reason is None:
+            return None
+        with self._stats_lock:
+            rejections = self._stats["mas_rejections"]
+            rejections[reason] = rejections.get(reason, 0) + 1
+        return reason
 
     @staticmethod
     def _json(body: bytes) -> Any:
@@ -1071,10 +1164,17 @@ class FotMobTransport:
         network_bytes = 0
         last_status: Optional[int] = None
         last_error = cache_error
+        signer = self.request_signer
+        mas_applicable = signer is not None and mas_applies(target.canonical_url)
+        mas_retry_available = mas_applicable
         while attempts < attempt_limit:
             paused = self._paused_result(target, attempts, network_bytes)
             if paused is not None:
                 return paused
+            # Reading the client constants costs document requests, so it
+            # happens before this target takes a rate-limit token; the request
+            # itself is then signed without any I/O.
+            mas_params = signer.prepare() if mas_applicable else None
             if not self._acquire_rate_limit():
                 continue
             paused = self._paused_result(target, attempts, network_bytes)
@@ -1086,10 +1186,17 @@ class FotMobTransport:
             attempts += 1
             response: Optional[requests.Response] = None
             recorded = False
+            mas_rejection: Optional[str] = None
+            request_headers: Mapping[str, str] = headers
+            mas_signed: Optional[MasSignature] = None
             try:
+                if mas_params is not None:
+                    request_headers, mas_signed = self._sign_request(
+                        signer, target, headers, mas_params
+                    )
                 response = self.session.get(
                     target.canonical_url,
-                    headers=headers,
+                    headers=request_headers,
                     timeout=self.timeout,
                     stream=True,
                     allow_redirects=False,
@@ -1125,6 +1232,21 @@ class FotMobTransport:
                 encoded = _read_encoded_response(response)
                 network_bytes += len(encoded)
                 self._record_response_bytes(len(encoded))
+
+                if mas_applicable:
+                    mas_rejection = self._mas_rejection(response)
+                if (
+                    mas_rejection is not None
+                    and mas_retry_available
+                    and attempts < attempt_limit
+                    and signer.rejection_is_retryable(
+                        mas_rejection, mas_signed, response.headers.get("Date")
+                    )
+                ):
+                    # One corrected attempt per target; a repeated rejection
+                    # takes the terminal path below and names its reason.
+                    mas_retry_available = False
+                    continue
 
                 if last_status in {204, 404}:
                     return self._finish(
@@ -1237,7 +1359,14 @@ class FotMobTransport:
                             network_bytes=network_bytes,
                             terminal=True,
                             record=cached_record,
-                            error=f"FotMob returned terminal HTTP {last_status}",
+                            error=(
+                                f"FotMob returned terminal HTTP {last_status}"
+                                + (
+                                    f" ({MAS_REJECTED_HEADER}: {mas_rejection})"
+                                    if mas_rejection is not None
+                                    else ""
+                                )
+                            ),
                         )
                     )
 

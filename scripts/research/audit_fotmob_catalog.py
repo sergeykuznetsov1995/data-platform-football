@@ -197,6 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     store = FotMobRawStore.from_uri(args.raw_store_uri)
     transport = FotMobTransport(store, max_attempts=4)
+    transport.enable_request_signature()
     fetch = transport.fetch_json("allLeagues")
     if not fetch.ok:
         report = {
