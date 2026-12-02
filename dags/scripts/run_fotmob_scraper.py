@@ -1070,6 +1070,8 @@ def _build_native_service(args, run_id: str):
         timeout=(5.0, 20.0),
         rate_limiter=limiter,
     )
+    # fotmob.com rejects unsigned /api/data/* requests since 2026-12-01 (#2514).
+    transport.enable_request_signature()
     repository = FotMobRepository(
         # Тот же IcebergWriter, но соединение подписано полосой и раном:
         # без этого запросы обеих полос неотличимы в очереди Trino (#1284).

@@ -1,13 +1,22 @@
+import base64
 import gzip
 import io
+import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import pytest
 import requests
 
 from scrapers.fotmob.raw_store import FotMobRawStore
+from scrapers.fotmob.request_signature import (
+    MasParams,
+    MasRequestSigner,
+    MasSourceError,
+)
 from scrapers.fotmob.transport import (
     FetchOutcome,
     FotMobTransport,
@@ -711,3 +720,237 @@ def test_non_403_headers_reset_series_even_when_body_read_fails(status):
     assert transport.stop_reason is None
     assert transport.snapshot_stats().attempts == 4
     assert len(session.calls) == 4
+
+
+MAS_PARAMS = MasParams(
+    foo="production:0123456789abcdef0123456789abcdef01234567",
+    build_time="1796135052330",
+    secret="0123456789abcdef" * 4,
+)
+MAS_PARAMS_NEXT = MasParams(
+    foo="production:abcdef0123456789abcdef0123456789abcdef",
+    build_time="1796200000000",
+    secret="f" * 64,
+)
+MAS_HOMEPAGE = (
+    b'<script src="https://static.fotmob.com/_next/static/chunks/pages/'
+    b'_app-0123456789abcdef.js" defer="" crossorigin="anonymous"></script>'
+)
+# The deployed chunk with made-up constants, in the client's minified shape.
+MAS_BUNDLE = (
+    b'r.headers["x-mas"]=((e,t=new Date(Date.now()))=>{let r,n={url:e,code:t.getTime(),'
+    b'foo:"production:0123456789abcdef0123456789abcdef01234567",buildTime:"1796135052330"},'
+    b'o=u(`${JSON.stringify(n)}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}`);'
+    b"return r=JSON.stringify({body:n,signature:o}),btoa(r)})(t)"
+)
+
+
+class MasLoader:
+    """Outcomes are consumed in order; the last one repeats."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _rejected(reason, date=None):
+    headers = {"x-mas-rejected": reason}
+    if date is not None:
+        headers["Date"] = date
+    return FakeResponse(401, b"", headers=headers)
+
+
+def _signed_transport(responses, loader, **kwargs):
+    session = FakeSession(responses)
+    transport = FotMobTransport(
+        session=session,
+        request_signer=MasRequestSigner(load_params=loader),
+        sleep_fn=lambda _delay: None,
+        jitter_fn=lambda _low, _high: 0.0,
+        **kwargs,
+    )
+    return transport, session
+
+
+def _mas_header(session, index):
+    return session.calls[index][1]["headers"].get("x-mas")
+
+
+def _mas_body(session, index):
+    return json.loads(base64.b64decode(_mas_header(session, index)))["body"]
+
+
+def test_signed_requests_carry_the_web_client_signature_with_the_wire_url():
+    transport, session = _signed_transport(
+        [FakeResponse(200, b'{"ok": true}')], MasLoader(MAS_PARAMS)
+    )
+    result = transport.fetch_json("leagues", {"season": "2025/2026", "id": 47})
+    assert result.outcome is FetchOutcome.SUCCESS
+    ((url, kwargs),) = session.calls
+    assert url == "https://www.fotmob.com/api/data/leagues?id=47&season=2025%2F2026"
+    body = json.loads(base64.b64decode(kwargs["headers"]["x-mas"]))["body"]
+    assert body["url"] == "/api/data/leagues?id=47&season=2025%2F2026"
+    assert (body["foo"], body["buildTime"]) == (MAS_PARAMS.foo, MAS_PARAMS.build_time)
+    assert abs(body["code"] - time.time() * 1000) < 60_000
+    stats = transport.snapshot_stats()
+    assert (stats.mas_signed, stats.mas_rejections) == (1, {})
+    assert stats.mas_discovery_failures == 0 and stats.mas_last_error is None
+
+
+def test_requests_outside_the_signed_scope_are_sent_unchanged():
+    loader = MasLoader(MAS_PARAMS)
+    transport, session = _signed_transport(
+        [FakeResponse(200, b"{}"), FakeResponse(200, b"{}")], loader
+    )
+    transport.fetch_json("https://data.fotmob.com/stats/47/season/2025/goals.json")
+    transport.fetch_json("https://www.fotmob.com/api/data/leagues?user=47")
+    assert [_mas_header(session, index) for index in range(2)] == [None, None]
+    assert loader.calls == 0
+    assert transport.snapshot_stats().mas_signed == 0
+
+
+def test_stale_build_rejection_is_retried_once_with_reloaded_constants():
+    loader = MasLoader(MAS_PARAMS, MAS_PARAMS_NEXT)
+    transport, session = _signed_transport(
+        [_rejected("build-too-old"), FakeResponse(200, b'{"ok": true}')], loader
+    )
+    result = transport.fetch_json("allLeagues")
+    assert (result.outcome, result.attempts) == (FetchOutcome.SUCCESS, 2)
+    assert loader.calls == 2
+    assert [_mas_body(session, index)["foo"] for index in range(2)] == [
+        MAS_PARAMS.foo,
+        MAS_PARAMS_NEXT.foo,
+    ]
+    stats = transport.snapshot_stats()
+    assert stats.status_counts == {"401": 1, "200": 1}
+    assert (stats.mas_signed, stats.mas_rejections) == (2, {"build-too-old": 1})
+
+
+@pytest.mark.parametrize("reason", ["build-too-old", "bad-signature"])
+def test_repeated_rejection_ends_terminal_with_its_reason(reason):
+    loader = MasLoader(MAS_PARAMS, MAS_PARAMS_NEXT)
+    transport, session = _signed_transport([_rejected(reason), _rejected(reason)], loader)
+    result = transport.fetch_json("allLeagues")
+    assert result.outcome is FetchOutcome.TERMINAL_FAILURE and result.terminal
+    assert result.http_status == 401
+    assert result.error == f"FotMob returned terminal HTTP 401 (x-mas-rejected: {reason})"
+    assert len(session.calls) == 2
+    assert transport.snapshot_stats().mas_rejections == {reason: 2}
+
+
+def test_rejection_without_new_constants_is_not_retried():
+    loader = MasLoader(MAS_PARAMS)
+    transport, session = _signed_transport([_rejected("build-too-old")], loader)
+    result = transport.fetch_json("allLeagues")
+    assert result.outcome is FetchOutcome.TERMINAL_FAILURE
+    assert result.error == "FotMob returned terminal HTTP 401 (x-mas-rejected: build-too-old)"
+    assert len(session.calls) == 1
+    assert loader.calls == 2
+
+
+def test_signature_retry_respects_the_attempt_limit():
+    loader = MasLoader(MAS_PARAMS, MAS_PARAMS_NEXT)
+    transport, session = _signed_transport([_rejected("build-too-old")], loader, max_attempts=1)
+    result = transport.fetch_json("allLeagues")
+    assert result.outcome is FetchOutcome.TERMINAL_FAILURE
+    assert result.error == "FotMob returned terminal HTTP 401 (x-mas-rejected: build-too-old)"
+    assert len(session.calls) == 1
+    assert loader.calls == 1
+
+
+def test_expired_code_is_retried_on_the_server_clock():
+    loader = MasLoader(MAS_PARAMS)
+    ahead = format_datetime(datetime.now(timezone.utc) + timedelta(hours=2), usegmt=True)
+    transport, session = _signed_transport(
+        [_rejected("code-expired", ahead), FakeResponse(200, b"{}")], loader
+    )
+    assert transport.fetch_json("allLeagues").outcome is FetchOutcome.SUCCESS
+    first, second = (_mas_body(session, index)["code"] for index in range(2))
+    assert second - first >= (timedelta(hours=2).total_seconds() - 1) * 1000
+    assert loader.calls == 1
+    assert transport.snapshot_stats().mas_rejections == {"code-expired": 1}
+
+
+def test_unreadable_client_documents_leave_requests_unsigned_and_explain_the_401():
+    failure = MasSourceError("/: HTTP 503: FotMob returned retryable HTTP 503")
+    transport, session = _signed_transport([_rejected("missing")], MasLoader(failure))
+    result = transport.fetch_json("allLeagues")
+    assert result.outcome is FetchOutcome.TERMINAL_FAILURE
+    assert result.error == "FotMob returned terminal HTTP 401 (x-mas-rejected: missing)"
+    assert _mas_header(session, 0) is None
+    assert len(session.calls) == 1
+    stats = transport.snapshot_stats()
+    assert (stats.mas_signed, stats.mas_rejections) == (0, {"missing": 1})
+    assert stats.mas_discovery_failures == 1
+    assert stats.mas_last_error == "MasSourceError: /: HTTP 503: FotMob returned retryable HTTP 503"
+
+
+def test_unsigned_transport_keeps_the_plain_terminal_401():
+    transport, session = _transport([_rejected("missing")])
+    result = transport.fetch_json("allLeagues")
+    assert result.error == "FotMob returned terminal HTTP 401"
+    assert _mas_header(session, 0) is None
+    stats = transport.snapshot_stats()
+    assert (stats.mas_signed, stats.mas_rejections) == (0, {})
+
+
+def test_enabled_signature_reads_constants_from_the_two_live_documents(tmp_path):
+    session = FakeSession([
+        FakeResponse(200, MAS_HOMEPAGE),
+        FakeResponse(200, MAS_BUNDLE),
+        FakeResponse(200, b'{"ok": true}'),
+    ])
+    transport = FotMobTransport(
+        _store(tmp_path),
+        session=session,
+        sleep_fn=lambda _delay: None,
+        jitter_fn=lambda _low, _high: 0.0,
+    )
+    transport.enable_request_signature()
+
+    result = transport.fetch_json("allLeagues")
+
+    assert result.outcome is FetchOutcome.SUCCESS
+    assert [url for url, _kwargs in session.calls] == [
+        "https://www.fotmob.com/",
+        "https://www.fotmob.com/_next/static/chunks/pages/_app-0123456789abcdef.js",
+        "https://www.fotmob.com/api/data/allLeagues",
+    ]
+    assert [_mas_header(session, index) for index in (0, 1)] == [None, None]
+    assert _mas_body(session, 2)["foo"] == MAS_PARAMS.foo
+    stats = transport.snapshot_stats()
+    assert (stats.attempts, stats.status_counts) == (3, {"200": 3})
+    assert stats.mas_discovery_failures == 0 and stats.mas_last_error is None
+    # Discovery must not disturb the worker's per-target attempt accounting.
+    assert transport.thread_attempt_stats()["attempts"] == 1
+
+
+def test_failed_document_discovery_is_reported_with_the_rejection(tmp_path):
+    session = FakeSession([FakeResponse(404), _rejected("missing")])
+    transport = FotMobTransport(
+        _store(tmp_path),
+        session=session,
+        max_attempts=1,
+        sleep_fn=lambda _delay: None,
+        jitter_fn=lambda _low, _high: 0.0,
+    )
+    transport.enable_request_signature()
+
+    result = transport.fetch_json("allLeagues")
+
+    assert result.error == "FotMob returned terminal HTTP 401 (x-mas-rejected: missing)"
+    assert [url for url, _kwargs in session.calls] == [
+        "https://www.fotmob.com/",
+        "https://www.fotmob.com/api/data/allLeagues",
+    ]
+    stats = transport.snapshot_stats()
+    assert stats.status_counts == {"404": 1, "401": 1}
+    assert stats.mas_discovery_failures == 1
+    assert stats.mas_last_error == "MasSourceError: /: HTTP 404: FotMob returned 404"
