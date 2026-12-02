@@ -446,8 +446,89 @@ def test_freshness_excludes_only_the_three_knockout_seasons(monkeypatch, tmp_pat
         assert summary[line]["standings_not_applicable"] == 3
         assert summary[line]["fresh_7d"] == 1
         assert summary[line]["ratio"] == 0.5
-    # The seasonal workload still collects rounds and brackets for cups.
+    # The seasonal workload still collects rounds and brackets for cups,
+    # queuing standings-applicable seasons ahead of confirmed knockout cups.
+    assert selected[0] == ("SS-281", "2526")
     assert set(selected) == {("SS-737", "2627"), ("SS-14710", "2026"), ("SS-281", "2526")}
+
+
+def test_freshness_excludes_newly_confirmed_knockout_editions():
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    confirmed_cups = [
+        ("SS-76", "2627", None),
+        ("SS-217", "2627", None),
+        ("SS-303", "2627", None),
+        ("SS-328", "2627", None),
+        ("SS-399", "2627", None),
+        ("SS-2058", "2627", None),
+        ("SS-13614", "2026", None),
+        ("SS-27238", "2026", None),
+        ("SS-36042", "2026", None),
+    ]
+    census = confirmed_cups + [
+        ("SS-217", "2526", None),
+        ("SS-52", "2627", now),
+    ]
+    admission = refresh._season_fields_admission(
+        census,
+        as_of=now,
+        core_keys=frozenset(league for league, _, _ in census),
+    )
+
+    assert admission["standings_not_applicable"] == len(confirmed_cups)
+    assert admission["core_ongoing"] == 2
+    assert admission["fresh_7d"] == 1
+    assert admission["ratio"] == 0.5
+
+
+def test_season_fields_selection_prioritizes_leagues_before_knockout_cups():
+    from datetime import datetime, timedelta, timezone
+
+    as_of = datetime(2026, 12, 2, 6, 0, tzinfo=timezone.utc)
+    census = [
+        ("SS-217", "2627", None),                           # DFB Pokal (knockout)
+        ("SS-328", "2627", None),                           # Coppa Italia (knockout)
+        ("SS-52", "2627", as_of - timedelta(days=10)),      # stale league
+        ("SS-53", "2627", as_of - timedelta(days=20)),      # older stale league
+        ("SS-99", "2627", None),                            # league missing table
+    ]
+    admission = refresh._season_fields_admission(
+        census,
+        as_of=as_of,
+        core_keys=frozenset(league for league, _, _ in census),
+    )
+
+    # Under a tight cap, due leagues take all slots before knockout cups.
+    tight, _ = refresh._select_season_fields_work(
+        admission,
+        as_of=as_of,
+        backoff={},
+        max_scopes=3,
+        renewal_days=6,
+    )
+    assert tight == [
+        ("SS-99", "2627"),
+        ("SS-53", "2627"),
+        ("SS-52", "2627"),
+    ]
+
+    # When spare capacity remains, knockout cups still refresh rounds/cup trees.
+    full, _ = refresh._select_season_fields_work(
+        admission,
+        as_of=as_of,
+        backoff={},
+        max_scopes=5,
+        renewal_days=6,
+    )
+    assert full == [
+        ("SS-99", "2627"),
+        ("SS-53", "2627"),
+        ("SS-52", "2627"),
+        ("SS-217", "2627"),
+        ("SS-328", "2627"),
+    ]
 
 
 def test_only_knockout_seasons_have_no_standings_freshness_ratio():

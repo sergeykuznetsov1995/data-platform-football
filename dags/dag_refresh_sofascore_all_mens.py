@@ -392,11 +392,9 @@ def _season_fields_admission(
             "season": season,
             "age_days": age_days,
             "fresh": age_days is not None and age_days <= 7,
+            "standings_applicable": (league, season) not in STANDINGS_NOT_APPLICABLE,
         })
-    standings = [
-        item for item in entries
-        if (item["league"], item["season"]) not in STANDINGS_NOT_APPLICABLE
-    ]
+    standings = [item for item in entries if item["standings_applicable"]]
     core_ongoing = len(standings)
     fresh_7d = sum(1 for item in standings if item["fresh"])
     return {
@@ -431,7 +429,7 @@ def _select_season_fields_work(
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Pick this run's renewal scopes and the admission reasons it skipped."""
 
-    selected: list[tuple[float, str, str]] = []
+    selected: list[tuple[bool, float, str, str]] = []
     skipped: list[str] = []
     for item in admission["entries"]:
         league = item["league"]
@@ -453,20 +451,26 @@ def _select_season_fields_work(
         if age is not None and age < renewal_days:
             skipped.append(f"{key}:not_due")
             continue
-        # Missing tables first, then the OLDEST table (its freshness deadline
-        # is the earliest), stable by identity (#1368 review r1: ascending
-        # age would buy the youngest due table first and starve the stalest
-        # partitions under the scope/time cap).
-        selected.append((age if age is not None else -1.0, league, item["season"]))
+        # Standings-applicable seasons first (missing tables, then oldest),
+        # so confirmed knockout cups still refresh rounds/cup_trees when
+        # slots remain without starving leagues whose standings are due
+        # (#1368 review r1).
+        selected.append((
+            not item.get("standings_applicable", True),
+            age if age is not None else -1.0,
+            league,
+            item["season"],
+        ))
     selected.sort(
         key=lambda item: (
-            item[0] >= 0,   # missing (age < 0) before any known age
-            -item[0],       # among known ages, the largest first
-            item[1],
+            item[0],          # standings-applicable before knockout cups
+            item[1] >= 0,     # missing (age < 0) before any known age
+            -item[1],         # among known ages, the largest first
             item[2],
+            item[3],
         )
     )
-    pairs = [(league, season) for _age, league, season in selected[:max_scopes]]
+    pairs = [(league, season) for _na, _age, league, season in selected[:max_scopes]]
     return pairs, skipped
 
 
