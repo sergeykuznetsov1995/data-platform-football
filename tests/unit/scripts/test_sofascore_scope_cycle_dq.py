@@ -78,6 +78,30 @@ def test_success_persists_top_level_bronze_dq(harness, tmp_path):
     assert require_complete is True
 
 
+def test_phase_report_forwards_incremental_match_skip_counters(tmp_path):
+    phase_json = tmp_path / "matches.json"
+    phase_json.write_text(
+        json.dumps(
+            {
+                "entity": "match_capture",
+                "matches_total": 107,
+                "matches_skipped_existing": 107,
+                "matches_complete": 0,
+                "fallback": False,
+                "errors": [],
+                "traffic": {"paid_proxy_bytes": 0, "request_count": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = cycle._phase_report(phase_json)
+    assert report["matches_total"] == 107
+    assert report["matches_skipped_existing"] == 107
+    assert report["matches_complete"] == 0
+    assert report["fallback"] is False
+    assert report["errors"] == []
+
+
 def test_failed_dq_fails_cycle_and_persists_reason(harness, tmp_path):
     harness["dq"] = _dq_report("failed")
     assert cycle.main(_args(tmp_path)) == 1

@@ -133,6 +133,8 @@ def _phase_report(path: Path) -> dict[str, Any]:
         "schedule_inventory",
         "match_phase_ready", "full_complete", "optional_endpoint_errors",
         "planned_endpoints", "terminal_endpoints", "endpoint_completeness",
+        "matches_total", "matches_skipped_existing", "matches_complete",
+        "fallback",
     ):
         if field in payload:
             report[field] = payload[field]

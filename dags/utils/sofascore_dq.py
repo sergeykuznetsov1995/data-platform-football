@@ -2379,6 +2379,41 @@ def _merge_rejected_row_counts(
             target.setdefault(name, _json_safe_value(value))
 
 
+def _is_clean_all_skipped_matches_phase(phase: Mapping[str, Any]) -> bool:
+    """True when a ``matches`` phase resolved >= 1 match and skipped all as existing.
+
+    Incremental refresh runs can re-enter a season whose finished matches are
+    already terminal in the manifest (#842, #1957).  Such a pass legitimately
+    plans 0 endpoints while Bronze partition DQ still enforces completeness
+    across all stored rows.
+    """
+
+    if (
+        phase.get("phase") != "matches"
+        or phase.get("status") != "success"
+        or phase.get("fallback")
+        or phase.get("partial")
+        or phase.get("errors")
+    ):
+        return False
+    total = phase.get("matches_total")
+    skipped = phase.get("matches_skipped_existing")
+    if (
+        isinstance(total, bool)
+        or not isinstance(total, int)
+        or total <= 0
+        or isinstance(skipped, bool)
+        or not isinstance(skipped, int)
+        or skipped != total
+    ):
+        return False
+    complete = phase.get("matches_complete", 0)
+    if isinstance(complete, bool) or not isinstance(complete, int) or complete != 0:
+        return False
+    planned = phase.get("planned_endpoints", 0)
+    return not isinstance(planned, bool) and isinstance(planned, int) and planned == 0
+
+
 def _aggregate_scope_counters(
     phases: Iterable[Mapping[str, Any]] | None,
     *,
@@ -2389,12 +2424,16 @@ def _aggregate_scope_counters(
     ``require_complete`` additionally demands the reconciliation a finished
     capture must show (positive planned, terminal + rejected == planned);
     partial runs tolerate remaining work but never invalid, negative or
-    overplanned counters.
+    overplanned counters.  An incremental ``matches`` no-op that resolved a
+    positive number of finished matches and skipped all of them as already
+    terminal is allowed to plan 0 endpoints while partition DQ still verifies
+    stored completeness.
     """
 
     counters = {field: 0 for field in _SCOPE_COUNTER_FIELDS}
     rejected_rows: dict[str, Any] = {}
     violations: list[dict[str, Any]] = []
+    valid_phases: list[Mapping[str, Any]] = []
     for index, phase in enumerate(phases if phases is not None else ()):
         label = _phase_label(phase, index)
         if not isinstance(phase, Mapping):
@@ -2409,6 +2448,7 @@ def _aggregate_scope_counters(
                 )
             )
             continue
+        valid_phases.append(phase)
         for counter_field in _SCOPE_COUNTER_FIELDS:
             if counter_field not in phase:
                 continue
@@ -2444,7 +2484,15 @@ def _aggregate_scope_counters(
     planned = counters["planned_endpoints"]
     terminal = counters["terminal_endpoints"]
     rejected = counters["rejected_endpoints"]
-    if require_complete and planned <= 0:
+    all_skipped_matches = (
+        planned == 0
+        and terminal == 0
+        and rejected == 0
+        and not violations
+        and bool(valid_phases)
+        and all(_is_clean_all_skipped_matches_phase(phase) for phase in valid_phases)
+    )
+    if require_complete and planned <= 0 and not all_skipped_matches:
         violations.append(
             _scope_counter_violation(
                 "scope_planned_endpoints",
