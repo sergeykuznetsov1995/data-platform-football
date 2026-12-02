@@ -822,3 +822,49 @@ def test_active_competition_level_without_season_keeps_current_freshness_ownersh
     assert summary["current_scope_freshness"]["fresh_targets"] == 1
     assert summary["publication_scope_freshness"]["total_targets"] == 1
     assert summary["publication_scope_freshness"]["fresh_targets"] == 1
+
+
+def test_history_scoped_recovery_admits_unparsed_lane_debt_but_scopes_version_lag(db):
+    registry(db, [("1000", "2026-2027"), ("1001", "2024-2025")])
+    selected_lag = target(db, "1000", "2026-2027", "squad", "selected-lag")
+    other_unparsed = target(db, "1001", "2024-2025", "season", "other-unparsed")
+    other_lag = target(db, "1001", "2024-2025", "squad", "other-lag")
+
+    prior_run = run(db)
+    fetched(db, prior_run, other_unparsed, 0, parsed=False)
+    for idx, tid in enumerate((selected_lag, other_lag), start=1):
+        refresh = fetched(db, prior_run, tid, idx, parsed=False)
+        with db._transaction() as cursor:
+            cursor.execute(
+                "INSERT INTO fbref_control.observation_processing("
+                "logical_refresh_id,parser_version,typed_parser_version,stateful_parser_version,"
+                "target_id,content_hash,"
+                "status,generic_status,typed_status,stateful_status,validation_status,completed_at) "
+                "VALUES(%s,'legacy-page-v1','legacy-typed-v1','legacy-disc-v1',"
+                "%s,'hash',"
+                "'succeeded','succeeded','succeeded','succeeded','succeeded',clock_timestamp())",
+                (refresh, tid),
+            )
+    db.finish_run(prior_run, succeeded=False)
+
+    campaign = HistoryCampaign(db)
+    campaign.reconcile()
+    next_run = run(db)
+    selected = campaign.select(next_run)
+    assert selected[0]["competition_id"] == "1000"
+    assert selected[0]["season_id"] == "2026-2027"
+
+    rows = db.list_unprocessed_fetches(
+        run_type="backfill",
+        parser_version=PAGE_DOCUMENT_VERSION,
+        typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
+        stateful_parser_version=DISCOVERY_PARSER_VERSION,
+        page_kinds=["season", "squad"],
+        limit=10,
+        history_run_id=next_run,
+    )
+    # Never-parsed backfill raw from another season is admitted first so
+    # recover_raw_before_fetch can clear lane_unprocessed_raw_sla_overdue_count,
+    # while parser-version lag stays scoped to the selected season.
+    assert [row["target_id"] for row in rows] == [other_unparsed, selected_lag]
+    assert other_lag not in [row["target_id"] for row in rows]

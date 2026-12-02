@@ -732,3 +732,14 @@ def test_new_history_run_after_timing_uses_normal_limits(monkeypatch):
     assert tasks._history_run_limits(4096, 2048, run_id="00000000-0000-4000-8000-000000000001") == (
         4096, 2048, False,
     )
+
+
+def test_history_recovery_uses_bounded_four_page_batch_while_live_stays_one():
+    module = importlib.import_module("dag_fbref_history_controller")
+    recovery = module.recover_raw._init_kwargs["op_kwargs"]
+    assert recovery["shard_size"] == 4
+    assert recovery["deadline_seconds"] == 10 * 60
+    assert module.MAX_SHARD_SIZE == 1
+    assert module.initialize_run._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
+    assert module.seed_historical_seasons._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
+    assert module.live_waves._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE

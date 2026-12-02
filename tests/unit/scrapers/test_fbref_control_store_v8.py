@@ -4282,3 +4282,34 @@ def test_match_detail_coverage_combines_positive_and_exhausted_evidence():
     assert "retry.exhausted_at IS NOT NULL" in executions[0][0]
     assert "frontier.last_error_class = 'IncompleteMatchExhausted'" in executions[0][0]
     assert "frontier.source_ids ->> 'competition_id' = %s" in executions[0][0]
+
+
+def test_history_scoped_recovery_still_admits_lane_unprocessed_raw_sla_debt():
+    captured = {}
+
+    def handler(sql, params):
+        captured["sql"] = sql
+        captured["params"] = params
+        return [], 0
+
+    store, _ = make_store(handler)
+    history_run_id = str(uuid.uuid4())
+    assert (
+        store.list_unprocessed_fetches(
+            run_type="backfill",
+            parser_version="page-v6",
+            typed_parser_version="typed-v8",
+            stateful_parser_version="disc-v2",
+            page_kinds=["season", "squad"],
+            limit=4,
+            history_run_id=history_run_id,
+        )
+        == []
+    )
+    normalized_sql = " ".join(captured["sql"].split())
+    assert "AND (%s::uuid IS NULL OR NOT EXISTS (" in normalized_sql
+    assert "OR EXISTS ( SELECT 1 FROM fbref_control.crawl_run campaign_run" in normalized_sql
+    assert captured["params"].count(history_run_id) == 2
+    assert captured["params"][-1] == 4
+    source = " ".join(inspect.getsource(ControlStore.list_unprocessed_fetches).split())
+    assert 'AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (' in source

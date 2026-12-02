@@ -10037,7 +10037,14 @@ class ControlStore:
                   AND attempt.content_hash IS NOT NULL
                   AND """ + _LATEST_RAW_ATTEMPT_SQL + """
                   AND (%s::text[] IS NULL OR frontier.page_kind = ANY(%s))
-                  AND (%s::uuid IS NULL OR EXISTS (
+                  -- When history_run_id pins a campaign slice to selected
+                  -- history_seasons, keep parser-version-lag recovery scoped
+                  -- to those seasons, but always admit genuinely unparsed lane
+                  -- raw (NOT _PARSER_VERSION_LAG_SQL): get_run_summary gates
+                  -- lane_unprocessed_raw_sla_overdue_count across the whole
+                  -- lane, so hiding other seasons' never-parsed raw deadlocks
+                  -- validate_run while recovery re-parses version lag.
+                  AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (
                     SELECT 1 FROM fbref_control.crawl_run campaign_run
                     CROSS JOIN LATERAL jsonb_array_elements(campaign_run.metadata->'history_seasons') selected
                     WHERE campaign_run.run_id=%s AND (
