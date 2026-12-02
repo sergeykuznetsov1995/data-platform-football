@@ -569,14 +569,12 @@ class FotMobTransport:
         signer: MasRequestSigner,
         target: CanonicalTarget,
         headers: Mapping[str, str],
-    ) -> tuple[dict[str, str], Optional[MasSignature]]:
-        """Per-request headers, signed when the web client would sign them."""
+        params: MasParams,
+    ) -> tuple[dict[str, str], MasSignature]:
+        """Per-request headers for constants obtained from ``signer.prepare()``;
+        signing itself performs no I/O."""
         request_headers = dict(headers)
-        if not mas_applies(target.canonical_url):
-            return request_headers, None
-        signed = signer.sign(relative_request_url(target.canonical_url))
-        if signed is None:
-            return request_headers, None
+        signed = signer.sign(relative_request_url(target.canonical_url), params)
         with self._stats_lock:
             self._stats["mas_signed"] += 1
         request_headers[MAS_HEADER] = signed.header
@@ -1174,9 +1172,9 @@ class FotMobTransport:
             if paused is not None:
                 return paused
             # Reading the client constants costs document requests, so it
-            # happens before this target takes a rate-limit token.
-            if mas_applicable:
-                signer.prepare()
+            # happens before this target takes a rate-limit token; the request
+            # itself is then signed without any I/O.
+            mas_params = signer.prepare() if mas_applicable else None
             if not self._acquire_rate_limit():
                 continue
             paused = self._paused_result(target, attempts, network_bytes)
@@ -1192,8 +1190,10 @@ class FotMobTransport:
             request_headers: Mapping[str, str] = headers
             mas_signed: Optional[MasSignature] = None
             try:
-                if mas_applicable:
-                    request_headers, mas_signed = self._sign_request(signer, target, headers)
+                if mas_params is not None:
+                    request_headers, mas_signed = self._sign_request(
+                        signer, target, headers, mas_params
+                    )
                 response = self.session.get(
                     target.canonical_url,
                     headers=request_headers,

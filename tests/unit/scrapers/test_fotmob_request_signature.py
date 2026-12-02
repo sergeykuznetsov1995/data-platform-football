@@ -198,16 +198,51 @@ def test_signer_stays_unsigned_until_the_documents_are_readable():
     assert (loader.calls, signer.failures) == (2, 1)
 
 
-def test_signer_reloads_once_after_a_stale_build_rejection():
+THIRD = MasParams(foo="production:3", build_time="3", secret="3" * 64)
+
+
+def test_stale_build_rejections_share_one_reload_and_keep_the_next_one_available():
     clock = Clock()
-    loader = Loader(PARAMS, OTHER)
+    loader = Loader(PARAMS, OTHER, THIRD)
     signer = _signer(loader, clock)
     signed = signer.sign("/api/data/x")
 
     assert signer.rejection_is_retryable("build-too-old", signed) is True
     assert loader.calls == 2
-    assert signer.sign("/api/data/x").params is OTHER
+    # A worker whose request was also signed before that reload neither
+    # downloads the documents again nor blocks the next rotation.
     assert signer.rejection_is_retryable("bad-signature", signed) is True
+    assert loader.calls == 2
+
+    rotated = signer.sign("/api/data/x")
+    assert rotated.params is OTHER
+    assert signer.rejection_is_retryable("build-too-old", rotated) is True
+    assert loader.calls == 3
+    assert signer.sign("/api/data/x").params is THIRD
+
+
+def test_unchanged_periodic_read_does_not_block_a_forced_reload():
+    clock = Clock()
+    loader = Loader(PARAMS, PARAMS, OTHER)
+    signer = _signer(loader, clock)
+    assert signer.sign("/api/data/x").params is PARAMS
+
+    clock.advance(MAS_MAX_AGE_SECONDS + 1)
+    signed = signer.sign("/api/data/x")
+    assert (signed.params, loader.calls) == (PARAMS, 2)
+
+    assert signer.rejection_is_retryable("build-too-old", signed) is True
+    assert loader.calls == 3
+    assert signer.sign("/api/data/x").params is OTHER
+
+
+def test_signing_prepared_constants_performs_no_lookup():
+    def never():
+        raise AssertionError("the lookup must not run")
+
+    signer = _signer(never, Clock())
+    signed = signer.sign("/api/data/x", PARAMS)
+    assert (signed.params, _body(signed.header)["foo"]) == (PARAMS, FOO)
 
 
 def test_signer_does_not_redownload_unchanged_documents_for_every_target():

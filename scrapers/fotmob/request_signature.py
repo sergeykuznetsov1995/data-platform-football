@@ -216,11 +216,18 @@ class MasRequestSigner:
         May wait on document requests, so callers run it before they hold
         anything the discovery itself needs, such as a rate-limit token.
         """
-        return self._ensure(force=False)
+        return self._ensure()
 
-    def sign(self, url: str) -> Optional[MasSignature]:
-        """Header for ``url``, or ``None`` while the client constants are unknown."""
-        params = self._ensure(force=False)
+    def sign(
+        self, url: str, params: Optional[MasParams] = None
+    ) -> Optional[MasSignature]:
+        """Header for ``url``, or ``None`` while the client constants are unknown.
+
+        ``params`` is a result of :meth:`prepare`; without it the constants are
+        looked up first, which may wait on document requests.
+        """
+        if params is None:
+            params = self._ensure()
         if params is None:
             return None
         with self._state_lock:
@@ -238,12 +245,12 @@ class MasRequestSigner:
         if reason == MAS_REJECT_CODE_EXPIRED:
             return self._resync_clock(signed, date_header)
         if reason in MAS_REJECT_RELOAD:
-            fresh = self._ensure(force=True)
+            fresh = self._ensure(stale=None if signed is None else signed.params)
             return fresh is not None and (signed is None or fresh != signed.params)
         if reason == MAS_REJECT_MISSING:
             # A header that was sent and reported missing will not appear on
             # a second attempt; only an unsigned request is worth repeating.
-            return signed is None and self._ensure(force=False) is not None
+            return signed is None and self._ensure() is not None
         return False
 
     def diagnostics(self) -> tuple[int, Optional[str]]:
@@ -266,10 +273,12 @@ class MasRequestSigner:
             signed_offset = self._offset_ms if signed is None else signed.offset_ms
             return abs(self._offset_ms - signed_offset) >= MAS_SKEW_CHANGE_MS
 
-    def _ensure(self, *, force: bool) -> Optional[MasParams]:
+    def _ensure(self, *, stale: Optional[MasParams] = None) -> Optional[MasParams]:
+        """Current constants; with ``stale``, the server refused those and the
+        documents are read again unless they were already replaced."""
         with self._state_lock:
             cached = self._params
-            if cached is not None and not force and not self._expired_locked():
+            if self._serves_locked(cached, stale):
                 return cached
         # One loader at a time; the others wait for its result instead of
         # repeating the same two document requests.  The wait ends with the
@@ -277,7 +286,7 @@ class MasRequestSigner:
         with self._load_lock:
             with self._state_lock:
                 cached = self._params
-                if cached is not None and not force and not self._expired_locked():
+                if self._serves_locked(cached, stale):
                     return cached
                 if self._suppressed_locked(self._now_ms()):
                     return cached
@@ -294,11 +303,22 @@ class MasRequestSigner:
                 self._loaded_at_ms = self._now_ms()
                 self.last_error = None
                 # Documents that still describe the build the server just
-                # refused must not be downloaded again for every target.
+                # refused must not be downloaded again for every target.  An
+                # unchanged periodic read is not such a case.
                 self._suppressed_at_ms = (
-                    self._loaded_at_ms if loaded == cached else None
+                    self._loaded_at_ms if stale is not None and loaded == stale else None
                 )
             return loaded
+
+    def _serves_locked(
+        self, cached: Optional[MasParams], stale: Optional[MasParams]
+    ) -> bool:
+        """Whether ``cached`` answers the request without reading the documents."""
+        if cached is None:
+            return False
+        if stale is not None:
+            return cached != stale
+        return not self._expired_locked()
 
     def _expired_locked(self) -> bool:
         loaded_at = self._loaded_at_ms
