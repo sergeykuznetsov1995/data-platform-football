@@ -310,6 +310,69 @@ def test_complete_scope_fails_missing_or_inconsistent_accounting(scope_runner, c
     assert report["violations"] or report["errors"]
 
 
+def test_complete_scope_accepts_clean_all_skipped_matches_noop(scope_runner):
+    connection, contract = object(), object()
+    phase = {
+        "phase": "matches",
+        "status": "success",
+        "errors": [],
+        "fallback": False,
+        "matches_total": 107,
+        "matches_skipped_existing": 107,
+        "matches_complete": 0,
+    }
+    report = dq.run_scope_bronze_dq(
+        SCOPE, [phase], require_complete=True, connection=connection, contract=contract
+    )
+    assert report["status"] == "success"
+    assert report["violations"] == []
+    assert report["planned_endpoints"] == 0
+    assert report["terminal_endpoints"] == 0
+    assert report["rejected_endpoints"] == 0
+    # Partition DQ still enforces full completeness across stored Bronze rows.
+    assert scope_runner == [
+        (ActiveRegistryPartition("SS-17", "2526", 17, 76986), connection, contract, True, False)
+    ]
+
+
+@pytest.mark.parametrize(
+    "phases",
+    [
+        [],
+        [{"phase": "matches", "status": "success", "errors": []}],
+        [{"phase": "matches", "status": "success", "errors": [], "matches_total": 0, "matches_skipped_existing": 0}],
+        [{"phase": "matches", "status": "success", "errors": [], "matches_total": 107, "matches_skipped_existing": 106}],
+        [{"phase": "matches", "status": "success", "errors": [], "matches_total": 107, "matches_skipped_existing": 107, "fallback": True}],
+        [{"phase": "matches", "status": "success", "errors": ["boom"], "matches_total": 107, "matches_skipped_existing": 107}],
+        [{"phase": "matches", "status": "success", "errors": [], "matches_total": 107, "matches_skipped_existing": 107, "matches_complete": 1}],
+        [{"phase": "matches", "status": "success", "errors": [], "matches_total": True, "matches_skipped_existing": True}],
+        [{"phase": "season", "status": "success", "errors": [], "matches_total": 107, "matches_skipped_existing": 107}],
+        [
+            {"phase": "season", "status": "success", "errors": [], "planned_endpoints": 0},
+            {"phase": "matches", "status": "success", "errors": [], "matches_total": 107, "matches_skipped_existing": 107},
+        ],
+    ],
+    ids=[
+        "empty-phases",
+        "missing-match-counters",
+        "zero-matches-resolved",
+        "unskipped-match-with-zero-planned",
+        "fallback-true",
+        "phase-errors",
+        "contradictory-matches-complete",
+        "bool-match-counters",
+        "non-matches-phase",
+        "mixed-zero-season-phase",
+    ],
+)
+def test_complete_scope_still_rejects_unverified_zero_planned_endpoints(scope_runner, phases):
+    report = dq.run_scope_bronze_dq(
+        SCOPE, phases, require_complete=True, connection=object()
+    )
+    assert report["status"] == "failed"
+    assert any(v.get("name") == "scope_planned_endpoints" for v in report["violations"])
+
+
 def test_partial_scope_forwards_incomplete_mode_and_retains_counters(scope_runner):
     report = dq.run_scope_bronze_dq(
         SCOPE, [_phase(5, 4, 0)], require_complete=False, connection=object()
