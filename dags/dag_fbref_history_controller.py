@@ -19,6 +19,8 @@ from scrapers.fbref.settings import (
 from utils.default_args import DEFAULT_ARGS
 from utils.fbref_current_windows import (
     HISTORY_MAX_BATCHES,
+    HISTORY_RECOVERY_DEADLINE_SECONDS,
+    HISTORY_RECOVERY_SHARD_SIZE,
     HISTORY_SCHEDULE,
     HISTORY_WAVE_DEADLINE_SECONDS,
 )
@@ -149,7 +151,8 @@ with DAG(
     No launch before accepted current prerequisites and explicit authorization.
     UTC slices at 04:30, 10:30 and 22:30 (entry admission until :00; post-setup
     wave re-admission until :15) advance one season with up to twelve live pages
-    plus one recovery page per slice; growth needs a PR.
+    plus one bounded recovery batch (up to four pages within 10 min) per slice;
+    growth needs a PR.
     Start-year order: 2026 through 2017 across the full adult men's registry,
     then deeper. Missing and current-owned seasons remain
     visible; current refresh owns its pages. Never launch the old driver alongside
@@ -270,8 +273,9 @@ with DAG(
             "run_type": "backfill",
             "request_limit": REQUEST_LIMIT,
             "byte_limit_mb": BYTE_LIMIT_MB,
-            "shard_size": SHARD_SIZE,
+            "shard_size": HISTORY_RECOVERY_SHARD_SIZE,
             "reservation_mb": DEFAULT_REQUEST_RESERVATION_BYTES // MIB,
+            "deadline_seconds": HISTORY_RECOVERY_DEADLINE_SECONDS,
         },
         trigger_rule="all_success",
     )

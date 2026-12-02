@@ -73,6 +73,12 @@ HISTORY_SCHEDULE = (
 )
 HISTORY_MAX_BATCHES = 12
 HISTORY_WAVE_DEADLINE_SECONDS = 35 * 60
+# History slices run one bounded recovery batch before live waves (if
+# history_slice: break). Keeping live shard_size=1 while letting recovery drain
+# up to one 4-page Trino write group within 10 min clears lane SLA debt without
+# repeating per-wave cohort/reconcile overhead or crowding the 60-min slice.
+HISTORY_RECOVERY_SHARD_SIZE = 4
+HISTORY_RECOVERY_DEADLINE_SECONDS = 10 * 60
 # Raw recovery runs before every live wave; a parser-version bump turns the
 # whole archive into its cohort (#2001: ~51k pages at ~100/h).  No new page is
 # claimed past it (#2071), but an already started Trino batch write still
