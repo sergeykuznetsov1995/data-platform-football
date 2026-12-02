@@ -24,6 +24,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
@@ -53,13 +54,12 @@ MAS_SKEW_CHANGE_MS = 1000
 # One failed or fruitless discovery must not turn every worker into a loader.
 MAS_MIN_REFRESH_SECONDS = 300.0
 MAS_MAX_AGE_SECONDS = 6 * 60 * 60.0
-MAS_REFRESH_WAIT_SECONDS = 120.0
 
 _APP_CHUNK_RE = re.compile(
     r'<script[^>]*\ssrc="([^"]*/_next/static/chunks/pages/_app-[0-9a-f]+\.js)"'
 )
 _PARAMS_RE = re.compile(r'foo:"(production:[0-9a-f]{7,64})",buildTime:"(\d+)"')
-_SECRET_RE = re.compile(r"JSON\.stringify\(n\)}([0-9a-f]{64})")
+_SECRET_RE = re.compile(r"JSON\.stringify\(n\)}([0-9a-f]{64})`")
 
 
 class MasSourceError(RuntimeError):
@@ -79,13 +79,17 @@ class MasParams:
 class MasSignature:
     header: str
     params: MasParams
+    # Server clock correction the ``code`` timestamp was computed with.
+    offset_ms: int = 0
 
 
 def _system_now_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
-def build_mas_signature(url: str, params: MasParams, *, code_ms: int) -> MasSignature:
+def build_mas_signature(
+    url: str, params: MasParams, *, code_ms: int, offset_ms: int = 0
+) -> MasSignature:
     """Sign one request URL the way the web client's ``fetch`` wrapper does."""
     body = {
         "url": url,
@@ -103,6 +107,7 @@ def build_mas_signature(url: str, params: MasParams, *, code_ms: int) -> MasSign
     return MasSignature(
         header=base64.b64encode(packed.encode("utf-8")).decode("ascii"),
         params=params,
+        offset_ms=int(offset_ms),
     )
 
 
@@ -171,11 +176,14 @@ def _http_date_ms(value: Optional[str]) -> Optional[int]:
         return None
     try:
         moment = parsedate_to_datetime(value)
-    except (TypeError, ValueError):
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            # HTTP dates are GMT; ``-0000`` parses as naive.
+            moment = moment.replace(tzinfo=timezone.utc)
+        return int(moment.timestamp() * 1000)
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
-    if moment is None:
-        return None
-    return int(moment.timestamp() * 1000)
 
 
 class MasRequestSigner:
@@ -202,14 +210,23 @@ class MasRequestSigner:
         self.failures = 0
         self.last_error: Optional[str] = None
 
+    def prepare(self) -> Optional[MasParams]:
+        """Current client constants, read from the live documents when due.
+
+        May wait on document requests, so callers run it before they hold
+        anything the discovery itself needs, such as a rate-limit token.
+        """
+        return self._ensure(force=False)
+
     def sign(self, url: str) -> Optional[MasSignature]:
         """Header for ``url``, or ``None`` while the client constants are unknown."""
         params = self._ensure(force=False)
         if params is None:
             return None
         with self._state_lock:
-            code_ms = self._now_ms() + self._offset_ms
-        return build_mas_signature(url, params, code_ms=code_ms)
+            offset_ms = self._offset_ms
+            code_ms = self._now_ms() + offset_ms
+        return build_mas_signature(url, params, code_ms=code_ms, offset_ms=offset_ms)
 
     def rejection_is_retryable(
         self,
@@ -219,7 +236,7 @@ class MasRequestSigner:
     ) -> bool:
         """Record a rejected request; ``True`` when one more attempt can pass."""
         if reason == MAS_REJECT_CODE_EXPIRED:
-            return self._resync_clock(date_header)
+            return self._resync_clock(signed, date_header)
         if reason in MAS_REJECT_RELOAD:
             fresh = self._ensure(force=True)
             return fresh is not None and (signed is None or fresh != signed.params)
@@ -229,37 +246,44 @@ class MasRequestSigner:
             return signed is None and self._ensure(force=False) is not None
         return False
 
-    def _resync_clock(self, date_header: Optional[str]) -> bool:
+    def diagnostics(self) -> tuple[int, Optional[str]]:
+        """Failed discovery attempts so far and the error of the last one."""
+        with self._state_lock:
+            return self.failures, self.last_error
+
+    def _resync_clock(
+        self, signed: Optional[MasSignature], date_header: Optional[str]
+    ) -> bool:
+        """Adopt the server clock; ``True`` when that differs from the clock the
+        rejected request was signed with."""
         server_ms = _http_date_ms(date_header)
         if server_ms is None:
             return False
         with self._state_lock:
             offset = server_ms - self._now_ms()
-            if abs(offset - self._offset_ms) < MAS_SKEW_CHANGE_MS:
-                return False
-            self._offset_ms = offset
-        return True
+            if abs(offset - self._offset_ms) >= MAS_SKEW_CHANGE_MS:
+                self._offset_ms = offset
+            signed_offset = self._offset_ms if signed is None else signed.offset_ms
+            return abs(self._offset_ms - signed_offset) >= MAS_SKEW_CHANGE_MS
 
     def _ensure(self, *, force: bool) -> Optional[MasParams]:
         with self._state_lock:
             cached = self._params
             if cached is not None and not force and not self._expired_locked():
                 return cached
-        # One loader at a time; late arrivals wait for its result instead of
-        # repeating the same two document requests.
-        if not self._load_lock.acquire(timeout=MAS_REFRESH_WAIT_SECONDS):
-            return cached
-        try:
+        # One loader at a time; the others wait for its result instead of
+        # repeating the same two document requests.  The wait ends with the
+        # loader, whose requests are attempt-bounded and stop on cancellation.
+        with self._load_lock:
             with self._state_lock:
                 cached = self._params
-                now = self._now_ms()
                 if cached is not None and not force and not self._expired_locked():
                     return cached
-                if self._suppressed_locked(now):
+                if self._suppressed_locked(self._now_ms()):
                     return cached
             try:
                 loaded = self._load_params()
-            except Exception as exc:
+            except (MasSourceError, OSError, ValueError) as exc:
                 with self._state_lock:
                     self.failures += 1
                     self.last_error = f"{type(exc).__name__}: {exc}"
@@ -275,8 +299,6 @@ class MasRequestSigner:
                     self._loaded_at_ms if loaded == cached else None
                 )
             return loaded
-        finally:
-            self._load_lock.release()
 
     def _expired_locked(self) -> bool:
         loaded_at = self._loaded_at_ms

@@ -291,6 +291,11 @@ class FotMobTransport:
         # must never inherit HTTP(S)_PROXY, ALL_PROXY or .netrc credentials.
         self.session.trust_env = False
         self.session.proxies.clear()
+        # Query parameters merged by the session would change the request line
+        # after it was signed.
+        session_params = getattr(self.session, "params", None)
+        if isinstance(session_params, dict):
+            session_params.clear()
         self.session.headers.update(
             {
                 "User-Agent": DEFAULT_USER_AGENT,
@@ -471,8 +476,10 @@ class FotMobTransport:
             values["outcome_counts"] = dict(self._stats["outcome_counts"])
             values["mas_rejections"] = dict(self._stats["mas_rejections"])
         if self.request_signer is not None:
-            values["mas_discovery_failures"] = self.request_signer.failures
-            values["mas_last_error"] = self.request_signer.last_error
+            (
+                values["mas_discovery_failures"],
+                values["mas_last_error"],
+            ) = self.request_signer.diagnostics()
         return TransportStats(**values)
 
     def thread_attempt_stats(self, *, reset: bool = False) -> dict[str, int]:
@@ -1169,9 +1176,7 @@ class FotMobTransport:
             # Reading the client constants costs document requests, so it
             # happens before this target takes a rate-limit token.
             if mas_applicable:
-                request_headers, mas_signed = self._sign_request(signer, target, headers)
-            else:
-                request_headers, mas_signed = dict(headers), None
+                signer.prepare()
             if not self._acquire_rate_limit():
                 continue
             paused = self._paused_result(target, attempts, network_bytes)
@@ -1184,7 +1189,11 @@ class FotMobTransport:
             response: Optional[requests.Response] = None
             recorded = False
             mas_rejection: Optional[str] = None
+            request_headers: Mapping[str, str] = headers
+            mas_signed: Optional[MasSignature] = None
             try:
+                if mas_applicable:
+                    request_headers, mas_signed = self._sign_request(signer, target, headers)
                 response = self.session.get(
                     target.canonical_url,
                     headers=request_headers,

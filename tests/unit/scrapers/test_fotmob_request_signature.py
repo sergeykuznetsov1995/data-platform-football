@@ -109,8 +109,10 @@ def test_params_from_bundle_requires_one_version_and_one_secret():
 
     for broken, message in (
         ("console.log('nothing here')", "versions=0 secrets=0"),
-        (BUNDLE + "x=u(`${JSON.stringify(n)}" + "a" * 64 + "}`)", "versions=1 secrets=2"),
+        (BUNDLE + "x=u(`${JSON.stringify(n)}" + "a" * 64 + "`)", "versions=1 secrets=2"),
         (BUNDLE.replace('foo:"production:', 'bar:"production:'), "versions=0 secrets=1"),
+        # A secret longer than the one the client shipped must not be cut to size.
+        (BUNDLE.replace(SECRET + "`", SECRET + "ab`"), "versions=1 secrets=0"),
     ):
         with pytest.raises(MasSourceError, match=message):
             params_from_bundle(broken)
@@ -239,19 +241,69 @@ def test_signer_repeats_only_an_unsigned_request_reported_missing():
 def test_signer_re_syncs_the_request_clock_from_the_server_date():
     clock = Clock()
     signer = _signer(Loader(PARAMS), clock)
+    signed = signer.sign("/api/data/x")
 
-    assert signer.rejection_is_retryable("code-expired", None, "not a date") is False
-    assert signer.rejection_is_retryable("code-expired", None, None) is False
+    assert signer.rejection_is_retryable("code-expired", signed, "not a date") is False
+    assert signer.rejection_is_retryable("code-expired", signed, None) is False
+    out_of_range = "Fri, 31 Dec 99999 23:59:59 GMT"
+    assert signer.rejection_is_retryable("code-expired", signed, out_of_range) is False
     # Half of the ``Date`` header's resolution is not a detectable skew.
-    assert signer.rejection_is_retryable("code-expired", None, clock.date_header(500)) is False
+    assert signer.rejection_is_retryable("code-expired", signed, clock.date_header(500)) is False
 
-    assert signer.rejection_is_retryable("code-expired", None, clock.date_header(2 * 60 * 60 * 1000)) is True
-    assert _body(signer.sign("/api/data/x").header)["code"] == clock.now_ms + 2 * 60 * 60 * 1000
-    # The same skew cannot be fixed by a third attempt.
-    assert signer.rejection_is_retryable("code-expired", None, clock.date_header(2 * 60 * 60 * 1000)) is False
+    ahead = clock.date_header(2 * 60 * 60 * 1000)
+    assert signer.rejection_is_retryable("code-expired", signed, ahead) is True
+    resynced = signer.sign("/api/data/x")
+    assert _body(resynced.header)["code"] == clock.now_ms + 2 * 60 * 60 * 1000
+    # A request already signed on the server clock has nothing left to correct ...
+    assert signer.rejection_is_retryable("code-expired", resynced, ahead) is False
+    # ... while another worker's request was signed before the clock moved.
+    assert signer.rejection_is_retryable("code-expired", signed, ahead) is True
 
-    assert signer.rejection_is_retryable("code-expired", None, clock.date_header()) is True
+    back = clock.date_header()
+    assert signer.rejection_is_retryable("code-expired", resynced, back) is True
     assert _body(signer.sign("/api/data/x").header)["code"] == clock.now_ms
+
+
+def test_server_date_without_a_timezone_is_read_as_gmt():
+    clock = Clock()
+    signer = _signer(Loader(PARAMS), clock)
+    signed = signer.sign("/api/data/x")
+    naive = clock.date_header(2 * 60 * 60 * 1000).replace("GMT", "-0000")
+
+    assert signer.rejection_is_retryable("code-expired", signed, naive) is True
+    assert _body(signer.sign("/api/data/x").header)["code"] == clock.now_ms + 2 * 60 * 60 * 1000
+
+
+def test_cancellation_during_discovery_is_not_swallowed():
+    clock = Clock()
+    cancelled = RuntimeError("FotMob transport cancelled")
+
+    blocked = _signer(Loader(cancelled), clock)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        blocked.prepare()
+    assert blocked.diagnostics() == (0, None)
+
+    signer = _signer(Loader(PARAMS, cancelled), clock)
+    rejected = signer.sign("/api/data/x")
+    with pytest.raises(RuntimeError, match="cancelled"):
+        signer.rejection_is_retryable("build-too-old", rejected, None)
+    assert signer.diagnostics() == (0, None)
+    assert signer.prepare() is PARAMS
+
+
+def test_expired_constants_are_reloaded_once_for_all_workers():
+    clock = Clock()
+    loader = Loader(PARAMS, OTHER)
+    signer = _signer(loader, clock)
+    assert signer.sign("/api/data/a").params is PARAMS
+    clock.advance(MAS_MAX_AGE_SECONDS + 1)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(signer.sign, f"/api/data/{index}") for index in range(8)]
+        results = [future.result(timeout=10) for future in futures]
+
+    assert {result.params for result in results} == {OTHER}
+    assert loader.calls == 2
 
 
 def test_signer_ignores_unknown_rejection_reasons():

@@ -740,7 +740,7 @@ MAS_HOMEPAGE = (
 MAS_BUNDLE = (
     b'r.headers["x-mas"]=((e,t=new Date(Date.now()))=>{let r,n={url:e,code:t.getTime(),'
     b'foo:"production:0123456789abcdef0123456789abcdef01234567",buildTime:"1796135052330"},'
-    b'o=u(`${JSON.stringify(n)}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}`);'
+    b'o=u(`${JSON.stringify(n)}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`);'
     b"return r=JSON.stringify({body:n,signature:o}),btoa(r)})(t)"
 )
 
@@ -954,3 +954,22 @@ def test_failed_document_discovery_is_reported_with_the_rejection(tmp_path):
     assert stats.status_counts == {"404": 1, "401": 1}
     assert stats.mas_discovery_failures == 1
     assert stats.mas_last_error == "MasSourceError: /: HTTP 404: FotMob returned 404"
+
+
+def test_no_signature_is_counted_for_a_request_that_is_not_sent():
+    transport, session = _signed_transport([], MasLoader(MAS_PARAMS))
+    transport._pause(60, "retry_after")
+
+    result = transport.fetch_json("allLeagues")
+
+    assert result.stop_reason == "retry_after"
+    assert session.calls == []
+    stats = transport.snapshot_stats()
+    assert (stats.mas_signed, stats.attempts) == (0, 0)
+
+
+def test_session_level_query_parameters_are_cleared_before_signing():
+    session = requests.Session()
+    session.params["v"] = "1"
+    FotMobTransport(session=session)
+    assert session.params == {}
