@@ -739,6 +739,7 @@ def test_history_recovery_uses_bounded_four_page_batch_while_live_stays_one():
     recovery = module.recover_raw._init_kwargs["op_kwargs"]
     assert recovery["shard_size"] == 4
     assert recovery["deadline_seconds"] == 10 * 60
+    assert recovery["include_version_lag"] is False
     assert module.MAX_SHARD_SIZE == 1
     assert module.initialize_run._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     assert module.seed_historical_seasons._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE

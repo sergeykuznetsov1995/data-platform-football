@@ -868,3 +868,18 @@ def test_history_scoped_recovery_admits_unparsed_lane_debt_but_scopes_version_la
     # while parser-version lag stays scoped to the selected season.
     assert [row["target_id"] for row in rows] == [other_unparsed, selected_lag]
     assert other_lag not in [row["target_id"] for row in rows]
+
+    # When include_version_lag=False (used by dag_fbref_history_controller),
+    # only genuinely unparsed SLA debt is returned and version-lag rows stay
+    # with dag_reparse_fbref.
+    sla_only = db.list_unprocessed_fetches(
+        run_type="backfill",
+        parser_version=PAGE_DOCUMENT_VERSION,
+        typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
+        stateful_parser_version=DISCOVERY_PARSER_VERSION,
+        page_kinds=["season", "squad"],
+        limit=10,
+        history_run_id=next_run,
+        include_version_lag=False,
+    )
+    assert [row["target_id"] for row in sla_only] == [other_unparsed]
