@@ -578,3 +578,124 @@ def test_bounded_discovery_keeps_the_grouped_inventory_reads(monkeypatch):
     )
     plain_trino.db.close()
     bounded_trino.db.close()
+
+
+class _TracingTransport(StubTransport):
+    """StubTransport that remembers weak references to every fetched root."""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.root_refs: list = []
+
+    def _get(self, endpoint, params, replay=False):
+        result = super()._get(endpoint, params, replay=replay)
+        self._results.clear()
+        if endpoint == "leagues" and "season" not in (params or {}):
+            self.root_refs.append(weakref.ref(result))
+        return result
+
+
+class _TracedDetails(dict):
+    """dict subclass with a per-season payload; weak-referenceable."""
+
+
+def test_bounded_refresh_wave_holds_no_roots_or_season_packages_at_first_late():
+    """Nothing fetched for the primary pass stays alive once the late pass starts.
+
+    The unbounded refresh kept one root FetchResult per competition and one
+    season package per scope alive until the late pass, so peak memory grew
+    with the catalog.  The bounded wave keeps them only in the spool.
+    """
+    import gc
+    from contextlib import ExitStack
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    import socket
+    from unittest.mock import patch
+
+    from dags.scripts import run_fotmob_scraper as runner
+    from scrapers.fotmob import repository as repository_module
+    from scrapers.fotmob import service as service_module
+    from tests.unit.scrapers.test_run_fotmob_scraper import _run_native_admitted
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = datetime(2026, 11, 21, 0, 25, 0)
+            return value.replace(tzinfo=timezone.utc) if tz else value
+
+    competition_ids = list(range(11, 27))
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [{"leagues": [{"id": cid, "name": f"League {cid}"} for cid in competition_ids]}]
+        }
+    }
+    for cid in competition_ids:
+        profile = _competition_payload(cid, f"League {cid}")
+        match_id = 20000 + cid
+        profile["fixtures"]["allMatches"][0].update(
+            id=match_id, pageUrl=f"/matches/a-vs-b/test#{match_id}"
+        )
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = profile
+        responses[
+            canonicalize_target("matchDetails", {"matchId": str(match_id)}).canonical_url
+        ] = {
+            "general": {"matchId": match_id},
+            "content": {"matchFacts": {"events": []}, "stats": {"x": 1}},
+        }
+
+    transport = _TracingTransport(responses)
+    repository = MemoryFotMobRepository()
+    service = FotMobIngestService(
+        transport=transport,
+        repository=repository,
+        mode=RunMode.DAILY,
+        budget=TransportBudget(max_requests=10_000, max_direct_bytes=100_000_000),
+        run_id="late-retention",
+        max_workers=1,
+    )
+    season_refs: list = []
+    late_phases: list = []
+    first_late: dict = {}
+    base_season, base_match = service.sync_season, service.sync_match_payloads
+
+    def tag_season(*args, **kwargs):
+        operation, bundle = base_season(*args, **kwargs)
+        if bundle is not None:
+            details = _TracedDetails(bundle.details)
+            season_refs.append(weakref.ref(details))
+            bundle = replace(bundle, details=details)
+        return operation, bundle
+
+    def trace_match(bundle, **kwargs):
+        phase = kwargs.get("phase")
+        if phase == "late":
+            late_phases.append(list(bundle.scope.identity[:2]))
+            if not first_late:
+                gc.collect()
+                first_late.update(
+                    roots=sum(ref() is not None for ref in transport.root_refs),
+                    season_packages=sum(ref() is not None for ref in season_refs),
+                )
+        return base_match(bundle, **kwargs)
+
+    service.sync_season, service.sync_match_payloads = tag_season, trace_match
+    args = runner._argument_parser().parse_args([
+        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--entities", "season,matches", "--run-id", "late-retention",
+    ])
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(runner, "datetime", Clock))
+        stack.enter_context(patch.object(service_module, "utc_now", lambda: Clock.now()))
+        stack.enter_context(patch.object(repository_module, "utc_now", lambda: Clock.now()))
+        network = stack.enter_context(
+            patch.object(socket.socket, "connect", side_effect=AssertionError("offline only"))
+        )
+        rc, report = _run_native_admitted(runner, args, service=service)
+    assert not network.called
+
+    assert rc == 0 and report["status"] == "success", report["errors"]
+    assert len(season_refs) == len(competition_ids)
+    assert len(transport.root_refs) == len(competition_ids)
+    assert len(late_phases) == len(competition_ids)
+    assert first_late == {"roots": 0, "season_packages": 0}
