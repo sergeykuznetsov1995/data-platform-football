@@ -1148,11 +1148,24 @@ def _validator_accepts(response: TransportResponse, validator: Validator) -> boo
     """Run one caller validator as a yes/no payload proof.
 
     Used only to decide whether an HTTP 200 document that carries a Cloudflare
-    marker is a real application page.  A rejection or an error answers "no" and
-    leaves the classification to the caller.
+    marker is a real application page.  An ordinary rejection or parse error
+    answers "no" and leaves the classification to the caller.  An explicit
+    ``WhoScoredTransportError(kind=FailureKind.CONTENT)`` proves the validator
+    already recognized a genuine WhoScored application page (for example, a
+    non-Opta match page without ``matchCentreData``) and must propagate instead
+    of being misclassified as an unsolved Cloudflare challenge.
     """
     try:
         accepted = validator(response) is True
+    except WhoScoredTransportError as exc:
+        if exc.kind is FailureKind.CONTENT:
+            raise
+        logger.debug(
+            "WhoScored validator rejected a page with Cloudflare markup (%s: %s)",
+            type(exc).__name__,
+            exc,
+        )
+        return False
     except Exception as exc:
         logger.debug(
             "WhoScored validator rejected a page with Cloudflare markup (%s: %s)",
