@@ -253,11 +253,14 @@ class _CloseFails:
 def test_close_failure_neither_replaces_an_unwinding_error_nor_fails_a_finished_run(
     monkeypatch,
 ):
-    # The buffered writer reports a full disk only when it is closed.
-    with WaveStore() as store:
-        store.dump("payload")
-        monkeypatch.setattr(store, "_file", _CloseFails(store._file))
-        with pytest.raises(WaveStoreError, match="synthetic"):
+    # The buffered writer reports a full disk only when it is closed.  The
+    # expectation wraps the with-block, so the spool error is still unwinding
+    # when __exit__ closes the file.
+    store = WaveStore()
+    with pytest.raises(WaveStoreError, match="synthetic"):
+        with store:
+            store.dump("payload")
+            monkeypatch.setattr(store, "_file", _CloseFails(store._file))
             raise WaveStoreError("synthetic spool failure")
     assert store._file is None
 
