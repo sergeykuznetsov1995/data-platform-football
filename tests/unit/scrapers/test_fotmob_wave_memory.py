@@ -486,3 +486,95 @@ def test_native_refresh_closes_its_spool_when_catalog_raises(monkeypatch):
     finally:
         runner._deactivate_native_service(service)
     assert len(handles) == 1 and handles[0].closed
+
+
+def test_bounded_discovery_keeps_the_grouped_inventory_reads(monkeypatch):
+    """The spooled path pays the same grouped inventory reads as the plain one.
+
+    Mirrors ``test_catalog_discovery_reads_published_inventory_in_small_groups``
+    from the service tests: 34 competitions whose season datasets all need
+    writing are preloaded in groups of ``DISCOVERY_INVENTORY_SCOPES``.  Catalog
+    roots held in a dict and roots spooled to the wave store must produce the
+    same queries and the same discoveries.
+    """
+    from scrapers.fotmob.parsers import inventory_json_paths
+    from scrapers.fotmob.repository import (
+        DISCOVERY_INVENTORY_SCOPES,
+        PARSER_VERSION,
+        FotMobRepository,
+    )
+    from tests.unit.scrapers.test_fotmob_repository import SeedWriter, SqliteInventory
+
+    leagues = []
+    all_leagues = {"countries": [{"leagues": leagues}]}
+    responses = {canonicalize_target("allLeagues").canonical_url: all_leagues}
+    for cid in range(1, 35):
+        name = f"League {cid}"
+        leagues.append({"id": cid, "name": name})
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = (
+            _competition_payload(cid, name)
+        )
+
+    def build(wave_store=None):
+        service, _, _ = _service(responses)
+        catalog = service.discover_catalog(wave_store=wave_store)
+        assert len(catalog.classifications) == 34
+        trino = SqliteInventory()
+        repo = FotMobRepository(writer=SeedWriter(trino), batch_size=1000)
+        # Every root needs its datasets processed, as after its profile was refreshed.
+        monkeypatch.setattr(
+            repo, "latest_entity_success", lambda target_type, entity_id: None
+        )
+        service.repository = repo
+        trino.db.execute(
+            "INSERT INTO fotmob_ingest_manifest VALUES ('published', ?, 'success')",
+            (PARSER_VERSION,),
+        )
+        profile = responses[canonicalize_target("leagues", {"id": 1}).canonical_url]
+        inventory, _ = service._inventory_rows(
+            "league_season", inventory_json_paths(profile)
+        )
+        trino.db.executemany(
+            "INSERT INTO fotmob_field_inventory VALUES "
+            "('league_season', ?, '2025/2026', ?, ?, 'published')",
+            [
+                (str(cid), row["json_path"], row["disposition"])
+                for cid in range(1, 35)
+                for row in inventory
+            ],
+        )
+        return service, trino, catalog
+
+    plain_service, plain_trino, plain_catalog = build()
+    plain = plain_service.discover_competitions(
+        plain_catalog.classifications, profile_payloads=plain_catalog.profile_payloads
+    )
+
+    with WaveStore() as wave_store:
+        bounded_service, bounded_trino, bounded_catalog = build(wave_store)
+        assert isinstance(bounded_catalog.profile_payloads, WaveProfiles)
+        bounded = list(
+            bounded_service.discover_competitions(
+                bounded_catalog.classifications,
+                profile_payloads=bounded_catalog.profile_payloads,
+                wave_store=wave_store,
+            )
+        )
+
+    assert [result.competition for result in bounded] == [
+        result.competition for result in plain
+    ]
+    assert [(result.operation.ok, len(result.seasons)) for result in bounded] == [
+        (result.operation.ok, len(result.seasons)) for result in plain
+    ]
+    assert all(result.operation.ok and result.seasons for result in bounded)
+    # 34 scopes in groups of DISCOVERY_INVENTORY_SCOPES: five full groups and a
+    # grouped tail, exactly the grouped reads the plain path pays.
+    assert DISCOVERY_INVENTORY_SCOPES == 6
+    assert len(plain_trino.queries) == 6
+    assert bounded_trino.queries == plain_trino.queries
+    assert not any(
+        key[0] == "fotmob_field_inventory" for key in bounded_service.repository._pending
+    )
+    plain_trino.db.close()
+    bounded_trino.db.close()
