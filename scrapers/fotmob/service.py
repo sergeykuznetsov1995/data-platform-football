@@ -16,10 +16,13 @@ import hashlib
 import json
 import re
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Mapping, Optional, Sequence
+import weakref
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
+
+from scrapers.fotmob.wave_memory import WaveMap, WaveProfiles, WaveStore
 
 from .catalog import (
     CLASSIFIER_VERSION,
@@ -797,19 +800,28 @@ class FotMobIngestService:
         requests: Sequence[tuple[str, str, Optional[Mapping[str, Any]]]],
         *,
         replay: bool = False,
-    ) -> dict[str, FetchResult | Exception]:
-        """Fetch unique targets concurrently while preserving caller keys."""
+        wave_store: Optional[WaveStore] = None,
+    ) -> dict[str, FetchResult | Exception] | WaveMap:
+        """Fetch unique targets concurrently while preserving caller keys.
+
+        With ``wave_store`` the result is a :class:`WaveMap`: every completed
+        ``FetchResult`` is spooled to the store as soon as it finishes and
+        only ``max_workers`` fetches are in flight per batch, while failures
+        stay in memory as the original exception values.
+        """
 
         unique: dict[str, tuple[str, Optional[Mapping[str, Any]]]] = {}
         for key, endpoint, params in requests:
             unique.setdefault(key, (endpoint, params))
         if not unique:
-            return {}
+            return WaveMap(wave_store) if wave_store is not None else {}
         self._raise_if_cancelled()
         # A single transport call may consume max_attempts.  Do not launch a
         # concurrent wave that could cross the hard request ceiling.
         max_attempts = max(1, int(getattr(self.transport, "max_attempts", 1)))
-        output: dict[str, FetchResult | Exception] = {}
+        output: dict[str, FetchResult | Exception] | WaveMap = (
+            WaveMap(wave_store) if wave_store is not None else {}
+        )
         if not replay and self.mode != RunMode.REPLAY:
             safe_count = self.ledger.remaining_requests // max_attempts
             if safe_count <= 0:
@@ -823,21 +835,59 @@ class FotMobIngestService:
                     "target was not scheduled because the request budget "
                     "cannot cover its bounded retries"
                 )
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(unique))) as pool:
-            futures = {
-                pool.submit(self._fetch, endpoint, params, replay=replay): key
-                for key, (endpoint, params) in unique.items()
-            }
-            for future in as_completed(futures):
-                self._raise_if_cancelled()
-                if getattr(self.transport, "stop_reason", None) == "ban":
-                    for pending in futures:
-                        pending.cancel()
-                key = futures[future]
-                try:
-                    output[key] = future.result()
-                except Exception as exc:  # result reports exact target failure
-                    output[key] = exc
+        if wave_store is None:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(unique))) as pool:
+                futures = {
+                    pool.submit(self._fetch, endpoint, params, replay=replay): key
+                    for key, (endpoint, params) in unique.items()
+                }
+                for future in as_completed(futures):
+                    self._raise_if_cancelled()
+                    if getattr(self.transport, "stop_reason", None) == "ban":
+                        for pending in futures:
+                            pending.cancel()
+                    key = futures[future]
+                    try:
+                        output[key] = future.result()
+                    except Exception as exc:  # result reports exact target failure
+                        output[key] = exc
+            return output
+        # Bounded wave: submit groups of at most max_workers, spill each
+        # completed fetch immediately, and never retain finished futures
+        # from an old batch.  After a ban no new HTTP is started and every
+        # unsubmitted key is reported as cancelled.
+        items = list(unique.items())
+        index = 0
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(items))) as pool:
+            # A ban advertised before the first bounded batch must skip the
+            # loop entirely so the existing cancellation results below cover
+            # every not-yet-submitted target; legacy unbounded path untouched.
+            banned = getattr(self.transport, "stop_reason", None) == "ban"
+            while index < len(items) and not banned:
+                batch = items[index:index + self.max_workers]
+                index += len(batch)
+                futures = {
+                    pool.submit(self._fetch, endpoint, params, replay=replay): key
+                    for key, (endpoint, params) in batch
+                }
+                for future in as_completed(futures):
+                    self._raise_if_cancelled()
+                    if getattr(self.transport, "stop_reason", None) == "ban":
+                        banned = True
+                        for pending in futures:
+                            pending.cancel()
+                    key = futures[future]
+                    try:
+                        value = future.result()
+                    except Exception as exc:  # result reports exact target failure
+                        output[key] = exc
+                    else:
+                        output[key] = value  # spool IO failures propagate
+                # Finished futures are dropped with their batch here.
+            for key, _ in items[index:]:
+                output[key] = CancelledError(
+                    "target was not submitted because the transport reported a ban"
+                )
         return output
 
     def _replay_many_target_keys(
@@ -1340,9 +1390,13 @@ class FotMobIngestService:
             self._catalog_profile_fetches[competition_id] = fetch
         return revalidated, paths
 
-    def discover_catalog(self) -> CatalogResult:
+    def discover_catalog(self, *, wave_store: Optional[WaveStore] = None) -> CatalogResult:
         result = OperationResult("competition_catalog", attempted=1)
         self._catalog_profile_fetches = {}
+        # Bounded WaveProfiles views are bound to their exact catalog
+        # generation: every discover_catalog entry invalidates the view any
+        # previous generation returned.
+        self._catalog_view_ref = None
         self._catalog_refs = {}
         self._catalog_fingerprints = {}
         self._catalog_conflict_fields = {}
@@ -1450,23 +1504,37 @@ class FotMobIngestService:
                 )
             ]
             try:
-                fetched_profiles = self._fetch_many(
-                    [
-                        (
-                            str(item.competition_id),
-                            "leagues",
-                            {"id": item.competition_id},
-                        )
-                        for item in due
-                    ]
-                )
+                profile_requests = [
+                    (
+                        str(item.competition_id),
+                        "leagues",
+                        {"id": item.competition_id},
+                    )
+                    for item in due
+                ]
+                if wave_store is None:
+                    fetched_profiles = self._fetch_many(profile_requests)
+                else:
+                    fetched_profiles = self._fetch_many(
+                        profile_requests, wave_store=wave_store
+                    )
             except BudgetExceeded as exc:
-                fetched_profiles = {
-                    str(item.competition_id): exc for item in due
-                }
+                if wave_store is None:
+                    fetched_profiles = {
+                        str(item.competition_id): exc for item in due
+                    }
+                else:
+                    fetched_profiles = WaveMap(wave_store)
+                    for item in due:
+                        fetched_profiles[str(item.competition_id)] = exc
 
             classifications: list[ScopeClassification] = []
-            profile_payloads: dict[int, Mapping[str, Any]] = {}
+            profile_payloads: dict[int, Mapping[str, Any]] | WaveProfiles = {}
+            if wave_store is not None:
+                profile_payloads = WaveProfiles(WaveMap(wave_store), wave_store)
+                # Weakref only: the service must never pin a view (and through
+                # it a closed store) with a strong reference.
+                self._catalog_view_ref = weakref.ref(profile_payloads)
             catalog_evidence = self._catalog_evidence
             due_ids = {item.competition_id for item in due}
             for competition in discovery.competitions:
@@ -1499,10 +1567,20 @@ class FotMobIngestService:
                     catalog_evidence[competition.competition_id] = evidence
                     self._catalog_evidence[competition.competition_id] = evidence
                     if payload is not None:
-                        profile_payloads[competition.competition_id] = payload
-                        self._catalog_profile_fetches[
-                            competition.competition_id
-                        ] = profile_fetch
+                        if wave_store is not None:
+                            # Alias the bytes already spooled by _fetch_many;
+                            # do not cache all fetches on the service here.
+                            profile_payloads.fetches.link(
+                                str(competition.competition_id),
+                                fetched_profiles.offset(
+                                    str(competition.competition_id)
+                                ),
+                            )
+                        else:
+                            profile_payloads[competition.competition_id] = payload
+                            self._catalog_profile_fetches[
+                                competition.competition_id
+                            ] = profile_fetch
                 elif previous is not None:
                     classification = _classification_from_evidence(
                         competition, previous
@@ -1924,18 +2002,74 @@ class FotMobIngestService:
         classifications: Sequence[ScopeClassification],
         *,
         profile_payloads: Optional[Mapping[int, Mapping[str, Any]]] = None,
-    ) -> list[CompetitionDiscoveryResult]:
-        """Fetch included competition roots concurrently, commit sequentially."""
+        wave_store: Optional[WaveStore] = None,
+    ) -> list[CompetitionDiscoveryResult] | Iterator[CompetitionDiscoveryResult]:
+        """Fetch included competition roots concurrently, commit sequentially.
 
+        Normal callers keep receiving a list.  Only the bounded runner passes
+        ``wave_store`` together with the exact ``WaveProfiles`` mapping
+        returned by this run's :meth:`discover_catalog`; it then receives a
+        one-pass iterator of :class:`CompetitionDiscoveryResult` that reuses
+        catalog roots by spool offset instead of holding them all in memory.
+        """
+
+        view_ref = getattr(self, "_catalog_view_ref", None)
+        live_view = view_ref() if view_ref is not None else None
+        if wave_store is not None and isinstance(profile_payloads, WaveProfiles):
+            # Fail closed before reuse: a stale view from an older generation
+            # or a foreign view that merely shares this store must never
+            # supply evidence; the valid empty view of the live generation
+            # passes this identity check unchanged.
+            if (
+                live_view is not profile_payloads
+                or profile_payloads.store is not wave_store
+            ):
+                raise ValueError(
+                    "profile_payloads is a stale or foreign WaveProfiles view "
+                    "for this catalog generation; refusing bounded reuse"
+                )
+        bounded = (
+            wave_store is not None
+            and isinstance(profile_payloads, WaveProfiles)
+            and profile_payloads.store is wave_store
+            and live_view is profile_payloads
+        )
+        results = self._iter_competition_discoveries(
+            classifications,
+            profile_payloads=profile_payloads,
+            wave_store=wave_store if bounded else None,
+        )
+        if bounded:
+            return results
+        return list(results)
+
+    def _iter_competition_discoveries(
+        self,
+        classifications: Sequence[ScopeClassification],
+        *,
+        profile_payloads: Optional[Mapping[int, Mapping[str, Any]]] = None,
+        wave_store: Optional[WaveStore] = None,
+    ) -> Iterator[CompetitionDiscoveryResult]:
+        """Yield results in caller order; shared by list and bounded callers."""
+
+        bounded = wave_store is not None
         supplied_profiles = profile_payloads or {}
         reusable: dict[str, FetchResult] = {}
+        reusable_keys: set[str] = set()
         for item in classifications:
+            if item.decision != ScopeDecision.INCLUDED:
+                continue
             competition_id = item.competition.competition_id
+            if bounded:
+                # Reuse catalog roots by key metadata only (cheap WaveProfiles
+                # membership); never materialize a dict of all FetchResults.
+                if competition_id in supplied_profiles:
+                    reusable_keys.add(str(competition_id))
+                continue
             saved = self._catalog_profile_fetches.get(competition_id)
             supplied = supplied_profiles.get(competition_id)
             if (
-                item.decision == ScopeDecision.INCLUDED
-                and saved is not None
+                saved is not None
                 and supplied is not None
                 and (saved.data is supplied or saved.data == supplied)
             ):
@@ -1949,27 +2083,48 @@ class FotMobIngestService:
             for item in classifications
             if item.decision == ScopeDecision.INCLUDED
             and str(item.competition.competition_id) not in reusable
+            and str(item.competition.competition_id) not in reusable_keys
         ]
         try:
-            fetched = self._fetch_many(requests)
+            if bounded:
+                fetched = self._fetch_many(requests, wave_store=wave_store)
+            else:
+                fetched = self._fetch_many(requests)
         except BudgetExceeded as exc:
-            fetched = {
-                str(item.competition.competition_id): exc
-                for item in classifications
-                if item.decision == ScopeDecision.INCLUDED
-            }
-        fetched.update(reusable)
+            if bounded:
+                fetched = WaveMap(wave_store)
+                for key, _, _ in requests:
+                    fetched[key] = exc
+            else:
+                fetched = {
+                    str(item.competition.competition_id): exc
+                    for item in classifications
+                    if item.decision == ScopeDecision.INCLUDED
+                }
+        if not bounded:
+            fetched.update(reusable)
         preload = getattr(self.repository, "discovery_inventory", None)
+        group_kwargs = {
+            "profile_payloads": profile_payloads,
+            "wave_store": wave_store if bounded else None,
+            "reusable_keys": reusable_keys,
+        }
         if preload is None:
-            return self._discover_fetched_group(classifications, fetched)
-        output: list[CompetitionDiscoveryResult] = []
+            yield from self._iter_fetched_group(classifications, fetched, **group_kwargs)
+            return
         # Hints cover only the declared season. Discovery still validates each payload.
         group: list[ScopeClassification] = []
         scopes: list[tuple[int, str]] = []
         for item in classifications:
             group.append(item)
             cid = item.competition.competition_id
-            value = fetched.get(str(cid))
+            key = str(cid)
+            reused = bounded and key in reusable_keys
+            value = (
+                wave_store.load(profile_payloads.fetches.offset(key))
+                if reused
+                else fetched.get(key)
+            )
             if (
                 isinstance(value, FetchResult)
                 and value.ok
@@ -1983,17 +2138,86 @@ class FotMobIngestService:
                     scopes.append((cid, str(season)))
             if len(scopes) >= DISCOVERY_INVENTORY_SCOPES:
                 with preload(scopes):
-                    output.extend(self._discover_fetched_group(group, fetched))
+                    yield from self._iter_fetched_group(group, fetched, **group_kwargs)
                 group = []
                 scopes = []
         if group:
             # The tail pays a grouped read only when it can share one.
             if len(scopes) >= 2:
                 with preload(scopes):
-                    output.extend(self._discover_fetched_group(group, fetched))
+                    yield from self._iter_fetched_group(group, fetched, **group_kwargs)
             else:
-                output.extend(self._discover_fetched_group(group, fetched))
-        return output
+                yield from self._iter_fetched_group(group, fetched, **group_kwargs)
+
+    def _iter_fetched_group(
+        self,
+        classifications: Sequence[ScopeClassification],
+        fetched: Mapping[str, FetchResult | Exception],
+        *,
+        profile_payloads: Mapping[int, Mapping[str, Any]] | None,
+        wave_store: WaveStore | None,
+        reusable_keys: set[str],
+    ) -> Iterator[CompetitionDiscoveryResult]:
+        """Yield one discovery per classification; shared by plain and grouped callers."""
+
+
+        bounded = wave_store is not None
+        for item in classifications:
+            if item.decision != ScopeDecision.INCLUDED:
+                operation = OperationResult(
+                    "competition_seasons",
+                    attempted=1,
+                    skipped=1,
+                    review_required=(
+                        1
+                        if item.decision == ScopeDecision.REVIEW_REQUIRED
+                        else 0
+                    ),
+                    metadata={
+                        "competition_id": item.competition.competition_id,
+                        "scope_decision": item.decision.value,
+                    },
+                )
+                yield CompetitionDiscoveryResult(item.competition, item, operation)
+                continue
+            competition_id = item.competition.competition_id
+            key = str(competition_id)
+            reused = bounded and key in reusable_keys
+            if reused:
+                # Load only the one catalog root about to be used.
+                value = wave_store.load(profile_payloads.fetches.offset(key))
+            else:
+                value = fetched.get(key)
+            if isinstance(value, FetchResult):
+                if reused:
+                    # _revalidate_included_profile skips only when the slot
+                    # holds this exact fetch object; install just this one.
+                    self._catalog_profile_fetches[competition_id] = value
+                if bounded:
+                    try:
+                        yield self.discover_competition(item, prefetched=value)
+                    finally:
+                        # Drop our slot plus any evidence the call inserted.
+                        self._catalog_profile_fetches.pop(competition_id, None)
+                else:
+                    yield self.discover_competition(item, prefetched=value)
+                continue
+            failed_fetch = self._failed_profile_fetch(
+                competition_id,
+                (
+                    value
+                    if isinstance(value, BaseException)
+                    else RuntimeError("profile fetch returned no result")
+                ),
+                utc_now(),
+            )
+            if bounded:
+                try:
+                    yield self.discover_competition(item, prefetched=failed_fetch)
+                finally:
+                    self._catalog_profile_fetches.pop(competition_id, None)
+            else:
+                yield self.discover_competition(item, prefetched=failed_fetch)
 
     def _seasons_datasets_will_be_written(
         self, competition_id: int, value: FetchResult
@@ -2023,48 +2247,6 @@ class FotMobIngestService:
             "competition_seasons", competition_id
         )
         return not (previous and previous.get("batch_id") == expected_batch_id)
-
-    def _discover_fetched_group(
-        self, classifications: Sequence[ScopeClassification], fetched: Mapping[str, FetchResult | Exception],
-    ) -> list[CompetitionDiscoveryResult]:
-        output: list[CompetitionDiscoveryResult] = []
-        for item in classifications:
-            if item.decision != ScopeDecision.INCLUDED:
-                operation = OperationResult(
-                    "competition_seasons",
-                    attempted=1,
-                    skipped=1,
-                    review_required=(
-                        1
-                        if item.decision == ScopeDecision.REVIEW_REQUIRED
-                        else 0
-                    ),
-                    metadata={
-                        "competition_id": item.competition.competition_id,
-                        "scope_decision": item.decision.value,
-                    },
-                )
-                output.append(
-                    CompetitionDiscoveryResult(item.competition, item, operation)
-                )
-                continue
-            value = fetched.get(str(item.competition.competition_id))
-            if isinstance(value, FetchResult):
-                output.append(self.discover_competition(item, prefetched=value))
-                continue
-            failed_fetch = self._failed_profile_fetch(
-                item.competition.competition_id,
-                (
-                    value
-                    if isinstance(value, BaseException)
-                    else RuntimeError("profile fetch returned no result")
-                ),
-                utc_now(),
-            )
-            output.append(
-                self.discover_competition(item, prefetched=failed_fetch)
-            )
-        return output
 
     def sync_season(
         self,
