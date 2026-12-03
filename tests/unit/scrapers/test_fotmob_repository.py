@@ -2398,6 +2398,157 @@ def test_entity_index_keeps_the_newest_target_key_of_one_entity():
     assert repository.latest_entity_success("player", "9")["batch_id"] == "fm1-new"
 
 
+class PreloadRowsTrino:
+    """Answers each preload query with its own row set, as Trino does."""
+
+    def __init__(self, manifest_rows, raw_rows, attempt_rows):
+        self.row_sets = (manifest_rows, raw_rows, attempt_rows)
+        self.queries = []
+
+    def table_exists(self, schema, table):
+        return True
+
+    def execute_query(self, sql):
+        compact = " ".join(sql.split())
+        self.queries.append(compact)
+        if "run_id, target_type, entity_id" in compact:
+            return self.row_sets[2]
+        if "parser_version IN (" in compact:
+            return self.row_sets[1]
+        return self.row_sets[0]
+
+
+class PreloadRowsWriter(RecordingWriter):
+    def __init__(self, manifest_rows, raw_rows, attempt_rows):
+        super().__init__()
+        self.trino = PreloadRowsTrino(manifest_rows, raw_rows, attempt_rows)
+
+    def _get_trino_manager(self):
+        return self.trino
+
+
+def _attempt_row(target_key, batch_id, run_id, target_type="player", entity_id="9", **options):
+    """The newest attempt of one entity in the shape Trino returns it."""
+    row = _manifest_row(target_key, batch_id, target_type, entity_id, **options)
+    return (*row[:12], run_id, target_type, entity_id)
+
+
+def test_preload_shares_one_view_between_the_four_indexes():
+    # Production kept three dicts per target, 5.5 KB: the manifest, raw and
+    # attempt indexes each copied the same manifest row (#2518).
+    player = _manifest_row("b" * 64, "fm1-b", "player", "9")
+    match = _manifest_row("https://example/match/1", "fm1-a")
+    writer = PreloadRowsWriter(
+        [player, match], [player], [_attempt_row("b" * 64, "fm1-b", "run-1")]
+    )
+    repository = FotMobRepository(writer=writer)
+
+    assert repository.preload_manifest_index() == 2
+
+    shared = repository._entity_index[("player", "9")]
+    assert repository._manifest_index["b" * 64] is shared
+    assert repository._raw_entity_index[("player", "9")] is shared
+    assert repository._attempt_entity_index[("player", "9")] is shared
+    assert shared["run_id"] == "run-1"
+    # Readers still get their own copies and the answers the rows give.
+    attempt = repository.latest_entity_attempt("player", 9)
+    assert attempt is not shared
+    assert (attempt["batch_id"], attempt["run_id"]) == ("fm1-b", "run-1")
+    assert repository.latest_entity_success("player", 9)["batch_id"] == "fm1-b"
+    assert repository.latest_entity_raw_target("player", 9)["batch_id"] == "fm1-b"
+    # A target without an entity belongs to the manifest index only.
+    assert ("match", "None") not in repository._raw_entity_index
+    assert ("match", "None") not in repository._attempt_entity_index
+
+
+def test_preload_keeps_a_private_view_for_a_row_that_differs():
+    # A failed attempt and a v1 row are not in the manifest index: each keeps
+    # a dict of its own, and nothing is written into the shared success.
+    success = _manifest_row("b" * 64, "fm1-ok", "player", "9")
+    legacy = _manifest_row(
+        "a" * 64, "fm1-old", "player", "7", parser_version=LEGACY_PARSER_VERSION
+    )
+    failed = _attempt_row(
+        "b" * 64, "fm1-fail", "run-2", status="retryable_failure", completed="2026-07-11 00:00:00"
+    )
+    writer = PreloadRowsWriter([success], [success, legacy], [failed])
+    repository = FotMobRepository(writer=writer)
+
+    repository.preload_manifest_index()
+
+    published = repository._entity_index[("player", "9")]
+    assert "run_id" not in published
+    assert repository._raw_entity_index[("player", "9")] is published
+    attempt = repository._attempt_entity_index[("player", "9")]
+    assert attempt is not published
+    assert (attempt["status"], attempt["batch_id"], attempt["run_id"]) == (
+        "retryable_failure", "fm1-fail", "run-2",
+    )
+    old = repository._raw_entity_index[("player", "7")]
+    assert old["parser_version"] == LEGACY_PARSER_VERSION
+    assert repository.latest_entity_attempt("player", 9)["status"] == "retryable_failure"
+    assert repository.latest_entity_success("player", 9)["batch_id"] == "fm1-ok"
+    assert (
+        repository.latest_entity_raw_target("player", 7)["parser_version"]
+        == LEGACY_PARSER_VERSION
+    )
+
+
+def test_a_flushed_commit_is_indexed_once():
+    # The commit path built a second dict for the raw index and a copy for
+    # every other index (#2518).
+    writer = PreloadWriter([])
+    repository = FotMobRepository(writer=writer, batch_size=50)
+    repository.preload_manifest_index()
+    commit = _commit(target_type="team", entity_id="8650")
+
+    repository.commit(commit)
+    repository.flush()
+
+    view = repository._manifest_index[commit.target_key]
+    assert repository._entity_index[("team", "8650")] is view
+    assert repository._raw_entity_index[("team", "8650")] is view
+    assert repository._attempt_entity_index[("team", "8650")] is view
+    assert repository.latest_entity_attempt("team", 8650)["batch_id"] == commit.batch_id
+
+
+def test_an_older_commit_does_not_replace_the_newer_indexed_row():
+    # Sharing dicts must not change the choice: the newer observation wins.
+    repository = FotMobRepository(writer=PreloadWriter([]))
+    repository.preload_manifest_index()
+    target_key = "c" * 64
+
+    def committed(batch_id, completed_at):
+        repository._index_committed(
+            {
+                "target_key": target_key,
+                "batch_id": batch_id,
+                "content_hash": "d" * 64,
+                "raw_uri": "file:///raw/x.gz",
+                "parser_version": PARSER_VERSION,
+                "status": "success",
+                "stale": False,
+                "fetched_at": completed_at,
+                "completed_at": completed_at,
+                "actual_counts_json": "{}",
+                "capabilities_json": "{}",
+                "target_type": "match",
+                "entity_id": "42",
+                "run_id": "run-1",
+            }
+        )
+
+    committed("fm-new", "2026-07-20 00:00:00")
+    committed("fm-old", "2026-07-01 00:00:00")
+
+    view = repository._manifest_index[target_key]
+    assert view["batch_id"] == "fm-new"
+    assert repository._entity_index[("match", "42")] is view
+    assert repository._raw_entity_index[("match", "42")] is view
+    # The attempt journal is ordered by completion time alone.
+    assert repository._attempt_entity_index[("match", "42")]["batch_id"] == "fm-new"
+
+
 def test_field_inventory_rows_are_deduplicated_across_a_buffered_batch():
     # Inventory rows carry no target identity: every match of a season emits the
     # same (target_type, competition, season, path, disposition) rows. Writing
