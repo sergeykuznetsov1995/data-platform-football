@@ -240,6 +240,35 @@ def test_runner_reports_a_spool_failure_without_a_source_observation(monkeypatch
     assert salvaged == [True]
 
 
+class _CloseFails:
+    """File stand-in whose close fails like a full disk flushing dirty bytes."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def close(self):
+        raise OSError("No space left on device")
+
+
+def test_close_failure_neither_replaces_an_unwinding_error_nor_fails_a_finished_run(
+    monkeypatch,
+):
+    # The buffered writer reports a full disk only when it is closed.
+    with WaveStore() as store:
+        store.dump("payload")
+        monkeypatch.setattr(store, "_file", _CloseFails(store._file))
+        with pytest.raises(WaveStoreError, match="synthetic"):
+            raise WaveStoreError("synthetic spool failure")
+    assert store._file is None
+
+    # The same during the explicit close of a finished run.
+    store = WaveStore()
+    store.dump("payload")
+    monkeypatch.setattr(store, "_file", _CloseFails(store._file))
+    store.close()
+    assert store._file is None
+
+
 def test_wave_map_link_aliases_stored_bytes_without_appending() -> None:
     with WaveStore() as store:
         fetches = WaveMap(store)

@@ -82,10 +82,18 @@ class WaveStore:
             raise WaveStoreError(f"wave spool read failed at {offset}: {exc!r}") from exc
 
     def close(self) -> None:
-        """Close the backing file if it was ever opened (idempotent)."""
+        """Close the backing file if it was ever opened (idempotent).
+
+        A failure to flush or close the anonymous file is not reported.  The
+        spool is discarded anyway, so the failure must neither replace an
+        exception that is already unwinding nor fail a run that has finished.
+        """
         file, self._file = self._file, None
         if file is not None:
-            file.close()
+            try:
+                file.close()
+            except OSError:
+                pass
 
     def __enter__(self) -> "WaveStore":
         return self
