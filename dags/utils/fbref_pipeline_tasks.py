@@ -1981,15 +1981,11 @@ def run_recovery_wave(
     shard_size=DEFAULT_SHARD_SIZE,
     reservation_mb=DEFAULT_REQUEST_RESERVATION_BYTES // MIB,
     deadline_seconds: float = RECOVERY_WAVE_DEADLINE_SECONDS,
-    include_version_lag: bool = True,
 ) -> dict:
     """Parse reusable successful raw before any live transport is opened."""
 
     if deadline_seconds <= 0:
         raise ValueError("recovery deadline must be positive")
-    include_lag = _boolean_parameter(
-        include_version_lag, name="include_version_lag"
-    )
     settings = _settings(
         run_type=run_type,
         request_limit=request_limit,
@@ -2027,7 +2023,6 @@ def run_recovery_wave(
             # Inside the batch too: one batch of 25 heavy pages ran 88 min
             # past a 30-min budget (#2071).
             deadline=started + deadline_seconds,
-            **({} if include_lag else {"include_version_lag": False}),
         ).as_dict()
         cohort_size = int(result.get("cohort_size") or 0)
         if cohort_size == 0:

@@ -4303,6 +4303,7 @@ def test_history_scoped_recovery_still_admits_lane_unprocessed_raw_sla_debt():
             page_kinds=["season", "squad"],
             limit=4,
             history_run_id=history_run_id,
+            include_version_lag=True,
         )
         == []
     )
@@ -4315,7 +4316,7 @@ def test_history_scoped_recovery_still_admits_lane_unprocessed_raw_sla_debt():
     assert 'AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (' in source
 
 
-def test_list_unprocessed_fetches_can_exclude_parser_version_lag_for_history_slices():
+def test_list_unprocessed_fetches_defaults_to_sla_debt_only_for_history_slices():
     captured = {}
 
     def handler(sql, params):
@@ -4334,7 +4335,6 @@ def test_list_unprocessed_fetches_can_exclude_parser_version_lag_for_history_sli
             page_kinds=["season", "squad"],
             limit=4,
             history_run_id=history_run_id,
-            include_version_lag=False,
         )
         == []
     )

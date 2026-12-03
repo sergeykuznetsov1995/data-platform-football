@@ -9973,7 +9973,7 @@ class ControlStore:
         page_kinds: Optional[Sequence[str]] = None,
         limit: int = 25,
         history_run_id: Optional[str] = None,
-        include_version_lag: bool = True,
+        include_version_lag: Optional[bool] = None,
     ) -> list[dict]:
         """Return one lane's raw missing the exact successful parse.
 
@@ -10012,11 +10012,18 @@ class ControlStore:
             if page_kinds is None
             else sorted({_text(kind, "page_kind") for kind in page_kinds})
         )
-        if not isinstance(include_version_lag, bool):
+        if include_version_lag is not None and not isinstance(
+            include_version_lag, bool
+        ):
             raise ValueError("include_version_lag must be a boolean")
+        effective_include_lag = (
+            history_run_id is None
+            if include_version_lag is None
+            else include_version_lag
+        )
         if kinds == []:
             return []
-        if include_version_lag:
+        if effective_include_lag:
             history_scope_sql = (
                 """AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (
                     SELECT 1 FROM fbref_control.crawl_run campaign_run

@@ -7967,7 +7967,6 @@ class FBrefPipeline:
         _recover_cross_run: bool = False,
         _reparse_lag: bool = False,
         _deadline: Optional[float] = None,
-        _include_version_lag: bool = True,
     ) -> WaveResult:
         """Parse raw under a database-held publication-generation fence."""
 
@@ -7982,7 +7981,6 @@ class FBrefPipeline:
                 _recover_cross_run=_recover_cross_run,
                 _reparse_lag=_reparse_lag,
                 _deadline=_deadline,
-                _include_version_lag=_include_version_lag,
             )
 
     def _parse_wave_under_publication_guard(
@@ -7996,7 +7994,6 @@ class FBrefPipeline:
         _recover_cross_run: bool = False,
         _reparse_lag: bool = False,
         _deadline: Optional[float] = None,
-        _include_version_lag: bool = True,
     ) -> WaveResult:
         """Parse and persist a bounded handoff using raw storage only."""
 
@@ -8053,7 +8050,6 @@ class FBrefPipeline:
                 limit=settings.shard_size,
                 **({"history_run_id": run_id} if (self.control.get_run(run_id) or {}).get(
                     "metadata", {}).get("history_campaign") else {}),
-                **({} if _include_version_lag else {"include_version_lag": False}),
             )
         elif _reparse_lag:
             fetches = self.control.list_version_lagging_fetches(
@@ -8340,7 +8336,6 @@ class FBrefPipeline:
         page_kinds: Sequence[str],
         settings: PipelineSettings,
         deadline: Optional[float] = None,
-        include_version_lag: bool = True,
     ) -> WaveResult:
         """Drain committed raw left unprocessed by this lane's source runs.
 
@@ -8357,7 +8352,6 @@ class FBrefPipeline:
             settings=settings,
             _recover_cross_run=True,
             _deadline=deadline,
-            _include_version_lag=include_version_lag,
         )
 
     def reparse_version_lag_wave(

@@ -1908,30 +1908,6 @@ def test_recovery_drain_rejects_non_positive_budget(monkeypatch):
 
 
 @pytest.mark.unit
-def test_recovery_drain_forwards_include_version_lag_false(monkeypatch):
-    empty = MagicMock()
-    empty.as_dict.return_value = {"cohort_size": 0}
-    pipeline = MagicMock()
-    pipeline.recover_unprocessed_wave.return_value = empty
-    monkeypatch.setattr(
-        fbref_pipeline_tasks, "_pipeline", MagicMock(return_value=pipeline)
-    )
-
-    recovered = fbref_pipeline_tasks.run_recovery_wave(
-        airflow_run_id="scheduled__2026-12-03T04:30:00+00:00",
-        dag_id="dag_fbref_history_controller",
-        page_kinds=["season", "squad"],
-        run_type="backfill",
-        shard_size=4,
-        deadline_seconds=600,
-        include_version_lag=False,
-    )
-
-    assert recovered["cohort_size"] == 0
-    assert pipeline.recover_unprocessed_wave.call_args.kwargs["include_version_lag"] is False
-
-
-@pytest.mark.unit
 def test_current_scope_freshness_accepts_complete_per_kind_evidence(monkeypatch):
     control = MagicMock()
     control.get_run_summary.return_value = _freshness_summary()

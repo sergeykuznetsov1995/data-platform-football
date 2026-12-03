@@ -276,7 +276,6 @@ with DAG(
             "shard_size": HISTORY_RECOVERY_SHARD_SIZE,
             "reservation_mb": DEFAULT_REQUEST_RESERVATION_BYTES // MIB,
             "deadline_seconds": HISTORY_RECOVERY_DEADLINE_SECONDS,
-            "include_version_lag": False,
         },
         trigger_rule="all_success",
     )
