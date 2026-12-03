@@ -111,11 +111,14 @@ def test_report_agrees_with_scheduled_metric_at_seven_days():
 def test_report_excludes_confirmed_knockout_cups_from_stale_list():
     census = [
         ("SS-217", "2627", None),
+        ("SS-282", "2627", None),
         ("SS-303", "2627", None),
         ("SS-328", "2627", None),
         ("SS-399", "2627", None),
         ("SS-76", "2627", None),
+        ("SS-1024", "2026", None),
         ("SS-2058", "2627", None),
+        ("SS-32793", "2026", None),
         ("SS-52", "2627", NOW),
     ]
     names = {league: league for league, _, _ in census}
@@ -130,10 +133,10 @@ def test_report_excludes_confirmed_knockout_cups_from_stale_list():
         csv_rows, as_of=NOW, names=names, schedule=1, standings=2
     )
     assert expected["core_ongoing"] == 1
-    assert expected["standings_not_applicable"] == 6
+    assert expected["standings_not_applicable"] == 9
     assert "Свежие таблицы за последние 7 дней — 1 из 1." in text
     assert "Цель 95% достигнута." in text
-    assert "Кубковых сезонов без турнирной таблицы в этом окне — 6." in text
+    assert "Кубковых сезонов без турнирной таблицы в этом окне — 9." in text
     assert "Какие таблицы ждут обновления" not in text
 
 

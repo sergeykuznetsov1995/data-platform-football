@@ -47,14 +47,17 @@ STANDINGS_NOT_APPLICABLE = frozenset({
     ("SS-76", "2627"),      # Oddset Pokalen
     ("SS-217", "2627"),     # DFB Pokal
     ("SS-281", "2627"),     # Puchar Polski
+    ("SS-282", "2627"),     # MOL Cup
     ("SS-303", "2627"),     # Slovnaft Cup
     ("SS-328", "2627"),     # Coppa Italia
     ("SS-399", "2627"),     # Schweizer Cup
     ("SS-737", "2627"),     # Coppa Titano
+    ("SS-1024", "2026"),    # Copa Argentina
     ("SS-2058", "2627"),    # King's Cup
     ("SS-13614", "2026"),   # Copa Paraguay
     ("SS-14710", "2026"),   # Kuwait Emir Cup
     ("SS-27238", "2026"),   # Uzbekistan Cup
+    ("SS-32793", "2026"),   # Turkmenistan Cup
     ("SS-36042", "2026"),   # Coupe du Cameroun
 })
 

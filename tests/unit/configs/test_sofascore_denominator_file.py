@@ -86,6 +86,9 @@ def test_esoccer_is_outside_the_queues_and_students_are_student():
     compssa = load_denominator(DEFAULT_DENOMINATOR_PATH).rows[35273]
     assert compssa.tournament_class == "student"
     assert compssa.queue_priority == 0
+    wasimi = load_denominator(DEFAULT_DENOMINATOR_PATH).rows[28125]
+    assert wasimi.tournament_class == "youth"
+    assert wasimi.queue_priority == 9
 
 
 @pytest.mark.unit
