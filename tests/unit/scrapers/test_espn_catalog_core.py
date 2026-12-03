@@ -34,9 +34,11 @@ def test_diff_against_the_file_has_nothing_new_and_gone_is_live_zero():
     diff = diff_catalog(denominator, parse_core_league_refs(_load("leagues_core.json")))
 
     assert diff.new == frozenset()
+    # leagues_core.json is the frozen 24.09 snapshot (219 leagues); ind.2 returned
+    # to the live core list on 03.12 (#2522) and was restored to live=1.
     assert diff.gone == frozenset(
         slug for slug, row in denominator.rows.items() if not row.live
-    )
+    ) | {"ind.2"}
     assert diff.gone == {"bangabandhu.cup", "caf.championship_qual", "ind.2", "sui.1"}
 
 

@@ -274,3 +274,46 @@ def test_known_editions_must_not_repeat_a_year() -> None:
 def test_season_type_ids_are_positive() -> None:
     with pytest.raises(ValueError):
         SeasonType(0)
+
+
+@pytest.mark.unit
+def test_plan_editions_widens_cached_dates_monotonically() -> None:
+    """#2522: cached open editions widen when ESPN moves startDate earlier, never shrink."""
+    cached = EditionState(
+        "nor.1.promotion.relegation",
+        2026,
+        "2026 Playoff",
+        date(2026, 12, 1),
+        date(2026, 12, 31),
+    )
+    earlier = parse_league_current_season(
+        {
+            "season": {
+                "year": 2026,
+                "displayName": "2026 Playoff",
+                "startDate": "2026-11-20T05:00Z",
+                "endDate": "2027-01-01T04:59Z",
+                "type": {"id": "2", "name": "Second Round"},
+            }
+        }
+    )
+
+    widened = plan_editions(
+        earlier, [cached], {}, competition_slug="nor.1.promotion.relegation"
+    ).keep[0]
+    assert (widened.start, widened.end) == (date(2026, 11, 20), date(2026, 12, 31))
+
+    narrower = parse_league_current_season(
+        {
+            "season": {
+                "year": 2026,
+                "displayName": "2026 Playoff",
+                "startDate": "2026-12-05T05:00Z",
+                "endDate": "2026-12-20T04:59Z",
+            }
+        }
+    )
+    kept = plan_editions(
+        narrower, [widened], {}, competition_slug="nor.1.promotion.relegation"
+    ).keep[0]
+    assert (kept.start, kept.end) == (date(2026, 11, 20), date(2026, 12, 31))

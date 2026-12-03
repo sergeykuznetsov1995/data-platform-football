@@ -223,3 +223,30 @@ def test_event_status_name_is_read_and_known() -> None:
 def test_espn_error_bodies_fail_with_their_code(name, parser, code) -> None:
     with pytest.raises(EspnParseError, match=f"ESPN error {code}"):
         parser(_json(name))
+
+
+@pytest.mark.unit
+def test_core_season_widens_bounds_to_cover_current_stage() -> None:
+    """#2522: ind.2 2026 reports season start 2026-12-31 while Regular Season starts 2026-10-18."""
+    detail = {
+        "season": {
+            "year": 2026,
+            "displayName": "2026-27 Indian Football League",
+            "startDate": "2026-12-31T05:00Z",
+            "endDate": "2027-06-01T03:59Z",
+            "type": {
+                "id": "1",
+                "type": 1,
+                "name": "Regular Season",
+                "slug": "regular-season",
+                "startDate": "2026-10-18T04:00Z",
+                "endDate": "2027-06-05T03:59Z",
+            },
+        }
+    }
+
+    season = parse_league_current_season(detail)
+
+    assert season.year == 2026
+    assert season.start == date(2026, 10, 18)
+    assert season.end == date(2027, 6, 4)

@@ -145,7 +145,7 @@ gre.1	3955	Greek Super League	MALE	senior_official	rule:default	1	0	1	2026
 gua.1	3928	Guatemalan Liga Nacional	MALE	senior_official	rule:default	1	0	1	2026				
 hon.1	3929	Honduran Liga Nacional	MALE	senior_official	rule:default	1	0	1	2026				
 ind.1	8316	Indian Super League	MALE	senior_official	rule:default	1	0	1	2025				
-ind.2	18505	Indian I-League	MALE	senior_official	rule:default	1	0	0	2025				исчез из core leagues?limit=500 к 24.09
+ind.2	18505	Indian I-League	MALE	senior_official	rule:default	1	0	1	2025				вернулся в core leagues?limit=500 к 03.12 (#2522)
 ita.1	730	Italian Serie A	MALE	senior_official	rule:default	1	0	1	2026				
 ita.2	3931	Italian Serie B	MALE	senior_official	rule:default	1	0	1	2026				
 ita.coppa_italia	3956	Coppa Italia	MALE	senior_official	rule:default	1	0	1	2026				
