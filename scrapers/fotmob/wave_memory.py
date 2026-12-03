@@ -18,6 +18,22 @@ from dataclasses import replace
 from typing import Any, BinaryIO, Optional
 
 
+class WaveStoreError(BaseException):
+    """A local failure of the wave spool: temp file I/O or a pickled payload.
+
+    Derived from :class:`BaseException` like ``FotMobTerminated``: a local
+    storage failure is never a source observation, so it must escape the
+    ordinary per-target failure handlers instead of being committed to the
+    manifest as a FotMob failure.  The original error is kept as ``__cause__``.
+    """
+
+
+# Unpickling reports a truncated or foreign payload as EOFError, an AttributeError
+# or an ImportError; a value that cannot be pickled raises TypeError or ValueError.
+_SPOOL_ERRORS = (OSError, EOFError, pickle.PickleError, AttributeError, ImportError,
+                  TypeError, ValueError, IndexError)
+
+
 class WaveStore:
     """Context-managed append/read spool of pickled values in one temp file.
 
@@ -26,10 +42,11 @@ class WaveStore:
     the file first, so reads (via :meth:`load`) and further appends may be
     freely interleaved without invalidating previously returned offsets.
 
-    Local I/O errors are not swallowed; they propagate to the caller.  The
-    store is closed explicitly on context-manager exit, including when the
-    block raises.  The store is single-threaded: only the coordinator reads
-    and writes it, never the worker pool.
+    Local spool failures are not swallowed: they propagate to the caller as
+    :class:`WaveStoreError`.  The store is closed explicitly on
+    context-manager exit, including when the block raises.  The store is
+    single-threaded: only the coordinator reads and writes it, never the
+    worker pool.
     """
 
     def __init__(self) -> None:
@@ -37,23 +54,32 @@ class WaveStore:
 
     def _open(self) -> BinaryIO:
         if self._file is None:
-            self._file = tempfile.TemporaryFile("w+b")
+            try:
+                self._file = tempfile.TemporaryFile("w+b")
+            except _SPOOL_ERRORS as exc:
+                raise WaveStoreError(f"wave spool cannot be opened: {exc!r}") from exc
         return self._file
 
     def dump(self, value: Any) -> int:
         """Pickle *value* at the end of the spool and return its offset."""
         file = self._open()
-        file.seek(0, os.SEEK_END)
-        offset = file.tell()
-        pickle.dump(value, file, protocol=pickle.HIGHEST_PROTOCOL)
+        try:
+            file.seek(0, os.SEEK_END)
+            offset = file.tell()
+            pickle.dump(value, file, protocol=pickle.HIGHEST_PROTOCOL)
+        except _SPOOL_ERRORS as exc:
+            raise WaveStoreError(f"wave spool write failed: {exc!r}") from exc
         return offset
 
     def load(self, offset: int) -> Any:
         """Return the exact value previously stored at *offset*."""
         if self._file is None:
             raise ValueError("WaveStore is empty; nothing has been dumped yet")
-        self._file.seek(offset)
-        return pickle.load(self._file)
+        try:
+            self._file.seek(offset)
+            return pickle.load(self._file)
+        except _SPOOL_ERRORS as exc:
+            raise WaveStoreError(f"wave spool read failed at {offset}: {exc!r}") from exc
 
     def close(self) -> None:
         """Close the backing file if it was ever opened (idempotent)."""

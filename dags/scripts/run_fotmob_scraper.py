@@ -28,7 +28,12 @@ from typing import Any, Iterable, Iterator, Mapping
 
 from scrapers.fotmob.match_refresh import MATCH_SETTLE_MARGIN, match_refresh, match_time, source_observed_at
 from scrapers.fotmob.domain import ScopeRef, SeasonBundle
-from scrapers.fotmob.wave_memory import WaveMap, WaveStore, compact_late_bundle
+from scrapers.fotmob.wave_memory import (
+    WaveMap,
+    WaveStore,
+    WaveStoreError,
+    compact_late_bundle,
+)
 from scrapers.fotmob.interruption import FotMobTerminated
 from scrapers.fotmob.shared_rate_limiter import (
     FOTMOB_SHARED_RPM as FOTMOB_SHARED_RPM_CEILING,
@@ -1790,14 +1795,16 @@ def _run_native_wave(
             bundle = SeasonBundle(
                 ScopeRef(*identity), details={}, capabilities={}, matches=tuple(rows),
             )
-            match_bundles[identity] = bundle
+            if bounded_wave:
+                # Bound historical early match data: the same compact projection
+                # the late pass needs, spilled once.
+                match_bundles[identity] = compact_late_bundle(bundle)
+            else:
+                match_bundles[identity] = bundle
             # Finish raw-first publication before any discovery, deadline or
             # season-budget gate can hide it. This pass cannot schedule HTTP.
             if any(service._recover_match_fetch(match) is not None for match in rows):
                 operations.append(service.sync_match_payloads(bundle, phase="recovery"))
-            if bounded_wave:
-                # Bound historical early match data after recovery.
-                match_bundles[identity] = compact_late_bundle(bundle)
 
     if "matches" in entities and args.mode not in {"replay", "discover"}:
         _recover_stored_match_bundles()
@@ -4004,6 +4011,12 @@ def _run_native_unfenced(args) -> tuple[int, dict[str, Any]]:
         # ожидание замка. Класс отказа обязан доехать до верхнеуровневых
         # `errors[]` — по нему драйвер кампании отличает уступку от неудачи.
         logger.error("FotMob bronze writer lock unavailable: %s", exc)
+        return 1, _failure_payload(args, exc)
+    except WaveStoreError as exc:
+        # A local spool failure is not a FotMob observation: it escaped every
+        # per-target handler, so only salvage what was really collected.
+        logger.error("FotMob wave spool failure: %s", exc)
+        _salvage_flush()
         return 1, _failure_payload(args, exc)
     except (ValueError, RuntimeError) as exc:
         logger.error("FotMob runner configuration/runtime failure: %s", exc)

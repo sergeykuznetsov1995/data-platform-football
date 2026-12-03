@@ -19,6 +19,7 @@ from scrapers.fotmob.wave_memory import (
     WaveMap,
     WaveProfiles,
     WaveStore,
+    WaveStoreError,
     compact_late_bundle,
 )
 
@@ -138,17 +139,19 @@ def test_store_closes_file_when_block_raises() -> None:
     assert opened.closed
 
 
-def test_write_failures_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Open failure (e.g. local tempdir problem) propagates untouched.
+def test_spool_failures_propagate_as_wave_store_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Open failure (e.g. a full tempdir): the original error is kept as the cause.
     def _broken_open(*args: Any, **kwargs: Any) -> Any:
         raise OSError("no temp space")
 
     monkeypatch.setattr(tempfile, "TemporaryFile", _broken_open)
     with WaveStore() as store:
-        with pytest.raises(OSError, match="no temp space"):
+        with pytest.raises(WaveStoreError, match="cannot be opened") as excinfo:
             store.dump("x")
+    assert isinstance(excinfo.value.__cause__, OSError)
     monkeypatch.undo()
-    # A failure while writing the pickled bytes propagates untouched.
+
+    # A failure while writing the pickled bytes.
     failure = OSError("spool write failed")
 
     def _broken_dump(*args: Any, **kwargs: Any) -> Any:
@@ -156,9 +159,85 @@ def test_write_failures_propagate(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(pickle, "dump", _broken_dump)
     with WaveStore() as store:
-        with pytest.raises(OSError) as excinfo:
+        with pytest.raises(WaveStoreError, match="write failed") as excinfo:
             store.dump("x")
-        assert excinfo.value is failure  # exact original failure
+        assert excinfo.value.__cause__ is failure
+    monkeypatch.undo()
+
+    # A truncated or foreign payload is reported on load, never returned as data.
+    with WaveStore() as store:
+        offset = store.dump("payload")
+        assert store.load(offset) == "payload"
+        with pytest.raises(WaveStoreError, match="read failed"):
+            store.load(1)
+
+    # Being a BaseException, it escapes the ordinary per-target failure handlers.
+    with pytest.raises(WaveStoreError):
+        try:
+            with WaveStore() as store:
+                store.dump("payload")
+                store.load(1)
+        except Exception:  # noqa: BLE001 - the point of the assertion
+            pytest.fail("an ordinary handler swallowed the spool failure")
+
+
+def test_catalog_spool_failure_is_not_committed_as_a_source_failure(monkeypatch):
+    """A local spool failure inside discover_catalog escapes; nothing is committed."""
+    competition_ids = [11, 22, 33]
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [
+                {"leagues": [{"id": cid, "name": f"League {cid}"} for cid in competition_ids]}
+            ]
+        }
+    }
+    for cid in competition_ids:
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = (
+            _competition_payload(cid, f"League {cid}")
+        )
+    service, _, repository = _service(responses)
+    original_dump = WaveStore.dump
+
+    def failing_dump(self, value):
+        if isinstance(value, object) and type(value).__name__ == "FetchResult":
+            raise WaveStoreError("synthetic spool write failure")
+        return original_dump(self, value)
+
+    monkeypatch.setattr(WaveStore, "dump", failing_dump)
+    with WaveStore() as wave_store:
+        with pytest.raises(WaveStoreError, match="synthetic spool write failure"):
+            service.discover_catalog(wave_store=wave_store)
+        assert wave_store._file is None or wave_store._file.closed is False
+
+    source_failures = [
+        (commit.target_type, commit.status)
+        for commit in repository.commits
+        if commit.target_type in {"all_leagues", "competition_profile"}
+        and commit.status != "success"
+    ]
+    assert source_failures == []
+
+
+def test_runner_reports_a_spool_failure_without_a_source_observation(monkeypatch):
+    """The runner's top level turns a spool failure into a red run and salvages."""
+    from dags.scripts import run_fotmob_scraper as runner
+
+    salvaged = []
+    monkeypatch.setattr(runner, "_salvage_flush", lambda: salvaged.append(True))
+
+    def interrupted(*args, **kwargs):
+        raise WaveStoreError("synthetic spool write failure")
+
+    monkeypatch.setattr(runner, "_run_native", interrupted)
+    args = runner._argument_parser().parse_args([
+        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--entities", "season,matches", "--run-id", "spool-failure",
+    ])
+    rc, report = runner._run_native_unfenced(args)
+    assert rc == 1
+    assert any("WaveStoreError" in error and "synthetic spool write failure" in error
+               for error in report["errors"]), report["errors"]
+    assert salvaged == [True]
 
 
 def test_wave_map_link_aliases_stored_bytes_without_appending() -> None:
@@ -699,3 +778,40 @@ def test_bounded_refresh_wave_holds_no_roots_or_season_packages_at_first_late():
     assert len(transport.root_refs) == len(competition_ids)
     assert len(late_phases) == len(competition_ids)
     assert first_late == {"roots": 0, "season_packages": 0}
+
+
+def test_bounded_recovery_spills_each_stored_scope_once(monkeypatch):
+    """Recovery stores one compact bundle per stored scope, not a duplicate pair."""
+    from dags.scripts import run_fotmob_scraper as runner
+    from tests.unit.scrapers.test_run_fotmob_scraper import _run_native_admitted
+
+    class CatalogReached(Exception):
+        pass
+
+    service, _, repository = _service({})
+    rows = [
+        {"competition_id": cid, "source_season_key": "2025/2026", "match_id": 100 + cid}
+        for cid in (11, 22)
+    ]
+    monkeypatch.setattr(repository, "stored_match_rows", lambda *a, **k: [dict(r) for r in rows])
+    spilled: list = []
+    original_dump = WaveStore.dump
+
+    def counting_dump(self, value):
+        if isinstance(value, SeasonBundle):
+            spilled.append(tuple(value.scope.identity[:2]))
+        return original_dump(self, value)
+
+    monkeypatch.setattr(WaveStore, "dump", counting_dump)
+
+    def stop_before_catalog(*, wave_store):
+        raise CatalogReached()
+
+    monkeypatch.setattr(service, "discover_catalog", stop_before_catalog)
+    args = runner._argument_parser().parse_args([
+        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--entities", "season,matches", "--run-id", "single-spill",
+    ])
+    with pytest.raises(CatalogReached):
+        _run_native_admitted(runner, args, service=service)
+    assert sorted(spilled) == [(11, "2025/2026"), (22, "2025/2026")]
