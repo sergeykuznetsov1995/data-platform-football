@@ -9973,6 +9973,7 @@ class ControlStore:
         page_kinds: Optional[Sequence[str]] = None,
         limit: int = 25,
         history_run_id: Optional[str] = None,
+        include_version_lag: Optional[bool] = None,
     ) -> list[dict]:
         """Return one lane's raw missing the exact successful parse.
 
@@ -10011,8 +10012,50 @@ class ControlStore:
             if page_kinds is None
             else sorted({_text(kind, "page_kind") for kind in page_kinds})
         )
+        if include_version_lag is not None and not isinstance(
+            include_version_lag, bool
+        ):
+            raise ValueError("include_version_lag must be a boolean")
+        effective_include_lag = (
+            history_run_id is None
+            if include_version_lag is None
+            else include_version_lag
+        )
         if kinds == []:
             return []
+        if effective_include_lag:
+            history_scope_sql = (
+                """AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (
+                    SELECT 1 FROM fbref_control.crawl_run campaign_run
+                    CROSS JOIN LATERAL jsonb_array_elements(campaign_run.metadata->'history_seasons') selected
+                    WHERE campaign_run.run_id=%s AND (
+                      (frontier.source_ids->>'competition_id'=selected->>'competition_id'
+                       AND COALESCE((SELECT alias.season_id FROM fbref_control.season_alias alias
+                         WHERE alias.source=frontier.source
+                           AND alias.competition_id=frontier.source_ids->>'competition_id'
+                           AND alias.alias=frontier.source_ids->>'season_id'),
+                         frontier.source_ids->>'season_id')=selected->>'season_id')
+                      OR EXISTS (SELECT 1 FROM fbref_control.frontier_provenance edge
+                        WHERE edge.child_target_id=frontier.target_id
+                          AND edge.carried_competition_id=selected->>'competition_id'
+                          AND COALESCE((SELECT alias.season_id FROM fbref_control.season_alias alias
+                            WHERE alias.source=frontier.source
+                              AND alias.competition_id=edge.carried_competition_id
+                              AND alias.alias=edge.carried_season_id),
+                            edge.carried_season_id)=selected->>'season_id')
+                    )
+                  ))"""
+            )
+            history_scope_params: tuple = (history_run_id, history_run_id)
+            order_by_lag_sql = _PARSER_VERSION_LAG_SQL + ",\n                    "
+        else:
+            # SLA-debt-only mode for bounded history slices: drain only
+            # genuinely unparsed raw (NOT _PARSER_VERSION_LAG_SQL) and skip
+            # the campaign-season subquery so version-lag re-parsing stays in
+            # dag_reparse_fbref instead of crowding the 60-minute slice.
+            history_scope_sql = "AND NOT " + _PARSER_VERSION_LAG_SQL
+            history_scope_params = ()
+            order_by_lag_sql = ""
         with self._transaction() as cursor:
             cursor.execute(
                 """
@@ -10037,33 +10080,7 @@ class ControlStore:
                   AND attempt.content_hash IS NOT NULL
                   AND """ + _LATEST_RAW_ATTEMPT_SQL + """
                   AND (%s::text[] IS NULL OR frontier.page_kind = ANY(%s))
-                  -- When history_run_id pins a campaign slice to selected
-                  -- history_seasons, keep parser-version-lag recovery scoped
-                  -- to those seasons, but always admit genuinely unparsed lane
-                  -- raw (NOT _PARSER_VERSION_LAG_SQL): get_run_summary gates
-                  -- lane_unprocessed_raw_sla_overdue_count across the whole
-                  -- lane, so hiding other seasons' never-parsed raw deadlocks
-                  -- validate_run while recovery re-parses version lag.
-                  AND (%s::uuid IS NULL OR NOT """ + _PARSER_VERSION_LAG_SQL + """ OR EXISTS (
-                    SELECT 1 FROM fbref_control.crawl_run campaign_run
-                    CROSS JOIN LATERAL jsonb_array_elements(campaign_run.metadata->'history_seasons') selected
-                    WHERE campaign_run.run_id=%s AND (
-                      (frontier.source_ids->>'competition_id'=selected->>'competition_id'
-                       AND COALESCE((SELECT alias.season_id FROM fbref_control.season_alias alias
-                         WHERE alias.source=frontier.source
-                           AND alias.competition_id=frontier.source_ids->>'competition_id'
-                           AND alias.alias=frontier.source_ids->>'season_id'),
-                         frontier.source_ids->>'season_id')=selected->>'season_id')
-                      OR EXISTS (SELECT 1 FROM fbref_control.frontier_provenance edge
-                        WHERE edge.child_target_id=frontier.target_id
-                          AND edge.carried_competition_id=selected->>'competition_id'
-                          AND COALESCE((SELECT alias.season_id FROM fbref_control.season_alias alias
-                            WHERE alias.source=frontier.source
-                              AND alias.competition_id=edge.carried_competition_id
-                              AND alias.alias=edge.carried_season_id),
-                            edge.carried_season_id)=selected->>'season_id')
-                    )
-                  ))
+                  """ + history_scope_sql + """
                   AND NOT EXISTS (
                     SELECT 1
                     FROM fbref_control.observation_processing AS observed
@@ -10117,8 +10134,7 @@ class ControlStore:
                     )
                   )
                   AND NOT """ + _OWNED_MATCH_SHELL_SQL + """
-                ORDER BY """ + _PARSER_VERSION_LAG_SQL + """,
-                    COALESCE(
+                ORDER BY """ + order_by_lag_sql + """COALESCE(
                     attempt.finished_at, attempt.started_at
                 ), attempt.attempt_id
                 LIMIT %s
@@ -10128,8 +10144,7 @@ class ControlStore:
                     lane_run_type,
                     kinds,
                     kinds,
-                    history_run_id,
-                    history_run_id,
+                    *history_scope_params,
                     parser,
                     typed_parser,
                     stateful_parser,

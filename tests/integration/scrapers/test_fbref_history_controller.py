@@ -854,7 +854,9 @@ def test_history_scoped_recovery_admits_unparsed_lane_debt_but_scopes_version_la
     assert selected[0]["competition_id"] == "1000"
     assert selected[0]["season_id"] == "2026-2027"
 
-    rows = db.list_unprocessed_fetches(
+    # By default, history_run_id drains only genuinely unparsed SLA debt so
+    # 60-minute history slices leave parser-version lag to dag_reparse_fbref.
+    sla_only = db.list_unprocessed_fetches(
         run_type="backfill",
         parser_version=PAGE_DOCUMENT_VERSION,
         typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
@@ -863,8 +865,19 @@ def test_history_scoped_recovery_admits_unparsed_lane_debt_but_scopes_version_la
         limit=10,
         history_run_id=next_run,
     )
-    # Never-parsed backfill raw from another season is admitted first so
-    # recover_raw_before_fetch can clear lane_unprocessed_raw_sla_overdue_count,
-    # while parser-version lag stays scoped to the selected season.
-    assert [row["target_id"] for row in rows] == [other_unparsed, selected_lag]
-    assert other_lag not in [row["target_id"] for row in rows]
+    assert [row["target_id"] for row in sla_only] == [other_unparsed]
+
+    # Explicit include_version_lag=True still admits never-parsed lane debt
+    # first and keeps version-lag recovery scoped to the selected season.
+    with_lag = db.list_unprocessed_fetches(
+        run_type="backfill",
+        parser_version=PAGE_DOCUMENT_VERSION,
+        typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
+        stateful_parser_version=DISCOVERY_PARSER_VERSION,
+        page_kinds=["season", "squad"],
+        limit=10,
+        history_run_id=next_run,
+        include_version_lag=True,
+    )
+    assert [row["target_id"] for row in with_lag] == [other_unparsed, selected_lag]
+    assert other_lag not in [row["target_id"] for row in with_lag]
