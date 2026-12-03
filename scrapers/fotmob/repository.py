@@ -625,6 +625,41 @@ def _newer_raw_entity_view(
     return dict(current)
 
 
+def _indexed_view(
+    index: Mapping[Any, dict[str, Any]], key: Any, row: Sequence[Any], columns: Sequence[str]
+) -> Optional[dict[str, Any]]:
+    """The dict stored for ``key`` when it describes exactly ``row``, else ``None``.
+
+    The manifest indexes read the same rows in several queries.  Each index
+    used to keep its own copy of every view, three dicts per target in
+    production (#2518).  Readers of an index always get copies, so sharing one
+    dict between the indexes is invisible to them.  A row that differs in any
+    column is never matched and keeps a dict of its own.
+    """
+
+    candidate = index.get(key)
+    if candidate is not None and all(
+        candidate.get(column) == row[position]
+        for position, column in enumerate(columns)
+    ):
+        return candidate
+    return None
+
+
+def _keep_newest(
+    index: dict[Any, dict[str, Any]], key: Any, view: dict[str, Any]
+) -> None:
+    """Index ``view`` itself unless the indexed observation is newer.
+
+    Same choice as ``_newer_raw_entity_view``, without the copy: ``view`` is a
+    dict nothing else mutates, and the indexes may share it.
+    """
+
+    current = index.get(key)
+    if current is None or _raw_entity_rank(view) >= _raw_entity_rank(current):
+        index[key] = view
+
+
 def _successful_terminal(
     durable: Optional[Mapping[str, Any]], pending: Optional[Mapping[str, Any]],
 ) -> Optional[dict[str, Any]]:
@@ -1550,62 +1585,50 @@ class FotMobRepository:
         status = str(manifest_row.get("status"))
         parser_version = manifest_row.get("parser_version")
         entity_id = manifest_row.get("entity_id")
+        # One dict serves every index that takes this row (#2518).
+        view = {column: manifest_row.get(column) for column in self._READ_COLUMNS}
+        view["run_id"] = manifest_row.get("run_id")
+        key = (
+            None
+            if entity_id is None
+            else (str(manifest_row.get("target_type")), str(entity_id))
+        )
         if (
             self._preloaded
             and parser_version == PARSER_VERSION
             and status in ALL_MANIFEST_STATUSES
-            and entity_id is not None
+            and key is not None
         ):
             # Failures/interruptions/exclusions are attempts too, and this
             # block must run before the terminal-state early return below so
             # flush()/abort() commits stay visible to latest_entity_attempt.
-            key = (str(manifest_row.get("target_type")), str(entity_id))
-            view = {column: manifest_row.get(column) for column in self._READ_COLUMNS}
-            view["run_id"] = manifest_row.get("run_id")
             previous = self._attempt_entity_index.get(key)
             if previous is None or (
-                _completed_at_key(view), str(view.get("batch_id") or "")
-            ) >= (
-                _completed_at_key(previous), str(previous.get("batch_id") or "")
+                (_completed_at_key(view), str(view.get("batch_id") or ""))
+                >= (_completed_at_key(previous), str(previous.get("batch_id") or ""))
             ):
                 self._attempt_entity_index[key] = view
         if (
             self._preloaded
             and parser_version in {PARSER_VERSION, LEGACY_PARSER_VERSION}
             and status in TERMINAL_OBSERVATION_STATES
-            and entity_id is not None
+            and key is not None
         ):
-            raw_key = (str(manifest_row.get("target_type")), str(entity_id))
-            raw_view = {
-                column: manifest_row.get(column) for column in self._READ_COLUMNS
-            }
-            raw_view["run_id"] = manifest_row.get("run_id")
-            self._raw_entity_index[raw_key] = _newer_raw_entity_view(
-                self._raw_entity_index.get(raw_key), raw_view
-            )
+            _keep_newest(self._raw_entity_index, key, view)
         if (
             not self._preloaded
             or parser_version != PARSER_VERSION
             or status not in TERMINAL_OBSERVATION_STATES
         ):
             return
-        view = {column: manifest_row.get(column) for column in self._READ_COLUMNS}
-        view["run_id"] = manifest_row.get("run_id")
         target_key = str(manifest_row.get("target_key"))
-        self._manifest_index[target_key] = _newer_raw_entity_view(
-            self._manifest_index.get(target_key), view
-        )
-        if entity_id is not None:
-            key = (str(manifest_row.get("target_type")), str(entity_id))
-            self._entity_index[key] = _newer_raw_entity_view(self._entity_index.get(key), view)
+        _keep_newest(self._manifest_index, target_key, view)
+        if key is not None:
+            _keep_newest(self._entity_index, key, view)
         if str(manifest_row.get("run_id") or "") == self._preloaded_run_id:
-            self._run_manifest_index[target_key] = _newer_raw_entity_view(
-                self._run_manifest_index.get(target_key), view
-            )
-            if entity_id is not None:
-                self._run_entity_index[key] = _newer_raw_entity_view(
-                    self._run_entity_index.get(key), view
-                )
+            _keep_newest(self._run_manifest_index, target_key, view)
+            if key is not None:
+                _keep_newest(self._run_entity_index, key, view)
 
     def preload_manifest_index(self, run_id: Optional[str] = None) -> int:
         """Load every committed target once so per-target reads never query.
@@ -1669,6 +1692,9 @@ class FotMobRepository:
                 if previous is None or _raw_entity_rank(view) >= _raw_entity_rank(previous):
                     latest_entities[key] = view
         self._entity_index = latest_entities
+        # Each row list is about half the peak of the preload: it is released
+        # as soon as its index is built, not when the method returns (#2518).
+        del rows
         self._run_manifest_index = {}
         self._run_entity_index = {}
         self._preloaded_run_id = normalized_run_id
@@ -1710,6 +1736,7 @@ class FotMobRepository:
                     if previous is None or _raw_entity_rank(view) >= _raw_entity_rank(previous):
                         latest_run_entities[key] = view
             self._run_entity_index = latest_run_entities
+            del run_rows
         safe_legacy_version = LEGACY_PARSER_VERSION.replace("'", "''")
         raw_rows = trino.execute_query(
             f"""
@@ -1735,19 +1762,23 @@ class FotMobRepository:
         )
         self._raw_entity_index = {}
         for row in raw_rows:
-            view = dict(zip(self._READ_COLUMNS, row[:width]))
             target_type, entity_id = row[width], row[width + 1]
+            if entity_id is None:
+                continue
+            key = (str(target_type), str(entity_id))
+            # The newest current-version row of an entity is the one the
+            # manifest index already holds for it: share that dict (#2518).
+            view = _indexed_view(self._entity_index, key, row, self._READ_COLUMNS) or dict(
+                zip(self._READ_COLUMNS, row[:width])
+            )
             if (
                 view.get("parser_version")
                 not in {PARSER_VERSION, LEGACY_PARSER_VERSION}
                 or view.get("status") not in TERMINAL_OBSERVATION_STATES
-                or entity_id is None
             ):
                 continue
-            key = (str(target_type), str(entity_id))
-            self._raw_entity_index[key] = _newer_raw_entity_view(
-                self._raw_entity_index.get(key), view
-            )
+            _keep_newest(self._raw_entity_index, key, view)
+        del raw_rows
         # The newest attempt per entity across ALL statuses backs
         # latest_entity_attempt; without this preload it cost one manifest
         # round-trip per match in production (3,649 queries/day).
@@ -1772,23 +1803,31 @@ class FotMobRepository:
         self._attempt_entity_index = {}
         for row in attempt_rows:
             if len(row) == width + 3:
-                view = dict(zip(self._READ_COLUMNS, row[:width]))
-                view["run_id"] = row[width]
+                run_id = row[width]
                 target_type, entity_id = row[width + 1], row[width + 2]
             elif len(row) == width + 2:
                 # Older test doubles return the pre-attempt-index row shape.
-                view = dict(zip(self._READ_COLUMNS, row[:width]))
-                view["run_id"] = None
+                run_id = None
                 target_type, entity_id = row[width], row[width + 1]
             else:
                 continue
+            if entity_id is None:
+                continue
+            # The newest attempt of an entity is usually a row the manifest
+            # index already holds: share that dict and keep the run id in it
+            # (#2518).  A failure is not in that index and keeps its own.
+            key = (str(target_type), str(entity_id))
+            view = (
+                _indexed_view(self._entity_index, key, row, self._READ_COLUMNS)
+                or _indexed_view(self._manifest_index, str(row[0]), row, self._READ_COLUMNS)
+                or dict(zip(self._READ_COLUMNS, row[:width]))
+            )
             if (
                 view.get("parser_version") != PARSER_VERSION
                 or view.get("status") not in ALL_MANIFEST_STATUSES
-                or entity_id is None
             ):
                 continue
-            key = (str(target_type), str(entity_id))
+            view["run_id"] = run_id
             previous = self._attempt_entity_index.get(key)
             if previous is None or (
                 _completed_at_key(view), str(view.get("batch_id") or "")
@@ -1796,6 +1835,7 @@ class FotMobRepository:
                 _completed_at_key(previous), str(previous.get("batch_id") or "")
             ):
                 self._attempt_entity_index[key] = view
+        del attempt_rows
         self._preloaded = True
         return sum(view.get("status") in SUCCESS_STATES for view in self._manifest_index.values())
 
