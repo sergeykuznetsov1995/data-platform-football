@@ -587,7 +587,7 @@ def test_day_cut_at_1000_events_is_topped_up_by_league(tmp_path) -> None:
 def test_plan_on_the_recorded_all_scoreboard_day(tmp_path) -> None:
     denominator = load_denominator()
     rows = wave.live_rows(denominator)
-    assert len(rows) == 161
+    assert len(rows) == 162
     editions_store.save(
         tmp_path / "editions.json",
         editions_store.EditionsSnapshot(

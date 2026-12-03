@@ -97,7 +97,8 @@ def test_target_is_exactly_visible_senior_official():
         ), slug
     assert len(denominator.targets()) == 163
     assert denominator.live_targets() <= denominator.targets()
-    assert len(denominator.live_targets()) == 161
+    assert len(denominator.live_targets()) == 162
+    assert "ind.2" in denominator.live_targets()
 
 
 @pytest.mark.unit

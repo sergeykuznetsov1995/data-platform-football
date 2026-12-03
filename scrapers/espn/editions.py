@@ -54,6 +54,10 @@ def _with_current_stage(state: EditionState, current: CoreSeason) -> EditionStat
     has not seen is appended.  Without a current type the state is unchanged.
     """
 
+    start = min(state.start, current.start)
+    end = max(state.end, current.end)
+    if (start, end) != (state.start, state.end):
+        state = replace(state, start=start, end=end)
     if current.type_id is None:
         return state
     existing = next(

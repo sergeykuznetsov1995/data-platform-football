@@ -1754,7 +1754,7 @@ def test_all_scoreboard_day_binds_events_to_targets_through_uid() -> None:
     assert len(document["events"]) == 78
     assert "id" not in document["leagues"][0]
     targets = _target_competitions()
-    assert len(targets) == 161
+    assert len(targets) == 162
 
     by_slug = parse_all_scoreboard_day(raw, targets, date(2026, 9, 23))
 

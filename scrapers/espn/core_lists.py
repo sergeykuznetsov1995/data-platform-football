@@ -202,6 +202,12 @@ def _core_season(season: Mapping[str, Any], field: str) -> CoreSeason:
         current_type = _season_type(season["type"], f"{field}.type")
         type_id, type_name = current_type.id, current_type.name
         source_type_id, stage_slug = current_type.source_type_id, current_type.slug
+        # ESPN occasionally sets a nominal season startDate later than its active
+        # stage (e.g. ind.2 2026: season start 2026-12-31, Regular Season 2026-10-18; #2522).
+        if current_type.start_date is not None and current_type.start_date < start:
+            start = current_type.start_date
+        if current_type.end_date is not None and current_type.end_date > end:
+            end = current_type.end_date
     return CoreSeason(
         year, display_name, start, end, type_id, type_name, source_type_id, stage_slug
     )
