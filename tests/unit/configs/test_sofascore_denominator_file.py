@@ -83,6 +83,9 @@ def test_esoccer_is_outside_the_queues_and_students_are_student():
     assert esoccer and students
     assert all(row.queue_priority == 0 for row in esoccer)
     assert all(row.tournament_class == "student" for row in students)
+    compssa = load_denominator(DEFAULT_DENOMINATOR_PATH).rows[35273]
+    assert compssa.tournament_class == "student"
+    assert compssa.queue_priority == 0
 
 
 @pytest.mark.unit
