@@ -3095,8 +3095,25 @@ class WhoScoredIngestService:
                         game_id=candidate.game_id,
                         game=candidate.game,
                     )
-                except MatchCentreDataAbsent:
+                except MatchCentreDataAbsent as exc:
                     parsed_holder["matchcentre_absent"] = True
+                    if is_valid_match_page_without_matchcentre(
+                        response.text,
+                        game_id=candidate.game_id,
+                    ):
+                        # #2473: a proven non-Opta match page (two independent
+                        # match-id markers, no matchCentreData) is a real
+                        # WhoScored document even when Cloudflare embeds
+                        # /cdn-cgi/challenge-platform/ markup. Raise CONTENT so
+                        # transport persists raw proof and never misclassifies
+                        # it as an unsolved Cloudflare challenge.
+                        raise WhoScoredTransportError(
+                            f"content validator failed: {exc}",
+                            kind=FailureKind.CONTENT,
+                            url=response.url,
+                            route=response.route,
+                            status_code=response.status_code,
+                        ) from exc
                     raise
                 return True
 

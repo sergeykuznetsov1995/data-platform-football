@@ -5240,3 +5240,157 @@ def test_task_interruption_publishes_accumulated_failures_once(entity, tmp_path)
     rows = getattr(repository, f"{entity}_failures")
     assert len(rows) == 1
     assert (rows[0].game_id if entity == "preview" else rows[0]["player_id"]) == 101
+
+
+@pytest.mark.unit
+def test_sync_matches_classifies_non_opta_page_with_cloudflare_markup_as_not_available(
+    tmp_path,
+):
+    # #2473 (WS-265-105=2026#2039095): a valid non-Opta WhoScored match page
+    # embeds /cdn-cgi/challenge-platform/ even after FlareSolverr solves the
+    # challenge. It must become not_available on the first solve instead of
+    # burning browser retries as CloudflareChallenge.
+    from scrapers.whoscored.transport import WhoScoredTransport
+
+    non_opta_html = (
+        "<html><head><title>Copa Libertadores Live</title></head><body>"
+        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+        "<script>require.config.params['matchheader'] = {"
+        "  input: [1, 2, 'Home', 'Away'], matchId: 2039095"
+        "};</script>"
+        "<script>require.config.params['args'] = {"
+        "  matchId: 2039095, matchCentreData: null"
+        "};</script>"
+        "</body></html>"
+    )
+
+    class _CFDirectHTTP:
+        def get(self, url, **_kwargs):
+            return SimpleNamespace(
+                status_code=403,
+                content=b"<html><title>Just a moment...</title></html>",
+                headers={"cf-ray": "cf-123"},
+                url=url,
+            )
+
+        def close(self):
+            return None
+
+    class _OneSolveFS:
+        def __init__(self):
+            self.get_calls = 0
+
+        def create_session(self, session_id=None, **_kwargs):
+            return session_id or "s1"
+
+        def destroy_session(self, session_id):
+            return None
+
+        def get(self, url, session_id, **_kwargs):
+            self.get_calls += 1
+            return {
+                "status": 200,
+                "html": non_opta_html,
+                "headers": {"content-type": "text/html"},
+                "url": url,
+            }
+
+        def close(self):
+            return None
+
+    service, repository, raw_store = _service(tmp_path)
+    repository.list_match_candidates = lambda *_args, **_kwargs: [
+        MatchCandidate(
+            game_id=2039095,
+            league="WS-265-105",
+            season="2026",
+            game="Home-Away",
+            kickoff=datetime(2026, 11, 28),
+            status=6,
+            match_is_opta=False,
+        )
+    ]
+    fs = _OneSolveFS()
+    service.transport = WhoScoredTransport(
+        direct_http_session=_CFDirectHTTP(),
+        direct_fs_client=fs,
+        direct_browser_attempts=4,
+    )
+
+    result = service.sync_matches()
+
+    assert result.status == "success", result.as_dict()
+    assert result.errors == []
+    assert result.retryable == []
+    assert result.succeeded == 1
+    assert fs.get_calls == 1
+    assert len(repository.failures) == 1
+    assert repository.failures[0].state == "not_available"
+    assert repository.failures[0].failure_code == "source_not_available"
+    assert raw_store.has(match_page_target(2039095))
+
+
+@pytest.mark.unit
+def test_sync_matches_keeps_real_cloudflare_challenge_retryable(tmp_path):
+    from scrapers.whoscored.transport import WhoScoredTransport
+
+    challenge_html = (
+        "<html><head><title>Just a moment...</title></head><body>"
+        '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+        "</body></html>"
+    )
+
+    class _CFDirectHTTP:
+        def get(self, url, **_kwargs):
+            return SimpleNamespace(
+                status_code=403,
+                content=challenge_html.encode(),
+                headers={"cf-ray": "cf-123"},
+                url=url,
+            )
+
+        def close(self):
+            return None
+
+    class _ChallengeFS:
+        def create_session(self, session_id=None, **_kwargs):
+            return session_id or "s1"
+
+        def destroy_session(self, session_id):
+            return None
+
+        def get(self, url, session_id, **_kwargs):
+            return {
+                "status": 200,
+                "html": challenge_html,
+                "headers": {"content-type": "text/html"},
+                "url": url,
+            }
+
+        def close(self):
+            return None
+
+    service, repository, raw_store = _service(tmp_path)
+    repository.list_match_candidates = lambda *_args, **_kwargs: [
+        MatchCandidate(
+            game_id=2039095,
+            league="WS-265-105",
+            season="2026",
+            game="Home-Away",
+            kickoff=datetime(2026, 11, 28),
+            status=6,
+            match_is_opta=False,
+        )
+    ]
+    service.transport = WhoScoredTransport(
+        direct_http_session=_CFDirectHTTP(),
+        direct_fs_client=_ChallengeFS(),
+        direct_browser_attempts=1,
+    )
+
+    result = service.sync_matches()
+
+    assert result.status == "retryable"
+    assert len(repository.failures) == 1
+    assert repository.failures[0].state == "retryable"
+    assert not raw_store.has(match_page_target(2039095))

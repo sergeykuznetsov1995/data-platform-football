@@ -5957,3 +5957,75 @@ def test_chrome_new_tab_poisoned_raw_cache_entry_is_ignored():
     stats = transport.get_traffic_stats()
     assert stats["cache_invalid"] == 1
     assert stats["cache_hits"] == 0
+
+
+@pytest.mark.unit
+def test_cf_marked_page_propagates_explicit_validator_content_error_without_rotation(
+    monkeypatch, tmp_path
+):
+    # #2473: a proven non-Opta match page that embeds /cdn-cgi/challenge-platform/
+    # raises explicit FailureKind.CONTENT from its validator; transport must
+    # persist raw proof and propagate CONTENT instead of rotating proxies on
+    # CloudflareChallenge.
+    non_opta_with_cf = (
+        b"<html><head><title>Copa Libertadores Live</title></head><body>"
+        b'<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+        b"<script>require.config.params['matchheader'] = {matchId: 2039095};</script>"
+        b"<script>require.config.params['args'] = {matchId: 2039095, matchCentreData: null};</script>"
+        b"</body></html>"
+    )
+    cache = MemoryRawCache()
+    fs = FakeFSClient({"html": non_opta_with_cf.decode(), "status": 200})
+    transport, seen = _isp_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs,
+    )
+    transport.raw_cache = cache
+
+    def _non_opta_validator(response):
+        raise WhoScoredTransportError(
+            "content validator failed: matchCentreData is explicitly null",
+            kind=FailureKind.CONTENT,
+            url=response.url,
+            route=response.route,
+            status_code=response.status_code,
+        )
+
+    with pytest.raises(WhoScoredTransportError) as caught:
+        transport.fetch(
+            "https://www.whoscored.com/Matches/2039095/Live",
+            cache_key="m2039095",
+            validator=_non_opta_validator,
+        )
+
+    assert caught.value.kind is FailureKind.CONTENT
+    assert not isinstance(caught.value, CloudflareChallenge)
+    assert len(seen) == 1
+    assert len(fs.get_calls) == 1
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert transport_module._UNSOLVED_CHALLENGE_MEMBERS == {}
+    assert len(cache.stored) == 1
+    assert cache.stored[0][1].content == non_opta_with_cf
+
+
+@pytest.mark.unit
+def test_cf_marked_page_still_raises_cloudflare_on_ordinary_validator_error():
+    unproved_with_cf = (
+        b"<html><head><title>Blocked</title></head><body>"
+        b'<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>'
+        b"</body></html>"
+    )
+    direct = FakeHTTPSession(CF_DIRECT)
+    fs = FakeFSClient({"html": unproved_with_cf.decode(), "status": 200})
+    transport, _ = _transport(direct, direct_fs=fs, attempts=1)
+
+    def _ordinary_error(_response):
+        raise ValueError("matchCentreData not found")
+
+    with pytest.raises(CloudflareChallenge):
+        transport.fetch(
+            "https://www.whoscored.com/Matches/2039095/Live",
+            validator=_ordinary_error,
+        )
