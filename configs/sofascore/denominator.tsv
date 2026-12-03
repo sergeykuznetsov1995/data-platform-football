@@ -1402,7 +1402,7 @@ tournament_id	capture_key	name	class	queue_priority	basis
 35206	SS-35206	FUNAABSU League	student	0	G1:1 студенческие
 35254	SS-35254	Iceland 5.deild	core	1	G1:CORE взрослые мужские
 35266	SS-35266	Jamaica Football Cup	core	1	G1:CORE взрослые мужские
-35273	SS-35273	COMPSSA Provost Cup	core	1	G1:CORE взрослые мужские
+35273	SS-35273	COMPSSA Provost Cup	student	0	G1:1 студенческие (COMPSSA medical college, mixed M/F)
 35288	SS-35288	Unilag MSA Dean's Cup	core	1	G1:CORE взрослые мужские
 35313	SS-35313	Rahvaliiga	core	1	G1:CORE взрослые мужские
 35326	SS-35326	Siguria Superliga - Femrat	women	9	G1:W женские/смешанные
