@@ -459,12 +459,15 @@ def test_freshness_excludes_newly_confirmed_knockout_editions():
     confirmed_cups = [
         ("SS-76", "2627", None),
         ("SS-217", "2627", None),
+        ("SS-282", "2627", None),
         ("SS-303", "2627", None),
         ("SS-328", "2627", None),
         ("SS-399", "2627", None),
+        ("SS-1024", "2026", None),
         ("SS-2058", "2627", None),
         ("SS-13614", "2026", None),
         ("SS-27238", "2026", None),
+        ("SS-32793", "2026", None),
         ("SS-36042", "2026", None),
     ]
     census = confirmed_cups + [
