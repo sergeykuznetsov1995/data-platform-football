@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from scrapers.fbref.proxy_lease import (
+    DEFAULT_DRAIN_TIMEOUT_SECONDS,
     FBREF_DAG_IDS,
     FBrefProxyLeaseClient,
     FBrefProxyLeaseError,
@@ -841,3 +842,63 @@ def test_terminal_drain_exposes_flags_without_session_deferral(flags):
     assert raised.value.session_failure_reason is None
     for flag in flags:
         assert flag in str(raised.value)
+
+
+def test_default_drain_timeout_waits_past_ten_seconds_and_still_fails_closed():
+    assert DEFAULT_DRAIN_TIMEOUT_SECONDS == 30.0
+
+    # A slow residential tunnel that finishes at t=15.0s now drains cleanly.
+    ticks = iter((0.0, 15.0))
+    session = _Session(
+        [
+            _Response(201, _lease_body()),
+            _Response(200, _stats_body(active_tunnels=1, active_provider_readers=1)),
+            _Response(200, _stats_body(up_bytes=200, down_bytes=300, total_bytes=500)),
+        ]
+    )
+    client = FBrefProxyLeaseClient(
+        "http://fbref_proxy_filter:8899",
+        control_token=TOKEN,
+        session=session,
+        sleep=lambda _seconds: None,
+        monotonic=lambda: next(ticks),
+    )
+    assert client.drain_timeout_seconds == 30.0
+    lease = client.acquire(max_bytes=1000, ttl_seconds=7200, metadata=CONTEXT)
+
+    drained = client.wait_drained(lease, expected=CONTEXT)
+    assert drained.total_bytes == 500
+    assert drained.active_tunnels == 0
+
+    # A tunnel still active at the 30.0s boundary still fails closed.
+    stalled_ticks = iter((0.0, 30.0))
+    stalled_client = FBrefProxyLeaseClient(
+        "http://fbref_proxy_filter:8899",
+        control_token=TOKEN,
+        session=_Session(
+            [
+                _Response(201, _lease_body()),
+                _Response(
+                    200,
+                    _stats_body(
+                        active_tunnels=1,
+                        active_provider_readers=1,
+                        provider_reserved_bytes=64,
+                    ),
+                ),
+            ]
+        ),
+        sleep=lambda _seconds: None,
+        monotonic=lambda: next(stalled_ticks),
+    )
+    stalled_lease = stalled_client.acquire(
+        max_bytes=1000, ttl_seconds=7200, metadata=CONTEXT
+    )
+    with pytest.raises(FBrefProxyLeaseError) as raised:
+        stalled_client.wait_drained(stalled_lease, expected=CONTEXT)
+    assert raised.value.session_failure_reason == "provider_drain_timeout"
+    message = str(raised.value)
+    assert "pending=active_tunnels=1|active_provider_readers=1|provider_reserved_bytes=64" in message
+    assert "reserved_bytes=0" not in message
+    assert "pending_client_hellos" not in message
+    assert "staged_client_bytes" not in message
