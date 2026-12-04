@@ -28,7 +28,11 @@ FBREF_DAG_IDS = frozenset(
     }
 )
 DEFAULT_CONTROL_TIMEOUT_SECONDS = 5.0
-DEFAULT_DRAIN_TIMEOUT_SECONDS = 10.0
+# Must comfortably exceed fbref_proxy_filter's worst-case in-flight tunnel
+# teardown chain (CLIENT_HEAD 5s + CONNECT 5s + PROVIDER_HEAD 4s = 14s plus
+# slow residential exit socket flush); normal drains still return on the first
+# 50 ms poll.
+DEFAULT_DRAIN_TIMEOUT_SECONDS = 30.0
 DEFAULT_LEASE_TTL_SECONDS = 7200
 
 
@@ -473,6 +477,20 @@ class FBrefProxyLeaseClient:
             expires_at=lease.expires_at,
         )
 
+    @staticmethod
+    def _drain_pending(stats: FBrefLeaseStats) -> list[str]:
+        """Name every non-zero counter still blocking an exact drain."""
+
+        observed = (
+            ("active_tunnels", stats.active_tunnels),
+            ("reserved_bytes", stats.reserved_bytes),
+            ("active_provider_readers", stats.active_provider_readers),
+            ("provider_reserved_bytes", stats.provider_reserved_bytes),
+            ("pending_client_hellos", stats.pending_client_hellos),
+            ("staged_client_bytes", stats.staged_client_bytes),
+        )
+        return [f"{name}={value}" for name, value in observed if value != 0]
+
     def wait_drained(
         self,
         lease: FBrefProxyLease,
@@ -502,18 +520,13 @@ class FBrefProxyLeaseClient:
                     "FBref paid proxy lease expired before drain",
                     session_failure_reason="provider_lease_expired",
                 )
-            if (
-                stats.active_tunnels == 0
-                and stats.reserved_bytes == 0
-                and stats.active_provider_readers == 0
-                and stats.provider_reserved_bytes == 0
-                and stats.pending_client_hellos == 0
-                and stats.staged_client_bytes == 0
-            ):
+            pending = self._drain_pending(stats)
+            if not pending:
                 return stats
             if self._monotonic() >= deadline:
                 raise FBrefProxyLeaseError(
-                    "FBref paid proxy tunnels did not drain before accounting",
+                    "FBref paid proxy tunnels did not drain before accounting; "
+                    f"pending={'|'.join(pending)}",
                     session_failure_reason="provider_drain_timeout",
                 )
             self._sleep(0.05)
