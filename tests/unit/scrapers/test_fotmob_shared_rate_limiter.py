@@ -383,6 +383,52 @@ def test_pause_state_uses_bounded_ttl_cache_and_invalidates_on_pause_or_refusal(
     limiter.pause(longer, "ban")
     assert limiter.pause_state() == (longer, "ban")
 
+    # Even when a cached non-None tuple is still inside the 1.0s monotonic TTL
+    # (e.g. its UTC deadline just expired), try_take() refusal drops it so a new
+    # cross-process ban is observed on the very next pause_state() call.
+    now[0] += 0.25
+    cross_process_ban = longer + timedelta(hours=1)
+    connection.pause = (cross_process_ban, "ban")
+    assert limiter.try_take() is False
+    assert limiter.pause_state() == (cross_process_ban, "ban")
+
     limiter.close()
     assert connection.closed is True
     limiter.close()  # idempotent under lock
+
+
+def test_concurrent_pause_state_and_pause_never_cache_stale_pre_pause_value():
+    import threading
+
+    entered_select = threading.Event()
+    allow_select_finish = threading.Event()
+
+    class _SlowSelectCursor(_FakeCursor):
+        def execute(self, sql, params=None):
+            if "SELECT blocked_until" in sql and not entered_select.is_set():
+                entered_select.set()
+                allow_select_finish.wait(timeout=2.0)
+            super().execute(sql, params)
+
+    class _SlowSelectConnection(_FakeConnection):
+        def cursor(self):
+            if self.broken:
+                raise psycopg2.OperationalError("connection lost")
+            return _SlowSelectCursor(self)
+
+    connection = _SlowSelectConnection(rows=[(3.0,)])
+    limiter = PgSharedRateLimiter("ignored", connection=connection, pause_cache_ttl=1.0)
+    until = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    t_reader = threading.Thread(target=limiter.pause_state)
+    t_pausing = threading.Thread(target=limiter.pause, args=(until, "ban"))
+    t_reader.start()
+    assert entered_select.wait(timeout=2.0)
+    # t_pausing must serialize behind t_reader's single lock critical section,
+    # never allowing t_reader to overwrite pause()'s invalidation afterward.
+    t_pausing.start()
+    allow_select_finish.set()
+    t_reader.join(timeout=2.0)
+    t_pausing.join(timeout=2.0)
+
+    assert limiter.pause_state() == (until, "ban")
