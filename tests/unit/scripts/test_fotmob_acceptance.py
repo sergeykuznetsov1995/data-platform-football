@@ -823,7 +823,13 @@ def test_removed_operator_lineage_knobs_are_rejected():
         "trino.env",
         "--deployment-report",
         "deployment.json",
+        "--compose-file",
+        "compose.yaml",
     ]
+    parsed = parser.parse_args(required)
+    assert parsed.compose_file == Path("compose.yaml")
+    with pytest.raises(SystemExit):
+        parser.parse_args(required[:-2])
     with pytest.raises(SystemExit):
         parser.parse_args([*required, "--plan-signature", PLAN_SIGNATURE])
     with pytest.raises(SystemExit):
