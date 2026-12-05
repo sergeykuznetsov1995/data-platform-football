@@ -744,3 +744,6 @@ def test_history_recovery_uses_bounded_four_page_batch_while_live_stays_one():
     assert module.initialize_run._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     assert module.seed_historical_seasons._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     assert module.live_waves._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
+    params = module.dag._dag_kwargs["params"]
+    assert params["request_limit"]._kw["enum"] == [100, 160, 4096]
+    assert params["byte_limit_mb"]._kw["enum"] == [50, 80, 2048]

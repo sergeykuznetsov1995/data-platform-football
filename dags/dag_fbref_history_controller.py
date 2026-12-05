@@ -27,6 +27,8 @@ from utils.fbref_current_windows import (
 from utils.fbref_pipeline_tasks import (
     FBREF_CANARY_BYTE_LIMIT_MB,
     FBREF_CANARY_REQUEST_LIMIT,
+    FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
+    FBREF_HISTORY_CANARY_REQUEST_LIMIT,
     FBREF_PRODUCTION_BYTE_LIMIT_MB,
     FBREF_PRODUCTION_REQUEST_LIMIT,
     FBREF_SCRAPER_POOL,
@@ -110,14 +112,26 @@ with DAG(
         "request_limit": Param(
             BACKFILL_REQUEST_LIMIT,
             type="integer",
-            enum=[FBREF_CANARY_REQUEST_LIMIT, BACKFILL_REQUEST_LIMIT],
-            description="Canary (100) or production safety circuit (4096)",
+            enum=[
+                FBREF_CANARY_REQUEST_LIMIT,
+                FBREF_HISTORY_CANARY_REQUEST_LIMIT,
+                BACKFILL_REQUEST_LIMIT,
+            ],
+            description=(
+                "Canary (100), history canary (160), or production safety circuit (4096)"
+            ),
         ),
         "byte_limit_mb": Param(
             BACKFILL_BYTE_LIMIT_MB,
             type="integer",
-            enum=[FBREF_CANARY_BYTE_LIMIT_MB, BACKFILL_BYTE_LIMIT_MB],
-            description="Canary (50) or production safety circuit (2048 MiB)",
+            enum=[
+                FBREF_CANARY_BYTE_LIMIT_MB,
+                FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
+                BACKFILL_BYTE_LIMIT_MB,
+            ],
+            description=(
+                "Canary (50), history canary (80), or production safety circuit (2048 MiB)"
+            ),
         ),
         "shard_size": Param(
             DEFAULT_SHARD_SIZE,
