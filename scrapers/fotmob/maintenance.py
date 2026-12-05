@@ -308,6 +308,12 @@ def _writer_lock_busy_class():
     return WriterLockBusy
 
 
+def _writer_lock_lost_class():
+    from scrapers.fotmob.writer_lock import WriterLockLost
+
+    return WriterLockLost
+
+
 def notify(message: str) -> None:
     """Телеграм той же функцией, что и алерты DAG-ов контура.
 
@@ -378,6 +384,7 @@ def run(
 
     manager = manager_factory()
     busy_class = _writer_lock_busy_class()
+    lost_class = _writer_lock_lost_class()
     stopped = "complete"
     for table in tables:
         entry: dict[str, Any] = {"table": table, "chunks": 0}
@@ -392,6 +399,23 @@ def run(
                 elapsed = _compact_chunk(
                     manager, writer_lock, table, chunk, now=now, cutoff=cutoff
                 )
+            except lost_class as error:
+                logger.error(
+                    "FotMob compaction lost writer lock: table=%s partitions=%s files=%s: %s",
+                    table,
+                    chunk["partitions"],
+                    chunk["files"],
+                    error,
+                )
+                try:
+                    notify(
+                        f"FotMob compaction lost writer lock on {table} (partitions="
+                        f"{chunk['partitions']}, files={chunk['files']}): {error}"
+                    )
+                except Exception:  # noqa: BLE001 — молчащий алерт не должен съесть отчёт
+                    logger.exception("FotMob compaction: алерт не доставлен")
+                stopped = "error"
+                break
             except busy_class:
                 logger.warning(
                     "FotMob compaction stopped: bronze writer lock is busy"
@@ -486,19 +510,36 @@ def _compact_chunk(manager, writer_lock, table: str, chunk, *, now, cutoff):
     worker = threading.Thread(
         target=_execute_chunk, name="fotmob-compaction-chunk", daemon=True
     )
-    with writer_lock():
+    with writer_lock() as lease:
         # Ожидание замка у раннера — до 600 с: пока мы стояли в очереди за ним,
         # окно могло закрыться, и начинать порцию уже нельзя.
         if now() >= cutoff:
             cursor.close()
             return None
         started = time.perf_counter()
-        worker.start()
-        worker.join(MAX_LOCK_HOLD_SECONDS)
-        overrun = worker.is_alive()
-        if overrun:
-            cursor.cancel()
-        else:
+        overrun = False
+        try:
+            if hasattr(lease, "watch"):
+                with lease.watch(cursor.cancel):
+                    worker.start()
+                    worker.join(MAX_LOCK_HOLD_SECONDS)
+                    overrun = worker.is_alive()
+                    if overrun:
+                        cursor.cancel()
+            else:
+                worker.start()
+                worker.join(MAX_LOCK_HOLD_SECONDS)
+                overrun = worker.is_alive()
+                if overrun:
+                    cursor.cancel()
+        except BaseException:
+            if not worker.is_alive():
+                try:
+                    cursor.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        if not overrun:
             elapsed = time.perf_counter() - started
             cursor.close()
     if overrun:

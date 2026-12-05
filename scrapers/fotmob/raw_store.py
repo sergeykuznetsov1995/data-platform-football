@@ -256,7 +256,7 @@ class FotMobRawStore:
                         len(existing) != len(compressed)
                         or gzip.decompress(existing) != body
                     )
-                except (RawStoreError, OSError, gzip.BadGzipFile, EOFError):
+                except (RawStoreError, OSError, gzip.BadGzipFile, EOFError, zlib.error):
                     needs_write = True
             if needs_write:
                 self._write_bytes(blob_key, compressed)

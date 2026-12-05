@@ -373,8 +373,8 @@ def _write_json_atomic(path: str, payload: dict[str, Any]) -> None:
             pass
 
 
-def _safe_run_id(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._") or "run"
+def _safe_run_id(value: str | None) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(value or "")).strip("._") or "run"
 
 
 def _parse_scopes(values: Iterable[str]) -> tuple[tuple[int, str], ...]:
@@ -1146,194 +1146,206 @@ def _run_transfers(args, service, started_at, operations, finish):
     )
     service.deadline_at = args.deadline_at
     initial_stats = service.transport.snapshot_stats()
-    catalog = service.discover_catalog()
-    operations.append(catalog.operation)
-    catalog_ids = sorted(
-        item.competition.competition_id for item in catalog.classifications
-    )
-    by_id = {item.competition.competition_id: item for item in catalog.classifications}
-    profiles = OperationResult("transfer_profile_validation")
-    operations.append(profiles)
-    # Validate included roots without discovering any season or child entities.
-    # A failed included profile keeps the catalogue incomplete, even if its
-    # classifier now says pending_probe and removes the id from this run's set.
-    for competition_id, item in list(by_id.items()):
-        if item.decision.value != "included":
-            continue
-        profiles.attempted += 1
-        if competition_id in catalog.profile_payloads:
-            profiles.succeeded += 1
-            continue
-        try:
-            fetch = service._fetch("leagues", {"id": competition_id})
-            classification, paths = service._revalidate_included_profile(item, fetch)
-            profiles.tables.extend(paths)
-            by_id[competition_id] = classification
-            if (
-                not fetch.ok
-                or fetch.stale
-                or classification.decision.value in {"pending_probe", "review_required"}
-            ):
-                profiles.errors.append(
-                    f"competition {competition_id} fresh profile validation failed"
-                )
-            else:
+    finalized = False
+    try:
+        catalog = service.discover_catalog()
+        operations.append(catalog.operation)
+        catalog_ids = sorted(
+            item.competition.competition_id for item in catalog.classifications
+        )
+        by_id = {item.competition.competition_id: item for item in catalog.classifications}
+        profiles = OperationResult("transfer_profile_validation")
+        operations.append(profiles)
+        # Validate included roots without discovering any season or child entities.
+        # A failed included profile keeps the catalogue incomplete, even if its
+        # classifier now says pending_probe and removes the id from this run's set.
+        for competition_id, item in list(by_id.items()):
+            if item.decision.value != "included":
+                continue
+            profiles.attempted += 1
+            if competition_id in catalog.profile_payloads:
                 profiles.succeeded += 1
-        except Exception as exc:
-            profiles.errors.append(
-                f"competition {competition_id} profile: {type(exc).__name__}: {exc}"
+                continue
+            try:
+                fetch = service._fetch("leagues", {"id": competition_id})
+                classification, paths = service._revalidate_included_profile(item, fetch)
+                profiles.tables.extend(paths)
+                by_id[competition_id] = classification
+                if (
+                    not fetch.ok
+                    or fetch.stale
+                    or classification.decision.value in {"pending_probe", "review_required"}
+                ):
+                    profiles.errors.append(
+                        f"competition {competition_id} fresh profile validation failed"
+                    )
+                else:
+                    profiles.succeeded += 1
+            except Exception as exc:
+                profiles.errors.append(
+                    f"competition {competition_id} profile: {type(exc).__name__}: {exc}"
+                )
+        included_ids = sorted(
+            key for key, value in by_id.items() if value.decision.value == "included"
+        )
+        evidence = dict(service._catalog_evidence)
+        catalog_complete = bool(
+            catalog.discovery is not None
+            and catalog.operation.ok
+            and profiles.ok
+            and included_ids
+            and set(catalog_ids) == set(evidence)
+            and not any(value.decision.value == "pending_probe" for value in by_id.values())
+        )
+        catalog_contract = None
+        if catalog.discovery is not None and catalog.fetch is not None:
+            catalog_contract = build_catalog_contract(
+                catalog_batch_id=deterministic_target_batch_id_for_catalog(
+                    service, catalog
+                ),
+                catalog_content_hash=catalog.fetch.content_hash,
+                classifier_version=CLASSIFIER_VERSION,
+                parser_version=PARSER_VERSION,
+                entities=["transfers"],
+                included_ids=included_ids,
+                scopes=[],
+                entity_policy={"transfer_policy": TRANSFER_POLICY},
             )
-    included_ids = sorted(
-        key for key, value in by_id.items() if value.decision.value == "included"
-    )
-    evidence = dict(service._catalog_evidence)
-    catalog_complete = bool(
-        catalog.discovery is not None
-        and catalog.operation.ok
-        and profiles.ok
-        and included_ids
-        and set(catalog_ids) == set(evidence)
-        and not any(value.decision.value == "pending_probe" for value in by_id.values())
-    )
-    catalog_contract = None
-    if catalog.discovery is not None and catalog.fetch is not None:
-        catalog_contract = build_catalog_contract(
-            catalog_batch_id=deterministic_target_batch_id_for_catalog(
-                service, catalog
+        if not catalog_complete:
+            plan.errors.append("transfer catalog/profile validation incomplete")
+        before = read_transfer_status(started_at)
+        completion_times = before["completion_timestamps"]
+        already_complete = set(before["completed_transfer_competition_ids"])
+        candidates = sorted(
+            set(included_ids) - already_complete,
+            key=lambda competition_id: (
+                completion_times.get(str(competition_id), ""),
+                competition_id,
             ),
-            catalog_content_hash=catalog.fetch.content_hash,
-            classifier_version=CLASSIFIER_VERSION,
-            parser_version=PARSER_VERSION,
-            entities=["transfers"],
-            included_ids=included_ids,
-            scopes=[],
-            entity_policy={"transfer_policy": TRANSFER_POLICY},
         )
-    if not catalog_complete:
-        plan.errors.append("transfer catalog/profile validation incomplete")
-    before = read_transfer_status(started_at)
-    completion_times = before["completion_timestamps"]
-    already_complete = set(before["completed_transfer_competition_ids"])
-    candidates = sorted(
-        set(included_ids) - already_complete,
-        key=lambda competition_id: (
-            completion_times.get(str(competition_id), ""),
-            competition_id,
-        ),
-    )
-    plan.attempted = len(candidates)
-    journal_signature = transfer_journal_signature()
-    completed = []
-    deferrals = []
-    for index, competition_id in enumerate(candidates if catalog_complete else []):
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        capacity = service.ledger.remaining_requests // max(
-            1, service.transport.max_attempts
-        )
-        if (
-            now >= args.deadline_at
-            or capacity < 1
-            or service.ledger.direct_bytes >= service.ledger.budget.max_direct_bytes
-        ):
-            reason = "deadline" if now >= args.deadline_at else "budget"
-            deferred = candidates[index:]
-            plan.skipped += len(deferred)
-            plan.retryable.append(f"{reason} deferred {len(deferred)} transfer streams")
-            deferrals.append(
-                {
-                    "kind": reason,
-                    "target_type": "transfer",
-                    "targets": deferred,
-                    "reason": f"{reason} deferred transfer",
-                }
+        plan.attempted = len(candidates)
+        journal_signature = transfer_journal_signature()
+        completed = []
+        deferrals = []
+        for index, competition_id in enumerate(candidates if catalog_complete else []):
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            capacity = service.ledger.remaining_requests // max(
+                1, service.transport.max_attempts
             )
-            break
-        transfer = service.sync_transfers(
-            competition_id,
-            max_pages=min(args.transfer_max_pages, capacity),
-            recent_only=True,
-            resume_since=cutoff,
-        )
-        operations.append(transfer)
-        hits = transfer.metadata.get("source_hits")
-        observed = int(transfer.counts.get("events", 0))
-        deficit = int(transfer.metadata.get("source_hits_deficit", 0))
-        if not transfer.ok or hits is None or observed + deficit < hits:
-            reason = transfer.metadata.get("deferred_reason")
             if (
-                reason in {"budget", "deadline"}
-                and (
-                    hits is not None or reason == "deadline" and transfer.succeeded == 0
-                )
-                and not transfer.terminal
-                and all(
-                    error.startswith("transfer pagination incomplete:")
-                    for error in transfer.errors
-                )
-                and all("deadline reached" in retry for retry in transfer.retryable)
+                now >= args.deadline_at
+                or capacity < 1
+                or service.ledger.direct_bytes >= service.ledger.budget.max_direct_bytes
             ):
-                # A bounded partial stream retains its raw checkpoints. Its
-                # missing tail is a scheduling deferral, never a completion.
-                transfer.metadata["pagination_deferred_errors"] = list(transfer.errors)
-                transfer.errors.clear()
-                transfer.retryable = [f"{reason} deferred transfer pagination"]
+                reason = "deadline" if now >= args.deadline_at else "budget"
+                deferred = candidates[index:]
+                plan.skipped += len(deferred)
+                plan.retryable.append(f"{reason} deferred {len(deferred)} transfer streams")
                 deferrals.append(
                     {
                         "kind": reason,
                         "target_type": "transfer",
-                        "targets": [competition_id],
-                        "reason": f"{reason} deferred transfer pagination",
+                        "targets": deferred,
+                        "reason": f"{reason} deferred transfer",
                     }
                 )
-            plan.retryable.append(
-                f"competition {competition_id} transfer stream incomplete"
+                break
+            transfer = service.sync_transfers(
+                competition_id,
+                max_pages=min(args.transfer_max_pages, capacity),
+                recent_only=True,
+                resume_since=cutoff,
             )
-            continue
-        completion = OperationResult(
-            "competition_completion",
-            attempted=1,
-            metadata={"competition_id": competition_id, "window": "1year"},
-        )
-        operations.append(completion)
-        try:
-            completion.tables.extend(
-                service.record_competition_completion(
-                    competition_id,
-                    plan_signature=journal_signature,
-                    coverage={
-                        "window": "1year",
-                        "source_hits": hits,
-                        "observed_events": observed,
-                        "source_hits_deficit": deficit,
-                    },
-                    counts={"events": observed},
+            operations.append(transfer)
+            hits = transfer.metadata.get("source_hits")
+            observed = int(transfer.counts.get("events", 0))
+            deficit = int(transfer.metadata.get("source_hits_deficit", 0))
+            if not transfer.ok or hits is None or observed + deficit < hits:
+                reason = transfer.metadata.get("deferred_reason")
+                if (
+                    reason in {"budget", "deadline"}
+                    and (
+                        hits is not None or reason == "deadline" and transfer.succeeded == 0
+                    )
+                    and not transfer.terminal
+                    and all(
+                        error.startswith("transfer pagination incomplete:")
+                        for error in transfer.errors
+                    )
+                    and all("deadline reached" in retry for retry in transfer.retryable)
+                ):
+                    # A bounded partial stream retains its raw checkpoints. Its
+                    # missing tail is a scheduling deferral, never a completion.
+                    transfer.metadata["pagination_deferred_errors"] = list(transfer.errors)
+                    transfer.errors.clear()
+                    transfer.retryable = [f"{reason} deferred transfer pagination"]
+                    deferrals.append(
+                        {
+                            "kind": reason,
+                            "target_type": "transfer",
+                            "targets": [competition_id],
+                            "reason": f"{reason} deferred transfer pagination",
+                        }
+                    )
+                plan.retryable.append(
+                    f"competition {competition_id} transfer stream incomplete"
                 )
+                continue
+            completion = OperationResult(
+                "competition_completion",
+                attempted=1,
+                metadata={"competition_id": competition_id, "window": "1year"},
             )
-            completion.succeeded = 1
-            completion.counts["competitions"] = 1
-            completed.append(competition_id)
-            plan.succeeded += 1
-        except Exception as exc:
-            completion.errors.append(
-                f"competition {competition_id}: {type(exc).__name__}: {exc}"
+            operations.append(completion)
+            try:
+                completion.tables.extend(
+                    service.record_competition_completion(
+                        competition_id,
+                        plan_signature=journal_signature,
+                        coverage={
+                            "window": "1year",
+                            "source_hits": hits,
+                            "observed_events": observed,
+                            "source_hits_deficit": deficit,
+                        },
+                        counts={"events": observed},
+                    )
+                )
+                completion.succeeded = 1
+                completion.counts["competitions"] = 1
+                completed.append(competition_id)
+                plan.succeeded += 1
+            except Exception as exc:
+                completion.errors.append(
+                    f"competition {competition_id}: {type(exc).__name__}: {exc}"
+                )
+        rc, payload = finish()
+        flushed = any(
+            op.entity == "commit_flush" and op.ok and op.succeeded == 1 for op in operations
+        )
+        checked_at = datetime.fromisoformat(payload["completed_at"].replace("Z", "+00:00"))
+        # No local freshness marker is allowed ahead of successful Bronze flush.
+        if flushed:
+            state.record_catalog(included_ids, checked_at, complete=catalog_complete)
+            if completed:
+                state.record_completions(completed, checked_at)
+        stats = service.transport.snapshot_stats()
+        state.finalize(
+            reservation,
+            requests=stats.attempts - initial_stats.attempts,
+            direct_bytes=stats.direct_bytes - initial_stats.direct_bytes,
+            proxy_bytes=stats.proxy_bytes - initial_stats.proxy_bytes,
+        )
+        finalized = True
+    finally:
+        if not finalized:
+            stats = service.transport.snapshot_stats()
+            state.finalize(
+                reservation,
+                requests=max(0, stats.attempts - initial_stats.attempts),
+                direct_bytes=max(0, stats.direct_bytes - initial_stats.direct_bytes),
+                proxy_bytes=max(0, stats.proxy_bytes - initial_stats.proxy_bytes),
             )
-    rc, payload = finish()
-    flushed = any(
-        op.entity == "commit_flush" and op.ok and op.succeeded == 1 for op in operations
-    )
-    checked_at = datetime.fromisoformat(payload["completed_at"].replace("Z", "+00:00"))
-    # No local freshness marker is allowed ahead of successful Bronze flush.
-    if flushed:
-        state.record_catalog(included_ids, checked_at, complete=catalog_complete)
-        for competition_id in completed:
-            state.record_completion(competition_id, checked_at)
-    stats = service.transport.snapshot_stats()
-    state.finalize(
-        reservation,
-        requests=stats.attempts - initial_stats.attempts,
-        direct_bytes=stats.direct_bytes - initial_stats.direct_bytes,
-        proxy_bytes=stats.proxy_bytes - initial_stats.proxy_bytes,
-    )
     status = read_transfer_status(checked_at)
     payload["family_summary"] = status["family_summary"]
     payload["daily_budget"] = status["daily_budget"]

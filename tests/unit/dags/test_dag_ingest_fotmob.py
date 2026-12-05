@@ -416,23 +416,42 @@ class TestFotmobNativeParams:
             op for op in BashOperator._instances if op.task_id == "scrape_fotmob_data"
         )
 
-        assert '--mode "{{ params.mode }}"' in task.bash_command
+        assert '--mode "$FOTMOB_PARAM_MODE"' in task.bash_command
+        assert task.env["FOTMOB_PARAM_MODE"] == "{{ params.mode }}"
         assert "--scope" not in task.bash_command
         assert task.env["FOTMOB_SCOPE_JSON"] == "{{ params.scope | tojson }}"
-        assert '--daily-contract "{{ params.daily_contract }}"' in task.bash_command
-        assert "--competition-scope-file" in task.bash_command
-        assert '--requests-per-minute "{{ params.requests_per_minute }}"' in (
-            task.bash_command
-        )
-        assert "--requests-per-minute 30" not in task.bash_command
-        assert '--max-proxy-mib "{{ params.max_proxy_mib }}"' in task.bash_command
-        assert '--source-refresh-profile "{{ params.source_refresh_profile }}"' in (
+        assert '--daily-contract "$FOTMOB_PARAM_DAILY_CONTRACT"' in task.bash_command
+        assert task.env["FOTMOB_PARAM_DAILY_CONTRACT"] == "{{ params.daily_contract }}"
+        assert '--competition-scope-file "$FOTMOB_PARAM_COMPETITION_SCOPE_FILE"' in (
             task.bash_command
         )
         assert (
-            "--source-refresh-targets-sha256 "
-            '"{{ params.source_refresh_targets_sha256 }}"'
+            '--requests-per-minute "$FOTMOB_PARAM_REQUESTS_PER_MINUTE"'
+            in task.bash_command
+        )
+        assert (
+            task.env["FOTMOB_PARAM_REQUESTS_PER_MINUTE"]
+            == "{{ params.requests_per_minute }}"
+        )
+        assert "--requests-per-minute 30" not in task.bash_command
+        assert '--max-proxy-mib "$FOTMOB_PARAM_MAX_PROXY_MIB"' in task.bash_command
+        assert task.env["FOTMOB_PARAM_MAX_PROXY_MIB"] == "{{ params.max_proxy_mib }}"
+        assert (
+            '--source-refresh-profile "$FOTMOB_PARAM_SOURCE_REFRESH_PROFILE"'
+            in task.bash_command
+        )
+        assert (
+            task.env["FOTMOB_PARAM_SOURCE_REFRESH_PROFILE"]
+            == "{{ params.source_refresh_profile }}"
+        )
+        assert (
+            '--source-refresh-targets-sha256 "$FOTMOB_PARAM_SOURCE_REFRESH_TARGETS_SHA256"'
         ) in task.bash_command
+        assert (
+            task.env["FOTMOB_PARAM_SOURCE_REFRESH_TARGETS_SHA256"]
+            == "{{ params.source_refresh_targets_sha256 }}"
+        )
+        assert "{{ params." not in task.bash_command
         assert '--next-build-id ""' in task.bash_command
         assert "--season " not in task.bash_command
         assert "--leagues " not in task.bash_command
@@ -459,7 +478,11 @@ class TestDynamicDiscoveryDag:
             "{{ (dag_run.conf.get('fotmob_publication') or {})"
             ".get('generation_id', '') }}"
         )
-        assert f'--publication-generation-id "{generation}"' in task.bash_command
+        assert '--publication-generation-id "$FOTMOB_PUB_GENERATION_ID"' in (
+            task.bash_command
+        )
+        assert task.env["FOTMOB_PUB_GENERATION_ID"] == generation
+        assert "dag_run.conf" not in task.bash_command
         for argument in (
             "--publication-schema",
             "--publication-source",
@@ -1512,3 +1535,47 @@ def test_failed_scraper_runs_validation_and_blocks_publication(tmp_path, reason)
     assert candidate.upstream_task_ids == {"validate_data"}
     assert candidate._init_kwargs.get("trigger_rule", "all_success") == "all_success"
     assert mod.seal_publication.upstream_task_ids == {candidate.task_id}
+
+
+def test_validate_data_and_replay_proof_reject_oversized_file_before_read(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from airflow.exceptions import AirflowException
+
+    mod = _reload_dag_module()
+    report = tmp_path / "oversized.json"
+    report.write_bytes(b"{}")
+
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda _self: pytest.fail("read_bytes called before stat size check"),
+    )
+    original_stat = Path.stat
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *a, **kw: SimpleNamespace(st_size=65 * 1024 * 1024)
+        if self == report
+        else original_stat(self, *a, **kw),
+    )
+
+    with pytest.raises(AirflowException, match="unsafe byte size"):
+        mod.validate_data(result_path=str(report))
+
+    dag_run = SimpleNamespace(
+        run_id="issue930_replay_a1__11111111111111111111111111111111",
+        conf={},
+        get_task_instance=lambda task_id: SimpleNamespace(
+            state="success" if task_id == "validate_publication_writer_fence" else "failed",
+            try_number=1,
+        ),
+    )
+    ti = SimpleNamespace(task_id=mod.REPLAY_MISSING_INPUT_PROOF_TASK_ID, try_number=1)
+    with pytest.raises(AirflowException, match="unsafe byte size"):
+        mod.prove_replay_missing_player_inputs(
+            result_path=str(report), dag_run=dag_run, ti=ti
+        )

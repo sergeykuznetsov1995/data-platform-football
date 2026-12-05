@@ -111,3 +111,23 @@ def test_less_than_retry_bound_remaining_means_exhausted(tmp_path):
     state.finalize(lease, requests=TRANSFER_MAX_REQUESTS - 3, direct_bytes=0)
     assert read_transfer_status(NOW, path=path)["budget_exhausted"]
     assert state.reserve(NOW) is None
+
+
+def test_batch_completions_and_stale_budget_pruning(tmp_path):
+    import json
+
+    path = tmp_path / "transfers.sqlite3"
+    state = TransferState(path)
+    old_day = NOW - timedelta(days=45)
+    old_lease = state.reserve(old_day)
+    state.finalize(old_lease, requests=5, direct_bytes=128)
+
+    lease = state.reserve(NOW)
+    state.finalize(lease, requests=1, direct_bytes=64)
+    state.record_completions([47, 55, 87], NOW)
+
+    with sqlite3.connect(path) as conn:
+        raw = json.loads(conn.execute("SELECT payload FROM transfer_state WHERE id = 1").fetchone()[0])
+    assert old_day.date().isoformat() not in raw["budgets"]
+    assert NOW.date().isoformat() in raw["budgets"]
+    assert set(raw["completions"]) == {"47", "55", "87"}

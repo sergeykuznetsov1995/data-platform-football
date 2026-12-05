@@ -973,3 +973,22 @@ def test_session_level_query_parameters_are_cleared_before_signing():
     session.params["v"] = "1"
     FotMobTransport(session=session)
     assert session.params == {}
+
+
+def test_shared_pause_publishes_outside_guard_lock():
+    from types import SimpleNamespace
+
+    locked_during_publish = []
+
+    class SharedGuard:
+        def pause(self, _until, _reason):
+            locked_during_publish.append(transport._guard_lock.locked())
+
+        def pause_state(self):
+            return None
+
+    limiter = SimpleNamespace(acquire=lambda timeout=None: True, shared=SharedGuard())
+    transport = FotMobTransport(rate_limiter=limiter)
+    transport._pause(30, "retry_after")
+    assert locked_during_publish == [False]
+    assert transport._pause_pending is False

@@ -4209,3 +4209,41 @@ def test_min_flush_interval_defers_auto_flush_and_paces_explicit_flush():
         [TableRows("fotmob_matches", [row_c], "matches")],
     )
     assert not any(kind == "sleep" for kind, _ in events[after_start:])
+
+
+def test_latest_match_source_does_not_poison_index_on_transient_trino_error():
+    from scrapers.fotmob.repository import PARSER_VERSION
+
+    calls = [0]
+
+    class FlakyTrino:
+        def table_exists(self, _schema, _table):
+            return True
+
+        def execute_query(self, _sql):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("transient Trino timeout")
+            columns = (*FotMobRepository._READ_COLUMNS, "target_type")
+            values = {col: None for col in columns}
+            values.update(
+                target_key="https://www.fotmob.com/api/data/matchDetails?matchId=99",
+                target_type="match",
+                parser_version=PARSER_VERSION,
+                status="success",
+                fetched_at="2026-10-20T12:00:00+00:00",
+                completed_at="2026-10-20T12:00:01+00:00",
+                capabilities_json='{"source_observed_at": "2026-10-20T12:00:00+00:00"}',
+            )
+            return [tuple(values[col] for col in columns)]
+
+    writer = RecordingWriter()
+    writer._get_trino_manager = lambda: FlakyTrino()
+    repo = FotMobRepository(writer=writer)
+
+    with pytest.raises(RuntimeError, match="transient Trino timeout"):
+        repo.latest_match_source("https://www.fotmob.com/api/data/matchDetails?matchId=99")
+    assert repo._match_source_index is None
+
+    found = repo.latest_match_source("https://www.fotmob.com/api/data/matchDetails?matchId=99")
+    assert found is not None and found["status"] == "success"

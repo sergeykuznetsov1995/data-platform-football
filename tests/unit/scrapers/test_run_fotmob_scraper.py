@@ -361,8 +361,6 @@ def test_transfer_flush_failure_does_not_mark_empty_stream_complete(transfer_run
 
 
 def test_transfer_profile_failure_cannot_shrink_into_complete(transfer_runner):
-    from scrapers.fotmob.transfers import TransferState
-
     mod, args, instant = transfer_runner
     service, transport, repository = _transfer_service((47, 48))
     service.discover_catalog()
@@ -5312,7 +5310,14 @@ def _fake_psycopg2(
     monkeypatch.setattr(lease_module, "_poll", lambda connection, timeout: None)
 
     def connect(dsn, **kwargs):
-        assert kwargs == {"async_": True, "connect_timeout": 5}
+        assert kwargs == {
+            "async_": True,
+            "connect_timeout": 5,
+            "keepalives": 1,
+            "keepalives_idle": 15,
+            "keepalives_interval": 5,
+            "keepalives_count": 3,
+        }
         connections.append(dsn)
         connection = _FakeConnection(answers, executed)
         if opened is not None:
@@ -5946,3 +5951,27 @@ class TestFotmobDebtQueue:
         mod._build_native_service(parser.parse_args(["--mode", "daily"]), "run-daily")
         mod._build_native_service(parser.parse_args(["--mode", "replay"]), "run-replay")
         assert captured == [65.0, 0.0]
+
+
+def test_safe_run_id_accepts_none_and_blank_strings():
+    from dags.scripts import run_fotmob_scraper as mod
+
+    assert mod._safe_run_id(None) == "run"
+    assert mod._safe_run_id("") == "run"
+    assert mod._safe_run_id("...") == "run"
+
+
+def test_transfers_releases_unused_reservation_on_unhandled_error(transfer_runner):
+    from scrapers.fotmob.transfers import TransferState, read_transfer_status
+
+    mod, args, instant = transfer_runner
+    service, _, _ = _transfer_service((47,))
+    service.discover_catalog = MagicMock(side_effect=RuntimeError("unexpected crash"))
+
+    with pytest.raises(RuntimeError, match="unexpected crash"):
+        _run_native_admitted(mod, args, service=service)
+
+    status = read_transfer_status(instant)
+    assert status["daily_budget"]["reserved"] is False
+    assert status["daily_budget"]["requests"] == 0
+    assert TransferState().reserve(instant) is not None

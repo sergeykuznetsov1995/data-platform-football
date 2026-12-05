@@ -154,3 +154,26 @@ def test_from_env_optional_and_required(monkeypatch):
     assert FotMobRawStore.from_env() is None
     with pytest.raises(RawStoreError):
         FotMobRawStore.from_env(optional=False)
+
+
+def test_store_repairs_corrupted_gzip_raising_zlib_error(tmp_path, monkeypatch):
+    import gzip
+    import zlib
+
+    store = _store(tmp_path)
+    target = canonicalize_target("allLeagues")
+    body = b'{"ok": true}'
+    record = store.store(target, body)
+
+    fresh = _store(tmp_path)
+    real_decompress = gzip.decompress
+    monkeypatch.setattr(
+        gzip,
+        "decompress",
+        lambda _data: (_ for _ in ()).throw(zlib.error("corrupt deflate stream")),
+    )
+    repaired = fresh.store(target, body)
+    monkeypatch.setattr(gzip, "decompress", real_decompress)
+
+    assert repaired.content_hash == record.content_hash
+    assert fresh.load(target)[0] == body

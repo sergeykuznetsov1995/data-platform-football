@@ -384,3 +384,17 @@ def test_signer_loads_once_for_concurrent_workers():
     assert [_body(result.header)["url"] for result in results] == [
         f"/api/data/{index}" for index in range(8)
     ]
+
+
+def test_backward_clock_jump_expires_cached_params():
+    clock = Clock()
+    loads = iter([PARAMS, OTHER])
+    signer = MasRequestSigner(
+        load_params=lambda: next(loads),
+        now_ms=clock,
+        min_refresh_seconds=MAS_MIN_REFRESH_SECONDS,
+        max_age_seconds=MAS_MAX_AGE_SECONDS,
+    )
+    assert signer.prepare() == PARAMS
+    clock.advance(-5)  # NTP backward jump: cached loaded_at is now in the future
+    assert signer.prepare() == OTHER

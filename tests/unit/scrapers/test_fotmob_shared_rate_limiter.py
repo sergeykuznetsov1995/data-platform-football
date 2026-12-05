@@ -358,3 +358,31 @@ def test_worker_count_does_not_change_shared_policy(monkeypatch, workers):
     local = RefundableRateLimiter(max_requests=60, window_seconds=60, burst_size=workers)
     shared = runner._with_shared_rpm_ceiling(local, workers=workers).shared
     assert (shared.rpm, shared.burst) == (60.0, 4.0)
+
+
+def test_pause_state_uses_bounded_ttl_cache_and_invalidates_on_pause_or_refusal():
+    now = [100.0]
+    limiter, connection = _limiter(
+        rows=[None], clock=lambda: now[0], pause_cache_ttl=1.0
+    )
+    connection.executed.clear()
+
+    assert limiter.pause_state() is None
+    now[0] += 0.25
+    assert limiter.pause_state() is None
+    assert sum("SELECT blocked_until" in sql for sql, _ in connection.executed) == 1
+
+    # Refusal in try_take drops cached None so a cross-process pause is seen immediately.
+    until = datetime.now(timezone.utc) + timedelta(minutes=5)
+    connection.pause = (until, "retry_after")
+    assert limiter.try_take() is False
+    assert limiter.pause_state() == (until, "retry_after")
+
+    # Local pause() also invalidates any cached state immediately.
+    longer = until + timedelta(minutes=10)
+    limiter.pause(longer, "ban")
+    assert limiter.pause_state() == (longer, "ban")
+
+    limiter.close()
+    assert connection.closed is True
+    limiter.close()  # idempotent under lock

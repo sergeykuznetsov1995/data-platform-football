@@ -596,6 +596,9 @@ def prove_replay_missing_player_inputs(
 
     path = Path(result_path)
     try:
+        size = path.stat().st_size
+        if size <= 0 or size > 64 * 1024 * 1024:
+            raise AirflowException("FotMob replay report has an unsafe byte size")
         raw = path.read_bytes()
     except OSError as exc:
         raise AirflowException(
@@ -763,7 +766,11 @@ def validate_data(
 
     logger = logging.getLogger(__name__)
     try:
-        raw_result = Path(result_path).read_bytes()
+        report_file = Path(result_path)
+        report_size = report_file.stat().st_size
+        if report_size <= 0 or report_size > 32 * 1024 * 1024:
+            raise AirflowException("FotMob report has an unsafe byte size")
+        raw_result = report_file.read_bytes()
         if not raw_result or len(raw_result) > 32 * 1024 * 1024:
             raise AirflowException("FotMob report has an unsafe byte size")
         result = json.loads(raw_result.decode("utf-8"))
@@ -1145,39 +1152,66 @@ with DAG(
 cd /opt/airflow && \\
 /usr/bin/rm -f -- "{RESULT_PATH}" && \\
 python dags/scripts/run_fotmob_scraper.py \\
-    --publication-generation-id "{PUBLICATION_GENERATION_TEMPLATE}" \\
-    --publication-schema "{PUBLICATION_BINDING_TEMPLATE["schema"]}" \\
-    --publication-source "{PUBLICATION_BINDING_TEMPLATE["source"]}" \\
-    --publication-owner "{PUBLICATION_BINDING_TEMPLATE["owner"]}" \\
-    --publication-data-interval-start "{PUBLICATION_BINDING_TEMPLATE["data_interval_start"]}" \\
-    --publication-data-interval-end "{PUBLICATION_BINDING_TEMPLATE["data_interval_end"]}" \\
-    --publication-runtime-fingerprint "{PUBLICATION_BINDING_TEMPLATE["runtime_fingerprint"]}" \\
-    --mode "{{{{ params.mode }}}}" \\
-    --catalog-contract "{{{{ params.catalog_contract }}}}" \\
-    --daily-contract "{{{{ params.daily_contract }}}}" \\
-    --competition-scope-file "{{{{ params.competition_scope_file }}}}" \\
-    --competition-scope-sha256 "{{{{ params.competition_scope_sha256 }}}}" \\
-    --competition-ids-sha256 "{{{{ params.competition_ids_sha256 }}}}" \\
-    --source-refresh-profile "{{{{ params.source_refresh_profile }}}}" \\
-    --source-refresh-targets-sha256 "{{{{ params.source_refresh_targets_sha256 }}}}" \\
-    --entities "{{{{ params.entities }}}}" \\
-    --max-requests "{{{{ params.max_requests }}}}" \\
-    --max-direct-mib "{{{{ params.max_direct_mib }}}}" \\
-    --max-proxy-mib "{{{{ params.max_proxy_mib }}}}" \\
-    --competition-limit "{{{{ params.competition_limit }}}}" \\
-    --season-limit "{{{{ params.season_limit }}}}" \\
-    --match-limit "{{{{ params.match_limit }}}}" \\
-    --team-limit "{{{{ params.team_limit }}}}" \\
-    --player-limit "{{{{ params.player_limit }}}}" \\
-    --max-attempts "{{{{ params.max_attempts }}}}" \\
+    --publication-generation-id "$FOTMOB_PUB_GENERATION_ID" \\
+    --publication-schema "$FOTMOB_PUB_SCHEMA" \\
+    --publication-source "$FOTMOB_PUB_SOURCE" \\
+    --publication-owner "$FOTMOB_PUB_OWNER" \\
+    --publication-data-interval-start "$FOTMOB_PUB_DATA_INTERVAL_START" \\
+    --publication-data-interval-end "$FOTMOB_PUB_DATA_INTERVAL_END" \\
+    --publication-runtime-fingerprint "$FOTMOB_PUB_RUNTIME_FINGERPRINT" \\
+    --mode "$FOTMOB_PARAM_MODE" \\
+    --catalog-contract "$FOTMOB_PARAM_CATALOG_CONTRACT" \\
+    --daily-contract "$FOTMOB_PARAM_DAILY_CONTRACT" \\
+    --competition-scope-file "$FOTMOB_PARAM_COMPETITION_SCOPE_FILE" \\
+    --competition-scope-sha256 "$FOTMOB_PARAM_COMPETITION_SCOPE_SHA256" \\
+    --competition-ids-sha256 "$FOTMOB_PARAM_COMPETITION_IDS_SHA256" \\
+    --source-refresh-profile "$FOTMOB_PARAM_SOURCE_REFRESH_PROFILE" \\
+    --source-refresh-targets-sha256 "$FOTMOB_PARAM_SOURCE_REFRESH_TARGETS_SHA256" \\
+    --entities "$FOTMOB_PARAM_ENTITIES" \\
+    --max-requests "$FOTMOB_PARAM_MAX_REQUESTS" \\
+    --max-direct-mib "$FOTMOB_PARAM_MAX_DIRECT_MIB" \\
+    --max-proxy-mib "$FOTMOB_PARAM_MAX_PROXY_MIB" \\
+    --competition-limit "$FOTMOB_PARAM_COMPETITION_LIMIT" \\
+    --season-limit "$FOTMOB_PARAM_SEASON_LIMIT" \\
+    --match-limit "$FOTMOB_PARAM_MATCH_LIMIT" \\
+    --team-limit "$FOTMOB_PARAM_TEAM_LIMIT" \\
+    --player-limit "$FOTMOB_PARAM_PLAYER_LIMIT" \\
+    --max-attempts "$FOTMOB_PARAM_MAX_ATTEMPTS" \\
     --next-build-id "" \\
-    --requests-per-minute "{{{{ params.requests_per_minute }}}}" \\
-    --deadline "{{{{ params.deadline }}}}" \\
+    --requests-per-minute "$FOTMOB_PARAM_REQUESTS_PER_MINUTE" \\
+    --deadline "$FOTMOB_PARAM_DEADLINE" \\
     --workers 4 \\
     --output "{RESULT_PATH}"
 """,
         env={
             "FOTMOB_SCOPE_JSON": "{{ params.scope | tojson }}",
+            "FOTMOB_PUB_GENERATION_ID": PUBLICATION_GENERATION_TEMPLATE,
+            "FOTMOB_PUB_SCHEMA": PUBLICATION_BINDING_TEMPLATE["schema"],
+            "FOTMOB_PUB_SOURCE": PUBLICATION_BINDING_TEMPLATE["source"],
+            "FOTMOB_PUB_OWNER": PUBLICATION_BINDING_TEMPLATE["owner"],
+            "FOTMOB_PUB_DATA_INTERVAL_START": PUBLICATION_BINDING_TEMPLATE["data_interval_start"],
+            "FOTMOB_PUB_DATA_INTERVAL_END": PUBLICATION_BINDING_TEMPLATE["data_interval_end"],
+            "FOTMOB_PUB_RUNTIME_FINGERPRINT": PUBLICATION_BINDING_TEMPLATE["runtime_fingerprint"],
+            "FOTMOB_PARAM_MODE": "{{ params.mode }}",
+            "FOTMOB_PARAM_CATALOG_CONTRACT": "{{ params.catalog_contract }}",
+            "FOTMOB_PARAM_DAILY_CONTRACT": "{{ params.daily_contract }}",
+            "FOTMOB_PARAM_COMPETITION_SCOPE_FILE": "{{ params.competition_scope_file }}",
+            "FOTMOB_PARAM_COMPETITION_SCOPE_SHA256": "{{ params.competition_scope_sha256 }}",
+            "FOTMOB_PARAM_COMPETITION_IDS_SHA256": "{{ params.competition_ids_sha256 }}",
+            "FOTMOB_PARAM_SOURCE_REFRESH_PROFILE": "{{ params.source_refresh_profile }}",
+            "FOTMOB_PARAM_SOURCE_REFRESH_TARGETS_SHA256": "{{ params.source_refresh_targets_sha256 }}",
+            "FOTMOB_PARAM_ENTITIES": "{{ params.entities }}",
+            "FOTMOB_PARAM_MAX_REQUESTS": "{{ params.max_requests }}",
+            "FOTMOB_PARAM_MAX_DIRECT_MIB": "{{ params.max_direct_mib }}",
+            "FOTMOB_PARAM_MAX_PROXY_MIB": "{{ params.max_proxy_mib }}",
+            "FOTMOB_PARAM_COMPETITION_LIMIT": "{{ params.competition_limit }}",
+            "FOTMOB_PARAM_SEASON_LIMIT": "{{ params.season_limit }}",
+            "FOTMOB_PARAM_MATCH_LIMIT": "{{ params.match_limit }}",
+            "FOTMOB_PARAM_TEAM_LIMIT": "{{ params.team_limit }}",
+            "FOTMOB_PARAM_PLAYER_LIMIT": "{{ params.player_limit }}",
+            "FOTMOB_PARAM_MAX_ATTEMPTS": "{{ params.max_attempts }}",
+            "FOTMOB_PARAM_REQUESTS_PER_MINUTE": "{{ params.requests_per_minute }}",
+            "FOTMOB_PARAM_DEADLINE": "{{ params.deadline }}",
             "PYTHONPATH": "/opt/airflow:/opt/airflow/dags",
             "PATH": "/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin",
             "HOME": "/home/airflow",

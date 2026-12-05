@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 SHARED_RATE_LIMIT_TABLE = "fotmob_shared_rate_limit"
 FOTMOB_SHARED_RPM = 60.0
 FOTMOB_SHARED_BURST = 4.0
+PAUSE_CACHE_TTL_SECONDS = 1.0
 
 
 class RefundableRateLimiter(RateLimiter):
@@ -62,6 +63,8 @@ class PgSharedRateLimiter:
         burst: float = FOTMOB_SHARED_BURST,
         connection: Optional[Any] = None,
         connection_factory=None,
+        clock=time.monotonic,
+        pause_cache_ttl: float = PAUSE_CACHE_TTL_SECONDS,
     ) -> None:
         self.key = key
         self.rpm = float(rpm)
@@ -69,6 +72,9 @@ class PgSharedRateLimiter:
         if not all(math.isfinite(value) and value > 0 for value in (self.rpm, self.burst)):
             raise ValueError("FotMob shared limits must be finite and positive")
         self._lock = threading.Lock()
+        self._clock = clock
+        self._pause_cache_ttl = max(0.0, float(pause_cache_ttl))
+        self._pause_cache: Optional[tuple[float, Any]] = None
         if connection_factory is None:
             def connection_factory():
                 import psycopg2
@@ -145,6 +151,8 @@ class PgSharedRateLimiter:
             raise ValueError("FotMob shared rate policy mismatch")
 
     def pause(self, until, reason: str) -> None:
+        with self._lock:
+            self._pause_cache = None
         self._query(f"""
             UPDATE {SHARED_RATE_LIMIT_TABLE}
                SET blocked_until = GREATEST(blocked_until, %s),
@@ -153,12 +161,26 @@ class PgSharedRateLimiter:
                                       THEN 'ban' ELSE %s END
              WHERE key = %s
         """, (until, reason, self.key))
+        with self._lock:
+            self._pause_cache = None
 
     def pause_state(self):
-        return self._query(f"""
+        if self._pause_cache_ttl > 0:
+            with self._lock:
+                cached = self._pause_cache
+                if cached is not None:
+                    checked_at, state = cached
+                    now = self._clock()
+                    if 0 <= now - checked_at < self._pause_cache_ttl:
+                        return state
+        state = self._query(f"""
             SELECT blocked_until, stop_reason FROM {SHARED_RATE_LIMIT_TABLE}
              WHERE key = %s AND blocked_until > clock_timestamp()
         """, (self.key,), fetch=True)
+        if self._pause_cache_ttl > 0:
+            with self._lock:
+                self._pause_cache = (self._clock(), state)
+        return state
 
     def try_take(self) -> bool:
         import psycopg2
@@ -168,7 +190,7 @@ class PgSharedRateLimiter:
             "(clock_timestamp() - r.updated_at)) * r.rate_per_second)"
         )
         try:
-            return self._query(f"""
+            taken = self._query(f"""
                 UPDATE {SHARED_RATE_LIMIT_TABLE} r
                    SET tokens = {refill} - 1,
                        updated_at = clock_timestamp()
@@ -177,12 +199,26 @@ class PgSharedRateLimiter:
                    AND {refill} >= 1
                 RETURNING tokens
             """, (self.key,), fetch=True) is not None
+            if not taken:
+                # Token refusal may be caused by a newly published cross-process pause;
+                # drop cached None so the next loop observes the pause immediately.
+                with self._lock:
+                    if self._pause_cache is not None and self._pause_cache[1] is None:
+                        self._pause_cache = None
+            return taken
         except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            with self._lock:
+                self._pause_cache = None
             return False
 
     def close(self) -> None:
-        if self._connection is not None:
-            self._connection.close()
+        with self._lock:
+            if self._connection is not None:
+                try:
+                    self._connection.close()
+                finally:
+                    self._connection = None
+            self._pause_cache = None
 
 
 class CompositeRateLimiter:

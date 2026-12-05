@@ -15,7 +15,7 @@ import json
 import re
 import sys
 import threading
-from collections import Counter
+from collections import Counter, deque
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +30,7 @@ except ImportError:  # installed as sibling single-file copies
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_STREAM_BODY_BYTES = 128 * 1024 * 1024
+MAX_TRACKED_FILES = 256
 _STREAM_CHUNK_BYTES = 64 * 1024
 _MAX_JSON_DEPTH = 128
 _MAX_NUMBER_CHARS = 4096
@@ -565,7 +566,7 @@ class EventReceiver:
         self.filtered_total = 0
         self.malformed_total = 0
         self.last_event_at: str | None = None
-        self.files: list[str] = []
+        self.files: deque[str] = deque(maxlen=MAX_TRACKED_FILES)
         self.clubelo_enabled = clubelo_root is not None
         self._clubelo_lock = threading.Lock()
         self._clubelo_pending = Counter()
