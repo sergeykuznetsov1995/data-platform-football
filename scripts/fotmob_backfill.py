@@ -2014,7 +2014,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("command", choices=("run", "recover"))
     parser.add_argument(
-        "--compose-file", type=Path, default=root / "deploy/fotmob/airflow.compose.yaml"
+        "--compose-file", type=Path, default=root / "deploy/fotmob/isolated.compose.yaml"
     )
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--deployment-report", type=Path, required=True)

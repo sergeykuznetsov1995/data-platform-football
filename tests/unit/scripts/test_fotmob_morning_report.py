@@ -440,7 +440,7 @@ def test_pairs_predicate_stays_one_term_per_season_for_bootstrap_size():
 
 
 def test_refresh_staging_is_owned_by_standard_cleanup(db, monkeypatch):
-    from scripts.fotmob_cleanup import STAGING_RE
+    from scrapers.fotmob.load_meter import EPHEMERAL_STAGE_RE
 
     setup_scope(db)
     manifest(db, "cal")
@@ -451,7 +451,7 @@ def test_refresh_staging_is_owned_by_standard_cleanup(db, monkeypatch):
     stages = [query.split()[2].removeprefix(c1.PREFIX) for query in db.queries
               if query.startswith("CREATE TABLE iceberg.bronze.") and "__stg_" in query]
     assert len(stages) == 2
-    assert all(STAGING_RE.fullmatch(stage) for stage in stages)
+    assert all(EPHEMERAL_STAGE_RE.fullmatch(stage) for stage in stages)
 
 
 def test_contract_change_requires_explicit_rebootstrap(db, monkeypatch):

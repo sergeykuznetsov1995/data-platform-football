@@ -2100,7 +2100,7 @@ def connect_from_env(*, catalog: str, schema: str) -> QueryClient:
 
 def build_parser() -> argparse.ArgumentParser:
     default_compose = (
-        Path(__file__).resolve().parents[1] / "deploy/fotmob/airflow.compose.yaml"
+        Path(__file__).resolve().parents[1] / "deploy/fotmob/isolated.compose.yaml"
     )
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("verify",))

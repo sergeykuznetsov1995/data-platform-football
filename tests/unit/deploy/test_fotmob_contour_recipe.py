@@ -25,15 +25,13 @@ def test_fotmob_recipes_use_source_trino_credentials():
 
     root = Path(__file__).resolve().parents[3]
     password_mapping = "${TRINO_SRC_FOTMOB_PASSWORD:?set FotMob source Trino password}"
-    for name in ("isolated.compose.yaml", "airflow.compose.yaml"):
-        text = (root / "deploy" / "fotmob" / name).read_text()
-        recipe = yaml.safe_load(text)
-        anchor = "x-fm-airflow-common" if name == "isolated.compose.yaml" else "x-airflow-common"
-        environment = recipe[anchor]["environment"]
-        assert environment["TRINO_USER"] == "src_fotmob"
-        assert environment["TRINO_PASSWORD"] == password_mapping
-        assert "    TRINO_USER: src_fotmob" in text.splitlines()
-        assert f"    TRINO_PASSWORD: {password_mapping}" in text.splitlines()
+    text = (root / "deploy" / "fotmob" / "isolated.compose.yaml").read_text()
+    recipe = yaml.safe_load(text)
+    environment = recipe["x-fm-airflow-common"]["environment"]
+    assert environment["TRINO_USER"] == "src_fotmob"
+    assert environment["TRINO_PASSWORD"] == password_mapping
+    assert "    TRINO_USER: src_fotmob" in text.splitlines()
+    assert f"    TRINO_PASSWORD: {password_mapping}" in text.splitlines()
 
 
 def test_shared_compose_preserves_generic_credentials_and_maps_source_password():
@@ -64,7 +62,7 @@ SCRIPTS = (
     DEPLOY / "b6_deliver.sh",
     DEPLOY / "window_alert.sh",
 )
-# Ровно шесть корневых DAG изолята (Silver FotMob удалён в #1590).
+# Ровно семь корневых DAG изолята (Silver FotMob удалён в #1590, C1 добавлен в #1896).
 CONTOUR_DAGS = {
     "dag_ingest_fotmob.py",
     "dag_trigger_fotmob_daily.py",
@@ -301,3 +299,14 @@ def test_runbook_never_runs_compose_up_without_no_deps() -> None:
         for line in path.read_text(encoding="utf-8").splitlines():
             if re.search(r"\bup( -d)?\b", line) and ("compose" in line or line.lstrip().startswith("fmc ")):
                 assert "--no-deps" in line, f"{path.name}: {line.strip()}"
+
+
+@pytest.mark.unit
+def test_b6_deliver_checks_all_seven_contour_dags() -> None:
+    expected_dags = {path.removesuffix(".py") for path in CONTOUR_DAGS}
+    assert len(expected_dags) == 7
+    b6_text = (DEPLOY / "b6_deliver.sh").read_text(encoding="utf-8")
+    parsed_query = next(line for line in b6_text.splitlines() if "parsed=$(" in line)
+    for dag_id in expected_dags:
+        assert f"'{dag_id}'" in parsed_query
+    assert '[ "$parsed" = 7 ]' in b6_text
