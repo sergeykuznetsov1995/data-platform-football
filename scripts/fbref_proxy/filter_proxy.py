@@ -236,6 +236,11 @@ _TLS_ECH_EXTENSION_TYPES = frozenset({0xFE0D, 0xFFCE})
 LEASE_UPSTREAM_CONNECT_TIMEOUT_SECONDS = 5.0
 LEASE_PROVIDER_HEAD_TIMEOUT_SECONDS = 4.0
 LEASE_UPSTREAM_FAILOVER_ATTEMPTS = 2
+# Bound how long a pump waits for peer reservation turnover when available
+# lease bytes reach zero. Without a ceiling, idle provider readers holding
+# the final reserved bytes deadlock up to the 7200s lease TTL against staged
+# client uploads (including TLS close_notify on browser teardown).
+LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS = 5.0
 SOFASCORE_CANARY_EXIT_PROBE_HOST = "api.ipify.org"
 CONTROL_TOKEN = ""
 TRANSFERMARKT_CONTROL_TOKEN = ""
@@ -2800,7 +2805,7 @@ def _notify_reservation_turnover() -> None:
 
 
 async def _wait_for_reservation_turnover(lease: Lease) -> None:
-    """Wait no longer than the lease TTL for another exact I/O reservation."""
+    """Wait bounded time (never past lease TTL) for another exact I/O reservation."""
 
     waiter = asyncio.get_running_loop().create_future()
     _RESERVATION_TURNOVER_WAITERS.add(waiter)
@@ -2810,7 +2815,12 @@ async def _wait_for_reservation_turnover(lease: Lease) -> None:
         # makes close/revoke visible before this coroutine suspends.
         if not lease.usable or _lease_authoritative_remaining(lease) <= 0:
             return
-        async with asyncio.timeout(_lease_operation_timeout(lease)):
+        async with asyncio.timeout(
+            _lease_operation_timeout(
+                lease,
+                ceiling_seconds=LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS,
+            )
+        ):
             await waiter
     finally:
         _RESERVATION_TURNOVER_WAITERS.discard(waiter)

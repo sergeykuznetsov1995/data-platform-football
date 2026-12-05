@@ -175,3 +175,79 @@ def test_fbref_copy_preserves_non_fbref_selection_and_host_contracts():
         assert fbref._lease_host_allowed(lease, host, port) == (
             shared._lease_host_allowed(lease, host, port)
         )
+
+
+def test_fbref_reservation_turnover_timeout_breaks_up_down_deadlock(monkeypatch):
+    import asyncio
+
+    fbref = _load(FBREF_FILTER, "fbref_filter_turnover_deadlock")
+    assert fbref.LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS == 5.0
+    monkeypatch.setattr(fbref, "LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS", 0.05)
+
+    now = fbref._wall_time()
+    lease = fbref.Lease(
+        lease_id="fbref-deadlock-test",
+        token="secret",
+        upstream=("pool.invalid", 10000, "u", "p"),
+        created_at=now,
+        expires_at=now + 7200.0,
+        max_bytes=128,
+        dag_id="dag_fbref_history_controller",
+        run_id="run-deadlock",
+        source="fbref",
+    )
+
+    class _ClientReader:
+        def __init__(self, chunks):
+            self._chunks = list(chunks)
+
+        async def read(self, _size):
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class _RecordingWriter:
+        def __init__(self):
+            self.closed = False
+
+        def write(self, _data):
+            pass
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    srv_writer = _RecordingWriter()
+    peer_writer = _RecordingWriter()
+    lease.tunnel_writers.update({srv_writer, peer_writer})
+    # Simulate idle down readers holding every remaining byte of the lease
+    # (available == 0, authoritative_remaining == 128), while an up pump reads
+    # client bytes (e.g. a CF POST or TLS close_notify on browser teardown).
+    reserved = fbref._reserve_lease_bytes(lease, 128)
+    assert reserved == 128
+    lease.provider_reserved_bytes = 128
+    assert fbref._lease_remaining(lease) == 0
+    assert fbref._lease_authoritative_remaining(lease) == 128
+
+    async def exercise():
+        await asyncio.wait_for(
+            fbref._pump(
+                _ClientReader([b"0123456789abcdef", b""]),
+                srv_writer,
+                "challenges.cloudflare.com",
+                {},
+                lease=lease,
+                direction="up",
+            ),
+            timeout=1.0,
+        )
+
+    asyncio.run(exercise())
+
+    assert lease.accounting_uncertain is True
+    assert lease.closed is True
+    assert lease.budget_exceeded is True
+    assert lease.staged_client_bytes == 0
+    assert srv_writer.closed is True
+    assert peer_writer.closed is True
+    assert fbref._RESERVATION_TURNOVER_WAITERS == set()

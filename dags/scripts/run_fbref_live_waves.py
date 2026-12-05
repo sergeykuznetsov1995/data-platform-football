@@ -347,6 +347,8 @@ def _run(args: argparse.Namespace) -> int:
         (FBREF_PRODUCTION_SAFETY_REQUEST_LIMIT, FBREF_PRODUCTION_SAFETY_BYTE_LIMIT_MIB),
         (100, 50),
     }
+    if str(args.run_type).strip().casefold() == "backfill":
+        live_profiles.add((160, 80))
     requested_profile = (int(args.request_limit), int(args.byte_limit_mb))
     if requested_profile not in live_profiles:
         raise ValueError("Unsupported FBref live safety profile")
