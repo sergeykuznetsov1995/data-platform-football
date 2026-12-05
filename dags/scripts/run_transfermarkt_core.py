@@ -15,10 +15,17 @@ from contextlib import closing
 from dataclasses import asdict
 import gzip
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
+import uuid
+
+MAX_FIXTURE_JSON_BYTES = 32 * 1024 * 1024
+MAX_FIXTURE_BLOB_BYTES = 64 * 1024 * 1024
+MAX_FIXTURE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 
 
 if __name__ == "__main__" and not __package__:
@@ -53,14 +60,46 @@ def _parser():
     return parser
 
 
+def _safe_fixture_child(root_resolved: Path, candidate: Path) -> Path:
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Fixture path escapes root: {candidate}")
+    return candidate
+
+
+def _read_bounded_bytes(path: Path, max_bytes: int) -> bytes:
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"Fixture file exceeds {max_bytes} bytes: {path}")
+    data = path.read_bytes()
+    if len(data) > max_bytes:
+        raise ValueError(f"Fixture file exceeds {max_bytes} bytes: {path}")
+    return data
+
+
+def _decompress_bounded(compressed: bytes, max_bytes: int = MAX_FIXTURE_DECOMPRESSED_BYTES) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        body = stream.read(max_bytes + 1)
+    if len(body) > max_bytes:
+        raise ValueError(f"Decompressed fixture exceeds {max_bytes} bytes")
+    return body
+
+
 def _load_records(root):
-    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    root_resolved = root.resolve()
+    manifest_path = _safe_fixture_child(root_resolved, root / "manifest.json")
+    manifest = json.loads(_read_bounded_bytes(manifest_path, MAX_FIXTURE_JSON_BYTES).decode("utf-8"))
     records = {}
     hashes_by_capture = {}
     for fixture in manifest["fixtures"]:
         capture_id = fixture["capture_id"]
-        path = root / "captures" / fixture["endpoint"] / f"{capture_id}.json"
-        record = json.loads(path.read_text(encoding="utf-8"))
+        endpoint = str(fixture["endpoint"])
+        if "/" in endpoint or "\\" in endpoint or endpoint in {"", ".", ".."}:
+            raise ValueError(f"Invalid fixture endpoint segment: {endpoint!r}")
+        if "/" in str(capture_id) or "\\" in str(capture_id) or str(capture_id) in {"", ".", ".."}:
+            raise ValueError(f"Invalid fixture capture_id segment: {capture_id!r}")
+        path = _safe_fixture_child(root_resolved, root / "captures" / endpoint / f"{capture_id}.json")
+        record = json.loads(_read_bounded_bytes(path, MAX_FIXTURE_JSON_BYTES).decode("utf-8"))
         if record["capture_id"] != capture_id:
             raise ValueError(f"Capture ID mismatch in {path}")
         if record["endpoint"] != fixture["endpoint"]:
@@ -68,7 +107,10 @@ def _load_records(root):
         body_hash = record["content_hash"]
         if hashes_by_capture.setdefault(capture_id, body_hash) != body_hash:
             raise ValueError("capture_evidence_conflict")
-        blob = root / fixture["blob_file"]
+        blob_rel = str(fixture["blob_file"])
+        if Path(blob_rel).is_absolute():
+            raise ValueError(f"Fixture path escapes root: {blob_rel}")
+        blob = _safe_fixture_child(root_resolved, root / blob_rel)
         url = record["url"]
         if url in records:
             raise ValueError(f"Multiple fixture captures for {url}")
@@ -101,7 +143,7 @@ def _fixture_fetch(records):
         }
         if status == 404:
             return FetchOutcome(status=FetchStatus.RETRY_EXHAUSTED, error="http_404", **evidence)
-        body = gzip.decompress(blob.read_bytes())
+        body = _decompress_bounded(_read_bounded_bytes(blob, MAX_FIXTURE_BLOB_BYTES))
         if hashlib.sha256(body).hexdigest() != record["content_hash"]:
             raise ValueError("body_hash_mismatch")
         text = body.decode("utf-8")
@@ -126,7 +168,7 @@ def _fixture_raw_loader(records):
         record, blob = records[url]
         if record["capture_id"] != capture_id:
             raise ValueError(f"Capture ID mismatch for {url}")
-        return gzip.decompress(blob.read_bytes()), _RawRecord(record)
+        return _decompress_bounded(_read_bounded_bytes(blob, MAX_FIXTURE_BLOB_BYTES)), _RawRecord(record)
 
     return load
 
@@ -148,7 +190,15 @@ def _report(report, plan, path, completion=None):
         summary = {**asdict(report), "plan": asdict(plan)}
         if completion is not None:
             summary["completion"] = completion
-        path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     else:
         print("entity\tstatus\trows")
         for item in report.outcomes:
@@ -512,7 +562,41 @@ def _write_options(args):
         return CommittingConnection(connection)
 
     return {"connection_factory": connection_factory,
-            "writer": TransfermarktIcebergWriter(trino_host=host, trino_port=port)}
+            "writer": TransfermarktIcebergWriter(trino_host=host, trino_port=port, trino_user=user)}
+
+
+def _build_live_client(args):
+    from scrapers.transfermarkt.client import (
+        PROVIDER_GRANT_ENV_VAR,
+        ProxyFilterLeaseProvider,
+        SharedTrafficLedger,
+        TransfermarktHttpClient,
+    )
+    from scrapers.transfermarkt.models import (
+        SCOPE_HARD_PROVIDER_BYTE_CAP,
+        SCOPE_RETRY_LIMIT,
+        SCOPE_SOFT_PROVIDER_BYTE_STOP,
+    )
+
+    control_url = os.getenv("TM_PROXY_CONTROL_URL", "").strip()
+    kwargs = {}
+    if control_url:
+        dag_id = os.getenv("TM_DAG_ID", "").strip() or "dag_ingest_transfermarkt"
+        task_id = os.getenv("AIRFLOW_CTX_TASK_ID", "").strip() or "run_transfermarkt_core"
+        kwargs["lease_provider"] = ProxyFilterLeaseProvider(control_url)
+        kwargs["lease_metadata"] = {
+            "dag_id": dag_id,
+            "run_id": args.cycle_id,
+            "task_id": task_id,
+            "scope": args.scope_id,
+        }
+        if not os.getenv(PROVIDER_GRANT_ENV_VAR, "").strip():
+            kwargs["traffic_ledger"] = SharedTrafficLedger(
+                hard_provider_bytes=SCOPE_HARD_PROVIDER_BYTE_CAP,
+                soft_provider_bytes=SCOPE_SOFT_PROVIDER_BYTE_STOP,
+                retry_limit=SCOPE_RETRY_LIMIT,
+            )
+    return TransfermarktHttpClient(**kwargs)
 
 
 def main(argv=None):
@@ -539,9 +623,7 @@ def main(argv=None):
             fetch = _fixture_fetch(records)
             run = CoreRun(fetch, request_raw_loader=_fixture_raw_loader(records))
         else:
-            from scrapers.transfermarkt.client import TransfermarktHttpClient
-
-            client = TransfermarktHttpClient()
+            client = _build_live_client(args)
             raw_loader = getattr(client, "_raw_store", None)
             raw_loader = raw_loader.load_capture if raw_loader is not None else None
             run = CoreRun(client.fetch, raw_loader=raw_loader)
@@ -578,7 +660,7 @@ def main(argv=None):
         if completion is not None and not completion["passed"]:
             print("Incomplete run:", completion["error"], file=sys.stderr)
             return 1
-    except (ValueError, KeyError, OSError, CoreRunError) as exc:
+    except (ValueError, KeyError, OSError, CoreRunError, RuntimeError) as exc:
         parser.exit(2, f"{parser.prog}: {exc}\n")
     finally:
         if client is not None:

@@ -606,3 +606,11 @@ def test_history_club_values_propagates_failure_and_finalizer_is_all_done(module
     finalizer = _python('finalize_historical_batch')
     trigger_rule = finalizer._init_kwargs['trigger_rule']
     assert trigger_rule == 'all_done'
+
+
+def test_run_historical_scope_uses_transfermarkt_bash_operator_without_env_templating(module):
+    from utils.transfermarkt_bash_operator import TransfermarktBashOperator
+
+    scope = _bash('run_historical_scope')
+    assert isinstance(scope, TransfermarktBashOperator)
+    assert 'env' not in scope.template_fields

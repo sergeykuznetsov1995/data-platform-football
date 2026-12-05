@@ -209,6 +209,10 @@ class TransfermarktTrinoManager(TrinoTableManager):
 class TransfermarktIcebergWriter(IcebergWriter):
     dispatches_journalled_target = True
 
+    def __init__(self, trino_host: str = None, trino_port: int = None, catalog: str = 'iceberg', trino_user: str = None):
+        super().__init__(trino_host=trino_host, trino_port=trino_port, catalog=catalog)
+        self.trino_user = trino_user
+
     def drop_journalled_stage(self, stage):
         manager = self._get_trino_manager()
         if manager.catalog != 'iceberg':
@@ -218,7 +222,10 @@ class TransfermarktIcebergWriter(IcebergWriter):
 
     def _get_trino_manager(self):
         if self._trino_manager is None:
-            self._trino_manager = TransfermarktTrinoManager(host=self.trino_host, port=self.trino_port, catalog=self.catalog)
+            kwargs = {'host': self.trino_host, 'port': self.trino_port, 'catalog': self.catalog}
+            if self.trino_user:
+                kwargs['user'] = self.trino_user
+            self._trino_manager = TransfermarktTrinoManager(**kwargs)
         return self._trino_manager
     def write_dataframe(self, df=None, **kwargs):
         if df is not None:

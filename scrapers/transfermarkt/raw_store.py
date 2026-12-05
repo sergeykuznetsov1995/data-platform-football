@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,8 @@ from pyarrow import fs
 RAW_MANIFEST_VERSION = "transfermarkt-raw-v1"
 ATTEMPT_ENVELOPE_VERSION = "transfermarkt-attempt-v1"
 MAX_ATTEMPT_ORDINAL = 1_000_000_000
+MAX_RAW_OBJECT_BYTES = 64 * 1024 * 1024
+MAX_DECOMPRESSED_RAW_BYTES = 128 * 1024 * 1024
 RAW_STORE_ENV = "TRANSFERMARKT_RAW_STORE_URI"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _S3_BUCKET_RE = re.compile(
@@ -449,7 +452,12 @@ class RawResponseStore:
         return cls.from_uri(uri)
 
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        if not isinstance(relative, str) or not relative or relative.startswith(("/", "\\")) or "\\" in relative:
+            raise RawStoreError(f"Unsafe relative raw-store key: {relative!r}")
+        parts = PurePosixPath(relative).parts
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            raise RawStoreError(f"Unsafe relative raw-store key: {relative!r}")
+        return str(PurePosixPath(self.root).joinpath(*parts))
 
     def _uri(self, relative: str) -> str:
         return f"{self.uri_prefix}/{relative.lstrip('/')}"
@@ -459,10 +467,27 @@ class RawResponseStore:
 
     def _read_bytes(self, relative: str) -> bytes:
         path = self._path(relative)
-        if self.filesystem.get_file_info(path).type == fs.FileType.NotFound:
+        info = self.filesystem.get_file_info(path)
+        if info.type == fs.FileType.NotFound:
             raise RawCaptureNotFound(f"Raw object not found: {relative}")
+        if info.size is not None and info.size > MAX_RAW_OBJECT_BYTES:
+            raise RawCaptureCorrupt(f"Raw object exceeds {MAX_RAW_OBJECT_BYTES} bytes: {relative}")
         with self.filesystem.open_input_file(path) as stream:
-            return stream.read()
+            data = stream.read(MAX_RAW_OBJECT_BYTES + 1)
+        if len(data) > MAX_RAW_OBJECT_BYTES:
+            raise RawCaptureCorrupt(f"Raw object exceeds {MAX_RAW_OBJECT_BYTES} bytes: {relative}")
+        return data
+
+    @staticmethod
+    def _decompress_gzip(compressed: bytes, key: str) -> bytes:
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+                body = stream.read(MAX_DECOMPRESSED_RAW_BYTES + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            raise RawCaptureCorrupt(f"Invalid gzip blob: {key}") from exc
+        if len(body) > MAX_DECOMPRESSED_RAW_BYTES:
+            raise RawCaptureCorrupt(f"Decompressed gzip blob exceeds {MAX_DECOMPRESSED_RAW_BYTES} bytes: {key}")
+        return body
 
     def _write_bytes(self, relative: str, payload: bytes) -> None:
         path = self._path(relative)
@@ -699,10 +724,7 @@ class RawResponseStore:
         compressed = self._read_bytes(blob_key)
         if expected_stored_bytes is not None and len(compressed) != expected_stored_bytes:
             raise RawCaptureCorrupt(f"Stored length mismatch for {blob_key}")
-        try:
-            body = gzip.decompress(compressed)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise RawCaptureCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        body = self._decompress_gzip(compressed, blob_key)
         actual_hash = hashlib.sha256(body).hexdigest()
         if (
             actual_hash != expected_hash
@@ -920,10 +942,7 @@ class RawResponseStore:
 
         key = self.blob_key(content_hash)
         compressed = self._read_bytes(key)
-        try:
-            body = gzip.decompress(compressed)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise RawCaptureCorrupt(f"Invalid gzip blob: {key}") from exc
+        body = self._decompress_gzip(compressed, key)
         if hashlib.sha256(body).hexdigest() != content_hash:
             raise RawCaptureCorrupt(f"Content-addressed blob mismatch for {key}")
         return body

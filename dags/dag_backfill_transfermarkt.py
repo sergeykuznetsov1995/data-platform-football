@@ -8,7 +8,6 @@ from scrapers.transfermarkt.revisions import (
 )
 
 from datetime import datetime, timedelta, timezone
-from dataclasses import replace
 import json
 import hashlib
 import os
@@ -18,13 +17,12 @@ from typing import Any, Mapping
 from airflow import DAG
 from airflow.exceptions import AirflowException
 from airflow.models.param import Param
-from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 from airflow.sensors.python import PythonSensor
+from utils.transfermarkt_bash_operator import TransfermarktBashOperator
 
 from scrapers.transfermarkt.denominator import load_denominator
 from scrapers.transfermarkt.models import (
-    DEFAULT_ENTITY_TIMEOUT_SECONDS,
     MAX_ROSTER_WINDOW,
     MAX_SCOPE_BATCH,
     BACKFILL_BATCH_SOFT_BYTE_STOP,
@@ -35,7 +33,6 @@ from scrapers.transfermarkt.models import (
     SCOPE_REQUEST_LIMIT,
     SCOPE_RETRY_LIMIT,
     SCOPE_SOFT_PROVIDER_BYTE_STOP,
-    SCOPE_WALL_CLOCK_TIMEOUT_SECONDS,
 )
 from utils.default_args import SCRAPER_ARGS
 from scrapers.transfermarkt.streams import TransfermarktStreams
@@ -707,7 +704,7 @@ with DAG(
         retries=0,
         execution_timeout=timedelta(seconds=MAX_PORTION_SECONDS),
     )
-    run_task = BashOperator.partial(
+    run_task = TransfermarktBashOperator.partial(
         task_id="run_historical_scope",
         bash_command=r"""set -uo pipefail
 if [[ "${TM_BACKFILL_FINALIZE_ONLY:-false}" == "true" ]]; then

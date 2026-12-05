@@ -248,11 +248,22 @@ def adopt_intent(path):
 
 def finish_intent(path: Path) -> None:
     """Publish completion before removing the verified intent file."""
+    finished_marker = _record_path('finished-identities', path.stem)
+    if not path.exists() and finished_marker.exists():
+        entry = _read_record(finished_marker)
+        if entry.get('digest') != path.stem or entry.get('status') != 'finished':
+            raise RuntimeError('core finished identity differs')
+        if not any(item.get('digest') == path.stem and item.get('status') == 'finished'
+                   for item in _load_index_entries()):
+            _append_index(entry)
+        _fsync_directory(path.parent)
+        return
     body = _intent_body(path, 'core write intent checksum differs')
     entry = {'digest': path.stem, 'status': 'finished', 'identity': body['identity']}
-    _immutable_record(_record_path('finished-identities', path.stem), entry)
+    _immutable_record(finished_marker, entry)
     _append_index(entry)
-    path.unlink()
+    path.unlink(missing_ok=True)
+    _fsync_directory(path.parent)
 
 
 def guard_history():
@@ -1448,6 +1459,8 @@ def snapshot_anchors(digest: str, connection, tables: Iterable[str]) -> dict[str
             if not _table_not_found(exc):
                 raise
             row = None
+        finally:
+            cursor.close()
         anchors[name] = int(row[0]) if row and row[0] is not None else None
     _immutable_record(path, {'intent_sha256': digest, 'tables': anchors})
     return anchors

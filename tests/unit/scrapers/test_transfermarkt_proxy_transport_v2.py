@@ -1747,3 +1747,25 @@ def test_discovery_rejects_a_grant_above_gateway_cap():
     with pytest.raises(TrafficMeterError, match='per-lease cap'):
         client.fetch('https://www.transfermarkt.com/a', as_json=False)
     assert provider.closed == ['lease-1']
+
+
+@pytest.mark.unit
+def test_http_client_close_closes_proxy_filter_lease_provider_session():
+    from unittest.mock import Mock
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider
+
+    session = Mock()
+    provider = ProxyFilterLeaseProvider(
+        'http://transfermarkt_gw:8899',
+        control_client=session,
+        control_token='k' * 32,
+    )
+    http_client = TransfermarktHttpClient(
+        lease_provider=provider,
+        traffic_ledger=SharedTrafficLedger(hard_provider_bytes=80 * 1024**2, soft_provider_bytes=79 * 1024**2),
+        lease_metadata=_metadata(),
+    )
+    http_client.close()
+    session.close.assert_called_once_with()
+    assert provider._control_client is None
+    assert callable(provider.close)

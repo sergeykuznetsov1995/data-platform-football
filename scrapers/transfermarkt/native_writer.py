@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import logging
@@ -2470,7 +2470,12 @@ def _ddl_columns(ddl: str) -> dict[str, str]:
     return columns
 
 
-def _guard_table_schema(connection, plan: NativeWritePlan) -> bool:
+def _guard_table_schema(
+    connection,
+    plan: NativeWritePlan,
+    *,
+    schema_cache: dict[str, dict[str, str] | None] | None = None,
+) -> bool:
     """Validate an existing target and return whether it exists.
 
     Section lanes reuse the names of tables the retired donor stack left
@@ -2480,18 +2485,28 @@ def _guard_table_schema(connection, plan: NativeWritePlan) -> bool:
     DDL nor to the plan. A rowless replacement deletes the scope, so it is
     checked as well.
     """
-    cursor = connection.cursor()
-    try:
+    if schema_cache is not None and plan.full_table in schema_cache:
+        cached = schema_cache[plan.full_table]
+        if cached is None:
+            return False
+        existing = cached
+    else:
+        cursor = connection.cursor()
         try:
-            _query_rows(cursor, f'SELECT * FROM {plan.full_table} WHERE 1 = 0')
-        except Exception as exc:
-            if write_journal._table_not_found(exc):
-                return False
-            raise
-        existing = {column[0]: str(column[1] or '').replace(' ', '').lower()
-                    for column in cursor.description or []}
-    finally:
-        cursor.close()
+            try:
+                _query_rows(cursor, f'SELECT * FROM {plan.full_table} WHERE 1 = 0')
+            except Exception as exc:
+                if write_journal._table_not_found(exc):
+                    if schema_cache is not None:
+                        schema_cache[plan.full_table] = None
+                    return False
+                raise
+            existing = {column[0]: str(column[1] or '').replace(' ', '').lower()
+                        for column in cursor.description or []}
+        finally:
+            cursor.close()
+        if schema_cache is not None:
+            schema_cache[plan.full_table] = existing
     if not existing:
         return True
     declared = _ddl_columns(plan.ddl)
@@ -2976,13 +2991,20 @@ def _commit_plans(connection, writer, plans, repair=None, receipt_ids=(), commit
                     raise RuntimeError('core scope operation outcome is still pending')
                 write_journal.hold_scope(scope, receipt_ids[0])
     if not verify_only:
-        execute_statement(connection.cursor(), core_receipts_ddl())
+        with closing(connection.cursor()) as cur:
+            execute_statement(cur, core_receipts_ddl())
         if any(plan.pages for plan in plans):
-            execute_statement(connection.cursor(), core_pages_ddl())
+            with closing(connection.cursor()) as cur:
+                execute_statement(cur, core_pages_ddl())
+    seen_ddls: set[tuple[str, str]] = set()
+    schema_cache: dict[str, dict[str, str] | None] = {}
     for plan in plans:
-        if not verify_only:
-            execute_statement(connection.cursor(), plan.ddl)
-        _guard_table_schema(connection, plan)
+        if not verify_only and (plan.full_table, plan.ddl) not in seen_ddls:
+            with closing(connection.cursor()) as cur:
+                execute_statement(cur, plan.ddl)
+            seen_ddls.add((plan.full_table, plan.ddl))
+            schema_cache.pop(plan.full_table, None)
+        _guard_table_schema(connection, plan, schema_cache=schema_cache)
     restorations = {}
 
     def recover_walk(plan, receipt_id, surviving, rows):
