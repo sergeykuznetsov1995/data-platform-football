@@ -475,10 +475,6 @@ def _is_country_listing(url: str) -> bool:
     return _COUNTRY_ROUTE_RE.match(urlsplit(url).path.rstrip("/")) is not None
 
 
-def _is_listing_url(url: str) -> bool:
-    return _is_seed_listing(url) or _is_country_listing(url)
-
-
 def _section_signals(label: str) -> _SectionSignals:
     """Map Transfermarkt section taxonomy; never inspect a competition name."""
 
