@@ -3923,7 +3923,7 @@ def test_history_window_guard_passes_a_small_evening_run():
     assert verdict["pages"] == 4
     # Fetch + parse: 30 минут накладных + 4 × 180 секунд.
     assert verdict["projected_minutes"] == 42
-    assert verdict["deadline"] == "2026-08-12T23:30:00+00:00"
+    assert verdict["deadline"] == "2026-08-12T23:45:00+00:00"
 
 
 @pytest.mark.unit
@@ -4103,7 +4103,7 @@ def test_history_guard_opens_at_small_reservation_end(hour):
         now=start + timedelta(hours=4, minutes=30),
     )
     assert verdict["ingest_window_start"] == (start + timedelta(hours=6)).isoformat()
-    assert verdict["deadline"] == (start + timedelta(hours=5, minutes=30)).isoformat()
+    assert verdict["deadline"] == (start + timedelta(hours=5, minutes=45)).isoformat()
 
 
 @pytest.mark.unit
@@ -4125,7 +4125,7 @@ def test_history_guard_next_window_deadline_exact_boundary(hour):
     from airflow.exceptions import AirflowFailException
 
     start = datetime(2026, 10, 1, hour, tzinfo=timezone.utc)
-    last_start = start + timedelta(hours=5, minutes=27)
+    last_start = start + timedelta(hours=5, minutes=42)
     kwargs = dict(max_batches=1, shard_size=1, overhead_minutes=0)
     verdict = fbref_pipeline_tasks.guard_fbref_history_window(now=last_start, **kwargs)
     assert verdict["projected_end"] == verdict["deadline"]
@@ -4142,7 +4142,7 @@ def test_history_guard_normalizes_utc_and_rolls_day():
         now=datetime.fromisoformat("2026-10-02T00:30:00+02:00"),
     )
     assert verdict["ingest_window_start"] == "2026-10-02T00:00:00+00:00"
-    assert verdict["deadline"] == "2026-10-01T23:30:00+00:00"
+    assert verdict["deadline"] == "2026-10-01T23:45:00+00:00"
 
 
 @pytest.mark.unit
