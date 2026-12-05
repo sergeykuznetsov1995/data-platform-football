@@ -624,11 +624,11 @@ def _require_fbref_publication_mode(run: Mapping[str, object]) -> None:
 # run, acquiring its publication lock, or issuing a paid request. Current
 # ingest acquires its lock after readiness and control-run initialization.
 # Admission estimates cannot replace runtime lock/queue coordination (#1328).
-FBREF_HISTORY_WINDOW_MARGIN_MINUTES = 30
+FBREF_HISTORY_WINDOW_MARGIN_MINUTES = 15
 FBREF_HISTORY_WINDOW_OVERHEAD_MINUTES = 30
-# Post-wave tail covers audit_raw_integrity (~4.5m), validate_current_scope_freshness
-# (~6-7m), validate_run, and checkpoint/lock release (~2-3m; ~12m41s-14m observed).
-HISTORY_POST_WAVE_OVERHEAD_MINUTES = 15
+# Post-wave tail covers audit_raw_integrity (~3.5m), validate_current_scope_freshness
+# (~6.7m), validate_run (~7m), and checkpoint/lock release (~2.5m; ~19.5m observed).
+HISTORY_POST_WAVE_OVERHEAD_MINUTES = 20
 
 
 def _normalize_shard_size(value: object) -> int:
@@ -3274,7 +3274,7 @@ def guard_fbref_history_slice(
     """Admit the largest live batch count whose projection fits the slice.
 
     When ``include_setup`` is True (run entry / lock wait), admission closes at
-    ``HISTORY_SLICE_ADMISSION_MINUTES`` (:30-:00), one extra page is reserved
+    ``HISTORY_SLICE_ADMISSION_MINUTES`` (:30-:45), one extra page is reserved
     for the recovery batch, and ``HISTORY_SETUP_SECONDS`` is charged.
     When ``include_setup`` is False (re-admission at ``run_live_waves`` after
     setup and raw recovery already finished), admission stays open until

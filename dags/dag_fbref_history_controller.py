@@ -70,9 +70,9 @@ DEFAULT_SHARD_SIZE = 1
 MAX_SHARD_SIZE = 1
 BACKFILL_MAX_BATCHES = HISTORY_MAX_BATCHES
 # One limit for the run, its lock TTL and the lock wait: a 04:30/10:30/22:30
-# start ends by the 30-minute margin (05:30/11:30/23:30 UTC) before the next
+# start ends by the 15-minute margin (05:45/11:45/23:45 UTC) before the next
 # current window (06:00/12:00/00:00 UTC).
-HISTORY_RUN_TIMEOUT = timedelta(minutes=60)
+HISTORY_RUN_TIMEOUT = timedelta(minutes=75)
 
 AIRFLOW_RUN_ID = "{{ run_id }}"
 DAG_ID = "{{ dag.dag_id }}"
@@ -163,7 +163,7 @@ with DAG(
 
     One new controller, initially paused and disabled by FBREF_HISTORY_CONTROLLER_ENABLED.
     No launch before accepted current prerequisites and explicit authorization.
-    UTC slices at 04:30, 10:30 and 22:30 (entry admission until :00; post-setup
+    UTC slices at 04:30, 10:30 and 22:30 (entry admission until :45; post-setup
     wave re-admission until :15) advance one season with up to twelve live pages
     plus one bounded recovery batch (up to four pages within 10 min) per slice;
     growth needs a PR.
@@ -174,9 +174,9 @@ with DAG(
     Every writer shares the one-slot FBref pool. Current tasks and lock waiters
     precede history; waiting sensors reschedule. Admission rechecks after waiting,
     refuses unknown timing and includes measured fetch+parse duration plus a
-    15-minute post-wave audit/validation tail.
-    Sixty-minute run/lock limits (capped by the slice deadline) and a 30-minute
-    margin protect four current reservations. History stays nonpublishing.
+    20-minute post-wave audit/validation tail.
+    Seventy-five-minute run/lock limits (capped by the slice deadline) and a
+    15-minute margin protect four current reservations. History stays nonpublishing.
     Silver is outside this controller.
     """,
 ) as dag:

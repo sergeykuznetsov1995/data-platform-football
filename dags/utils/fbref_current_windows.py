@@ -55,16 +55,16 @@ def current_window_reservations(now: datetime):
 
 
 # History slices open where a current reservation ends (04:30, 10:30, 22:30 UTC).
-# Run entry and lock acquisition are admitted for 30 minutes (:30-:00), keeping
-# entry_end + HISTORY_RUN_TIMEOUT (60 min) <= the next current slot (:00).
-# Already-running slices that finish preflight/recovery past :00 may still
-# re-admit live waves up to 45 minutes (:30-:15), leaving >= 15 min for the
-# post-wave tail before the 30-minute safety margin (:30). Pages per slice are
+# Run entry and lock acquisition are admitted for 15 minutes (:30-:45), keeping
+# entry_end + HISTORY_RUN_TIMEOUT (75 min) <= the next current slot (:00).
+# Already-running slices that finish preflight/recovery past :45 may still
+# re-admit live waves up to 45 minutes (:30-:15), leaving >= 20 min for the
+# post-wave tail before the 15-minute safety margin (:45). Pages per slice are
 # bounded by the measured projection against the next reservation (#1958);
 # growth needs a PR.
 HISTORY_SLICE_HOURS_UTC = (4, 10, 22)
 HISTORY_SLICE_START_MINUTE = 30
-HISTORY_SLICE_ADMISSION_MINUTES = 30
+HISTORY_SLICE_ADMISSION_MINUTES = 15
 HISTORY_SLICE_WAVE_ADMISSION_MINUTES = 45
 HISTORY_SCHEDULE = (
     f"{HISTORY_SLICE_START_MINUTE} "
