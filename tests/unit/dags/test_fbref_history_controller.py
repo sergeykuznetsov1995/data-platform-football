@@ -587,7 +587,7 @@ def _history_with_timing(monkeypatch, present):
     monkeypatch.setattr(HistoryCampaign, "has_timing", lambda self: present)
 
 
-@pytest.mark.parametrize("present,limits", [(False, (100, 50)), (True, (4096, 2048))])
+@pytest.mark.parametrize("present,limits", [(False, (160, 80)), (True, (4096, 2048))])
 def test_first_history_run_is_initialized_as_canary_by_rule(monkeypatch, present, limits):
     monkeypatch.setenv("FBREF_HISTORY_CONTROLLER_ENABLED", "1")
     _store(monkeypatch)
@@ -605,9 +605,10 @@ def test_first_history_run_is_initialized_as_canary_by_rule(monkeypatch, present
     )
     settings = pipeline.initialize_run.call_args.kwargs["settings"]
     assert (settings.request_limit, settings.byte_limit // (1024 * 1024)) == limits
+    assert settings.bootstrap_byte_reservation == 16 * 1024 * 1024
 
 
-@pytest.mark.parametrize("present,limits", [(False, ("100", "50")), (True, ("4096", "2048"))])
+@pytest.mark.parametrize("present,limits", [(False, ("160", "80")), (True, ("4096", "2048"))])
 def test_first_history_live_waves_use_canary_limits_by_rule(monkeypatch, present, limits):
     _slice_clock(monkeypatch, datetime(2026, 10, 9, 22, 30, tzinfo=timezone.utc))
     _history_with_timing(monkeypatch, present)

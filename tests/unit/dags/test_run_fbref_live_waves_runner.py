@@ -241,6 +241,7 @@ def test_unwritable_log_directory_does_not_stop_the_runner(
         (4097, 2048),
         (4096, 2049),
         (200, 100),
+        (160, 80),
     ],
 )
 def test_runner_rejects_non_profile_pair_before_pipeline_construction(
@@ -271,6 +272,52 @@ def test_runner_rejects_non_profile_pair_before_pipeline_construction(
         runner._run(args)
 
     assert constructed == []
+
+
+def test_runner_admits_history_canary_profile_for_backfill_only(monkeypatch):
+    captured = {}
+    control = SimpleNamespace(
+        get_run=lambda _run_id: {
+            "run_type": "backfill",
+            "request_limit": 160,
+            "byte_limit": 80 * 1024 * 1024,
+            "metadata": {"dag_id": "dag_fbref_history_controller"},
+        }
+    )
+    result = SimpleNamespace(as_dict=lambda: {"batches": 1})
+
+    def run_live_waves(_run_id, **kwargs):
+        captured["settings"] = kwargs["settings"]
+        return result
+
+    pipeline = SimpleNamespace(
+        control=control,
+        fetcher_factory=None,
+        run_live_waves=run_live_waves,
+    )
+    monkeypatch.setenv("FBREF_PROXY_CONTROL_URL", "http://fbref_proxy_filter:8899")
+    monkeypatch.setenv("FBREF_PERSISTENT_HTTP_SESSION", "0")
+    monkeypatch.setattr(runner.ControlStore, "from_env", lambda: control)
+    monkeypatch.setattr(runner.FBrefPipeline, "from_env", lambda: pipeline)
+    args = Namespace(
+        control_run_id="control-run",
+        worker_id="backfill-live",
+        page_kinds="squad",
+        run_type="backfill",
+        request_limit=160,
+        byte_limit_mb=80,
+        shard_size=1,
+        reservation_mb=9,
+        domain_interval_seconds=DEFAULT_DOMAIN_INTERVAL_SECONDS,
+        max_batches=1,
+        deadline_seconds=0,
+    )
+
+    assert runner._run(args) == 0
+    assert captured["settings"].request_limit == 160
+    assert captured["settings"].byte_limit == 80 * 1024 * 1024
+    assert captured["settings"].bootstrap_request_reservation == 80
+    assert captured["settings"].bootstrap_byte_reservation == 16 * 1024 * 1024
 
 
 def test_bootstrap_control_run_is_allowed_through_live_transport(

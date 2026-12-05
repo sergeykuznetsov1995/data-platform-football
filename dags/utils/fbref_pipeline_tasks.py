@@ -120,6 +120,12 @@ FBREF_PRODUCTION_REQUEST_LIMIT = FBREF_PRODUCTION_SAFETY_REQUEST_LIMIT
 FBREF_PRODUCTION_BYTE_LIMIT_MB = FBREF_PRODUCTION_SAFETY_BYTE_LIMIT_MIB
 FBREF_CANARY_REQUEST_LIMIT = 100
 FBREF_CANARY_BYTE_LIMIT_MB = 50
+# First-run history canary stays strictly bounded (1 page / <= 80 MiB), while
+# funding >= 160 requests so bootstrap_reservation_for() allocates the same
+# 4-solve / 16 MiB browser lease as production instead of an under-sized 4 MiB
+# single-solve lease that overflows on Cloudflare challenge WebSockets.
+FBREF_HISTORY_CANARY_REQUEST_LIMIT = 160
+FBREF_HISTORY_CANARY_BYTE_LIMIT_MB = 80
 FBREF_MAX_WARM_SESSION_TARGETS = 25
 FBREF_BOOTSTRAP_DAG_ID = "dag_bootstrap_fbref"
 FBREF_BOOTSTRAP_REQUIRED_TASK_IDS = (
@@ -160,13 +166,19 @@ def _history_run_limits(
     run = control.get_run(run_id)
     if run is not None:
         limits = (int(run["request_limit"]), int(run["byte_limit"]) // MIB)
-        canary = limits == (FBREF_CANARY_REQUEST_LIMIT, FBREF_CANARY_BYTE_LIMIT_MB)
+        canary = limits in {
+            (FBREF_CANARY_REQUEST_LIMIT, FBREF_CANARY_BYTE_LIMIT_MB),
+            (
+                FBREF_HISTORY_CANARY_REQUEST_LIMIT,
+                FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
+            ),
+        }
         return limits[0], limits[1], canary
     if HistoryCampaign(control).has_timing():
         return int(request_limit), int(byte_limit_mb), False
     return (
-        min(int(request_limit), FBREF_CANARY_REQUEST_LIMIT),
-        min(int(byte_limit_mb), FBREF_CANARY_BYTE_LIMIT_MB),
+        min(int(request_limit), FBREF_HISTORY_CANARY_REQUEST_LIMIT),
+        min(int(byte_limit_mb), FBREF_HISTORY_CANARY_BYTE_LIMIT_MB),
         True,
     )
 
@@ -348,13 +360,19 @@ def validate_fbref_runtime_limits(
             raise ValueError("FBref replay requires zero request/byte budgets")
         profile = "replay"
     else:
-        profile = FBREF_LIVE_BUDGET_PROFILES.get(
-            (normalized_requests, normalized_bytes)
-        )
+        profiles = dict(FBREF_LIVE_BUDGET_PROFILES)
+        if normalized_run_type == "backfill":
+            profiles[
+                (
+                    FBREF_HISTORY_CANARY_REQUEST_LIMIT,
+                    FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
+                )
+            ] = "history_canary"
+        profile = profiles.get((normalized_requests, normalized_bytes))
         if profile is None:
             allowed = ", ".join(
                 f"{requests} requests/{bytes_mb} MiB"
-                for requests, bytes_mb in FBREF_LIVE_BUDGET_PROFILES
+                for requests, bytes_mb in profiles
             )
             raise ValueError(
                 "Unsupported FBref live safety profile; use one exact profile: "
