@@ -133,10 +133,9 @@ def test_scheduler_state_shape_is_pinned_because_rollback_reads_it_back():
     """Форма Variable fotmob.scheduler.state.v1 — контракт отката пином.
 
     Автомат доставки откатывает дерево ``git checkout -f`` и не трогает Variable,
-    а четыре внешних валидатора (deploy/fotmob/deploy.py, scripts/fotmob_runtime.py,
-    scripts/fotmob_recover.py) сверяют множество ключей на равенство. Пятый ключ
-    сделал бы откат невозможным: старый код отверг бы состояние, и планировщик
-    краснел бы каждые пять минут.
+    а валидатор ``scripts/fotmob_runtime.py`` сверяет множество ключей на
+    равенство. Пятый ключ сделал бы откат невозможным: старый код отверг бы
+    состояние, и планировщик краснел бы каждые пять минут.
     """
     expected = {
         "next_background_lane",

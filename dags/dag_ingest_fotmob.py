@@ -779,270 +779,269 @@ def validate_data(
         raise AirflowException(
             f"Unsupported FotMob report mode {mode!r}; native mode is required"
         )
-    if mode in NATIVE_MODES:
-        selection = result.get("selection")
-        contract_evidence = (
-            selection.get("catalog_contract")
-            if isinstance(selection, dict)
-            else None
-        )
-        automatic_catalog = (
-            isinstance(contract_evidence, dict)
-            and contract_evidence.get("schema") == FOTMOB_CATALOG_CONTRACT_SCHEMA
-        )
-        operation_failures = []
-        for operation in result.get("operations") or []:
-            if (
-                operation.get("errors")
-                or operation.get("retryable")
-                or operation.get("terminal")
-                or operation.get("status") in {"failed", "retryable"}
-            ):
-                operation_failures.append(
-                    {
-                        "entity": operation.get("entity"),
-                        "status": operation.get("status"),
-                        "errors": operation.get("errors") or [],
-                        "retryable": operation.get("retryable") or [],
-                        "terminal": operation.get("terminal") or [],
-                    }
-                )
-        transport = result.get("transport") or {}
-        budget = result.get("budget") or {}
-        violations = []
-        dag_run = context.get("dag_run")
-        if dag_run is not None:
-            scraper = dag_run.get_task_instance("scrape_fotmob_data")
-            if scraper is None or scraper.state != "success":
-                violations.append("scrape_fotmob_data did not succeed")
-        required_transport = {
-            "attempts",
-            "direct_bytes",
-            "proxy_bytes",
-        }
-        required_budget = {
-            "requests",
-            "max_requests",
-            "direct_bytes",
-            "max_direct_bytes",
-            "proxy_bytes",
-            "max_proxy_bytes",
-        }
-        missing_transport = sorted(required_transport - transport.keys())
-        missing_budget = sorted(required_budget - budget.keys())
-        if missing_transport:
-            violations.append(f"missing transport metrics={missing_transport!r}")
-        if result.get("stop_reason") == "ban":
-            violations.append(f"ban: blocked_until={result.get('blocked_until')}")
-        if missing_budget:
-            violations.append(f"missing budget metrics={missing_budget!r}")
-        if automatic_catalog:
-            valid_status_shape = (
-                result.get("status") == "success"
-                and result.get("complete") is True
-            ) or (
-                result.get("status") == "partial_success"
-                and result.get("complete") is False
-            )
-            if not valid_status_shape:
-                violations.append(
-                    "automatic status/complete evidence is inconsistent"
-                )
-        elif result.get("status") != "success" or result.get("complete") is not True:
-            violations.append(
-                f"status={result.get('status')!r}, complete={result.get('complete')!r}"
-            )
-        if result.get("errors") and not automatic_catalog:
-            violations.append(f"runner errors={result['errors']!r}")
-        if operation_failures and not automatic_catalog:
-            violations.append(f"operation failures={operation_failures!r}")
-        if automatic_catalog:
-            for failure in operation_failures:
-                hard_errors = [
-                    error
-                    for error in failure["errors"]
-                    if "request budget" not in str(error).casefold()
-                    and "direct-byte budget" not in str(error).casefold()
-                ]
-                if hard_errors or failure["terminal"]:
-                    violations.append(
-                        "automatic hard operation failure="
-                        f"{failure['entity']!r}: errors={hard_errors!r}, "
-                        f"terminal={failure['terminal']!r}"
-                    )
-        if int(transport.get("proxy_bytes") or 0) != 0:
-            violations.append(
-                f"proxy_bytes={transport.get('proxy_bytes')} (direct-only invariant)"
-            )
-        if int(budget.get("proxy_bytes") or 0) != 0:
-            violations.append(
-                "budget proxy_bytes="
-                f"{budget.get('proxy_bytes')} (direct-only invariant)"
-            )
-        if int(budget.get("requests") or 0) > int(budget.get("max_requests") or 0):
-            violations.append("request budget exceeded")
-        if int(budget.get("direct_bytes") or 0) > int(
-            budget.get("max_direct_bytes") or 0
+    selection = result.get("selection")
+    contract_evidence = (
+        selection.get("catalog_contract")
+        if isinstance(selection, dict)
+        else None
+    )
+    automatic_catalog = (
+        isinstance(contract_evidence, dict)
+        and contract_evidence.get("schema") == FOTMOB_CATALOG_CONTRACT_SCHEMA
+    )
+    operation_failures = []
+    for operation in result.get("operations") or []:
+        if (
+            operation.get("errors")
+            or operation.get("retryable")
+            or operation.get("terminal")
+            or operation.get("status") in {"failed", "retryable"}
         ):
-            violations.append("direct-byte budget exceeded")
-        if int(budget.get("proxy_bytes") or 0) > int(
-            budget.get("max_proxy_bytes") or 0
-        ):
-            violations.append("proxy-byte budget exceeded")
-        if not result.get("operations"):
-            violations.append("no native operations recorded")
-        selection_profile = (
-            str(selection.get("profile") or "").strip()
-            if isinstance(selection, dict)
-            else ""
+            operation_failures.append(
+                {
+                    "entity": operation.get("entity"),
+                    "status": operation.get("status"),
+                    "errors": operation.get("errors") or [],
+                    "retryable": operation.get("retryable") or [],
+                    "terminal": operation.get("terminal") or [],
+                }
+            )
+    transport = result.get("transport") or {}
+    budget = result.get("budget") or {}
+    violations = []
+    dag_run = context.get("dag_run")
+    if dag_run is not None:
+        scraper = dag_run.get_task_instance("scrape_fotmob_data")
+        if scraper is None or scraper.state != "success":
+            violations.append("scrape_fotmob_data did not succeed")
+    required_transport = {
+        "attempts",
+        "direct_bytes",
+        "proxy_bytes",
+    }
+    required_budget = {
+        "requests",
+        "max_requests",
+        "direct_bytes",
+        "max_direct_bytes",
+        "proxy_bytes",
+        "max_proxy_bytes",
+    }
+    missing_transport = sorted(required_transport - transport.keys())
+    missing_budget = sorted(required_budget - budget.keys())
+    if missing_transport:
+        violations.append(f"missing transport metrics={missing_transport!r}")
+    if result.get("stop_reason") == "ban":
+        violations.append(f"ban: blocked_until={result.get('blocked_until')}")
+    if missing_budget:
+        violations.append(f"missing budget metrics={missing_budget!r}")
+    if automatic_catalog:
+        valid_status_shape = (
+            result.get("status") == "success"
+            and result.get("complete") is True
+        ) or (
+            result.get("status") == "partial_success"
+            and result.get("complete") is False
         )
-        if not selection_profile:
-            catalog_counts = [
-                int((operation.get("counts") or {}).get("competitions") or 0)
-                for operation in result.get("operations") or []
-                if operation.get("entity") == "competition_catalog"
+        if not valid_status_shape:
+            violations.append(
+                "automatic status/complete evidence is inconsistent"
+            )
+    elif result.get("status") != "success" or result.get("complete") is not True:
+        violations.append(
+            f"status={result.get('status')!r}, complete={result.get('complete')!r}"
+        )
+    if result.get("errors") and not automatic_catalog:
+        violations.append(f"runner errors={result['errors']!r}")
+    if operation_failures and not automatic_catalog:
+        violations.append(f"operation failures={operation_failures!r}")
+    if automatic_catalog:
+        for failure in operation_failures:
+            hard_errors = [
+                error
+                for error in failure["errors"]
+                if "request budget" not in str(error).casefold()
+                and "direct-byte budget" not in str(error).casefold()
             ]
-            if not catalog_counts or max(catalog_counts) <= 0:
-                violations.append("complete competition catalog was not recorded")
-        selection_summary = None
-        if mode != "discover":
-            if not isinstance(selection, dict):
-                violations.append("missing exact native selection evidence")
+            if hard_errors or failure["terminal"]:
+                violations.append(
+                    "automatic hard operation failure="
+                    f"{failure['entity']!r}: errors={hard_errors!r}, "
+                    f"terminal={failure['terminal']!r}"
+                )
+    if int(transport.get("proxy_bytes") or 0) != 0:
+        violations.append(
+            f"proxy_bytes={transport.get('proxy_bytes')} (direct-only invariant)"
+        )
+    if int(budget.get("proxy_bytes") or 0) != 0:
+        violations.append(
+            "budget proxy_bytes="
+            f"{budget.get('proxy_bytes')} (direct-only invariant)"
+        )
+    if int(budget.get("requests") or 0) > int(budget.get("max_requests") or 0):
+        violations.append("request budget exceeded")
+    if int(budget.get("direct_bytes") or 0) > int(
+        budget.get("max_direct_bytes") or 0
+    ):
+        violations.append("direct-byte budget exceeded")
+    if int(budget.get("proxy_bytes") or 0) > int(
+        budget.get("max_proxy_bytes") or 0
+    ):
+        violations.append("proxy-byte budget exceeded")
+    if not result.get("operations"):
+        violations.append("no native operations recorded")
+    selection_profile = (
+        str(selection.get("profile") or "").strip()
+        if isinstance(selection, dict)
+        else ""
+    )
+    if not selection_profile:
+        catalog_counts = [
+            int((operation.get("counts") or {}).get("competitions") or 0)
+            for operation in result.get("operations") or []
+            if operation.get("entity") == "competition_catalog"
+        ]
+        if not catalog_counts or max(catalog_counts) <= 0:
+            violations.append("complete competition catalog was not recorded")
+    selection_summary = None
+    if mode != "discover":
+        if not isinstance(selection, dict):
+            violations.append("missing exact native selection evidence")
+        else:
+            raw_scopes = selection.get("explicit_scopes")
+            scope_tokens = _validated_exact_scope_evidence(raw_scopes)
+            entities = selection.get("entities")
+            signature = str(selection.get("scope_plan_signature") or "")
+            if scope_tokens is None:
+                violations.append("invalid exact scope selection evidence")
+            elif (
+                not isinstance(entities, list)
+                or any(
+                    not isinstance(entity, str) or not entity for entity in entities
+                )
+                or entities != sorted(set(entities))
+            ):
+                violations.append("invalid native entity selection evidence")
+            elif re.fullmatch(r"fmplan1-[0-9a-f]{64}", signature) is None:
+                violations.append("invalid native scope plan signature")
             else:
-                raw_scopes = selection.get("explicit_scopes")
-                scope_tokens = _validated_exact_scope_evidence(raw_scopes)
-                entities = selection.get("entities")
-                signature = str(selection.get("scope_plan_signature") or "")
-                if scope_tokens is None:
-                    violations.append("invalid exact scope selection evidence")
-                elif (
-                    not isinstance(entities, list)
-                    or any(
-                        not isinstance(entity, str) or not entity for entity in entities
-                    )
-                    or entities != sorted(set(entities))
-                ):
-                    violations.append("invalid native entity selection evidence")
-                elif re.fullmatch(r"fmplan1-[0-9a-f]{64}", signature) is None:
-                    violations.append("invalid native scope plan signature")
-                else:
-                    scope_bytes = (
-                        ("\n".join(scope_tokens) + "\n").encode("utf-8")
-                        if scope_tokens
-                        else b""
-                    )
-                    selection_summary = {
-                        "entities": entities,
-                        "explicit_scope_count": len(scope_tokens),
-                        "explicit_scope_sha256": hashlib.sha256(
-                            scope_bytes
-                        ).hexdigest(),
-                        "scope_plan_signature": signature,
-                        "competition_limit": selection.get("competition_limit"),
-                        "season_limit": selection.get("season_limit"),
-                    }
-                    if mode == PLAYER_COLLECTOR_MODE:
-                        collector_violations, collector_summary = (
-                            _validate_player_collector_selection(
-                                result=result,
-                                selection=selection,
-                                entities=entities,
-                                raw_scopes=list(scope_tokens),
-                                budget=budget,
-                            )
-                        )
-                        violations.extend(collector_violations)
-                        selection_summary.update(collector_summary)
-                    elif mode == "transfers":
-                        from scrapers.fotmob.transfer_contract import validate_transfer_report
-
-                        violations.extend(validate_transfer_report(result))
-                        selection_summary["profile"] = selection_profile
-                    elif selection_profile:
-                        source_violations, source_summary = (
-                            _validate_source_refresh_selection(
-                                result=result,
-                                selection=selection,
-                                entities=entities,
-                                raw_scopes=list(scope_tokens),
-                                budget=budget,
-                            )
-                        )
-                        if mode != "backfill":
-                            source_violations.append(
-                                "source refresh mode must be backfill"
-                            )
-                        violations.extend(source_violations)
-                        selection_summary.update(source_summary)
-                    elif mode == "daily" and not automatic_catalog:
-                        daily_violations, daily_summary = _validate_daily_selection(
+                scope_bytes = (
+                    ("\n".join(scope_tokens) + "\n").encode("utf-8")
+                    if scope_tokens
+                    else b""
+                )
+                selection_summary = {
+                    "entities": entities,
+                    "explicit_scope_count": len(scope_tokens),
+                    "explicit_scope_sha256": hashlib.sha256(
+                        scope_bytes
+                    ).hexdigest(),
+                    "scope_plan_signature": signature,
+                    "competition_limit": selection.get("competition_limit"),
+                    "season_limit": selection.get("season_limit"),
+                }
+                if mode == PLAYER_COLLECTOR_MODE:
+                    collector_violations, collector_summary = (
+                        _validate_player_collector_selection(
                             result=result,
                             selection=selection,
                             entities=entities,
                             raw_scopes=list(scope_tokens),
                             budget=budget,
                         )
-                        violations.extend(daily_violations)
-                        selection_summary.update(daily_summary)
-        if automatic_catalog:
-            from scripts.fotmob_catalog_acceptance import validate_report
+                    )
+                    violations.extend(collector_violations)
+                    selection_summary.update(collector_summary)
+                elif mode == "transfers":
+                    from scrapers.fotmob.transfer_contract import validate_transfer_report
 
-            # Полоса автоматического каталога — непрерывный обход ~450 скоупов
-            # под временным бюджетом, а не кампания с обязательством закрыть
-            # каталог за один ран. Скоуп, отложенный на повтор, здесь штатное
-            # промежуточное состояние. Строгий режим остаётся ПО УМОЛЧАНИЮ —
-            # его получает CLI приёмки (scripts/fotmob_catalog_acceptance.py),
-            # которым проверяют кампанию и канарейку.
-            acceptance = validate_report(result, require_full_completion=False)
-            acceptance_errors = list(acceptance.errors)
-            if acceptance_errors:
-                violations.append(
-                    "automatic catalog evidence failed: "
-                    + "; ".join(acceptance_errors)
-                )
-        if violations:
-            raise AirflowException(
-                "Incomplete FotMob native ingest: " + "; ".join(violations)
+                    violations.extend(validate_transfer_report(result))
+                    selection_summary["profile"] = selection_profile
+                elif selection_profile:
+                    source_violations, source_summary = (
+                        _validate_source_refresh_selection(
+                            result=result,
+                            selection=selection,
+                            entities=entities,
+                            raw_scopes=list(scope_tokens),
+                            budget=budget,
+                        )
+                    )
+                    if mode != "backfill":
+                        source_violations.append(
+                            "source refresh mode must be backfill"
+                        )
+                    violations.extend(source_violations)
+                    selection_summary.update(source_summary)
+                elif mode == "daily" and not automatic_catalog:
+                    daily_violations, daily_summary = _validate_daily_selection(
+                        result=result,
+                        selection=selection,
+                        entities=entities,
+                        raw_scopes=list(scope_tokens),
+                        budget=budget,
+                    )
+                    violations.extend(daily_violations)
+                    selection_summary.update(daily_summary)
+    if automatic_catalog:
+        from scripts.fotmob_catalog_acceptance import validate_report
+
+        # Полоса автоматического каталога — непрерывный обход ~450 скоупов
+        # под временным бюджетом, а не кампания с обязательством закрыть
+        # каталог за один ран. Скоуп, отложенный на повтор, здесь штатное
+        # промежуточное состояние. Строгий режим остаётся ПО УМОЛЧАНИЮ —
+        # его получает CLI приёмки (scripts/fotmob_catalog_acceptance.py),
+        # которым проверяют кампанию и канарейку.
+        acceptance = validate_report(result, require_full_completion=False)
+        acceptance_errors = list(acceptance.errors)
+        if acceptance_errors:
+            violations.append(
+                "automatic catalog evidence failed: "
+                + "; ".join(acceptance_errors)
             )
-        raw_tables = result.get("tables")
-        if raw_tables is None:
-            raw_tables = []
-        if not isinstance(raw_tables, list) or any(
-            not isinstance(table, str) for table in raw_tables
-        ):
-            raise AirflowException("FotMob committed table evidence is invalid")
-        bronze_inputs_changed = sorted(
-            {
-                table.strip().casefold()
-                for table in raw_tables
-                if table.strip().casefold().startswith("iceberg.bronze.")
-            }
+    if violations:
+        raise AirflowException(
+            "Incomplete FotMob native ingest: " + "; ".join(violations)
         )
-        summary = {
-            "status": result.get("status"),
-            "stop_reason": result.get("stop_reason"),
-            "blocked_until": result.get("blocked_until"),
-            "run_id": result.get("run_id"),
-            "mode": mode,
-            "rows": result.get("rows") or {},
-            "tables": raw_tables,
-            "bronze_inputs_changed": bronze_inputs_changed,
-            "transport": transport,
-            "budget": budget,
-            "selection": selection_summary,
-            # The kept-paused automatic-canary coordinator reads this exact
-            # file from the admitted scheduler and re-hashes it before it can
-            # become rollout evidence.  XCom carries only the locator/digest,
-            # never an unbounded copy of the full catalog report.
-            "runner_report_path": str(Path(result_path)),
-            "runner_report_sha256": hashlib.sha256(raw_result).hexdigest(),
-            "runner_report_bytes": len(raw_result),
+    raw_tables = result.get("tables")
+    if raw_tables is None:
+        raw_tables = []
+    if not isinstance(raw_tables, list) or any(
+        not isinstance(table, str) for table in raw_tables
+    ):
+        raise AirflowException("FotMob committed table evidence is invalid")
+    bronze_inputs_changed = sorted(
+        {
+            table.strip().casefold()
+            for table in raw_tables
+            if table.strip().casefold().startswith("iceberg.bronze.")
         }
-        if mode == "transfers":
-            summary["family_summary"] = result.get("family_summary")
-            summary["daily_budget"] = result.get("daily_budget")
-        logger.info("FotMob native validation complete: %s", summary)
-        return summary
+    )
+    summary = {
+        "status": result.get("status"),
+        "stop_reason": result.get("stop_reason"),
+        "blocked_until": result.get("blocked_until"),
+        "run_id": result.get("run_id"),
+        "mode": mode,
+        "rows": result.get("rows") or {},
+        "tables": raw_tables,
+        "bronze_inputs_changed": bronze_inputs_changed,
+        "transport": transport,
+        "budget": budget,
+        "selection": selection_summary,
+        # The kept-paused automatic-canary coordinator reads this exact
+        # file from the admitted scheduler and re-hashes it before it can
+        # become rollout evidence.  XCom carries only the locator/digest,
+        # never an unbounded copy of the full catalog report.
+        "runner_report_path": str(Path(result_path)),
+        "runner_report_sha256": hashlib.sha256(raw_result).hexdigest(),
+        "runner_report_bytes": len(raw_result),
+    }
+    if mode == "transfers":
+        summary["family_summary"] = result.get("family_summary")
+        summary["daily_budget"] = result.get("daily_budget")
+    logger.info("FotMob native validation complete: %s", summary)
+    return summary
 
 
 with DAG(

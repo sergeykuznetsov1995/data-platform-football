@@ -21,7 +21,7 @@ import signal
 import sys
 import tempfile
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
@@ -703,22 +703,6 @@ def _match_refresh_cooldown(matches, service, now):
         (max(timedelta(minutes=1), value - now) for value in due if value is not None),
         default=CURRENT_SCOPE_COOLDOWN,
     )
-
-
-def _match_debt_is_open(
-    match: Mapping[str, Any],
-    repository: Any,
-    now: datetime,
-    canonicalize: Any,
-) -> bool:
-    """The same primary/late obligation used by the ingest service."""
-    match_id = match.get("match_id")
-    if match_id is None:
-        return False
-    target = canonicalize("matchDetails", {"matchId": str(match_id)})
-    lookup = repository.latest_match_source
-    previous = lookup(target.target_key)
-    return match_refresh(match, source_observed_at(previous), now).kind in {"primary", "late"}
 
 
 def _unconfirmed_gap_matches(

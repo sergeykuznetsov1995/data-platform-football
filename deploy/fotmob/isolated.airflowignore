@@ -1,6 +1,7 @@
-# Изолированный fotmob-стек (#930): в DagBag пускаем ТОЛЬКО даги FotMob —
-# dag_ingest_fotmob, dag_trigger_fotmob_daily, dag_refresh_fotmob (#1021),
-# dag_backfill_fotmob (#1020); Silver FotMob удалён (#1590).
+# Изолированный fotmob-стек (#930): в DagBag пускаем ТОЛЬКО 7 дагов FotMob —
+# dag_ingest_fotmob, dag_orchestrate_fotmob, dag_collect_fotmob_players,
+# dag_refresh_fotmob (#1021), dag_backfill_fotmob (#1020),
+# dag_trigger_fotmob_daily и dag_refresh_fotmob_c1 (#1896); Silver FotMob удалён (#1590).
 #
 # ВНИМАНИЕ: движок regexp здесь RE2 (не Python re) — negative lookahead (?!...)
 # НЕ поддерживается и молча игнорируется, поэтому allow-list выразить нельзя и

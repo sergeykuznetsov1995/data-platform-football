@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Run the reviewed issue-930 FotMob v2 scope set through the writer fence.
 
-This coordinator is intentionally limited to an isolated deployment admitted
-with ``deploy.py --keep-paused``.  It acquires one synthetic publication
-generation, triggers the parent ingest DAG (never a writer child directly),
-waits for its bronze-only candidate, then abandons the unclaimed ready
-candidate.
+Legacy pre-B6 coordinator retained for exact-target validation compatibility;
+requires an explicit ``--deployment-report`` and matching ``--compose-file``.
+It acquires one synthetic publication generation, triggers the parent ingest
+DAG (never a writer child directly), waits for its bronze-only candidate, then
+abandons the unclaimed ready candidate.
 
 Every identity is written durably before the corresponding external action.
 After Airflow acknowledges a trigger, an absent or non-terminal DagRun is
@@ -2010,12 +2010,9 @@ def recover_backfill(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("command", choices=("run", "recover"))
-    parser.add_argument(
-        "--compose-file", type=Path, default=root / "deploy/fotmob/airflow.compose.yaml"
-    )
+    parser.add_argument("--compose-file", type=Path, required=True)
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--deployment-report", type=Path, required=True)
     parser.add_argument("--recovery-report", type=Path)

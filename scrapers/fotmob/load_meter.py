@@ -358,11 +358,6 @@ def _opens_column_list(tokens, after, matches):
     return after < len(tokens) and tokens[after].kind == "punct" and tokens[after].value == "(" and after in matches
 
 
-def _opens_column_list(tokens, after, matches):
-    """A real '(' token that opens a group; a quoted identifier named '(' is not one."""
-    return after < len(tokens) and tokens[after].kind == "punct" and tokens[after].value == "(" and after in matches
-
-
 def _ctas_query(tokens, after, depths):
     """A top-level AS before SELECT or WITH: the query that makes CREATE TABLE a write."""
     words = {t.value for i, t in enumerate(tokens) if i >= after and depths[i] == 0 and t.kind == "word"}

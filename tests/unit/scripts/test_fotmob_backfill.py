@@ -1359,3 +1359,23 @@ def test_automatic_canary_entity_contract_uses_wave_profile_without_players():
 
     assert "players" not in mod.AUTOMATIC_CANARY_ENTITIES
     assert mod.AUTOMATIC_CANARY_ENTITIES == fotmob_runtime.AUTOMATIC_DAILY_ENTITIES
+
+
+def test_build_parser_requires_explicit_compose_file():
+    parser = mod.build_parser()
+    assert "deploy.py" not in (mod.__doc__ or "")
+    base_args = [
+        "run",
+        "--env-file",
+        "fotmob.env",
+        "--deployment-report",
+        "deployment.json",
+        "--output",
+        "backfill.json",
+        "--expected-git-sha",
+        SHA,
+    ]
+    with pytest.raises(SystemExit):
+        parser.parse_args(base_args)
+    parsed = parser.parse_args([*base_args, "--compose-file", "compose.yaml"])
+    assert parsed.compose_file == Path("compose.yaml")

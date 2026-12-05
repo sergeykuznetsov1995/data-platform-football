@@ -174,7 +174,6 @@ Thumbs.db
 *.parquet
 *.csv
 *.json
-!deploy/fotmob/issue-930-parity-scopes.json
 !configs/**/*.json
 !dags/configs/**/*.json
 !tests/fixtures/**/*.json

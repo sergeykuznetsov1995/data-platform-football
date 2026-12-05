@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
@@ -14,26 +15,344 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from scrapers.fotmob.catalog_contract import build_catalog_contract
 from scripts import fotmob_runtime
-from tests.unit.scripts.test_fotmob_deploy import (
-    _automatic_catalog_admission,
-    _automatic_rollout_certificate,
-)
 from utils import fotmob_publication as publication
 
 
 pytestmark = pytest.mark.unit
-DEPLOY_SCRIPT = Path(__file__).resolve().parents[3] / "deploy/fotmob/deploy.py"
-DEPLOY_SPEC = importlib.util.spec_from_file_location(
-    "fotmob_deploy_publication_parity", DEPLOY_SCRIPT
-)
-assert DEPLOY_SPEC is not None and DEPLOY_SPEC.loader is not None
-deploy_validation = importlib.util.module_from_spec(DEPLOY_SPEC)
-DEPLOY_SPEC.loader.exec_module(deploy_validation)
 GIT_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 START = datetime(2026, 7, 20, 14, tzinfo=timezone.utc)
 END = START + timedelta(days=1)
+
+
+def _automatic_catalog_admission(
+    *,
+    deployment_id: str = "f" * 32,
+    git_sha: str = "a" * 40,
+    scheduler_container_id: str = "1" * 64,
+    now: datetime | None = None,
+) -> dict:
+    entities = (
+        "leaderboards",
+        "matches",
+        "season",
+        "teams",
+        "transfers",
+    )
+    entity_policy = {
+        "match_policy": "finished_only",
+        "leaderboard_policy": "all_advertised",
+        "team_policy": "global_observed_snapshot",
+        "player_policy": "global_observed_snapshot",
+        "transfer_policy": {
+            "window": "1year",
+            "pagination": "unique_hits",
+            "completion_scope": "included_ids",
+            "completion_signature": "catalog_contract",
+        },
+    }
+    contract = build_catalog_contract(
+        catalog_batch_id="batch-1",
+        catalog_content_hash="a" * 64,
+        classifier_version="fotmob-men-v1",
+        included_ids=[47],
+        scopes=[(47, "2025 Apertura")],
+        entities=entities,
+        entity_policy=entity_policy,
+    ).as_dict()
+    now = now or datetime.now(timezone.utc)
+    generation_id = "11111111-1111-1111-1111-111111111111"
+    runner_report = {
+        "run_id": generation_id,
+        "mode": "daily",
+        "status": "success",
+        "complete": True,
+        "completed_at": now.isoformat(),
+        "transport": {"proxy_bytes": 0},
+        "budget": {
+            "requests": 1,
+            "direct_bytes": 1024,
+            "proxy_bytes": 0,
+            "max_requests": 10_000,
+            "max_direct_bytes": 512 * 1024 * 1024,
+            "max_proxy_bytes": 0,
+        },
+        "selection": {
+            "scope_lane": "current",
+            "catalog_contract": contract,
+            "entities": list(entities),
+            "explicit_scopes": [],
+            "competition_limit": 0,
+            "season_limit": 0,
+            "requests_per_minute": 60,
+            "catalog_ids": [47],
+            "catalog_decisions": [
+                {
+                    "competition_id": 47,
+                    "catalog_name": "Premier League",
+                    "profile_name": "Premier League",
+                    "source_gender": "male",
+                    "source_age_group": "adult",
+                    "source_type": "league",
+                    "probe_status": "success",
+                    "decision": "included",
+                    "reason": "structurally confirmed adult men's competition",
+                    "policy_rule": "include_structural_male_adult",
+                    "classifier_version": "fotmob-men-v1",
+                    "profile_target_key": "leagues?id=47",
+                    "profile_content_hash": "b" * 64,
+                }
+            ],
+            "scope_plan_signature": contract["plan_signature"],
+            "planned_scopes": ["47=2025 Apertura"],
+            "scope_attempts": [
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2025 Apertura",
+                    "plan_signature": contract["plan_signature"],
+                    "attempt_count": 1,
+                    "last_attempt_at": now.isoformat(),
+                    "next_retry_at": None,
+                    "outcome": "success",
+                    "reason": "scope completed",
+                    "attempt_identities": [],
+                }
+            ],
+            "completed_transfer_competition_ids": [47],
+            "transfer_plan_signature": contract["plan_signature"],
+            "deferrals": [],
+        },
+    }
+    catalog_sha = fotmob_runtime._automatic_id_digest([47], label="catalog")[1]
+    decision_sha = fotmob_runtime.automatic_decision_digest(
+        runner_report["selection"]["catalog_decisions"]
+    )[1]
+    candidate = {
+        "generation_id": generation_id,
+        "digest": "d" * 64,
+        "transform_task_ids": None,
+    }
+    publication_payload = {
+        "generation_id": generation_id,
+        "binding": {
+            "schema": "fotmob-publication-v1",
+            "source": "fotmob",
+            "owner": "isolated",
+            "data_interval_start": now.isoformat(),
+            "data_interval_end": now.isoformat(),
+            "runtime_fingerprint": git_sha,
+        },
+    }
+    return {
+        "schema_version": "fotmob-automatic-admission-v1",
+        "validated_at": now.isoformat(),
+        "classifier_version": "fotmob-men-v1",
+        "contract_schema": "fotmob-catalog-v1",
+        "scope_observations": {
+            "table": "fotmob_competition_scope_observations",
+            "table_exists": True,
+            "current_view": "fotmob_competition_scope_observations_current",
+            "current_view_exists": True,
+            "snapshot_run_id": generation_id,
+            "catalog_batch_id": contract["catalog_batch_id"],
+            "catalog_content_hash": contract["catalog_content_hash"],
+            "catalog_id_count": 1,
+            "catalog_ids_sha256": catalog_sha,
+            "decision_count": 1,
+            "decision_ids_sha256": catalog_sha,
+            "decision_evidence_sha256": decision_sha,
+            "duplicate_decision_count": 0,
+            "classifier_version": "fotmob-men-v1",
+            "included_id_count": 1,
+            "included_ids_sha256": contract["included_ids_sha256"],
+        },
+        "writer_snapshot": {
+            "schema_version": "fotmob-writer-snapshot-v1",
+            "transaction_id": "e" * 32,
+            "observed_at": now.isoformat(),
+            "pause_states": {dag_id: True for dag_id in fotmob_runtime.EXPECTED_DAGS},
+            "active_runs": {},
+        },
+        "legacy_owners": {
+            dag_id: {
+                "schedule": "@daily" if dag_id == "dag_collect_fotmob_players" else None,
+                "is_paused": True,
+            }
+            for dag_id in (
+                "dag_trigger_fotmob_daily",
+                "dag_refresh_fotmob",
+                "dag_backfill_fotmob",
+                "dag_collect_fotmob_players",
+            )
+        },
+        "lane_budgets": {
+            lane: {"max_proxy_mib": 0}
+            for lane in ("daily", "refresh", "backfill")
+        },
+        "active_writers": [],
+        "current_run_reports": [runner_report],
+        "canary": {
+            "schema_version": "fotmob-automatic-canary-v1",
+            "deployment_id": deployment_id,
+            "git_sha": git_sha,
+            "scheduler_container_id": scheduler_container_id,
+            "generation_id": generation_id,
+            "ingest_run_state": "success",
+            "candidate_digest": candidate["digest"],
+            "runner_report_sha256": "c" * 64,
+            "publication": publication_payload,
+            "final_publication": {
+                "generation_id": generation_id,
+                "status": "succeeded",
+                "phase": "abandoned",
+                "active": False,
+                "released": True,
+                "published": False,
+                "candidate": candidate,
+            },
+        },
+    }
+
+
+def _automatic_rollout_certificate(admission, *, evidence_dir, handoff):
+    raw_boundary = handoff.get("next_scheduled_interval") or {}
+    start = datetime.fromisoformat(
+        str(raw_boundary.get("data_interval_start", "2026-08-07T14:00:00+00:00"))
+    )
+    end = datetime.fromisoformat(
+        str(raw_boundary.get("data_interval_end", "2026-08-08T14:00:00+00:00"))
+    )
+    boundary = {
+        "schema_version": "fotmob-automatic-boundary-v1",
+        "checked_at": (end - timedelta(minutes=30)).isoformat(),
+        "selected_date": end.date().isoformat(),
+        "state": "future",
+        "data_interval_start": start.isoformat(),
+        "data_interval_end": end.isoformat(),
+        "safe_start": (end - timedelta(minutes=30)).isoformat(),
+        "safe_cutoff": (end + timedelta(minutes=45)).isoformat(),
+        "passed": True,
+    }
+    scheduler_state = {
+        "next_background_lane": "refresh",
+        "daily_date": None,
+        "generation": 0,
+        "updated_at": "1970-01-01T00:00:00+00:00",
+    }
+    all_paused = {dag_id: True for dag_id in fotmob_runtime.AUTOMATIC_DAGBAG_DAGS}
+    children_paused = {
+        dag_id: dag_id not in {"dag_ingest_fotmob"}
+        for dag_id in fotmob_runtime.AUTOMATIC_DAGBAG_DAGS
+    }
+    active_paused = {
+        dag_id: dag_id in fotmob_runtime.AUTOMATIC_PAUSED_DAGS
+        for dag_id in fotmob_runtime.AUTOMATIC_DAGBAG_DAGS
+    }
+
+    def isolated_tx(phase, before, after, minute):
+        return {
+            "schema_version": "fotmob-writer-snapshot-v1",
+            "transaction_id": f"{minute:x}"[-1] * 32,
+            "observed_at": (end - timedelta(minutes=minute)).isoformat(),
+            "pause_states": before,
+            "active_runs": {},
+            "pause_states_after": after,
+            "phase": phase,
+            "scheduler_state": scheduler_state,
+        }
+
+    shared_before = dict(fotmob_runtime.EXPECTED_SHARED_PAUSE_STATES)
+    shared_after = dict(shared_before)
+    shared_after[fotmob_runtime.SHARED_CONSUMER_DAG_ID] = False
+
+    def shared_tx(phase, before, minute):
+        return {
+            "schema_version": "fotmob-shared-consumer-snapshot-v1",
+            "transaction_id": f"{minute:x}"[-1] * 32,
+            "observed_at": (end - timedelta(minutes=minute)).isoformat(),
+            "dag_id": fotmob_runtime.SHARED_CONSUMER_DAG_ID,
+            "phase": phase,
+            "pause_states_before": before,
+            "pause_states_after": shared_after,
+            "schedule_owner": "isolated",
+            "active_runs": [],
+        }
+
+    return {
+        "automatic_rollout": {
+            "schema_version": fotmob_runtime.AUTOMATIC_ROLLOUT_SCHEMA,
+            "phase": "active",
+            "scope_observation_bootstrap": {
+                "table": fotmob_runtime.SCOPE_OBSERVATIONS_TABLE,
+                "table_exists": True,
+                "current_view": fotmob_runtime.SCOPE_OBSERVATIONS_CURRENT_VIEW,
+                "current_view_exists": True,
+            },
+            "canary_report": str(Path(evidence_dir) / "automatic-canary.json"),
+        },
+        "automatic_activation": {
+            "fresh_shared_handoff": {**copy.deepcopy(handoff), "passed": True},
+            "daily_boundary_initial": boundary,
+            "daily_boundary_commit": dict(boundary),
+            "quiescence_before": {"source": "fotmob", "safe": True, "active": False},
+            "live_canary": {
+                "runner_sha256": admission["canary"]["runner_report_sha256"],
+                "runner_bytes": 123,
+            },
+            "children_transaction": isolated_tx(
+                "children", all_paused, children_paused, 28
+            ),
+            "shared_consumer_unpaused": True,
+            "shared_consumer_transaction": shared_tx(
+                "unpause", shared_before, 27
+            ),
+            "shared_consumer_readback": shared_tx(
+                "inspect_unpaused", shared_after, 26
+            ),
+            "control_quiescence_at_commit": {
+                "source": "fotmob",
+                "safe": True,
+                "active": False,
+            },
+            "owner_unpaused_last": True,
+            "owner_transaction": isolated_tx(
+                "owner", children_paused, active_paused, 25
+            ),
+        },
+    }
+
+
+@pytest.mark.parametrize("changes", [{"schedule": None}, {"is_paused": False}])
+def test_automatic_admission_requires_daily_collector_to_remain_paused(changes):
+    payload = _automatic_catalog_admission()
+    payload["legacy_owners"]["dag_collect_fotmob_players"].update(changes)
+    with pytest.raises(fotmob_runtime.RuntimeBindingError, match="legacy owner"):
+        fotmob_runtime.validate_automatic_catalog_admission(payload)
+
+
+def test_c1_updater_and_player_collector_are_bound_into_runtime_contract():
+    assert fotmob_runtime.EXPECTED_DAGS == publication.FOTMOB_EXPECTED_ISOLATED_DAGS
+    assert len(fotmob_runtime.EXPECTED_DAGS) == 7
+
+    collector_id = "dag_collect_fotmob_players"
+    collector_path = f"dags/{collector_id}.py"
+    assert collector_id in fotmob_runtime.LEGACY_OWNER_DAGS
+    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES[collector_id] == "@daily"
+    assert fotmob_runtime.PROJECTION_SOURCES[f"{collector_id}.py"] == collector_path
+    assert collector_path in fotmob_runtime.ISOLATED_DAG_ROOT_PATHS
+    assert collector_path in fotmob_runtime.SHARED_REQUIRED_RUNTIME_PATHS
+
+    c1_id = "dag_refresh_fotmob_c1"
+    c1_path = f"dags/{c1_id}.py"
+    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES[c1_id] == "15 * * * *"
+    assert fotmob_runtime.PROJECTION_SOURCES[f"{c1_id}.py"] == c1_path
+    assert c1_path in fotmob_runtime.ISOLATED_DAG_ROOT_PATHS
+    assert c1_path in fotmob_runtime.SHARED_REQUIRED_RUNTIME_PATHS
+    assert c1_id not in fotmob_runtime.PAUSED_SERVICE_DAGS
+    assert c1_id not in fotmob_runtime.AUTOMATIC_PAUSED_DAGS
+    assert c1_id in fotmob_runtime.AUTOMATIC_ACTIVE_DAGS
 
 
 def test_player_collector_is_bound_into_publication_runtime_identity():
@@ -438,7 +757,7 @@ def _mutate_pending_consumer_report(report: dict, case: str) -> None:
         ("inverted_safety_window", False),
     ),
 )
-def test_pending_consumer_deploy_and_task_runtime_have_adversarial_parity(
+def test_pending_consumer_task_runtime_rejects_forged_reports(
     case, accepted
 ):
     report = {}
@@ -452,30 +771,19 @@ def test_pending_consumer_deploy_and_task_runtime_have_adversarial_parity(
         "publication": {"generation_id": generation_id, "binding": binding},
     }
     publication_error = type(publication._airflow_exception("test"))
-    outcomes = []
-    for validator, error in (
-        (
-            lambda: deploy_validation._validate_pending_report(report),
-            deploy_validation.DeploymentError,
-        ),
-        (
-            lambda: publication._validate_pending_consumer_runtime(
-                report,
-                require_scheduled_owner=False,
-                writer_identity=writer_identity,
-                context={},
-                runtime_fingerprint_value=GIT_SHA,
-            ),
-            publication_error,
-        ),
-    ):
-        try:
-            validator()
-            outcomes.append(True)
-        except error:
-            outcomes.append(False)
+    try:
+        publication._validate_pending_consumer_runtime(
+            report,
+            require_scheduled_owner=False,
+            writer_identity=writer_identity,
+            context={},
+            runtime_fingerprint_value=GIT_SHA,
+        )
+        outcome = True
+    except publication_error:
+        outcome = False
 
-    assert outcomes == [accepted, accepted]
+    assert outcome is accepted
 
 
 def test_scheduled_runtime_attestation_binds_report_container_and_manifest(tmp_path):
