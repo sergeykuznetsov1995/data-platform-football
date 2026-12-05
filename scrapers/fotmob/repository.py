@@ -2881,8 +2881,13 @@ class FotMobRepository:
             output[evidence.competition_id] = evidence
         return output
 
-    def _index_match_source(self, row: Mapping[str, Any]) -> None:
-        if self._match_source_index is None or not (
+    def _index_match_source(
+        self,
+        row: Mapping[str, Any],
+        target_index: Optional[dict[str, dict[str, Any]]] = None,
+    ) -> None:
+        index = self._match_source_index if target_index is None else target_index
+        if index is None or not (
             row.get("target_type") == "match"
             and row.get("parser_version") == PARSER_VERSION
             and row.get("status") in {"success", "not_modified"}
@@ -2890,16 +2895,16 @@ class FotMobRepository:
             return
         observed = source_observed_at(row)
         key = str(row.get("target_key"))
-        previous = self._match_source_index.get(key)
+        previous = index.get(key)
         if observed is not None and (
             previous is None or observed >= source_observed_at(previous)
         ):
-            self._match_source_index[key] = dict(row)
+            index[key] = dict(row)
 
     def latest_match_source(self, target_key: str) -> Optional[dict[str, Any]]:
         """Last published successful source observation, unaffected by failures."""
         if self._match_source_index is None:
-            self._match_source_index = {}
+            loaded: dict[str, dict[str, Any]] = {}
             getter = getattr(self.writer, "_get_trino_manager", None)
             if getter is not None:
                 trino = getter()
@@ -2914,7 +2919,8 @@ class FotMobRepository:
                           AND NOT coalesce(stale, false)
                     """)
                     for row in rows:
-                        self._index_match_source(dict(zip(columns, row)))
+                        self._index_match_source(dict(zip(columns, row)), loaded)
+            self._match_source_index = loaded
         for row in self._pending_manifest:
             self._index_match_source(row)
         return self._match_source_index.get(str(target_key))

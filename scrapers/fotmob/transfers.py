@@ -189,10 +189,15 @@ class TransferState:
             return result
 
     def reserve(self, now: datetime) -> dict[str, Any] | None:
-        day = utc(now).date().isoformat()
+        utc_now = utc(now)
+        day = utc_now.date().isoformat()
+        cutoff_day = (utc_now.date() - timedelta(days=30)).isoformat()
 
         def mutate(state):
-            budget = state["budgets"].setdefault(day, {})
+            budgets = state.setdefault("budgets", {})
+            for old_day in [key for key in list(budgets) if key < cutoff_day]:
+                budgets.pop(old_day, None)
+            budget = budgets.setdefault(day, {})
             requests = TRANSFER_MAX_REQUESTS - budget.get("requests", 0)
             direct_bytes = TRANSFER_MAX_DIRECT_MIB * 1024 * 1024 - budget.get(
                 "direct_bytes", 0
@@ -267,7 +272,17 @@ class TransferState:
         self._update(mutate)
 
     def record_completion(self, competition_id: int, now: datetime) -> None:
+        self.record_completions([competition_id], now)
+
+    def record_completions(
+        self, competition_ids: list[int] | tuple[int, ...], now: datetime
+    ) -> None:
+        if not competition_ids:
+            return
+        stamp = _iso(now)
+
         def mutate(state):
-            state["completions"][str(competition_id)] = _iso(now)
+            for competition_id in competition_ids:
+                state["completions"][str(competition_id)] = stamp
 
         self._update(mutate)

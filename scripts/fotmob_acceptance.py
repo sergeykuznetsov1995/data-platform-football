@@ -2080,7 +2080,7 @@ def connect_from_env(*, catalog: str, schema: str) -> QueryClient:
     if not host:
         raise RuntimeError("TRINO_HOST is required")
     port = int(os.environ.get("TRINO_PORT", "8443"))
-    user = os.environ.get("TRINO_USER", "airflow").strip()
+    user = os.environ.get("TRINO_USER", "src_fotmob").strip()
     password = os.environ.get("TRINO_PASSWORD", "")
     http_scheme = os.environ.get("TRINO_HTTP_SCHEME", "https").strip()
     kwargs: dict[str, Any] = {

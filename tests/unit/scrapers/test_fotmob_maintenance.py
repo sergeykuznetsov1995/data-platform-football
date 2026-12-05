@@ -489,6 +489,49 @@ class TestWriterLock:
             for record in caplog.records
         )
 
+    def test_lost_writer_lease_cancels_chunk_and_fails_red_with_alert(self):
+        from scrapers.fotmob.writer_lock import WriterLockLost
+
+        manager = _FakeManager({MANIFEST: _files("match", 10)})
+        manager.block = threading.Event()
+        notifications: list[str] = []
+
+        class _FakeLease:
+            @contextmanager
+            def watch(self, cancel):
+                def _lose_soon():
+                    time.sleep(0.02)
+                    cancel()
+                    manager.block.set()
+
+                watcher = threading.Thread(target=_lose_soon, daemon=True)
+                watcher.start()
+                try:
+                    yield
+                finally:
+                    watcher.join(1)
+                raise WriterLockLost("ownership lost mid-compaction")
+
+        @contextmanager
+        def _leased_lock():
+            yield _FakeLease()
+
+        try:
+            result = _run(
+                manager,
+                now=_Clock(_at(23, 31)),
+                writer_lock=_leased_lock,
+                notifications=notifications,
+            )
+        finally:
+            manager.block.set()
+
+        assert result["stopped"] == "error"
+        assert maintenance.exit_code(result) == 1
+        assert manager.cancelled is True
+        assert len(notifications) == 1
+        assert "lost writer lock" in notifications[0]
+
 
 @pytest.mark.unit
 class TestFailure:

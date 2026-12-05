@@ -1676,3 +1676,26 @@ def test_lifecycle_rejects_legacy_silver_generation(tmp_path, mutate):
     # #1590: a lifecycle that still carries a Silver child is no longer valid.
     with pytest.raises(ValueError, match="identities differ|candidate identity"):
         _load_lineage(tmp_path, mutate)
+
+
+def test_connect_from_env_defaults_trino_user_to_src_fotmob(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    captured = {}
+    trino_mod = ModuleType("trino")
+    trino_auth = ModuleType("trino.auth")
+    trino_auth.BasicAuthentication = lambda user, pwd: ("basic", user, pwd)
+    trino_mod.auth = trino_auth
+    trino_mod.dbapi = SimpleNamespace(
+        connect=lambda **kw: captured.update(kw) or SimpleNamespace(cursor=lambda: None)
+    )
+    monkeypatch.setitem(sys.modules, "trino", trino_mod)
+    monkeypatch.setitem(sys.modules, "trino.auth", trino_auth)
+    monkeypatch.setenv("TRINO_HOST", "trino.internal")
+    monkeypatch.delenv("TRINO_USER", raising=False)
+    monkeypatch.setenv("TRINO_PASSWORD", "secret")
+
+    mod.connect_from_env(catalog="iceberg", schema="bronze")
+    assert captured["user"] == "src_fotmob"
+    assert captured["auth"] == ("basic", "src_fotmob", "secret")

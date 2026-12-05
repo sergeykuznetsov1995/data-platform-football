@@ -495,3 +495,13 @@ def test_do_post_streams_oversized_fotmob_event_above_max_body_bytes(tmp_path):
     assert (health["kept_total"], health["filtered_total"], health["malformed_total"]) == (1, 0, 0)
     saved = meter.read_raw((tmp_path / "raw").glob("*.jsonl"))
     assert len(saved) == 1 and saved[0]["query_id"] == "20261130_011800_10177_dyben"
+
+
+def test_receiver_files_list_is_bounded_in_health(tmp_path):
+    unit = receiver.EventReceiver(tmp_path)
+    for idx in range(receiver.MAX_TRACKED_FILES + 25):
+        raw = json.dumps(event(query_id=f"20261130_011800_{idx:05d}_dyben", query=READ)).encode("utf-8")
+        unit.post(raw)
+    health = unit.health()
+    assert health["kept_total"] == receiver.MAX_TRACKED_FILES + 25
+    assert len(health["files"]) == receiver.MAX_TRACKED_FILES

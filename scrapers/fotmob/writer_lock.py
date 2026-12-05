@@ -61,6 +61,7 @@ def _connect(environ: Mapping[str, str], timeout: float):
     connection = psycopg2.connect(
         resolve_control_db_uri(environ), async_=True,
         connect_timeout=max(1, math.ceil(timeout)),
+        keepalives=1, keepalives_idle=15, keepalives_interval=5, keepalives_count=3,
     )
     try:
         _poll(connection, timeout)

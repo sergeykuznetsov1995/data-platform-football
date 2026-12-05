@@ -322,6 +322,7 @@ class FotMobTransport:
         self.blocked_until: Optional[datetime] = None
         self.stop_reason: Optional[str] = None
         self._pause_pending = False
+        self._pause_seq = 0
         self._stats_lock = threading.Lock()
         self._thread_attempts = threading.local()
         self._cancelled = threading.Event()
@@ -377,8 +378,16 @@ class FotMobTransport:
     def flush_pending_pause(self) -> None:
         """Publish an unconfirmed pause even when no further fetch is planned."""
         with self._guard_lock:
-            if self._pause_pending:
-                self._shared_guard().pause(self.blocked_until, self.stop_reason)
+            if not self._pause_pending:
+                return
+            seq = self._pause_seq
+            until_to_publish = self.blocked_until
+            reason_to_publish = self.stop_reason
+            shared = self._shared_guard()
+        if shared is not None:
+            shared.pause(until_to_publish, reason_to_publish)
+        with self._guard_lock:
+            if self._pause_seq == seq:
                 self._pause_pending = False
 
     def _pause(self, seconds: float, reason: str) -> None:
@@ -388,11 +397,18 @@ class FotMobTransport:
                 self.blocked_until = until
             if self.stop_reason != "ban":
                 self.stop_reason = reason
+            self._pause_seq += 1
+            seq = self._pause_seq
+            until_to_publish = self.blocked_until
+            reason_to_publish = self.stop_reason
             shared = self._shared_guard()
             if shared is not None:
                 self._pause_pending = True
-                shared.pause(self.blocked_until, self.stop_reason)
-                self._pause_pending = False
+        if shared is not None:
+            shared.pause(until_to_publish, reason_to_publish)
+            with self._guard_lock:
+                if self._pause_seq == seq:
+                    self._pause_pending = False
 
     def _pause_state(self):
         shared = self._shared_guard()

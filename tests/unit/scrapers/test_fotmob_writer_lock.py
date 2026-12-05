@@ -1,7 +1,6 @@
 """Offline regressions for the bounded FotMob writer lease."""
 import sys
 import threading
-import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -184,6 +183,17 @@ def test_statement_waits_for_a_slow_heartbeat_probe_of_the_same_session(monkeypa
     with locks.writer_lock({}, key=12, wait_seconds=0, poll_seconds=.01) as lease:
         assert lease._probe_lock.acquire(timeout=1)
         outcome = []
+        waiting = threading.Event()
+        original_acquire = lease._probe_lock.acquire
+
+        def tracked_acquire(*args, **kwargs):
+            waiting.set()
+            return original_acquire(*args, **kwargs)
+
+        monkeypatch.setattr(lease, "_probe_lock", SimpleNamespace(
+            acquire=tracked_acquire,
+            release=lease._probe_lock.release,
+        ))
 
         def statement():
             try:
@@ -193,7 +203,7 @@ def test_statement_waits_for_a_slow_heartbeat_probe_of_the_same_session(monkeypa
 
         worker = threading.Thread(target=statement)
         worker.start()
-        time.sleep(0.3)
+        assert waiting.wait(2), "worker never reached _probe_lock.acquire"
         lease._probe_lock.release()
         worker.join(2)
         assert outcome == [] and not worker.is_alive()
@@ -258,3 +268,21 @@ def test_zero_wait_still_gives_the_single_acquisition_probe_a_bounded_io_budget(
     with locks.writer_lock({}, key=1, wait_seconds=0, poll_seconds=2) as lease:
         assert isinstance(lease, locks.WriterLease)
     assert deadlines == [locks.PROBE_SECONDS]
+
+
+def test_connect_enables_tcp_keepalives(monkeypatch):
+    seen = {}
+    conn = SimpleNamespace(close=lambda: None)
+    driver = ModuleType("psycopg2")
+    driver.connect = lambda dsn, **kwargs: seen.update(dsn=dsn, **kwargs) or conn
+    store = ModuleType("scrapers.fbref.control.store")
+    store.resolve_control_db_uri = lambda _env: "postgresql://control/airflow"
+    monkeypatch.setitem(sys.modules, "psycopg2", driver)
+    monkeypatch.setitem(sys.modules, "scrapers.fbref.control.store", store)
+    monkeypatch.setattr(locks, "_poll", lambda _c, _t: None)
+
+    assert locks._connect({}, 2.5) is conn
+    assert seen["keepalives"] == 1
+    assert seen["keepalives_idle"] == 15
+    assert seen["keepalives_interval"] == 5
+    assert seen["keepalives_count"] == 3

@@ -322,10 +322,10 @@ class MasRequestSigner:
 
     def _expired_locked(self) -> bool:
         loaded_at = self._loaded_at_ms
-        return (
-            loaded_at is not None
-            and self._now_ms() - loaded_at > self._max_age_ms
-        )
+        if loaded_at is None:
+            return False
+        now = self._now_ms()
+        return now < loaded_at or now - loaded_at > self._max_age_ms
 
     def _suppressed_locked(self, now: int) -> bool:
         suppressed_at = self._suppressed_at_ms
