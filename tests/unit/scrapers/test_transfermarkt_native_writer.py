@@ -11338,3 +11338,39 @@ def test_finished_legacy_scopes_mid_loop_inventory_update_is_visible_without_res
     write_journal.record_receipt(digest, {**ack, 'committed_at': LATER})
     with pytest.raises(RuntimeError, match='finished pre-upgrade acknowledgement differs'):
         native_writer._finished_legacy_scopes(db, [plan], set(), run_id='run-next')
+
+
+def test_commit_plans_closes_all_cursors_and_deduplicates_table_ddl_and_schema_probes():
+    opened = []
+    probes = []
+    ddls = []
+
+    class TrackingCursor(CoreCursor):
+        def __init__(self, db):
+            super().__init__(db)
+            self.closed = False
+            opened.append(self)
+
+        def execute(self, sql, params=()):
+            stripped = sql.strip()
+            if stripped.upper().startswith('CREATE TABLE IF NOT EXISTS ICEBERG.BRONZE.TRANSFERMARKT_SQUAD_MEMBERSHIPS'):
+                ddls.append(stripped)
+            if _COLUMN_PROBE.match(stripped):
+                probes.append(stripped)
+            return super().execute(sql, params)
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    class TrackingDB(CoreDB):
+        def cursor(self):
+            return TrackingCursor(self)
+
+    db = TrackingDB()
+    plans = [_club_plan(str(10 + idx), f'c-{idx}', CLOCK) for idx in range(4)]
+    ack = write(db, plans, run_id='run-dedup', clock=CLOCK)
+    assert ack['verified'] is True
+    assert len(ddls) == 1
+    assert len(probes) == 1
+    assert opened and all(cur.closed for cur in opened)

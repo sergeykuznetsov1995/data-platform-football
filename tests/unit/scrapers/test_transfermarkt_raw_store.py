@@ -660,3 +660,21 @@ def test_load_content_invalid_gzip_fails_closed(tmp_path):
 
     with pytest.raises(RawCaptureCorrupt):
         store.load_content(content_hash)
+
+
+def test_raw_store_rejects_traversal_keys_and_oversized_gzip_bombs(tmp_path, monkeypatch):
+    import gzip as gz
+    import scrapers.transfermarkt.raw_store as raw_mod
+    from scrapers.transfermarkt.raw_store import RawStoreError
+
+    store = _store(tmp_path)
+    for bad in ("../escape.json", "/absolute.json", "a/../../b.json", "a\\b.json"):
+        with pytest.raises(RawStoreError, match="Unsafe relative"):
+            store._path(bad)
+
+    monkeypatch.setattr(raw_mod, "MAX_DECOMPRESSED_RAW_BYTES", 64)
+    bombed = gz.compress(b"x" * 256)
+    content_hash = "c" * 64
+    store._write_bytes(store.blob_key(content_hash), bombed)
+    with pytest.raises(RawCaptureCorrupt, match="exceeds"):
+        store.load_content(content_hash)

@@ -389,6 +389,13 @@ class ProxyFilterLeaseProvider:
             self._control_client = requests.Session()
         return self._control_client
 
+    def close_session(self) -> None:
+        if self._control_client is not None:
+            try:
+                self._control_client.close()
+            finally:
+                self._control_client = None
+
     def _exchange(
         self,
         method: str,
@@ -1287,7 +1294,11 @@ class TransfermarktHttpClient:
 
     def close(self) -> None:
         self._discard_client()
-        self._close_lease(label="lease_close")
+        try:
+            self._close_lease(label="lease_close")
+        finally:
+            if self._lease_provider is not None and hasattr(self._lease_provider, "close_session"):
+                self._lease_provider.close_session()
 
     def _record_proxy(
         self,

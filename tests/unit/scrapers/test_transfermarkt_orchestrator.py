@@ -782,14 +782,43 @@ def test_offline_native_connection_submits_once(tmp_path, monkeypatch):
 
     connect = Mock()
     monkeypatch.setattr(trino.dbapi, 'connect', connect)
-    monkeypatch.setattr(writer, 'TransfermarktIcebergWriter', Mock())
+    writer_mock = Mock()
+    monkeypatch.setattr(writer, 'TransfermarktIcebergWriter', writer_mock)
     monkeypatch.delenv('TRINO_PASSWORD', raising=False)
     args = cli._parser().parse_args(['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1',
                                      '--season', '2627', '--write', '--trino-host', 'offline.invalid',
                                      '--trino-port', '8080', '--trino-user', 'replay'])
     cli._write_options(args)['connection_factory']()
+    writer_mock.assert_called_once_with(trino_host='offline.invalid', trino_port=8080, trino_user='replay')
     expected = dict(host='offline.invalid', port=8080, user='replay', catalog='iceberg', schema='bronze',
                     http_scheme='http', auth=None, max_attempts=1)
     if 'legacy_prepared_statements' in signature(trino.dbapi.Connection).parameters:
         expected['legacy_prepared_statements'] = False
     connect.assert_called_once_with(**expected)
+
+
+def test_offline_load_records_rejects_path_traversal_and_live_wires_lease_provider(tmp_path, monkeypatch):
+    from dags.scripts import run_transfermarkt_core as cli
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider
+
+    squad = _load('squad')
+    _write_replay_manifest(tmp_path, [squad])
+    manifest_path = tmp_path / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text())
+    manifest['fixtures'][0]['blob_file'] = '../outside.gz'
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match='escapes root'):
+        cli._load_records(tmp_path)
+
+    monkeypatch.setenv('TM_PROXY_CONTROL_URL', 'http://transfermarkt_gw:8899')
+    monkeypatch.setenv('TM_PROXY_CONTROL_TOKEN', 't' * 32)
+    args = cli._parser().parse_args([
+        'live', '--i-have-transport-permission', '--league', 'GB1', '--season', '2627',
+        '--scope-id', 'scope-1', '--cycle-id', 'cycle-1', '--club', '11:arsenal',
+    ])
+    live_client = cli._build_live_client(args)
+    try:
+        assert isinstance(live_client._lease_provider, ProxyFilterLeaseProvider)
+        assert live_client._lease_metadata['run_id'] == 'cycle-1'
+    finally:
+        live_client.close()

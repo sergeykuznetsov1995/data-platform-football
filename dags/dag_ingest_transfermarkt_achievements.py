@@ -25,7 +25,6 @@ with DAG(
         append_env=True,
         env={
             "TM_DAG_ID": "dag_ingest_transfermarkt_achievements",
-            "TM_RUN_ID": "{{ run_id }}",
             "TM_REQUIRE_METERED_PROXY": "true",
             "TRANSFERMARKT_REQUIRE_RAW_STORE": "true",
             "TM_ACHIEVEMENT_STATE": "/opt/airflow/logs/transfermarkt-achievements/state.sqlite3",

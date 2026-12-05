@@ -217,3 +217,14 @@ def test_runtime_refuses_unmetered_or_rawless_execution(tmp_path):
         runner._require_raw_store(FakeScraper(None))
     store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
     runner._require_raw_store(FakeScraper(store))
+
+
+def test_resolve_run_id_uses_airflow_ctx_and_rejects_unrendered_jinja_literal():
+    assert runner._resolve_run_id({"AIRFLOW_CTX_DAG_RUN_ID": "scheduled__2026-12-05T00:00:00+00:00"}, NOW) == (
+        "scheduled__2026-12-05T00:00:00+00:00"
+    )
+    assert runner._resolve_run_id(
+        {"TM_RUN_ID": "{{ run_id }}", "AIRFLOW_CTX_DAG_RUN_ID": "manual__real"},
+        NOW,
+    ) == "manual__real"
+    assert runner._resolve_run_id({"TM_RUN_ID": "{{ run_id }}"}, NOW) == f"tm-achievements-{NOW.isoformat()}"

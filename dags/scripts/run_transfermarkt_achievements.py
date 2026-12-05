@@ -224,13 +224,21 @@ def _require_raw_store(scraper) -> None:
         raise ValueError("achievements require configured immutable raw storage")
 
 
+def _resolve_run_id(environ, now: datetime) -> str:
+    for key in ("TM_RUN_ID", "AIRFLOW_CTX_DAG_RUN_ID"):
+        raw = str(environ.get(key) or "").strip()
+        if raw and "{{" not in raw and "}}" not in raw:
+            return raw
+    return f"tm-achievements-{now.isoformat()}"
+
+
 def main() -> None:
     from dags.utils import transfermarkt_native_v2 as native
     from scrapers.transfermarkt.scraper import TransfermarktScraper
 
     _require_metered_proxy_environment(os.environ)
     now = datetime.now(timezone.utc)
-    run_id = os.environ.get("TM_RUN_ID") or f"tm-achievements-{now.isoformat()}"
+    run_id = _resolve_run_id(os.environ, now)
     policy = load_standing_policy(os.environ.get("TM_ACHIEVEMENTS_POLICY_PATH", DEFAULT_POLICY_PATH))
     validate_achievement_write_policy(policy, now=now)
     ledger = SharedTrafficLedger(

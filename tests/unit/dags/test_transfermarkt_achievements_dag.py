@@ -13,7 +13,8 @@ def test_achievement_dag_is_bounded_paused_and_single_stream():
     assert task._init_kwargs["pool_slots"] == 1
     assert task._init_kwargs["max_active_tis_per_dag"] == 1
     assert task._init_kwargs["execution_timeout"] == timedelta(minutes=45)
-    assert task.env["TM_RUN_ID"] == "{{ run_id }}"
+    assert "env" not in task.template_fields
+    assert "TM_RUN_ID" not in task.env
     assert task.env["TM_REQUIRE_METERED_PROXY"] == "true"
     assert task.env["TRANSFERMARKT_REQUIRE_RAW_STORE"] == "true"
     assert task.env["TM_ACHIEVEMENT_MAX_RECIPIENTS"] == "180"
