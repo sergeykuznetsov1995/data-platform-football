@@ -555,15 +555,47 @@ class SofaScoreCaptureEngine:
             prepare = getattr(self.transport, "prepare_provider_request", None)
             if callable(prepare):
                 prepare(spec)
-            token, maximum = self.budget.reserve(self.run_id, spec.key.endpoint)
+            try:
+                token, maximum = self.budget.reserve(self.run_id, spec.key.endpoint)
+            except BaseException as exc:
+                abort = getattr(self.transport, "abort_prepared_request", None)
+                if callable(abort):
+                    try:
+                        abort()
+                    except Exception as abort_exc:  # noqa: BLE001
+                        if isinstance(abort_exc, (BudgetAccountingError, OSError)):
+                            raise
+                        if isinstance(
+                            abort_exc, ProxyBudgetExceeded
+                        ) and not isinstance(exc, ProxyBudgetExceeded):
+                            raise
+                raise
         # A browser transport sees navigation and passive/exact XHRs that the
         # endpoint engine cannot enumerate. It owns pacing for those real HTTP
         # requests; applying this logical limiter too would double-throttle each
         # exact JSON endpoint after it had already reserved its budget token.
         transport_paces = bool(getattr(self.transport, "paces_requests", False))
         if not transport_paces and not self.rate_limiter.acquire():
-            if spec.paid_proxy and token is not None:
-                self.budget.cancel(self.run_id, token)
+            if spec.paid_proxy:
+                if token is not None:
+                    self.budget.cancel(self.run_id, token)
+                abort = getattr(self.transport, "abort_prepared_request", None)
+                if callable(abort):
+                    try:
+                        abort()
+                    except (ProxyBudgetExceeded, BudgetAccountingError, OSError):
+                        raise
+                    except Exception as abort_exc:  # noqa: BLE001
+                        raise TransportError(
+                            "SofaScore control channel failed aborting prepared request: "
+                            f"{abort_exc}",
+                            provider_bytes=0,
+                            retryable=True,
+                            source_requests=0,
+                            control_channel_failure=bool(
+                                getattr(abort_exc, "retryable", False)
+                            ),
+                        ) from None
             raise TransportError(
                 "SofaScore rate limiter refused a request",
                 provider_bytes=0,
@@ -636,7 +668,11 @@ class SofaScoreCaptureEngine:
             self.budget.finish(self.run_id, authorization.reservation_token)
 
     def _request(self, spec: EndpointSpec) -> HttpPayload:
-        transport_budget = self.authorize_request(spec)
+        try:
+            transport_budget = self.authorize_request(spec)
+        except TransportError as exc:
+            self.metrics.transport_error(spec.key.endpoint, exc)
+            raise
         try:
             response = self.transport.request(spec.url, provider_budget=transport_budget)
         except TransportError as exc:
@@ -653,7 +689,7 @@ class SofaScoreCaptureEngine:
                     0 if exc.provider_bytes is None else exc.provider_bytes,
                 )
             raise
-        except Exception:
+        except BaseException:
             if spec.paid_proxy and transport_budget is not None:
                 # An untyped failure never leaves the reservation outstanding:
                 # release it (cancel when nothing was consumed, otherwise close

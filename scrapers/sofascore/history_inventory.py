@@ -220,6 +220,7 @@ def collect(snapshot: Mapping, *, result_dir: str | Path, checkpoint_path: str |
             cohort_rows.append(f"({pair[0]},{pair[1]},'{str(int(mid))}','{canonical[pair].replace(chr(39), chr(39) * 2)}')")
     scope_sql, july_sql = queries(values, ",".join(cohort_rows))
     conn = connect()
+    cursor = None
     try:
         cursor = conn.cursor()
         cursor.execute(scope_sql, (datetime.now(timezone.utc).timestamp(),))
@@ -227,6 +228,12 @@ def collect(snapshot: Mapping, *, result_dir: str | Path, checkpoint_path: str |
         cursor.execute(july_sql)
         july = cursor.fetchall()
     finally:
+        close_cursor = getattr(cursor, "close", None)
+        if callable(close_cursor):
+            try:
+                close_cursor()
+            except Exception:
+                pass
         conn.close()
     return from_rows(snapshot, scopes, july, registry=registry,
                      schedule_verified=verified_schedules(result_dir) | {tuple(pair) for pair in previous.get("verified_schedules", [])},

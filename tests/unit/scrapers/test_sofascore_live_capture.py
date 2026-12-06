@@ -2852,3 +2852,128 @@ def test_terminal_player_endpoints_leave_the_resume_plan_and_never_reopen_a_tran
     assert endpoint_resume_plan(
         runtime.manifest_store, [profile, statistics]
     ) == {"1": ("player_profile",)}
+
+
+def test_prepare_provider_request_lease_loss_reconciles_tail_and_relaunches_cleanly(
+    tmp_path, monkeypatch
+):
+    runtime, _ = _runtime(tmp_path)
+    plan, allocation = _relaunch_plan(runtime)
+    sleeps = []
+    monkeypatch.setattr(
+        "scrapers.sofascore.live_capture._relaunch_sleep", sleeps.append
+    )
+
+    class _PrepareLeaseLostClient(_SyntheticTailClient):
+        def __init__(self):
+            super().__init__(amounts=(100,), tails=(30,))
+
+        def begin_endpoint_with_stats(self, lease, endpoint, *, endpoint_path):
+            if self.endpoint_counter >= 1:
+                raise SofascoreLeaseRejected(
+                    "proxy lease API rejected POST /v1/leases/lease-1/endpoints "
+                    "(HTTP 409): endpoint boundary is concurrent",
+                    status_code=409,
+                    code="endpoint_concurrent",
+                )
+            return super().begin_endpoint_with_stats(
+                lease, endpoint, endpoint_path=endpoint_path
+            )
+
+        def drain(self, lease):
+            self.close_calls += 1
+            raise SofascoreLeaseRejected(
+                "lease already latched", status_code=409, code="lease_close_pending"
+            )
+
+        def close(self, lease, **kwargs):
+            self.close_calls += 1
+            raise SofascoreLeaseRejected(
+                "counters settling", status_code=409, code="lease_close_pending"
+            )
+
+        def stats(self, lease):
+            if self.close_calls and self.tail_owner is not None:
+                # Real gateway behavior: total_bytes advances by the 30B tail
+                # while endpoint_request_provider_bytes stays {"event": (100,)}
+                # (unsealed until the 30s reaper grace).
+                amount = self.tails.popleft()
+                self.total += amount
+                self.tail_owner = None
+                self.closed = True
+            return super().stats(lease)
+
+    lost_client = _PrepareLeaseLostClient()
+    fresh_client = _SyntheticTailClient(amounts=(150,), tails=(5,))
+    factory = _LeaseSequenceFactory(
+        _TransportFactory(lost_client, _Capture([_record(b'{"items":[{"id":1}]}')])),
+        _TransportFactory(fresh_client, _Capture([_record(b'{"items":[{"id":2}]}')])),
+    )
+
+    results, traffic = _capture_batch(
+        runtime, [_spec(1, "event"), _spec(2, "lineups")], plan, allocation, factory
+    )
+
+    assert len(results) == 2
+    assert factory.attempt_ids == ["1", "1:relaunch1"]
+    assert sleeps == [35]
+    assert traffic["lease_relaunches"] == 1
+    assert traffic["provider_total_bytes"] == traffic["paid_proxy_bytes"] == 285
+    assert traffic["endpoint_provider_bytes"] == {"event": 130, "lineups": 155}
+
+
+def test_prepare_provider_request_control_channel_blip_is_retried_and_counted(tmp_path):
+    runtime, _ = _runtime(tmp_path)
+
+    class _FlakyPrepareClient(_SyntheticTailClient):
+        def __init__(self):
+            super().__init__(amounts=(100,), tails=(0,))
+            self.failed_once = False
+
+        def begin_endpoint_with_stats(self, lease, endpoint, *, endpoint_path):
+            if not self.failed_once:
+                self.failed_once = True
+                raise _channel_down()
+            return super().begin_endpoint_with_stats(
+                lease, endpoint, endpoint_path=endpoint_path
+            )
+
+    client = _FlakyPrepareClient()
+    results, traffic = capture_live_specs(
+        runtime,
+        [_spec(1, "event")],
+        canonical_url="https://www.sofascore.com/event/1",
+        scope="match",
+        entity="match_capture",
+        transport_factory=_TransportFactory(client, _Capture([_record(b'{"items":[]}')])),
+    )
+
+    assert len(results) == 1
+    assert traffic["control_channel_failures"] == 1
+    assert traffic["provider_total_bytes"] == 100
+
+
+def test_abort_prepared_request_closes_boundary_when_local_budget_reserve_fails(tmp_path):
+    runtime, _ = _runtime(tmp_path)
+
+    class _RefusingBudget(_Budget):
+        def reserve(self, run_id, endpoint):
+            raise ProxyBudgetExceeded("budget exhausted locally")
+
+    runtime.engine.budget = _RefusingBudget()
+    client = _SyntheticTailClient(amounts=(5,), tails=(5,))
+    factory = _TransportFactory(client, _Capture([_record(b'{"items":[]}')]))
+
+    with pytest.raises(ProxyBudgetExceeded, match="budget exhausted locally"):
+        capture_live_specs(
+            runtime,
+            [_spec(1, "event")],
+            canonical_url="https://www.sofascore.com/event/1",
+            scope="match",
+            entity="match_capture",
+            transport_factory=factory,
+        )
+
+    assert factory.transport._prepared_boundary is None
+    assert client.owner is None
+    assert client.close_calls == 1

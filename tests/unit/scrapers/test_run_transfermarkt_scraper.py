@@ -62,6 +62,7 @@ def _isolate_tm_process_env(tmp_path):
 
 REAL_TM_REGISTRY = importlib.import_module('scrapers.transfermarkt.registry')
 _REAL_TM_OPS_TRAFFIC = importlib.import_module('scrapers.transfermarkt.ops_traffic')
+_REAL_TM_HISTORY_PORTION = importlib.import_module('scrapers.transfermarkt.history_portion')
 # The stubbed scraper module still has to date a season the way the real one
 # does — the runner and the scraper must never disagree about that again.
 _REAL_TM_SCRAPER = importlib.import_module('scrapers.transfermarkt.scraper')

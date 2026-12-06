@@ -504,6 +504,7 @@ class _DiscoveryLeaseProvider:
         self.timeout_seconds = float(timeout_seconds)
         self._control_token = resolved_token
         self._session = session
+        self._owns_session = False
         if self._session is not None:
             self._session.trust_env = False
 
@@ -513,7 +514,17 @@ class _DiscoveryLeaseProvider:
 
             self._session = requests.Session()
             self._session.trust_env = False
+            self._owns_session = True
         return self._session
+
+    def close_session(self) -> None:
+        """Close the internally created HTTP session pool, if any."""
+        if self._owns_session and self._session is not None:
+            close = getattr(self._session, "close", None)
+            self._session = None
+            self._owns_session = False
+            if callable(close):
+                close()
 
     def _request(
         self,
@@ -711,6 +722,7 @@ class SofascoreLeaseClient:
         self.timeout_seconds = float(timeout_seconds)
         self._control_token = resolved_token
         self._session = session
+        self._owns_session = False
         if self._session is not None:
             self._session.trust_env = False
         if control_retry_attempts < 1 or control_retry_budget_seconds <= 0:
@@ -727,7 +739,17 @@ class SofascoreLeaseClient:
 
             self._session = requests.Session()
             self._session.trust_env = False
+            self._owns_session = True
         return self._session
+
+    def close_session(self) -> None:
+        """Close the internally created HTTP session pool, if any."""
+        if self._owns_session and self._session is not None:
+            close = getattr(self._session, "close", None)
+            self._session = None
+            self._owns_session = False
+            if callable(close):
+                close()
 
     def _retry_delay(self, attempt: int) -> float:
         if not self.control_retry_delays:
@@ -764,7 +786,9 @@ class SofascoreLeaseClient:
                     timeout=self.timeout_seconds,
                 )
             except Exception as exc:  # noqa: BLE001 - requests is an adapter boundary
-                message = redact_sensitive(exc, secrets=(token,))
+                message = redact_sensitive(
+                    exc, secrets=(token, self._control_token)
+                )
                 not_sent = _control_network_failure(exc)
                 if not_sent is None:
                     raise SofascoreLeaseProtocolError(
@@ -820,12 +844,14 @@ class SofascoreLeaseClient:
         if not 200 <= status < 300:
             code = str(body.get("code") or "")
             error = redact_sensitive(
-                body.get("error") or "request rejected", secrets=(token,)
+                body.get("error") or "request rejected",
+                secrets=(token, self._control_token),
             )
             raise SofascoreLeaseRejected(
                 f"proxy lease API rejected {method} {path} (HTTP {status}): {error}",
                 status_code=status,
                 code=code,
+                details=_rejection_details(body, (token, self._control_token)),
             )
         return body
 

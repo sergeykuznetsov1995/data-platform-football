@@ -28,8 +28,10 @@ from __future__ import annotations
 
 import faulthandler
 import hashlib
+import inspect
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -140,7 +142,20 @@ def bronze_writer_lock(
 
     import psycopg2
 
-    connection = psycopg2.connect(dsn)
+    connect_kwargs: dict[str, object] = {}
+    if "connect_timeout" not in dsn:
+        try:
+            params = inspect.signature(psycopg2.connect).parameters
+            accepts_timeout = "connect_timeout" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = True
+        if accepts_timeout:
+            connect_kwargs["connect_timeout"] = min(
+                10, max(1, int(math.ceil(timeout)) if timeout > 0 else 1)
+            )
+    connection = psycopg2.connect(dsn, **connect_kwargs)
     watchdog = None
     try:
         connection.autocommit = True

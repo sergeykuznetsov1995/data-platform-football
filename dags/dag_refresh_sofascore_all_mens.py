@@ -22,6 +22,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Sequence
@@ -298,20 +299,28 @@ def _pending_refresh_partitions() -> list[tuple[str, str, int, int | None, int, 
     conn = _get_trino_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(PENDING_PARTITIONS_SQL)
-        return [
-            (
-                str(league),
-                str(season),
-                int(count),
-                int(deadline) if deadline is not None else None,
-                int(open_matches or 0),
-                int(source_season_id),
-                int(overdue) if overdue is not None else None,
-            )
-            for league, season, count, deadline, open_matches, source_season_id, overdue
-            in cursor.fetchall()
-        ]
+        try:
+            cursor.execute(PENDING_PARTITIONS_SQL)
+            return [
+                (
+                    str(league),
+                    str(season),
+                    int(count),
+                    int(deadline) if deadline is not None else None,
+                    int(open_matches or 0),
+                    int(source_season_id),
+                    int(overdue) if overdue is not None else None,
+                )
+                for league, season, count, deadline, open_matches, source_season_id, overdue
+                in cursor.fetchall()
+            ]
+        finally:
+            close_cursor = getattr(cursor, "close", None)
+            if callable(close_cursor):
+                try:
+                    close_cursor()
+                except Exception:
+                    pass
     finally:
         conn.close()
 
@@ -353,8 +362,16 @@ def _season_fields_census() -> list[tuple[str, str, Any]]:
     conn = _get_trino_connection()
     try:
         cursor = conn.cursor()
-        cursor.execute(SEASON_FIELDS_CENSUS_SQL.format(hours=int(REFRESH_WINDOW_HOURS)))
-        return [(str(league), str(season), last) for league, season, last in cursor.fetchall()]
+        try:
+            cursor.execute(SEASON_FIELDS_CENSUS_SQL.format(hours=int(REFRESH_WINDOW_HOURS)))
+            return [(str(league), str(season), last) for league, season, last in cursor.fetchall()]
+        finally:
+            close_cursor = getattr(cursor, "close", None)
+            if callable(close_cursor):
+                try:
+                    close_cursor()
+                except Exception:
+                    pass
     finally:
         conn.close()
 
@@ -474,6 +491,70 @@ def _select_season_fields_work(
     return pairs, skipped
 
 
+def _run_grouped_subprocess(
+    command: Sequence[str],
+    *,
+    cwd: str,
+    env: Mapping[str, str],
+    timeout: float | None = None,
+    capture_stderr: bool = False,
+) -> tuple[int, str]:
+    """Run ``command`` in a private process group and reap browser grandchildren."""
+
+    stderr_path: str | None = None
+    stderr_handle = None
+    if capture_stderr:
+        fd, stderr_path = tempfile.mkstemp(prefix=".sofascore-child-stderr.")
+        stderr_handle = os.fdopen(fd, "w+", encoding="utf-8")
+    try:
+        child = subprocess.Popen(
+            list(command),
+            cwd=cwd,
+            env=dict(env),
+            start_new_session=True,
+            stdout=subprocess.DEVNULL if capture_stderr else None,
+            stderr=stderr_handle,
+        )
+        if stderr_handle is not None:
+            stderr_handle.close()
+            stderr_handle = None
+        try:
+            code = child.wait(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+            raise
+        stderr_text = ""
+        if stderr_path is not None:
+            try:
+                stderr_text = Path(stderr_path).read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                stderr_text = ""
+        return code, stderr_text
+    finally:
+        if stderr_handle is not None:
+            stderr_handle.close()
+        if stderr_path is not None:
+            try:
+                os.unlink(stderr_path)
+            except FileNotFoundError:
+                pass
+
+
 def _execute_season_fields_scope(env: dict[str, str]) -> dict[str, Any]:
     """Run one fields scope cycle under its own run id and timeout."""
 
@@ -494,19 +575,18 @@ def _execute_season_fields_scope(env: dict[str, str]) -> dict[str, Any]:
     ]
     started = time.monotonic()
     try:
-        child = subprocess.run(
+        returncode, stderr_text = _run_grouped_subprocess(
             command,
             cwd="/opt/airflow",
             env={**os.environ, **env, "AIRFLOW_CTX_DAG_ID": DAG_ID,
                  "AIRFLOW_CTX_TASK_ID": "refresh_season_fields"},
             timeout=max(60, int(env["SOFASCORE_SCOPE_TIMEOUT_S"])),
-            capture_output=True,
-            text=True,
+            capture_stderr=True,
         )
     except subprocess.TimeoutExpired:
-        # run() kills the child before raising; the timeout is one scope's
-        # failed outcome, never a reason to lose the backoff persistence,
-        # the remaining scopes and the report (#1368 review r1).
+        # _run_grouped_subprocess reaps the whole child process group before
+        # raising; the timeout is one scope's failed outcome, never a reason to
+        # lose the backoff persistence, the remaining scopes and the report.
         return {
             "scope_key": env["SOFASCORE_SCOPE_KEY"],
             "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
@@ -525,7 +605,7 @@ def _execute_season_fields_scope(env: dict[str, str]) -> dict[str, Any]:
     outcome: dict[str, Any] = {
         "scope_key": env["SOFASCORE_SCOPE_KEY"],
         "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
-        "exit_code": child.returncode,
+        "exit_code": returncode,
         "elapsed_s": round(time.monotonic() - started, 1),
     }
     if isinstance(result, dict):
@@ -538,8 +618,8 @@ def _execute_season_fields_scope(env: dict[str, str]) -> dict[str, Any]:
                           "participants_rows", "source_request_count"):
                 if field in phases[0]:
                     outcome[field] = phases[0][field]
-    if child.returncode != 0:
-        outcome["stderr_tail"] = child.stderr.splitlines()[-5:]
+    if returncode != 0:
+        outcome["stderr_tail"] = stderr_text.splitlines()[-5:]
     return outcome
 
 
@@ -823,14 +903,38 @@ def _bronze_dq_report_passed(report: Any) -> bool:
 
 
 def _validate_refresh_scope(
-    env: dict[str, str], execution_timeout: Any = None, ti: Any = None
+    env: dict[str, str],
+    execution_timeout: Any = None,
+    ti: Any = None,
+    dag_run: Any = None,
 ) -> dict[str, Any]:
     environment = env
     result_path = Path(environment["SOFASCORE_SCOPE_RESULT_PATH"])
+    producer_state: str | None = None
+    if (
+        ti is not None
+        and dag_run is not None
+        and callable(getattr(dag_run, "get_task_instances", None))
+    ):
+        map_index = getattr(ti, "map_index", -1)
+        for item in dag_run.get_task_instances():
+            if (
+                item.task_id == "run_refresh_scope"
+                and getattr(item, "map_index", -1) == map_index
+            ):
+                producer_state = _task_state(item)
+                break
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
+        if producer_state is not None and producer_state != "success":
+            raise AirflowException(
+                f"run_refresh_scope[{getattr(ti, 'map_index', -1)}] did not "
+                f"succeed (state={producer_state})"
+            ) from exc
         raise AirflowException(f"scope result is unreadable: {exc}") from exc
+    if not isinstance(result, dict):
+        raise AirflowException("scope result is not a JSON object")
     status = result.get("status")
     dq_report = result.get("bronze_dq")
     started_at = result.get("started_at")
@@ -850,6 +954,16 @@ def _validate_refresh_scope(
                 ti.xcom_push(key="bronze_dq_attempt", value={
                     **attempt_time, "scope_key": scope, "status": status, "elapsed_s": elapsed,
                 })
+
+    if producer_state is not None and producer_state != "success":
+        if status not in {"success", "partial"} and not _transient_scope_failure(
+            environment
+        ):
+            _retain_bronze_dq()
+        raise AirflowException(
+            f"run_refresh_scope[{getattr(ti, 'map_index', -1)}] did not "
+            f"succeed (state={producer_state})"
+        )
 
     # #1751: the scope command lets a transport-only loss through on its last
     # try; it is not refreshed, the next run re-plans it.
@@ -1172,10 +1286,15 @@ def _enrich_season_metadata(**context: Any) -> dict[str, Any]:
         **REFRESH_TASK_ENV,
         "PYTHONPATH": "/opt/airflow:/opt/airflow/dags",
     }
-    completed = subprocess.run(command, env=env, cwd="/opt/airflow", check=False)
-    if completed.returncode != 0:
+    returncode, _ = _run_grouped_subprocess(
+        command,
+        env=env,
+        cwd="/opt/airflow",
+        timeout=METADATA_TIMEOUT.total_seconds(),
+    )
+    if returncode != 0:
         raise AirflowException(
-            f"season metadata enrichment failed (exit {completed.returncode}); "
+            f"season metadata enrichment failed (exit {returncode}); "
             f"report: {report_path}"
         )
     try:
@@ -1562,6 +1681,7 @@ with DAG(
     validate = PythonOperator.partial(
         task_id="validate_refresh_scope",
         python_callable=_validate_refresh_scope,
+        trigger_rule="all_done",
         retries=0,
     ).expand(op_kwargs=plan.output)
     refill = PythonOperator(

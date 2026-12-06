@@ -31,10 +31,12 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import time
 import warnings
 from collections import Counter
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import List, Optional
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -200,6 +202,7 @@ def _resolve_match_ids_from_bronze(
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during schedule match-id probe")
+    cur = None
     try:
         cur = conn.cursor()
         # Canonical post-#840 Bronze schema. A live event already has a score, so
@@ -233,6 +236,11 @@ def _resolve_match_ids_from_bronze(
             return []
         raise RuntimeError(f"schedule match-id probe failed: {e}") from e
     finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
@@ -258,6 +266,7 @@ def _schedule_is_pending(league: str, season: str) -> bool:
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during schedule presence probe")
+    cur = None
     try:
         cur = conn.cursor()
         cur.execute(
@@ -293,6 +302,11 @@ def _schedule_is_pending(league: str, season: str) -> bool:
             return False
         raise RuntimeError(f"schedule presence probe failed: {e}") from e
     finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
@@ -428,6 +442,7 @@ def _published_status_ids(league: str, season_short: str, match_ids) -> set:
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during capture-status probe")
+    cur = None
     try:
         cur = conn.cursor()
         cur.execute(
@@ -440,6 +455,11 @@ def _published_status_ids(league: str, season_short: str, match_ids) -> set:
         published = {row[0] for row in cur.fetchall() if row and row[0]}
         return {str(match_id) for match_id in match_ids} & published
     finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
         try:
             conn.close()
         except Exception:
@@ -1109,6 +1129,25 @@ def _rejected_rows_summary(rejected_rows) -> dict:
     return summary
 
 
+def _write_json_atomic(path: str, payload: object) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rendered = (json.dumps(payload, default=str) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def _restamp_trino_queries(path: str) -> None:
     """Refresh ``traffic.trino_queries`` of an already written report (#1357).
 
@@ -1127,8 +1166,7 @@ def _restamp_trino_queries(path: str) -> None:
 
     traffic["trino_queries"] = trino_accounting.snapshot()
     try:
-        with open(path, "w") as f:
-            json.dump(payload, f, default=str)
+        _write_json_atomic(path, payload)
     except OSError as e:
         logger.warning("Could not restamp trino_queries in %s: %s", path, e)
 
@@ -2667,7 +2705,9 @@ def _run_player_capture(
                     results["season_stats_rows"] = len(season_df)
                     results["season_stats_players"] = season_df["player_id"].nunique()
                 if rejected_rows:
-                    rjpath = scraper.save_to_iceberg(
+                    rjpath = _save_publication(
+                        scraper,
+                        results,
                         df=_rejected_rows_frame(
                             rejected_rows,
                             league=league,
@@ -2829,8 +2869,7 @@ def _write_results(path: str, payload: dict) -> None:
             write_immutable(Path(evidence_dir) / "daily-tail" / _digest(identity)
                             / (_digest(payload) + ".json"), payload)
     try:
-        with open(path, "w") as f:
-            json.dump(payload, f, default=str)
+        _write_json_atomic(path, payload)
     except Exception as e:
         logger.warning("Could not write results to %s: %s", path, e)
     # Also dump to stdout so BashOperator XCom can capture it.

@@ -268,6 +268,7 @@ def test_refresh_dag_runs_three_times_a_day_with_one_bounded_batch(
 
     validate = operators["validate_refresh_scope"]
     assert validate.is_mapped
+    assert validate._init_kwargs["trigger_rule"] == "all_done"
     assert validate._expand_kwargs["op_kwargs"].operator.task_id == (
         "plan_refresh_batch"
     )
@@ -885,17 +886,17 @@ def _fake_enrichment(module, monkeypatch, tmp_path, *, returncode=0):
         lambda *_a, **_k: {"snapshot_id": "snap-1", "campaign_id": "camp-1"},
     )
 
-    def run(command, *, env, cwd, check):
-        calls.append({"command": command, "env": env, "cwd": cwd})
+    def run(command, *, env, cwd, timeout=None, capture_stderr=False):
+        calls.append({"command": command, "env": env, "cwd": cwd, "timeout": timeout})
         report = command[command.index("--report") + 1]
         with open(report, "w", encoding="utf-8") as handle:
             handle.write(
                 '{"status": "success", "ready_wave_scopes": 7,'
                 ' "source_requests": 9, "traffic": {"paid_proxy_bytes": 123}}'
             )
-        return SimpleNamespace(returncode=returncode)
+        return returncode, ""
 
-    monkeypatch.setattr(module.subprocess, "run", run)
+    monkeypatch.setattr(module, "_run_grouped_subprocess", run)
     return calls
 
 
@@ -1231,3 +1232,125 @@ def test_scope_command_skips_a_third_try_past_the_window_deadline(clean_env, mon
                               result={"status": "success"}, exit_code=0, previous=hard,
                               deadline=past) == 1
     assert not ran.exists()
+
+
+@pytest.mark.unit
+def test_run_grouped_subprocess_reaps_grandchild_on_timeout(clean_env, monkeypatch, tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    module = _load_dag_module(monkeypatch)
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import subprocess, sys, time, pathlib\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n"
+        "sys.stderr.write('spawned grandchild\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(60)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        module._run_grouped_subprocess(
+            [sys.executable, "-c", script],
+            cwd=str(tmp_path),
+            env=os.environ,
+            timeout=0.4,
+            capture_stderr=True,
+        )
+
+    assert pid_file.exists()
+    grandchild_pid = int(pid_file.read_text().strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)
+
+
+@pytest.mark.unit
+def test_refresh_trino_queries_close_cursor_on_error(clean_env, monkeypatch):
+    import sys
+
+    module = _load_dag_module(monkeypatch)
+
+    class _BoomCursor:
+        closed = False
+
+        def execute(self, _sql):
+            raise RuntimeError("trino cancelled")
+
+        def close(self):
+            self.closed = True
+            raise RuntimeError("cancel failed")
+
+    class _Conn:
+        def __init__(self):
+            self.cur = _BoomCursor()
+            self.closed = False
+
+        def cursor(self):
+            return self.cur
+
+        def close(self):
+            self.closed = True
+
+    conns = []
+
+    def _connect():
+        c = _Conn()
+        conns.append(c)
+        return c
+
+    monkeypatch.setitem(
+        sys.modules,
+        "utils.silver_tasks",
+        SimpleNamespace(_get_trino_connection=_connect),
+    )
+    with pytest.raises(RuntimeError, match="trino cancelled"):
+        module._pending_refresh_partitions()
+    with pytest.raises(RuntimeError, match="trino cancelled"):
+        module._season_fields_census()
+    assert len(conns) == 2
+    assert all(c.cur.closed and c.closed for c in conns)
+
+
+@pytest.mark.unit
+def test_validate_refresh_scope_refuses_stale_result_when_producer_ti_failed(
+    clean_env, monkeypatch, tmp_path
+):
+    module = _load_dag_module(monkeypatch)
+    pushed = []
+    ti = SimpleNamespace(map_index=0, xcom_push=lambda **kw: pushed.append(kw))
+    dag_run = SimpleNamespace(
+        get_task_instances=lambda: [
+            SimpleNamespace(task_id="run_refresh_scope", map_index=0, state="failed")
+        ]
+    )
+
+    # Stale Try-1 transient failure must not validate green when Try 2/3 failed.
+    blip_env = {
+        **_scope_result(tmp_path),
+        "SOFASCORE_CAMPAIGN_ACTION": "refresh",
+        "SOFASCORE_SCOPE_KEY": "c:25:97078",
+    }
+    with pytest.raises(module.AirflowException, match=r"run_refresh_scope\[0\] did not succeed"):
+        module._validate_refresh_scope(env=blip_env, ti=ti, dag_run=dag_run)
+    assert pushed == []
+
+    # Stale pre-clear success must not validate green when re-run failed.
+    ok_result = tmp_path / "stale_ok.json"
+    ok_result.write_text(
+        json.dumps(
+            {
+                "status": "success",
+                "campaign_id": "c",
+                "tournament_id": 8,
+                "source_season_id": 825,
+                "bronze_dq": {"status": "success", "checks": 5, "violations": [], "errors": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(module.AirflowException, match=r"run_refresh_scope\[0\] did not succeed"):
+        module._validate_refresh_scope(
+            env=_refresh_env(ok_result), ti=ti, dag_run=dag_run
+        )
+    assert pushed == []

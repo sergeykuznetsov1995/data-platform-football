@@ -615,7 +615,9 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         self._capture = None
         self._capture_cm = None
 
-    def _sync_sealed_tails(self, stats: Any) -> None:
+    def _sync_sealed_tails(
+        self, stats: Any, *, allow_unsealed_tail: bool = False
+    ) -> None:
         """Charge only append-only observations from the previous tail owner."""
         if self._tail_accounting_failed:
             raise BudgetAccountingError("SofaScore tail accounting previously failed")
@@ -634,21 +636,38 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
             if additions and endpoint != self._tail_endpoint:
                 raise BudgetAccountingError("sealed SofaScore tail has no known endpoint owner")
             extra.extend((endpoint, amount) for amount in additions)
-        if (sum(sum(values) for values in server_map.values()) != stats.total_bytes
-                or self._accounted_provider_bytes + sum(amount for _, amount in extra)
-                != stats.total_bytes):
+        map_total = sum(sum(values) for values in server_map.values())
+        expected_accounted = self._accounted_provider_bytes + sum(
+            amount for _, amount in extra
+        )
+        if allow_unsealed_tail:
+            if (
+                map_total > stats.total_bytes
+                or expected_accounted > stats.total_bytes
+                or map_total != expected_accounted
+            ):
+                raise BudgetAccountingError(
+                    "sealed SofaScore endpoint map does not equal meter"
+                )
+        elif map_total != stats.total_bytes or expected_accounted != stats.total_bytes:
             raise BudgetAccountingError("sealed SofaScore endpoint map does not equal meter")
+        budget_error: Optional[ProxyBudgetExceeded] = None
         for endpoint, amount in extra:
-            try:
-                self.engine.charge_provider_tail(endpoint, amount)
-            except BaseException:
-                # The local ledger may have committed before reporting an I/O
-                # failure. Close must never retry the same ambiguous charge.
-                self._tail_accounting_failed = True
-                raise
+            if budget_error is None:
+                try:
+                    self.engine.charge_provider_tail(endpoint, amount)
+                except ProxyBudgetExceeded as exc:
+                    budget_error = exc
+                except BaseException:
+                    # The local ledger may have committed before reporting an I/O
+                    # failure. Close must never retry the same ambiguous charge.
+                    self._tail_accounting_failed = True
+                    raise
             self._endpoint_request_provider_bytes.setdefault(endpoint, []).append(amount)
             self._accounted_provider_bytes += amount
         self._last_stats = stats
+        if budget_error is not None:
+            raise budget_error
 
     def prepare_provider_request(self, spec: Any) -> None:
         """Seal the old tail before the engine reserves the next endpoint budget."""
@@ -660,10 +679,115 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 return
             raise BudgetAccountingError("SofaScore endpoint boundary is already prepared")
         path = self._source_path(spec.url)
-        boundary, stats = begin(self._lease, spec.key.endpoint, endpoint_path=path)
+        try:
+            boundary, stats = begin(self._lease, spec.key.endpoint, endpoint_path=path)
+        except (BudgetAccountingError, ProxyBudgetExceeded):
+            raise
+        except SofascoreLeaseError as exc:
+            lease_lost = (
+                isinstance(exc, SofascoreLeaseRejected)
+                and exc.code in _LEASE_LOST_CODES
+            )
+            if not lease_lost:
+                raise TransportError(
+                    f"SofaScore control channel failed before fetch for {path}: "
+                    f"{self._safe_error(exc)}",
+                    provider_bytes=0,
+                    retryable=True,
+                    source_requests=0,
+                    control_channel_failure=isinstance(
+                        exc, SofascoreLeaseControlUnavailable
+                    ),
+                ) from None
+            self.lease_lost = self._safe_error(exc)
+            after = self.close_lost_lease()
+            if self._retains_tail_owner and getattr(
+                after, "endpoint_request_provider_bytes", None
+            ):
+                self._sync_sealed_tails(after, allow_unsealed_tail=True)
+            after_total = int(after.total_bytes)
+            if after_total < self._accounted_provider_bytes:
+                raise BudgetAccountingError(
+                    "SofaScore lease provider counter moved backwards"
+                )
+            delta = after_total - self._accounted_provider_bytes
+            if delta > 0:
+                owner = self._tail_endpoint or spec.key.endpoint
+                try:
+                    self.engine.charge_provider_tail(owner, delta)
+                except ProxyBudgetExceeded:
+                    self._endpoint_request_provider_bytes.setdefault(
+                        owner, []
+                    ).append(delta)
+                    self._accounted_provider_bytes += delta
+                    self._last_stats = after
+                    raise
+                except BaseException:
+                    self._tail_accounting_failed = True
+                    raise
+                self._endpoint_request_provider_bytes.setdefault(
+                    owner, []
+                ).append(delta)
+                self._accounted_provider_bytes += delta
+            self._last_stats = after
+            raise TransportError(
+                f"warmed SofaScore request failed for {path}: {self._safe_error(exc)}",
+                provider_bytes=0,
+                retryable=False,
+                source_requests=0,
+            ) from None
         self._retains_tail_owner = True
-        self._sync_sealed_tails(stats)
         self._prepared_boundary = (spec.key.endpoint, path, boundary)
+        try:
+            self._sync_sealed_tails(stats)
+        except BaseException as sync_exc:
+            try:
+                self.abort_prepared_request()
+            except SofascoreLeaseError:
+                pass
+            except ProxyBudgetExceeded:
+                if not isinstance(sync_exc, ProxyBudgetExceeded):
+                    raise
+            raise
+
+    def abort_prepared_request(self) -> None:
+        """Close a prepared endpoint boundary when local authorization aborts."""
+        prepared = self._prepared_boundary
+        if prepared is None:
+            return
+        self._prepared_boundary = None
+        if self._tail_accounting_failed:
+            return
+        endpoint, _path, boundary = prepared
+        if self._client is None or self._lease is None:
+            return
+        after = self._validate_stats(
+            self._client.finish_endpoint(self._lease, boundary)
+        )
+        after_total = int(after.total_bytes)
+        if after_total < self._accounted_provider_bytes:
+            raise BudgetAccountingError(
+                "SofaScore lease provider counter moved backwards"
+            )
+        delta = after_total - self._accounted_provider_bytes
+        budget_error: Optional[ProxyBudgetExceeded] = None
+        if delta > 0:
+            try:
+                self.engine.charge_provider_tail(endpoint, delta)
+            except ProxyBudgetExceeded as exc:
+                budget_error = exc
+            except BaseException:
+                self._tail_accounting_failed = True
+                raise
+        self._endpoint_request_provider_bytes.setdefault(
+            endpoint, []
+        ).append(delta)
+        self._accounted_provider_bytes += delta
+        self._last_stats = after
+        if self._retains_tail_owner:
+            self._tail_endpoint = endpoint
+        if budget_error is not None:
+            raise budget_error
 
     def request(
         self,
@@ -1007,18 +1131,22 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         lease_error: Optional[BaseException] = None
         if self._client is not None and self._lease is not None:
             try:
+                tail_budget_error: Optional[ProxyBudgetExceeded] = None
                 if self._retains_tail_owner:
                     drained = self._validate_stats(self._client.drain(self._lease))
                     if (not drained.closed or drained.active_tunnels or drained.reserved_bytes):
                         raise BudgetAccountingError("SofaScore tail meter is not final")
-                    self._sync_sealed_tails(drained)
+                    try:
+                        self._sync_sealed_tails(drained)
+                    except ProxyBudgetExceeded as exc:
+                        tail_budget_error = exc
                 final = self._validate_stats(
                     self._client.close(
                         self._lease,
                         endpoint_request_provider_bytes=(
                             self._endpoint_request_provider_bytes
                         ),
-                        completed=completed,
+                        completed=completed and tail_budget_error is None,
                         proxy_exit_hash=self._proxy_exit_hash,
                     )
                 )
@@ -1031,6 +1159,8 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 ):
                     raise BudgetAccountingError("SofaScore final close changed the sealed meter")
                 self._last_stats = final
+                if tail_budget_error is not None:
+                    raise tail_budget_error
             except BaseException as exc:
                 lease_error = exc
         capture_error = None
@@ -1087,6 +1217,10 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 "final meter of the revoked SofaScore lease is unavailable: "
                 + self._safe_error(exc)
             ) from None
+        finally:
+            close_session = getattr(self._client, "close_session", None)
+            if callable(close_session):
+                close_session()
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         try:
@@ -1094,6 +1228,10 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         except Exception:
             if exc_type is None:
                 raise
+        finally:
+            close_session = getattr(self._client, "close_session", None)
+            if callable(close_session):
+                close_session()
         return False
 
     def provider_snapshot(self) -> dict[str, int | bool | str | None]:

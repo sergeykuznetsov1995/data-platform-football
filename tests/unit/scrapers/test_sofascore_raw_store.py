@@ -121,3 +121,28 @@ def test_pointer_commit_is_atomic_and_last_good_survives_failure(tmp_path):
     body, _ = store.load_bytes(target)
     assert json.loads(body) == {"version": 1}
     assert callable(original_writer)
+
+
+def test_load_record_rejects_blob_key_path_traversal_and_oversized_gzip(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    store = RawPayloadStore.from_uri(str(tmp_path / "raw"))
+    target = PayloadTarget("17", "61627", "event", "100", "event", "final")
+    record = store.store_bytes(
+        target,
+        b'{"ok": 1}',
+        request_url="https://www.sofascore.com/api/v1/event/100",
+        http_status=200,
+    )
+
+    traversal = replace(record, blob_key="../../etc/passwd")
+    with pytest.raises(RawPayloadCorrupt, match="Invalid raw blob reference"):
+        store.load_record(traversal)
+
+    monkeypatch.setattr("scrapers.sofascore.raw_store.MAX_RAW_DECODED_BYTES", 64)
+    oversized = gzip.compress(b"x" * 128, mtime=0)
+    store._write_bytes(record.blob_key, oversized)
+    with pytest.raises(RawPayloadCorrupt, match="exceeds maximum size"):
+        store.load_record(record)

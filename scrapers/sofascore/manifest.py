@@ -340,7 +340,11 @@ class JsonFileManifestStore:
     def _locked(self):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.lock_path.open("a+")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            handle.close()
+            raise
         return handle
 
     def get(self, key: ManifestKey) -> Optional[EndpointManifest]:

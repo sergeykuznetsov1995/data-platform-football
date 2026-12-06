@@ -1437,7 +1437,7 @@ def _write_document_atomically(destination: Path, document: Mapping[str, Any]) -
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
-    except Exception:
+    except BaseException:
         try:
             os.unlink(temporary)
         except FileNotFoundError:

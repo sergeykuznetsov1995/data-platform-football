@@ -1473,7 +1473,7 @@ with DAG(
 cd /opt/airflow && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/prepare_sofascore_workload.py \\
     --dag-id dag_ingest_sofascore \\
-    --run-id "{{{{ run_id }}}}" \\
+    --run-id "$SOFASCORE_DAG_RUN_ID" \\
     --phase season \\
     {_competition_season_args}
 """,
@@ -1481,6 +1481,7 @@ cd /opt/airflow && \\
             "PYTHONPATH": "/opt/airflow:/opt/airflow/dags",
             "PATH": "/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin",
             "HOME": "/home/airflow",
+            "SOFASCORE_DAG_RUN_ID": "{{ run_id }}",
         },
         append_env=True,
         do_xcom_push=True,
@@ -1498,7 +1499,7 @@ cd /opt/airflow && \\
 cd /opt/airflow && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/prepare_sofascore_workload.py \\
     --dag-id dag_ingest_sofascore \\
-    --run-id "{{{{ run_id }}}}" \\
+    --run-id "$SOFASCORE_DAG_RUN_ID" \\
     --phase targets \\
     {_competition_season_args}
 """,
@@ -1506,6 +1507,7 @@ cd /opt/airflow && \\
             "PYTHONPATH": "/opt/airflow:/opt/airflow/dags",
             "PATH": "/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin",
             "HOME": "/home/airflow",
+            "SOFASCORE_DAG_RUN_ID": "{{ run_id }}",
         },
         append_env=True,
         do_xcom_push=True,
@@ -1519,8 +1521,7 @@ cd /opt/airflow && \\
     # own interval end. Relying on Fri/Sat/Sun sharing an ISO week is an
     # implicit dependency this removes.
     _players_rotation_args = (
-        "--players-rotation-date "
-        "\"{{ dag_run.conf.get('master_data_interval_end') or (data_interval_end | ds) }}\""
+        '--players-rotation-date "$SOFASCORE_PLAYERS_ROTATION_DATE"'
         " {% if params.run_players %}--players-force{% endif %}"
     )
     prepare_player_plan_task = BashOperator(
@@ -1529,7 +1530,7 @@ cd /opt/airflow && \\
 cd /opt/airflow && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/prepare_sofascore_workload.py \\
     --dag-id dag_ingest_sofascore \\
-    --run-id "{{{{ run_id }}}}" \\
+    --run-id "$SOFASCORE_DAG_RUN_ID" \\
     --phase players \\
     {_players_rotation_args} \\
     {_competition_season_args}
@@ -1538,6 +1539,11 @@ cd /opt/airflow && \\
             "PYTHONPATH": "/opt/airflow:/opt/airflow/dags",
             "PATH": "/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin",
             "HOME": "/home/airflow",
+            "SOFASCORE_DAG_RUN_ID": "{{ run_id }}",
+            "SOFASCORE_PLAYERS_ROTATION_DATE": (
+                "{{ dag_run.conf.get('master_data_interval_end') "
+                "or (data_interval_end | ds) }}"
+            ),
         },
         append_env=True,
         do_xcom_push=True,
