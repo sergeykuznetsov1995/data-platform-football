@@ -1156,6 +1156,8 @@ class CamoufoxFbrefTransport:
                     logger.exception("Camoufox emergency teardown kill failed")
                 self._clear_inflight_tracking(charge_unobserved=True)
                 self._browser = self._context = self._page = None
+                self._cleanup_browser_environment()
+                self._clear_request_callback_tracking()
                 raise self._browser_finalize_error
         # Any request that produced no finished/failed callback may have
         # crossed an unknown fraction of its reservation. Charge the full

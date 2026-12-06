@@ -469,7 +469,16 @@ def validate_fbref_acceptance_replay_readiness() -> dict[str, Any]:
     raw_uri = validate_raw_store_uri(os.environ.get("FBREF_RAW_STORE_URI"))
     migrations = _control_store().validate_migrations()
     raw_health = check_raw_store_read_access(RawPageStore.from_uri(raw_uri))
-    trino_health = check_trino_read_access(TrinoTableManager())
+    manager = TrinoTableManager()
+    try:
+        trino_health = check_trino_read_access(manager)
+    finally:
+        close = getattr(manager, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - preserve primary readiness error
+                pass
     return {
         **alert,
         **limits,
@@ -658,23 +667,23 @@ def parse_fbref_acceptance_replay(
     pipeline, manager = _acceptance_replay_pipeline(
         trino_schema=schema, persistence_mode=mode
     )
-    pipeline.batch_persist_enabled = mode == "batch"
-    run = pipeline.control.get_run(control_run_id)
-    metadata = run.get("metadata") if isinstance(run, Mapping) else None
-    if (
-        not isinstance(run, Mapping)
-        or str(run.get("status") or "").casefold() != "running"
-        or str(run.get("run_type") or "").casefold() != "replay"
-        or not isinstance(metadata, Mapping)
-        or str(metadata.get("acceptance_trino_schema") or "") != schema
-        or str(metadata.get("acceptance_persistence_mode") or "").casefold()
-        != mode
-    ):
-        raise FBrefAcceptanceError(
-            "Replay parser profile differs from initialized control run"
-        )
-    started = time.monotonic()
     try:
+        pipeline.batch_persist_enabled = mode == "batch"
+        run = pipeline.control.get_run(control_run_id)
+        metadata = run.get("metadata") if isinstance(run, Mapping) else None
+        if (
+            not isinstance(run, Mapping)
+            or str(run.get("status") or "").casefold() != "running"
+            or str(run.get("run_type") or "").casefold() != "replay"
+            or not isinstance(metadata, Mapping)
+            or str(metadata.get("acceptance_trino_schema") or "") != schema
+            or str(metadata.get("acceptance_persistence_mode") or "").casefold()
+            != mode
+        ):
+            raise FBrefAcceptanceError(
+                "Replay parser profile differs from initialized control run"
+            )
+        started = time.monotonic()
         result = pipeline.replay_acceptance_matches(
             control_run_id,
             settings=PipelineSettings.acceptance_replay(
@@ -691,10 +700,18 @@ def parse_fbref_acceptance_replay(
             statement_counts=manager.statement_counts(),
         )
     finally:
+        close_manager = getattr(manager, "close", None)
+        if callable(close_manager):
+            try:
+                close_manager()
+            except Exception:  # noqa: BLE001 - preserve replay error
+                pass
         connection = getattr(manager, "_conn", None)
         if connection is not None:
             try:
                 connection.close()
+            except Exception:  # noqa: BLE001 - preserve replay error
+                pass
             finally:
                 manager._conn = None
     return {**result, "pipeline_metrics": metrics}

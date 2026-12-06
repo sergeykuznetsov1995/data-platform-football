@@ -182,9 +182,24 @@ def main():
         logger.info('DRY-RUN — pass --apply to delete')
 
     conn = get_conn()
-    c = conn.cursor()
-
-    total = sum(purge_table(c, table, dry_run) for table in TABLES)
+    c = None
+    try:
+        c = conn.cursor()
+        total = sum(purge_table(c, table, dry_run) for table in TABLES)
+    finally:
+        if c is not None:
+            close_cursor = getattr(c, 'close', None)
+            if callable(close_cursor):
+                try:
+                    close_cursor()
+                except Exception:
+                    pass
+        close_conn = getattr(conn, 'close', None)
+        if callable(close_conn):
+            try:
+                close_conn()
+            except Exception:
+                pass
     verb = 'would delete' if dry_run else 'deleted'
     logger.info(f"Total: {verb} {total} rows across {len(TABLES)} tables")
 

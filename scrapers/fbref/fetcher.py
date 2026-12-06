@@ -406,6 +406,7 @@ class FBrefFetcher:
             or provider_context is not None
             or provider_max_bytes is not None
         )
+        self._owns_lease_client = False
         if paid_proxy_requested:
             if lease_client is None:
                 if not configured_control_url:
@@ -417,6 +418,7 @@ class FBrefFetcher:
                     configured_control_url,
                     control_token=proxy_control_token,
                 )
+                self._owns_lease_client = True
             context = dict(provider_context or {})
             required = (
                 "dag_id",
@@ -489,31 +491,44 @@ class FBrefFetcher:
         return False
 
     def close(self) -> None:
-        if (
-            getattr(self, "persistent_http_session", False)
-            and getattr(self, "_persistent_session_id", None) is not None
-            and getattr(self, "_persistent_receipt", None) is None
-        ):
-            self.finalize_metered_session()
-        close_error = None
-        if self._http_session is not None:
-            try:
-                self._http_session.close()
-            except Exception as exc:  # noqa: BLE001 - finish lease regardless
-                close_error = exc
-            finally:
-                self._http_session = None
-        if self._transport is not None:
-            try:
-                self._transport.close()
-            except Exception as exc:  # noqa: BLE001 - finish lease regardless
-                close_error = close_error or exc
         try:
-            self._close_provider_lease()
-        except Exception as exc:  # noqa: BLE001 - retain first lifecycle error
-            close_error = close_error or exc
-        if close_error is not None:
-            raise close_error
+            if (
+                getattr(self, "persistent_http_session", False)
+                and getattr(self, "_persistent_session_id", None) is not None
+                and getattr(self, "_persistent_receipt", None) is None
+            ):
+                self.finalize_metered_session()
+            close_error = None
+            if self._http_session is not None:
+                try:
+                    self._http_session.close()
+                except Exception as exc:  # noqa: BLE001 - finish lease regardless
+                    close_error = exc
+                finally:
+                    self._http_session = None
+            if self._transport is not None:
+                try:
+                    self._transport.close()
+                except Exception as exc:  # noqa: BLE001 - finish lease regardless
+                    close_error = close_error or exc
+            try:
+                self._close_provider_lease()
+            except Exception as exc:  # noqa: BLE001 - retain first lifecycle error
+                close_error = close_error or exc
+            if close_error is not None:
+                raise close_error
+        finally:
+            if getattr(self, "_owns_lease_client", False) and getattr(
+                self, "_lease_client", None
+            ) is not None:
+                close_session = getattr(
+                    self._lease_client, "close_session", None
+                )
+                if callable(close_session):
+                    try:
+                        close_session()
+                    except Exception:  # noqa: BLE001 - best-effort pool close
+                        pass
 
     def reset_clearance(self) -> None:
         """Drop a dead clearance and its sticky metered lease."""
@@ -1086,32 +1101,41 @@ class FBrefFetcher:
             # accounting remains exact.
             retry=0,
         )
-        session.cookies.update(dict(clearance["cookies"]))
-        session.headers.update({
-            "User-Agent": str(clearance.get("user_agent") or ""),
-            "Accept": str(
-                browser_headers.get("accept")
-                or "text/html,application/xhtml+xml,application/xml;q=0.9,"
-                "*/*;q=0.8"
-            ),
-            "Accept-Language": str(
-                browser_headers.get("accept-language")
-                or "en-US,en;q=0.9"
-            ),
-            "Accept-Encoding": str(
-                browser_headers.get("accept-encoding")
-                or "gzip, deflate, br, zstd"
-            ),
-            "Sec-Fetch-Dest": str(
-                browser_headers.get("sec-fetch-dest") or "document"
-            ),
-            "Sec-Fetch-Mode": str(
-                browser_headers.get("sec-fetch-mode") or "navigate"
-            ),
-            "Sec-Fetch-Site": str(
-                browser_headers.get("sec-fetch-site") or "none"
-            ),
-        })
+        try:
+            session.cookies.update(dict(clearance["cookies"]))
+            session.headers.update({
+                "User-Agent": str(clearance.get("user_agent") or ""),
+                "Accept": str(
+                    browser_headers.get("accept")
+                    or "text/html,application/xhtml+xml,application/xml;q=0.9,"
+                    "*/*;q=0.8"
+                ),
+                "Accept-Language": str(
+                    browser_headers.get("accept-language")
+                    or "en-US,en;q=0.9"
+                ),
+                "Accept-Encoding": str(
+                    browser_headers.get("accept-encoding")
+                    or "gzip, deflate, br, zstd"
+                ),
+                "Sec-Fetch-Dest": str(
+                    browser_headers.get("sec-fetch-dest") or "document"
+                ),
+                "Sec-Fetch-Mode": str(
+                    browser_headers.get("sec-fetch-mode") or "navigate"
+                ),
+                "Sec-Fetch-Site": str(
+                    browser_headers.get("sec-fetch-site") or "none"
+                ),
+            })
+        except BaseException:
+            close = getattr(session, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - preserve setup exception
+                    pass
+            raise
         return session
 
     def _full_browser_reservation_breakdown(

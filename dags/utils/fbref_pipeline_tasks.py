@@ -271,6 +271,15 @@ def _control_store():
     return ControlStore.from_env()
 
 
+def _close_trino_manager(manager: object) -> None:
+    close = getattr(manager, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - preserve primary query/readiness error
+            pass
+
+
 def _record_control_traffic(summary: dict, *, airflow_run_id: str) -> None:
     """Bridge durable control metrics into the existing daily cost rollup.
 
@@ -439,7 +448,11 @@ def validate_fbref_production_readiness(
     migrations = _control_store().validate_migrations()
     raw_store = RawPageStore.from_uri(raw_uri)
     raw_health = check_raw_store_roundtrip(raw_store)
-    trino_health = check_trino_roundtrip(TrinoTableManager())
+    manager = TrinoTableManager()
+    try:
+        trino_health = check_trino_roundtrip(manager)
+    finally:
+        _close_trino_manager(manager)
     proxy = {}
     browser = {}
     if limits["run_type"] != "replay":
@@ -876,72 +889,76 @@ def _export_fbref_publication_scope_under_guard(
     frame["legacy_season"] = frame["legacy_season"].astype(object).where(
         frame["legacy_season"].notna(), None
     )
+    escaped_run_id = str(control_run_id).replace("'", "''")
     manager = TrinoTableManager()
-    manager.create_iceberg_table(
-        "bronze", FBREF_PUBLICATION_SCOPE_TABLE, columns
-    )
-    existing_columns = {
-        str(name).casefold()
-        for name in manager.get_table_columns(
-            "bronze", FBREF_PUBLICATION_SCOPE_TABLE
+    try:
+        manager.create_iceberg_table(
+            "bronze", FBREF_PUBLICATION_SCOPE_TABLE, columns
         )
-    }
-    for name, column_type in columns.items():
-        if name.casefold() not in existing_columns:
-            manager.add_column(
-                "bronze", FBREF_PUBLICATION_SCOPE_TABLE, name, column_type
+        existing_columns = {
+            str(name).casefold()
+            for name in manager.get_table_columns(
+                "bronze", FBREF_PUBLICATION_SCOPE_TABLE
             )
-    existing_generation = manager.execute_query(
-        "SELECT count(*), count(DISTINCT scope_hash), min(scope_hash) "
-        "FROM iceberg.bronze.fbref_target_scope "
-        "WHERE source = ? AND control_run_id = ?",
-        params=("fbref", control_run_id),
-    )
-    existing_count = (
-        int(existing_generation[0][0]) if existing_generation else 0
-    )
-    eligible = int(frame["eligible_male"].fillna(False).sum())
-    if eligible <= 0:
-        raise RuntimeError("FBref publication scope has no eligible male rows")
-    if existing_count:
-        distinct_hashes = int(existing_generation[0][1] or 0)
-        existing_hash = existing_generation[0][2]
-        if (
-            existing_count != len(frame)
-            or distinct_hashes != 1
-            or str(existing_hash or "") != scope_hash
-        ):
-            raise RuntimeError(
-                "FBref publication scope generation is immutable and the "
-                f"existing rows differ for control_run_id={control_run_id}"
-            )
-        result = {
-            "table": f"iceberg.bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
-            "rows": existing_count,
-            "eligible_male_rows": eligible,
-            "quarantined_rows": existing_count - eligible,
-            "control_run_id": control_run_id,
-            "scope_hash": scope_hash,
-            "idempotent": True,
         }
-        logger.info(
-            "FBref publication scope already exists: %s",
-            json.dumps(result, sort_keys=True),
+        for name, column_type in columns.items():
+            if name.casefold() not in existing_columns:
+                manager.add_column(
+                    "bronze", FBREF_PUBLICATION_SCOPE_TABLE, name, column_type
+                )
+        existing_generation = manager.execute_query(
+            "SELECT count(*), count(DISTINCT scope_hash), min(scope_hash) "
+            "FROM iceberg.bronze.fbref_target_scope "
+            "WHERE source = ? AND control_run_id = ?",
+            params=("fbref", control_run_id),
         )
-        return result
-    inserted = manager.insert_dataframe_atomic(
-        "bronze",
-        FBREF_PUBLICATION_SCOPE_TABLE,
-        frame,
-        delete_filter=(
-            "source = 'fbref' AND control_run_id = "
-            f"'{control_run_id}'"
-        ),
-        staging_id=(
-            "scope_" + control_run_id.replace("-", "")
-        ),
-        single_statement_replace=True,
-    )
+        existing_count = (
+            int(existing_generation[0][0]) if existing_generation else 0
+        )
+        eligible = int(frame["eligible_male"].fillna(False).sum())
+        if eligible <= 0:
+            raise RuntimeError("FBref publication scope has no eligible male rows")
+        if existing_count:
+            distinct_hashes = int(existing_generation[0][1] or 0)
+            existing_hash = existing_generation[0][2]
+            if (
+                existing_count != len(frame)
+                or distinct_hashes != 1
+                or str(existing_hash or "") != scope_hash
+            ):
+                raise RuntimeError(
+                    "FBref publication scope generation is immutable and the "
+                    f"existing rows differ for control_run_id={control_run_id}"
+                )
+            result = {
+                "table": f"iceberg.bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
+                "rows": existing_count,
+                "eligible_male_rows": eligible,
+                "quarantined_rows": existing_count - eligible,
+                "control_run_id": control_run_id,
+                "scope_hash": scope_hash,
+                "idempotent": True,
+            }
+            logger.info(
+                "FBref publication scope already exists: %s",
+                json.dumps(result, sort_keys=True),
+            )
+            return result
+        inserted = manager.insert_dataframe_atomic(
+            "bronze",
+            FBREF_PUBLICATION_SCOPE_TABLE,
+            frame,
+            delete_filter=(
+                "source = 'fbref' AND control_run_id = "
+                f"'{escaped_run_id}'"
+            ),
+            staging_id=(
+                "scope_" + control_run_id.replace("-", "")
+            ),
+            single_statement_replace=True,
+        )
+    finally:
+        _close_trino_manager(manager)
     if inserted != len(frame):
         raise RuntimeError(
             "FBref publication scope row-count mismatch: "
@@ -974,14 +991,18 @@ def validate_fbref_publication_scope(*, control_run_id: str) -> dict:
             "FBref publication scope requires a succeeded control run"
         )
     _require_fbref_publication_mode(run)
-    rows = TrinoTableManager().execute_query(
-        "SELECT count(*), count_if(eligible_male), "
-        "count(DISTINCT scope_hash), min(scope_hash), "
-        "count_if(scope_hash IS NULL) "
-        "FROM iceberg.bronze.fbref_target_scope "
-        "WHERE source = ? AND control_run_id = ?",
-        params=("fbref", normalized),
-    )
+    manager = TrinoTableManager()
+    try:
+        rows = manager.execute_query(
+            "SELECT count(*), count_if(eligible_male), "
+            "count(DISTINCT scope_hash), min(scope_hash), "
+            "count_if(scope_hash IS NULL) "
+            "FROM iceberg.bronze.fbref_target_scope "
+            "WHERE source = ? AND control_run_id = ?",
+            params=("fbref", normalized),
+        )
+    finally:
+        _close_trino_manager(manager)
     if not rows:
         raise RuntimeError("FBref publication scope query returned no evidence")
     total, eligible, hash_count, scope_hash, null_hashes = rows[0]
@@ -2423,6 +2444,22 @@ def run_fbref_live_waves(
             )
         raise
     finally:
+        if lifecycle.process is not None:
+            for pipe in (
+                getattr(lifecycle.process, "stdout", None),
+                getattr(lifecycle.process, "stderr", None),
+            ):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:  # noqa: BLE001 - best-effort pipe close
+                        pass
+            poll = getattr(lifecycle.process, "poll", None)
+            if callable(poll):
+                try:
+                    poll()
+                except Exception:  # noqa: BLE001 - best-effort child reap
+                    pass
         if lifecycle.handler_installed:
             if lifecycle.handler_state is not None:
                 lifecycle.handler_state["armed"] = False

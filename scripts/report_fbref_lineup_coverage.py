@@ -27,12 +27,15 @@ def _observation_time(record, key):
 def prepare(snapshot, control, deployed, cutoff):
     if cutoff != deployed + timedelta(days=14):
         raise ValueError("cutoff must be exactly 14 days after verified deployment")
-    coverage = snapshot.get("coverage", {})
+    coverage = snapshot.get("coverage")
+    if not isinstance(coverage, dict):
+        coverage = {}
     end_day = (cutoff - timedelta(microseconds=1)).date().isoformat()
     issues = set()
-    if (instant(coverage.get("as_of")) != cutoff
-            or coverage.get("start", "9999") > deployed.date().isoformat()
-            or coverage.get("end", "") < end_day):
+    coverage_as_of = _observation_time(coverage, "as_of")
+    if (coverage_as_of != cutoff
+            or str(coverage.get("start") or "9999") > deployed.date().isoformat()
+            or str(coverage.get("end") or "") < end_day):
         issues.add("snapshot_does_not_cover_window")
     if snapshot.get("errors") or not all(isinstance(snapshot.get(key), list) for key in (
         "errors", "schedules", "observations", "competitions", "seasons", "schedule_health"
@@ -42,10 +45,17 @@ def prepare(snapshot, control, deployed, cutoff):
     if not pairs:
         issues.add("empty_current_scope")
     direct = {}
-    if (instant(control.get("as_of")) != cutoff or not control.get("cutoff_receipt")
-            or not isinstance(control.get("editions"), list)):
+    if not isinstance(control, dict):
+        control = {}
+    control_as_of = _observation_time(control, "as_of")
+    editions = control.get("editions")
+    if (control_as_of != cutoff or not control.get("cutoff_receipt")
+            or not isinstance(editions, list)):
         issues.add("unverified_cutoff_or_direct_registry")
-    for row in control.get("editions", []):
+    for row in (editions if isinstance(editions, list) else ()):
+        if not isinstance(row, dict) or "competition_id" not in row or "season_id" not in row:
+            issues.add("unverified_cutoff_or_direct_registry")
+            continue
         pair = (str(row["competition_id"]), str(row["season_id"]))
         if pair in pairs:
             if pair in direct:
@@ -150,7 +160,10 @@ def prepare(snapshot, control, deployed, cutoff):
 
     for pair, edition in sorted(direct.items()):
         targets = {r["match_id"]: r.get("raw_key") for r in edition.get("targets", [])}
-        catalog_ids = set(edition.get("catalog_match_ids") or ())
+        catalog_ids = {
+            "" if item is None else str(item)
+            for item in (edition.get("catalog_match_ids") or ())
+        }
         root = match_id_from_url(edition.get("canonical_url"))
         known_ids = set(targets) | {mid for cid, sid, mid, _ in fixtures.values()
                                     if (cid, sid) == pair and mid}
@@ -169,11 +182,15 @@ def prepare(snapshot, control, deployed, cutoff):
                 continue
             record = obs.get((*pair, mid), {})
             proof = proofs.get(mid, {})
-            trusted = (proof.get("raw_key") and proof["raw_key"] == targets.get(mid)
-                       and instant(proof.get("fetched_at")) is not None
-                       and instant(proof["fetched_at"]) <= cutoff)
+            fetched_at = _observation_time(proof, "fetched_at")
+            trusted = bool(
+                proof.get("raw_key")
+                and proof["raw_key"] == targets.get(mid)
+                and fetched_at is not None
+                and fetched_at <= cutoff
+            )
             read_at = _observation_time(record, "kickoff_observed_at")
-            kickoff = instant(proof.get("kickoff_at")) if trusted else None
+            kickoff = _observation_time(proof, "kickoff_at") if trusted else None
             if kickoff is None and read_at and read_at <= cutoff:
                 kickoff = _observation_time(record, "kickoff_at")
             if kickoff and not deployed <= kickoff < cutoff:
@@ -181,7 +198,7 @@ def prepare(snapshot, control, deployed, cutoff):
                     issues.add(f"direct_kickoff_conflict:{mid}")
                 continue
             if trusted and played_score(proof.get("score"), proof.get("notes")):
-                if kickoff and instant(proof["fetched_at"]) < kickoff:
+                if kickoff and fetched_at < kickoff:
                     issues.add(f"direct_score_before_kickoff:{mid}")
                 add(pair, mid, mid)
                 if kickoff:
