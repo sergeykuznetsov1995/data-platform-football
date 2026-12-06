@@ -860,7 +860,7 @@ def test_wave_memory_line_reports_the_known_owners(caplog):
     repository = SimpleNamespace(
         _manifest_index={"a": 1, "b": 2},
         _match_source_index={"a": 1},
-        _match_source_shared=1,
+        match_source_shared=1,
         _pending_rows=0,
         _seen_keys={"fotmob_field_inventory": {("x",), ("y",)}},
         _submitted_datasets=set(),
@@ -964,8 +964,8 @@ def test_bounded_refresh_wave_logs_its_memory_before_the_final_flush(caplog):
         if record.getMessage().startswith("FotMob wave memory:")
     ]
     # The first scope of the wave and the moment before the final flush; a
-    # wave this short logs nothing in between.
-    assert 1 <= len(lines) <= 2
+    # wave this short logs nothing in between, whatever the host's uptime is.
+    assert len(lines) == 2
     first_scope, last = lines[0], lines[-1]
     assert " late_bundles=0 " in first_scope
     assert " late_bundles=2 " in last

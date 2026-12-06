@@ -2566,8 +2566,13 @@ def test_lazy_match_source_index_shares_the_preloaded_view():
     second = _manifest_row(
         "https://example/match/2", "fm1-b", completed="2026-07-12 00:00:00"
     )
+    # The attempt rows make the preload store run_id on the shared views.
+    attempts = [
+        _attempt_row(row[0], row[1], f"run-{index}", "match", str(1000 + index))
+        for index, row in enumerate((first, second))
+    ]
     writer = PreloadRowsWriter(
-        [first, second], [first, second], [], [first[:13], second[:13]]
+        [first, second], [first, second], attempts, [first[:13], second[:13]]
     )
     repository = FotMobRepository(writer=writer)
     repository.preload_manifest_index()
@@ -2581,8 +2586,10 @@ def test_lazy_match_source_index_shares_the_preloaded_view():
         repository._manifest_index["https://example/match/2"]
     )
     # The answer is the row of the query, and never the shared dict itself.
+    assert repository._manifest_index["https://example/match/1"]["run_id"] == "run-0"
+    assert "run_id" not in found
     assert found == dict(zip(columns, first[:13]))
-    assert repository._match_source_shared == 2
+    assert repository.match_source_shared == 2
     assert found is not repository._manifest_index["https://example/match/1"]
     assert repository.latest_match_source("https://example/match/2")["batch_id"] == "fm1-b"
     assert repository.latest_match_source("https://example/match/3") is None
@@ -2614,7 +2621,7 @@ def test_lazy_match_source_index_keeps_its_own_row_when_the_preload_moved_on():
     assert repository._match_source_index["https://example/match/1"] is not (
         repository._manifest_index["https://example/match/1"]
     )
-    assert repository._match_source_shared == 0
+    assert repository.match_source_shared == 0
     assert repository._manifest_index["https://example/match/1"]["batch_id"] == "fm1-gap"
 
 
@@ -2637,7 +2644,31 @@ def test_lazy_match_source_index_shares_only_the_newest_observation():
     assert repository._match_source_index["https://example/match/1"] is (
         repository._manifest_index["https://example/match/1"]
     )
-    assert repository._match_source_shared == 1
+    assert repository.match_source_shared == 1
+
+
+def test_lazy_match_source_index_skips_a_row_without_an_observation_time():
+    # A success row with no fetched_at and no source_observed_at is not a
+    # source observation.  It was never indexed and must neither become the
+    # answer nor break the comparison with a real observation of the match.
+    timeless = _manifest_row("https://example/match/1", "fm1-x")
+    timeless = timeless[:7] + (None,) + timeless[8:]
+    timely = _manifest_row(
+        "https://example/match/1", "fm1-ok", completed="2026-07-12 00:00:00"
+    )
+    other = _manifest_row("https://example/match/2", "fm1-y")
+    other = other[:7] + (None,) + other[8:]
+    writer = PreloadRowsWriter(
+        [timely], [timely], [], [timeless[:13], timely[:13], other[:13]]
+    )
+    repository = FotMobRepository(writer=writer)
+    repository.preload_manifest_index()
+
+    found = repository.latest_match_source("https://example/match/1")
+
+    assert found["batch_id"] == "fm1-ok"
+    assert repository.latest_match_source("https://example/match/2") is None
+    assert repository.match_source_shared == 1
 
 
 def test_field_inventory_rows_are_deduplicated_across_a_buffered_batch():

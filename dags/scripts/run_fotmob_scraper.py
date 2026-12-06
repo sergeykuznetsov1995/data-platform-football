@@ -1467,7 +1467,7 @@ def _log_wave_memory(repository, service, late_bundles, started_at, now=None):
         rss_mib,
         size(getattr(repository, "_manifest_index", None)),
         size(getattr(repository, "_match_source_index", None)),
-        getattr(repository, "_match_source_shared", "n/a"),
+        getattr(repository, "match_source_shared", "n/a"),
         getattr(repository, "_pending_rows", "n/a"),
         size(late_bundles),
         size(getattr(service, "_catalog_profile_fetches", None)),
@@ -2570,12 +2570,17 @@ def _run_native_wave(
     replay_gap_entries: list[dict[str, Any]] = []
 
     late_bundles = []
-    memory_reported_at = [0.0]
+    memory_reported_at = [None]
 
     def report_wave_memory(*, force=False):
         # Every five minutes of wave time, and once before the final flush.
         now = time.monotonic()
-        if force or now - memory_reported_at[0] >= WAVE_MEMORY_REPORT_SECONDS:
+        previous = memory_reported_at[0]
+        if (
+            force
+            or previous is None
+            or now - previous >= WAVE_MEMORY_REPORT_SECONDS
+        ):
             memory_reported_at[0] = now
             _log_wave_memory(service.repository, service, late_bundles, started_at)
 
