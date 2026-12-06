@@ -335,17 +335,45 @@ def test_discontinued_current_tournament_keeps_eligible_history_without_current_
 def test_actual_fetch_plus_parse_timing_is_required_and_conservative(db):
     campaign = HistoryCampaign(db)
     rid = run(db)
+    # Zero-fetched or zero-parsed runs must not pollute history_timing or exit canary mode.
+    campaign.record_timing(
+        rid,
+        {
+            "fetch": {"claimed": 1, "fetched": 0, "wall_ms": 879470},
+            "parse": {"cohort_size": 0, "parsed": 0, "wall_ms": 45},
+        },
+    )
+    campaign.record_timing(
+        rid,
+        {
+            "fetch": {"claimed": 1, "fetched": 1, "wall_ms": 60000},
+            "parse": {"cohort_size": 1, "parsed": 0, "wall_ms": 45},
+        },
+    )
+    campaign.record_timing(
+        rid,
+        {
+            "fetch": {"claimed": 1, "fetched": 0, "wall_ms": 60000},
+            "parse": {"cohort_size": 1, "parsed": 1, "wall_ms": 600000},
+        },
+    )
+    assert campaign.has_timing() is False
     with pytest.raises(ValueError, match="fetch and parse"):
         campaign.record_timing(
-            rid, {"fetch": {"claimed": 1, "wall_ms": 1000}, "parse": {"cohort_size": 1}}
+            rid,
+            {
+                "fetch": {"claimed": 1, "fetched": 1, "wall_ms": 1000},
+                "parse": {"cohort_size": 1, "parsed": 1},
+            },
         )
     campaign.record_timing(
         rid,
         {
-            "fetch": {"claimed": 1, "wall_ms": 60000},
-            "parse": {"cohort_size": 1, "wall_ms": 600000},
+            "fetch": {"claimed": 1, "fetched": 1, "wall_ms": 60000},
+            "parse": {"cohort_size": 1, "parsed": 1, "wall_ms": 600000},
         },
     )
+    assert campaign.has_timing() is True
     assert campaign.page_seconds() == 660
 
 
