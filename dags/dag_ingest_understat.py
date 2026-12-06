@@ -58,6 +58,10 @@ def plan_current_scopes(**context: Any) -> list[dict[str, str]]:
         or context.get("logical_date")
         or datetime.now(timezone.utc)
     )
+    if run_boundary.tzinfo is None:
+        run_boundary = run_boundary.replace(tzinfo=timezone.utc)
+    else:
+        run_boundary = run_boundary.astimezone(timezone.utc)
     from scrapers.understat.client import UnderstatPayloadError, is_retryable_error
 
     client = UnderstatClient(cache_dir=os.getenv(
@@ -88,7 +92,9 @@ def plan_current_scopes(**context: Any) -> list[dict[str, str]]:
     # league-hash check each, queued after every current scope.
     current_scopes, closed_scopes = split_daily_plan(scopes, run_boundary)
 
-    run_id = str(context.get("run_id") or "manual")
+    raw_run_id = context.get("run_id")
+    normalized_run_id = str(raw_run_id).strip() if raw_run_id is not None else ""
+    run_id = normalized_run_id if normalized_run_id else "manual"
     plan = [
         scope_environment(
             scope,

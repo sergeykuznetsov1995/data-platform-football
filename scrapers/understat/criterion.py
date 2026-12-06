@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+import math
 from typing import Iterable, Optional
 
 from scrapers.understat.manifest import FAILURES_TABLE, MANIFEST_SCHEMA
@@ -474,11 +475,36 @@ def compare_fotmob(schedule, fotmob, *, team_aliases=None) -> str:
             return None
         return league, season, str(stamp.date()), home, away
 
+    def _score_int(val):
+        if val is None or pd.api.types.is_bool(val) or pd.isna(val):
+            return None
+        if pd.api.types.is_integer(val):
+            return int(val)
+        numeric = pd.to_numeric(val, errors='coerce')
+        if pd.isna(numeric):
+            return None
+        as_float = float(numeric)
+        if not math.isfinite(as_float) or not as_float.is_integer():
+            return None
+        return int(as_float)
+
+    def _played_flag(val) -> bool:
+        if val is None or val is pd.NA or val is pd.NaT:
+            return False
+        if pd.api.types.is_bool(val):
+            return bool(val)
+        if pd.api.types.is_float(val):
+            return False
+        if pd.api.types.is_integer(val):
+            return int(val) == 1
+        if isinstance(val, str):
+            return val.strip().lower() in {'true', '1'}
+        return False
+
     def played(frame, flag):
         if frame is None or frame.empty:
             return None
-        return [row for row in frame.to_dict('records')
-                if not pd.isna(row.get(flag)) and row.get(flag) == True]
+        return [row for row in frame.to_dict('records') if _played_flag(row.get(flag))]
 
     under = played(schedule, 'is_result')
     other = played(fotmob, 'finished')
@@ -515,11 +541,11 @@ def compare_fotmob(schedule, fotmob, *, team_aliases=None) -> str:
             continue
         matched += 1
         u, f = rows[0], candidates[0]
-        us = [pd.to_numeric(u.get(col), errors='coerce') for col in ('home_goals', 'away_goals')]
-        fs = [pd.to_numeric(f.get(col), errors='coerce') for col in ('home_score', 'away_score')]
-        if any(pd.isna(value) for value in (*us, *fs)):
+        us = [_score_int(u.get(col)) for col in ('home_goals', 'away_goals')]
+        fs = [_score_int(f.get(col)) for col in ('home_score', 'away_score')]
+        if any(value is None for value in (*us, *fs)):
             unavailable += 1
-        elif [int(value) for value in us] != [int(value) for value in fs]:
+        elif us != fs:
             mismatches.append(f"{u['game_id']}/{f['match_id']} {us}/{fs}")
     complete = expected <= u_scopes and expected <= f_scopes
     delta = f"{len(under) - len(other):+d}" if complete else 'n/a'

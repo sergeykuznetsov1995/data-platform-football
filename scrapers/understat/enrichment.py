@@ -97,8 +97,12 @@ def run_enrichment(client: Any, repository: Any, *, now: datetime | None = None)
     The current DAG runs this only after all mapped JSON tasks finish. Exceptions
     are contained per scope/game and never append a JSON manifest or confirmation.
     """
-    now = now or datetime.now(timezone.utc)
-    now = now.astimezone(timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
     today = now.date().isoformat()
     if client.cache_dir is None:
         return {"status": "waiting", "reason": "no durable cache"}
@@ -119,22 +123,76 @@ def run_enrichment(client: Any, repository: Any, *, now: datetime | None = None)
                      "games": {}}
             atomic_json(journal, state)
             return {"status": "activated", "baseline": len(schedule)}
-        if read_json(marker) != {"activated_at": state["activated_at"]}:
+        activated_at_raw = state.get("activated_at")
+        baseline_raw = state.get("baseline")
+        games_raw = state.get("games")
+        pending_raw = state.get("pending", [])
+        if (
+            not isinstance(activated_at_raw, str)
+            or not isinstance(baseline_raw, list)
+            or not isinstance(games_raw, dict)
+            or not isinstance(pending_raw, list)
+            or read_json(marker) != {"activated_at": activated_at_raw}
+        ):
             return {"status": "waiting", "reason": "activation mismatch"}
+        try:
+            activated_ts = pd.Timestamp(activated_at_raw)
+            if pd.isna(activated_ts):
+                raise ValueError("activated_at is NaT")
+            if activated_ts.tzinfo is None:
+                activated_ts = activated_ts.tz_localize("UTC")
+            else:
+                activated_ts = activated_ts.tz_convert("UTC")
+        except Exception:
+            return {"status": "waiting", "reason": "activation mismatch"}
+        baseline_ids = {str(item) for item in baseline_raw}
+        pending_ids = {str(item) for item in pending_raw}
 
         def eligible(row):
-            stamp = pd.Timestamp(row["date"])
-            if stamp.tzinfo is None:
-                stamp = stamp.tz_localize("UTC")
-            return (str(row["game_id"]) not in state["baseline"]
-                    and (str(row["game_id"]) in state.get("pending", [])
-                         or stamp >= pd.Timestamp(state["activated_at"])))
+            game_val = row.get("game_id")
+            if game_val is None or pd.isna(game_val):
+                return False
+            game_key = str(game_val)
+            if game_key in baseline_ids:
+                return False
+            if game_key in pending_ids:
+                return True
+            try:
+                stamp = pd.Timestamp(row.get("date"))
+                if pd.isna(stamp):
+                    return False
+                if stamp.tzinfo is None:
+                    stamp = stamp.tz_localize("UTC")
+                else:
+                    stamp = stamp.tz_convert("UTC")
+            except Exception:
+                return False
+            return bool(stamp >= activated_ts)
 
-        scopes = {(row["league"], row["season"], int(row["source_season_id"]))
-                  for row in schedule if eligible(row)}
+        def _scope_tuple(record: Any) -> tuple[str, str, int] | None:
+            if not isinstance(record, dict):
+                return None
+            lg = record.get("league")
+            sn = record.get("season")
+            yr = record.get("source_season_id")
+            if not lg or not sn or yr is None or isinstance(yr, bool) or pd.isna(yr):
+                return None
+            try:
+                return (str(lg), str(sn), int(yr))
+            except (TypeError, ValueError):
+                return None
+
+        scopes = {
+            parsed_scope
+            for row in schedule
+            if eligible(row) and (parsed_scope := _scope_tuple(row)) is not None
+        }
         # Queue scopes survive July/window rotation even if absent from discovery.
-        scopes.update((e["row"]["league"], e["row"]["season"], int(e["row"]["source_season_id"]))
-                      for e in state["games"].values())
+        scopes.update(
+            parsed_scope
+            for e in games_raw.values()
+            if isinstance(e, dict) and (parsed_scope := _scope_tuple(e.get("row"))) is not None
+        )
         published = failed = 0
         for league, season, year in sorted(scopes):
             try:
@@ -209,8 +267,16 @@ def run_enrichment(client: Any, repository: Any, *, now: datetime | None = None)
                         validate_card_counts(result, pd.DataFrame(players))
                         if result["whoscored_game_id"] is None:
                             raise ValueError("match HTML: missing fid")
-                        if (repository.latest_attempt(scope).batch_id != attempt.batch_id
-                                or not repository.verify_physical_batch(attempt)):
+                        latest = repository.latest_attempt(scope)
+                        if (
+                            latest is None
+                            or latest.status is not ManifestStatus.COMPLETE
+                            or latest.batch_id != attempt.batch_id
+                            or not repository.verify_physical_batch(attempt)
+                        ):
+                            if consumed_failure_day:
+                                entry["failures"] -= 1
+                                atomic_json(journal, state)
                             continue
                         try:
                             _write(writer, entry, valid=True, result=result)

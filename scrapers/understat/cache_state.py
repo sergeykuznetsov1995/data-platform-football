@@ -8,9 +8,10 @@ import fcntl
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Iterator
-import uuid
 
 
 logger = logging.getLogger(__name__)
@@ -23,27 +24,60 @@ HTML_RESERVE = 60
 ROTATION_RESERVE = 178
 
 
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        value,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
     ).encode()).hexdigest()
 
 
 def read_json(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
+        return json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except (OSError, ValueError):
         return None
 
 
 def atomic_json(path: Path, value: Any) -> None:
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"JSON target path is a directory: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd, temporary_raw = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    temporary = Path(temporary_raw)
+    fd_open = True
+    replaced = False
     try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_open = False
+        with handle:
+            json.dump(value, handle, ensure_ascii=False, allow_nan=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        replaced = True
     finally:
-        temporary.unlink(missing_ok=True)
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class CacheState:
@@ -102,10 +136,20 @@ class CacheState:
             fcntl.flock(lock, fcntl.LOCK_EX)
             target = self.root / f"daily-http-{today.isoformat()}.json"
             state = read_json(target)
-            if not isinstance(state, dict) or not state:
+            valid_ledger = (
+                isinstance(state, dict)
+                and bool(state)
+                and type(state.get("requests")) is int
+                and state["requests"] >= 0
+                and isinstance(state.get("rotated", []), list)
+                and all(isinstance(item, str) for item in state.get("rotated", []))
+            )
+            if not valid_ledger:
                 state = {"requests": 0, "rotated": []}
                 if target.exists():
                     state["accounting_unreliable"] = True
+            else:
+                state.setdefault("rotated", [])
             yield state
             atomic_json(target, state)
 
@@ -147,26 +191,44 @@ class CacheState:
         if self.root is None:
             return set()
         with self.ledger(today) as state:
-            if "rotation_candidates" not in state:
+            existing_candidates = state.get("rotation_candidates")
+            if not isinstance(existing_candidates, list) or not all(
+                isinstance(item, str) for item in existing_candidates
+            ):
                 candidates = []
                 from .catalog import LEAGUE_BY_CANONICAL
                 for path in (self.root / "validated").glob("match_*.json"):
                     record = read_json(path)
                     if not isinstance(record, dict):
                         continue
-                    identity = record.get("identity", [])
-                    if len(identity) != 3 or record.get("checked_on", "") >= today.isoformat():
+                    identity = record.get("identity")
+                    checked_on = record.get("checked_on")
+                    if (
+                        not isinstance(identity, list)
+                        or len(identity) != 3
+                        or not isinstance(checked_on, str)
+                        or checked_on >= today.isoformat()
+                    ):
                         continue
-                    if record.get("match_date") and record["match_date"] >= (today - timedelta(days=2)).isoformat():
+                    match_date = record.get("match_date")
+                    if match_date is not None and (
+                        not isinstance(match_date, str)
+                        or match_date >= (today - timedelta(days=2)).isoformat()
+                    ):
                         continue
                     league, year, _game = identity
+                    if not isinstance(league, str) or type(year) is not int:
+                        continue
                     definition = LEAGUE_BY_CANONICAL.get(league)
                     if definition is None:
                         continue
-                    confirmed = read_json(self.root / "confirmed" / f"{definition.source_league}_{year}.json") or {}
-                    if confirmed.get("is_closed", year < today.year - 1):
+                    raw_confirmed = read_json(
+                        self.root / "confirmed" / f"{definition.source_league}_{year}.json"
+                    )
+                    confirmed = raw_confirmed if isinstance(raw_confirmed, dict) else {}
+                    if bool(confirmed.get("is_closed", year < today.year - 1)):
                         continue
-                    candidates.append((record["checked_on"], path.name))
+                    candidates.append((checked_on, path.name))
                 state["rotation_candidates"] = [name for _, name in sorted(candidates)[:ROTATION_LIMIT]]
             available = max(0, DAILY_LIMIT - state["requests"] - mandatory - ROTATION_RESERVE - HTML_RESERVE)
             names = [name for name in state["rotation_candidates"] if name not in state["rotated"]]

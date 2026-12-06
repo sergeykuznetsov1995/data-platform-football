@@ -60,6 +60,10 @@ def _scope_value(scope: Any, name: str) -> Any:
     return getattr(scope, name)
 
 
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant in runner output: {token}")
+
+
 def scope_environment(
     scope: Any,
     *,
@@ -67,10 +71,16 @@ def scope_environment(
     run_id: str,
 ) -> dict[str, str]:
     """Convert one discovered source scope to a mapped runner environment."""
+    from scrapers.understat.catalog import source_season_id_from_slug
 
     league = str(_scope_value(scope, "league"))
     season = str(_scope_value(scope, "season"))
-    source_season_id = str(_scope_value(scope, "source_season_id"))
+    raw_source_id = _scope_value(scope, "source_season_id")
+    if isinstance(raw_source_id, bool):
+        raise AirflowFailException(
+            f"Understat source season id must be an integer year, got {raw_source_id!r}"
+        )
+    source_season_id = str(raw_source_id)
     source_discovered = _scope_value(scope, "discovered")
     if not league or not season or not source_season_id:
         raise AirflowFailException(f"Understat catalog returned an invalid scope: {scope!r}")
@@ -79,21 +89,33 @@ def scope_environment(
             "Understat catalog scope must carry a boolean discovered flag: "
             f"{scope!r}"
         )
-    if not re.fullmatch(r"\d{4}", season):
+    if not re.fullmatch(r"[0-9]{4}", season):
         raise AirflowFailException(
             f"Understat season must be a canonical four-digit slug, got {season!r}"
         )
-    try:
-        source_year = int(source_season_id)
-    except ValueError as exc:
+    if not re.fullmatch(r"[0-9]{4}", source_season_id):
         raise AirflowFailException(
-            f"Understat source season id must be an integer year, got {source_season_id!r}"
-        ) from exc
+            f"Understat source season id must be a canonical four-digit year, got {raw_source_id!r}"
+        )
+    source_year = int(source_season_id)
+    if not 1900 <= source_year <= 2198:
+        raise AirflowFailException(
+            f"Understat source season id is outside supported range: {source_year}"
+        )
     expected_slug = f"{source_year % 100:02d}{(source_year + 1) % 100:02d}"
     if season != expected_slug:
         raise AirflowFailException(
             "Understat season must be the canonical four-digit slug for its "
             f"source id: expected {expected_slug!r}, got {season!r}"
+        )
+    try:
+        expected_year = source_season_id_from_slug(season)
+    except ValueError as exc:
+        raise AirflowFailException(str(exc)) from exc
+    if source_year != expected_year:
+        raise AirflowFailException(
+            "Understat season must be the canonical four-digit slug for its "
+            f"source id: slug {season!r} maps to {expected_year}, got {source_year}"
         )
 
     return {
@@ -227,9 +249,14 @@ def validate_scope_result(report: dict[str, Any], **context: Any) -> dict[str, A
             "Understat top-level batch_id disagrees with scope attempt: "
             f"summary={report.get('batch_id')!r}, attempt={attempt.batch_id!r}"
         )
-    if report.get("errors"):
+    errors = report.get("errors")
+    if errors is not None and not isinstance(errors, list):
         raise AirflowFailException(
-            f"Understat scope {expected!r} reported errors: {report['errors']!r}"
+            f"Understat scope {expected!r} returned non-list errors field: {errors!r}"
+        )
+    if errors:
+        raise AirflowFailException(
+            f"Understat scope {expected!r} reported errors: {errors!r}"
         )
 
     logger.info(
@@ -260,7 +287,9 @@ class UnderstatScopeOperator(BashOperator):
                 f"Understat non-retryable failure (exit {result.exit_code}): {result.output}"
             )
         try:
-            report = json.loads(result.output)
+            report = json.loads(
+                result.output, parse_constant=_reject_nonfinite_json
+            )
         except (TypeError, ValueError) as exc:
             raise AirflowFailException("Understat runner returned invalid JSON") from exc
         if result.exit_code == 1:

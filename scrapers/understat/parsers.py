@@ -390,7 +390,14 @@ def validate_team_payload(
             match, f"getTeamData.dates[{index}]", team=True,
             warnings=warnings,
         )
-        if season_start is not None and str(match["datetime"]).strip() < season_start:
+        match_ts = _timestamp(
+            match["datetime"], f"getTeamData.dates[{index}].datetime"
+        )
+        if pd.isna(match_ts):
+            raise UnderstatSchemaDrift(
+                f"getTeamData.dates[{index}].datetime {match['datetime']!r} is empty"
+            )
+        if season_start is not None and match_ts.strftime("%Y-%m-%d") < season_start:
             raise UnderstatSchemaDrift(
                 f"getTeamData.dates[{index}].datetime {match['datetime']!r} is "
                 f"before {season_start}: payload belongs to previous season"
@@ -473,28 +480,44 @@ def _is_empty_scalar(value: Any) -> bool:
     return False
 
 
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
 def _integer(value: Any, path: str = "source integer") -> Optional[int]:
     if _is_empty_scalar(value):
         return None
-    if isinstance(value, bool):
+    if pd.api.types.is_bool(value):
         raise UnderstatSchemaDrift(f"{path}: invalid integer value {value!r}")
     try:
-        if isinstance(value, str):
-            return int(value.strip())
-        numeric = float(value)
-        if not math.isfinite(numeric) or not numeric.is_integer():
-            raise ValueError
-        return int(numeric)
+        if isinstance(value, int):
+            parsed = value
+        elif isinstance(value, str):
+            stripped = value.strip()
+            if not re.fullmatch(r"[+-]?[0-9]+", stripped):
+                raise ValueError
+            parsed = int(stripped)
+        elif pd.api.types.is_integer(value):
+            parsed = int(value)
+        else:
+            numeric = float(value)
+            if not math.isfinite(numeric) or not numeric.is_integer():
+                raise ValueError
+            parsed = int(numeric)
     except (TypeError, ValueError, OverflowError) as exc:
         raise UnderstatSchemaDrift(
             f"{path}: invalid integer value {value!r}"
         ) from exc
+    if not (_INT64_MIN <= parsed <= _INT64_MAX):
+        raise UnderstatSchemaDrift(
+            f"{path}: integer value exceeds 64-bit range {value!r}"
+        )
+    return parsed
 
 
 def _number(value: Any, path: str = "source number") -> Optional[float]:
     if _is_empty_scalar(value):
         return None
-    if isinstance(value, bool):
+    if pd.api.types.is_bool(value):
         raise UnderstatSchemaDrift(f"{path}: invalid numeric value {value!r}")
     try:
         result = float(value)
@@ -602,10 +625,9 @@ def parse_schedule(payload: Mapping[str, Any], scope: UnderstatScope) -> pd.Data
         home_team = _text(home.get("title"))
         away_team = _text(away.get("title"))
         game_id = _integer(match.get("id"))
-        has_data = (
-            xg.get("h") not in (None, "", "0", 0)
-            or xg.get("a") not in (None, "", "0", 0)
-        )
+        home_xg = _number(xg.get("h"))
+        away_xg = _number(xg.get("a"))
+        has_data = (home_xg not in (None, 0.0)) or (away_xg not in (None, 0.0))
         rows.append(
             {
                 **_scope_values(scope),
@@ -620,8 +642,8 @@ def parse_schedule(payload: Mapping[str, Any], scope: UnderstatScope) -> pd.Data
                 "home_team_code": _text(home.get("short_title")),
                 "home_goals": _integer(goals.get("h")),
                 "away_goals": _integer(goals.get("a")),
-                "home_xg": _number(xg.get("h")),
-                "away_xg": _number(xg.get("a")),
+                "home_xg": home_xg,
+                "away_xg": away_xg,
                 "is_result": _boolean(
                     match.get("isResult"), "getLeagueData.dates[].isResult"
                 ),
@@ -728,7 +750,7 @@ def parse_team_match_stats(
         away = _mapping(match.get("a"))
         home_team = _text(home.get("title"))
         away_team = _text(away.get("title"))
-        date_value = str(match.get("datetime", ""))
+        date_value = str(match.get("datetime") or "").strip()
         schedule[match_id] = {
             **_scope_values(scope),
             "game_id": match_id,
@@ -752,7 +774,9 @@ def parse_team_match_stats(
         if team_id is None:
             continue
         for history in _records(team.get("history")):
-            match_id = match_by_date_team.get((str(history.get("date", "")), team_id))
+            match_id = match_by_date_team.get(
+                (str(history.get("date") or "").strip(), team_id)
+            )
             if match_id is None:
                 continue
             row = result.setdefault(match_id, dict(schedule[match_id]))

@@ -14,6 +14,8 @@ accepts writer/query adapters and lazily creates the platform adapters only in
 from __future__ import annotations
 
 import json
+import logging
+import operator
 import os
 import re
 import uuid
@@ -24,6 +26,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Protocol, Sequence
 
 import pandas as pd
+
+
+logger = logging.getLogger(__name__)
 
 
 MANIFEST_VERSION = "understat-ingest-manifest-v1"
@@ -93,6 +98,29 @@ def _validate_identifier(value: str, name: str) -> str:
     return normalized
 
 
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _strict_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or isinstance(value, float):
+        raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", stripped):
+            raise ValueError(f"{name} must be an integer, got {value!r}")
+        parsed = int(stripped)
+    else:
+        try:
+            parsed = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{name} must be an integer, got {value!r}") from exc
+    if not (_INT64_MIN <= parsed <= _INT64_MAX):
+        raise ValueError(f"{name} exceeds 64-bit integer range: {value!r}")
+    return parsed
+
+
 def _canonical_json(value: object) -> str:
     return json.dumps(
         value,
@@ -100,6 +128,7 @@ def _canonical_json(value: object) -> str:
         sort_keys=True,
         separators=(",", ":"),
         default=str,
+        allow_nan=False,
     )
 
 
@@ -210,8 +239,10 @@ class ScopeAttempt:
             "completed_at",
         ):
             object.__setattr__(self, name, _required(getattr(self, name), name))
-        if self.attempt_no < 1:
+        attempt_no = _strict_int(self.attempt_no, "attempt_no")
+        if attempt_no < 1:
             raise ValueError("attempt_no must be >= 1")
+        object.__setattr__(self, "attempt_no", attempt_no)
         if self.manifest_version != MANIFEST_VERSION:
             raise ValueError(f"Unsupported manifest version: {self.manifest_version}")
 
@@ -225,13 +256,13 @@ class ScopeAttempt:
             for entity, value in raw_statuses.items()
         }
         rows = {
-            entity: int(value)
+            entity: _strict_int(value, f"row_counts[{entity}]")
             for entity, value in _normalize_entity_map(
                 self.row_counts, "row_counts"
             ).items()
         }
         keys = {
-            entity: int(value)
+            entity: _strict_int(value, f"natural_key_counts[{entity}]")
             for entity, value in _normalize_entity_map(
                 self.natural_key_counts, "natural_key_counts"
             ).items()
@@ -547,12 +578,51 @@ class UnderstatManifestRepository:
         self.schema = _validate_identifier(schema, "schema")
         self.table = _validate_identifier(table, "table")
         self.qualified = f"{self.catalog}.{self.schema}.{self.table}"
+        self._owns_writer = writer is None
+        self._owns_query = False
         self._writer = writer
         self._query = query
         self.ensure_table_on_write = bool(ensure_table_on_write)
         self._table_ensured = False
         self.failures_qualified = f"{self.catalog}.{self.schema}.{FAILURES_TABLE}"
         self._failures_table_ensured = False
+
+    def close(self) -> None:
+        query_closed_ok = False
+        try:
+            if self._owns_query and self._query is not None:
+                close_query = getattr(self._query, "close", None)
+                if callable(close_query):
+                    close_query()
+            query_closed_ok = True
+        finally:
+            if self._owns_writer and self._writer is not None:
+                manager = getattr(self._writer, "_trino_manager", None)
+                if manager is not None and manager is not self._query:
+                    close_mgr = getattr(manager, "close", None)
+                    if callable(close_mgr):
+                        if query_closed_ok:
+                            close_mgr()
+                        else:
+                            try:
+                                close_mgr()
+                            except Exception:
+                                pass
+
+    def __enter__(self) -> "UnderstatManifestRepository":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception:
+                logger.warning(
+                    "Ignoring UnderstatManifestRepository close error while unwinding exception",
+                    exc_info=True,
+                )
 
     @classmethod
     def from_env(cls, **kwargs: Any) -> "UnderstatManifestRepository":
@@ -576,6 +646,7 @@ class UnderstatManifestRepository:
                 "a query adapter is required for manifest reads/DDL"
             )
         self._query = factory()
+        self._owns_query = self._owns_writer
         return self._query
 
     def _execute(

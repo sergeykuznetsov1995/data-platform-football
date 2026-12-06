@@ -140,9 +140,23 @@ def main(argv=None):
     args = parser.parse_args(argv)
     from scrapers.base.iceberg_writer import IcebergWriter
 
-    result = ScheduleMigration(IcebergWriter()._get_trino_manager()).run(
-        args.mode, publication_paused=args.publication_paused,
-    )
+    manager = IcebergWriter()._get_trino_manager()
+    clean_exit = False
+    try:
+        result = ScheduleMigration(manager).run(
+            args.mode, publication_paused=args.publication_paused,
+        )
+        clean_exit = True
+    finally:
+        closer = getattr(manager, "close", None)
+        if callable(closer):
+            if clean_exit:
+                closer()
+            else:
+                try:
+                    closer()
+                except Exception:
+                    pass
     if result:
         print(result)
 
