@@ -748,3 +748,80 @@ def test_history_recovery_uses_bounded_four_page_batch_while_live_stays_one():
     params = module.dag._dag_kwargs["params"]
     assert params["request_limit"]._kw["enum"] == [100, 160, 4096]
     assert params["byte_limit_mb"]._kw["enum"] == [50, 80, 2048]
+
+
+def test_record_timing_requires_both_fetched_and_parsed_pages():
+    import sqlite3
+    from contextlib import contextmanager
+    from scrapers.fbref.history import HistoryCampaign
+
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("ATTACH DATABASE ':memory:' AS fbref_control")
+    db.execute(
+        "CREATE TABLE fbref_control.history_timing ("
+        "run_id text PRIMARY KEY, pages integer, fetch_ms integer, parse_ms integer, "
+        "observed_at text DEFAULT CURRENT_TIMESTAMP)"
+    )
+
+    class Cursor:
+        def execute(self, sql, params=()):
+            self.cur = db.execute(sql.replace("%s", "?"), params)
+
+        def fetchone(self):
+            row = self.cur.fetchone()
+            return dict(row) if row is not None else None
+
+    @contextmanager
+    def transaction():
+        yield Cursor()
+
+    campaign = HistoryCampaign(SimpleNamespace(_transaction=transaction))
+
+    # Claimed-only CF retry run (0 fetched, 0 parsed) must not record timing.
+    campaign.record_timing(
+        "run-zero",
+        {
+            "fetch": {"claimed": 1, "fetched": 0, "wall_ms": 879470},
+            "parse": {"cohort_size": 0, "parsed": 0, "wall_ms": 45},
+        },
+    )
+    # Partial runs (only fetched or only parsed) must not record timing either.
+    campaign.record_timing(
+        "run-fetched-only",
+        {
+            "fetch": {"claimed": 1, "fetched": 1, "wall_ms": 199271},
+            "parse": {"cohort_size": 1, "parsed": 0, "wall_ms": 45},
+        },
+    )
+    campaign.record_timing(
+        "run-parsed-only",
+        {
+            "fetch": {"claimed": 0, "fetched": 0, "wall_ms": 45},
+            "parse": {"cohort_size": 1, "parsed": 1, "wall_ms": 1118966},
+        },
+    )
+    assert campaign.has_timing() is False
+
+    # Missing measured wall_ms on a genuine fetch+parse run still raises.
+    with pytest.raises(ValueError, match="fetch and parse"):
+        campaign.record_timing(
+            "run-missing-ms",
+            {
+                "fetch": {"claimed": 1, "fetched": 1, "wall_ms": 1000},
+                "parse": {"cohort_size": 1, "parsed": 1, "wall_ms": 0},
+            },
+        )
+    assert campaign.has_timing() is False
+
+    # Genuine fetch+parse run records conservative min(fetched, parsed) page count.
+    campaign.record_timing(
+        "run-real",
+        {
+            "fetch": {"claimed": 2, "fetched": 2, "wall_ms": 120000},
+            "parse": {"cohort_size": 2, "parsed": 1, "wall_ms": 300000},
+        },
+    )
+    assert campaign.has_timing() is True
+    row = dict(db.execute("SELECT run_id, pages, fetch_ms, parse_ms FROM fbref_control.history_timing").fetchone())
+    assert row == {"run_id": "run-real", "pages": 1, "fetch_ms": 120000, "parse_ms": 300000}

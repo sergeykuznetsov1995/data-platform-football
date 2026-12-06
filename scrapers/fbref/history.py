@@ -421,11 +421,16 @@ class HistoryCampaign:
             return bool(_fetchone(cursor)["present"])
 
     def record_timing(self, run_id, result):
-        fetch, parse = result.get("fetch", {}), result.get("parse", {})
-        pages = max(int(fetch.get("claimed", 0)), int(parse.get("cohort_size", 0)))
-        if not pages:
+        fetch = result.get("fetch") or {}
+        parse = result.get("parse") or {}
+        fetched = int(fetch.get("fetched") or 0)
+        parsed = int(parse.get("parsed") or 0)
+        pages = min(fetched, parsed)
+        if pages <= 0:
             return
-        if int(fetch.get("wall_ms", 0)) <= 0 or int(parse.get("wall_ms", 0)) <= 0:
+        fetch_ms = int(fetch.get("wall_ms") or 0)
+        parse_ms = int(parse.get("wall_ms") or 0)
+        if fetch_ms <= 0 or parse_ms <= 0:
             raise ValueError("History timing needs measured fetch and parse durations")
         with self.control._transaction() as cursor:
             cursor.execute(
@@ -434,7 +439,7 @@ class HistoryCampaign:
                 (
                     run_id,
                     pages,
-                    int(fetch.get("wall_ms", 0)),
-                    int(parse.get("wall_ms", 0)),
+                    fetch_ms,
+                    parse_ms,
                 ),
             )
