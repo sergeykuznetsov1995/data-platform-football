@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import gzip
 import logging
+import math
 import time
 import uuid
 from datetime import date
@@ -201,12 +202,21 @@ class IcebergDailyStore:
     """Writer of the two daily tables (snapshot: replace; results: MERGE)."""
 
     def __init__(self, writer=None, database: str = DATABASE) -> None:
+        self._owns_writer = writer is None
         if writer is None:
             from scrapers.clubelo.trino_client import ClubEloIcebergWriter
 
             writer = ClubEloIcebergWriter()
         self.writer = writer
         self.database = database
+
+    def close(self) -> None:
+        if not self._owns_writer:
+            return
+        manager = getattr(self.writer, "_trino_manager", None)
+        closer = getattr(manager, "close", None)
+        if callable(closer):
+            closer()
 
     def ensure_tables(self) -> None:
         self.writer.create_table_if_not_exists(
@@ -344,6 +354,8 @@ class _Daily:
 
     def results(self, rating_date: date, retries: int, pause: float,
                 sleep: Callable[[float], None]) -> Tuple[Page, ResultsPage]:
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError("results_retries must be an integer >= 0")
         for attempt in range(retries + 1):
             if attempt:
                 sleep(pause)
@@ -405,6 +417,17 @@ def run_daily(
 ) -> Dict[str, Any]:
     """One daily snapshot; see the module docstring. Returns the run report."""
 
+    if isinstance(results_retries, bool) or not isinstance(results_retries, int) or results_retries < 0:
+        raise ValueError("results_retries must be an integer >= 0")
+    if (
+        isinstance(results_retry_pause, bool)
+        or not isinstance(results_retry_pause, (int, float))
+        or not math.isfinite(results_retry_pause)
+        or results_retry_pause < 0
+    ):
+        raise ValueError("results_retry_pause must be a finite number >= 0")
+    if isinstance(new_slugs_limit, bool) or not isinstance(new_slugs_limit, int) or new_slugs_limit < 0:
+        raise ValueError("new_slugs_limit must be an integer >= 0")
     get_source(source)
     started = clock()
     batch_id = batch_id or f"clubelo-daily-{history._utcnow():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:8]}"
@@ -534,7 +557,20 @@ def run_default() -> Dict[str, Any]:
 
     import requests
 
-    with requests.Session() as session, ClubEloTransport(session) as transport:
-        return run_daily(
-            transport, IcebergDailyStore(), history.IcebergHistoryStore()
-        )
+    store = IcebergDailyStore()
+    history_store = None
+    clean_exit = False
+    try:
+        history_store = history.IcebergHistoryStore()
+        with requests.Session() as session, ClubEloTransport(session) as transport:
+            result = run_daily(transport, store, history_store)
+        clean_exit = True
+        return result
+    finally:
+        history_closed_ok = False
+        try:
+            if history_store is not None:
+                history._close_store(history_store, active_exc=not clean_exit)
+            history_closed_ok = True
+        finally:
+            history._close_store(store, active_exc=(not clean_exit) or (not history_closed_ok))

@@ -28,9 +28,12 @@ Usage (from the host, Trino published on 127.0.0.1:8082):
 """
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import math
 import os
+import re
 import sys
 import warnings
 from pathlib import Path
@@ -55,6 +58,7 @@ LAST_DATE = '2026-08-31'
 EXPECTED_ROWS = 54010         # sum of the 88 CSVs, pinned by SHA256SUMS
 MIN_ROWS_PER_DATE = 500       # measured 583..630 clubs per date
 NULL_MARKERS = ('', 'None')  # the API wrote the literal "None" for unranked clubs
+_HEX64 = re.compile(r'\A[0-9a-fA-F]{64}\Z')
 
 SNAPSHOT_DDL = f'''CREATE TABLE IF NOT EXISTS {SNAPSHOT_TABLE} (
     "rank" bigint,
@@ -85,6 +89,25 @@ def _connect():
     from scrapers.clubelo.trino_auth import connect
 
     return connect()
+
+
+@contextlib.contextmanager
+def _cursor():
+    conn = _connect()
+    clean_exit = False
+    try:
+        yield conn.cursor()
+        clean_exit = True
+    finally:
+        closer = getattr(conn, 'close', None)
+        if callable(closer):
+            if clean_exit:
+                closer()
+            else:
+                try:
+                    closer()
+                except Exception:
+                    pass
 
 
 def _q(cur, sql):
@@ -118,15 +141,15 @@ def cmd_copy(args):
         for s in stmts:
             print(s + ';')
         return 0
-    cur = _connect().cursor()
-    for s in stmts:
-        _q(cur, s)
-        print(f'ok: {s}')
-    bad = 0
-    for t, src, cp in compare_copies(cur):
-        status = 'OK' if src == cp else 'MISMATCH'
-        bad += status != 'OK'
-        print(f'{status}: {t} source={src} copy={cp}')
+    with _cursor() as cur:
+        for s in stmts:
+            _q(cur, s)
+            print(f'ok: {s}')
+        bad = 0
+        for t, src, cp in compare_copies(cur):
+            status = 'OK' if src == cp else 'MISMATCH'
+            bad += status != 'OK'
+            print(f'{status}: {t} source={src} copy={cp}')
     if bad:
         print(f'ERROR: {bad} copy/source mismatch(es)', file=sys.stderr)
         return 1
@@ -146,12 +169,15 @@ def parse_csv_file(path, ingested_at):
         raise ValueError(f'{path.name}: unexpected header {list(df.columns)}')
     rows = []
     for r in df.itertuples(index=False):
+        elo = float(r.Elo)
+        if not math.isfinite(elo):
+            raise ValueError(f'{path.name}: non-finite Elo {r.Elo!r}')
         rows.append((
             _null_or(r.Rank, int),
             r.Club,
             r.Country,
             int(r.Level),
-            float(r.Elo),
+            elo,
             dt.date.fromisoformat(r.From),
             _null_or(r.To, dt.date.fromisoformat),  # 2026-12-31 is a site placeholder, kept as is
             rating_date,
@@ -178,9 +204,19 @@ def check_snapshot_files(files, directory):
     if not sums_path.is_file():
         return 'SHA256SUMS missing'
     expected = {}
-    for line in sums_path.read_text().splitlines():
-        digest, name = line.split(maxsplit=1)
-        expected[name.lstrip('*')] = digest
+    for raw_line in sums_path.read_text(encoding='utf-8').splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split(maxsplit=1)
+        if len(parts) != 2:
+            return f'SHA256SUMS malformed line: {raw_line[:80]!r}'
+        digest, raw_name = parts
+        name = raw_name.strip().lstrip('*')
+        if not _HEX64.fullmatch(digest) or not name or '/' in name or '\\' in name:
+            return f'SHA256SUMS invalid entry: {raw_line[:80]!r}'
+        if name in expected:
+            return f'SHA256SUMS duplicate file: {name}'
+        expected[name] = digest.lower()
     actual = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in files}
     if actual != expected:
         bad = sorted(set(actual) ^ set(expected)) + sorted(
@@ -205,8 +241,15 @@ def _lit(v):
     if isinstance(v, int):
         return str(v)
     if isinstance(v, float):
+        if not math.isfinite(v):
+            raise ValueError(f'non-finite float literal: {v!r}')
         return f'{v!r}E0' if 'e' not in repr(v) else repr(v)
     if isinstance(v, dt.datetime):
+        if v.tzinfo is not None:
+            try:
+                v = v.astimezone(dt.timezone.utc).replace(tzinfo=None)
+            except OverflowError as exc:
+                raise ValueError('timestamp out of UTC range') from exc
         return f"TIMESTAMP '{v.strftime('%Y-%m-%d %H:%M:%S.%f')}'"
     if isinstance(v, dt.date):
         return f"DATE '{v.isoformat()}'"
@@ -261,23 +304,24 @@ def cmd_load_csv(args):
         print(f'-- {len(stmts)} INSERT statements of <= {INSERT_CHUNK} rows; first row:')
         print(stmts[0].split('\n')[0] + '\n' + stmts[0].split('\n')[1].rstrip(',') + ' ...')
         return 0
-    return load_csv(_connect().cursor(), rows, len(files))
+    with _cursor() as cur:
+        return load_csv(cur, rows, len(files))
 
 
 def cmd_verify(args):
-    cur = _connect().cursor()
-    print('| table | source count | source max(_ingested_at) | copy count | copy max(_ingested_at) |')
-    print('|---|---|---|---|---|')
-    problems = []
-    for t, src, cp in compare_copies(cur):
-        print(f'| {t} | {src[0]} | {src[1]} | {cp[0]} | {cp[1]} |')
-        if src != cp:
-            problems.append(f'{t}: copy differs from source')
-    count, dates, dmin, dmax, clubs, min_per_date, avg_per_date = _q(cur, f'''
-        SELECT sum(n), count(*), min(rating_date), max(rating_date),
-               (SELECT count(DISTINCT club) FROM {SNAPSHOT_TABLE}),
-               min(n), round(avg(n), 1)
-        FROM (SELECT rating_date, count(*) AS n FROM {SNAPSHOT_TABLE} GROUP BY rating_date)''')[0]
+    with _cursor() as cur:
+        print('| table | source count | source max(_ingested_at) | copy count | copy max(_ingested_at) |')
+        print('|---|---|---|---|---|')
+        problems = []
+        for t, src, cp in compare_copies(cur):
+            print(f'| {t} | {src[0]} | {src[1]} | {cp[0]} | {cp[1]} |')
+            if src != cp:
+                problems.append(f'{t}: copy differs from source')
+        count, dates, dmin, dmax, clubs, min_per_date, avg_per_date = _q(cur, f'''
+            SELECT sum(n), count(*), min(rating_date), max(rating_date),
+                   (SELECT count(DISTINCT club) FROM {SNAPSHOT_TABLE}),
+                   min(n), round(avg(n), 1)
+            FROM (SELECT rating_date, count(*) AS n FROM {SNAPSHOT_TABLE} GROUP BY rating_date)''')[0]
     print(f'\n{SNAPSHOT_TABLE}: rows={count} dates={dates} ({dmin}..{dmax}) '
           f'distinct_clubs={clubs} min_rows_per_date={min_per_date} '
           f'avg_rows_per_date={avg_per_date}')

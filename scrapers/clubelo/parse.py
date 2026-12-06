@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 
 MATCH_TABLE_COLUMNS = 14
+_INT32_MIN, _INT32_MAX = -2_147_483_648, 2_147_483_647
+_INT64_MAX = 9_223_372_036_854_775_807
 # Positional parse: the 14 headers must be exactly these, in this order. The
 # first one is "<year> Date" (the year span changes), so only "Date" is fixed.
 MATCH_TABLE_HEADERS = (
@@ -43,8 +45,9 @@ _HEADER_LINE = re.compile(
     r"(?:,\s*Golo:\s*(-?\d+(?:\.\d+)?))?"
 )
 _VEGA_MARKER = "var vegaJson = "
-_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
-_VALUE_SIGMA = re.compile(r"^(-?\d+(?:\.\d+)?)(?:\s*±\s*(\d+(?:\.\d+)?))?$")
+_NUMBER = re.compile(r"\A-?\d+(?:\.\d+)?\Z")
+_INT_EXACT = re.compile(r"\A-?\d+\Z")
+_VALUE_SIGMA = re.compile(r"\A(-?\d+(?:\.\d+)?)(?:\s*±\s*(\d+(?:\.\d+)?))?\Z")
 _POINT_KEYS = ("Date", "Elo", "Golo", "segment_id")
 
 
@@ -71,6 +74,15 @@ def _iso_date(text: str, what: str) -> date:
 
 def _text(el) -> str:
     return " ".join(el.text_content().replace("−", "-").split())
+
+
+def _parse_html(html: str, what: str = "HTML"):
+    if not isinstance(html, str):
+        raise LayoutChanged(f"{what}: HTML must be str")
+    try:
+        return lxml_html.fromstring(html)
+    except (etree.ParserError, ValueError) as exc:
+        raise LayoutChanged(f"{what}: unreadable HTML: {exc}") from None
 
 
 def page_h1(html: str) -> Tuple[date, str]:
@@ -119,7 +131,7 @@ def parse_ranking_slugs(html: str) -> Tuple[date, List[str]]:
     rating_date, page = page_h1(html)
     if page != "Ranking":
         raise LayoutChanged(f"h1 points to {page!r}, expected 'Ranking'")
-    doc = lxml_html.fromstring(html)
+    doc = _parse_html(html, "/Ranking")
     sections = _country_sections(doc)
     if not sections:
         raise LayoutChanged("no country sections on /Ranking")
@@ -161,12 +173,19 @@ def _vega_points(html: str) -> List[Dict[str, Any]]:
         if not isinstance(row, dict) or any(k not in row for k in _POINT_KEYS):
             raise LayoutChanged(f"vega point {seq} lacks {_POINT_KEYS}: {row!r}")
         segment = row["segment_id"]
-        if not isinstance(segment, int) or isinstance(segment, bool):
-            raise LayoutChanged(f"vega point {seq}: segment_id is not an integer: {segment!r}")
+        if (
+            not isinstance(segment, int)
+            or isinstance(segment, bool)
+            or not (_INT32_MIN <= segment <= _INT32_MAX)
+        ):
+            raise LayoutChanged(f"vega point {seq}: segment_id is not an int32: {segment!r}")
+        raw_date = row["Date"]
+        if not isinstance(raw_date, str):
+            raise LayoutChanged(f"vega point {seq}: Date is not a string: {raw_date!r}")
         points.append(
             {
                 "point_seq": seq,
-                "point_date": _iso_date(str(row["Date"])[:10], "vega Date"),
+                "point_date": _iso_date(raw_date[:10], "vega Date"),
                 "elo": _finite(row["Elo"], f"vega point {seq} Elo"),
                 "golo": None if row["Golo"] is None else _finite(row["Golo"], f"vega point {seq} Golo"),
                 "segment_id": segment,
@@ -188,14 +207,21 @@ def _number(text: str, what: str) -> Optional[float]:
         return None
     if not _NUMBER.match(text):
         raise LayoutChanged(f"{what}: not a number: {text!r}")
-    return float(text)
+    value = float(text)
+    if not math.isfinite(value):
+        raise LayoutChanged(f"{what}: non-finite number: {text!r}")
+    return value
 
 
 def _integer(text: str, what: str) -> Optional[int]:
-    value = _number(text, what)
-    if value is not None and value != int(value):
+    if text == "":
+        return None
+    if not _INT_EXACT.match(text):
         raise LayoutChanged(f"{what}: not an integer: {text!r}")
-    return None if value is None else int(value)
+    value = int(text)
+    if not (_INT32_MIN <= value <= _INT32_MAX):
+        raise LayoutChanged(f"{what}: integer out of int32 range: {text!r}")
+    return value
 
 
 def _value_sigma(text: str, what: str) -> Tuple[Optional[float], Optional[float]]:
@@ -206,8 +232,12 @@ def _value_sigma(text: str, what: str) -> Tuple[Optional[float], Optional[float]
     match = _VALUE_SIGMA.match(text)
     if not match:
         raise LayoutChanged(f"{what}: not 'value ±sigma': {text!r}")
-    sigma = match.group(2)
-    return float(match.group(1)), (None if sigma is None else float(sigma))
+    val = float(match.group(1))
+    sigma_raw = match.group(2)
+    sigma = None if sigma_raw is None else float(sigma_raw)
+    if not math.isfinite(val) or (sigma is not None and not math.isfinite(sigma)):
+        raise LayoutChanged(f"{what}: non-finite 'value ±sigma': {text!r}")
+    return val, sigma
 
 
 def _first(values: List[str]) -> Optional[str]:
@@ -400,7 +430,7 @@ def parse_club_page(html: str, slug: str) -> ClubPage:
     any other mismatch fails closed.
     """
 
-    doc = lxml_html.fromstring(html)
+    doc = _parse_html(html, f"/{slug}")
     h1s = doc.xpath("//h1")
     # Exactly one h1; the variant (linked/dateless) is decided by the DOM of
     # that h1 alone. A regex over the raw document would let a decoy string in
@@ -437,12 +467,12 @@ def parse_club_page(html: str, slug: str) -> ClubPage:
         captured_rating_date=captured,
         club_name=_text(h1s[0]),
         header={
-            "elo": int(elo),
-            "elo_best": None if best is None else int(best),
+            "elo": _integer(elo, "header Elo"),
+            "elo_best": None if best is None else _integer(best, "header Best Elo"),
             "elo_best_reached_on": (
                 None if reached is None else _iso_date(reached, "Best reached on")
             ),
-            "golo": None if golo is None else float(golo),
+            "golo": None if golo is None else _number(golo, "header Golo"),
         },
         points=_vega_points(html),
         matches=_match_rows(doc),
@@ -471,15 +501,15 @@ _ELO_DATA_MARKER = "eloData = ["
 # Since 2026-10-02 the flag image can carry these rendering hints; they do
 # not change country/club identity. Keep the remaining cell contract strict.
 _ELO_CELL = re.compile(
-    r'^<td class="l">(?:<a href="/(?P<cc>[^"]*)"><img(?: loading="lazy")?(?: decoding="async")?'
+    r'\A<td class="l">(?:<a href="/(?P<cc>[^"]*)"><img(?: loading="lazy")?(?: decoding="async")?'
     r' src="[^"]*" alt="(?P<alt>[^"]*)"  '
     r'style="width:20px; opacity:0\.8;"></a>)? (?:<small> (?P<rank>\d+) </small>)?'
-    r'<a href="/(?P<slug>[^"/]+)">(?P<n1>[^<]*)<span class="min481">(?P<n2>[^<]*)</span></a></td>$'
+    r'<a href="/(?P<slug>[^"/]+)">(?P<n1>[^<]*)<span class="min481">(?P<n2>[^<]*)</span></a></td>\Z'
 )
-_ELO_INT = re.compile(r"^-?\d+$")
-_ELO_DECIMAL = re.compile(r"^-?\d+\.\d+$")
-_ELO_DELTA = re.compile(r"^[-+]?\d+\.\d+$")  # "-0.00" and "+0.00" both occur (25.09)
-_TABLE_ELO = re.compile(r"^(-?\d+)(p?)$")  # "2046", provisional "1255p" / "-29p"
+_ELO_INT = re.compile(r"\A-?\d+\Z")
+_ELO_DECIMAL = re.compile(r"\A-?\d+\.\d+\Z")
+_ELO_DELTA = re.compile(r"\A[-+]?\d+\.\d+\Z")  # "-0.00" and "+0.00" both occur (25.09)
+_TABLE_ELO = re.compile(r"\A(-?\d+)(p?)\Z")  # "2046", provisional "1255p" / "-29p"
 _LEVEL_GROUP = re.compile(r"^Level (\d+) \((\d+) teams\)")
 
 
@@ -551,10 +581,10 @@ def _elo_data(html: str) -> List[Dict[str, Any]]:
                 "slug": cell["slug"],
                 "name": cell["n1"] + cell["n2"],
                 "country": cell["alt"] or None,
-                "rank": int(cell["rank"]) if cell["rank"] else None,
-                "elo": int(row[1]),
+                "rank": _integer(cell["rank"], f"C3 eloData row {seq} rank") if cell["rank"] else None,
+                "elo": _integer(row[1], f"C3 eloData row {seq} Elo"),
                 "elo_delta_1d_raw": row[2],
-                "golo": float(row[3]),
+                "golo": _number(row[3], f"C3 eloData row {seq} Golo"),
             }
         )
     return rows
@@ -584,6 +614,10 @@ def _vega_ranking(html: str) -> List[Dict[str, Any]]:
     for seq, row in enumerate(filled[0]):
         if not isinstance(row, dict) or any(k not in row for k in ("Name", "FedURL", "Elo")):
             raise LayoutChanged(f"C3 vega row {seq} lacks Name/FedURL/Elo: {row!r:.200}")
+        if not isinstance(row["Name"], str) or (
+            row["FedURL"] is not None and not isinstance(row["FedURL"], str)
+        ):
+            raise LayoutChanged(f"C3 vega row {seq} Name/FedURL invalid: {row!r:.200}")
         out.append({"name": row["Name"], "country": row["FedURL"],
                     "elo": _finite(row["Elo"], f"vega row {seq} Elo")})
     return out
@@ -610,7 +644,7 @@ def _country_tables(doc) -> List[Dict[str, Any]]:
                     # only "Level N (k teams)" and "Lower" exist: a renamed
                     # header would leave every level NULL (Sol r1 #3)
                     raise LayoutChanged(f"C3 country table {section_name!r}: group header {group!r}")
-                level = int(match.group(1)) if match else None
+                level = _integer(match.group(1), f"C3 country table {section_name!r} level") if match else None
                 continue
             tds = tr.xpath("./td")
             if not tds:
@@ -634,7 +668,7 @@ def _country_tables(doc) -> List[Dict[str, Any]]:
                     "country": _first(club.xpath(".//img/@alt")),
                     "rank": _integer(rank.strip(), "country table rank") if rank else None,
                     "elo_raw": elo_raw,
-                    "elo": int(elo_match.group(1)),
+                    "elo": _integer(elo_match.group(1), f"C3 country table {section_name!r} Elo"),
                     "is_provisional": bool(elo_match.group(2)),
                 }
             )
@@ -665,7 +699,7 @@ def parse_ranking(html: str) -> RankingPage:
     created = page_created_at(html)
     elo_rows = _elo_data(html)
     vega = _vega_ranking(html)
-    table_rows = _country_tables(lxml_html.fromstring(html))
+    table_rows = _country_tables(_parse_html(html, "/Ranking"))
 
     precise: Dict[Tuple[Optional[str], str], List[float]] = {}
     for row in vega:
@@ -820,7 +854,7 @@ def parse_results(html: str) -> ResultsPage:
     if page != "Results":
         raise LayoutChanged(f"C1 h1 points to {page!r}, expected 'Results'")
     created = page_created_at(html)
-    doc = lxml_html.fromstring(html)
+    doc = _parse_html(html, "/Results")
     tables = [t for t in doc.xpath("//table") if "Post-Game" in _text(t) and "Home" in _text(t)]
     if len(tables) != 1:
         raise LayoutChanged(f"C1 expected one results table, got {len(tables)}")
@@ -903,14 +937,14 @@ FIXTURES_HEADERS = (
 )
 FIXTURE_HOME_CELLS, FIXTURE_AWAY_CELLS = 11, 9
 FIXTURE_PCT_SUM = (99.0, 101.0)  # 1 + X + 2 of one match, rounding of three values
-_UTC_KICKOFF = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})Z$")
+_UTC_KICKOFF = re.compile(r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})Z\Z")
 # 02.11: a game already played when the page was built shows its status and
 # score ("FT<br/>3-1") in the date cell instead of the kick-off.
-_GAME_STATUS = re.compile(r"^(?:[A-Za-z]{1,4}|\d{1,3}(?:\+\d{1,2})?') ?\d{1,3}-\d{1,3}$")
+_GAME_STATUS = re.compile(r"\A(?:[A-Za-z]{1,4}|\d{1,3}(?:\+\d{1,2})?') ?\d{1,3}-\d{1,3}\Z")
 # Stake cells show a bound outside the display precision — "<0.1" below it
 # and ">99.9" above it (04/08/10.11: |loss/chance; #2279) — and an impossible
 # outcome as "0%" (narrow layout "⨉"): kept as text without "%".
-_STAKE_PCT = re.compile(r"^([<>]?\d+(?:\.\d+)?)%?$")
+_STAKE_PCT = re.compile(r"\A([<>]?\d+(?:\.\d+)?)%?\Z")
 
 
 @dataclass
@@ -933,10 +967,11 @@ def _wide_text(el) -> str:
         if node.text:
             parts.append(node.text)
         for child in node:
-            if (child.get("class") or "").startswith("max"):
-                parts.append(" ")
-            else:
-                walk(child)
+            if isinstance(child.tag, str):
+                if (child.get("class") or "").startswith("max"):
+                    parts.append(" ")
+                else:
+                    walk(child)
             if child.tail:
                 parts.append(child.tail)
 
@@ -1005,7 +1040,7 @@ def parse_fixtures(html: str) -> FixturesPage:
     if page != "Fixtures":
         raise LayoutChanged(f"F1 h1 points to {page!r}, expected 'Fixtures'")
     created = page_created_at(html)
-    doc = lxml_html.fromstring(html)
+    doc = _parse_html(html, "/Fixtures")
     blatt = doc.xpath('//div[@class="blatt"]')
     if len(blatt) != 1:
         raise LayoutChanged(f"F1 expected one main block, got {len(blatt)}")
@@ -1045,8 +1080,11 @@ def parse_fixtures(html: str) -> FixturesPage:
             raise LayoutChanged(f"F2 fixtures game {game}: away row has {len(away)} cells")
         if competition is None:
             raise LayoutChanged(f"F2 fixtures game {game} before any section row")
-        if not game.isdigit() or game in seen:
+        if not (game.isascii() and game.isdigit()) or game in seen:
             raise LayoutChanged(f"F3 fixtures game id {game!r} invalid or repeated")
+        game_id = int(game)
+        if game_id > _INT64_MAX:
+            raise LayoutChanged(f"F3 fixtures game id {game!r} exceeds int64")
         seen.add(game)
         kickoffs = set(cells[0].xpath(".//@data-utc-time"))
         kickoff = _UTC_KICKOFF.match(next(iter(kickoffs))) if len(kickoffs) == 1 else None
@@ -1062,7 +1100,7 @@ def parse_fixtures(html: str) -> FixturesPage:
         if None in shares or not FIXTURE_PCT_SUM[0] <= sum(shares) <= FIXTURE_PCT_SUM[1]:
             raise LayoutChanged(f"F3 fixtures game {game}: 1/X/2 {shares} do not sum to 100")
         row = {
-            "game_id": int(game),
+            "game_id": game_id,
             "kickoff_utc": (datetime.strptime(kickoff.group(1), "%Y-%m-%dT%H:%M")
                             if kickoff else None),
             "competition": competition,

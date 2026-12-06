@@ -29,6 +29,7 @@ non-zero exit so the Airflow task goes red (R-01).
 from __future__ import annotations
 
 import gzip
+import html
 import logging
 import math
 import pathlib
@@ -166,12 +167,21 @@ class IcebergHistoryStore:
     """Append-only writer of the four history tables (arrow → PyIceberg)."""
 
     def __init__(self, writer=None, database: str = DATABASE) -> None:
+        self._owns_writer = writer is None
         if writer is None:
             from scrapers.clubelo.trino_client import ClubEloIcebergWriter
 
             writer = ClubEloIcebergWriter()
         self.writer = writer
         self.database = database
+
+    def close(self) -> None:
+        if not self._owns_writer:
+            return
+        manager = getattr(self.writer, "_trino_manager", None)
+        closer = getattr(manager, "close", None)
+        if callable(closer):
+            closer()
 
     def ensure_tables(self) -> None:
         for table in WRITE_ORDER:
@@ -202,7 +212,9 @@ class IcebergHistoryStore:
 
         frame = self._read(MANIFEST_TABLE, ["slug"])
         # An empty table comes back as a DataFrame without columns (Sol r1 #2).
-        return set(frame["slug"]) if len(frame) else set()
+        if not len(frame):
+            return set()
+        return {slug for slug in frame["slug"] if isinstance(slug, str) and slug}
 
     def closed_slugs(self) -> Set[str]:
         frame = self._read(MANIFEST_TABLE, ["slug", "status", "fetched_at", "_ingested_at"])
@@ -220,16 +232,46 @@ class IcebergHistoryStore:
         )
 
 
+def _manifest_ts_key(value: Any) -> tuple[int, datetime]:
+    if value is None:
+        return (0, datetime.min)
+    try:
+        if bool(value != value):
+            return (0, datetime.min)
+    except Exception:
+        return (0, datetime.min)
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return (0, datetime.min)
+    if isinstance(value, datetime):
+        try:
+            if value.tzinfo is not None:
+                value = value.astimezone(timezone.utc).replace(tzinfo=None)
+            plain = datetime(
+                value.year, value.month, value.day,
+                value.hour, value.minute, value.second, value.microsecond,
+            )
+        except (ValueError, OverflowError):
+            return (0, datetime.min)
+        return (1, plain)
+    return (0, datetime.min)
+
+
 def closed_from_manifest(rows: Iterable[Dict[str, Any]]) -> Set[str]:
     """Slugs whose latest manifest row is ``done`` or ``no_page``."""
 
-    latest: Dict[str, Dict[str, Any]] = {}
+    latest: Dict[str, tuple[tuple[tuple[int, datetime], tuple[int, datetime]], Any]] = {}
     for row in rows:
-        key = (row["_ingested_at"], row["fetched_at"])
-        seen = latest.get(row["slug"])
-        if seen is None or key >= (seen["_ingested_at"], seen["fetched_at"]):
-            latest[row["slug"]] = row
-    return {slug for slug, row in latest.items() if row["status"] in CLOSED_STATUSES}
+        slug = row.get("slug")
+        if not isinstance(slug, str) or not slug:
+            continue
+        key = (_manifest_ts_key(row.get("_ingested_at")), _manifest_ts_key(row.get("fetched_at")))
+        seen = latest.get(slug)
+        if seen is None or key >= seen[0]:
+            latest[slug] = (key, row.get("status"))
+    return {slug for slug, (_, status) in latest.items() if status in CLOSED_STATUSES}
 
 
 def notify(message: str) -> None:
@@ -241,7 +283,7 @@ def notify(message: str) -> None:
 
     from utils.alerts import send_telegram_message
 
-    send_telegram_message(message, level="error")
+    send_telegram_message(html.escape(message), level="error")
 
 
 def _utcnow() -> datetime:
@@ -413,7 +455,7 @@ def run_history(
 ) -> Dict[str, Any]:
     """Collect the history of every pending club; see the module docstring."""
 
-    if batch_size < 1:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be >= 1")
     get_source(source)
     started = clock()
@@ -439,7 +481,19 @@ def run_history(
             try:
                 for slug in pending[start:start + batch_size]:
                     run.club(slug)
-            finally:
+            except Exception:
+                try:
+                    run.flush()
+                except Exception as flush_exc:
+                    if not result["error"]:
+                        result["error"] = f"{type(flush_exc).__name__}: {flush_exc}"
+                    logger.error(
+                        "ClubElo history flush failed while handling error: %s",
+                        flush_exc,
+                        exc_info=True,
+                    )
+                raise
+            else:
                 run.flush()
             result["batches"] += 1
             logger.info("ClubElo history batch %d committed: %s", result["batches"],
@@ -480,13 +534,27 @@ def collect_new_slugs(
     skipped by that full run.
     """
 
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit must be an integer >= 0")
     known = run.store.known_slugs()
     new = [slug for slug in linked_slugs if slug not in known]
     picked = new[:limit]
     try:
         for slug in picked:
             run.club(slug)
-    finally:
+    except Exception:
+        try:
+            run.flush()
+        except Exception as flush_exc:
+            if not run.result["error"]:
+                run.result["error"] = f"{type(flush_exc).__name__}: {flush_exc}"
+            logger.error(
+                "ClubElo new-slugs flush failed while handling error: %s",
+                flush_exc,
+                exc_info=True,
+            )
+        raise
+    else:
         run.flush()
     return {
         "history_new_candidates": len(new),
@@ -511,13 +579,40 @@ def exit_code(result: Dict[str, Any]) -> int:
     return 1 if incomplete else 0
 
 
+def _close_store(store: Any, *, active_exc: bool) -> None:
+    closer = getattr(store, "close", None)
+    if not callable(closer):
+        return
+    if not active_exc:
+        closer()
+        return
+    try:
+        closer()
+    except Exception:
+        logger.warning("Failed to close ClubElo store during exception unwind", exc_info=True)
+
+
 def run_default(*, batch_size: int = DEFAULT_BATCH_SIZE, min_interval: float = 1.0) -> Dict[str, Any]:
     """Production wiring: a requests session and the Iceberg store."""
 
-    if not math.isfinite(min_interval) or min_interval < 1:
+    if (
+        isinstance(min_interval, bool)
+        or not isinstance(min_interval, (int, float))
+        or not math.isfinite(min_interval)
+        or min_interval < 1
+    ):
         raise ValueError("history min_interval must be finite and >= 1 second")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
 
     import requests
 
-    with requests.Session() as session, ClubEloTransport(session, min_interval=min_interval) as transport:
-        return run_history(transport, IcebergHistoryStore(), batch_size=batch_size)
+    store = IcebergHistoryStore()
+    clean_exit = False
+    try:
+        with requests.Session() as session, ClubEloTransport(session, min_interval=min_interval) as transport:
+            result = run_history(transport, store, batch_size=batch_size)
+        clean_exit = True
+        return result
+    finally:
+        _close_store(store, active_exc=not clean_exit)

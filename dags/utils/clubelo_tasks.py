@@ -26,7 +26,7 @@ def gate_history(**context) -> bool:
     without conf, so the default ``False`` keeps the branch off (R-02, R-61).
     """
     params = context.get('params') or {}
-    return bool(params.get('run_history'))
+    return params.get('run_history') is True
 
 
 def gate_daily(**context) -> bool:
@@ -36,7 +36,7 @@ def gate_daily(**context) -> bool:
     other run (scheduled, ``dag_master_pipeline`` trigger) keeps it.
     """
     params = context.get('params') or {}
-    return not params.get('run_history')
+    return params.get('run_history') is not True
 
 
 def gate_watch(**context) -> bool:
@@ -46,7 +46,7 @@ def gate_watch(**context) -> bool:
     select the wrong run. master_pipeline triggers without run_watch stay off.
     """
     params = context.get('params') or {}
-    if params.get('run_history'):
+    if params.get('run_history') is True:
         return False
     run_type = getattr(context.get('dag_run'), 'run_type', None)
     run_type = getattr(run_type, 'value', run_type)
@@ -103,12 +103,17 @@ def validate_data(results_path: str, **context) -> Dict[str, Any]:
     logger = logging.getLogger(__name__)
 
     try:
-        with open(results_path, 'r') as f:
+        with open(results_path, 'r', encoding='utf-8') as f:
             result = json.load(f)
     except FileNotFoundError:
         raise AirflowException(f"Results file not found: {results_path}")
-    except json.JSONDecodeError as e:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
         raise AirflowException(f"Invalid JSON in {results_path}: {e}")
+
+    if not isinstance(result, dict):
+        raise AirflowException(
+            f"Expected JSON object in {results_path}, got {type(result).__name__}"
+        )
 
     problems = []
     for key in ('check', 'error', 'blocked'):
@@ -116,32 +121,48 @@ def validate_data(results_path: str, **context) -> Dict[str, Any]:
             problems.append(f"{key}: {result[key]}")
     if not result.get('written'):
         problems.append("snapshot not written")
-    try:
-        date.fromisoformat(str(result.get('rating_date')))
-    except ValueError:
-        problems.append(f"rating_date is not a date: {result.get('rating_date')!r}")
-    try:
-        fetched_at = datetime.fromisoformat(str(result.get('fetched_at')))
-    except ValueError:
+    raw_rating_date = result.get('rating_date')
+    if not isinstance(raw_rating_date, str):
+        problems.append(f"rating_date is not a date: {raw_rating_date!r}")
+    else:
+        try:
+            date.fromisoformat(raw_rating_date)
+        except ValueError:
+            problems.append(f"rating_date is not a date: {raw_rating_date!r}")
+    raw_fetched_at = result.get('fetched_at')
+    if not isinstance(raw_fetched_at, str):
         fetched_at = None
-        problems.append(f"fetched_at is not a timestamp: {result.get('fetched_at')!r}")
+        problems.append(f"fetched_at is not a timestamp: {raw_fetched_at!r}")
+    else:
+        try:
+            fetched_at = datetime.fromisoformat(raw_fetched_at)
+            if fetched_at.tzinfo is not None:
+                fetched_at = fetched_at.astimezone(timezone.utc).replace(tzinfo=None)
+        except (ValueError, OverflowError):
+            fetched_at = None
+            problems.append(f"fetched_at is not a timestamp: {raw_fetched_at!r}")
     dag_run = context.get('dag_run')
     started = getattr(dag_run, 'start_date', None)
     if fetched_at is not None:
-        if started is None:
+        if not isinstance(started, datetime):
             problems.append("DAG run start is unknown: cannot prove the file is fresh")
         else:
-            if started.tzinfo is not None:
-                started = started.astimezone(timezone.utc).replace(tzinfo=None)
-            if fetched_at < started:
-                problems.append(
-                    f"stale result: fetched_at {fetched_at.isoformat()} is before "
-                    f"this DAG run start {started.isoformat()}"
-                )
-    rows = result.get('rows') or 0
-    if rows < MIN_COMPLETENESS * EXPECTED_CLUBS:
+            try:
+                if started.tzinfo is not None:
+                    started = started.astimezone(timezone.utc).replace(tzinfo=None)
+            except OverflowError:
+                problems.append("DAG run start is invalid: out-of-range timezone offset")
+            else:
+                if fetched_at < started:
+                    problems.append(
+                        f"stale result: fetched_at {fetched_at.isoformat()} is before "
+                        f"this DAG run start {started.isoformat()}"
+                    )
+    raw_rows = result.get('rows')
+    rows = raw_rows if raw_rows is not None else 0
+    if type(rows) is not int or rows < MIN_COMPLETENESS * EXPECTED_CLUBS:
         problems.append(
-            f"rows {rows} < {MIN_COMPLETENESS:.0%} of {EXPECTED_CLUBS} clubs"
+            f"rows {rows!r} < {MIN_COMPLETENESS:.0%} of {EXPECTED_CLUBS} clubs"
         )
 
     summary = {k: result.get(k) for k in (

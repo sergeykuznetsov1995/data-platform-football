@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import csv
 import gzip
+import io
 import re
 import subprocess
 import sys
@@ -28,6 +29,7 @@ RAW_PAGE_TABLE = "iceberg.bronze.clubelo_raw_page"
 KNOWN_STATUSES = frozenset({"done", "no_page", "failed"})
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 BUCKETS = ("done", "no_page", "failed", "pending", "unknown")
+MAX_RANKING_HTML_BYTES = 32 * 1024 * 1024
 LATEST_MANIFEST_SQL = (
     "SELECT slug, status FROM (SELECT slug, status, row_number() OVER "
     "(PARTITION BY slug ORDER BY _ingested_at DESC, fetched_at DESC) AS rn "
@@ -79,7 +81,11 @@ def read_report(trino, *, today: date) -> dict:
         anchor = anchor_rows[0][0] if anchor_rows else None
         if anchor is None:
             return _unavailable("манифест истории пуст")
-        anchor_date = anchor if isinstance(anchor, date) else date.fromisoformat(anchor)
+        anchor_date = (
+            anchor
+            if isinstance(anchor, date) and not isinstance(anchor, datetime)
+            else date.fromisoformat(anchor)
+        )
 
         try:
             page_rows = trino.execute_query(
@@ -94,8 +100,14 @@ def read_report(trino, *, today: date) -> dict:
             # a real sha256 hex fails closed instead of showing "sha x" (Astra r1).
             if not isinstance(sha256, str) or not _SHA256_HEX.fullmatch(sha256):
                 raise ValueError("queue page digest")
+            if not isinstance(body, str):
+                raise ValueError("queue page body")
             compressed = base64.b64decode(body, validate=True)
-            page_date, slugs = parse_ranking_slugs(gzip.decompress(compressed).decode("utf-8"))
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
+                raw_html = gz.read(MAX_RANKING_HTML_BYTES + 1)
+            if len(raw_html) > MAX_RANKING_HTML_BYTES:
+                raise ValueError("queue page exceeds size limit")
+            page_date, slugs = parse_ranking_slugs(raw_html.decode("utf-8"))
         except Exception as exc:
             return _unavailable(f"очередь не читается: {type(exc).__name__}")
         if page_date != anchor_date:
@@ -141,10 +153,6 @@ class CliTrino:
 
     def __init__(self, trino_sh: str) -> None:
         self._trino_sh = trino_sh
-        # The base64 queue page is ~140 k chars on one CSV field; the csv module
-        # would cap it at 131072 and fail (Astra r3). sys.maxsize is fine here:
-        # fields come from the read-only Trino CLI, never from untrusted input.
-        csv.field_size_limit(sys.maxsize)
 
     def execute_query(self, sql: str) -> List[Tuple[Optional[str], ...]]:
         result = subprocess.run(
@@ -153,13 +161,21 @@ class CliTrino:
         )
         if result.returncode != 0:
             raise RuntimeError("trino")
-        rows: List[Tuple[Optional[str], ...]] = []
-        for line in result.stdout.splitlines():
-            if not line.strip():
-                continue
-            cells = next(csv.reader([line]))
-            rows.append(tuple(cell if cell != "" else None for cell in cells))
-        return rows
+        # The base64 queue page is ~140 k chars on one CSV field; the csv module
+        # would cap it at 131072 and fail (Astra r3). Scope and restore the
+        # limit around parsing so constructing CliTrino has no global side effect.
+        previous_limit = csv.field_size_limit()
+        try:
+            csv.field_size_limit(max(previous_limit, min(sys.maxsize, 2_147_483_647)))
+            rows: List[Tuple[Optional[str], ...]] = []
+            for line in result.stdout.splitlines():
+                if not line.strip():
+                    continue
+                cells = next(csv.reader([line]))
+                rows.append(tuple(cell if cell != "" else None for cell in cells))
+            return rows
+        finally:
+            csv.field_size_limit(previous_limit)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
