@@ -1203,17 +1203,30 @@ class TestPlayerRotationGate:
         plan = _bash_task("prepare_sofascore_player_plan")
         # The plan is fed the SAME boundary the gate resolves
         # (`_resolve_player_run_boundary`): the master data_interval_end from
-        # dag_run.conf, falling back to this run's own interval end — not an
-        # independent template that only coincides within one ISO week.
+        # dag_run.conf, falling back to this run's own interval end — passed via
+        # env rather than shell interpolation so untrusted conf/run_id values
+        # cannot execute bash metacharacters.
         assert (
-            "--players-rotation-date "
-            "\"{{ dag_run.conf.get('master_data_interval_end') "
-            "or (data_interval_end | ds) }}\""
-        ) in plan.bash_command
-        assert "master_data_interval_end" in plan.bash_command
+            '--players-rotation-date "$SOFASCORE_PLAYERS_ROTATION_DATE"'
+            in plan.bash_command
+        )
+        assert plan.env["SOFASCORE_PLAYERS_ROTATION_DATE"] == (
+            "{{ dag_run.conf.get('master_data_interval_end') "
+            "or (data_interval_end | ds) }}"
+        )
+        assert "master_data_interval_end" not in plan.bash_command
         assert "{% if params.run_players %}--players-force{% endif %}" in (
             plan.bash_command
         )
+        for task_id in (
+            "prepare_sofascore_season_plan",
+            "prepare_sofascore_target_plan",
+            "prepare_sofascore_player_plan",
+        ):
+            task = _bash_task(task_id)
+            assert '--run-id "$SOFASCORE_DAG_RUN_ID"' in task.bash_command
+            assert task.env["SOFASCORE_DAG_RUN_ID"] == "{{ run_id }}"
+            assert "{{ run_id }}" not in task.bash_command
         # Matches and league tables are not rotated.
         for task_id in ("prepare_sofascore_season_plan", "prepare_sofascore_target_plan"):
             assert "--players-rotation-date" not in _bash_task(task_id).bash_command

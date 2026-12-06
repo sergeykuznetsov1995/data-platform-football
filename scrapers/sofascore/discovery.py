@@ -611,18 +611,26 @@ class LeaseProxySofaScoreClient:
                 run_id=self.run_id,
                 task_id=self.task_id,
             )
-            proxy_url = self._provider.authenticated_proxy_url(lease)
         except Exception as exc:
             raise DiscoveryError(
                 f"SofaScore discovery lease unavailable: {exc}"
             ) from exc
-        factory = self._session_factory or (
-            lambda url: _LeaseTlsSession(url, self.timeout)
-        )
         self._lease = lease
-        self._session = factory(proxy_url)
         self._lease_response_bytes = 0
         self._lease_count += 1
+        try:
+            proxy_url = self._provider.authenticated_proxy_url(lease)
+            factory = self._session_factory or (
+                lambda url: _LeaseTlsSession(url, self.timeout)
+            )
+            self._session = factory(proxy_url)
+        except BaseException as exc:
+            self._release(raise_on_error=False)
+            if isinstance(exc, Exception):
+                raise DiscoveryError(
+                    f"SofaScore discovery lease unavailable: {exc}"
+                ) from exc
+            raise
         return self._session
 
     def _release(self, *, raise_on_error: bool) -> None:
@@ -744,7 +752,12 @@ class LeaseProxySofaScoreClient:
         ) from last_error
 
     def close(self) -> None:
-        self._release(raise_on_error=False)
+        try:
+            self._release(raise_on_error=False)
+        finally:
+            close_session = getattr(self._provider, "close_session", None)
+            if callable(close_session):
+                close_session()
 
     def __enter__(self) -> "LeaseProxySofaScoreClient":
         return self
@@ -1069,10 +1082,12 @@ class LeaseBrowserSofaScoreClient:
             payload = record.get("json")
             if status == 200:
                 if record.get("challenge"):
-                    raise DiscoveryHTTPError(
+                    challenge_error = DiscoveryHTTPError(
                         f"metered browser challenge for {clean_path}",
                         status_code=403,
                     )
+                    self._release(raise_on_error=True, request_error=challenge_error)
+                    raise challenge_error
                 if not isinstance(payload, Mapping):
                     raise DiscoverySchemaError(
                         f"JSON root from {clean_path} must be an object"
@@ -1089,6 +1104,7 @@ class LeaseBrowserSofaScoreClient:
                 status_code=status,
             )
             if status == 403:
+                self._release(raise_on_error=True, request_error=error)
                 raise error
             if status == 429 or 500 <= status <= 599:
                 last_error = error
@@ -1105,7 +1121,12 @@ class LeaseBrowserSofaScoreClient:
         ) from last_error
 
     def close(self) -> None:
-        self._release(raise_on_error=True)
+        try:
+            self._release(raise_on_error=True)
+        finally:
+            close_session = getattr(self._provider, "close_session", None)
+            if callable(close_session):
+                close_session()
 
     def __enter__(self) -> "LeaseBrowserSofaScoreClient":
         return self

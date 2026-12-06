@@ -123,23 +123,27 @@ class Queries:
                 return super().request(method, url, **kwargs)
 
         self.session = DeadlineSession()
-        password = os.environ.get("TRINO_PASSWORD")
-        options = dict(
-            host=os.environ.get("TRINO_HOST", "trino"),
-            port=int(os.environ.get("TRINO_PORT", "8443" if password else "8080")),
-            user=os.environ.get("TRINO_USER", "airflow"), catalog="iceberg",
-            source="sofascore:maintenance", max_attempts=1, encoding=None,
-            http_session=self.session, request_timeout=HTTP_SECONDS,
-            session_properties={"query_max_run_time": f"{QUERY_SECONDS}s",
-                                "query_max_execution_time": f"{QUERY_SECONDS}s"},
-        )
-        if password:
-            # With a custom http_session the client ignores verify=; the
-            # session's own setting decides (self-signed Trino certificate).
-            self.session.verify = False
-            options.update(http_scheme="https", verify=False,
-                           auth=trino.auth.BasicAuthentication(options["user"], password))
-        self.connection = trino.dbapi.connect(**options)
+        try:
+            password = os.environ.get("TRINO_PASSWORD")
+            options = dict(
+                host=os.environ.get("TRINO_HOST", "trino"),
+                port=int(os.environ.get("TRINO_PORT", "8443" if password else "8080")),
+                user=os.environ.get("TRINO_USER", "airflow"), catalog="iceberg",
+                source="sofascore:maintenance", max_attempts=1, encoding=None,
+                http_session=self.session, request_timeout=HTTP_SECONDS,
+                session_properties={"query_max_run_time": f"{QUERY_SECONDS}s",
+                                    "query_max_execution_time": f"{QUERY_SECONDS}s"},
+            )
+            if password:
+                # With a custom http_session the client ignores verify=; the
+                # session's own setting decides (self-signed Trino certificate).
+                self.session.verify = False
+                options.update(http_scheme="https", verify=False,
+                               auth=trino.auth.BasicAuthentication(options["user"], password))
+            self.connection = trino.dbapi.connect(**options)
+        except BaseException:
+            self.session.close()
+            raise
         self.queries = []
         self.deadline = float("inf")
 
@@ -178,8 +182,10 @@ class Queries:
                 cursor.close()
 
     def close(self):
-        self.connection.close()
-        self.session.close()
+        try:
+            self.connection.close()
+        finally:
+            self.session.close()
 
 
 def probe_refresh():

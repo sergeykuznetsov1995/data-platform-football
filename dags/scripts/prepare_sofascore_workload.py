@@ -272,6 +272,7 @@ def _query_partition_ids(
     source_season_id: int | None = None,
 ) -> set[str]:
     connection = _trino_connect()
+    cursor = None
     try:
         cursor = connection.cursor()
         sql = (
@@ -291,6 +292,12 @@ def _query_partition_ids(
             return set()
         raise RuntimeError(f"workload probe failed on bronze.{table}: {exc}") from exc
     finally:
+        close_cursor = getattr(cursor, "close", None)
+        if callable(close_cursor):
+            try:
+                close_cursor()
+            except Exception:
+                pass
         connection.close()
 
 
@@ -318,6 +325,7 @@ def _finished_match_deadlines(
     """
 
     connection = _trino_connect()
+    cursor = None
     try:
         cursor = connection.cursor()
         cursor.execute(
@@ -345,6 +353,12 @@ def _finished_match_deadlines(
             f"workload probe failed on bronze.sofascore_schedule: {exc}"
         ) from exc
     finally:
+        close_cursor = getattr(cursor, "close", None)
+        if callable(close_cursor):
+            try:
+                close_cursor()
+            except Exception:
+                pass
         connection.close()
 
 

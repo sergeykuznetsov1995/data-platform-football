@@ -906,3 +906,38 @@ def test_the_players_lane_is_a_signed_production_lane_and_strangers_are_not():
             attempt_id="attempt-1",
         )
     assert stranger.calls == []
+
+
+def test_lease_client_redacts_control_token_and_closes_only_owned_session(monkeypatch):
+    class _BrokenSession:
+        trust_env = True
+        closed = False
+
+        def request(self, *_a, **_k):
+            raise ValueError(f"leaked secret {CONTROL_TOKEN}")
+
+        def close(self):
+            self.closed = True
+
+    injected = _BrokenSession()
+    client = SofascoreLeaseClient(
+        "http://proxy_filter:8899",
+        session=injected,
+        control_token=CONTROL_TOKEN,
+    )
+    with pytest.raises(SofascoreLeaseProtocolError) as exc_info:
+        client._request("GET", "/v1/leases/l1/stats", idempotent=True)
+    assert CONTROL_TOKEN not in str(exc_info.value)
+    client.close_session()
+    assert injected.closed is False
+
+    owned = _BrokenSession()
+    import requests
+    monkeypatch.setattr(requests, "Session", lambda: owned)
+    owned_client = SofascoreLeaseClient(
+        "http://proxy_filter:8899",
+        control_token=CONTROL_TOKEN,
+    )
+    assert owned_client._http() is owned
+    owned_client.close_session()
+    assert owned.closed is True

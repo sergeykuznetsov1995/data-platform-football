@@ -1577,3 +1577,26 @@ def test_discovery_traversal_runs_on_the_lease_transport_unchanged():
     assert report["traffic"]["browser_sessions"] == 0
     assert client.stats["requests"] == len(direct.calls)
     assert client.stats["paid_proxy_bytes"] > 0
+
+
+@pytest.mark.unit
+def test_lease_proxy_acquire_releases_gateway_lease_when_session_factory_fails():
+    from scrapers.sofascore.lease_client import _DiscoveryLeaseProvider
+
+    proxy_filter = _FakeProxyFilter()
+    client = LeaseProxySofaScoreClient(
+        control_url=CONTROL_URL,
+        run_id="manual__setup_fail",
+        task_id="discover",
+        budget_cap_bytes=100_000,
+        per_lease_max_bytes=10_000,
+        lease_provider=_DiscoveryLeaseProvider(
+            CONTROL_URL, control_token=CONTROL_TOKEN, session=proxy_filter
+        ),
+        session_factory=lambda _url: (_ for _ in ()).throw(RuntimeError("tls init boom")),
+    )
+
+    with pytest.raises(DiscoveryError, match="tls init boom"):
+        client.get_json("/unique-tournament/8/seasons")
+
+    assert proxy_filter.closed == ["lease-1"]

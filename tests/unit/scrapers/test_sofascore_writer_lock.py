@@ -392,3 +392,23 @@ def test_abort_exits_even_when_the_stack_dump_fails(monkeypatch):
 def test_default_hold_limit_is_below_the_waiters_timeout():
     assert (writer_lock.DEFAULT_WRITER_LOCK_MAX_HOLD_SECONDS
             < writer_lock.DEFAULT_WRITER_LOCK_TIMEOUT_SECONDS)
+
+
+@pytest.mark.unit
+def test_lock_passes_bounded_connect_timeout_when_supported(monkeypatch):
+    seen_kwargs = []
+
+    def connect(dsn, **kwargs):
+        seen_kwargs.append((dsn, kwargs))
+        return _FakeConnection([True])
+
+    monkeypatch.setitem(sys.modules, "psycopg2", SimpleNamespace(connect=connect))
+    with writer_lock.bronze_writer_lock(
+        {
+            writer_lock.WRITER_LOCK_DSN_ENV: DSN,
+            writer_lock.WRITER_LOCK_TIMEOUT_ENV: "4",
+        }
+    ) as acquired:
+        assert acquired is True
+
+    assert seen_kwargs == [(NORMALIZED_DSN, {"connect_timeout": 4})]

@@ -699,3 +699,22 @@ def test_rounds_publication_replaces_partition_for_slug_identity_migration():
     assert "replace_partitions" not in calls[1]
     assert results["rounds_rows"] == 2
     assert results["cup_trees_rows"] == 1
+
+
+@pytest.mark.unit
+def test_restamp_trino_queries_writes_atomically_without_leaving_temp_files(tmp_path):
+    from dags.scripts import run_sofascore_scraper as runner_mod
+    from scrapers.sofascore import trino_accounting
+
+    report = tmp_path / "result.json"
+    report.write_text(
+        json.dumps({"status": "success", "traffic": {"paid_proxy_bytes": 42}}),
+        encoding="utf-8",
+    )
+    trino_accounting.reset()
+    trino_accounting.record("select")
+    runner_mod._restamp_trino_queries(str(report))
+
+    updated = json.loads(report.read_text(encoding="utf-8"))
+    assert updated["traffic"]["trino_queries"]["select"] == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["result.json"]

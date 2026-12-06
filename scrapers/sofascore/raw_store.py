@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
+import re
 import uuid
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -23,6 +26,8 @@ from pyarrow import fs
 
 RAW_MANIFEST_VERSION = "sofascore-raw-v1"
 FETCHER_VERSION = "sofascore-capture-engine-v1"
+MAX_RAW_DECODED_BYTES = 64 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class RawStoreError(RuntimeError):
@@ -279,10 +284,34 @@ class RawPayloadStore:
         return record
 
     def load_record(self, record: RawPayloadRecord) -> bytes:
+        if (
+            not isinstance(record.content_hash, str)
+            or _SHA256_HEX_RE.fullmatch(record.content_hash) is None
+            or record.blob_key != self.blob_key(record.content_hash)
+        ):
+            raise RawPayloadCorrupt(
+                f"Invalid raw blob reference: {record.blob_key!r}"
+            )
+        if (
+            isinstance(record.decoded_bytes, bool)
+            or not isinstance(record.decoded_bytes, int)
+            or record.decoded_bytes < 0
+            or record.decoded_bytes > MAX_RAW_DECODED_BYTES
+        ):
+            raise RawPayloadCorrupt(
+                f"Invalid decoded_bytes in raw manifest: {record.decoded_bytes!r}"
+            )
+        compressed = self._read_bytes(record.blob_key)
         try:
-            body = gzip.decompress(self._read_bytes(record.blob_key))
-        except (gzip.BadGzipFile, EOFError) as exc:
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
+                body = gz.read(MAX_RAW_DECODED_BYTES + 1)
+        except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
             raise RawPayloadCorrupt(f"Invalid gzip blob: {record.blob_key}") from exc
+        if len(body) > MAX_RAW_DECODED_BYTES:
+            raise RawPayloadCorrupt(
+                f"Decompressed blob exceeds maximum size ({MAX_RAW_DECODED_BYTES}B): "
+                f"{record.blob_key}"
+            )
         actual_hash = hashlib.sha256(body).hexdigest()
         if actual_hash != record.content_hash or len(body) != record.decoded_bytes:
             raise RawPayloadCorrupt(

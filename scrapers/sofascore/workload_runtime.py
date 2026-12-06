@@ -240,11 +240,14 @@ def write_target_order(
         path.unlink(missing_ok=True)
         return None
     temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
-    temporary.write_text(
-        json.dumps({"target_order": [str(item) for item in order]}) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, path)
+    try:
+        temporary.write_text(
+            json.dumps({"target_order": [str(item) for item in order]}) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path
 
 

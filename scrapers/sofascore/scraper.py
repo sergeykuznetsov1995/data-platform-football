@@ -658,6 +658,7 @@ class SofaScoreScraper(SoccerdataScraper):
         user = os.environ.get('TRINO_USER', 'airflow')
         password = os.environ.get('TRINO_PASSWORD')
         conn = None
+        cur = None
 
         try:
             if password:
@@ -745,6 +746,11 @@ class SofaScoreScraper(SoccerdataScraper):
                 f"could not resolve player_ids from bronze: {e}"
             ) from e
         finally:
+            if cur is not None:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
             try:
                 if conn is not None:
                     conn.close()

@@ -601,11 +601,18 @@ def _trino_rows(sql: str) -> list[tuple]:
     from utils.silver_tasks import _get_trino_connection
 
     conn = _get_trino_connection()
+    cursor = None
     try:
         cursor = conn.cursor()
         cursor.execute(sql)
         return list(cursor.fetchall())
     finally:
+        close_cursor = getattr(cursor, "close", None)
+        if callable(close_cursor):
+            try:
+                close_cursor()
+            except Exception:
+                pass
         conn.close()
 
 

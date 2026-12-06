@@ -141,62 +141,58 @@ def plan_replay_scopes(**context: Any) -> list[dict[str, str]]:
     manager = _replay_manager(
         getattr(capture_runtime, "manifest_store", None)
     )
-    # #1367: only registry-resolvable, capture-allowed scopes may enter the
-    # bounded queue (EURO's manifest scopes without registry seasons used to
-    # die first in every worker); an exact scope is validated loudly here
-    # instead, and fields mode suppresses scopes with stored schema_error
-    # blockers that the deployed parser deterministically re-rejects.
-    # Stage 3: tournaments ABSENT from the registry resolve through the
-    # campaign snapshot (read-only env path; the worker re-validates digest
-    # and campaign identity), and the planner pins the campaign id into
-    # every worker env so a snapshot revision cannot swap the planned scope.
     catalog = SofaScoreCatalog.load()
     snapshot_document, campaign_id = _campaign_snapshot_for_planning()
-    keys = list_replay_scope_keys(
-        manager,
-        mode=mode,
-        exact_scope=exact_scope,
-        limit=scope_cap,
-        catalog=catalog,
-        include_blocked=include_blocked,
-        snapshot_document=snapshot_document,
-    )
-    if not keys:
-        if mode == "fields" and not include_blocked:
-            # Review r1 F3: query exactly the blocked triples (positive
-            # EXISTS), never every candidate — a second unrestricted query
-            # could sweep in a clean scope that became replayable between
-            # the two reads.
-            blocked = list_replay_scope_keys(
-                manager,
-                mode=mode,
-                exact_scope=exact_scope,
-                limit=scope_cap,
-                catalog=catalog,
-                blocked_only=True,
-            )
-            if blocked:
-                logger.warning(
-                    "SofaScore raw replay skipped %d scope(s) with stored "
-                    "schema_error season blockers (mode=%s): %s; re-run "
-                    "with include_blocked after a parser fix",
-                    len(blocked),
-                    mode,
-                    [
-                        (
-                            key.source_tournament_id,
-                            key.source_season_id,
-                            key.freshness_key,
-                        )
-                        for key in blocked
-                    ],
-                )
-                return []
-        logger.info(
-            "SofaScore raw replay drained: no replayable scope for mode=%s",
-            mode,
+    try:
+        keys = list_replay_scope_keys(
+            manager,
+            mode=mode,
+            exact_scope=exact_scope,
+            limit=scope_cap,
+            catalog=catalog,
+            include_blocked=include_blocked,
+            snapshot_document=snapshot_document,
         )
-        return []
+        if not keys:
+            if mode == "fields" and not include_blocked:
+                # Review r1 F3: query exactly the blocked triples (positive
+                # EXISTS), never every candidate — a second unrestricted query
+                # could sweep in a clean scope that became replayable between
+                # the two reads.
+                blocked = list_replay_scope_keys(
+                    manager,
+                    mode=mode,
+                    exact_scope=exact_scope,
+                    limit=scope_cap,
+                    catalog=catalog,
+                    blocked_only=True,
+                )
+                if blocked:
+                    logger.warning(
+                        "SofaScore raw replay skipped %d scope(s) with stored "
+                        "schema_error season blockers (mode=%s): %s; re-run "
+                        "with include_blocked after a parser fix",
+                        len(blocked),
+                        mode,
+                        [
+                            (
+                                key.source_tournament_id,
+                                key.source_season_id,
+                                key.freshness_key,
+                            )
+                            for key in blocked
+                        ],
+                    )
+                    return []
+            logger.info(
+                "SofaScore raw replay drained: no replayable scope for mode=%s",
+                mode,
+            )
+            return []
+    finally:
+        close_manager = getattr(manager, "close", None)
+        if callable(close_manager):
+            close_manager()
 
     environments: list[dict[str, str]] = []
     seen_outputs: set[str] = set()

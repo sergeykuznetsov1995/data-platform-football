@@ -634,7 +634,7 @@ def test_season_fields_scope_timeout_is_a_failed_outcome(monkeypatch, tmp_path):
     def expired(*args, **kwargs):
         raise subprocess_module.TimeoutExpired(cmd="scope", timeout=60)
 
-    monkeypatch.setattr(refresh.subprocess, "run", expired)
+    monkeypatch.setattr(refresh, "_run_grouped_subprocess", expired)
     outcome = refresh._execute_season_fields_scope(env)
     assert outcome["exit_code"] is None
     assert outcome["status"] == "timeout"
