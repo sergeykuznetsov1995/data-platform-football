@@ -125,3 +125,17 @@ class EspnIcebergWriter(IcebergWriter):
                 host=self.trino_host, port=self.trino_port, catalog=self.catalog
             )
         return self._trino_manager
+
+    def close(self) -> None:
+        manager = self._trino_manager
+        if manager is not None:
+            self._trino_manager = None
+            closer = getattr(manager, "close", None)
+            if callable(closer):
+                closer()
+
+    def __enter__(self) -> "EspnIcebergWriter":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()

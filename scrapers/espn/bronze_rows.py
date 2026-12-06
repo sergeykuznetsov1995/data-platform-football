@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 from typing import Any, Iterable
 
 from .bronze_schema import (
@@ -135,19 +136,38 @@ def schedule_shootout(schedule: ScheduleRow) -> tuple[int | None, int | None]:
     """Home and away shootout score of a day row (``extra_json`` keeps the
     scoreboard ``competitor.shootoutScore``); None where the day has none."""
 
+    if not schedule.extra_json:
+        return None, None
     try:
-        sides = json.loads(schedule.extra_json).get("sides") or {}
-    except (ValueError, AttributeError):
+        decoded = json.loads(schedule.extra_json)
+        sides = decoded.get("sides") if isinstance(decoded, dict) else None
+    except (ValueError, TypeError, AttributeError):
+        return None, None
+    if not isinstance(sides, dict):
         return None, None
 
     def score(side: str) -> int | None:
-        node = sides.get(side) if isinstance(sides, dict) else None
+        node = sides.get(side)
         competitor = node.get("competitor") if isinstance(node, dict) else None
         value = competitor.get("shootoutScore") if isinstance(competitor, dict) else None
-        try:
-            return int(value) if value is not None else None
-        except (TypeError, ValueError):
+        if isinstance(value, dict):
+            value = value.get("value")
+        if value is None or isinstance(value, bool):
             return None
+        if isinstance(value, int):
+            return value if value >= 0 else None
+        if isinstance(value, float):
+            return int(value) if math.isfinite(value) and value.is_integer() and value >= 0 else None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.isascii() and stripped.isdigit():
+                return int(stripped)
+            try:
+                num = float(stripped)
+            except ValueError:
+                return None
+            return int(num) if math.isfinite(num) and num.is_integer() and num >= 0 else None
+        return None
 
     return score("home"), score("away")
 
@@ -368,8 +388,13 @@ def _number(column: str, value: str | None) -> float | None:
         return None
     if value.endswith("%"):
         number = float(value[:-1])
+        if not math.isfinite(number):
+            raise ValueError(f"{column} must be finite")
         return number / 100 if column in _FRACTION_COLUMNS else number
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{column} must be finite")
+    return number
 
 
 def team_stats_rows(

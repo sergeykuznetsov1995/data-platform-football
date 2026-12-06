@@ -19,6 +19,7 @@ matches.  The scope is ``configs/espn/history_scope.json``.
 from __future__ import annotations
 
 import logging
+import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -63,6 +64,20 @@ def _client():
     return EspnHttpClient(gate=TransportGate(lane="history"))
 
 
+def _close_resource(resource: Any) -> None:
+    if resource is None:
+        return
+    closer = getattr(resource, "close", None)
+    if callable(closer):
+        active_exc = sys.exc_info()[0] is not None
+        try:
+            closer()
+        except Exception:
+            if not active_exc:
+                raise
+            logger.debug("ESPN history resource close failed", exc_info=True)
+
+
 def prepare(**_: Any) -> None:
     from scrapers.espn.trino_manager import EspnIcebergWriter
     from scrapers.espn.bronze_schema import ensure_bronze_tables
@@ -70,17 +85,30 @@ def prepare(**_: Any) -> None:
     from scrapers.espn.history import ensure_queue_table
     from scrapers.espn.journal import ensure_journal_table
 
-    ensure_bronze_tables(EspnIcebergWriter())
-    connection = _trino().connection
-    ensure_journal_table(connection)
-    ensure_queue_table(connection)
-    ensure_depth_table(connection)
+    writer = EspnIcebergWriter()
+    trino = None
+    try:
+        ensure_bronze_tables(writer)
+        trino = _trino()
+        connection = trino.connection
+        ensure_journal_table(connection)
+        ensure_queue_table(connection)
+        ensure_depth_table(connection)
+    finally:
+        try:
+            _close_resource(trino)
+        finally:
+            _close_resource(writer)
 
 
 def _run_start(context: dict[str, Any]) -> datetime:
     # The budget is for the whole DAG run, not for this task.
     start = getattr(context.get("dag_run"), "start_date", None)
-    return start or datetime.now(timezone.utc)
+    if start is None:
+        return datetime.now(timezone.utc)
+    if start.tzinfo is None:
+        return start.replace(tzinfo=timezone.utc)
+    return start.astimezone(timezone.utc)
 
 
 def run_history(**context: Any) -> dict[str, Any]:
@@ -92,13 +120,14 @@ def run_history(**context: Any) -> dict[str, Any]:
         logger.info("ESPN history: stop file %s present, nothing to do", stop_file)
         return {"reason": history.STOPPED}
     trino = _trino()
+    client = None
     try:
-        deep_report = _run_deep(trino, context)
-    except Exception as exc:
-        logger.exception("ESPN deep stage failed; history continues within its original deadline")
-        deep_report = {"reason": "error", "error_type": type(exc).__name__}
-    client = _client()
-    try:
+        try:
+            deep_report = _run_deep(trino, context)
+        except Exception as exc:
+            logger.exception("ESPN deep stage failed; history continues within its original deadline")
+            deep_report = {"reason": "error", "error_type": type(exc).__name__}
+        client = _client()
         run = history.run_history(
             client=client,
             trino=trino,
@@ -111,7 +140,10 @@ def run_history(**context: Any) -> dict[str, Any]:
             task_id=RUN_TASK_ID,
         )
     finally:
-        client.close()
+        try:
+            _close_resource(client)
+        finally:
+            _close_resource(trino)
     logger.info("ESPN history: %s", run.as_dict())
     return {**run.as_dict(), "deep": deep_report}
 

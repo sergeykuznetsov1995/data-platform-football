@@ -29,6 +29,7 @@ import logging
 import math
 import os
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -725,8 +726,10 @@ class TransportGate:
                 if json.dumps(state, sort_keys=True) != before:
                     self._write_state(state)
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
     def _read_state(self) -> dict[str, Any]:
         try:
@@ -760,21 +763,25 @@ class TransportGate:
 
     def _write_state(self, state: dict[str, Any]) -> None:
         temporary = self.state_path.with_name(
-            f"{self.state_path.name}.tmp-{os.getpid()}"
+            f"{self.state_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
         )
         payload = json.dumps(state, sort_keys=True, separators=(",", ":"))
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            remaining = memoryview(payload.encode("utf-8"))
-            while remaining:
-                written = os.write(descriptor, remaining)
-                if written <= 0:
-                    raise OSError("ESPN gate state write made no progress")
-                remaining = remaining[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        os.replace(temporary, self.state_path)
+            try:
+                remaining = memoryview(payload.encode("utf-8"))
+                while remaining:
+                    written = os.write(descriptor, remaining)
+                    if written <= 0:
+                        raise OSError("ESPN gate state write made no progress")
+                    remaining = remaining[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, self.state_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         directory = os.open(self.state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)

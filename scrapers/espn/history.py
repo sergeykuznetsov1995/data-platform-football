@@ -62,6 +62,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import threading
 from typing import Any, Callable, Iterable, Sequence
@@ -903,10 +904,25 @@ class _Runner:
             try:
                 self._finish(reason, detail)
             finally:
+                active_exc = sys.exc_info()[0] is not None
+                first_close_exc: Exception | None = None
                 for worker in self._workers:
-                    worker.close()
-                    if hasattr(worker, 'session'):
-                        worker.session.close()
+                    try:
+                        worker.close()
+                    except Exception as close_exc:
+                        logger.warning("ESPN history worker close failed: %s", close_exc, exc_info=True)
+                        if first_close_exc is None:
+                            first_close_exc = close_exc
+                    finally:
+                        if hasattr(worker, "session"):
+                            try:
+                                worker.session.close()
+                            except Exception as sess_exc:
+                                logger.debug("ESPN history worker session close failed: %s", sess_exc, exc_info=True)
+                                if first_close_exc is None:
+                                    first_close_exc = sess_exc
+                if first_close_exc is not None and not active_exc:
+                    raise first_close_exc
         logger.info(
             "ESPN history run %s: %s, %d match(es) in %d batch(es), %d failed%s",
             self.run_id, reason, self.matches, self.batches, self.failed,

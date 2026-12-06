@@ -11,6 +11,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import logging
+import sys
 import uuid
 
 import pandas as pd
@@ -406,17 +408,18 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                     candidates = [row for row in candidates
                                   if row[3] != "completed" or int(row[0]) in upgrade]
                     done = set(completed)
-                    retries = load_retries(trino, slug, year)
+                    retries = {
+                        k: (v.astimezone(timezone.utc) if v is not None and v.tzinfo is not None else v.replace(tzinfo=timezone.utc) if v is not None else None)
+                        for k, v in load_retries(trino, slug, year).items()
+                    }
+                    min_utc = datetime.min.replace(tzinfo=timezone.utc)
                     # Unattempted matches precede due retries, even after a restart.
                     candidates.sort(key=lambda row: (row[0] in retries,
-                                                     retries.get(row[0]) or datetime.min, row[0]))
+                                                     retries.get(row[0]) or min_utc, row[0]))
                     for event_id, home, away, _ in candidates:
                         retry_after = retries.get(event_id)
-                        if retry_after is not None:
-                            if retry_after.tzinfo is None:
-                                retry_after = retry_after.replace(tzinfo=timezone.utc)
-                            if now_fn() < retry_after:
-                                continue
+                        if retry_after is not None and now_fn() < retry_after:
+                            continue
                         check()
                         try:
                             # Persist before I/O so deadline/stop interruptions also
@@ -462,16 +465,17 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                     # Players only after every first-stage match of this edition.
                     pending = [int(row[0]) for row in trino.execute_query(PLAYERS_PENDING_SQL, (slug, year))
                                if int(row[0]) in done]
-                    retries = load_retries(trino, slug, year, PLAYER_RETRY_TABLE)
+                    retries = {
+                        k: (v.astimezone(timezone.utc) if v is not None and v.tzinfo is not None else v.replace(tzinfo=timezone.utc) if v is not None else None)
+                        for k, v in load_retries(trino, slug, year, PLAYER_RETRY_TABLE).items()
+                    }
+                    min_utc = datetime.min.replace(tzinfo=timezone.utc)
                     pending.sort(key=lambda event_id: (event_id in retries,
-                                                       retries.get(event_id) or datetime.min, event_id))
+                                                       retries.get(event_id) or min_utc, event_id))
                     for event_id in pending:
                         retry_after = retries.get(event_id)
-                        if retry_after is not None:
-                            if retry_after.tzinfo is None:
-                                retry_after = retry_after.replace(tzinfo=timezone.utc)
-                            if now_fn() < retry_after:
-                                continue
+                        if retry_after is not None and now_fn() < retry_after:
+                            continue
                         check()
                         # No deferral on interruption: the next run resumes from raw.
                         try:
@@ -501,15 +505,38 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
     except (LaneClosed, AllOriginsBlocked, DailyCapExceeded) as exc:
         report["reason"] = str(exc)
     finally:
+        active_exc = sys.exc_info()[0] is not None
+        logger = logging.getLogger(__name__)
         client.before_attempt, client.sleep_fn = previous_check, previous_sleep
         client.gate.admission_check, client.gate.sleep_fn = previous_admission, previous_gate_sleep
-        client.flush()
+        flush_exc: Exception | None = None
+        try:
+            client.flush()
+        except Exception as exc:
+            if active_exc:
+                logger.warning("ESPN deep raw flush failed during unwind: %s", exc, exc_info=True)
+            else:
+                flush_exc = exc
         entries = client.ledger[offset:]
         if hasattr(client, "flush_attempts"):
             # A busy lock means a long background MERGE: never spend the deep
             # window waiting; the history publisher sweeps these rows later.
-            client.flush_attempts(conn, blocking=False)
-        flush_journal(conn, journal_rows(entries, run_id=run_id, task_id="run_deep"))
+            try:
+                client.flush_attempts(conn, blocking=False)
+            except Exception as exc:
+                if active_exc or flush_exc is not None:
+                    logger.warning("ESPN deep attempt flush failed: %s", exc, exc_info=True)
+                else:
+                    flush_exc = exc
+        try:
+            flush_journal(conn, journal_rows(entries, run_id=run_id, task_id="run_deep"))
+        except Exception as exc:
+            if active_exc or flush_exc is not None:
+                logger.warning("ESPN deep request journal flush failed: %s", exc, exc_info=True)
+            else:
+                flush_exc = exc
+        if flush_exc is not None and not active_exc:
+            raise flush_exc
     players = [entry for entry in entries if entry.endpoint in _PLAYER_ENDPOINTS]
     report.update(
         players_requests=sum(entry.attempts for entry in players),

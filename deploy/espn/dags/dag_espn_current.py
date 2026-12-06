@@ -15,6 +15,8 @@ log (``scrapers.espn.wave_log``, #1505) before it turns a red wave red.
 from __future__ import annotations
 
 import logging
+import sys
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -89,10 +91,35 @@ def _task_name(ti) -> str:
     return f"{ti.task_id}[{map_index}]" if map_index is not None and map_index >= 0 else ti.task_id
 
 
+def _close_resource(resource: Any) -> None:
+    if resource is None:
+        return
+    closer = getattr(resource, "close", None)
+    if callable(closer):
+        active_exc = sys.exc_info()[0] is not None
+        try:
+            closer()
+        except Exception:
+            if not active_exc:
+                raise
+            logger.debug("ESPN resource close failed", exc_info=True)
+
+
+def _utc_datetime(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _window(context: dict[str, Any]) -> tuple[date | None, date | None]:
     """``since``/``until`` of a manual run's conf (#1508); ``None`` without them."""
 
-    conf = getattr(context.get("dag_run"), "conf", None) or {}
+    raw_conf = getattr(context.get("dag_run"), "conf", None)
+    if raw_conf is not None and not isinstance(raw_conf, Mapping):
+        raise ValueError("dag_run.conf must be a JSON object")
+    conf = raw_conf or {}
     since, until = (
         # A key present with any value is parsed: "" or 0 is an error, not "no window".
         date.fromisoformat(str(conf[key])) if key in conf else None
@@ -116,11 +143,20 @@ def prepare(**_: Any) -> None:
     from scrapers.espn.recheck import ensure_recheck_table
     from scrapers.espn.wave_log import ensure_wave_log_table
 
-    ensure_bronze_tables(EspnIcebergWriter())
-    connection = _trino().connection
-    ensure_journal_table(connection)
-    ensure_wave_log_table(connection)
-    ensure_recheck_table(connection)
+    writer = EspnIcebergWriter()
+    trino = None
+    try:
+        ensure_bronze_tables(writer)
+        trino = _trino()
+        connection = trino.connection
+        ensure_journal_table(connection)
+        ensure_wave_log_table(connection)
+        ensure_recheck_table(connection)
+    finally:
+        try:
+            _close_resource(trino)
+        finally:
+            _close_resource(writer)
 
 
 def plan_wave(**context: Any) -> list[dict[str, Any]]:
@@ -166,16 +202,22 @@ def plan_wave(**context: Any) -> list[dict[str, Any]]:
         raise
     finally:
         try:
-            wave.finish_requests(
-                client,
-                trino.connection,
-                run_id=str(context.get("run_id") or "manual"),
-                task_id=PLAN_TASK_ID,
-            )
-        except Exception:
-            if failure is None:
-                raise
-            logger.exception("ESPN plan request journal not written")
+            try:
+                wave.finish_requests(
+                    client,
+                    trino.connection,
+                    run_id=str(context.get("run_id") or "manual"),
+                    task_id=PLAN_TASK_ID,
+                )
+            except Exception:
+                if failure is None:
+                    raise
+                logger.exception("ESPN plan request journal not written")
+        finally:
+            try:
+                _close_resource(client)
+            finally:
+                _close_resource(trino)
     try:
         groups = grouped_wave.group_works(plan.works)
     except ValueError as exc:
@@ -206,11 +248,14 @@ def run_tournament(work=None, works=None, **context: Any) -> dict[str, Any]:
 
     ti = context["ti"]
     if works is not None:
+        trino = None
+        client = None
         try:
             members = [wave.TournamentWork.from_xcom(row) for row in works]
             trino = _trino()
+            client = _client()
             outcomes = grouped_wave.run_tournament_group(
-                members, client=_client(), trino=trino, conn=trino.connection,
+                members, client=client, trino=trino, conn=trino.connection,
                 child_trino_factory=_trino, run_id=str(context.get("run_id") or "manual"),
                 task_id=_task_name(ti),
             )
@@ -226,16 +271,24 @@ def run_tournament(work=None, works=None, **context: Any) -> dict[str, Any]:
             if _no_retry(exc):
                 raise AirflowFailException(f"ESPN {_task_name(ti)}: {cause}") from exc
             raise
+        finally:
+            try:
+                _close_resource(client)
+            finally:
+                _close_resource(trino)
         result = {"outcomes": [o.as_dict() for o in outcomes]}
         ti.xcom_push(key=OUTCOME_KEY, value=result)
         return result
 
     item = wave.TournamentWork.from_xcom(work)
+    trino = None
+    client = None
     try:
         trino = _trino()
+        client = _client()
         outcome = wave.run_tournament(
             item,
-            client=_client(),
+            client=client,
             trino=trino,
             conn=trino.connection,
             run_id=str(context.get("run_id") or "manual"),
@@ -246,6 +299,11 @@ def run_tournament(work=None, works=None, **context: Any) -> dict[str, Any]:
         if _no_retry(exc):
             raise AirflowFailException(f"ESPN {item.slug}: {type(exc).__name__}: {exc}") from exc
         raise
+    finally:
+        try:
+            _close_resource(client)
+        finally:
+            _close_resource(trino)
     result = outcome.as_dict()
     ti.xcom_push(key=OUTCOME_KEY, value=result)
     return result
@@ -276,10 +334,12 @@ def _map_outcomes(result, expected, state):
             if key is None or (expected is not None and key not in expected):
                 continue
             counts = row.get("dispositions")
+            matches = row.get("matches")
             if (
                 key in proved or row.get("state") not in (wave.GREEN, wave.RED)
-                or not isinstance(row.get("matches"), int) or not isinstance(counts, dict)
-                or not all(isinstance(n, int) for n in counts.values())
+                or type(matches) is not int or matches < 0
+                or not isinstance(counts, dict)
+                or not all(type(n) is int and n >= 0 for n in counts.values())
             ):
                 proved[key] = None
             elif not grouped and state != "success" and row["state"] != wave.RED:
@@ -332,7 +392,7 @@ def wave_summary(**context: Any) -> dict[str, Any]:
         None,
     )
     outcomes, failed = _wave_outcomes(ti, instances)
-    started = getattr(dag_run, "start_date", None)
+    started = _utc_datetime(getattr(dag_run, "start_date", None))
     finished = datetime.now(timezone.utc)
     duration = (finished - started).total_seconds() if started is not None else None
     summary = wave.summarize_wave(
@@ -343,18 +403,23 @@ def wave_summary(**context: Any) -> dict[str, Any]:
         logger.info("ESPN wave: manual catch-up, %s", window)
     # The log goes first: a red wave leaves its trace too (#1505).
     try:
-        wave_log.write_wave_log(
-            _trino().connection,
-            wave_log.wave_log_rows(
-                outcomes,
-                failed,
-                summary,
-                run_id=str(context.get("run_id") or "manual"),
-                started_at=started,
-                finished_at=finished,
-                window=window,
-            ),
-        )
+        trino = None
+        try:
+            trino = _trino()
+            wave_log.write_wave_log(
+                trino.connection,
+                wave_log.wave_log_rows(
+                    outcomes,
+                    failed,
+                    summary,
+                    run_id=str(context.get("run_id") or "manual"),
+                    started_at=started,
+                    finished_at=finished,
+                    window=window,
+                ),
+            )
+        finally:
+            _close_resource(trino)
     except Exception:
         if not summary.red:
             raise

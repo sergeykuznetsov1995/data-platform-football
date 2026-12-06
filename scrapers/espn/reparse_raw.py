@@ -21,6 +21,8 @@ import os
 import re
 from pathlib import Path
 import subprocess
+import sys
+import uuid
 
 from .bronze_rows import BatchStamp, MatchPayload, RawRef, batch_rows
 from .bronze_schema import MATCH_TABLE, NATURAL_KEYS, TABLES
@@ -717,25 +719,48 @@ def main(argv=None):
     parser.add_argument("--code-sha", help="release commit in containers without .git")
     args = parser.parse_args(argv)
     trino = None
-    if args.write:
-        from .trino_manager import EspnTrinoTableManager
+    try:
+        if args.write:
+            from .trino_manager import EspnTrinoTableManager
 
-        trino = EspnTrinoTableManager()
-    report = run(
-        args.manifest,
-        args.editions,
-        store=EspnRawStore.from_env(),
-        trino=trino,
-        batch_size=args.batch_size,
-        competition=args.competition,
-        code_sha=args.code_sha,
-        require_complete_editions=args.require_complete_editions,
-        state_dir=args.state_dir,
-        resume_state=args.resume_state,
-    )
+            trino = EspnTrinoTableManager()
+        report = run(
+            args.manifest,
+            args.editions,
+            store=EspnRawStore.from_env(),
+            trino=trino,
+            batch_size=args.batch_size,
+            competition=args.competition,
+            code_sha=args.code_sha,
+            require_complete_editions=args.require_complete_editions,
+            state_dir=args.state_dir,
+            resume_state=args.resume_state,
+        )
+    finally:
+        closer = getattr(trino, "close", None)
+        if callable(closer):
+            active_exc = sys.exc_info()[0] is not None
+            try:
+                closer()
+            except Exception:
+                if not active_exc:
+                    raise
     output = json.dumps(report, ensure_ascii=False, sort_keys=True, default=str)
     if args.report:
-        args.report.write_text(output + "\n", encoding="utf-8")
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_report = report_path.with_name(
+            f"{report_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+        )
+        try:
+            with temp_report.open("w", encoding="utf-8") as handle:
+                handle.write(output + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_report, report_path)
+        except BaseException:
+            temp_report.unlink(missing_ok=True)
+            raise
     print(output)
 
 

@@ -1027,7 +1027,10 @@ def _optional_number(value: Any, field: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise _SourceMalformed(f"{field} must be a number")
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise _SourceMalformed(f"{field} must be finite")
+    return result
 
 
 def _optional_text(value: Any, field: str) -> str | None:
