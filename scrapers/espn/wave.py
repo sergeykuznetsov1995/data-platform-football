@@ -80,6 +80,7 @@ from .models import (
     Edition,
     EntityCapabilities,
     Gender,
+    SeasonType,
 )
 from .parser_common import EspnParseError, espn_day
 from .parser_contracts import ScheduleParseState, ScheduleRow, SummaryParseResult
@@ -501,10 +502,17 @@ class TournamentWork:
     # Set when planning already failed for this tournament: the mapped task
     # turns it red with this first error, its neighbours still publish.
     error: str | None = None
+    types: tuple[SeasonType, ...] = ()
 
     def context(self) -> tuple[Competition, Edition]:
         edition = Edition(
-            self.season_year, self.display_name, self.start, self.end, True, _UNKNOWN
+            self.season_year,
+            self.display_name,
+            self.start,
+            self.end,
+            True,
+            _UNKNOWN,
+            self.types,
         )
         competition = Competition(
             self.espn_id, self.slug, self.name, Gender.MALE, AgeClass.SENIOR, True, (edition,)
@@ -512,7 +520,7 @@ class TournamentWork:
         return competition, edition
 
     def to_xcom(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "slug": self.slug,
             "season_year": self.season_year,
             "event_ids": list(self.event_ids),
@@ -531,9 +539,13 @@ class TournamentWork:
             "planned_at": self.planned_at,
             "error": self.error,
         }
+        if self.types:
+            payload["types"] = [editions_store._encode_type(item) for item in self.types]
+        return payload
 
     @classmethod
     def from_xcom(cls, value: Mapping[str, Any]) -> "TournamentWork":
+        raw_types = value.get("types") or ()
         return cls(
             slug=value["slug"],
             season_year=int(value["season_year"]),
@@ -552,6 +564,7 @@ class TournamentWork:
             rechecks={int(key): item for key, item in value.get("rechecks", {}).items()},
             planned_at=value.get("planned_at"),
             error=value.get("error"),
+            types=tuple(editions_store._decode_type(item) for item in raw_types),
         )
 
 
@@ -1108,6 +1121,7 @@ def plan_wave(
                 # A failed status check: the planned matches still publish,
                 # then the tournament is red with that error.
                 error=status_errors.get(slug),
+                types=state.types,
             )
         )
     planned = {work.slug for work in works}
@@ -1206,7 +1220,17 @@ def _downloaded_since(client, request: urls.EspnRequest, planned_at: datetime | 
         result = client.replay_json(request.url, request.endpoint, request.params)
     except RawStoreError:
         return None
-    return result if datetime.fromisoformat(result.fetched_at) >= planned_at else None
+    fetched = datetime.fromisoformat(result.fetched_at)
+    if fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    else:
+        fetched = fetched.astimezone(timezone.utc)
+    planned_utc = (
+        planned_at.replace(tzinfo=timezone.utc)
+        if planned_at.tzinfo is None
+        else planned_at.astimezone(timezone.utc)
+    )
+    return result if fetched >= planned_utc else None
 
 
 def _stored_summary(
@@ -1285,7 +1309,15 @@ def _header_scores(body: bytes) -> tuple[int, int] | None:
 
     try:
         header = json.loads(body)["header"]["competitions"][0]["competitors"]
-        sides = {side["homeAway"]: int(side["score"]) for side in header}
+        sides: dict[str, int] = {}
+        for side in header:
+            raw_score = side["score"]
+            if isinstance(raw_score, bool):
+                return None
+            parsed = int(raw_score)
+            if parsed < 0 or (isinstance(raw_score, float) and not raw_score.is_integer()):
+                return None
+            sides[side["homeAway"]] = parsed
         return sides["home"], sides["away"]
     except (KeyError, IndexError, TypeError, ValueError):
         return None

@@ -141,8 +141,8 @@ class AttemptJournal:
     @contextmanager
     def _db(self):
         db = sqlite3.connect(self.path, timeout=120)
-        db.execute('PRAGMA synchronous=FULL')
         try:
+            db.execute('PRAGMA synchronous=FULL')
             with db:
                 yield db
         finally:
@@ -225,8 +225,10 @@ class AttemptJournal:
                         count, lane or 'all', time.monotonic() - timer)
             return count
         finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
     def _flush_locked(self, conn, *, max_batches=None, before=None, lane=None, measured=None,
                       batch_size=200):

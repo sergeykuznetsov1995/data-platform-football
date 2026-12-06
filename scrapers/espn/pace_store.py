@@ -26,8 +26,8 @@ class PaceStore:
     @contextmanager
     def db(self):
         db = sqlite3.connect(self.path, timeout=30)
-        db.execute('PRAGMA synchronous=FULL')
         try:
+            db.execute('PRAGMA synchronous=FULL')
             with db:
                 yield db
         finally:
@@ -36,14 +36,20 @@ class PaceStore:
     @contextmanager
     def lock(self):
         fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
             except BlockingIOError:
                 raise ControllerBusy('another ESPN pace controller owns the runtime lock') from None
             yield
         finally:
-            os.close(fd)
+            try:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def get(self):
         with self.db() as db:

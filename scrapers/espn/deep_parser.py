@@ -197,11 +197,22 @@ def play_values(play: dict, has_xg: bool | None) -> dict:
         if value is not None and type(value) is not bool:
             raise EspnParseError(f"play.{key} must be boolean")
         flags[key] = value
+    raw_period = period.get("number")
+    if raw_period is not None:
+        if isinstance(raw_period, bool) or not isinstance(raw_period, int):
+            raise EspnParseError("play.period.number must be an integer")
+    for field_name, str_val in (
+        ("play.type.text", kind.get("text")),
+        ("play.text", play.get("text")),
+        ("play.clock.displayValue", clock.get("displayValue")),
+    ):
+        if str_val is not None and not isinstance(str_val, str):
+            raise EspnParseError(f"{field_name} must be a string")
     return {
         "play_id": str(native_id(play.get("id"), "play.id")),
         "type_id": str(kind["id"]) if kind.get("id") is not None else None,
         "type_text": kind.get("text"), "text": play.get("text"),
-        "period": period.get("number"),
+        "period": raw_period,
         "clock_value": number(clock.get("value")), "clock_display": clock.get("displayValue"),
         "team_id": _ref_id(play.get("team"), "teams"),
         "participants_json": canonical_json(participants),

@@ -55,10 +55,19 @@ def _endpoint_value(endpoint: object) -> str:
     return value.strip().lower()
 
 
-def _strict_gzip_decompress(payload: bytes) -> bytes:
+MAX_RAW_DECODED_BYTES = 16 * 1024 * 1024
+
+
+def _strict_gzip_decompress(
+    payload: bytes, *, max_bytes: int = MAX_RAW_DECODED_BYTES
+) -> bytes:
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    body = decoder.decompress(payload)
+    body = decoder.decompress(payload, max_bytes + 1)
+    if len(body) > max_bytes or decoder.unconsumed_tail:
+        raise zlib.error(f"gzip payload exceeds {max_bytes} bytes")
     body += decoder.flush()
+    if len(body) > max_bytes:
+        raise zlib.error(f"gzip payload exceeds {max_bytes} bytes")
     if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
         raise zlib.error("gzip payload is truncated or has trailing data")
     return body
@@ -365,11 +374,12 @@ class EspnRawStore:
             or type(record.direct_bytes) is not int
             or type(record.stored_bytes) is not int
             or min(record.decoded_bytes, record.direct_bytes, record.stored_bytes) < 0
+            or record.decoded_bytes > MAX_RAW_DECODED_BYTES
         ):
             raise RawTargetCorrupt(f"Raw ESPN alias identity mismatch: {alias_key}")
         try:
             compressed = self._read_bytes(record.blob_key)
-            body = _strict_gzip_decompress(compressed)
+            body = _strict_gzip_decompress(compressed, max_bytes=MAX_RAW_DECODED_BYTES)
         except (RawStoreError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
             with self._write_lock:
                 self._verified_blobs.discard(record.blob_key)
@@ -409,7 +419,7 @@ class EspnRawStore:
             )
         try:
             compressed = self._read_bytes(blob_key)
-            body = _strict_gzip_decompress(compressed)
+            body = _strict_gzip_decompress(compressed, max_bytes=MAX_RAW_DECODED_BYTES)
         except (RawStoreError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
             with self._write_lock:
                 self._verified_blobs.discard(blob_key)
@@ -452,14 +462,22 @@ class RawWriteQueue:
 
     def put(self, target: CanonicalTargetLike, endpoint: object, body: bytes, **meta):
         prepared = self.store.prepare(target, endpoint, body, **meta)
-        with self._lock:
-            self._pending[prepared.record.url_fingerprint] = prepared
-            if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, name="espn-raw-writer", daemon=True
-                )
-                self._thread.start()
-        self._queue.put(prepared)
+        fingerprint = prepared.record.url_fingerprint
+        try:
+            with self._lock:
+                self._pending[fingerprint] = prepared
+                if self._thread is None:
+                    thread = threading.Thread(
+                        target=self._run, name="espn-raw-writer", daemon=True
+                    )
+                    thread.start()
+                    self._thread = thread
+            self._queue.put(prepared)
+        except BaseException:
+            with self._lock:
+                if self._pending.get(fingerprint) is prepared:
+                    self._pending.pop(fingerprint, None)
+            raise
         return prepared.record
 
     def pending(self, target: CanonicalTargetLike):

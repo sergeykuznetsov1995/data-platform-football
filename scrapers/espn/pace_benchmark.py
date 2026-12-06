@@ -2,9 +2,11 @@
 from datetime import date, datetime, timezone
 from dataclasses import asdict
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -116,26 +118,51 @@ def run_benchmark(trino, writer, store, payloads, *, schema=None, repeats=3,
         return dict(schema=schema, batches=repeats, matches=len(payloads), p95_seconds=percentile(timings),
                     isolated=True, limitation='production mass-write throughput remains #1511')
     finally:
+        active_exc = sys.exc_info()[0] is not None
+        first_drop_exc = None
         # Only names created/owned by this invocation can be removed.
         for table in reversed(created):
-            trino.execute_query(f'DROP TABLE IF EXISTS iceberg.{schema}.{table}')
+            try:
+                trino.execute_query(f'DROP TABLE IF EXISTS iceberg.{schema}.{table}')
+            except Exception as drop_exc:
+                logging.getLogger(__name__).warning(
+                    'Failed dropping benchmark table %s.%s: %s', schema, table, drop_exc, exc_info=True
+                )
+                if first_drop_exc is None:
+                    first_drop_exc = drop_exc
         if owned:
-            trino.execute_query(f'DROP SCHEMA iceberg.{schema}')
-        store.record('benchmark', now().timestamp(), event='finished', schema=schema)
+            try:
+                trino.execute_query(f'DROP SCHEMA iceberg.{schema}')
+            except Exception as drop_exc:
+                logging.getLogger(__name__).warning(
+                    'Failed dropping benchmark schema %s: %s', schema, drop_exc, exc_info=True
+                )
+                if first_drop_exc is None:
+                    first_drop_exc = drop_exc
+        try:
+            store.record('benchmark', now().timestamp(), event='finished', schema=schema)
+        except Exception as rec_exc:
+            if first_drop_exc is None:
+                first_drop_exc = rec_exc
+        if first_drop_exc is not None and not active_exc:
+            raise first_drop_exc
 
 
 def benchmark(trino, store, state_dir: Path, ids, *, count=20, step=None):
     state = store.get()
     if not state or not state.get('measurement_id'):
         raise ValueError('run measurement first to capture the exact benchmark payloads')
+    mid = state['measurement_id']
+    if not isinstance(mid, str) or re.fullmatch(r'[A-Za-z0-9_-]{1,64}', mid) is None:
+        raise ValueError('invalid persisted measurement_id')
     if type(count) is not int or not 1 <= count <= len(ids):
         raise ValueError('invalid benchmark payload count')
-    raw = EspnRawStore.from_uri((state_dir / 'measurement-raw' / state['measurement_id']).as_uri())
-    sample_path = state_dir / 'measurement-raw' / state['measurement_id'] / 'benchmark-sample.json'
+    raw = EspnRawStore.from_uri((state_dir / 'measurement-raw' / mid).as_uri())
+    sample_path = state_dir / 'measurement-raw' / mid / 'benchmark-sample.json'
     selected = list(ids[:count])
     if sample_path.exists():
-        sample = json.loads(sample_path.read_text())
-        if sample.get('ids') != selected or sample.get('measurement_id') != state['measurement_id']:
+        sample = json.loads(sample_path.read_text(encoding='utf-8'))
+        if sample.get('ids') != selected or sample.get('measurement_id') != mid:
             raise ValueError('benchmark sample identity changed')
     else:
         records = {}
@@ -143,17 +170,32 @@ def benchmark(trino, store, state_dir: Path, ids, *, count=20, step=None):
             request = urls.summary('eng.1', event_id)
             _, record = raw.load(canonicalize_target(request.url, request.params))
             records[str(event_id)] = asdict(record)
-        sample = dict(ids=selected, measurement_id=state['measurement_id'], records=records)
+        sample = dict(ids=selected, measurement_id=mid, records=records)
         # The controller lock serializes creation; flush before future aliases change.
-        temporary = sample_path.with_suffix('.tmp')
-        with temporary.open('w') as stream:
-            json.dump(sample, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, sample_path)
+        temporary = sample_path.with_name(f'{sample_path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}')
+        try:
+            with temporary.open('w', encoding='utf-8') as stream:
+                json.dump(sample, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, sample_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
     payloads = cached_payloads(raw, selected, sample['records'])
     from scrapers.espn.trino_manager import EspnIcebergWriter
-    result = run_benchmark(trino, EspnIcebergWriter(), store, payloads, step=step)
+    writer = EspnIcebergWriter()
+    try:
+        result = run_benchmark(trino, writer, store, payloads, step=step)
+    finally:
+        closer = getattr(writer, 'close', None)
+        if callable(closer):
+            active_exc = sys.exc_info()[0] is not None
+            try:
+                closer()
+            except Exception:
+                if not active_exc:
+                    raise
     from .measure_pace import digest
     result['sample_sha256'] = digest(sample)
     result['step'] = step

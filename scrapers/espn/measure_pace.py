@@ -10,9 +10,12 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import math
 from pathlib import Path
+import re
 import signal
+import sys
 import threading
 import time
 import uuid
@@ -62,10 +65,17 @@ def read_freshness(trino, targets, now):
                 checked_at=now.timestamp())
 
 
+LOGGER = logging.getLogger(__name__)
+_MEASUREMENT_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
 def validate_state(state, policy_hash, workload_hash):
     if (not isinstance(state, dict) or state.get('version') != SCHEMA_VERSION
             or state.get('policy_hash') != policy_hash or state.get('workload_hash') != workload_hash):
         raise ValueError('incompatible controller state/policy/workload; preserve evidence and use a new run')
+    mid = state.get('measurement_id')
+    if not isinstance(mid, str) or _MEASUREMENT_ID_RE.fullmatch(mid) is None:
+        raise ValueError('invalid persisted measurement_id')
     for key in ('step', 'accepted_step'):
         if type(state.get(key)) is not int or state[key] not in range(4):
             raise ValueError('invalid persisted controller step')
@@ -608,10 +618,27 @@ class Controller:
                 self.store.record('lifecycle', self.state['heartbeat'], event=self.state['status'])
                 self.store.save(self.state)
             finally:
+                active_exc = sys.exc_info()[0] is not None
+                first_close_exc = None
                 try:
                     for client in self.clients:
-                        client.close()
-                        client.session.close()
+                        try:
+                            client.close()
+                        except Exception as close_exc:
+                            LOGGER.warning('measure_pace client close failed: %s', close_exc, exc_info=True)
+                            if first_close_exc is None:
+                                first_close_exc = close_exc
+                        finally:
+                            sess_close = getattr(getattr(client, 'session', None), 'close', None)
+                            if callable(sess_close):
+                                try:
+                                    sess_close()
+                                except Exception as sess_exc:
+                                    LOGGER.debug('measure_pace session close failed: %s', sess_exc, exc_info=True)
+                                    if first_close_exc is None:
+                                        first_close_exc = sess_exc
+                    if first_close_exc is not None and not active_exc:
+                        raise first_close_exc
                 finally:
                     if self.io is not None:
                         timer = self.monotonic()
@@ -702,6 +729,7 @@ def _run_owned(args, store, stop_file, parser):
     from .trino_manager import EspnTrinoTableManager
     from .attempts import AttemptJournal
     gate = None
+    trino = None
     try:
         previous = store.get()
         if previous and previous.get('status') == 'draining' and previous.get('terminal_status') == 'complete':
@@ -710,13 +738,10 @@ def _run_owned(args, store, stop_file, parser):
         if args.command == 'publish':
             from .pace_io import drain_publication
             trino = EspnTrinoTableManager()
-            try:
-                result = drain_publication(AttemptJournal(args.state_dir / 'http-attempts.sqlite3'),
-                                           trino, store, now_utc, now_utc())
-                print(json.dumps(result, sort_keys=True))
-                return 1 if result['error'] else 0
-            finally:
-                trino.close()
+            result = drain_publication(AttemptJournal(args.state_dir / 'http-attempts.sqlite3'),
+                                       trino, store, now_utc, now_utc())
+            print(json.dumps(result, sort_keys=True))
+            return 1 if result['error'] else 0
         if args.command == 'run' and (stop_file.exists() or (previous and previous.get('status') == 'complete')):
             print('controller complete or explicitly stopped; no measurement started')
             return 0
@@ -741,7 +766,9 @@ def _run_owned(args, store, stop_file, parser):
             stop_file.unlink(missing_ok=True)
         journal = AttemptJournal(args.state_dir / 'http-attempts.sqlite3')
         def factory(measurement_id, check):
-            sleep = lambda seconds: interruptible_sleep(seconds, check)
+            def sleep(seconds):
+                return interruptible_sleep(seconds, check)
+
             return EspnHttpClient(
                 gate=TransportGate(lane='history', state_path=gate.state_path, sleep_fn=sleep),
                 raw_store_uri=(args.state_dir / 'measurement-raw' / measurement_id).as_uri(),
@@ -779,6 +806,16 @@ def _run_owned(args, store, stop_file, parser):
                 safe = 0
             gate.lower_ceiling(safe, reason='controller_exit')
         raise
+    finally:
+        closer = getattr(trino, 'close', None)
+        if callable(closer):
+            active_exc = sys.exc_info()[0] is not None
+            try:
+                closer()
+            except Exception:
+                if not active_exc:
+                    raise
+                LOGGER.debug('measure_pace trino close failed', exc_info=True)
     return 0
 
 

@@ -28,6 +28,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -145,9 +146,18 @@ def read_sha(path: Path) -> str | None:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def read_rejected(state: Path) -> list[str]:
@@ -327,16 +337,24 @@ def build_root(h: Host, sha: str) -> Path:
         make_writable(tmp)
         shutil.rmtree(tmp)
     tmp.mkdir(parents=True)
-    rc, _, err = h.run(["bash", "-c", 'set -o pipefail; git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"',
-                        "archive", str(h.paths.repo), sha, str(tmp), *ARCHIVE_PATHS], timeout=300)
-    if rc != 0:
-        make_writable(tmp)
-        shutil.rmtree(tmp)
-        raise Stop(f"git archive {sha[:12]} не удался: {err.strip()[:200]}")
-    os.replace(tmp, root)
-    for path in [root, *root.rglob("*")]:
-        if not path.is_symlink():
-            path.chmod(path.stat().st_mode & ~0o222)
+    try:
+        rc, _, err = h.run(["bash", "-c", 'set -o pipefail; git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"',
+                            "archive", str(h.paths.repo), sha, str(tmp), *ARCHIVE_PATHS], timeout=300)
+        if rc != 0:
+            raise Stop(f"git archive {sha[:12]} не удался: {err.strip()[:200]}")
+        for path in sorted(tmp.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+            if not path.is_symlink():
+                path.chmod(path.stat().st_mode & ~0o222)
+        tmp.chmod(tmp.stat().st_mode & ~0o222)
+        os.replace(tmp, root)
+    except BaseException:
+        if tmp.exists():
+            try:
+                make_writable(tmp)
+            except OSError:
+                pass
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     return root
 
 

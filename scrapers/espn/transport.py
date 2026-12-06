@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 import zlib
@@ -186,6 +187,14 @@ class EspnHttpClient:
             or EspnRawStore.from_env()
         )
         self.raw_writer = RawWriteQueue(self.raw_store)
+        for label, raw_timeout in (
+            ("connect_timeout", connect_timeout),
+            ("read_timeout", read_timeout),
+        ):
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                raise ValueError(f"{label} must be a finite number")
+            if not math.isfinite(float(raw_timeout)):
+                raise ValueError(f"{label} must be a finite number")
         self.connect_timeout = float(connect_timeout)
         self.read_timeout = float(read_timeout)
         self.response_cap_bytes = _nonnegative_int(
@@ -252,7 +261,25 @@ class EspnHttpClient:
         )
 
     def close(self) -> None:
-        self.raw_writer.close()
+        try:
+            self.raw_writer.close()
+        finally:
+            if getattr(self, "_owns_session", False):
+                lock = getattr(self, "_session_lock", None)
+                session = getattr(self, "session", None)
+                closer = getattr(session, "close", None)
+                if callable(closer):
+                    active_exc = sys.exc_info()[0] is not None
+                    try:
+                        if lock is not None:
+                            with lock:
+                                closer()
+                        else:
+                            closer()
+                    except Exception:
+                        if not active_exc:
+                            raise
+                        logger.debug("EspnHttpClient session close failed", exc_info=True)
 
     def worker(self, *, before_attempt=None, sleep_fn=None):
         """Independent Session, ledger and raw queue on the same VM gate/spool."""

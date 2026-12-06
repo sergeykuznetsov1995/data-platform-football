@@ -16,6 +16,7 @@ import fcntl
 import json
 import logging
 import os
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -94,10 +95,17 @@ def _encode_type(item: SeasonType) -> dict:
 
 
 def _decode_type(raw: Mapping) -> SeasonType:
+    if not isinstance(raw, Mapping):
+        raise ValueError("editions state type entry must be an object")
+    raw_id = raw["id"]
+    if isinstance(raw_id, bool):
+        raise ValueError("editions state type id must be an integer")
     start, end = raw.get("start_date"), raw.get("end_date")
     source_type_id = raw.get("source_type_id")
+    if isinstance(source_type_id, bool):
+        raise ValueError("editions state source_type_id must be an integer")
     return SeasonType(
-        id=int(raw["id"]),
+        id=int(raw_id),
         name=raw.get("name"),
         start_date=date.fromisoformat(start) if start else None,
         end_date=date.fromisoformat(end) if end else None,
@@ -134,27 +142,47 @@ def _decode(text: str) -> EditionsSnapshot:
     document = json.loads(text)
     if not isinstance(document, dict) or document.get("version") != STATE_VERSION:
         raise ValueError("unknown editions state format")
-    refreshed_at = datetime.fromisoformat(document["refreshed_at"])
+    refreshed_raw = document["refreshed_at"]
+    if not isinstance(refreshed_raw, str):
+        raise ValueError("editions state refreshed_at must be an ISO string")
+    refreshed_at = datetime.fromisoformat(refreshed_raw)
     if refreshed_at.tzinfo is None:
         raise ValueError("editions state refreshed_at must be timezone-aware")
-    return EditionsSnapshot(
-        refreshed_at,
-        tuple(
+    raw_editions = document["editions"]
+    if not isinstance(raw_editions, list):
+        raise ValueError("editions state editions must be a list")
+    raw_failed = document.get("failed", {})
+    if not isinstance(raw_failed, Mapping):
+        raise ValueError("editions state failed must be an object")
+    editions_out: list[EditionState] = []
+    for item in raw_editions:
+        if not isinstance(item, Mapping):
+            raise ValueError("editions state entry must be an object")
+        raw_year = item["year"]
+        raw_open = item["open"]
+        raw_types = item.get("types", ())
+        if isinstance(raw_year, bool) or not isinstance(raw_open, bool):
+            raise ValueError("editions state year/open has invalid type")
+        if not isinstance(raw_types, (list, tuple)):
+            raise ValueError("editions state types must be a list")
+        if not isinstance(item["slug"], str) or not isinstance(item["display_name"], str):
+            raise ValueError("editions state slug/display_name must be strings")
+        editions_out.append(
             EditionState(
                 item["slug"],
-                int(item["year"]),
+                int(raw_year),
                 item["display_name"],
                 date.fromisoformat(item["start"]),
                 date.fromisoformat(item["end"]),
                 # A file written before the types were kept has no such key.
-                types=tuple(
-                    _decode_type(raw) for raw in item.get("types", ())
-                ),
-                open=bool(item["open"]),
+                types=tuple(_decode_type(raw) for raw in raw_types),
+                open=raw_open,
             )
-            for item in document["editions"]
-        ),
-        {str(key): str(value) for key, value in document.get("failed", {}).items()},
+        )
+    return EditionsSnapshot(
+        refreshed_at,
+        tuple(editions_out),
+        {str(key): str(value) for key, value in raw_failed.items()},
     )
 
 
@@ -173,9 +201,17 @@ def load(path: Path) -> EditionsSnapshot | None:
 def save(path: Path, snapshot: EditionsSnapshot) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(_encode(snapshot), encoding="utf-8")
-    os.replace(temporary, path)
+    temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
+    payload = _encode(snapshot)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
@@ -187,8 +223,10 @@ def _locked(path: Path) -> Iterator[None]:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 def refresh(

@@ -10,6 +10,7 @@ visible in Trino.  The DAG side (``ensure_journal_table`` once, then
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
@@ -71,6 +72,8 @@ def journal_rows(
         requested_at = (
             datetime.fromisoformat(entry.requested_at) if entry.requested_at else None
         )
+        if requested_at is not None and requested_at.tzinfo is not None:
+            requested_at = requested_at.astimezone(timezone.utc)
         rows.append(
             {
                 "request_date": requested_at.date() if requested_at else None,
@@ -103,6 +106,10 @@ def journal_rows(
 def _literal(value: Any, sql_type: str) -> str:
     if value is None:
         return "NULL"
+    if sql_type == "boolean":
+        if not isinstance(value, bool):
+            raise TypeError("boolean SQL literal requires bool")
+        return "true" if value else "false"
     if sql_type == "date":
         return f"DATE '{value.isoformat()}'"
     if sql_type.startswith("timestamp"):
@@ -110,9 +117,16 @@ def _literal(value: Any, sql_type: str) -> str:
             value = value.astimezone(timezone.utc).replace(tzinfo=None)
         return f"TIMESTAMP '{value.isoformat(sep=' ', timespec='microseconds')}'"
     if sql_type in ("integer", "bigint"):
+        if isinstance(value, bool):
+            raise TypeError(f"{sql_type} SQL literal rejects bool")
         return str(int(value))
     if sql_type == "double":
-        return repr(float(value))
+        if isinstance(value, bool):
+            raise TypeError("double SQL literal rejects bool")
+        num = float(value)
+        if not math.isfinite(num):
+            raise ValueError("double SQL literal must be finite")
+        return repr(num)
     return "'" + str(value).replace("'", "''") + "'"
 
 

@@ -1,5 +1,7 @@
 """Bounded fetch scheduling; callers alone publish results and query Trino."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import logging
+import sys
 import time
 
 WORKERS = (1, 2, 4, 8)
@@ -77,6 +79,17 @@ def bounded_fetch(items, fetch, *, limit, check, client_factory, tick=lambda: No
         if stopped is not None:
             raise stopped
     finally:
+        active_exc = sys.exc_info()[0] is not None
         pool.shutdown(wait=True, cancel_futures=True)
+        first_flush_exc = None
         for client in clients.values():
-            client.flush()
+            try:
+                client.flush()
+            except Exception as flush_exc:
+                logging.getLogger(__name__).warning(
+                    'bounded_fetch client flush failed: %s', flush_exc, exc_info=True
+                )
+                if first_flush_exc is None:
+                    first_flush_exc = flush_exc
+        if first_flush_exc is not None and not active_exc:
+            raise first_flush_exc

@@ -45,6 +45,9 @@ import json
 import os
 import re
 import subprocess
+import urllib.parse
+import urllib.request
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -272,19 +275,20 @@ def evaluate(now, dag_rows, bronze):
 
 
 def tg_send(text):
-    """Тем же ботом и чатом, что tg-send.sh, но с проверкой ответа API."""
+    """Тем же ботом и чатом, что tg-send.sh, но в процессе без утечки токена в argv."""
     try:
-        env = dict(ln.split("=", 1) for ln in TG_ENV.read_text().splitlines()
+        env = dict(ln.split("=", 1) for ln in TG_ENV.read_text(encoding="utf-8").splitlines()
                    if "=" in ln and not ln.lstrip().startswith("#"))
         token = env["TELEGRAM_BOT_TOKEN"].strip().strip("'\"")
         chat = env["TELEGRAM_CHAT_ID"].strip().strip("'\"")
-        r = subprocess.run(["curl", "-s", "--max-time", "10",
-                            f"https://api.telegram.org/bot{token}/sendMessage",
-                            "-d", f"chat_id={chat}",
-                            "--data-urlencode", f"text=[{os.uname().nodename}] {text}"],
-                           capture_output=True, text=True, timeout=20)
-        return r.returncode == 0 and json.loads(r.stdout).get("ok") is True
-    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        data = urllib.parse.urlencode(
+            {"chat_id": chat, "text": f"[{os.uname().nodename}] {text}"}
+        ).encode("utf-8")
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        with urllib.request.urlopen(url, data=data, timeout=10) as resp:
+            payload = json.load(resp)
+            return isinstance(payload, dict) and payload.get("ok") is True
+    except Exception:
         return False
 
 
@@ -371,18 +375,32 @@ def escalate(rule, ep, text, now, dry_run):
 
 def load_state(path):
     try:
-        st = json.loads(path.read_text())
+        st = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         st = {}
-    st.setdefault("episodes", {})
-    st.setdefault("pending", [])
+    if not isinstance(st, dict):
+        st = {}
+    if not isinstance(st.get("episodes"), dict):
+        st["episodes"] = {}
+    if not isinstance(st.get("pending"), list):
+        st["pending"] = []
     return st
 
 
 def save_state(path, state):
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=0))
-    os.replace(tmp, path)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}")
+    payload = json.dumps(state, ensure_ascii=False, indent=0)
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def send_pending(state, now):
@@ -438,54 +456,54 @@ def main(argv=None):
         ap.error("--dry-run пишет state: укажите отдельный --state, боевой не трогаем")
 
     args.state.parent.mkdir(parents=True, exist_ok=True)
-    lock = open(args.state.with_name(args.state.name + ".lock"), "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        print("espn_stall_watch: предыдущий запуск ещё идёт — выхожу")
+    with open(args.state.with_name(args.state.name + ".lock"), "w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("espn_stall_watch: предыдущий запуск ещё идёт — выхожу")
+            return 0
+
+        now = parse_ts(args.now) if args.now else datetime.now(timezone.utc)
+        dag_rows = read_dags()
+        bronze = read_bronze(now)
+        alerts = evaluate(now, dag_rows, bronze)
+        waves = read_red_waves()
+        downgrades = read_downgrades(now)
+
+        state = load_state(args.state)
+        msgs, bits = [], []
+        if bronze is None:
+            bits.append("stall=trino_unavailable")
+        for rule in ("paused", "stall"):
+            if rule in alerts:
+                episode(state, rule, alerts[rule], now, msgs, bits, args.dry_run)
+        if waves is None:
+            bits.append("red=no_wave_log")
+        else:
+            for rule, text in evaluate_red(waves, state["episodes"]).items():
+                episode(state, rule, text, now, msgs, bits, args.dry_run, issue=False)
+        if downgrades is None:
+            bits.append("downgrade=no_recheck_log")
+        else:
+            for rule, text in evaluate_downgrade(downgrades).items():
+                episode(state, rule, text, now, msgs, bits, args.dry_run, issue=False)
+
+        failed = 0
+        if args.dry_run:
+            for text in msgs:
+                print("DRY:", text)
+        else:
+            for text in msgs:
+                state["pending"].append({"text": text, "at": fmt_ts(now)})
+            failed = send_pending(state, now)
+        save_state(args.state, state)
+        dags_txt = ("metadb_unavailable" if dag_rows is None
+                    else ",".join(f"{d}={p}" for d, p in dag_rows) or "none")
+        bronze_txt = "?" if bronze is None else f"{bronze[0]} last={bronze[1] or '-'}"
+        print(f"espn_stall_watch: alerts={len(msgs)} dags={dags_txt} fresh{STALL_H}h={bronze_txt} "
+              f"{' '.join(bits)}{' now=' + args.now if args.now else ''}"
+              + (f" send_failed={failed} pending={len(state['pending'])}" if failed or state["pending"] else ""))
         return 0
-
-    now = parse_ts(args.now) if args.now else datetime.now(timezone.utc)
-    dag_rows = read_dags()
-    bronze = read_bronze(now)
-    alerts = evaluate(now, dag_rows, bronze)
-    waves = read_red_waves()
-    downgrades = read_downgrades(now)
-
-    state = load_state(args.state)
-    msgs, bits = [], []
-    if bronze is None:
-        bits.append("stall=trino_unavailable")
-    for rule in ("paused", "stall"):
-        if rule in alerts:
-            episode(state, rule, alerts[rule], now, msgs, bits, args.dry_run)
-    if waves is None:
-        bits.append("red=no_wave_log")
-    else:
-        for rule, text in evaluate_red(waves, state["episodes"]).items():
-            episode(state, rule, text, now, msgs, bits, args.dry_run, issue=False)
-    if downgrades is None:
-        bits.append("downgrade=no_recheck_log")
-    else:
-        for rule, text in evaluate_downgrade(downgrades).items():
-            episode(state, rule, text, now, msgs, bits, args.dry_run, issue=False)
-
-    failed = 0
-    if args.dry_run:
-        for text in msgs:
-            print("DRY:", text)
-    else:
-        for text in msgs:
-            state["pending"].append({"text": text, "at": fmt_ts(now)})
-        failed = send_pending(state, now)
-    save_state(args.state, state)
-    dags_txt = ("metadb_unavailable" if dag_rows is None
-                else ",".join(f"{d}={p}" for d, p in dag_rows) or "none")
-    bronze_txt = "?" if bronze is None else f"{bronze[0]} last={bronze[1] or '-'}"
-    print(f"espn_stall_watch: alerts={len(msgs)} dags={dags_txt} fresh{STALL_H}h={bronze_txt} "
-          f"{' '.join(bits)}{' now=' + args.now if args.now else ''}"
-          + (f" send_failed={failed} pending={len(state['pending'])}" if failed or state["pending"] else ""))
-    return 0
 
 
 if __name__ == "__main__":

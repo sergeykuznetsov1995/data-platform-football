@@ -21,6 +21,7 @@ from scrapers.espn.trino_manager import EspnTrinoTableManager
 
 day = sys.argv[1]
 unknown = f'• ESPN история {day[8:10]}.{day[5:7]}: не посчитано ⚠️'
+client = None
 try:
     client = EspnTrinoTableManager()
     queue = client.execute_query(render_queue_sql(day))
@@ -29,7 +30,7 @@ try:
         raise ValueError('invalid report shape')
     # Never interpret null, negative or fractional counters as a healthy day.
     for value in list(queue[0]) + list(journal[0]):
-        if value is None or int(value) != value or value < 0:
+        if value is None or isinstance(value, bool) or int(value) != value or value < 0:
             raise ValueError('invalid counter')
     try:
         capability = client.execute_query(render_capability_sql())
@@ -48,6 +49,13 @@ try:
     print(line)
 except Exception:
     print(unknown)
+finally:
+    closer = getattr(client, 'close', None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:
+            pass
 '''
 
 
