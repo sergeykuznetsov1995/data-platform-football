@@ -882,7 +882,7 @@ class SharedSourceCircuit:
                         )
                     if created:
                         os.fchmod(next_descriptor, 0o700)
-                except Exception:
+                except BaseException:
                     if next_descriptor is not None:
                         os.close(next_descriptor)
                     raise
@@ -896,6 +896,10 @@ class SharedSourceCircuit:
             raise SourceCircuitConfigurationError(
                 "WhoScored source circuit parent is unavailable"
             ) from exc
+        except BaseException:
+            if current_descriptor is not None:
+                os.close(current_descriptor)
+            raise
 
     def _validate_parent_identity(self, parent_descriptor: int) -> None:
         """Verify that the pinned directory is still at the configured path."""

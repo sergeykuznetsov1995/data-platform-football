@@ -361,12 +361,14 @@ class DailyByteCounter:
             with self._lock:
                 while True:
                     descriptor = os.open(self.path, flags, 0o600)
+                    locked = False
                     try:
                         metadata = os.fstat(descriptor)
                         if not stat.S_ISREG(metadata.st_mode):
                             raise OSError("daily byte counter is not a regular file")
                         os.fchmod(descriptor, 0o600)
                         fcntl.flock(descriptor, fcntl.LOCK_EX)
+                        locked = True
                         current = os.stat(self.path, follow_symlinks=False)
                         # Replacement can leave a waiter on the old inode (#1479).
                         if (metadata.st_dev, metadata.st_ino) != (
@@ -387,6 +389,7 @@ class DailyByteCounter:
                         totals.setdefault(lane, 0)
                         totals[lane] += max(0, wire_bytes)
                         data = {key: data[key] for key in sorted(data)[-35:]}
+                        temporary_fd = -1
                         temporary_path = None
                         try:
                             temporary_fd, temporary_path = tempfile.mkstemp(
@@ -395,6 +398,7 @@ class DailyByteCounter:
                             with os.fdopen(
                                 temporary_fd, "w", encoding="utf-8"
                             ) as stream:
+                                temporary_fd = -1
                                 os.fchmod(stream.fileno(), 0o600)
                                 json.dump(data, stream, sort_keys=True)
                                 stream.flush()
@@ -402,12 +406,20 @@ class DailyByteCounter:
                             os.replace(temporary_path, self.path)
                             temporary_path = None
                         finally:
+                            if temporary_fd >= 0:
+                                os.close(temporary_fd)
                             if temporary_path is not None:
-                                os.unlink(temporary_path)
+                                try:
+                                    os.unlink(temporary_path)
+                                except FileNotFoundError:
+                                    pass
                         return
                     finally:
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
-                        os.close(descriptor)
+                        try:
+                            if locked:
+                                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        finally:
+                            os.close(descriptor)
         except OSError:
             logging.getLogger(__name__).warning(
                 "WhoScored daily byte counter update failed (#1479)"
@@ -457,12 +469,14 @@ class JsonlRequestLedger:
         )
         with self._lock:
             descriptor = os.open(path, flags, 0o600)
+            locked = False
             try:
                 metadata = os.fstat(descriptor)
                 if not stat.S_ISREG(metadata.st_mode):
                     raise OSError("request ledger is not a regular file")
                 os.fchmod(descriptor, 0o600)
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
+                locked = True
                 pending = memoryview(rendered)
                 while pending:
                     written = os.write(descriptor, pending)
@@ -471,8 +485,11 @@ class JsonlRequestLedger:
                     pending = pending[written:]
                 os.fsync(descriptor)
             finally:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
-                os.close(descriptor)
+                try:
+                    if locked:
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                finally:
+                    os.close(descriptor)
 
 
 class ProxyUnavailable(RuntimeError):
@@ -1323,6 +1340,20 @@ class WhoScoredTransport:
         self.budgets = budgets or TransportBudgets()
         self.request_timeout = request_timeout
         self.browser_timeout_ms = browser_timeout_ms
+        for backoff_name, backoff_raw in (
+            ("direct_http_retry_backoff_seconds", direct_http_retry_backoff_seconds),
+            ("browser_retry_backoff_seconds", browser_retry_backoff_seconds),
+            ("browser_retry_jitter_seconds", browser_retry_jitter_seconds),
+        ):
+            if (
+                isinstance(backoff_raw, bool)
+                or not isinstance(backoff_raw, (int, float))
+                or not math.isfinite(float(backoff_raw))
+                or float(backoff_raw) < 0
+            ):
+                raise ValueError(
+                    f"{backoff_name} must be a finite non-negative number"
+                )
         self.direct_http_attempts = direct_http_attempts
         self.direct_http_retry_backoff_seconds = float(
             direct_http_retry_backoff_seconds
@@ -1373,7 +1404,19 @@ class WhoScoredTransport:
         if direct_http_session is not None:
             # An injected session is not ours to replace on a member swap.
             self._pool_manager = None
-        self._direct_fs = direct_fs_client or FlareSolverrClient(url=flaresolverr_url)
+        try:
+            self._direct_fs = direct_fs_client or FlareSolverrClient(
+                url=flaresolverr_url
+            )
+        except BaseException:
+            if self._owns_direct_http_session:
+                closer = getattr(self._direct_http, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+            raise
         self.stats = TransportStats()
         self._browser_sessions: dict[TransportRoute, _BrowserSession] = {}
         # A structured feed behind one validated stage bootstrap consistently
@@ -1662,10 +1705,11 @@ class WhoScoredTransport:
         replacement = manager.get_http_proxy_url(excluded_http_urls=excluded_urls)
         if replacement is None:
             return False
+        new_session = self._new_http_session(replacement)
         previous = self._direct_http
         self._pool_proxy_url = replacement
         self._pool_member_ids.setdefault(replacement, len(self._pool_member_ids) + 1)
-        self._direct_http = self._new_http_session(replacement)
+        self._direct_http = new_session
         self._stage_http_context = None
         # A browser session keeps the member it was opened with.
         self._drop_browser_session(self._direct_fs, TransportRoute.DIRECT_FLARESOLVERR)
@@ -4012,12 +4056,18 @@ class WhoScoredTransport:
         resources = [self._direct_http, self._direct_fs]
         seen: set[int] = set()
         for resource in resources:
-            if id(resource) in seen:
+            if resource is None or id(resource) in seen:
                 continue
             seen.add(id(resource))
             close = getattr(resource, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception:
+                    logger.debug(
+                        "WhoScoredTransport resource close failed",
+                        exc_info=True,
+                    )
 
     def __enter__(self) -> "WhoScoredTransport":
         return self

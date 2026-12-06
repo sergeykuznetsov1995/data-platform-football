@@ -30,12 +30,14 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping, Optional, Sequence
@@ -170,6 +172,7 @@ def _parse_run_slot(value: str) -> datetime_lib.datetime:
 
 HISTORY_STATE_PATH = "/opt/airflow/logs/whoscored-history.sqlite3"
 HISTORY_MAX_WORKERS = 4
+HISTORY_WORKER_TIMEOUT_SECONDS = 2640.0
 
 
 def _history_workers(value: str) -> int:
@@ -533,6 +536,19 @@ def _new_repository() -> Any:
     from scrapers.whoscored.repository import WhoScoredRepository
 
     return WhoScoredRepository()
+
+
+@contextmanager
+def _closing_repository(repository: Any):
+    try:
+        yield repository
+    finally:
+        closer = getattr(repository, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                logger.debug("WhoScored repository close failed", exc_info=True)
 
 
 def _scope_value(value: Any) -> RunnerScope:
@@ -1186,9 +1202,11 @@ def _airflow_attempt_report_identity(
 def _write_bytes_atomically(path: Path, payload: bytes, *, replace: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    fd_open = True
     try:
         os.fchmod(fd, 0o640)
         with os.fdopen(fd, "wb") as handle:
+            fd_open = False
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1206,12 +1224,16 @@ def _write_bytes_atomically(path: Path, payload: bytes, *, replace: bool) -> Non
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
-    except Exception:
+    finally:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-        raise
 
 
 def _write_report(path: str, report: Mapping[str, Any]) -> None:
@@ -1655,17 +1677,23 @@ def _run_history(args, service_cls, report):
         report["history"] = {"reason": "disabled", "attempted": 0}
         return _finish(report, args.output)
     try:
-        repository = _new_repository()
-        if args.worker is None or os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
-            repository.ensure_schema()
-            os.environ["WHOSCORED_SCHEMA_READY"] = "1"
-        checkpoint = history_state.HistoryState(HISTORY_STATE_PATH)
-        count = _history_workers_for_pool(args.workers) if args.worker is None else 1
-        if count > 1:
-            _run_history_workers(args, report, count)
-        else:
-            _run_history_chunk(args, service_cls, report, repository, checkpoint,
-                               args.worker or (0, 1))
+        with _closing_repository(_new_repository()) as repository:
+            if args.worker is None or os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
+                repository.ensure_schema()
+                os.environ["WHOSCORED_SCHEMA_READY"] = "1"
+            checkpoint = history_state.HistoryState(HISTORY_STATE_PATH)
+            count = _history_workers_for_pool(args.workers) if args.worker is None else 1
+            if count > 1:
+                _run_history_workers(args, report, count)
+            else:
+                _run_history_chunk(
+                    args,
+                    service_cls,
+                    report,
+                    repository,
+                    checkpoint,
+                    args.worker or (0, 1),
+                )
     except Exception as exc:
         report["errors"].append(f"history: {exc}")
         report["error_details"].append({"scope": None, "entity": "history",
@@ -1743,11 +1771,95 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
 
 
 def _spawn_history_worker(args, index: int, count: int, output: str):
-    return subprocess.Popen([
-        sys.executable, os.path.abspath(__file__), "history",
-        "--split-lanes", args.split_lanes, "--transport-policy", args.transport_policy,
-        "--worker", f"{index}/{count}", "--output", output,
-    ])
+    return subprocess.Popen(
+        [
+            sys.executable,
+            os.path.abspath(__file__),
+            "history",
+            "--split-lanes",
+            args.split_lanes,
+            "--transport-policy",
+            args.transport_policy,
+            "--worker",
+            f"{index}/{count}",
+            "--output",
+            output,
+        ],
+        start_new_session=True,
+    )
+
+
+def _history_worker_timeout_seconds() -> float:
+    raw = os.environ.get("WHOSCORED_HISTORY_WORKER_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return HISTORY_WORKER_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "WHOSCORED_HISTORY_WORKER_TIMEOUT_SECONDS must be positive"
+        ) from exc
+    if value <= 0 or value != value or value == float("inf"):
+        raise ValueError("WHOSCORED_HISTORY_WORKER_TIMEOUT_SECONDS must be positive")
+    return value
+
+
+def _wait_history_worker(process: Any, *, timeout_seconds: float) -> int:
+    try:
+        return int(process.wait(timeout=max(0.001, timeout_seconds)))
+    except TypeError:
+        return int(process.wait())
+
+
+def _reap_history_workers(processes: Sequence[Any]) -> None:
+    for process in processes:
+        poll = getattr(process, "poll", None)
+        pid = getattr(process, "pid", None)
+        if callable(poll):
+            if poll() is not None:
+                continue
+        elif pid is None:
+            continue
+        is_valid_pgid = (
+            not isinstance(pid, bool)
+            and isinstance(pid, int)
+            and pid > 0
+            and hasattr(os, "killpg")
+        )
+        if is_valid_pgid:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        else:
+            terminate = getattr(process, "terminate", None)
+            if callable(terminate):
+                try:
+                    terminate()
+                except OSError:
+                    pass
+        try:
+            process.wait(timeout=2.0)
+        except Exception:
+            pass
+        if callable(poll) and poll() is not None:
+            continue
+        if is_valid_pgid:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            kill = getattr(process, "kill", None)
+            if callable(kill):
+                try:
+                    kill()
+                except OSError:
+                    pass
+        try:
+            process.wait(timeout=1.0)
+        except Exception:
+            pass
 
 
 def _history_workers_for_pool(requested: int) -> int:
@@ -1775,34 +1887,72 @@ def _run_history_workers(args, report, count):
     # must still wait for, and merge, the workers already running.
     processes = []
     spawn_error = None
-    for index, output in enumerate(outputs):
-        try:
-            processes.append(_spawn_history_worker(args, index, count, output))
-        except Exception as exc:
-            spawn_error = (index, exc)
-            break
     workers = []
-    for index, (process, output) in enumerate(zip(processes, outputs)):
-        code = process.wait()
-        try:
-            child = json.loads(Path(output).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            child = None
-        if not isinstance(child, dict) or child.get("command") != "history":
-            _worker_failed(report, f"history worker {index} exited {code} without a report")
-            workers.append({"worker": index, "reason": "no_report", "attempted": 0})
-            continue
-        # A worker that raised has no "history" part, but its error, scopes
-        # and producer commits are real and stay in the pass report.
-        _merge_history_worker(report, child)
-        part = child.get("history")
-        if not isinstance(part, dict):
-            part = {"reason": "failed", "attempted": 0}
-            if child.get("status") == "success":
-                _worker_failed(report, f"history worker {index} report has no history")
-        if code != 0 and child.get("status") == "success":
-            _worker_failed(report, f"history worker {index} exited {code} after a green report")
-        workers.append({"worker": index, **part})
+    deadline = time.monotonic() + _history_worker_timeout_seconds()
+    prev_sigterm = None
+    installed_sigterm = False
+    if (
+        hasattr(signal, "SIGTERM")
+        and threading.current_thread() is threading.main_thread()
+    ):
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + int(signum))
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    try:
+        for index, output in enumerate(outputs):
+            try:
+                processes.append(_spawn_history_worker(args, index, count, output))
+            except Exception as exc:
+                spawn_error = (index, exc)
+                break
+        for index, (process, output) in enumerate(zip(processes, outputs)):
+            remaining = max(0.001, deadline - time.monotonic())
+            try:
+                code = _wait_history_worker(process, timeout_seconds=remaining)
+            except subprocess.TimeoutExpired:
+                _reap_history_workers([process])
+                _worker_failed(
+                    report,
+                    f"history worker {index} timed out waiting for completion",
+                )
+                workers.append({"worker": index, "reason": "timeout", "attempted": 0})
+                continue
+            try:
+                child = json.loads(Path(output).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                child = None
+            if not isinstance(child, dict) or child.get("command") != "history":
+                _worker_failed(
+                    report, f"history worker {index} exited {code} without a report"
+                )
+                workers.append({"worker": index, "reason": "no_report", "attempted": 0})
+                continue
+            # A worker that raised has no "history" part, but its error, scopes
+            # and producer commits are real and stay in the pass report.
+            _merge_history_worker(report, child)
+            part = child.get("history")
+            if not isinstance(part, dict):
+                part = {"reason": "failed", "attempted": 0}
+                if child.get("status") == "success":
+                    _worker_failed(
+                        report, f"history worker {index} report has no history"
+                    )
+            if code != 0 and child.get("status") == "success":
+                _worker_failed(
+                    report, f"history worker {index} exited {code} after a green report"
+                )
+            workers.append({"worker": index, **part})
+    finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                _reap_history_workers(processes)
+            finally:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        else:
+            _reap_history_workers(processes)
     if spawn_error is not None:
         index, exc = spawn_error
         _worker_failed(report, f"history worker {index} could not start: "
@@ -1916,15 +2066,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.command == "discover":
         try:
-            repository = _new_repository()
-            repository.ensure_schema()
-            _run_discover(
-                service_cls,
-                repository,
-                report,
-                full_history=args.full_history,
-                as_of_date=args.as_of_date,
-            )
+            with _closing_repository(_new_repository()) as repository:
+                repository.ensure_schema()
+                _run_discover(
+                    service_cls,
+                    repository,
+                    report,
+                    full_history=args.full_history,
+                    as_of_date=args.as_of_date,
+                )
         except _proxy_unavailable_type() as exc:
             _mark_source_unavailable(report, exc)
         except Exception as exc:
@@ -1941,9 +2091,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _finish(report, args.output)
 
     if args.command in {"daily", "backfill", "replay"}:
+        cleanup_stack = ExitStack()
+        with cleanup_stack:
+            return _run_scoped_workflow(
+                args=args,
+                scopes=scopes,
+                resumed_backfill_plan=resumed_backfill_plan,
+                service_cls=service_cls,
+                report=report,
+                cleanup_stack=cleanup_stack,
+            )
+
+    raise AssertionError(f"unhandled WhoScored workflow command: {args.command}")
+
+
+def _run_scoped_workflow(
+    *,
+    args: argparse.Namespace,
+    scopes: list[RunnerScope],
+    resumed_backfill_plan: Optional[dict[str, Any]],
+    service_cls: Any,
+    report: dict[str, Any],
+    cleanup_stack: ExitStack,
+) -> int:
+    if True:
         backfill_discovery_result = None
         try:
-            repository = _new_repository()
+            repository = cleanup_stack.enter_context(
+                _closing_repository(_new_repository())
+            )
             if os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
                 repository.ensure_schema()
                 os.environ["WHOSCORED_SCHEMA_READY"] = "1"
@@ -2337,8 +2513,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 _record_error(report, record, owner, "backfill", exc)
                 _set_scope_status(record)
         return _finish(report, args.output)
-
-    raise AssertionError(f"unhandled WhoScored workflow command: {args.command}")
 
 
 if __name__ == "__main__":

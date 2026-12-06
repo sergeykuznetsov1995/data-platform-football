@@ -552,6 +552,7 @@ def _card_rows(
             isinstance(raw_event, list)
             and len(raw_event) == 2
             and isinstance(raw_event[0], int)
+            and not isinstance(raw_event[0], bool)
         ):
             code = _source_int(raw_event[0], "card source code")
             if code in seen_codes:

@@ -27,7 +27,7 @@ text below verbatim, so change it only together with that copy):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Collection, Iterable, Optional, Sequence
 
@@ -275,9 +275,11 @@ def _age_hours(value: Any, now: datetime) -> Optional[float]:
     if value is None:
         return None
     if isinstance(value, str):
-        value = datetime.fromisoformat(value)
+        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if value.tzinfo is not None:
-        value = value.replace(tzinfo=None)
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    if now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
     return (now - value).total_seconds() / 3600.0
 
 

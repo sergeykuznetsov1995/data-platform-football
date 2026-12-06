@@ -404,37 +404,44 @@ class WhoScoredScopeRowSpool:
             prefix="whoscored-scope-",
             dir=configured_root,
         )
-        os.chmod(self._temporary.name, 0o700)
-        self.path = Path(self._temporary.name) / "rows.sqlite3"
-        self._connection = sqlite3.connect(str(self.path))
-        page_size = int(self._connection.execute("PRAGMA page_size").fetchone()[0])
-        max_bytes = _SCOPE_SPOOL_DB_MAX_BYTES_BY_TABLE.get(
-            table, _SCOPE_SPOOL_DB_DEFAULT_MAX_BYTES
-        )
-        max_page_count = max_bytes // page_size
-        applied_max = int(
-            self._connection.execute(
-                f"PRAGMA max_page_count={max_page_count}"
-            ).fetchone()[0]
-        )
-        if applied_max != max_page_count:
-            raise RuntimeError("WhoScored scope spool disk ceiling was not applied")
-        # A disk journal keeps per-stage rollback bounded by disk rather than
-        # retaining the undo log in Python/SQLite heap memory.
-        self._connection.execute("PRAGMA journal_mode=DELETE")
-        self._connection.execute("PRAGMA synchronous=OFF")
-        self._connection.execute("PRAGMA temp_store=FILE")
-        self._connection.execute("PRAGMA cache_size=-2048")
-        self._connection.execute(
-            "CREATE TABLE rows ("
-            "ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "entity_key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL)"
-        )
-        self._connection.commit()
+        self._connection: Optional[sqlite3.Connection] = None
         self._count = 0
         self._columns: set[str] = set()
         self._stage_snapshot: Optional[tuple[int, set[str]]] = None
         self._closed = False
+        try:
+            os.chmod(self._temporary.name, 0o700)
+            self.path = Path(self._temporary.name) / "rows.sqlite3"
+            self._connection = sqlite3.connect(str(self.path))
+            page_size = int(
+                self._connection.execute("PRAGMA page_size").fetchone()[0]
+            )
+            max_bytes = _SCOPE_SPOOL_DB_MAX_BYTES_BY_TABLE.get(
+                table, _SCOPE_SPOOL_DB_DEFAULT_MAX_BYTES
+            )
+            max_page_count = max_bytes // page_size
+            applied_max = int(
+                self._connection.execute(
+                    f"PRAGMA max_page_count={max_page_count}"
+                ).fetchone()[0]
+            )
+            if applied_max != max_page_count:
+                raise RuntimeError("WhoScored scope spool disk ceiling was not applied")
+            # A disk journal keeps per-stage rollback bounded by disk rather than
+            # retaining the undo log in Python/SQLite heap memory.
+            self._connection.execute("PRAGMA journal_mode=DELETE")
+            self._connection.execute("PRAGMA synchronous=OFF")
+            self._connection.execute("PRAGMA temp_store=FILE")
+            self._connection.execute("PRAGMA cache_size=-2048")
+            self._connection.execute(
+                "CREATE TABLE rows ("
+                "ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "entity_key TEXT NOT NULL UNIQUE, payload BLOB NOT NULL)"
+            )
+            self._connection.commit()
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
     def _entity_key(row: Mapping[str, Any]) -> str:
@@ -594,10 +601,17 @@ class WhoScoredScopeRowSpool:
     def close(self) -> None:
         if self._closed:
             return
-        self.rollback_stage()
-        self._connection.close()
-        self._temporary.cleanup()
-        self._closed = True
+        try:
+            try:
+                if self._connection is not None:
+                    self.rollback_stage()
+            finally:
+                if self._connection is not None:
+                    self._connection.close()
+        finally:
+            self._closed = True
+            if self._temporary is not None:
+                self._temporary.cleanup()
 
 
 # The physical schema of every source business table is a source contract, not
@@ -1862,8 +1876,20 @@ class WhoScoredRepository:
         catalog: str = "iceberg",
         schema: str = "bronze",
     ) -> None:
+        self._owns_writer = writer is None
+        self._owns_trino = writer is None and trino is None
         self.writer = writer or WhoScoredWriter(catalog=catalog)
-        self.trino = trino or self.writer._get_trino_manager()
+        try:
+            self.trino = trino or self.writer._get_trino_manager()
+        except BaseException:
+            if self._owns_writer:
+                closer = getattr(self.writer, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+            raise
         # An injected Trino manager must also back writes.  Otherwise the
         # writer lazily opens a second connection using environment defaults.
         if writer is None and trino is not None:
@@ -1883,6 +1909,44 @@ class WhoScoredRepository:
         ] = {}
         # Dictionary digests already stored; loaded once per process.
         self._event_type_dictionaries: Optional[set[str]] = None
+
+    def close(self) -> None:
+        resources: list[Any] = []
+        writer = getattr(self, "writer", None)
+        owns_trino = getattr(self, "_owns_trino", False)
+        if owns_trino:
+            resources.append(getattr(self, "trino", None))
+            resources.append(getattr(writer, "_trino_manager", None))
+        if getattr(self, "_owns_writer", False):
+            if (
+                not owns_trino
+                and writer is not None
+                and getattr(writer, "_trino_manager", None)
+                is getattr(self, "trino", None)
+            ):
+                writer._trino_manager = None
+            resources.append(writer)
+        seen: set[int] = set()
+        for resource in resources:
+            if resource is None or id(resource) in seen:
+                continue
+            seen.add(id(resource))
+            closer = getattr(resource, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    logger.debug(
+                        "WhoScoredRepository resource close failed",
+                        exc_info=True,
+                    )
+
+    def __enter__(self) -> "WhoScoredRepository":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc_value: Any, _traceback: Any) -> bool:
+        self.close()
+        return False
 
     @property
     def _manifest(self) -> str:
@@ -1942,18 +2006,20 @@ class WhoScoredRepository:
             )
         )
         root.mkdir(parents=True, exist_ok=True, mode=0o750)
-        handles = []
+        handles: list[tuple[Any, bool]] = []
         try:
             for identity in keys:
                 digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
                 handle = (root / f"{digest}.lock").open("a+", encoding="utf-8")
+                handles.append((handle, False))
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-                handles.append(handle)
+                handles[-1] = (handle, True)
             yield
         finally:
-            for handle in reversed(handles):
+            for handle, locked in reversed(handles):
                 try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    if locked:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 finally:
                     handle.close()
 
