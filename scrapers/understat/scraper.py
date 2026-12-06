@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Any, List, Optional
@@ -62,6 +63,8 @@ class UnderstatScraper(BaseScraper):
                 f"supported: {list(PRODUCTION_LEAGUES)}"
             )
 
+        self.source = None
+        self.client = None
         base_rate_limit = kwargs.pop("rate_limit", None)
         super().__init__(
             leagues=selected,
@@ -69,35 +72,57 @@ class UnderstatScraper(BaseScraper):
             rate_limit=base_rate_limit,
             **kwargs,
         )
-        if source is not None and client is not None:
-            raise ValueError("Pass either source or client, not both")
-        if source is None:
-            if client is None:
-                native_cache = cache_dir or os.getenv(
-                    "UNDERSTAT_CACHE_DIR",
-                    # The platform's persistent scraper-cache volume is still
-                    # mounted at ~/soccerdata; this subdirectory is owned by
-                    # the native client and imports no soccerdata runtime.
-                    str(Path.home() / "soccerdata" / "data" / "UnderstatNative"),
-                )
-                client_kwargs: dict[str, Any] = {
-                    "session": session,
-                    "cache_dir": native_cache,
-                    "requests_per_minute": (
-                        requests_per_minute or base_rate_limit or self.DEFAULT_RATE_LIMIT
-                    ),
-                }
-                optional = {
-                    "sleep": client_sleep,
-                    "monotonic": client_monotonic,
-                    "now": client_now,
-                    "jitter": client_jitter,
-                }
-                client_kwargs.update({key: value for key, value in optional.items() if value})
-                client = UnderstatClient(**client_kwargs)
-            source = UnderstatSource(client)
-        self.source = source
-        self.client = source.client
+        created_client: Optional[UnderstatClient] = None
+        try:
+            if source is not None and client is not None:
+                raise ValueError("Pass either source or client, not both")
+            if source is None:
+                if client is None:
+                    native_cache = cache_dir or os.getenv(
+                        "UNDERSTAT_CACHE_DIR",
+                        # The platform's persistent scraper-cache volume is still
+                        # mounted at ~/soccerdata; this subdirectory is owned by
+                        # the native client and imports no soccerdata runtime.
+                        str(Path.home() / "soccerdata" / "data" / "UnderstatNative"),
+                    )
+                    client_kwargs: dict[str, Any] = {
+                        "session": session,
+                        "cache_dir": native_cache,
+                        "requests_per_minute": (
+                            requests_per_minute or base_rate_limit or self.DEFAULT_RATE_LIMIT
+                        ),
+                    }
+                    optional = {
+                        "sleep": client_sleep,
+                        "monotonic": client_monotonic,
+                        "now": client_now,
+                        "jitter": client_jitter,
+                    }
+                    client_kwargs.update({key: value for key, value in optional.items() if value})
+                    created_client = UnderstatClient(**client_kwargs)
+                    client = created_client
+                source = UnderstatSource(client)
+            self.source = source
+            self.client = source.client
+        except BaseException:
+            if created_client is not None and session is None:
+                try:
+                    created_client.close()
+                except Exception:
+                    pass
+            try:
+                writer = getattr(self, "_iceberg_writer", None)
+                manager = getattr(writer, "_trino_manager", None)
+                close_mgr = getattr(manager, "close", None)
+                if callable(close_mgr):
+                    close_mgr()
+            except Exception:
+                pass
+            try:
+                super().close()
+            except Exception:
+                pass
+            raise
 
     def discover_scopes(self, *, force_refresh: bool = True) -> tuple[UnderstatScope, ...]:
         return self.source.catalog.discover_scopes(force_refresh=force_refresh)
@@ -217,8 +242,12 @@ class UnderstatScraper(BaseScraper):
             df = df.copy()
             for column in FORECAST_COLUMNS:
                 if column in df:
+                    if df[column].map(pd.api.types.is_bool).any():
+                        raise ValueError(f"Invalid numeric value in {column}")
                     values = pd.to_numeric(df[column], errors="raise").astype("Float64")
-                    if (df[column].notna() & values.isna()).any():
+                    if (df[column].notna() & values.isna()).any() or values.dropna().map(
+                        lambda val: not math.isfinite(float(val))
+                    ).any():
                         raise ValueError(f"Invalid numeric value in {column}")
                     df[column] = values
 
@@ -259,10 +288,49 @@ class UnderstatScraper(BaseScraper):
         )
 
     def close(self) -> None:
-        close = getattr(self.client.session, "close", None)
-        if callable(close):
-            close()
-        super().close()
+        session_closed_ok = False
+        try:
+            client = getattr(self, "client", None)
+            close_session = getattr(getattr(client, "session", None), "close", None)
+            if callable(close_session):
+                close_session()
+            session_closed_ok = True
+        finally:
+            writer_closed_ok = False
+            try:
+                writer = getattr(self, "_iceberg_writer", None)
+                manager = getattr(writer, "_trino_manager", None)
+                close_mgr = getattr(manager, "close", None)
+                if callable(close_mgr):
+                    if session_closed_ok:
+                        close_mgr()
+                    else:
+                        try:
+                            close_mgr()
+                        except Exception:
+                            pass
+                writer_closed_ok = True
+            finally:
+                if session_closed_ok and writer_closed_ok:
+                    super().close()
+                else:
+                    try:
+                        super().close()
+                    except Exception:
+                        pass
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        if exc_type is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception:
+                logger.warning(
+                    "Ignoring UnderstatScraper close error while unwinding exception",
+                    exc_info=True,
+                )
+        return False
 
 
 __all__ = ["UnderstatScraper"]

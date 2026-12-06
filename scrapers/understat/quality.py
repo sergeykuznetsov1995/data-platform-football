@@ -285,10 +285,16 @@ def _normalized_ids(values: Iterable[Any]) -> set[str]:
 def _truth_value(value: Any) -> Optional[bool]:
     if value is None or value is pd.NA or value is pd.NaT:
         return None
-    if value is True or value == 1:
-        return True
-    if value is False or value == 0:
-        return False
+    if pd.api.types.is_bool(value):
+        return bool(value)
+    if pd.api.types.is_float(value):
+        return None
+    if pd.api.types.is_integer(value):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
     if isinstance(value, str):
         normalized = value.strip().lower()
         if normalized in {"true", "1", "yes", "y"}:

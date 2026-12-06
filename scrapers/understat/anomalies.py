@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from typing import Mapping
+import math
+from typing import Any, Mapping, Optional
 
 import pandas as pd
 
@@ -22,6 +23,34 @@ ROSTER_CONTENT = (
 
 def _value(value):
     return None if pd.isna(value) else str(value)
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return False
+    if pd.api.types.is_bool(value):
+        return bool(value)
+    if pd.api.types.is_float(value):
+        return False
+    if pd.api.types.is_integer(value):
+        return int(value) == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "y"}
+    return False
+
+
+def _finite_goal_int(value: Any) -> Optional[int]:
+    if value is None or pd.api.types.is_bool(value) or pd.isna(value):
+        return None
+    if pd.api.types.is_integer(value):
+        return int(value)
+    numeric = pd.to_numeric(value, errors='coerce')
+    if pd.isna(numeric):
+        return None
+    as_float = float(numeric)
+    if not math.isfinite(as_float) or not as_float.is_integer():
+        return None
+    return int(as_float)
 
 
 def _identity(row):
@@ -88,14 +117,17 @@ def diagnose_matches(frames: Mapping[str, pd.DataFrame]) -> list[dict]:
                  team_id=key[-2], player_id=key[-1], explanation='possible debut or transfer')
 
     for row in schedule:
-        if pd.isna(row.get('is_result')) or not row.get('is_result'):
+        if not _is_truthy_flag(row.get('is_result')):
             continue
         match = _identity(row)
         observed = groups['shots'].get(match, [])
         teams = [_value(row.get('home_team_id')), _value(row.get('away_team_id'))]
-        score = [pd.to_numeric(row.get(key), errors='coerce')
-                 for key in ('home_goals', 'away_goals')]
-        if not observed or any(pd.isna(value) for value in (*teams, *score)):
+        score = [_finite_goal_int(row.get(key)) for key in ('home_goals', 'away_goals')]
+        if (
+            not observed
+            or any(value is None for value in (*teams, *score))
+            or teams[0] == teams[1]
+        ):
             emit('goal_score_unavailable', match=match)
             continue
         goals = [0, 0]
@@ -110,7 +142,7 @@ def diagnose_matches(frames: Mapping[str, pd.DataFrame]) -> list[dict]:
                 goals[1 - side if shot['result'] == 'Own Goal' else side] += 1
         if unknown:
             emit('goal_score_unavailable', match=match)
-        elif goals != [int(value) for value in score]:
+        elif goals != score:
             emit('shot_goals_score_mismatch', match=match, shot_goals=goals,
-                 score=[int(value) for value in score])
+                 score=list(score))
     return signals

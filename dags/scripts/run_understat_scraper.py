@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import uuid
 from dataclasses import replace
 from datetime import datetime
@@ -112,20 +113,58 @@ def _argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _close_owned_resource(resource: Any, *, clean_exit: bool) -> None:
+    closer = getattr(resource, "close", None)
+    if not callable(closer):
+        return
+    if clean_exit:
+        closer()
+        return
+    try:
+        closer()
+    except Exception:
+        logger.warning("Failed to close Understat resource during unwind", exc_info=True)
+
+
 def _atomic_write_json(path: str | Path, payload: Mapping[str, Any]) -> None:
     target = Path(path)
+    if target.exists() and target.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    fd, temporary_raw = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    temporary = Path(temporary_raw)
+    fd_open = True
+    replaced = False
     try:
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, sort_keys=True, default=str)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd_open = False
+        with handle:
+            json.dump(
+                payload,
+                handle,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+                allow_nan=False,
+            )
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, target)
+        replaced = True
     finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _result_payload(
@@ -295,11 +334,11 @@ def _journal_early_failure(
     repository: Any = None,
 ) -> None:
     """Journal a failure raised before ``run_scope`` built its attempt."""
+    owns_repository = repository is None
     try:
         from scrapers.understat.catalog import LEAGUE_BY_CANONICAL
         from scrapers.understat.manifest import (
             CONTRACT_VERSION,
-            ManifestStatus,
             ScopeKey,
             UnderstatManifestRepository,
         )
@@ -332,10 +371,12 @@ def _journal_early_failure(
             error_message=str(exc),
             attempt_no=(latest.attempt_no + 1) if latest else 1,
         )
+        _journal_failure_best_effort(repository, attempt)
     except Exception:
         logger.exception("Unable to build the Understat early failure journal row")
-        return
-    _journal_failure_best_effort(repository, attempt)
+    finally:
+        if owns_repository and repository is not None:
+            _close_owned_resource(repository, clean_exit=False)
 
 
 def run_scope(
@@ -346,28 +387,11 @@ def run_scope(
 ) -> tuple[dict[str, Any], int]:
     """Execute one exact scope; injectable dependencies keep tests hermetic."""
 
-    from scrapers.understat import UnderstatScraper
     from scrapers.understat.catalog import (
         LEAGUE_BY_CANONICAL,
         season_slug,
     )
-    from scrapers.understat.manifest import (
-        CONTRACT_VERSION,
-        UNDERSTAT_ENTITIES,
-        ManifestStatus,
-        ScopeAttempt,
-        ScopeKey,
-        UnderstatManifestRepository,
-        new_attempt_id,
-        utc_now_iso,
-    )
-    from scrapers.understat.coverage import coverage_exceptions_for_scope
-    from scrapers.understat.quality import (
-        build_failure_attempt,
-        build_scope_attempt,
-        match_quarantine_from_quality,
-        validate_understat_scope,
-    )
+    from scrapers.understat.manifest import UnderstatManifestRepository
 
     definition = LEAGUE_BY_CANONICAL.get(args.league)
     if definition is None:
@@ -383,6 +407,50 @@ def run_scope(
         raise ValueError(
             "backfill accepts only scopes advertised by getStatData"
         )
+
+    owns_repository = repository is None
+    if repository is None:
+        repository = UnderstatManifestRepository.from_env()
+
+    try:
+        return _run_scope_body(
+            args,
+            definition=definition,
+            scraper_factory=scraper_factory,
+            repository=repository,
+        )
+    finally:
+        if owns_repository:
+            # Once _run_scope_body returns (or unwinds), publication/journaling
+            # is already finalized; close() must never discard the verdict or
+            # trigger duplicate _journal_early_failure in main().
+            _close_owned_resource(repository, clean_exit=False)
+
+
+def _run_scope_body(
+    args: argparse.Namespace,
+    *,
+    definition: Any,
+    scraper_factory: Any,
+    repository: Any,
+) -> tuple[dict[str, Any], int]:
+    from scrapers.understat import UnderstatScraper
+    from scrapers.understat.manifest import (
+        CONTRACT_VERSION,
+        UNDERSTAT_ENTITIES,
+        ManifestStatus,
+        ScopeAttempt,
+        ScopeKey,
+        new_attempt_id,
+        utc_now_iso,
+    )
+    from scrapers.understat.coverage import coverage_exceptions_for_scope
+    from scrapers.understat.quality import (
+        build_failure_attempt,
+        build_scope_attempt,
+        match_quarantine_from_quality,
+        validate_understat_scope,
+    )
 
     batch_id = str(uuid.uuid4())
     run_id = str(
@@ -408,8 +476,6 @@ def run_scope(
     probe_warnings: list[dict[str, Any]] = []
     active_scraper: Any = None
 
-    if repository is None:
-        repository = UnderstatManifestRepository.from_env()
     if scraper_factory is None:
         scraper_factory = UnderstatScraper
 
@@ -870,7 +936,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if arguments == ["--bootstrap-manifest"]:
         from scrapers.understat.manifest import UnderstatManifestRepository
 
-        UnderstatManifestRepository.from_env().bootstrap()
+        repo = UnderstatManifestRepository.from_env()
+        clean_exit = False
+        try:
+            repo.bootstrap()
+            clean_exit = True
+        finally:
+            _close_owned_resource(repo, clean_exit=clean_exit)
         return 0
     if arguments == ["--enrich-matches"]:
         try:
@@ -881,11 +953,16 @@ def main(argv: Optional[list[str]] = None) -> int:
             with UnderstatClient(cache_dir=os.getenv(
                 "UNDERSTAT_CACHE_DIR", str(Path.home() / "soccerdata/data/UnderstatNative")
             )) as client:
-                result = run_enrichment(client, UnderstatManifestRepository.from_env())
+                repo = UnderstatManifestRepository.from_env()
+                try:
+                    result = run_enrichment(client, repo)
+                finally:
+                    _close_owned_resource(repo, clean_exit=False)
         except Exception as exc:
             logger.warning("Optional Understat HTML step failed", exc_info=True)
             result = {"status": "deferred", "error": str(exc)}
-        print(json.dumps(result, ensure_ascii=False))
+        sys.stderr.flush()
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
         return 0
     args = _argument_parser().parse_args(arguments)
     try:
@@ -903,8 +980,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         logger.exception("Understat runner could not initialize the requested scope")
         _journal_early_failure(args, exc)
     if args.output != "-":
-        _atomic_write_json(args.output, result)
-    print(json.dumps(result, ensure_ascii=False, sort_keys=True, default=str))
+        try:
+            _atomic_write_json(args.output, result)
+        except Exception as exc:
+            logger.exception("Unable to write Understat output file %s", args.output)
+            errors = list(result.get("errors") or [])
+            errors.append(f"output write failed: {type(exc).__name__}: {exc}")
+            result = {**result, "errors": errors}
+            if exit_code == 0:
+                exit_code = 2
+    sys.stderr.flush()
+    print(
+        json.dumps(
+            result, ensure_ascii=False, sort_keys=True, default=str, allow_nan=False
+        ),
+        flush=True,
+    )
     return exit_code
 
 

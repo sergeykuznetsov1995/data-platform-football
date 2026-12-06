@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import math
 import json
 import logging
 from pathlib import Path
-import uuid
+import re
 from types import MappingProxyType
 from typing import Any, Mapping, Optional
 
 from .client import UnderstatHTTPError, UnderstatPayloadError, save_schema_drift_payload
-from .cache_state import atomic_json, digest, read_json
+from .cache_state import _reject_nonfinite_constant, atomic_json, digest, read_json
 
 
 logger = logging.getLogger(__name__)
@@ -60,20 +60,41 @@ def _payload_error(path: str, message: str) -> UnderstatPayloadError:
     return UnderstatPayloadError(f"getStatData.{path}: {message}")
 
 
+_INT64_MIN, _INT64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _parse_iso_date(value: Any) -> Optional[date]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        return None
+
+
 def _integer_field(row: Mapping[str, Any], field: str, path: str) -> int:
     if field not in row:
         raise _payload_error(path, f"missing required field {field!r}")
     value = row[field]
     if isinstance(value, bool):
         raise _payload_error(path, f"{field} must be an integer, got bool")
-    try:
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise _payload_error(path, f"{field} must be an integer")
         parsed = int(value)
-    except (TypeError, ValueError) as exc:
-        raise _payload_error(path, f"{field} must be an integer") from exc
-    if isinstance(value, float) and not value.is_integer():
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", stripped):
+            raise _payload_error(path, f"{field} must be a canonical integer string")
+        parsed = int(stripped)
+        if str(parsed) != stripped:
+            raise _payload_error(path, f"{field} must be a canonical integer string")
+    else:
         raise _payload_error(path, f"{field} must be an integer")
-    if isinstance(value, str) and str(parsed) != value.strip():
-        raise _payload_error(path, f"{field} must be a canonical integer string")
+    if not (_INT64_MIN <= parsed <= _INT64_MAX):
+        raise _payload_error(path, f"{field} exceeds 64-bit integer range")
     return parsed
 
 
@@ -105,7 +126,7 @@ def season_slug(source_season_id: int) -> str:
 def source_season_id_from_slug(value: str) -> int:
     """Parse a canonical slug and reject ambiguous year-like values."""
 
-    if not isinstance(value, str) or len(value) != 4 or not value.isdigit():
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}", value):
         raise ValueError("season must be a four-digit string such as '2526'")
     start = int(value[:2])
     end = int(value[2:])
@@ -117,7 +138,7 @@ def source_season_id_from_slug(value: str) -> int:
 def current_source_season_id(today: Optional[date] = None) -> int:
     """Return the season starting in July of the supplied calendar year."""
 
-    today = today or date.today()
+    today = today or datetime.now(timezone.utc).date()
     return today.year if today.month >= 7 else today.year - 1
 
 
@@ -140,7 +161,7 @@ class UnderstatCatalog:
 
     def __init__(self, client: Any, *, today: Optional[date] = None):
         self.client = client
-        self.today = today or date.today()
+        self.today = today or datetime.now(timezone.utc).date()
 
     def discover_scopes(self, *, force_refresh: bool = True) -> tuple[UnderstatScope, ...]:
         payload = self.client.get_stat_data(force_refresh=force_refresh)
@@ -148,14 +169,7 @@ class UnderstatCatalog:
             scopes = self._scopes_from(payload)
             cache_dir = getattr(self.client, "cache_dir", None)
             if cache_dir is not None:
-                target = Path(cache_dir) / "stat.last-success.json"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
-                try:
-                    temporary.write_text(json.dumps(payload), encoding="utf-8")
-                    temporary.replace(target)
-                finally:
-                    temporary.unlink(missing_ok=True)
+                atomic_json(Path(cache_dir) / "stat.last-success.json", payload)
             return scopes
         except UnderstatPayloadError:
             # #1428 (R-02): keep the rejected discovery response.
@@ -286,7 +300,12 @@ class UnderstatCatalog:
         discovered = ()
         if target is not None and target.exists():
             try:
-                discovered = self._scopes_from(json.loads(target.read_text(encoding="utf-8")))
+                discovered = self._scopes_from(
+                    json.loads(
+                        target.read_text(encoding="utf-8"),
+                        parse_constant=_reject_nonfinite_constant,
+                    )
+                )
             except (OSError, ValueError) as exc:
                 raise UnderstatPayloadError(f"Invalid last successful registry: {exc}") from exc
         return self._rolling_window(discovered, window=window, probe_next=probe_next, live=False)
@@ -327,8 +346,8 @@ class UnderstatCatalog:
 
             if callable(getter):
                 active = [int(y) for y, state in confirmed.items()
-                          if state.get("published") and not state["is_closed"]]
-                if not confirmed.get(str(latest), {}).get("is_closed"):
+                          if state.get("published") and not bool(state.get("is_closed"))]
+                if not bool(confirmed.get(str(latest), {}).get("is_closed")):
                     active.append(latest)
                 if not confirmed and latest >= self.today.year:
                     # A July stat row may still belong to last year's source
@@ -339,9 +358,9 @@ class UnderstatCatalog:
                 # Probe only around the actual end of the latest schedule.
                 # Negative responses are cached for seven days.
                 state = confirmed.get(str(latest), {})
-                end = state.get("last_match")
-                if (probe_next and end and
-                        -14 <= (self.today - date.fromisoformat(end)).days <= 90):
+                end_date = _parse_iso_date(state.get("last_match"))
+                if (probe_next and end_date is not None and
+                        -14 <= (self.today - end_date).days <= 90):
                     probe(latest + 1)
                 published = [int(y) for y, state in confirmed.items() if state.get("published")]
                 if published:
@@ -350,13 +369,13 @@ class UnderstatCatalog:
                     latest = max(latest, max(published))
                     years = list(range(latest - window + 1, latest + 1))
                     years.extend(int(y) for y, state in confirmed.items()
-                                 if state.get("published") and not state["is_closed"]
+                                 if state.get("published") and not bool(state.get("is_closed"))
                                  and int(y) not in years)
             elif not confirmed and probe_next and self.today.month == 6 and self.today.year not in years:
                 # Offline/bootstrap fallback has no league evidence yet.
                 years.append(self.today.year)
             years.extend(int(y) for y, state in confirmed.items()
-                         if state.get("published") and not state["is_closed"]
+                         if state.get("published") and not bool(state.get("is_closed"))
                          and int(y) not in years)
             years.extend(year for year in failed_probes if year not in years)
             for source_year in sorted(years):
@@ -374,7 +393,11 @@ class UnderstatCatalog:
                 )
                 state = confirmed.get(str(source_year))
                 if state is not None and state.get("published"):
-                    scope = replace(scope, is_closed=state["is_closed"], discovered=True)
+                    scope = replace(
+                        scope,
+                        is_closed=bool(state.get("is_closed")),
+                        discovered=True,
+                    )
                 if source_year in failed_probes:
                     scope = replace(scope, is_closed=False, discovered=True)
                 result.append(scope)
@@ -385,23 +408,43 @@ class UnderstatCatalog:
         if cache_dir is None:
             return {}
         folder = Path(cache_dir) / "confirmed"
-        return {path.stem.rsplit("_", 1)[1]: state
-                for path in folder.glob(f"{definition.source_league}_*.json")
-                if isinstance(state := read_json(path), dict)}
+        prefix = f"{definition.source_league}_"
+        confirmed: dict[str, Any] = {}
+        for path in folder.glob(f"{prefix}*.json"):
+            if not path.stem.startswith(prefix):
+                continue
+            year_token = path.stem[len(prefix):]
+            if not re.fullmatch(r"[0-9]{4}", year_token) or not (1900 <= int(year_token) <= 2198):
+                continue
+            state = read_json(path)
+            if isinstance(state, dict):
+                confirmed[year_token] = state
+        return confirmed
 
     def record_league(self, definition: LeagueDefinition, year: int,
                       payload: Mapping[str, Any]) -> dict[str, Any]:
         from .parsers import _boolean
         dates = payload.get("dates", [])
         previous = self._confirmed(definition).get(str(year), {})
-        last_match = max((str(row["datetime"])[:10] for row in dates), default=None)
+        raw_datetimes = [
+            "" if row["datetime"] is None else str(row["datetime"]).strip()
+            for row in dates
+        ]
+        valid_date_strings = [
+            dt_str
+            for dt_str in raw_datetimes
+            if _parse_iso_date(dt_str) is not None
+        ]
+        last_match = max((dt_str[:10] for dt_str in valid_date_strings), default=None)
+        last_match_date = _parse_iso_date(last_match)
+        all_dates_valid = len(valid_date_strings) == len(dates)
         state = {
             "published": bool(dates), "checked_on": self.today.isoformat(),
             "last_match": last_match,
-            "months": sorted({str(row["datetime"])[:7] for row in dates}),
-            "schedule_closed": bool(dates) and all(
+            "months": sorted({dt_str[:7] for dt_str in valid_date_strings}),
+            "schedule_closed": bool(dates) and all_dates_valid and all(
                 _boolean(row["isResult"], "getLeagueData.dates[].isResult") for row in dates
-            ) and date.fromisoformat(last_match) < self.today - timedelta(days=2),
+            ) and last_match_date is not None and last_match_date < self.today - timedelta(days=2),
             "league_hash": digest(payload),
             "quality_ready": previous.get("quality_ready", False)
             and previous.get("league_hash") == digest(payload),
@@ -413,8 +456,11 @@ class UnderstatCatalog:
 
     def _can_close(self, state: Mapping[str, Any]) -> bool:
         until = state.get("quarantine_until")
-        return bool(state.get("schedule_closed") and state.get("quality_ready")
-                    and (not until or self.today > date.fromisoformat(until[:10])))
+        if until:
+            until_date = _parse_iso_date(until)
+            if until_date is None or self.today <= until_date:
+                return False
+        return bool(state.get("schedule_closed") and state.get("quality_ready"))
 
     def _save_confirmation(self, definition: LeagueDefinition, year: int, state: Any) -> None:
         cache_dir = getattr(self.client, "cache_dir", None)
@@ -446,9 +492,9 @@ class UnderstatCatalog:
     def _probe(self, definition: LeagueDefinition, year: int,
                confirmed: dict[str, Any], *, force: bool = False) -> None:
         previous = confirmed.get(str(year), {})
-        checked = previous.get("checked_on")
+        checked_date = _parse_iso_date(previous.get("checked_on"))
         ttl = 1 if previous.get("published") else 7
-        if not force and checked and (self.today - date.fromisoformat(checked)).days < ttl:
+        if not force and checked_date is not None and (self.today - checked_date).days < ttl:
             return
         try:
             payload = self.client.get_league_data(definition.source_league, year, force_refresh=True)

@@ -8,13 +8,16 @@ from email.utils import parsedate_to_datetime
 import json
 import errno
 import logging
+import math
+import os
 from pathlib import Path
 import random
+import tempfile
 import time
 from typing import Any, Optional
 from urllib.parse import quote, urljoin
 
-from .cache_state import CacheState, atomic_json
+from .cache_state import CacheState, _reject_nonfinite_constant, atomic_json
 
 
 UNDERSTAT_URL = "https://understat.com"
@@ -97,9 +100,39 @@ def save_schema_drift_payload(
         text = (
             payload
             if isinstance(payload, str)
-            else json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            else json.dumps(
+                payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
         )
-        target.write_text(text, encoding="utf-8")
+        fd, temp_raw = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=folder
+        )
+        temp_path = Path(temp_raw)
+        fd_open = True
+        replaced = False
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+            fd_open = False
+            with handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, target)
+            replaced = True
+        finally:
+            if fd_open:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not replaced:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
     except Exception:
         logger.warning(
             "Unable to save Understat schema-drift payload %s",
@@ -161,38 +194,52 @@ class UnderstatClient:
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         jitter: Callable[[float, float], float] = random.uniform,
     ):
-        if session is None:
-            import requests
-
-            session = requests.Session()
-        if max_attempts <= 0:
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts <= 0:
             raise ValueError("max_attempts must be positive")
-        self.session = session
-        self.base_url = base_url.rstrip("/")
-        self.max_attempts = max_attempts
-        self.timeout_seconds = timeout_seconds
-        self.backoff_base_seconds = backoff_base_seconds
-        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
-        self.sleep = sleep
-        self.now = now
-        self.jitter = jitter
-        self._pacer = _EvenPacer(
+        pacer = _EvenPacer(
             requests_per_minute,
             monotonic=monotonic,
             sleep=sleep,
         )
-        self._cookies_initialized = False
-        self.request_count = 0
-        self.retry_count = 0
+        normalized_base_url = base_url.rstrip("/")
+        normalized_cache_dir = Path(cache_dir) if cache_dir is not None else None
+        owns_session = session is None
+        if session is None:
+            import requests
 
-        headers = getattr(self.session, "headers", None)
-        if headers is not None and hasattr(headers, "update"):
-            headers.update(
-                {
-                    "User-Agent": DEFAULT_USER_AGENT,
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                }
-            )
+            session = requests.Session()
+        try:
+            self.session = session
+            self.base_url = normalized_base_url
+            self.max_attempts = max_attempts
+            self.timeout_seconds = timeout_seconds
+            self.backoff_base_seconds = backoff_base_seconds
+            self.cache_dir = normalized_cache_dir
+            self.sleep = sleep
+            self.now = now
+            self.jitter = jitter
+            self._pacer = pacer
+            self._cookies_initialized = False
+            self.request_count = 0
+            self.retry_count = 0
+
+            headers = getattr(self.session, "headers", None)
+            if headers is not None and hasattr(headers, "update"):
+                headers.update(
+                    {
+                        "User-Agent": DEFAULT_USER_AGENT,
+                        "Accept": "application/json, text/javascript, */*; q=0.01",
+                    }
+                )
+        except BaseException:
+            if owns_session:
+                close = getattr(session, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+            raise
 
     def get_stat_data(self, *, force_refresh: bool = True) -> dict[str, Any]:
         return self._get_json("/getStatData", "stat.json", force_refresh=force_refresh)
@@ -206,7 +253,16 @@ class UnderstatClient:
         return self
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        self.close()
+        if exc_type is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception:
+                logger.warning(
+                    "Ignoring UnderstatClient close error while unwinding exception",
+                    exc_info=True,
+                )
 
     def get_league_data(
         self,
@@ -232,18 +288,36 @@ class UnderstatClient:
             force_refresh=force_refresh,
         )
 
+    @staticmethod
+    def _close_response(response: Any) -> None:
+        close = getattr(response, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    def _utc_now(self) -> datetime:
+        current = self.now()
+        if current.tzinfo is None:
+            return current.replace(tzinfo=timezone.utc)
+        return current.astimezone(timezone.utc)
+
     def get_match_html(self, match_id: int | str) -> str | None:
         """One budgeted GET, without cookie bootstrap, redirects or retries."""
         self._pacer.acquire()
-        if not CacheState(self.cache_dir).claim_html(self.now().astimezone(timezone.utc).date(), match_id):
+        if not CacheState(self.cache_dir).claim_html(self._utc_now().date(), match_id):
             return None
         self.request_count += 1
         url = self.base_url + f"/match/{quote(str(match_id), safe='')}"
         response = self.session.get(url, headers={"Accept": "text/html"},
                                     timeout=self.timeout_seconds, allow_redirects=False)
-        if int(response.status_code) != 200:
-            raise UnderstatHTTPError(url, int(response.status_code))
-        return response.text
+        try:
+            if int(response.status_code) != 200:
+                raise UnderstatHTTPError(url, int(response.status_code))
+            return response.text
+        finally:
+            self._close_response(response)
 
     def get_team_data(
         self,
@@ -264,22 +338,48 @@ class UnderstatClient:
     ) -> dict[str, Any]:
         cache_path = self.cache_dir / cache_name if self.cache_dir is not None else None
         if cache_path is not None and cache_path.exists() and not force_refresh:
-            payload = json.loads(cache_path.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise UnderstatPayloadError(f"Cached payload is not an object: {cache_path}")
-            return payload
+            try:
+                payload = json.loads(
+                    cache_path.read_text(encoding="utf-8"),
+                    parse_constant=_reject_nonfinite_constant,
+                )
+            except (OSError, ValueError):
+                logger.warning(
+                    "Discarding unreadable Understat cache file %s; refetching",
+                    cache_path,
+                )
+                try:
+                    cache_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                if not isinstance(payload, dict):
+                    raise UnderstatPayloadError(
+                        f"Cached payload is not an object: {cache_path}"
+                    )
+                return payload
 
         self._ensure_cookies()
         url = self.base_url + path
         response = self._get_with_retry(url, headers=API_HEADERS)
         try:
-            payload = response.json()
-        except Exception as exc:
-            self._save_rejected(response, cache_name)
-            raise UnderstatPayloadError(f"Invalid JSON from {url}") from exc
-        if not isinstance(payload, dict):
-            self._save_rejected(response, cache_name, payload)
-            raise UnderstatPayloadError(f"Expected an object from {url}")
+            try:
+                payload = response.json()
+            except Exception as exc:
+                self._save_rejected(response, cache_name)
+                raise UnderstatPayloadError(f"Invalid JSON from {url}") from exc
+            if not isinstance(payload, dict):
+                self._save_rejected(response, cache_name, payload)
+                raise UnderstatPayloadError(f"Expected an object from {url}")
+            try:
+                json.dumps(payload, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                self._save_rejected(response, cache_name, payload)
+                raise UnderstatPayloadError(
+                    f"Non-finite JSON value from {url}"
+                ) from exc
+        finally:
+            self._close_response(response)
 
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -297,14 +397,16 @@ class UnderstatClient:
     def _ensure_cookies(self) -> None:
         if self._cookies_initialized:
             return
-        self._get_with_retry(self.base_url, headers={})
+        response = self._get_with_retry(self.base_url, headers={})
+        self._close_response(response)
         self._cookies_initialized = True
 
     def _get_following_redirects(self, url: str, *, headers: Mapping[str, str]) -> Any:
         """Count and pace every GET in a chain capped at MAX_REDIRECTS requests."""
+        status = 0
         for _ in range(MAX_REDIRECTS):
             self._pacer.acquire()
-            CacheState(self.cache_dir).count_request(self.now().date())
+            CacheState(self.cache_dir).count_request(self._utc_now().date())
             self.request_count += 1
             response = self.session.get(
                 url,
@@ -316,6 +418,7 @@ class UnderstatClient:
             if 300 <= status < 400:
                 location = (getattr(response, "headers", {}) or {}).get("Location")
                 if location:
+                    self._close_response(response)
                     url = urljoin(url, location)
                     continue
             return response
@@ -333,9 +436,11 @@ class UnderstatClient:
                     return response
                 error = UnderstatHTTPError(url, status)
                 if status not in RETRYABLE_STATUSES or attempt == self.max_attempts:
+                    self._close_response(response)
                     raise error
                 last_error = error
                 delay = self._retry_delay(response, attempt)
+                self._close_response(response)
                 logger.warning("Understat retry: reason=HTTP %s attempt=%s/%s delay=%s",
                                status, attempt + 1, self.max_attempts, delay)
                 self.sleep(delay)
@@ -366,17 +471,20 @@ class UnderstatClient:
         return base + self.jitter(0.0, self.backoff_base_seconds)
 
     def _parse_retry_after(self, value: Any) -> Optional[float]:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
-            return min(120.0, max(0.0, float(value)))
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                return None
+            return min(120.0, max(0.0, numeric))
         except (TypeError, ValueError):
             pass
         try:
             parsed = parsedate_to_datetime(str(value))
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return min(120.0, max(0.0, (parsed - self.now()).total_seconds()))
+            return min(120.0, max(0.0, (parsed - self._utc_now()).total_seconds()))
         except (TypeError, ValueError, OverflowError):
             return None
 

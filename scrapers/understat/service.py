@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import logging
 from typing import Any, Iterator, Mapping, Optional
 
@@ -30,6 +30,7 @@ from .closed_check import league_payload_hashes
 from .parsers import (
     TEAM_BREAKDOWN_DIMENSIONS,
     UnderstatSchemaDrift,
+    _integer,
     parse_match_payload,
     parse_player_season_stats,
     parse_schedule,
@@ -88,7 +89,7 @@ class UnderstatSource:
 
     def __init__(self, client: UnderstatClient, *, today: Optional[date] = None):
         self.client = client
-        self.today = today or date.today()
+        self.today = today or datetime.now(timezone.utc).date()
         self.catalog = UnderstatCatalog(client, today=self.today)
         # #1431: fingerprints of the last parsed league response.
         self.last_league_hashes: dict[str, str] = {}
@@ -241,6 +242,37 @@ class UnderstatSource:
             schedule = parse_schedule(league_payload, scope)
             players = parse_player_season_stats(league_payload, scope)
             team_match = parse_team_match_stats(league_payload, scope)
+            raw_matches: dict[int, Any] = {}
+            for index, item in enumerate(league_payload["dates"]):
+                parsed_id = _integer(item.get("id"), f"getLeagueData.dates[{index}].id")
+                if parsed_id is None:
+                    raise UnderstatSchemaDrift(
+                        f"getLeagueData.dates[{index}].id: missing match id"
+                    )
+                raw_matches[parsed_id] = item
+            result_mask = schedule["is_result"].fillna(False).astype(bool)
+            records = schedule[result_mask].to_dict(orient="records")
+            for row in records:
+                for req_col in ("game_id", "home_team_id", "away_team_id"):
+                    if row.get(req_col) is None or pd.isna(row.get(req_col)):
+                        raise UnderstatSchemaDrift(
+                            f"getLeagueData.dates: played match missing {req_col}"
+                        )
+                if row.get("date") is None or pd.isna(row.get("date")):
+                    raise UnderstatSchemaDrift(
+                        "getLeagueData.dates: played match missing datetime"
+                    )
+            active_teams: list[tuple[int, str, Mapping[str, Any]]] = []
+            for team in _team_records(league_payload.get("teams")):
+                if not team.get("history"):
+                    continue
+                tid = _integer(team.get("id"), "getLeagueData.teams[].id")
+                if tid is None:
+                    raise UnderstatSchemaDrift(
+                        "getLeagueData.teams[].id: missing team id"
+                    )
+                active_teams.append((tid, str(team["title"]), team))
+            active_teams.sort(key=lambda item: item[0])
         if not schedule.empty:
             self.catalog.record_league(definition, source_season_id, league_payload)
         # #1431: fingerprint before has_data is rewritten from match responses.
@@ -251,13 +283,10 @@ class UnderstatSource:
         empty_shots, empty_player_match = parse_match_payload({}, scope, {})
         shots: list[pd.DataFrame] = []
         player_matches: list[pd.DataFrame] = []
-        result_mask = schedule["is_result"].fillna(False).astype(bool)
         schedule.loc[result_mask, "has_data"] = False
         played_rows: list[dict[str, Any]] = []
         cache = self.cache
         incremental = mode == "current" and not force_refresh
-        raw_matches = {int(item["id"]): item for item in league_payload["dates"]}
-        records = schedule[result_mask].to_dict(orient="records")
         cached = {}
         fingerprints = {}
         mandatory = set()
@@ -327,15 +356,7 @@ class UnderstatSource:
         if played_rows:
             # #1428: a team without a played match (empty history) has no
             # team page yet; asking for it only returns empty statistics.
-            teams = sorted(
-                (
-                    (int(team["id"]), str(team["title"]), team)
-                    for team in _team_records(league_payload.get("teams"))
-                    if team.get("history")
-                ),
-                key=lambda item: item[0],
-            )
-            for team_id, team_name, team_record in teams:
+            for team_id, team_name, team_record in active_teams:
                 name = team_cache_name(team_name, source_season_id)
                 identity = [league, source_season_id, team_id]
                 fingerprint = digest([team_record, sorted(team_matches.get(team_id, []))])
