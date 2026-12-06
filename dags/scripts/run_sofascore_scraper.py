@@ -1080,6 +1080,67 @@ def _endpoint_closure(planned: int, rejected: int) -> dict:
     }
 
 
+def _season_committed_closure(
+    committed,
+    replayed,
+    manifest_store,
+) -> tuple[dict, list[dict]]:
+    """Build post-finalize season endpoint closure and optional referee errors.
+
+    Uses the post-finalize ``committed`` plan so ``planned_endpoints``,
+    ``terminal_endpoints``, ``rejected_endpoints`` and ``optional_endpoint_errors``
+    reflect committed manifest states instead of stale pre-finalize
+    ``DeferredMaterialization`` snapshots.  Only an optional ``referee_profile``
+    explicitly rejected with ``SCHEMA_ERROR`` (``SchemaValidationError`` or
+    ``RawPayloadSchemaError``, #1816) counts in ``rejected_endpoints``; any
+    transport/retryable pending referee remains unaccounted for DQ.
+    """
+    from scrapers.sofascore.manifest import ManifestStatus
+
+    planned = len(committed.specs)
+    pending_keys = tuple(dict.fromkeys(committed.pending_keys))
+    terminal = max(0, planned - len(pending_keys))
+    manifest_get = getattr(manifest_store, "get", None)
+    replayed_by_key = {
+        result.manifest.key: result.manifest
+        for result in replayed
+        if getattr(result, "manifest", None) is not None
+    }
+    rejected = 0
+    optional_errors: list[dict] = []
+    for key in pending_keys:
+        record = (
+            manifest_get(key)
+            if callable(manifest_get)
+            else replayed_by_key.get(key)
+        )
+        if getattr(key, "endpoint", None) == "referee_profile" and record is not None:
+            if not getattr(record, "is_terminal", False):
+                status = getattr(record, "status", None)
+                status_val = status.value if hasattr(status, "value") else str(status)
+                error_type = getattr(record, "error_type", None)
+                optional_errors.append(
+                    {
+                        "key": key.stable_id(),
+                        "status": status_val,
+                        "error_type": error_type,
+                        "error_message": getattr(record, "error_message", None),
+                    }
+                )
+                if status == ManifestStatus.SCHEMA_ERROR and error_type in {
+                    "SchemaValidationError",
+                    "RawPayloadSchemaError",
+                }:
+                    rejected += 1
+    closure = {
+        "planned_endpoints": planned,
+        "terminal_endpoints": terminal,
+        "rejected_endpoints": rejected,
+        "endpoint_completeness": (terminal / planned) if planned > 0 else 1.0,
+    }
+    return closure, optional_errors
+
+
 _REJECTED_ROWS_TABLE = "sofascore_rejected_rows"
 _REJECTED_ROWS_NATURAL_KEY = ["table_name", "natural_key", "run_id"]
 
@@ -3343,25 +3404,17 @@ def _run_season_capture_engine(
             ),
         )
         _flush_manifest_store(capture_runtime.manifest_store)
+        closure, optional_errors = _season_committed_closure(
+            committed,
+            replayed,
+            capture_runtime.manifest_store,
+        )
         results["manifest_committed"] = True
-        results["pending_endpoints"] = len(committed.pending_keys)
+        results["pending_endpoints"] = len(dict.fromkeys(committed.pending_keys))
         results["match_phase_ready"] = committed.match_phase_ready
         results["full_complete"] = committed.complete
-        results["endpoint_completeness"] = (
-            (len(committed.specs) - len(committed.pending_keys)) / len(committed.specs)
-            if committed.specs else 1.0
-        )
-        results["optional_endpoint_errors"] = [
-            {
-                "key": result.manifest.key.stable_id(),
-                "status": result.manifest.status.value,
-                "error_type": result.manifest.error_type,
-                "error_message": result.manifest.error_message,
-            }
-            for result in replayed
-            if result.manifest.key.endpoint == "referee_profile"
-            and not result.manifest.is_terminal
-        ]
+        results.update(closure)
+        results["optional_endpoint_errors"] = optional_errors
         # #1368: a fields-only run owns no schedule evidence and must not
         # publish an inventory that consumers could read as "this season has
         # no finished matches".

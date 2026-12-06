@@ -2396,6 +2396,211 @@ def test_runner_live_season_tolerates_a_pending_referee_profile_after_commit(
 
 
 @pytest.mark.unit
+def test_season_committed_closure_reports_terminal_and_clears_deferred_referees():
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    ref_spec = build_referee_profile_spec(
+        source_tournament_id="185", source_season_id="98659", referee_id=789835,
+        freshness_key="final", paid_proxy=False,
+    )
+    sched_spec = SimpleNamespace(key=SimpleNamespace(endpoint="schedule_page", stable_id=lambda: "sched"))
+    # Pre-finalize replay still carried DeferredMaterialization, while post-finalize
+    # committed plan has zero pending keys.
+    pre_finalize_manifest = SimpleNamespace(
+        key=ref_spec.key,
+        status=ManifestStatus.RETRYABLE_FAILURE,
+        is_terminal=False,
+        error_type="DeferredMaterialization",
+        error_message="endpoint referee_profile awaits atomic Bronze MERGE",
+    )
+    committed = SimpleNamespace(
+        specs=(sched_spec, ref_spec),
+        pending_keys=(),
+    )
+    store = {ref_spec.key: SimpleNamespace(status=ManifestStatus.SUCCESS, is_terminal=True)}
+
+    closure, optional_errors = runner._season_committed_closure(
+        committed, [SimpleNamespace(manifest=pre_finalize_manifest)], store
+    )
+
+    assert closure == {
+        "planned_endpoints": 2,
+        "terminal_endpoints": 2,
+        "rejected_endpoints": 0,
+        "endpoint_completeness": 1.0,
+    }
+    assert optional_errors == []
+    counters, _rej, violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", "errors": [], **closure}],
+        require_complete=True,
+    )
+    assert violations == []
+    assert counters["terminal_endpoints"] == 2
+
+
+@pytest.mark.unit
+def test_season_committed_closure_accounts_schema_rejected_referee_for_dq():
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    ref_spec = build_referee_profile_spec(
+        source_tournament_id="218", source_season_id="97214", referee_id=791840,
+        freshness_key="final", paid_proxy=False,
+    )
+    sched_spec = SimpleNamespace(key=SimpleNamespace(endpoint="schedule_page", stable_id=lambda: "sched"))
+    rejected_record = SimpleNamespace(
+        key=ref_spec.key,
+        status=ManifestStatus.SCHEMA_ERROR,
+        is_terminal=False,
+        error_type="SchemaValidationError",
+        error_message="schema validator rejected endpoint 'referee_profile'",
+    )
+    committed = SimpleNamespace(
+        specs=(sched_spec, ref_spec),
+        pending_keys=(ref_spec.key,),
+    )
+    store = {ref_spec.key: rejected_record}
+
+    closure, optional_errors = runner._season_committed_closure(committed, [], store)
+
+    assert closure == {
+        "planned_endpoints": 2,
+        "terminal_endpoints": 1,
+        "rejected_endpoints": 1,
+        "endpoint_completeness": 0.5,
+    }
+    assert len(optional_errors) == 1
+    assert optional_errors[0]["status"] == "schema_error"
+    assert optional_errors[0]["error_type"] == "SchemaValidationError"
+    counters, _rej, violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", "errors": [], **closure}],
+        require_complete=True,
+    )
+    assert violations == []
+    assert counters["terminal_endpoints"] == 1
+    assert counters["rejected_endpoints"] == 1
+
+
+@pytest.mark.unit
+def test_season_committed_closure_keeps_retryable_referee_unaccounted_for_dq():
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    ref_spec = build_referee_profile_spec(
+        source_tournament_id="218", source_season_id="97214", referee_id=791841,
+        freshness_key="final", paid_proxy=False,
+    )
+    sched_spec = SimpleNamespace(key=SimpleNamespace(endpoint="schedule_page", stable_id=lambda: "sched"))
+    retryable_record = SimpleNamespace(
+        key=ref_spec.key,
+        status=ManifestStatus.RETRYABLE_FAILURE,
+        is_terminal=False,
+        error_type="TransportError",
+        error_message="502 bad gateway",
+    )
+    committed = SimpleNamespace(
+        specs=(sched_spec, ref_spec),
+        pending_keys=(ref_spec.key,),
+    )
+    store = {ref_spec.key: retryable_record}
+
+    closure, optional_errors = runner._season_committed_closure(committed, [], store)
+
+    assert closure == {
+        "planned_endpoints": 2,
+        "terminal_endpoints": 1,
+        "rejected_endpoints": 0,
+        "endpoint_completeness": 0.5,
+    }
+    assert len(optional_errors) == 1
+    assert optional_errors[0]["status"] == "retryable_failure"
+    _counters, _rej, violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", "errors": [], **closure}],
+        require_complete=True,
+    )
+    assert any(v.get("name") == "scope_endpoint_accounting" for v in violations)
+
+
+@pytest.mark.unit
+def test_season_committed_closure_hardens_missing_nonref_and_duplicate_pending():
+    from dags.scripts import run_sofascore_scraper as runner
+
+    ref_spec = build_referee_profile_spec(
+        source_tournament_id="218", source_season_id="97214", referee_id=791842,
+        freshness_key="final", paid_proxy=False,
+    )
+    sched_spec = build_schedule_page_spec(
+        direction="last", page=0, source_tournament_id="218", source_season_id="97214",
+        freshness_key="final", paid_proxy=False,
+    )
+    schema_ref = SimpleNamespace(
+        key=ref_spec.key,
+        status=ManifestStatus.SCHEMA_ERROR,
+        is_terminal=False,
+        error_type="RawPayloadSchemaError",
+        error_message="truncated json",
+    )
+    # 1. Real manifest_store returning None stays fail-closed (no fallback to replayed).
+    closure_missing, errs_missing = runner._season_committed_closure(
+        SimpleNamespace(specs=(sched_spec, ref_spec), pending_keys=(ref_spec.key,)),
+        [SimpleNamespace(manifest=schema_ref)],
+        {},
+    )
+    assert closure_missing["rejected_endpoints"] == 0
+    assert errs_missing == []
+
+    # 2. Duplicate pending_keys are deduplicated cleanly; RawPayloadSchemaError counts once.
+    closure_dedup, errs_dedup = runner._season_committed_closure(
+        SimpleNamespace(
+            specs=(sched_spec, ref_spec),
+            pending_keys=(ref_spec.key, ref_spec.key),
+        ),
+        [],
+        {ref_spec.key: schema_ref},
+    )
+    assert closure_dedup == {
+        "planned_endpoints": 2,
+        "terminal_endpoints": 1,
+        "rejected_endpoints": 1,
+        "endpoint_completeness": 0.5,
+    }
+    assert len(errs_dedup) == 1
+
+    # 3. Non-allowlisted SCHEMA_ERROR and non-referee SCHEMA_ERROR are never counted as rejected.
+    bad_ref = SimpleNamespace(
+        key=ref_spec.key,
+        status=ManifestStatus.SCHEMA_ERROR,
+        is_terminal=False,
+        error_type="RuntimeError",
+        error_message="unexpected",
+    )
+    bad_sched = SimpleNamespace(
+        key=sched_spec.key,
+        status=ManifestStatus.SCHEMA_ERROR,
+        is_terminal=False,
+        error_type="SchemaValidationError",
+        error_message="schedule schema mismatch",
+    )
+    closure_strict, errs_strict = runner._season_committed_closure(
+        SimpleNamespace(
+            specs=(sched_spec, ref_spec),
+            pending_keys=(sched_spec.key, ref_spec.key),
+        ),
+        [],
+        {sched_spec.key: bad_sched, ref_spec.key: bad_ref},
+    )
+    assert closure_strict == {
+        "planned_endpoints": 2,
+        "terminal_endpoints": 0,
+        "rejected_endpoints": 0,
+        "endpoint_completeness": 0.0,
+    }
+    assert len(errs_strict) == 1
+    assert errs_strict[0]["error_type"] == "RuntimeError"
+
+
+@pytest.mark.unit
 def test_runner_live_player_reports_committed_not_deferred_completeness(
     tmp_path,
     monkeypatch,
@@ -3462,9 +3667,23 @@ def test_rejected_optional_referee_keeps_raw_and_allows_real_season_commit(
     assert report["manifest_committed"] is True
     assert report["match_phase_ready"] is True
     assert report["full_complete"] is False
+    assert report["planned_endpoints"] == 7
+    assert report["terminal_endpoints"] == 6
+    assert report["rejected_endpoints"] == 1
+    assert report["pending_endpoints"] == 1
     assert 0 < report["endpoint_completeness"] < 1
     assert report["traffic"]["endpoint_completeness"] == report["endpoint_completeness"]
     assert report["optional_endpoint_errors"][0]["status"] == "schema_error"
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    dq_counters, _dq_rej, dq_violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", **report}],
+        require_complete=True,
+    )
+    assert dq_violations == []
+    assert dq_counters["planned_endpoints"] == 7
+    assert dq_counters["terminal_endpoints"] == 6
+    assert dq_counters["rejected_endpoints"] == 1
     assert report["schedule_inventory"]["finished_matches"] == 1
     assert report["rounds_rows"] == 3
     assert report["cup_trees_rows"] == 2
@@ -3492,6 +3711,72 @@ def test_rejected_optional_referee_keeps_raw_and_allows_real_season_commit(
     assert retained.match_phase_ready
     assert retained.pending_keys == (profile.key,)
     assert retained.missing_raw_keys == ()
+
+
+@pytest.mark.unit
+def test_clean_season_commit_with_referee_emits_full_closure_and_no_deferred_errors(
+    tmp_path, monkeypatch,
+):
+    """Clean season commit with a valid referee profile must emit terminal_endpoints ==
+    planned_endpoints and empty optional_endpoint_errors (no stale DeferredMaterialization)."""
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    raw = _raw_store(tmp_path)
+    manifests = InMemoryManifestStore()
+    _seed_complete_partition_roots(
+        raw,
+        schedule_last_payload=_schedule_payload([16412939], has_next=False),
+        schedule_next_payload=_schedule_payload([], has_next=False),
+    )
+    _seed_full_event_referee(
+        raw, event_id=16412939, referee_id=791840,
+        referee_slug="sofia-prychyna", freshness_key="final",
+    )
+    profile = build_referee_profile_spec(
+        referee_id=791840, expected_slugs=("sofia-prychyna",), **_common(),
+    )
+    _seed_raw(
+        raw,
+        profile,
+        b'{"referee":{"id":791840,"name":"Sofia Prychyna","slug":"sofia-prychyna"}}',
+    )
+    engine, transport = _engine(
+        tmp_path, raw_store=raw, manifest_store=manifests, sink=DeferredCaptureSink(),
+    )
+    runtime = CaptureRuntime(engine, manifests, raw)
+    monkeypatch.setenv("SOFASCORE_SEASON_FRESHNESS_KEY", FRESHNESS)
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (TOURNAMENT_ID, SEASON_ID))
+    scraper = MagicMock()
+    scraper.__enter__.return_value = scraper
+    scraper.__exit__.return_value = False
+    scraper._add_metadata.side_effect = lambda frame, entity: frame
+    scraper.save_to_iceberg.side_effect = lambda **kw: "iceberg.bronze." + kw["table_name"]
+    output = tmp_path / "clean-referee.json"
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper):
+        rc = runner._run_legacy(
+            leagues=["ENG-Premier League"], season=2025, output_path=str(output),
+            capture_runtime=runtime, workload_plan=None, offline_replay=True,
+        )
+    report = json.loads(output.read_text())
+    assert rc == 0, report["errors"]
+    assert transport.calls == 0
+    assert report["manifest_committed"] is True
+    assert report["full_complete"] is True
+    assert report["planned_endpoints"] == 7
+    assert report["terminal_endpoints"] == 7
+    assert report["rejected_endpoints"] == 0
+    assert report["pending_endpoints"] == 0
+    assert report["endpoint_completeness"] == 1.0
+    assert report["optional_endpoint_errors"] == []
+    dq_counters, _dq_rej, dq_violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", **report}],
+        require_complete=True,
+    )
+    assert dq_violations == []
+    assert dq_counters["planned_endpoints"] == 7
+    assert dq_counters["terminal_endpoints"] == 7
+    assert dq_counters["rejected_endpoints"] == 0
 
 
 @pytest.mark.unit
