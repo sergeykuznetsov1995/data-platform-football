@@ -20,7 +20,10 @@ import argparse
 import json
 import logging
 import math
+import os
+from pathlib import Path
 import sys
+import tempfile
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,6 +31,36 @@ logging.basicConfig(
     datefmt='%Y-%m-%d %H:%M:%S'
 )
 logger = logging.getLogger(__name__)
+
+
+def _write_json_atomic(output_path: str, payload: dict) -> None:
+    path = Path(output_path)
+    if path.exists() and path.is_dir():
+        raise IsADirectoryError(f"Output path is a directory: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
+    fd_open = True
+    replaced = False
+    try:
+        stream = os.fdopen(fd, 'w', encoding='utf-8')
+        fd_open = False
+        with stream:
+            json.dump(payload, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        replaced = True
+    finally:
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def run_daily_mode(args) -> int:
@@ -42,9 +75,12 @@ def run_daily_mode(args) -> int:
         results = {'error': f'{type(e).__name__}: {e}'}
         code = 1
 
-    with open(args.output, 'w') as f:
-        json.dump(results, f)
     print(json.dumps(results))  # Also print for Airflow logs
+    try:
+        _write_json_atomic(args.output, results)
+    except Exception as e:
+        logger.error(f"ClubElo daily result file write failed: {e}", exc_info=True)
+        code = 1
     logger.info(f"ClubElo daily complete, exit {code}")
     return code
 
@@ -65,9 +101,12 @@ def run_history_mode(args) -> int:
         results = {'error': f'{type(e).__name__}: {e}'}
         code = 1
 
-    with open(args.output, 'w') as f:
-        json.dump(results, f)
     print(json.dumps(results))  # Also print for Airflow logs
+    try:
+        _write_json_atomic(args.output, results)
+    except Exception as e:
+        logger.error(f"ClubElo history result file write failed: {e}", exc_info=True)
+        code = 1
     logger.info(f"ClubElo history complete, exit {code}")
     return code
 
@@ -83,8 +122,7 @@ def run_watch_mode(args) -> int:
         results = {'status': 'error', 'errors': [f'{type(exc).__name__}: {exc}']}
     print(json.dumps(results))
     try:
-        with open(args.output, 'w') as stream:
-            json.dump(results, stream)
+        _write_json_atomic(args.output, results)
     except Exception:
         logger.warning("ClubElo watch result file unavailable", exc_info=True)
     return 0
@@ -124,6 +162,8 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.history_min_interval) or args.history_min_interval < 1:
         parser.error("--history-min-interval must be finite and >= 1 second")
+    if args.batch_size < 1:
+        parser.error("--batch-size must be >= 1")
 
     if args.mode == 'watch':
         return run_watch_mode(args)

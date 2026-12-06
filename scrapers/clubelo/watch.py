@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from lxml import html as lxml_html
+from lxml import etree, html as lxml_html
 
 from scrapers.clubelo.parse import LayoutChanged, page_h1
 from scrapers.clubelo.transport import ClubEloBlocked, ClubEloTransport, get_source
@@ -43,7 +43,10 @@ def parse_login(body: bytes) -> dict:
     # never evidence that the registration warning disappeared.
     if not re.search(r'</body\s*>\s*</html\s*>\s*$', text, re.I):
         raise LayoutChanged("watch /login/: incomplete document")
-    doc = lxml_html.fromstring(text)
+    try:
+        doc = lxml_html.fromstring(text)
+    except (etree.ParserError, ValueError) as exc:
+        raise LayoutChanged(f"watch /login/: unreadable HTML: {exc}") from None
     for node in doc.xpath('//script|//style|//noscript|//*[@hidden]|//*[@style]'):
         if (node.tag in {"script", "style", "noscript"} or node.get('hidden') is not None
                 or _HIDDEN_STYLE.search(node.get('style', ''))):
@@ -80,8 +83,12 @@ def parse_login(body: bytes) -> dict:
 
 def parse_fixtures(body: bytes) -> dict:
     """Ignore the club accordion: only rows in the main Fixtures block count."""
-    doc = lxml_html.fromstring(body.decode("utf-8"))
-    _, page = page_h1(body.decode("utf-8"))
+    text = body.decode("utf-8")
+    try:
+        doc = lxml_html.fromstring(text)
+    except (etree.ParserError, ValueError) as exc:
+        raise LayoutChanged(f"watch /Fixtures: unreadable HTML: {exc}") from None
+    _, page = page_h1(text)
     main = doc.xpath('//div[contains(concat(" ",normalize-space(@class)," ")," blatt ")]')
     sidebar = doc.xpath('//div[contains(concat(" ",normalize-space(@class)," ")," stamm ")]')
     if page != "Fixtures" or len(main) != 1 or not sidebar:
@@ -102,7 +109,7 @@ def _load(path: Path) -> dict:
     if not path.exists():
         return {"version": 1, "observed": {}, "notified": {}}
     state = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(state, dict) or state.get("version") != 1:
+    if not isinstance(state, dict) or type(state.get("version")) is not int or state.get("version") != 1:
         raise ValueError("watch state: unsupported format")
     for field in ("observed", "notified"):
         values = state.get(field)
@@ -126,15 +133,28 @@ def _load(path: Path) -> dict:
 def _save(path: Path, state: dict) -> None:
     """Replace in the same filesystem; never expose a partially written JSON."""
     fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    fd_open = True
+    replaced = False
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(state, stream, ensure_ascii=False, sort_keys=True)
+        stream = os.fdopen(fd, "w", encoding="utf-8")
+        fd_open = False
+        with stream:
+            json.dump(state, stream, ensure_ascii=False, sort_keys=True, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        replaced = True
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        if fd_open:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not replaced:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def run_watch(transport, *, state_file=STATE_FILE, notifier, source="html") -> dict:

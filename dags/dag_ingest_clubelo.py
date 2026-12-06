@@ -124,14 +124,15 @@ with DAG(
 
     scrape_daily_task = BashOperator(
         task_id='scrape_daily',
-        bash_command=f"""
+        bash_command="""
 cd /opt/airflow && \
-rm -f {DAILY_RESULT} && \
+rm -f "$CLUBELO_RESULT_PATH" && \
 /opt/legacy-scraper-venv/bin/python dags/scripts/run_clubelo_scraper.py \
     --mode daily \
-    --output {DAILY_RESULT}
+    --output "$CLUBELO_RESULT_PATH"
 """,
         env={
+            'CLUBELO_RESULT_PATH': DAILY_RESULT,
             'PYTHONPATH': '/opt/airflow:/opt/airflow/dags',
             'PATH': '/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin',
             'HOME': '/home/airflow',
@@ -200,14 +201,15 @@ rm -f /tmp/clubelo_history_result.json && \
     )
     check_watch_task = BashOperator(
         task_id='check_watch',
-        bash_command=f"""
+        bash_command="""
 cd /opt/airflow && \\
-rm -f {WATCH_RESULT} && \\
+rm -f "$CLUBELO_RESULT_PATH" && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/run_clubelo_scraper.py \\
     --mode watch \\
-    --output {WATCH_RESULT}
+    --output "$CLUBELO_RESULT_PATH"
 """,
         env={
+            'CLUBELO_RESULT_PATH': WATCH_RESULT,
             'PYTHONPATH': '/opt/airflow:/opt/airflow/dags',
             'PATH': '/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin',
             'HOME': '/home/airflow',

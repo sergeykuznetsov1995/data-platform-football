@@ -82,11 +82,14 @@ class TestDailyChain:
         assert validate.python_callable is dag_module.validate_data
 
     def test_daily_command_uses_a_per_run_result_file(self, dag_module):
-        cmd = _bash_task('scrape_daily').bash_command
+        scrape = _bash_task('scrape_daily')
+        cmd = scrape.bash_command
         path = "/tmp/clubelo_daily_{{ run_id | replace(':', '_') }}.json"
         assert '/opt/legacy-scraper-venv/bin/python dags/scripts/run_clubelo_scraper.py' in cmd
-        assert '--mode daily' in cmd and f'--output {path}' in cmd
-        assert f'rm -f {path}' in cmd
+        assert scrape._init_kwargs['env']['CLUBELO_RESULT_PATH'] == path
+        assert '--mode daily' in cmd and '--output "$CLUBELO_RESULT_PATH"' in cmd
+        assert 'rm -f "$CLUBELO_RESULT_PATH"' in cmd
+        assert 'run_id' not in cmd
         assert '/tmp/clubelo_result.json' not in cmd and '--leagues' not in cmd
         assert _python_task('validate_data')._init_kwargs['op_kwargs'] == {'results_path': path}
 
@@ -267,7 +270,9 @@ class TestWatchBranch:
         assert check._init_kwargs['trigger_rule'] == 'all_success'
         assert check._init_kwargs['retries'] == 0
         assert _python_task('validate_data').downstream_task_ids == set()
-        assert '--mode watch' in check.bash_command and dag_module.WATCH_RESULT in check.bash_command
+        assert '--mode watch' in check.bash_command and '--output "$CLUBELO_RESULT_PATH"' in check.bash_command
+        assert check._init_kwargs['env']['CLUBELO_RESULT_PATH'] == dag_module.WATCH_RESULT
+        assert 'run_id' not in check.bash_command
 
     @pytest.mark.parametrize('run_type,params,slot,expected', [
         ('scheduled', {}, datetime(2026, 10, 12, 0, 30, tzinfo=timezone.utc), True),
