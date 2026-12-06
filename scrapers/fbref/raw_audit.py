@@ -274,6 +274,13 @@ def _walk_s3_raw_files(store: RawPageStore) -> Iterator[_RawObjectInfo]:
         if isinstance(exc, RawAuditError):
             raise
         raise RawAuditError("could not page through S3 raw objects") from exc
+    finally:
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - best-effort socket pool teardown
+                pass
 
 
 def _walk_raw_files(store: RawPageStore) -> Iterator[_RawObjectInfo]:
@@ -337,28 +344,32 @@ class _RawObjectInfo:
 
 def _new_inventory_connection(path: str) -> sqlite3.Connection:
     connection = sqlite3.connect(path)
-    connection.execute("PRAGMA journal_mode=OFF")
-    connection.execute("PRAGMA synchronous=OFF")
-    connection.execute("PRAGMA temp_store=FILE")
-    connection.execute(
-        """
-        CREATE TABLE current_object (
-            key TEXT PRIMARY KEY,
-            encoded_bytes INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            version_token TEXT NOT NULL,
-            sha256 TEXT
-        ) WITHOUT ROWID
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE inventory_summary (
-            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-            summary_json TEXT NOT NULL
-        ) WITHOUT ROWID
-        """
-    )
+    try:
+        connection.execute("PRAGMA journal_mode=OFF")
+        connection.execute("PRAGMA synchronous=OFF")
+        connection.execute("PRAGMA temp_store=FILE")
+        connection.execute(
+            """
+            CREATE TABLE current_object (
+                key TEXT PRIMARY KEY,
+                encoded_bytes INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                version_token TEXT NOT NULL,
+                sha256 TEXT
+            ) WITHOUT ROWID
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE inventory_summary (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                summary_json TEXT NOT NULL
+            ) WITHOUT ROWID
+            """
+        )
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -690,7 +701,12 @@ def _load_validated_baseline(
     invalid = connection.execute(
         """
         SELECT key FROM baseline_object
-        WHERE encoded_bytes < 0 OR mtime_ns < 0 OR length(sha256) <> 64
+        WHERE key = '' OR substr(key, 1, 1) = '/' OR substr(key, -1, 1) = '/'
+           OR instr(key, '//') > 0 OR instr(key, '\\') > 0 OR instr(key, char(0)) > 0
+           OR key IN ('.', '..') OR substr(key, 1, 2) = './' OR substr(key, 1, 3) = '../'
+           OR substr(key, -2, 2) = '/.' OR substr(key, -3, 3) = '/..'
+           OR instr(key, '/./') > 0 OR instr(key, '/../') > 0
+           OR encoded_bytes < 0 OR mtime_ns < 0 OR length(sha256) <> 64
            OR sha256 GLOB '*[^0-9a-f]*'
            OR length(key) > 4096 OR length(version_token) > 512
            OR key = '_health' OR substr(key, 1, 8) = '_health/'
@@ -1829,8 +1845,11 @@ def _atomic_create_or_verify(
         os.O_WRONLY | os.O_CREAT | os.O_EXCL,
         mode,
     )
+    fd_owned = True
     try:
-        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+        stream = os.fdopen(descriptor, "wb", closefd=True)
+        fd_owned = False
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -1847,6 +1866,8 @@ def _atomic_create_or_verify(
         _fsync_directory(destination.parent)
         return True
     finally:
+        if fd_owned:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
 
 
@@ -1914,10 +1935,6 @@ def _write_streaming_inventory_json(
 ) -> tuple[Path, str]:
     """Write the small human-readable commit summary, never object rows."""
 
-    descriptor, temporary_name = tempfile.mkstemp(
-        prefix=f".{destination.name}.tmp-",
-        dir=str(destination.parent),
-    )
     payload = (
         json.dumps(
             index.summary,
@@ -1927,13 +1944,22 @@ def _write_streaming_inventory_json(
         ).encode("ascii")
         + b"\n"
     )
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.tmp-",
+        dir=str(destination.parent),
+    )
+    fd_owned = True
     try:
-        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+        stream = os.fdopen(descriptor, "wb", closefd=True)
+        fd_owned = False
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         return Path(temporary_name), hashlib.sha256(payload).hexdigest()
-    except Exception:
+    except BaseException:
+        if fd_owned:
+            os.close(descriptor)
         Path(temporary_name).unlink(missing_ok=True)
         raise
 
@@ -2027,7 +2053,11 @@ def _validate_inventory_index(
         invalid = connection.execute(
             """
             SELECT key FROM current_object
-            WHERE key = '' OR substr(key, 1, 1) = '/'
+            WHERE key = '' OR substr(key, 1, 1) = '/' OR substr(key, -1, 1) = '/'
+               OR instr(key, '//') > 0 OR instr(key, '\\') > 0 OR instr(key, char(0)) > 0
+               OR key IN ('.', '..') OR substr(key, 1, 2) = './' OR substr(key, 1, 3) = '../'
+               OR substr(key, -2, 2) = '/.' OR substr(key, -3, 3) = '/..'
+               OR instr(key, '/./') > 0 OR instr(key, '/../') > 0
                OR length(key) > 4096 OR length(version_token) > 512
                OR encoded_bytes < 0 OR mtime_ns < 0
                OR sha256 IS NULL OR length(sha256) <> 64
@@ -2379,18 +2409,8 @@ def _replace_raw_inventory_cache_manifest(
             "FBref rolling raw inventory cache manifest is unsafe"
         )
     temporary = destination.with_name(
-        f".{destination.name}.tmp"
+        f".{destination.name}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
     )
-    if temporary.is_symlink():
-        raise RawAuditError(
-            "FBref rolling raw inventory cache temporary is unsafe"
-        )
-    if temporary.exists():
-        if not temporary.is_file():
-            raise RawAuditError(
-                "FBref rolling raw inventory cache temporary is unsafe"
-            )
-        temporary.unlink()
     descriptor = os.open(
         temporary,
         os.O_WRONLY
@@ -2400,14 +2420,19 @@ def _replace_raw_inventory_cache_manifest(
         | getattr(os, "O_NOFOLLOW", 0),
         0o440,
     )
+    fd_owned = True
     try:
-        with os.fdopen(descriptor, "wb", closefd=True) as stream:
+        stream = os.fdopen(descriptor, "wb", closefd=True)
+        fd_owned = False
+        with stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, destination)
         _fsync_directory(output_root)
     finally:
+        if fd_owned:
+            os.close(descriptor)
         temporary.unlink(missing_ok=True)
 
 

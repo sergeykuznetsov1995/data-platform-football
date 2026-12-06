@@ -183,10 +183,22 @@ SELECT coalesce(jsonb_object_agg(reason,n), '{}')::text FROM (
 """
 
 
+def _sql_competition_literal(competition_id: object) -> str:
+    raw = str(competition_id or "").strip()
+    if not raw or any(ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid FBref competition_id: {competition_id!r}")
+    if raw.isascii() and raw.isdigit():
+        raw = str(int(raw))
+    return "'" + raw.replace("'", "''") + "'"
+
+
 def collect_snapshot(pg: Callable, trino: Callable, *, day: date,
                      as_of: datetime, mapping: dict, lookback: int = 14) -> dict:
     """Call injected SELECT executors; never migrate, seed, fetch or publish."""
-    cutoff = instant(as_of).isoformat()
+    resolved_as_of = instant(as_of)
+    if resolved_as_of is None:
+        raise ValueError("as_of is required and must be timezone-aware")
+    cutoff = resolved_as_of.isoformat()
     snapshot = {"competitions": [], "seasons": [], "schedules": [],
                 "observations": [], "readiness": [], "schedule_health": [],
                 "fotmob_seasons": [], "fotmob_matches": [], "errors": [], "page_age_errors": []}
@@ -216,11 +228,15 @@ def collect_snapshot(pg: Callable, trino: Callable, *, day: date,
         snapshot["page_age_errors"].append({"source": "fbref_page_ages", "reason": "scope_summary_incomplete"})
     snapshot["page_age_exclusions"] = read("fbref_page_age_exclusions", pg,
         PAGE_AGE_EXCLUSIONS_SQL.replace("{cutoff}", cutoff), {})
-    adults = {str(c["competition_id"]) for c in snapshot["competitions"] if adult_competition(c)}
+    adults = {
+        str(c["competition_id"]).strip()
+        for c in snapshot["competitions"]
+        if adult_competition(c) and str(c.get("competition_id") or "").strip()
+    }
     if not adults:
         snapshot["errors"].append({"source": "fbref_registry", "reason": "empty_adult_universe"})
         return snapshot
-    fb_ids = ",".join("'" + str(int(cid)) + "'" for cid in sorted(adults))
+    fb_ids = ",".join(_sql_competition_literal(cid) for cid in sorted(adults))
     week_start, week_end = completed_week(as_of)
     start = min(day - timedelta(days=lookback - 1), week_start).isoformat()
     end = max(day, week_end - timedelta(days=1)).isoformat()

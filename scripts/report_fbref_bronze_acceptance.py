@@ -656,14 +656,23 @@ def main(argv: list[str] | None = None) -> int:
     if identity_errors:
         raise SystemExit("invalid release identity: " + ", ".join(identity_errors))
 
-    evidence = build_evidence(
-        control=ControlStore.from_env(),
-        manager=TrinoTableManager(),
-        control_run_id=run_id,
-        scope=args.scope,
-        git_sha=git_sha,
-        image_digest=image_digest,
-    )
+    manager = TrinoTableManager()
+    try:
+        evidence = build_evidence(
+            control=ControlStore.from_env(),
+            manager=manager,
+            control_run_id=run_id,
+            scope=args.scope,
+            git_sha=git_sha,
+            image_digest=image_digest,
+        )
+    finally:
+        close = getattr(manager, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - preserve primary report error
+                pass
     root = Path(args.output_root)
     root.mkdir(parents=True, exist_ok=True)
     stem = f"{args.scope}-{run_id}"

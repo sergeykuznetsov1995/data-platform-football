@@ -13,6 +13,7 @@ import ctypes
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -271,13 +272,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _attach_run_log_file(control_run_id: str) -> None:
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _attach_run_log_file(control_run_id: str) -> logging.Handler | None:
     """Keep this run's log next to the task's, not only in the parent's pipe."""
 
+    normalized = str(control_run_id or "").strip()
+    if not _SAFE_RUN_ID_RE.fullmatch(normalized) or ".." in normalized:
+        raise ValueError("Invalid control_run_id for runner log file")
     try:
         os.makedirs(LOG_DIRECTORY, exist_ok=True)
         handler = logging.FileHandler(
-            os.path.join(LOG_DIRECTORY, f"{control_run_id}.log")
+            os.path.join(LOG_DIRECTORY, f"{normalized}.log")
         )
     except OSError as exc:
         print(
@@ -285,7 +292,7 @@ def _attach_run_log_file(control_run_id: str) -> None:
             file=sys.stderr,
             flush=True,
         )
-        return
+        return None
     handler.setFormatter(
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     )
@@ -295,6 +302,7 @@ def _attach_run_log_file(control_run_id: str) -> None:
     if root.level > logging.INFO:
         root.setLevel(logging.INFO)
     root.addHandler(handler)
+    return handler
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -304,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     args = build_parser().parse_args(argv)
-    _attach_run_log_file(args.control_run_id)
+    log_handler = _attach_run_log_file(args.control_run_id)
     _sigterm_state, previous_sigterm = _install_sigterm_unwind_handler()
     watchdog = None
     try:
@@ -316,7 +324,12 @@ def main(argv: list[str] | None = None) -> int:
             if watchdog is not None:
                 watchdog.disarm()
         finally:
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            try:
+                signal.signal(signal.SIGTERM, previous_sigterm)
+            finally:
+                if log_handler is not None:
+                    logging.getLogger().removeHandler(log_handler)
+                    log_handler.close()
 
 
 def _print_progress(document: Mapping) -> None:

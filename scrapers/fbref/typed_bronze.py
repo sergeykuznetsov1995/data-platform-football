@@ -144,6 +144,19 @@ _SPLIT_YEAR_RE = re.compile(r"^(?P<start>\d{4})[-–](?P<end>\d{4})$")
 _SINGLE_YEAR_RE = re.compile(r"^\d{4}$")
 
 
+def _legacy_season_year(*candidates: Optional[str]) -> Optional[int]:
+    """Extract a 4-digit start year only when the source supplied a valid year."""
+
+    for candidate in candidates:
+        value = str(candidate or "").strip()
+        if _SINGLE_YEAR_RE.fullmatch(value):
+            return int(value)
+        match = _SPLIT_YEAR_RE.fullmatch(value)
+        if match:
+            return int(match.group("start"))
+    return None
+
+
 class TypedBronzeError(RuntimeError):
     """Typed compatibility parsing or persistence failed."""
 
@@ -307,14 +320,7 @@ class TypedSourceContext:
 
         if self.compatibility_season is not None:
             return int(self.compatibility_season)
-        for candidate in (self.season_label, self.source_season_id):
-            value = str(candidate or "").strip()
-            if _SINGLE_YEAR_RE.fullmatch(value):
-                return int(value)
-            match = _SPLIT_YEAR_RE.fullmatch(value)
-            if match:
-                return int(match.group("start"))
-        return None
+        return _legacy_season_year(self.season_label, self.source_season_id)
 
 
 @dataclass(frozen=True)
@@ -1341,7 +1347,7 @@ class FBrefTypedBronzeWriter:
             frame["league"] = frame["source_competition_id"].map(
                 lambda cid: compatibility_league_alias(str(cid)) if pd.notna(cid) else None
             ).astype("string")
-            year = int(season_id[:4]) if season_id else None
+            year = _legacy_season_year(season_id)
             frame["season"] = pd.Series(year, index=frame.index, dtype="Int64")
         frame = self._decorate(
             frame, dataset=dataset, context=context, run_id=run_id,
@@ -1351,7 +1357,7 @@ class FBrefTypedBronzeWriter:
             frame[name] = pd.Series(value, index=frame.index, dtype="string")
         target_types = self._ensure_table(table, frame, schema=schema)
         self._require_textual_scope_columns(table, target_types, tuple(scope))
-        columns = {name: target_types[name] for name in frame.columns}
+        columns = {name: target_types[name.casefold()] for name in frame.columns}
         stage = f"{table}__stg_{_staging_identity(run_id, source_target_id, dataset)}"
         qualified = validate_catalog_qualified_name(self.manager.catalog, self.schema, table)
         qualified_stage = validate_catalog_qualified_name(self.manager.catalog, self.schema, stage)

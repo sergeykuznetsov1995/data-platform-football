@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -24,6 +25,7 @@ FETCHER_VERSION = "fbref-match-loader-v1"
 FETCHER_VERSION_V2 = "fbref-warm-http-v2"
 RAW_V1_BRIDGE_VERSION = "fbref-raw-v1-bridge-v1"
 RAW_V2_RESUME_VERSION = "fbref-raw-v2-resume-v1"
+MAX_RAW_DECODED_BYTES = 64 * 1024 * 1024
 _MATCH_ID_RE = re.compile(r"^[0-9a-fA-F]{8}$")
 _MATCH_URL_RE = re.compile(r"/en/matches/([0-9a-fA-F]{8})(?:/|$)")
 _FBREF_HOSTS = {"fbref.com", "www.fbref.com"}
@@ -301,7 +303,20 @@ class RawPageStore:
         return cls.from_uri(uri)
 
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        if relative == "":
+            return str(PurePosixPath(self.root))
+        if (
+            not isinstance(relative, str)
+            or relative.startswith("/")
+            or relative.endswith("/")
+            or "\\" in relative
+            or "\x00" in relative
+        ):
+            raise RawPageCorrupt(f"Unsafe raw relative path: {relative!r}")
+        segments = relative.split("/")
+        if any(segment in {"", ".", ".."} for segment in segments):
+            raise RawPageCorrupt(f"Unsafe raw relative path: {relative!r}")
+        return str(PurePosixPath(self.root).joinpath(*segments))
 
     def _exists(self, relative: str) -> bool:
         return self.filesystem.get_file_info(self._path(relative)).type != fs.FileType.NotFound
@@ -389,19 +404,24 @@ class RawPageStore:
     @staticmethod
     def _target_manifest_key(target: PageTarget) -> str:
         if target.page_kind == "match":
-            # Preserve the v1 match-manifest path exactly.
+            # Preserve the v1 match-manifest path for valid match IDs while
+            # preventing path traversal on untrusted source_ids.
             source_id = target.source_ids.get(target.page_kind)
             if not source_id:
                 source_id = target.source_ids.get("match_id")
             if not source_id:
                 source_id = hashlib.sha256(target.target_id.encode()).hexdigest()
-            return f"targets/{target.page_kind}/{source_id}.json"
+            safe_id = RawPageStore._safe_component(source_id)
+            return f"targets/{RawPageStore._safe_component(target.page_kind)}/{safe_id}.json"
         target_key = RawPageStore._target_key(
             target.page_kind,
             target.source_ids,
             target.target_id,
         )
-        return f"targets/{target.page_kind}/{target_key}.json"
+        return (
+            f"targets/{RawPageStore._safe_component(target.page_kind)}/"
+            f"{target_key}.json"
+        )
 
     @staticmethod
     def _blob_key(content_hash: str) -> str:
@@ -571,17 +591,37 @@ class RawPageStore:
             return
         self._write_json(relative, normalized)
 
+    @staticmethod
+    def _decompress_bounded(
+        encoded: bytes,
+        *,
+        blob_key: str,
+        max_bytes: Optional[int] = None,
+    ) -> bytes:
+        limit = MAX_RAW_DECODED_BYTES if max_bytes is None else int(max_bytes)
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(encoded), mode="rb") as stream:
+                decoded = stream.read(limit + 1)
+        except (gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+            raise RawPageCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        if len(decoded) > limit:
+            raise RawPageCorrupt(
+                f"Decoded gzip blob exceeds {limit} bytes: {blob_key}"
+            )
+        return decoded
+
     def _store_verified_blob(self, raw: bytes) -> tuple[str, str, bytes]:
+        if len(raw) > MAX_RAW_DECODED_BYTES:
+            raise RawStoreError(
+                f"Raw page exceeds {MAX_RAW_DECODED_BYTES} bytes"
+            )
         content_hash = hashlib.sha256(raw).hexdigest()
         blob_key = self._blob_key(content_hash)
         encoded = gzip.compress(raw, compresslevel=6, mtime=0)
         if not self._exists(blob_key):
             self._write_bytes(blob_key, encoded)
         stored = self._read_bytes(blob_key)
-        try:
-            decoded = gzip.decompress(stored)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise RawPageCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        decoded = self._decompress_bounded(stored, blob_key=blob_key)
         actual_hash = hashlib.sha256(decoded).hexdigest()
         if decoded != raw or actual_hash != content_hash:
             raise RawPageCorrupt(
@@ -648,13 +688,22 @@ class RawPageStore:
         expected_encoded = (
             record.response_encoded_bytes if response else record.encoded_bytes
         )
+        if (
+            not isinstance(expected_bytes, int)
+            or isinstance(expected_bytes, bool)
+            or expected_bytes < 0
+            or expected_bytes > MAX_RAW_DECODED_BYTES
+            or not isinstance(expected_encoded, int)
+            or isinstance(expected_encoded, bool)
+            or expected_encoded < 0
+        ):
+            raise RawPageCorrupt(
+                f"Invalid blob byte bounds for {record.logical_refresh_id}"
+            )
         encoded = self._read_bytes(blob_key)
         if len(encoded) != expected_encoded:
             raise RawPageCorrupt(f"Encoded size mismatch for {blob_key}")
-        try:
-            raw = gzip.decompress(encoded)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise RawPageCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        raw = self._decompress_bounded(encoded, blob_key=blob_key)
         actual_hash = hashlib.sha256(raw).hexdigest()
         if actual_hash != expected_hash or len(raw) != expected_bytes:
             raise RawPageCorrupt(
@@ -1136,10 +1185,17 @@ class RawPageStore:
             raise RawPageCorrupt(f"Invalid raw page manifest: {key}") from exc
         if record.target_id != target.target_id:
             raise RawPageCorrupt(f"Target mismatch in raw page manifest: {key}")
-        try:
-            raw = gzip.decompress(self._read_bytes(record.blob_key))
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
-            raise RawPageCorrupt(f"Invalid gzip blob: {record.blob_key}") from exc
+        if (
+            not isinstance(record.decoded_bytes, int)
+            or isinstance(record.decoded_bytes, bool)
+            or record.decoded_bytes < 0
+            or record.decoded_bytes > MAX_RAW_DECODED_BYTES
+        ):
+            raise RawPageCorrupt(f"Invalid decoded_bytes in raw page manifest: {key}")
+        raw = self._decompress_bounded(
+            self._read_bytes(record.blob_key),
+            blob_key=record.blob_key,
+        )
         actual = hashlib.sha256(raw).hexdigest()
         if actual != record.content_hash or len(raw) != record.decoded_bytes:
             raise RawPageCorrupt(
@@ -1177,11 +1233,15 @@ class RawPageStore:
     def write_parse_manifests(self, record: RawPageRecord, result) -> str:
         """Write dataset rows first and the match summary last."""
         match_id = record.source_ids.get("match_id", record.target_id)
+        safe_match_id = self._safe_component(match_id)
+        safe_hash = self._safe_component(record.content_hash)
+        safe_parser = self._safe_component(result.parser_version)
         dataset_keys = {}
         for name, dataset in sorted(result.datasets.items()):
+            safe_name = self._safe_component(name)
             key = (
-                f"manifests/datasets/{name}/{match_id}/"
-                f"{record.content_hash}/{result.parser_version}.json"
+                f"manifests/datasets/{safe_name}/{safe_match_id}/"
+                f"{safe_hash}/{safe_parser}.json"
             )
             payload = {
                 "manifest_version": RAW_MANIFEST_VERSION,
@@ -1202,8 +1262,8 @@ class RawPageStore:
             dataset_keys[name] = key
 
         match_key = (
-            f"manifests/matches/{match_id}/{record.content_hash}/"
-            f"{result.parser_version}.json"
+            f"manifests/matches/{safe_match_id}/{safe_hash}/"
+            f"{safe_parser}.json"
         )
         self._write_json(match_key, {
             "manifest_version": RAW_MANIFEST_VERSION,

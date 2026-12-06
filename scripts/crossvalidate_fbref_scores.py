@@ -281,13 +281,29 @@ def main():
     args = parser.parse_args()
 
     conn = get_conn()
-    c = conn.cursor()
-    for source in ([args.source] if args.source else sorted(SOURCES)):
-        try:
-            validate(c, source, args.examples)
-        except Exception:
-            logger.exception(f"{source}: validation failed")
-            sys.exit(1)
+    c = None
+    try:
+        c = conn.cursor()
+        for source in ([args.source] if args.source else sorted(SOURCES)):
+            try:
+                validate(c, source, args.examples)
+            except Exception:
+                logger.exception(f"{source}: validation failed")
+                sys.exit(1)
+    finally:
+        if c is not None:
+            close_cursor = getattr(c, 'close', None)
+            if callable(close_cursor):
+                try:
+                    close_cursor()
+                except Exception:
+                    pass
+        close_conn = getattr(conn, 'close', None)
+        if callable(close_conn):
+            try:
+                close_conn()
+            except Exception:
+                pass
 
 
 if __name__ == '__main__':

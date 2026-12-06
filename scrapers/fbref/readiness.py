@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import uuid
 from pathlib import Path
@@ -57,6 +58,52 @@ def validate_raw_store_uri(uri: object) -> str:
 
 
 _SCRAPER_RUNNER_PYTHON = Path("/opt/legacy-scraper-venv/bin/python")
+_CAMOUFOX_PROBE_TIMEOUT_SECONDS = 10.0
+_STACK_VERSION_PROBE_TIMEOUT_SECONDS = 30.0
+
+
+def _run_bounded_probe(
+    argv: list[str],
+    *,
+    timeout: float,
+    merge_stderr: bool = False,
+) -> str:
+    """Run a local probe in its own process group so timeouts reap descendants."""
+
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:  # noqa: BLE001 - best-effort pipe close
+                    pass
+        try:
+            process.wait(timeout=2)
+        except Exception:  # noqa: BLE001 - SIGKILL already issued
+            pass
+        raise
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(
+            process.returncode,
+            argv,
+            output=stdout,
+            stderr=stderr,
+        )
+    return str(stdout or "")
 
 
 def _resolve_browser_stack_versions() -> dict[str, str]:
@@ -80,7 +127,7 @@ def _resolve_browser_stack_versions() -> dict[str, str]:
     except Exception:
         if not _SCRAPER_RUNNER_PYTHON.is_file():
             raise
-        probe = subprocess.run(
+        stdout = _run_bounded_probe(
             [
                 str(_SCRAPER_RUNNER_PYTHON),
                 "-I",
@@ -92,16 +139,11 @@ def _resolve_browser_stack_versions() -> dict[str, str]:
                     "print(version('curl_cffi'))"
                 ),
             ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-            check=True,
+            timeout=_STACK_VERSION_PROBE_TIMEOUT_SECONDS,
         )
         lines = [
             line.strip()
-            for line in str(probe.stdout or "").splitlines()
+            for line in stdout.splitlines()
             if line.strip()
         ]
         if len(lines) != 3:
@@ -161,21 +203,17 @@ def validate_camoufox_runtime(
             "FBref Camoufox runtime differs from the reviewed production pin"
         )
     try:
-        probe = subprocess.run(
+        probe_stdout = _run_bounded_probe(
             [str(executable), "--version"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=10,
-            check=True,
+            timeout=_CAMOUFOX_PROBE_TIMEOUT_SECONDS,
+            merge_stderr=True,
         )
     except Exception as exc:  # noqa: BLE001 - local executable boundary
         raise ReadinessError(
             f"FBref Camoufox executable probe failed: {type(exc).__name__}"
         ) from exc
     expected_probe = f"Camoufox {browser_version}-{browser_release}"
-    if expected_probe not in str(probe.stdout or ""):
+    if expected_probe not in probe_stdout:
         raise ReadinessError("FBref Camoufox executable version is invalid")
     return {
         "status": "passed",
@@ -226,31 +264,49 @@ def validate_fbref_proxy_meter(
         raise ReadinessError(
             "FBREF_PROXY_CONTROL_TOKEN must contain at least 32 characters"
         )
+    owns_client = session is None
     client = session
     if client is None:
         import requests
 
         client = requests.Session()
         client.trust_env = False
+    response = None
     try:
-        response = client.get(
-            f"{base}/v1/auth-check",
-            headers={"X-Proxy-Control-Token": token},
-            timeout=timeout,
-        )
-    except Exception as exc:  # noqa: BLE001 - secret-safe dependency boundary
-        raise ReadinessError(
-            f"FBref proxy meter is unavailable: {type(exc).__name__}"
-        ) from exc
-    status = int(getattr(response, "status_code", 0) or 0)
-    if status != 200:
-        raise ReadinessError(
-            f"FBref proxy meter authentication failed (HTTP {status})"
-        )
-    try:
-        payload = response.json()
-    except Exception as exc:  # noqa: BLE001 - untrusted health response
-        raise ReadinessError("FBref proxy meter returned invalid JSON") from exc
+        try:
+            response = client.get(
+                f"{base}/v1/auth-check",
+                headers={"X-Proxy-Control-Token": token},
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - secret-safe dependency boundary
+            raise ReadinessError(
+                f"FBref proxy meter is unavailable: {type(exc).__name__}"
+            ) from exc
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status != 200:
+            raise ReadinessError(
+                f"FBref proxy meter authentication failed (HTTP {status})"
+            )
+        try:
+            payload = response.json()
+        except Exception as exc:  # noqa: BLE001 - untrusted health response
+            raise ReadinessError("FBref proxy meter returned invalid JSON") from exc
+    finally:
+        if response is not None:
+            close_response = getattr(response, "close", None)
+            if callable(close_response):
+                try:
+                    close_response()
+                except Exception:  # noqa: BLE001 - best-effort stream close
+                    pass
+        if owns_client:
+            close_client = getattr(client, "close", None)
+            if callable(close_client):
+                try:
+                    close_client()
+                except Exception:  # noqa: BLE001 - best-effort pool close
+                    pass
     if not isinstance(payload, Mapping):
         raise ReadinessError("FBref proxy meter returned a non-object")
 

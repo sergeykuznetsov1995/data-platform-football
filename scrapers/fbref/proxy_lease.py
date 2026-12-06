@@ -149,10 +149,32 @@ class FBrefProxyLeaseClient:
         self._control_hostname = str(parsed.hostname).lower()
         self._control_token = token
         self._session = session
+        self._owns_session = session is None
         self.timeout_seconds = timeout
         self.drain_timeout_seconds = drain_timeout
         self._sleep = sleep
         self._monotonic = monotonic
+
+    def close_session(self) -> None:
+        """Close the internally created HTTP session without touching injected doubles."""
+
+        if not getattr(self, "_owns_session", False) or self._session is None:
+            return
+        session = self._session
+        self._session = None
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - best-effort pool teardown
+                pass
+
+    def __enter__(self) -> "FBrefProxyLeaseClient":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self.close_session()
+        return False
 
     def _client(self):
         if self._session is None:
@@ -189,13 +211,21 @@ class FBrefProxyLeaseClient:
                 f"FBref proxy meter request failed: {type(exc).__name__}",
                 session_failure_reason="provider_meter_unavailable",
             ) from exc
-        status = int(getattr(response, "status_code", 0) or 0)
         try:
-            body = response.json()
-        except Exception as exc:  # noqa: BLE001 - untrusted control response
-            raise FBrefProxyLeaseError(
-                f"FBref proxy meter returned invalid JSON (HTTP {status})"
-            ) from exc
+            status = int(getattr(response, "status_code", 0) or 0)
+            try:
+                body = response.json()
+            except Exception as exc:  # noqa: BLE001 - untrusted control response
+                raise FBrefProxyLeaseError(
+                    f"FBref proxy meter returned invalid JSON (HTTP {status})"
+                ) from exc
+        finally:
+            close_response = getattr(response, "close", None)
+            if callable(close_response):
+                try:
+                    close_response()
+                except Exception:  # noqa: BLE001 - best-effort stream close
+                    pass
         if not isinstance(body, Mapping):
             raise FBrefProxyLeaseError(
                 f"FBref proxy meter returned a non-object (HTTP {status})"
