@@ -26,16 +26,31 @@ https://bi.{$PLATFORM_DOMAIN} {
 	reverse_proxy superset:8088
 }
 
-# Публичный лендинг (#1570): один index.html из configs/caddy/landing,
-# смонтирован в /srv/landing (compose.yaml, сервис caddy). Без гейта.
+# Публичный лендинг (#1570) + закрытая страница /status/ (Basic Auth).
 https://football.{$PLATFORM_DOMAIN} {
 	import logging
-	root * /srv/landing
-	file_server
 	header {
 		X-Content-Type-Options nosniff
 		Referrer-Policy strict-origin-when-cross-origin
-		Cache-Control "public, max-age=300"
+	}
+
+	@status_bare path /status
+	redir @status_bare /status/ 308
+
+	handle_path /status/* {
+		basic_auth {
+			import /config/status_basic_auth.caddy
+		}
+		root * /data/status
+		header Cache-Control "no-store, no-cache, must-revalidate"
+		header X-Robots-Tag "noindex, nofollow"
+		file_server
+	}
+
+	handle {
+		root * /srv/landing
+		header Cache-Control "public, max-age=300"
+		file_server
 	}
 }
 
