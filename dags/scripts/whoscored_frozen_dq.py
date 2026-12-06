@@ -397,97 +397,111 @@ def stage_frozen_population(
     from scrapers.whoscored.trino import WhoScoredWriter
 
     marker = _stage_population_marker(population)
+    owns_writer = writer is None
     writer = writer or WhoScoredWriter(catalog="iceberg")
-    trino = writer._get_trino_manager()
-    trino._execute(_stage_table_ddl())
-    for query in _stage_table_migrations():
-        trino._execute(query)
-    columns = {str(value).lower() for value in trino.get_table_columns("bronze", DQ_STAGE_TABLE)}
-    if columns != set(_STAGE_COLUMNS):
-        raise FrozenDQError(
-            "frozen DQ stage table has a conflicting column contract"
-        )
     try:
-        writer.require_exact_identity_partition(
-            database="bronze",
-            table=DQ_STAGE_TABLE,
-            partition_column="population_sha256",
-        )
-    except RuntimeError as exc:
-        raise FrozenDQError(
-            "frozen DQ stage table has a conflicting partition contract"
-        ) from exc
-
-    population_sql = _sql_string(marker["population_sha256"])
-    existing = trino.execute_query(
-        f"""
-        SELECT COUNT(*),
-               COUNT_IF(row_kind='marker'),
-               MAX(plan_id), MAX(checkpoint_sha256),
-               MAX(scope_relation_sha256), MAX(match_relation_sha256),
-               MAX(player_relation_sha256),
-               MAX(expected_scopes),
-               MAX(expected_matches), MAX(expected_previews),
-               MAX(expected_players)
-        FROM {DQ_STAGE_QUALIFIED}
-        WHERE population_sha256={population_sql}
-        """
-    )
-    row = existing[0] if existing else (0,) * 11
-    existing_rows = int(row[0] or 0)
-    if existing_rows:
-        actual_marker = (
-            int(row[1] or 0),
-            str(row[2] or ""),
-            str(row[3] or ""),
-            str(row[4] or ""),
-            str(row[5] or ""),
-            str(row[6] or ""),
-            int(row[7] or 0),
-            int(row[8] or 0),
-            int(row[9] or 0),
-            int(row[10] or 0),
-            existing_rows,
-        )
-        expected_marker = (
-            1,
-            marker["plan_id"],
-            marker["checkpoint_sha256"],
-            marker["scope_relation_sha256"],
-            marker["match_relation_sha256"],
-            marker["player_relation_sha256"],
-            marker["expected_scopes"],
-            marker["expected_matches"],
-            marker["expected_previews"],
-            marker["expected_players"],
-            marker["expected_rows"],
-        )
-        if actual_marker != expected_marker:
+        trino = writer._get_trino_manager()
+        trino._execute(_stage_table_ddl())
+        for query in _stage_table_migrations():
+            trino._execute(query)
+        columns = {
+            str(value).lower()
+            for value in trino.get_table_columns("bronze", DQ_STAGE_TABLE)
+        }
+        if columns != set(_STAGE_COLUMNS):
             raise FrozenDQError(
-                "existing frozen DQ stage partition conflicts with its artifact"
+                "frozen DQ stage table has a conflicting column contract"
             )
-    else:
-        writer.replace_identity_partition_arrow_batches(
-            _stage_arrow_batches(population, marker),
-            database="bronze",
-            table=DQ_STAGE_TABLE,
-            partition_column="population_sha256",
-            partition_value=marker["population_sha256"],
-        )
+        try:
+            writer.require_exact_identity_partition(
+                database="bronze",
+                table=DQ_STAGE_TABLE,
+                partition_column="population_sha256",
+            )
+        except RuntimeError as exc:
+            raise FrozenDQError(
+                "frozen DQ stage table has a conflicting partition contract"
+            ) from exc
 
-    try:
-        snapshot_id = writer.current_snapshot_id(
-            database="bronze", table=DQ_STAGE_TABLE
+        population_sql = _sql_string(marker["population_sha256"])
+        existing = trino.execute_query(
+            f"""
+            SELECT COUNT(*),
+                   COUNT_IF(row_kind='marker'),
+                   MAX(plan_id), MAX(checkpoint_sha256),
+                   MAX(scope_relation_sha256), MAX(match_relation_sha256),
+                   MAX(player_relation_sha256),
+                   MAX(expected_scopes),
+                   MAX(expected_matches), MAX(expected_previews),
+                   MAX(expected_players)
+            FROM {DQ_STAGE_QUALIFIED}
+            WHERE population_sha256={population_sql}
+            """
         )
-    except RuntimeError as exc:
-        raise FrozenDQError(
-            "frozen DQ stage has no committed Iceberg snapshot"
-        ) from exc
-    return {
-        **marker,
-        "table": DQ_STAGE_QUALIFIED,
-        "snapshot_id": snapshot_id,
-    }
+        row = existing[0] if existing else (0,) * 11
+        existing_rows = int(row[0] or 0)
+        if existing_rows:
+            actual_marker = (
+                int(row[1] or 0),
+                str(row[2] or ""),
+                str(row[3] or ""),
+                str(row[4] or ""),
+                str(row[5] or ""),
+                str(row[6] or ""),
+                int(row[7] or 0),
+                int(row[8] or 0),
+                int(row[9] or 0),
+                int(row[10] or 0),
+                existing_rows,
+            )
+            expected_marker = (
+                1,
+                marker["plan_id"],
+                marker["checkpoint_sha256"],
+                marker["scope_relation_sha256"],
+                marker["match_relation_sha256"],
+                marker["player_relation_sha256"],
+                marker["expected_scopes"],
+                marker["expected_matches"],
+                marker["expected_previews"],
+                marker["expected_players"],
+                marker["expected_rows"],
+            )
+            if actual_marker != expected_marker:
+                raise FrozenDQError(
+                    "existing frozen DQ stage partition conflicts with its artifact"
+                )
+        else:
+            writer.replace_identity_partition_arrow_batches(
+                _stage_arrow_batches(population, marker),
+                database="bronze",
+                table=DQ_STAGE_TABLE,
+                partition_column="population_sha256",
+                partition_value=marker["population_sha256"],
+            )
+
+        try:
+            snapshot_id = writer.current_snapshot_id(
+                database="bronze", table=DQ_STAGE_TABLE
+            )
+        except RuntimeError as exc:
+            raise FrozenDQError(
+                "frozen DQ stage has no committed Iceberg snapshot"
+            ) from exc
+        return {
+            **marker,
+            "table": DQ_STAGE_QUALIFIED,
+            "snapshot_id": snapshot_id,
+        }
+    finally:
+        if owns_writer:
+            for resource in (writer, getattr(writer, "_trino_manager", None)):
+                closer = getattr(resource, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
 
 
 def _merge(

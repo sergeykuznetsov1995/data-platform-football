@@ -335,81 +335,97 @@ def verify_s3_compliance_retention(
             raise ValueError("immutable retention object size is inconsistent")
     if bucket is None or not normalized:
         raise ValueError("immutable retention requires a non-empty exact object set")
+    owns_control = client is None
     control = client or open_s3_control_client(role="destination")
     try:
-        versioning = control.get_bucket_versioning(Bucket=bucket)
-        lock = control.get_object_lock_configuration(Bucket=bucket)
-    except Exception as exc:
-        raise RawStoreError(
-            "destination versioning/Object Lock capability cannot be verified"
-        ) from exc
-    configuration = (
-        lock.get("ObjectLockConfiguration") if isinstance(lock, Mapping) else None
-    )
-    rule = configuration.get("Rule") if isinstance(configuration, Mapping) else None
-    default = rule.get("DefaultRetention") if isinstance(rule, Mapping) else None
-    days = default.get("Days") if isinstance(default, Mapping) else None
-    years = default.get("Years") if isinstance(default, Mapping) else None
-    if (
-        not isinstance(versioning, Mapping)
-        or versioning.get("Status") != "Enabled"
-        or not isinstance(configuration, Mapping)
-        or configuration.get("ObjectLockEnabled") != "Enabled"
-        or not isinstance(default, Mapping)
-        or default.get("Mode") != "COMPLIANCE"
-        or (days is None) == (years is None)
-        or isinstance(days if days is not None else years, bool)
-        or not isinstance(days if days is not None else years, int)
-        or int(days if days is not None else years) <= 0
-    ):
-        raise RawStoreError(
-            "destination lacks enabled versioning and COMPLIANCE Object Lock"
-        )
-
-    def verify_head(item: tuple[str, int]) -> dict[str, object]:
-        key, expected_size = item
         try:
-            head = control.head_object(Bucket=bucket, Key=key)
+            versioning = control.get_bucket_versioning(Bucket=bucket)
+            lock = control.get_object_lock_configuration(Bucket=bucket)
         except Exception as exc:
             raise RawStoreError(
-                "retained backup object is unavailable from the control API"
+                "destination versioning/Object Lock capability cannot be verified"
             ) from exc
-        retain_until = (
-            head.get("ObjectLockRetainUntilDate") if isinstance(head, Mapping) else None
+        configuration = (
+            lock.get("ObjectLockConfiguration") if isinstance(lock, Mapping) else None
         )
+        rule = configuration.get("Rule") if isinstance(configuration, Mapping) else None
+        default = (
+            rule.get("DefaultRetention") if isinstance(rule, Mapping) else None
+        )
+        days = default.get("Days") if isinstance(default, Mapping) else None
+        years = default.get("Years") if isinstance(default, Mapping) else None
         if (
-            not isinstance(head, Mapping)
-            or head.get("ContentLength") != expected_size
-            or not isinstance(head.get("VersionId"), str)
-            or not head["VersionId"]
-            or head["VersionId"] == "null"
-            or head.get("DeleteMarker") is True
-            or head.get("ObjectLockMode") != "COMPLIANCE"
-            or not isinstance(retain_until, datetime)
-            or retain_until.tzinfo is None
-            or retain_until.utcoffset() is None
-            or retain_until.astimezone(timezone.utc) < minimum_until
+            not isinstance(versioning, Mapping)
+            or versioning.get("Status") != "Enabled"
+            or not isinstance(configuration, Mapping)
+            or configuration.get("ObjectLockEnabled") != "Enabled"
+            or not isinstance(default, Mapping)
+            or default.get("Mode") != "COMPLIANCE"
+            or (days is None) == (years is None)
+            or isinstance(days if days is not None else years, bool)
+            or not isinstance(days if days is not None else years, int)
+            or int(days if days is not None else years) <= 0
         ):
             raise RawStoreError(
-                "backup object lacks exact versioned COMPLIANCE retention"
+                "destination lacks enabled versioning and COMPLIANCE Object Lock"
             )
-        return {"key": key, "retain_until": retain_until.astimezone(timezone.utc)}
 
-    retained = _bounded_map(sorted(normalized.items()), verify_head, workers=workers)
-    earliest = min(item["retain_until"] for item in retained)
-    assert isinstance(earliest, datetime)
-    default_days = int(days) if days is not None else int(years) * 365
-    return {
-        "bucket": bucket,
-        "checked_object_count": len(retained),
-        "default_retention_days": default_days,
-        "default_retention_mode": "COMPLIANCE",
-        "earliest_retain_until": earliest.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "minimum_remaining_hours": MINIMUM_WORM_RETENTION_HOURS,
-        "object_lock_enabled": "Enabled",
-        "status": "passed",
-        "versioning_status": "Enabled",
-    }
+        def verify_head(item: tuple[str, int]) -> dict[str, object]:
+            key, expected_size = item
+            try:
+                head = control.head_object(Bucket=bucket, Key=key)
+            except Exception as exc:
+                raise RawStoreError(
+                    "retained backup object is unavailable from the control API"
+                ) from exc
+            retain_until = (
+                head.get("ObjectLockRetainUntilDate")
+                if isinstance(head, Mapping)
+                else None
+            )
+            if (
+                not isinstance(head, Mapping)
+                or head.get("ContentLength") != expected_size
+                or not isinstance(head.get("VersionId"), str)
+                or not head["VersionId"]
+                or head["VersionId"] == "null"
+                or head.get("DeleteMarker") is True
+                or head.get("ObjectLockMode") != "COMPLIANCE"
+                or not isinstance(retain_until, datetime)
+                or retain_until.tzinfo is None
+                or retain_until.utcoffset() is None
+                or retain_until.astimezone(timezone.utc) < minimum_until
+            ):
+                raise RawStoreError(
+                    "backup object lacks exact versioned COMPLIANCE retention"
+                )
+            return {"key": key, "retain_until": retain_until.astimezone(timezone.utc)}
+
+        retained = _bounded_map(
+            sorted(normalized.items()), verify_head, workers=workers
+        )
+        earliest = min(item["retain_until"] for item in retained)
+        assert isinstance(earliest, datetime)
+        default_days = int(days) if days is not None else int(years) * 365
+        return {
+            "bucket": bucket,
+            "checked_object_count": len(retained),
+            "default_retention_days": default_days,
+            "default_retention_mode": "COMPLIANCE",
+            "earliest_retain_until": earliest.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "minimum_remaining_hours": MINIMUM_WORM_RETENTION_HOURS,
+            "object_lock_enabled": "Enabled",
+            "versioning_status": "Enabled",
+            "status": "passed",
+        }
+    finally:
+        if owns_control:
+            closer = getattr(control, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
 
 
 def validate_distinct_store_roots(
@@ -775,11 +791,14 @@ def write_inventory(path: Path, inventory: Mapping[str, object]) -> None:
     )
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = -1
             stream.write(rendered)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
     finally:
+        if descriptor >= 0:
+            os.close(descriptor)
         try:
             os.unlink(temporary)
         except FileNotFoundError:

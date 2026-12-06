@@ -22,6 +22,8 @@ keeps the current window fresh.
 import json
 import logging
 import os
+import shlex
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -191,10 +193,22 @@ def validate_data(**context: Any) -> None:
             f"(> {WHOSCORED_DAILY_MAX_FAILED_SCOPE_SHARE:.0%}): "
             f"{_listed(outside_failed)}"
         )
-    route_successes = (report.get("traffic") or {}).get("route_successes") or {}
-    successes = sum(int(value) for value in route_successes.values())
+    traffic = report.get("traffic")
+    route_successes = (
+        traffic.get("route_successes") if isinstance(traffic, Mapping) else None
+    )
+    successes = 0
+    if isinstance(route_successes, Mapping):
+        for value in route_successes.values():
+            if isinstance(value, bool):
+                continue
+            try:
+                successes += int(value)
+            except (TypeError, ValueError):
+                continue
     if status == "source_unavailable":
-        detail = report.get("source_unavailable") or {}
+        raw_detail = report.get("source_unavailable")
+        detail = raw_detail if isinstance(raw_detail, Mapping) else {}
         fired.append(
             "(c) source unavailable (dead residential pool) at "
             f"{detail.get('scope') or 'start'}: {detail.get('message')}"
@@ -356,7 +370,11 @@ with DAG(
             "--weekly-gate {{{{ data_interval_end.isoformat() }}}} "
             "--transport-policy direct_only "
             "--output {discovery}"
-        ).format(root=RUNTIME_ROOT, runner=RUNNER, discovery=DISCOVERY_PATH),
+        ).format(
+            root=shlex.quote(RUNTIME_ROOT),
+            runner=shlex.quote(RUNNER),
+            discovery=DISCOVERY_PATH,
+        ),
         env=_TASK_ENV,
         append_env=True,
         # SCRAPER_ARGS gives 2h; the weekly Monday full catalog on a cold
@@ -375,11 +393,15 @@ with DAG(
             "cd {root} && rm -f {result} && "
             "python {runner} daily "
             "--skip-profiles "
-            "--split-lanes {{{{ var.value.get('whoscored_history_enabled', 'false') | lower }}}} "
+            "--split-lanes {{{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}}} "
             "--transport-policy direct_only "
             "--output {result} "
             "|| [ -s {result} ]"
-        ).format(root=RUNTIME_ROOT, runner=RUNNER, result=RESULT_PATH),
+        ).format(
+            root=shlex.quote(RUNTIME_ROOT),
+            runner=shlex.quote(RUNNER),
+            result=RESULT_PATH,
+        ),
         env={
             **_TASK_ENV,
             "WHOSCORED_PREVIEW_FIRST_SCOPES": (
@@ -408,7 +430,11 @@ with DAG(
             "--weekly-gate {{{{ data_interval_end.isoformat() }}}} "
             "--transport-policy direct_only "
             "--output {result}"
-        ).format(root=RUNTIME_ROOT, runner=RUNNER, result=STAGES_RESULT_PATH),
+        ).format(
+            root=shlex.quote(RUNTIME_ROOT),
+            runner=shlex.quote(RUNNER),
+            result=STAGES_RESULT_PATH,
+        ),
         env=_TASK_ENV,
         append_env=True,
         execution_timeout=timedelta(hours=8),

@@ -275,6 +275,7 @@ def _run_work_item(
         record["resumed_completed_work"] = True
         return runner._finish(report, output)
 
+    repository: Any = None
     try:
         repository = runner._new_repository()
         if os.environ.get("WHOSCORED_SCHEMA_READY") != "1":
@@ -419,6 +420,13 @@ def _run_work_item(
             runner._set_scope_status(record)
         elif not report["error_details"]:
             _record_unscoped_error(report, exc)
+    finally:
+        closer = getattr(repository, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
     return runner._finish(report, output)
 
 

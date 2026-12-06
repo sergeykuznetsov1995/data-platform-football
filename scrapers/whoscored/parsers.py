@@ -13,7 +13,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
@@ -919,11 +919,19 @@ def _optional_int(value: Any, field: str) -> Optional[int]:
         return None
     if isinstance(value, bool):
         raise WhoScoredParseError(f"{field} must not be boolean")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if re.fullmatch(r"[+-]?[0-9]+", stripped) is not None:
+            return int(stripped)
     try:
         numeric = float(value)
     except (TypeError, ValueError) as exc:
         raise WhoScoredParseError(f"{field} is not numeric: {value!r}") from exc
-    if not numeric.is_integer():
+    if not math.isfinite(numeric) or not numeric.is_integer():
         raise WhoScoredParseError(f"{field} is not an integer: {value!r}")
     return int(numeric)
 
@@ -3638,12 +3646,19 @@ def parse_schedule_json(
                     row[field] = canonical_json(value)
             projected = {field: row.get(field) for field in SCHEDULE_FIELDS}
             previous = by_id.get(game_id)
-            if previous is not None and canonical_json(previous) != canonical_json(
-                projected
-            ):
-                raise WhoScoredParseError(
-                    f"Schedule contains conflicting rows for game id {game_id}"
-                )
+            if previous is not None:
+                prev_cmp = {
+                    k: (v.isoformat() if isinstance(v, (datetime, date)) else v)
+                    for k, v in previous.items()
+                }
+                proj_cmp = {
+                    k: (v.isoformat() if isinstance(v, (datetime, date)) else v)
+                    for k, v in projected.items()
+                }
+                if canonical_json(prev_cmp) != canonical_json(proj_cmp):
+                    raise WhoScoredParseError(
+                        f"Schedule contains conflicting rows for game id {game_id}"
+                    )
             by_id[game_id] = projected
     return _dataset("schedule", [by_id[key] for key in sorted(by_id)])
 

@@ -1,12 +1,16 @@
 """One bounded journal-led history chunk, using the normal service contracts."""
 from __future__ import annotations
 
+import logging
+import sys
 import time
 from datetime import datetime, timezone
 
 from . import history_state as state
 from .parsers import CATALOG_AND_STAGE_FEED_PARSER_VERSIONS
 from .repository import STAGE_XG_FEED_POLICY
+
+logger = logging.getLogger(__name__)
 
 
 def inventory(catalog, repository, *, today):
@@ -159,7 +163,17 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                                 result.metadata.get("stage_xg_checked")))
                 finally:
                     if collect_traffic is not None:
-                        collect_traffic(service, season.scope)
+                        if sys.exc_info()[0] is not None:
+                            try:
+                                collect_traffic(service, season.scope)
+                            except Exception:
+                                logger.warning(
+                                    "WhoScored history traffic collection failed during unwind for %s",
+                                    item["key"],
+                                    exc_info=True,
+                                )
+                        else:
+                            collect_traffic(service, season.scope)
             if not did_work:
                 failed = False
                 continue
@@ -169,8 +183,22 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                     "did_work": did_work, "duration_seconds": time.monotonic() - started,
                     "pace": state.pace(refreshed, parked=checkpoint.parked(now=clock().timestamp()))}
         finally:
-            checkpoint.release(item["key"], token,
-                               now=clock().timestamp(),
-                               failed=failed, idle=not did_work or schedule_due, duration=time.monotonic() - started)
+            release_kwargs = dict(
+                now=clock().timestamp(),
+                failed=failed,
+                idle=not did_work or schedule_due,
+                duration=time.monotonic() - started,
+            )
+            if sys.exc_info()[0] is not None:
+                try:
+                    checkpoint.release(item["key"], token, **release_kwargs)
+                except Exception:
+                    logger.warning(
+                        "WhoScored history lease release failed during unwind for %s",
+                        item["key"],
+                        exc_info=True,
+                    )
+            else:
+                checkpoint.release(item["key"], token, **release_kwargs)
     return {"reason": "idle", "attempted": 0,
             "pace": state.pace(scopes, parked=checkpoint.parked(now=clock().timestamp()))}

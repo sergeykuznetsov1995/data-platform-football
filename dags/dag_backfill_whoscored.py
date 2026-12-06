@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shlex
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -184,12 +185,14 @@ with DAG(
         bash_command=(
             "cd {root} && rm -f {result} && "
             "python {runner} history "
-            "--split-lanes {{{{ var.value.get('whoscored_history_enabled', 'false') | lower }}}} "
+            "--split-lanes {{{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}}} "
             "--workers {{{{ var.value.get('whoscored_history_workers', '3') | int }}}} "
             "--transport-policy direct_only "
             "--output {result}"
         ).format(
-            root=RUNTIME_ROOT, runner=RUNNER, result=RESULT_PATH
+            root=shlex.quote(RUNTIME_ROOT),
+            runner=shlex.quote(RUNNER),
+            result=RESULT_PATH,
         ),
         env=_TASK_ENV,
         append_env=True,
@@ -225,9 +228,9 @@ with DAG(
             "--transport-policy direct_only "
             "--output {result}"
         ).format(
-            root=RUNTIME_ROOT,
-            runner=RUNNER,
-            scope=REPLAY_SCOPE,
+            root=shlex.quote(RUNTIME_ROOT),
+            runner=shlex.quote(RUNNER),
+            scope=shlex.quote(REPLAY_SCOPE),
             game_ids=" ".join(f"--game-id {match_id}" for match_id in REPLAY_MATCH_IDS),
             result=REPLAY_RESULT_PATH,
         ),

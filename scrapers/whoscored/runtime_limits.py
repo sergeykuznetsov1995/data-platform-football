@@ -26,6 +26,11 @@ def source_pool_slots(
     raw_value = values.get(SOURCE_POOL_SLOTS_ENV)
     if raw_value is None:
         return SOURCE_POOL_SLOTS_DEFAULT
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, str)):
+        raise ValueError(
+            f"{SOURCE_POOL_SLOTS_ENV} must be an integer in "
+            f"{SOURCE_POOL_SLOTS_MIN}..{SOURCE_POOL_SLOTS_MAX}"
+        )
     try:
         slots = int(raw_value)
     except (TypeError, ValueError) as exc:
@@ -33,7 +38,10 @@ def source_pool_slots(
             f"{SOURCE_POOL_SLOTS_ENV} must be an integer in "
             f"{SOURCE_POOL_SLOTS_MIN}..{SOURCE_POOL_SLOTS_MAX}"
         ) from exc
-    if not SOURCE_POOL_SLOTS_MIN <= slots <= SOURCE_POOL_SLOTS_MAX:
+    if (
+        str(raw_value) != str(slots)
+        or not SOURCE_POOL_SLOTS_MIN <= slots <= SOURCE_POOL_SLOTS_MAX
+    ):
         raise ValueError(
             f"{SOURCE_POOL_SLOTS_ENV} must be an integer in "
             f"{SOURCE_POOL_SLOTS_MIN}..{SOURCE_POOL_SLOTS_MAX}"

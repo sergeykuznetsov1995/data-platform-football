@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -465,46 +466,70 @@ class WhoScoredIngestService:
         transport: Optional[WhoScoredTransport] = None,
         raw_store: Optional[WhoScoredRawStore] = None,
     ) -> None:
+        self._owns_repository = repository is None
+        self._owns_transport = transport is None
         self.repository = repository or WhoScoredRepository()
-        if catalog is None:
-            try:
-                discovered = self.repository.load_discovered_catalog()
-                if not isinstance(discovered, WhoScoredCatalog):
-                    raise TypeError("repository returned an invalid discovered catalog")
-                self.catalog = discovered
-            except (LookupError, TypeError, AttributeError) as exc:
-                raise LookupError(
-                    "WhoScored persisted discovery catalog is unavailable; "
-                    "run the discovery workflow before constructing a scope service"
-                ) from exc
-        else:
-            self.catalog = catalog
-        self.catalog_season = (
-            scope
-            if isinstance(scope, CatalogSeason)
-            else self.catalog.resolve_scope(scope.competition_id, scope.season_id)
-        )
-        self.scope = self.catalog_season.scope
-        self.competition = self.catalog.competition(self.scope.competition_id)
-        self.raw_store = raw_store or WhoScoredRawStore.from_env(optional=False)
-        self.transport = transport or WhoScoredTransport(
-            flaresolverr_url=os.environ.get(
-                "FLARESOLVERR_URL", "http://flaresolverr:8191"
-            ),
-            context=TransportContext.from_env().request_context(scope=self.scope.spec),
-        )
-        from scrapers.utils.rate_limiter import RateLimiter
+        self.transport = transport  # type: ignore[assignment]
+        try:
+            if catalog is None:
+                try:
+                    discovered = self.repository.load_discovered_catalog()
+                    if not isinstance(discovered, WhoScoredCatalog):
+                        raise TypeError(
+                            "repository returned an invalid discovered catalog"
+                        )
+                    self.catalog = discovered
+                except (LookupError, TypeError, AttributeError) as exc:
+                    raise LookupError(
+                        "WhoScored persisted discovery catalog is unavailable; "
+                        "run the discovery workflow before constructing a scope service"
+                    ) from exc
+            else:
+                self.catalog = catalog
+            self.catalog_season = (
+                scope
+                if isinstance(scope, CatalogSeason)
+                else self.catalog.resolve_scope(scope.competition_id, scope.season_id)
+            )
+            self.scope = self.catalog_season.scope
+            self.competition = self.catalog.competition(self.scope.competition_id)
+            self.raw_store = raw_store or WhoScoredRawStore.from_env(optional=False)
+            self.transport = transport or WhoScoredTransport(
+                flaresolverr_url=os.environ.get(
+                    "FLARESOLVERR_URL", "http://flaresolverr:8191"
+                ),
+                context=TransportContext.from_env().request_context(
+                    scope=self.scope.spec
+                ),
+            )
+            from scrapers.utils.rate_limiter import RateLimiter
 
-        self._rate_limiter = RateLimiter(
-            max_requests=SOURCE_PAGE_REQUESTS_PER_MINUTE,
-            window_seconds=60,
-        )
-        self._structured_rate_limiter = RateLimiter(
-            max_requests=structured_requests_per_minute_from_env(),
-            window_seconds=60,
-            burst_size=STRUCTURED_REQUEST_BURST_SIZE,
-        )
-        self._schema_ready = False
+            self._rate_limiter = RateLimiter(
+                max_requests=SOURCE_PAGE_REQUESTS_PER_MINUTE,
+                window_seconds=60,
+            )
+            self._structured_rate_limiter = RateLimiter(
+                max_requests=structured_requests_per_minute_from_env(),
+                window_seconds=60,
+                burst_size=STRUCTURED_REQUEST_BURST_SIZE,
+            )
+            self._schema_ready = False
+        except BaseException:
+            if self._owns_transport and self.transport is not None:
+                closer = getattr(self.transport, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+            if self._owns_repository:
+                repo_closer = getattr(self.repository, "close", None)
+                if callable(repo_closer):
+                    try:
+                        repo_closer()
+                    except Exception:
+                        pass
+            raise
 
     def _ensure_schema_once(self) -> None:
         if self._schema_ready or os.environ.get("WHOSCORED_SCHEMA_READY") == "1":
@@ -1032,40 +1057,70 @@ class WhoScoredIngestService:
             raise ValueError("as_of_date must be an exact date (not datetime)")
         as_of_iso = as_of_date.isoformat()
         result = EntityResult("catalog", "catalog", attempted=1)
+        owns_repo = repository is None
+        owns_transport = transport is None
         repo = repository or WhoScoredRepository()
-        previous_generation: Optional[dict[str, Any]] = None
+        network = transport
         try:
-            previous_generation, previous_catalog = (
-                repo.load_catalog_generation_snapshot(
-                    allow_legacy_parser_for_full_history=bool(full_history)
+            previous_generation: Optional[dict[str, Any]] = None
+            try:
+                previous_generation, previous_catalog = (
+                    repo.load_catalog_generation_snapshot(
+                        allow_legacy_parser_for_full_history=bool(full_history)
+                    )
                 )
+            except LookupError:
+                previous_catalog = None
+            except Exception as exc:
+                result.errors.append(f"catalog: {type(exc).__name__}: {exc}")
+                if owns_repo:
+                    repo_closer = getattr(repo, "close", None)
+                    if callable(repo_closer):
+                        try:
+                            repo_closer()
+                        except Exception:
+                            logger.debug(
+                                "discover_catalog repository close failed",
+                                exc_info=True,
+                            )
+                return result
+            store = raw_store or WhoScoredRawStore.from_env(optional=False)
+            network = transport or WhoScoredTransport(
+                flaresolverr_url=os.environ.get(
+                    "FLARESOLVERR_URL", "http://flaresolverr:8191"
+                ),
+                context=TransportContext.from_env().request_context(
+                    scope="catalog", entity="discovery"
+                ),
             )
-        except LookupError:
-            previous_catalog = None
-        except Exception as exc:
-            result.errors.append(f"catalog: {type(exc).__name__}: {exc}")
-            return result
-        store = raw_store or WhoScoredRawStore.from_env(optional=False)
-        network = transport or WhoScoredTransport(
-            flaresolverr_url=os.environ.get(
-                "FLARESOLVERR_URL", "http://flaresolverr:8191"
-            ),
-            context=TransportContext.from_env().request_context(
-                scope="catalog", entity="discovery"
-            ),
-        )
-        bootstrap = cls.__new__(cls)
-        bootstrap.repository = repo
-        bootstrap.raw_store = store
-        bootstrap.transport = network
-        bootstrap.scope = None
-        from scrapers.utils.rate_limiter import RateLimiter
+            bootstrap = cls.__new__(cls)
+            bootstrap.repository = repo
+            bootstrap.raw_store = store
+            bootstrap.transport = network
+            bootstrap.scope = None
+            from scrapers.utils.rate_limiter import RateLimiter
 
-        bootstrap._rate_limiter = RateLimiter(
-            max_requests=catalog_requests_per_minute_from_env(),
-            window_seconds=60,
-            burst_size=CATALOG_REQUEST_BURST_SIZE,
-        )
+            bootstrap._rate_limiter = RateLimiter(
+                max_requests=catalog_requests_per_minute_from_env(),
+                window_seconds=60,
+                burst_size=CATALOG_REQUEST_BURST_SIZE,
+            )
+        except BaseException:
+            if owns_transport and network is not None:
+                closer = getattr(network, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+            if owns_repo:
+                repo_closer = getattr(repo, "close", None)
+                if callable(repo_closer):
+                    try:
+                        repo_closer()
+                    except Exception:
+                        pass
+            raise
         raw_inputs: list[dict[str, str]] = []
         root_raw_uri = ""
         # The first atomic snapshot must always contain historical stage
@@ -2123,8 +2178,22 @@ class WhoScoredIngestService:
                 result.traffic = dict(network.get_traffic_stats())
             except (AttributeError, TypeError):
                 result.traffic = {}
-            if transport is None:
-                network.close()
+            try:
+                if owns_transport and network is not None:
+                    closer = getattr(network, "close", None)
+                    if callable(closer):
+                        closer()
+            finally:
+                if owns_repo:
+                    repo_closer = getattr(repo, "close", None)
+                    if callable(repo_closer):
+                        try:
+                            repo_closer()
+                        except Exception:
+                            logger.debug(
+                                "discover_catalog repository close failed",
+                                exc_info=True,
+                            )
         return result
 
     def _source_season_id(self) -> int:
@@ -3024,8 +3093,22 @@ class WhoScoredIngestService:
         except Exception as exc:
             result.errors.append(f"stages: {type(exc).__name__}: {exc}")
         finally:
+            active_exc = sys.exc_info()[0] is not None
+            first_close_exc: Optional[Exception] = None
             for spool in spools:
-                spool.close()
+                try:
+                    spool.close()
+                except Exception as close_exc:
+                    logger.warning(
+                        "Failed closing WhoScored stage spool %s: %s",
+                        getattr(spool, "table", "<unknown>"),
+                        close_exc,
+                        exc_info=True,
+                    )
+                    if first_close_exc is None:
+                        first_close_exc = close_exc
+            if first_close_exc is not None and not active_exc:
+                raise first_close_exc
         return result
 
     def sync_matches(
@@ -4074,7 +4157,20 @@ class WhoScoredIngestService:
         self.transport.probe_egress()
 
     def close(self) -> None:
-        self.transport.close()
+        try:
+            if getattr(self, "transport", None) is not None:
+                self.transport.close()
+        finally:
+            if getattr(self, "_owns_repository", False):
+                repo_closer = getattr(getattr(self, "repository", None), "close", None)
+                if callable(repo_closer):
+                    try:
+                        repo_closer()
+                    except Exception:
+                        logger.debug(
+                            "WhoScoredIngestService repository close failed",
+                            exc_info=True,
+                        )
 
     def __enter__(self) -> "WhoScoredIngestService":
         return self

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import math
@@ -35,7 +36,9 @@ logger = logging.getLogger(__name__)
 RAW_MANIFEST_VERSION = "whoscored-raw-v1"
 RAW_RECEIPT_VERSION = "whoscored-target-receipt-v2"
 FETCHER_VERSION = "whoscored-transport-v3"
+MAX_RAW_DECODED_BYTES = 64 * 1024 * 1024
 _POSITIVE_ID_RE = re.compile(r"^[1-9][0-9]*$")
+_PAGE_KIND_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _S3_BUCKET_RE = re.compile(
     r"\A[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])\Z",
     re.ASCII,
@@ -84,6 +87,8 @@ class RawTarget:
             raise ValueError("WhoScored raw targets must use source='whoscored'")
         if not self.page_kind or not self.target_id or not self.canonical_url:
             raise ValueError("Raw target kind, id and canonical URL are required")
+        if _PAGE_KIND_RE.fullmatch(self.page_kind) is None:
+            raise ValueError(f"Invalid WhoScored raw target page_kind: {self.page_kind!r}")
         parsed = urlparse(self.canonical_url)
         if parsed.scheme != "https" or parsed.netloc.lower() not in {
             "whoscored.com",
@@ -110,6 +115,26 @@ class RawObjectRecord:
     fetcher_version: str
     decoded_bytes: int
     encoded_bytes: int
+
+
+def _max_raw_encoded_bytes(decoded_max: int = MAX_RAW_DECODED_BYTES) -> int:
+    """Upper bound on valid gzip bytes for a payload of ``decoded_max`` bytes."""
+    return decoded_max + (decoded_max // 16384 + 1) * 16 + 64
+
+
+def _decompress_gzip_bounded(
+    encoded: bytes,
+    *,
+    max_bytes: int = MAX_RAW_DECODED_BYTES,
+    label: str = "gzip blob",
+) -> bytes:
+    with gzip.GzipFile(fileobj=io.BytesIO(encoded), mode="rb") as stream:
+        decoded = stream.read(max_bytes + 1)
+    if len(decoded) > max_bytes:
+        raise RawObjectCorrupt(
+            f"Decompressed raw payload exceeds {max_bytes} bytes: {label}"
+        )
+    return decoded
 
 
 def utc_now_iso() -> str:
@@ -300,7 +325,16 @@ class WhoScoredRawStore:
         return cls.from_uri(uri)
 
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or relative.startswith("/")
+            or "\\" in relative
+            or any(part in (".", "..") for part in relative.split("/"))
+        ):
+            raise RawStoreError(f"Unsafe raw-store relative path: {relative!r}")
+        pure = PurePosixPath(relative)
+        return str(PurePosixPath(self.root) / pure) if self.root else str(pure)
 
     def object_uri(self, relative: str) -> str:
         """Return a durable URI/path suitable for Iceberg ingest manifests."""
@@ -318,14 +352,26 @@ class WhoScoredRawStore:
 
         return self._retry_io("stat", relative, operation)
 
-    def _read_bytes(self, relative: str) -> bytes:
+    def _read_bytes(
+        self,
+        relative: str,
+        *,
+        max_bytes: Optional[int] = None,
+    ) -> bytes:
         def operation() -> bytes:
             path = self._path(relative)
             info = self.filesystem.get_file_info(path)
             if info.type == fs.FileType.NotFound:
                 raise RawObjectNotFound(f"Raw object not found: {relative}")
             with self.filesystem.open_input_file(path) as stream:
-                return stream.read()
+                if max_bytes is None:
+                    return stream.read()
+                payload = stream.read(max_bytes + 1)
+            if len(payload) > max_bytes:
+                raise RawObjectCorrupt(
+                    f"Raw object exceeds {max_bytes} bytes: {relative}"
+                )
+            return payload
 
         return self._retry_io("read", relative, operation)
 
@@ -456,12 +502,14 @@ class WhoScoredRawStore:
         os.chmod(root, 0o700)
         digest = hashlib.sha256(target.target_id.encode("utf-8")).hexdigest()
         handle = (root / f"{digest}.lock").open("a+b")
-        os.fchmod(handle.fileno(), 0o600)
-        deadline = time.monotonic() + wait_seconds
+        locked = False
         try:
+            os.fchmod(handle.fileno(), 0o600)
+            deadline = time.monotonic() + wait_seconds
             while True:
                 try:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
                     break
                 except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
@@ -472,7 +520,8 @@ class WhoScoredRawStore:
             yield
         finally:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                if locked:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             finally:
                 handle.close()
 
@@ -516,13 +565,15 @@ class WhoScoredRawStore:
         os.chmod(root, 0o700)
         identity = hashlib.sha256(self.root.encode("utf-8")).hexdigest()
         handle = (root / f"snapshot-{identity}.lock").open("a+b")
-        os.fchmod(handle.fileno(), 0o600)
-        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        deadline = time.monotonic() + wait_seconds
+        locked = False
         try:
+            os.fchmod(handle.fileno(), 0o600)
+            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            deadline = time.monotonic() + wait_seconds
             while True:
                 try:
                     fcntl.flock(handle.fileno(), mode | fcntl.LOCK_NB)
+                    locked = True
                     break
                 except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
@@ -534,7 +585,8 @@ class WhoScoredRawStore:
             yield
         finally:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                if locked:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             finally:
                 handle.close()
 
@@ -1057,29 +1109,48 @@ class WhoScoredRawStore:
             raise RawStoreError(
                 f"Refusing to store an empty response for {target.target_id}"
             )
+        if len(payload) > MAX_RAW_DECODED_BYTES:
+            raise RawStoreError(
+                f"Refusing to store response exceeding {MAX_RAW_DECODED_BYTES} bytes "
+                f"for {target.target_id}"
+            )
         observed_at = fetched_at or utc_now_iso()
         self._observation_time(observed_at)
         content_hash = hashlib.sha256(payload).hexdigest()
         blob_key = self._blob_key(content_hash)
         encoded = gzip.compress(payload, compresslevel=6, mtime=0)
+        decoded_ceiling = MAX_RAW_DECODED_BYTES
+        encoded_ceiling = _max_raw_encoded_bytes(MAX_RAW_DECODED_BYTES)
         blob_is_valid = False
         if self._exists(blob_key):
             try:
-                existing_encoded = self._read_bytes(blob_key)
-                existing = gzip.decompress(existing_encoded)
+                existing_encoded = self._read_bytes(
+                    blob_key, max_bytes=encoded_ceiling
+                )
+                existing = _decompress_gzip_bounded(
+                    existing_encoded,
+                    max_bytes=decoded_ceiling,
+                    label=blob_key,
+                )
                 blob_is_valid = (
                     hashlib.sha256(existing).hexdigest() == content_hash
                     and existing == payload
                 )
                 if blob_is_valid:
                     encoded = existing_encoded
-            except (gzip.BadGzipFile, EOFError, OSError, zlib.error):
+            except (RawObjectCorrupt, gzip.BadGzipFile, EOFError, OSError, zlib.error):
                 blob_is_valid = False
         if not blob_is_valid:
             self._write_bytes(blob_key, encoded)
-        verified_encoded = self._read_bytes(blob_key)
+        verified_encoded = self._read_bytes(blob_key, max_bytes=encoded_ceiling)
         try:
-            verified_payload = gzip.decompress(verified_encoded)
+            verified_payload = _decompress_gzip_bounded(
+                verified_encoded,
+                max_bytes=decoded_ceiling,
+                label=blob_key,
+            )
+        except RawObjectCorrupt:
+            raise
         except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
             raise RawObjectCorrupt(f"Invalid gzip blob after write: {blob_key}") from exc
         if (
@@ -1165,9 +1236,19 @@ class WhoScoredRawStore:
             self.quarantine(target, reason=str(exc))
             raise
         try:
-            encoded = self._read_bytes(record.blob_key)
-            raw = gzip.decompress(encoded)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            encoded = self._read_bytes(
+                record.blob_key,
+                max_bytes=_max_raw_encoded_bytes(MAX_RAW_DECODED_BYTES),
+            )
+            raw = _decompress_gzip_bounded(
+                encoded,
+                max_bytes=MAX_RAW_DECODED_BYTES,
+                label=record.blob_key,
+            )
+        except RawObjectCorrupt as exc:
+            self.quarantine(target, reason=str(exc), record=record)
+            raise
+        except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
             error = RawObjectCorrupt(f"Invalid gzip blob: {record.blob_key}")
             self.quarantine(target, reason=str(error), record=record)
             raise error from exc
