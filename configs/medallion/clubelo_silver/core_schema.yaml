@@ -1,0 +1,228 @@
+# ClubElo Silver — аналитическое ядро (#2041, эпик #2040). Правила — README.md рядом.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и тест структуры
+# tests/unit/configs/test_clubelo_silver_core_schema.py.
+# Источник без лиги и сезона: context_columns пуст, все таблицы scope: global, без партиций (§8).
+# from: <bronze_table>.<column> | derived: <правило>.
+# model_version объявлен в колонках каждой таблицы явно (R-17: web-2026 не склеивается с api-legacy).
+version: 1
+source: clubelo
+context_columns: []
+lineage_columns:            # общие для всех таблиц, в tables.*.columns не повторяются
+  - {name: _bronze_batch_id, type: VARCHAR, from: _batch_id}
+  - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", from: _ingested_at}
+  - {name: _bronze_source, type: VARCHAR, from: _source}
+xref_contract:              # будущий контракт xref: справочник клуба + ссылки матчевых таблиц (README)
+  primary_table: clubelo_club
+  club_columns: [club_key, slug, name, manifest_club_name, country, level, level_group, level_section, is_provisional, first_rating_date, last_rating_date, rating_days_count]
+  match_reference_columns:
+    clubelo_club_match: [slug, opp_slug, opp_name, opp_country, match_date]
+    clubelo_result: [home_key, away_key, home_slug, away_slug, home_name, away_name, home_country, away_country, match_date]
+    clubelo_fixture: [home_key, away_key, home_slug, away_slug, home_name, away_name, home_country, away_country, rating_date, kickoff_utc]
+tables:
+  clubelo_club_rating_daily:
+    scope: global
+    task: 2042
+    grain: "один клуб в один rating_date (снимок /Ranking)"
+    natural_key: [rating_date, club_key]
+    partitioning: []
+    sources: [clubelo_rank_snapshot]
+    dedup_order: ["_ingested_at DESC"]
+    notes: "пробелы rating_date в Bronze не заполняются форвардом; elo_delta_1d_raw хранится рядом с приведённым DOUBLE"
+    columns:
+      - {name: rating_date, type: DATE, nullable: false, from: "clubelo_rank_snapshot.rating_date"}
+      - {name: club_key, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.club_key", rule: "slug как есть (регистр сохранён) или ~CC:Name для клуба без ссылки"}
+      - {name: slug, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.slug", rule: "NULL у непривязанных провизорных клубов; часть провизорных slug имеет"}
+      - {name: name, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.name"}
+      - {name: country, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.country", rule: "780 NULL в Bronze (проверено)"}
+      - {name: level, type: INTEGER, nullable: true, from: "clubelo_rank_snapshot.level"}
+      - {name: level_group, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.level_group"}
+      - {name: level_section, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.level_section"}
+      - {name: rank, type: INTEGER, nullable: true, from: "clubelo_rank_snapshot.rank"}
+      - {name: elo, type: INTEGER, nullable: false, from: "clubelo_rank_snapshot.elo"}
+      - {name: elo_precise, type: DOUBLE, nullable: true, from: "clubelo_rank_snapshot.elo_precise", rule: "точный Elo из vega top-100, только у сопоставленной строки"}
+      - {name: golo, type: DOUBLE, nullable: true, from: "clubelo_rank_snapshot.golo"}
+      - {name: elo_delta_1d, type: DOUBLE, nullable: true, from: "derived: TRY_CAST(clubelo_rank_snapshot.elo_delta_1d_raw AS DOUBLE)", conform: try}
+      - {name: elo_delta_1d_raw, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.elo_delta_1d_raw"}
+      - {name: is_provisional, type: BOOLEAN, nullable: false, from: "clubelo_rank_snapshot.is_provisional"}
+      - {name: page_created_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_rank_snapshot.page_created_at"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_rank_snapshot.fetched_at"}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.model_version"}
+    raw_json: []
+  clubelo_club:
+    scope: global
+    task: 2042
+    grain: "один клуб ClubElo (последний снимок + сводка истории)"
+    natural_key: [club_key]
+    partitioning: []
+    sources: [clubelo_rank_snapshot, clubelo_history_manifest]
+    dedup_order: ["rating_date DESC", "_ingested_at DESC"]
+    row_source: "последняя строка снимка на club_key (rating_date DESC, _ingested_at DESC) даёт name/country/level/level_group/level_section/is_provisional/model_version и lineage-колонки; LEFT JOIN последней status='done' строки манифеста по slug даёт manifest_club_name и has_history; first_rating_date/last_rating_date/rating_days_count — MIN/MAX/COUNT(DISTINCT rating_date) по всем строкам снимка club_key"
+    columns:
+      - {name: club_key, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.club_key"}
+      - {name: slug, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.slug"}
+      - {name: name, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.name"}
+      - {name: manifest_club_name, type: VARCHAR, nullable: true, from: "clubelo_history_manifest.club_name", rule: "имя с последней status='done' строки манифеста по slug"}
+      - {name: country, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.country"}
+      - {name: level, type: INTEGER, nullable: true, from: "clubelo_rank_snapshot.level"}
+      - {name: level_group, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.level_group"}
+      - {name: level_section, type: VARCHAR, nullable: true, from: "clubelo_rank_snapshot.level_section"}
+      - {name: is_provisional, type: BOOLEAN, nullable: false, from: "clubelo_rank_snapshot.is_provisional"}
+      - {name: has_history, type: BOOLEAN, nullable: false, from: "derived: EXISTS строка status='done' в clubelo_history_manifest для slug"}
+      - {name: first_rating_date, type: DATE, nullable: false, from: "derived: MIN(clubelo_rank_snapshot.rating_date) по club_key"}
+      - {name: last_rating_date, type: DATE, nullable: false, from: "derived: MAX(clubelo_rank_snapshot.rating_date) по club_key"}
+      - {name: rating_days_count, type: BIGINT, nullable: false, from: "derived: COUNT(DISTINCT clubelo_rank_snapshot.rating_date) по club_key"}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_rank_snapshot.model_version"}
+    raw_json: []
+  clubelo_club_elo_history:
+    scope: global
+    task: 2043
+    grain: "одна точка рейтинга клуба (point_date кривой vega)"
+    natural_key: [slug, point_date]
+    partitioning: []
+    sources: [clubelo_club_elo_point, clubelo_history_manifest]
+    dedup_order: ["captured_rating_date DESC NULLS LAST", "fetched_at DESC NULLS LAST", "_ingested_at DESC"]
+    row_source: "точки, огражденные манифестом: status='done' на (slug, _batch_id); повторный захват той же точки берётся по последнему captured_rating_date"
+    columns:
+      - {name: slug, type: VARCHAR, nullable: false, from: "clubelo_club_elo_point.slug"}
+      - {name: point_date, type: DATE, nullable: false, from: "clubelo_club_elo_point.point_date"}
+      - {name: point_seq, type: INTEGER, nullable: false, from: "clubelo_club_elo_point.point_seq", rule: "порядок точки в vega-наборе страницы захвата"}
+      - {name: elo, type: DOUBLE, nullable: false, from: "clubelo_club_elo_point.elo"}
+      - {name: golo, type: DOUBLE, nullable: true, from: "clubelo_club_elo_point.golo"}
+      - {name: segment_id, type: INTEGER, nullable: false, from: "clubelo_club_elo_point.segment_id"}
+      - {name: captured_rating_date, type: DATE, nullable: true, from: "clubelo_club_elo_point.captured_rating_date", rule: "страницы клубов без даты в <h1> (на 2026-12-07 — 35 770 NULL)"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_club_elo_point.fetched_at"}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_club_elo_point.model_version"}
+    raw_json: []
+  clubelo_club_match:
+    scope: global
+    task: 2043
+    grain: "одна строка матчевой ленты клуба (row_seq последнего захвата)"
+    natural_key: [slug, row_seq]
+    partitioning: []
+    sources: [clubelo_club_match, clubelo_history_manifest]
+    dedup_order: ["captured_rating_date DESC NULLS LAST", "fetched_at DESC NULLS LAST", "_ingested_at DESC"]
+    row_source: "лента, огражденная последним status='done' батчем манифеста на slug: позиции row_seq разных захватов никогда не смешиваются"
+    notes: "natural_key (slug, row_seq): 0 дублей против 135 на (slug, match_date, opp_slug) и 113 на (slug, match_date, venue, opp_name); стабильность при повторном захвате проверяется в #2043"
+    columns:
+      - {name: slug, type: VARCHAR, nullable: false, from: "clubelo_club_match.slug", timing: identity}
+      - {name: row_seq, type: INTEGER, nullable: false, from: "clubelo_club_match.row_seq", timing: identity}
+      - {name: match_date, type: DATE, nullable: false, from: "clubelo_club_match.match_date", timing: pre_match}
+      - {name: venue, type: VARCHAR, nullable: false, from: "clubelo_club_match.venue", timing: pre_match, rule: "H | A | N"}
+      - {name: opp_slug, type: VARCHAR, nullable: true, from: "clubelo_club_match.opp_slug", timing: pre_match}
+      - {name: opp_tlc, type: VARCHAR, nullable: true, from: "clubelo_club_match.opp_tlc", timing: pre_match}
+      - {name: opp_name, type: VARCHAR, nullable: true, from: "clubelo_club_match.opp_name", timing: pre_match}
+      - {name: opp_country, type: VARCHAR, nullable: true, from: "clubelo_club_match.opp_country", timing: pre_match}
+      - {name: opp_rank, type: INTEGER, nullable: true, from: "clubelo_club_match.opp_rank", timing: pre_match, rule: "ранг соперника, как он напечатан на клубной странице на captured_rating_date (проверить в #2043 историчность до использования в ML)"}
+      - {name: has_opp_slug, type: BOOLEAN, nullable: false, from: "derived: clubelo_club_match.opp_slug IS NOT NULL", timing: pre_match}
+      - {name: prior_delta, type: DOUBLE, nullable: true, from: "clubelo_club_match.prior_delta", timing: pre_match}
+      - {name: prior_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_club_match.prior_delta_sigma", timing: pre_match}
+      - {name: hfa, type: DOUBLE, nullable: true, from: "clubelo_club_match.hfa", timing: pre_match}
+      - {name: elo_pct, type: DOUBLE, nullable: true, from: "clubelo_club_match.elo_pct", timing: pre_match}
+      - {name: ft, type: VARCHAR, nullable: true, from: "clubelo_club_match.ft", timing: post_match}
+      - {name: et, type: VARCHAR, nullable: true, from: "clubelo_club_match.et", timing: post_match}
+      - {name: pen, type: VARCHAR, nullable: true, from: "clubelo_club_match.pen", timing: post_match}
+      - {name: game_delta, type: DOUBLE, nullable: true, from: "clubelo_club_match.game_delta", timing: post_match}
+      - {name: game_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_club_match.game_delta_sigma", timing: post_match}
+      - {name: post_game_delta, type: DOUBLE, nullable: true, from: "clubelo_club_match.post_game_delta", timing: post_match}
+      - {name: post_game_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_club_match.post_game_delta_sigma", timing: post_match}
+      - {name: elo_change, type: DOUBLE, nullable: true, from: "clubelo_club_match.elo_change", timing: post_match}
+      - {name: new_elo, type: INTEGER, nullable: true, from: "clubelo_club_match.new_elo", timing: post_match}
+      - {name: new_rank, type: INTEGER, nullable: true, from: "clubelo_club_match.new_rank", timing: post_match}
+      - {name: has_result, type: BOOLEAN, nullable: false, from: "clubelo_club_match.has_result", timing: post_match}
+      - {name: captured_rating_date, type: DATE, nullable: true, from: "clubelo_club_match.captured_rating_date", timing: metadata}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_club_match.fetched_at", timing: metadata}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_club_match.model_version", timing: metadata}
+    raw_json: []
+  clubelo_result:
+    scope: global
+    task: 2043
+    grain: "один матч страницы /Results (без результата — строка-прогноз)"
+    natural_key: [match_date, home_key, away_key]
+    partitioning: []
+    sources: [clubelo_result]
+    dedup_order: ["rating_date DESC", "fetched_at DESC NULLS LAST", "_ingested_at DESC"]
+    row_source: "MERGE по (match_date, home_key, away_key) в Bronze; окно /Results ~3 дня, повторный fetch обновляет счёт и is_final"
+    columns:
+      - {name: match_date, type: DATE, nullable: false, from: "clubelo_result.match_date", timing: identity}
+      - {name: home_key, type: VARCHAR, nullable: false, from: "clubelo_result.home_key", timing: identity}
+      - {name: away_key, type: VARCHAR, nullable: false, from: "clubelo_result.away_key", timing: identity}
+      - {name: home_slug, type: VARCHAR, nullable: true, from: "clubelo_result.home_slug", timing: pre_match}
+      - {name: home_tlc, type: VARCHAR, nullable: true, from: "clubelo_result.home_tlc", timing: pre_match}
+      - {name: home_name, type: VARCHAR, nullable: true, from: "clubelo_result.home_name", timing: pre_match}
+      - {name: home_country, type: VARCHAR, nullable: true, from: "clubelo_result.home_country", timing: pre_match}
+      - {name: home_rank, type: INTEGER, nullable: true, from: "clubelo_result.home_rank", timing: pre_match}
+      - {name: has_home_slug, type: BOOLEAN, nullable: false, from: "derived: clubelo_result.home_slug IS NOT NULL", timing: pre_match}
+      - {name: away_slug, type: VARCHAR, nullable: true, from: "clubelo_result.away_slug", timing: pre_match}
+      - {name: away_tlc, type: VARCHAR, nullable: true, from: "clubelo_result.away_tlc", timing: pre_match}
+      - {name: away_name, type: VARCHAR, nullable: true, from: "clubelo_result.away_name", timing: pre_match}
+      - {name: away_country, type: VARCHAR, nullable: true, from: "clubelo_result.away_country", timing: pre_match}
+      - {name: away_rank, type: INTEGER, nullable: true, from: "clubelo_result.away_rank", timing: pre_match}
+      - {name: has_away_slug, type: BOOLEAN, nullable: false, from: "derived: clubelo_result.away_slug IS NOT NULL", timing: pre_match}
+      - {name: prior_delta, type: DOUBLE, nullable: true, from: "clubelo_result.prior_delta", timing: pre_match}
+      - {name: prior_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_result.prior_delta_sigma", timing: pre_match}
+      - {name: prior_delta_raw, type: VARCHAR, nullable: true, from: "clubelo_result.prior_delta_raw", timing: pre_match, rule: "текст ячейки: '-100.0 ±80' или 'NEW' (клуб без приор-рейтинга), пусто у строк без рейтинга"}
+      - {name: hfa, type: DOUBLE, nullable: true, from: "clubelo_result.hfa", timing: pre_match}
+      - {name: elo_pct, type: DOUBLE, nullable: true, from: "clubelo_result.elo_pct", timing: pre_match}
+      - {name: ft, type: VARCHAR, nullable: true, from: "clubelo_result.ft", timing: post_match}
+      - {name: et, type: VARCHAR, nullable: true, from: "clubelo_result.et", timing: post_match}
+      - {name: pen, type: VARCHAR, nullable: true, from: "clubelo_result.pen", timing: post_match}
+      - {name: game_delta, type: DOUBLE, nullable: true, from: "clubelo_result.game_delta", timing: post_match}
+      - {name: game_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_result.game_delta_sigma", timing: post_match}
+      - {name: post_game_delta, type: DOUBLE, nullable: true, from: "clubelo_result.post_game_delta", timing: post_match}
+      - {name: post_game_delta_sigma, type: DOUBLE, nullable: true, from: "clubelo_result.post_game_delta_sigma", timing: post_match}
+      - {name: is_final, type: BOOLEAN, nullable: false, from: "clubelo_result.is_final", timing: post_match, rule: "false, пока 'Game Δ' не заполнен — прогнозная строка до финализации"}
+      - {name: row_seq, type: INTEGER, nullable: false, from: "clubelo_result.row_seq", timing: metadata}
+      - {name: rating_date, type: DATE, nullable: false, from: "clubelo_result.rating_date", timing: metadata}
+      - {name: page_created_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_result.page_created_at", timing: metadata}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_result.fetched_at", timing: metadata}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_result.model_version", timing: metadata}
+    raw_json: []
+  clubelo_fixture:
+    scope: global
+    task: 2043
+    grain: "один анонсированный матч /Fixtures (прогноз сайта на rating_date захвата)"
+    natural_key: [rating_date, game_id]
+    partitioning: []
+    sources: [clubelo_fixture]
+    dedup_order: ["fetched_at DESC NULLS LAST", "_ingested_at DESC"]
+    row_source: "партиция rating_date страницы /Fixtures заменяется целиком (один прогноз на дату захвата)"
+    columns:
+      - {name: rating_date, type: DATE, nullable: false, from: "clubelo_fixture.rating_date", timing: identity}
+      - {name: game_id, type: BIGINT, nullable: false, from: "clubelo_fixture.game_id", timing: identity, rule: "game id сайта (data-live-status-game-id)"}
+      - {name: kickoff_utc, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_fixture.kickoff_utc", timing: pre_match, rule: "NULL у уже сыгранного на момент постройки страницы матча (в ячейке статус и счёт)"}
+      - {name: competition, type: VARCHAR, nullable: false, from: "clubelo_fixture.competition", timing: pre_match, rule: "секция лиги/стадии как напечатана"}
+      - {name: so_far_unit, type: VARCHAR, nullable: true, from: "clubelo_fixture.so_far_unit", timing: pre_match}
+      - {name: draw_pct, type: DOUBLE, nullable: false, from: "clubelo_fixture.draw_pct", timing: pre_match, rule: "X; 1+X+2 в сумме 100"}
+      - {name: home_key, type: VARCHAR, nullable: false, from: "clubelo_fixture.home_key", timing: pre_match}
+      - {name: home_slug, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_slug", timing: pre_match}
+      - {name: home_tlc, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_tlc", timing: pre_match}
+      - {name: home_name, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_name", timing: pre_match}
+      - {name: home_country, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_country", timing: pre_match}
+      - {name: home_rank, type: INTEGER, nullable: true, from: "clubelo_fixture.home_rank", timing: pre_match}
+      - {name: home_so_far, type: DOUBLE, nullable: true, from: "clubelo_fixture.home_so_far", timing: pre_match, rule: "So Far в единицах so_far_unit"}
+      - {name: home_win_pct, type: DOUBLE, nullable: false, from: "clubelo_fixture.home_win_pct", timing: pre_match}
+      - {name: home_stake, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_stake", timing: pre_match, rule: "At stake: Champion, Relegation, Round of 16, …"}
+      - {name: home_stake_chance, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_stake_chance", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: home_stake_if_win, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_stake_if_win", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: home_stake_if_draw, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_stake_if_draw", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: home_stake_if_loss, type: VARCHAR, nullable: true, from: "clubelo_fixture.home_stake_if_loss", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: has_home_slug, type: BOOLEAN, nullable: false, from: "derived: clubelo_fixture.home_slug IS NOT NULL", timing: pre_match}
+      - {name: away_key, type: VARCHAR, nullable: false, from: "clubelo_fixture.away_key", timing: pre_match}
+      - {name: away_slug, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_slug", timing: pre_match}
+      - {name: away_tlc, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_tlc", timing: pre_match}
+      - {name: away_name, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_name", timing: pre_match}
+      - {name: away_country, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_country", timing: pre_match}
+      - {name: away_rank, type: INTEGER, nullable: true, from: "clubelo_fixture.away_rank", timing: pre_match}
+      - {name: away_so_far, type: DOUBLE, nullable: true, from: "clubelo_fixture.away_so_far", timing: pre_match, rule: "So Far в единицах so_far_unit"}
+      - {name: away_win_pct, type: DOUBLE, nullable: false, from: "clubelo_fixture.away_win_pct", timing: pre_match}
+      - {name: away_stake, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_stake", timing: pre_match, rule: "At stake: Champion, Relegation, Round of 16, …"}
+      - {name: away_stake_chance, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_stake_chance", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: away_stake_if_win, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_stake_if_win", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: away_stake_if_draw, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_stake_if_draw", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: away_stake_if_loss, type: VARCHAR, nullable: true, from: "clubelo_fixture.away_stake_if_loss", timing: pre_match, rule: "проценты как напечатаны; границы за пределами точности — '<0.1' / '>99.9'"}
+      - {name: has_away_slug, type: BOOLEAN, nullable: false, from: "derived: clubelo_fixture.away_slug IS NOT NULL", timing: pre_match}
+      - {name: row_seq, type: INTEGER, nullable: false, from: "clubelo_fixture.row_seq", timing: metadata}
+      - {name: page_created_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_fixture.page_created_at", timing: metadata}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "clubelo_fixture.fetched_at", timing: metadata}
+      - {name: model_version, type: VARCHAR, nullable: false, from: "clubelo_fixture.model_version", timing: metadata}
+    raw_json: []
