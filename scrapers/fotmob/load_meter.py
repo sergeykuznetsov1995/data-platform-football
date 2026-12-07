@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import copy
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -470,17 +471,33 @@ def parse_sql(sql: str, tables: Iterable[str]) -> ParsedSQL:
         return ParsedSQL("other", (), True, mentions)
 
 
-def read_raw(paths: Iterable[Path]) -> list[dict[str, Any]]:
-    records = []
+def iter_raw(paths: Iterable[Path]) -> Iterator[dict[str, Any]]:
     for path in sorted(paths, key=lambda p: (p.name, str(p))):
-        with path.open(encoding="utf-8") as source:
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as source:
             for line in source:
                 if line.strip():
                     record = json.loads(line)
                     if not isinstance(record, dict):
                         raise ValueError("raw JSONL must contain objects")
-                    records.append(record)
-    return records
+                    yield record
+
+
+def read_raw(paths: Iterable[Path]) -> list[dict[str, Any]]:
+    return list(iter_raw(paths))
+
+
+def _raw_paths_for_day(raw_dir: Path, day: str) -> list[Path]:
+    start, end = day_bounds(day)
+    prefixes = {start.strftime("%Y%m%d"), end.strftime("%Y%m%d")}
+    by_stem: dict[str, Path] = {}
+    for pattern in ("*.jsonl", "*.jsonl.gz"):
+        for path in sorted(raw_dir.glob(pattern), key=lambda p: (p.name, str(p))):
+            if re.match(r"\d{8}-", path.name) and path.name[:8] not in prefixes:
+                continue
+            stem = path.name[:-3] if path.name.endswith(".gz") else path.name
+            by_stem.setdefault(stem, path)
+    return sorted(by_stem.values(), key=lambda p: (p.name, str(p)))
 
 
 def _query_time(record: Mapping[str, Any]) -> datetime:
@@ -673,15 +690,379 @@ def _norm_order(norm: str, table: str, value: int) -> tuple[int, int, str]:
     return (1, -value, table)
 
 
+_CORE_FIELDS = ("user", "source", "query", "state", "created", "started", "ended", "stmt_type", "error_code")
+
+
+def _core_key(record: Mapping[str, Any], sql_sha256: str | None) -> tuple[Any, ...]:
+    return tuple(
+        ("str", sql_sha256) if key == "query" and sql_sha256 is not None else record.get(key)
+        for key in _CORE_FIELDS
+    )
+
+
+def _extract_physical(
+    record: Mapping[str, Any],
+    physical: dict[tuple[str, str], set[str]],
+    outputs: set[str],
+) -> None:
+    poll = {str(record["poll_id"])} if record.get("poll_id") else set()
+    for field in ("io_input_tables", "io_output_tables", "io_tables"):
+        for name in record.get(field, []):
+            table = name.lower()
+            if field == "io_output_tables":
+                outputs.add(table)
+            if is_fotmob_io_table(table):
+                physical.setdefault((table, field), set()).update(poll)
+
+
+class _StreamQueryState:
+    __slots__ = (
+        "instant",
+        "user",
+        "source",
+        "ended",
+        "state",
+        "error_code",
+        "core_key",
+        "sql_sha256",
+        "parsed",
+        "first_poll_id",
+        "physical",
+        "outputs",
+        "principal_conflict",
+        "all_same_sql",
+        "maint_re_match",
+        "non_snap_re_match",
+        "other_parsed_diff",
+        "other_has_fotmob",
+        "other_write_mismatch",
+    )
+
+    def __init__(self, record: Mapping[str, Any], instant: datetime, tables: set[str]) -> None:
+        sql = record["query"]
+        sql_sha256 = hashlib.sha256(sql.encode("utf-8")).hexdigest() if isinstance(sql, str) else None
+        parsed = parse_sql(sql, tables)
+        sql_body = "" if parsed.unparsed else sql[_skip_sql_trivia(sql, 0):]
+        maint_re_match = (
+            parsed.stmt_type == "alter_write"
+            and not parsed.unparsed
+            and MAINTENANCE_PROCEDURE_RE.match(sql_body) is not None
+        )
+        non_snap_re_match = (
+            maint_re_match
+            and NON_SNAPSHOT_MAINTENANCE_PROCEDURE_RE.match(sql_body) is not None
+        )
+        self.instant = instant
+        self.user = record.get("user")
+        self.source = record.get("source")
+        self.ended = record.get("ended")
+        self.state = record.get("state")
+        self.error_code = record.get("error_code")
+        self.core_key = _core_key(record, sql_sha256)
+        self.sql_sha256 = sql_sha256 or ""
+        self.parsed = parsed
+        self.first_poll_id = str(record["poll_id"]) if record.get("poll_id") else None
+        self.physical: dict[tuple[str, str], set[str]] = {}
+        self.outputs: set[str] = set()
+        _extract_physical(record, self.physical, self.outputs)
+        self.principal_conflict = False
+        self.all_same_sql = True
+        self.maint_re_match = maint_re_match
+        self.non_snap_re_match = non_snap_re_match
+        self.other_parsed_diff = False
+        self.other_has_fotmob = False
+        self.other_write_mismatch = False
+
+    def add_repeat(self, record: Mapping[str, Any], tables: set[str]) -> bool:
+        sql = record["query"]
+        rec_sha = hashlib.sha256(sql.encode("utf-8")).hexdigest() if isinstance(sql, str) else None
+        conflict = _core_key(record, rec_sha) != self.core_key
+        _extract_physical(record, self.physical, self.outputs)
+        if record.get("user") != self.user:
+            self.principal_conflict = True
+        if rec_sha != self.sql_sha256:
+            self.all_same_sql = False
+            other = parse_sql(sql, tables)
+            if other.operations or other.unparsed_fotmob:
+                self.other_has_fotmob = True
+            if other != self.parsed:
+                self.other_parsed_diff = True
+                write = self.parsed.stmt_type in WRITE_TYPES
+                if other.unparsed or (other.stmt_type in WRITE_TYPES) != write:
+                    self.other_write_mismatch = True
+        return conflict
+
+    def evaluate_work(self) -> tuple[dict[tuple[str, str], set[str]], str, bool]:
+        parsed = self.parsed
+        first_polls = {self.first_poll_id} if self.first_poll_id else set()
+        operations = {operation: set(first_polls) for operation in parsed.operations}
+        user_attr = "unknown" if self.principal_conflict else attribution(self.user)
+        uncertain = parsed.unparsed_fotmob or (
+            self.principal_conflict and bool(operations or self.physical)
+        )
+        write = parsed.stmt_type in WRITE_TYPES
+        if self.principal_conflict and self.other_has_fotmob:
+            uncertain = True
+        if self.physical and self.other_parsed_diff:
+            uncertain = True
+            if self.other_write_mismatch:
+                return operations, user_attr, True
+        if parsed.unparsed:
+            return operations, user_attr, uncertain or bool(self.physical)
+        flat_tables = set()
+        for (table, field), polls in self.physical.items():
+            if field == "io_output_tables":
+                if not write:
+                    continue
+                operation = "commit"
+            elif field == "io_tables" and write:
+                flat_tables.add(table)
+                continue
+            elif field == "io_tables" and table in self.outputs:
+                continue
+            else:
+                operation = "scan_write" if write else "scan_read"
+            operations.setdefault((table, operation), set()).update(polls)
+        if flat_tables - {table for table, _ in operations}:
+            uncertain = True
+        sql_targets = {table for table, operation in parsed.operations if operation == "commit"}
+        if self.outputs and (self.physical or operations) and (
+            not write or len(self.outputs) > 1 or sql_targets - self.outputs
+        ):
+            uncertain = True
+        return operations, user_attr, uncertain
+
+
+@dataclass(frozen=True)
+class _DaySummary:
+    day: str
+    start: datetime
+    end: datetime
+    reasons: list[str | None]
+    relevant: list[Mapping[str, Any]]
+    tables: set[str]
+    counts: Counter[tuple[str, str, str, str]]
+    procedure_ops: Counter[tuple[str, str]]
+    non_snapshot_procedure_commits: Counter[str]
+    evidence: dict[tuple[str, str, str, str], set[str]]
+    unparsed_queries: int
+    unparsed_fotmob: bool
+    duplicates: int
+    conflicts: set[str]
+    observed: dict[str, dict[str, Any]]
+
+    @property
+    def write_tables(self) -> list[str]:
+        return sorted({key[1] for key in self.counts if key[3] == "commit" and not is_ephemeral_stage(key[1])})
+
+
+def _finalize_day_summary(
+    summary: _DaySummary,
+    *,
+    snapshot_counts: Mapping[str, int] | None = None,
+    generated_at: str | None = None,
+    maintenance_registry: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    day = summary.day
+    start, end = summary.start, summary.end
+    reasons, relevant = summary.reasons, summary.relevant
+    counts = summary.counts
+    evidence = summary.evidence
+    tables = set(summary.tables)
+    tables.update(key[1] for key in counts)
+    minute_rows = [
+        {
+            "grain": "minute_table", "minute_utc": key[0], "table": key[1],
+            "user_attr": key[2], "operation": key[3], "count": count,
+            "coverage": "measured", "gap_reason": None,
+            "source_polls": sorted(evidence.get(key, set())),
+        }
+        for key, count in sorted(counts.items())
+    ]
+    for index, reason in enumerate(reasons):
+        if reason:
+            minute_rows.append({
+                "grain": "minute_table", "minute_utc": utc_text(start + index * MINUTE),
+                "table": None, "user_attr": "unknown", "operation": "scan_read",
+                "count": None, "coverage": "gap", "gap_reason": reason, "source_polls": [],
+            })
+    minute_rows.sort(key=lambda row: (row["minute_utc"], row["table"] or "", row["user_attr"], row["operation"]))
+    coverage = reasons.count(None)
+    gaps = _gap_intervals(reasons, start)
+    day_rows = []
+    for table in sorted(tables):
+        for attr in ATTRIBUTIONS:
+            items = [(key, count) for key, count in counts.items() if key[1:3] == (table, attr)]
+            if attr != SOURCE_USER and not items:
+                continue
+            totals = Counter()
+            for key, count in items:
+                totals[key[3]] += count
+            day_rows.append({
+                "grain": "day_table", "day_utc": day, "table": table, "user_attr": attr,
+                "commits": totals["commit"], "scan_reads": totals["scan_read"], "scan_writes": totals["scan_write"],
+                "scans_total": totals["scan_read"] + totals["scan_write"],
+                "peak_commits_per_min": max((count for key, count in items if key[3] == "commit"), default=0),
+                "peak_polls_per_min": max((count for key, count in items if key[3] == "scan_read"), default=0) if table in POLL_ELIGIBLE_TABLES else 0,
+                "coverage_minutes": coverage, "gap_intervals": copy.deepcopy(gaps),
+                "completeness": "full" if coverage == 1440 and not gaps else "gap",
+            })
+    peak_evidence = {}
+    for norm, operation in (("N1", "commit"), ("N2", "scan_read")):
+        candidates = (
+            (table, minute, count)
+            for (minute, table, attr, op), count in counts.items()
+            if attr == SOURCE_USER and op == operation and not is_ephemeral_stage(table)
+            and (norm != "N2" or table in POLL_ELIGIBLE_TABLES)
+        )
+        worst = min(candidates, key=lambda item: (_norm_order(norm, item[0], item[2]), item[1]), default=None)
+        peak_evidence[norm] = f"{worst[0]}@{worst[1]}" if worst else None
+    checks = []
+    for table in summary.write_tables:
+        sql_commits = (
+            sum(value for key, value in counts.items() if key[1] == table and key[3] == "commit")
+            - summary.non_snapshot_procedure_commits[table]
+        )
+        snapshots = None if snapshot_counts is None else snapshot_counts.get(table)
+        if snapshots is not None and (type(snapshots) is not int or snapshots < 0):
+            raise ValueError("snapshot counts must be nonnegative integers")
+        difference = None if snapshots is None else snapshots - sql_commits
+        checks.append({
+            "table": table, "sql_commits": sql_commits, "snapshot_commits": snapshots,
+            "difference": difference, "match": None if difference is None else difference == 0,
+        })
+    platform_rows = [row for row in day_rows if row["user_attr"] == "platform"]
+    unknown_rows = [row for row in day_rows if row["user_attr"] == "unknown"]
+    intervals = sorted({beat.get("poll_interval_s", 60) for beat in relevant})
+    variants = sorted({beat.get("producer_variant", PRODUCER_VARIANT) for beat in relevant})
+    report = {
+        "grain": "day_report", "day_utc": day,
+        # The default is a logical report slot, not the host's current clock.
+        "generated_at": utc_text(utc_datetime(generated_at)) if generated_at else utc_text(end + timedelta(minutes=5)),
+        "producer_variant": variants[0] if len(variants) == 1 else ("mixed" if variants else PRODUCER_VARIANT),
+        "poll_interval_s": max(intervals, default=60), "poll_intervals_s": intervals,
+        "coverage_minutes_total": coverage, "gap_intervals_total": gaps,
+        "completeness": "full" if coverage == 1440 and not gaps else "gap",
+        "discovered_tables": sorted(tables),
+        "unparsed_queries": summary.unparsed_queries,
+        "unparsed_fotmob": summary.unparsed_fotmob,
+        "duplicate_queries": summary.duplicates,
+        "conflicting_query_ids": sorted(summary.conflicts),
+        "n5_measurable": bool(relevant) and all(beat.get("n5_measurable") is True for beat in relevant),
+        "platform_ops_total": sum(row["commits"] + row["scans_total"] for row in platform_rows),
+        "unknown_ops_total": sum(row["commits"] + row["scans_total"] for row in unknown_rows),
+        "tables": day_rows, "platform_activity": platform_rows, "unknown_activity": unknown_rows,
+        "maintenance_procedure_ops": {
+            "platform": [[table, op, count] for (table, op), count in sorted(summary.procedure_ops.items())]
+        },
+        "non_snapshot_maintenance_commits": {
+            "platform": [[table, count] for table, count in sorted(summary.non_snapshot_procedure_commits.items())]
+        },
+        "peak_evidence": peak_evidence, "commit_checks": checks,
+        "commit_check_complete": all(row["match"] is not None for row in checks),
+        "commit_mismatch": any(row["match"] is False for row in checks),
+    }
+    if maintenance_registry is not None:
+        report["maintenance_evidence"] = {"observed": copy.deepcopy(summary.observed), "registry": maintenance_registry}
+        try:
+            _receipt_index(maintenance_registry, day)
+        except ValueError as exc:
+            # Do not copy unrecognised fields (possibly SQL) into the day artifact.
+            report["maintenance_evidence"] = {"observed": copy.deepcopy(summary.observed), "registry_error": str(exc)}
+    return minute_rows, evaluate_day(report)
+
+
+def _summarize_raw_paths(paths: Sequence[Path], day: str) -> _DaySummary:
+    """Stream raw JSONL(.gz) files in two passes so full SQL strings never stay in RAM."""
+    start, end = day_bounds(day)
+    heartbeats: list[dict[str, Any]] = []
+    for record in iter_raw(paths):
+        if record.get("grain") == "heartbeat":
+            heartbeats.append(record)
+    reasons, relevant = _coverage(heartbeats, start, end)
+    tables = set(discovered_tables(name for beat in relevant for name in beat.get("discovered_tables", [])))
+    seen: dict[str, _StreamQueryState] = {}
+    seen_outside: set[str] = set()
+    duplicates = 0
+    conflicts: set[str] = set()
+    for record in iter_raw(paths):
+        if record.get("grain") == "heartbeat":
+            continue
+        if record.get("grain", "snapshot") != "snapshot" or not isinstance(record.get("query_id"), str) or not record["query_id"]:
+            raise ValueError("invalid raw record")
+        query_id = record["query_id"]
+        if query_id in seen_outside:
+            continue
+        entry = seen.get(query_id)
+        if entry is not None:
+            duplicates += 1
+            if entry.add_repeat(record, tables):
+                conflicts.add(query_id)
+        else:
+            instant = _query_time(record)
+            if not start <= instant < end:
+                seen_outside.add(query_id)
+                continue
+            seen[query_id] = _StreamQueryState(record, instant, tables)
+    counts: Counter[tuple[str, str, str, str]] = Counter()
+    procedure_ops: Counter[tuple[str, str]] = Counter()
+    non_snapshot_procedure_commits: Counter[str] = Counter()
+    evidence: dict[tuple[str, str, str, str], set[str]] = {}
+    unparsed_queries = 0
+    unparsed_fotmob = False
+    observed: dict[str, dict[str, Any]] = {}
+    for query_id, entry in seen.items():
+        unparsed_queries += int(entry.parsed.unparsed)
+        operations, user_attr, uncertain = entry.evaluate_work()
+        unparsed_fotmob |= uncertain
+        maintenance_procedure = (
+            user_attr == "platform"
+            and entry.maint_re_match
+            and not uncertain
+            and entry.all_same_sql
+        )
+        non_snapshot_procedure = maintenance_procedure and entry.non_snap_re_match
+        if maintenance_procedure:
+            procedure_ops.update(operations.keys())
+        if non_snapshot_procedure:
+            for table, op in operations:
+                if op == "commit" and not is_ephemeral_stage(table):
+                    non_snapshot_procedure_commits[table] += 1
+        if operations and user_attr != SOURCE_USER:
+            observed[query_id] = {
+                "user": entry.user, "source": entry.source, "user_attr": user_attr,
+                "ended": entry.ended, "state": entry.state, "error_code": entry.error_code,
+                "stmt_type": None if uncertain or entry.parsed.unparsed else entry.parsed.stmt_type,
+                "sql_sha256": entry.sql_sha256,
+                "operations": [list(pair) for pair in sorted(operations)],
+            }
+            if maintenance_procedure:
+                observed[query_id]["maintenance_procedure"] = True
+            if non_snapshot_procedure:
+                observed[query_id]["non_snapshot_maintenance"] = True
+        for (table, operation), polls in operations.items():
+            key = (minute_utc(entry.instant), table, user_attr, operation)
+            counts[key] += 1
+            evidence.setdefault(key, set()).update(polls)
+    return _DaySummary(
+        day=day, start=start, end=end, reasons=reasons, relevant=relevant, tables=tables,
+        counts=counts, procedure_ops=procedure_ops,
+        non_snapshot_procedure_commits=non_snapshot_procedure_commits,
+        evidence=evidence, unparsed_queries=unparsed_queries,
+        unparsed_fotmob=unparsed_fotmob, duplicates=duplicates,
+        conflicts=conflicts, observed=observed,
+    )
+
+
 def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_counts: Mapping[str, int] | None = None, generated_at: str | None = None, maintenance_registry: Any = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Pure snapshot → minute → day pipeline. Missing S7 evidence blocks PASS."""
     start, end = day_bounds(day)
     seen: dict[str, Mapping[str, Any]] = {}
+    seen_outside: set[str] = set()
     repeat_records: dict[str, list[Mapping[str, Any]]] = {}
     duplicates = 0
     conflicts = set()
     heartbeats = []
-    core_fields = ("user", "source", "query", "state", "created", "started", "ended", "stmt_type", "error_code")
     for record in records:
         if record.get("grain") == "heartbeat":
             heartbeats.append(record)
@@ -689,14 +1070,18 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
         if record.get("grain", "snapshot") != "snapshot" or not isinstance(record.get("query_id"), str) or not record["query_id"]:
             raise ValueError("invalid raw record")
         query_id = record["query_id"]
+        if query_id in seen_outside:
+            continue
         if query_id in seen:
             first = seen[query_id]
-            if start <= _query_time(first) < end:
-                duplicates += 1
-                if any(first.get(key) != record.get(key) for key in core_fields):
-                    conflicts.add(query_id)
-                repeat_records.setdefault(query_id, []).append(record)
+            duplicates += 1
+            if any(first.get(key) != record.get(key) for key in _CORE_FIELDS):
+                conflicts.add(query_id)
+            repeat_records.setdefault(query_id, []).append(record)
         else:
+            if not start <= _query_time(record) < end:
+                seen_outside.add(query_id)
+                continue
             seen[query_id] = record
     reasons, relevant = _coverage(heartbeats, start, end)
     tables = set(discovered_tables(name for beat in relevant for name in beat.get("discovered_tables", [])))
@@ -709,8 +1094,6 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
     observed = {}
     for query_id, record in seen.items():
         instant = _query_time(record)
-        if not start <= instant < end:
-            continue
         sql = record["query"]
         parsed = parse_sql(sql, tables)
         unparsed_queries += int(parsed.unparsed)
@@ -734,7 +1117,7 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
             for table, op in operations:
                 if op == "commit" and not is_ephemeral_stage(table):
                     non_snapshot_procedure_commits[table] += 1
-        if maintenance_registry is not None and operations and user_attr != SOURCE_USER:
+        if operations and user_attr != SOURCE_USER:
             observed[query_id] = {
                 "user": record.get("user"), "source": record.get("source"), "user_attr": user_attr,
                 "ended": record.get("ended"), "state": record.get("state"), "error_code": record.get("error_code"),
@@ -751,81 +1134,20 @@ def aggregate_day(records: Iterable[Mapping[str, Any]], day: str, *, snapshot_co
             key = (minute_utc(instant), table, user_attr, operation)
             counts[key] += 1
             evidence.setdefault(key, set()).update(polls)
-    tables.update(key[1] for key in counts)
-    minute_rows = [{"grain": "minute_table", "minute_utc": key[0], "table": key[1], "user_attr": key[2], "operation": key[3], "count": count, "coverage": "measured", "gap_reason": None, "source_polls": sorted(evidence.get(key, set()))} for key, count in sorted(counts.items())]
-    for index, reason in enumerate(reasons):
-        if reason:
-            minute_rows.append({"grain": "minute_table", "minute_utc": utc_text(start + index * MINUTE), "table": None, "user_attr": "unknown", "operation": "scan_read", "count": None, "coverage": "gap", "gap_reason": reason, "source_polls": []})
-    minute_rows.sort(key=lambda row: (row["minute_utc"], row["table"] or "", row["user_attr"], row["operation"]))
-    coverage = reasons.count(None)
-    gaps = _gap_intervals(reasons, start)
-    day_rows = []
-    for table in sorted(tables):
-        for attr in ATTRIBUTIONS:
-            items = [(key, count) for key, count in counts.items() if key[1:3] == (table, attr)]
-            if attr != SOURCE_USER and not items:
-                continue
-            totals = Counter()
-            for key, count in items:
-                totals[key[3]] += count
-            day_rows.append({
-                "grain": "day_table", "day_utc": day, "table": table, "user_attr": attr,
-                "commits": totals["commit"], "scan_reads": totals["scan_read"], "scan_writes": totals["scan_write"],
-                "scans_total": totals["scan_read"] + totals["scan_write"],
-                "peak_commits_per_min": max((count for key, count in items if key[3] == "commit"), default=0),
-                "peak_polls_per_min": max((count for key, count in items if key[3] == "scan_read"), default=0) if table in POLL_ELIGIBLE_TABLES else 0,
-                "coverage_minutes": coverage, "gap_intervals": copy.deepcopy(gaps), "completeness": "full" if coverage == 1440 and not gaps else "gap",
-            })
-    peak_evidence = {}
-    for norm, operation in (("N1", "commit"), ("N2", "scan_read")):
-        candidates = ((table, minute, count) for (minute, table, attr, op), count in counts.items()
-                      if attr == SOURCE_USER and op == operation and not is_ephemeral_stage(table)
-                      and (norm != "N2" or table in POLL_ELIGIBLE_TABLES))
-        worst = min(candidates, key=lambda item: (_norm_order(norm, item[0], item[2]), item[1]), default=None)
-        peak_evidence[norm] = f"{worst[0]}@{worst[1]}" if worst else None
-    checks = []
-    for table in sorted({key[1] for key in counts if key[3] == "commit" and not is_ephemeral_stage(key[1])}):
-        sql_commits = (
-            sum(value for key, value in counts.items() if key[1] == table and key[3] == "commit")
-            - non_snapshot_procedure_commits[table]
-        )
-        snapshots = None if snapshot_counts is None else snapshot_counts.get(table)
-        if snapshots is not None and (type(snapshots) is not int or snapshots < 0):
-            raise ValueError("snapshot counts must be nonnegative integers")
-        difference = None if snapshots is None else snapshots - sql_commits
-        checks.append({"table": table, "sql_commits": sql_commits, "snapshot_commits": snapshots, "difference": difference, "match": None if difference is None else difference == 0})
-    platform_rows = [row for row in day_rows if row["user_attr"] == "platform"]
-    unknown_rows = [row for row in day_rows if row["user_attr"] == "unknown"]
-    intervals = sorted({beat.get("poll_interval_s", 60) for beat in relevant})
-    variants = sorted({beat.get("producer_variant", PRODUCER_VARIANT) for beat in relevant})
-    report = {
-        "grain": "day_report", "day_utc": day,
-        # The default is a logical report slot, not the host's current clock.
-        "generated_at": utc_text(utc_datetime(generated_at)) if generated_at else utc_text(end + timedelta(minutes=5)),
-        "producer_variant": variants[0] if len(variants) == 1 else ("mixed" if variants else PRODUCER_VARIANT),
-        "poll_interval_s": max(intervals, default=60), "poll_intervals_s": intervals,
-        "coverage_minutes_total": coverage, "gap_intervals_total": gaps,
-        "completeness": "full" if coverage == 1440 and not gaps else "gap",
-        "discovered_tables": sorted(tables), "unparsed_queries": unparsed_queries, "unparsed_fotmob": unparsed_fotmob,
-        "duplicate_queries": duplicates, "conflicting_query_ids": sorted(conflicts),
-        "n5_measurable": bool(relevant) and all(beat.get("n5_measurable") is True for beat in relevant),
-        "platform_ops_total": sum(row["commits"] + row["scans_total"] for row in platform_rows),
-        "unknown_ops_total": sum(row["commits"] + row["scans_total"] for row in unknown_rows),
-        "tables": day_rows, "platform_activity": platform_rows, "unknown_activity": unknown_rows,
-        "maintenance_procedure_ops": {"platform": [[table, op, count] for (table, op), count in sorted(procedure_ops.items())]},
-        "non_snapshot_maintenance_commits": {"platform": [[table, count] for table, count in sorted(non_snapshot_procedure_commits.items())]},
-        "peak_evidence": peak_evidence, "commit_checks": checks,
-        "commit_check_complete": all(row["match"] is not None for row in checks),
-        "commit_mismatch": any(row["match"] is False for row in checks),
-    }
-    if maintenance_registry is not None:
-        report["maintenance_evidence"] = {"observed": observed, "registry": maintenance_registry}
-        try:
-            _receipt_index(maintenance_registry, day)
-        except ValueError as exc:
-            # Do not copy unrecognised fields (possibly SQL) into the day artifact.
-            report["maintenance_evidence"] = {"observed": observed, "registry_error": str(exc)}
-    return minute_rows, evaluate_day(report)
+    summary = _DaySummary(
+        day=day, start=start, end=end, reasons=reasons, relevant=relevant, tables=tables,
+        counts=counts, procedure_ops=procedure_ops,
+        non_snapshot_procedure_commits=non_snapshot_procedure_commits,
+        evidence=evidence, unparsed_queries=unparsed_queries,
+        unparsed_fotmob=unparsed_fotmob, duplicates=duplicates,
+        conflicts=conflicts, observed=observed,
+    )
+    return _finalize_day_summary(
+        summary,
+        snapshot_counts=snapshot_counts,
+        generated_at=generated_at,
+        maintenance_registry=maintenance_registry,
+    )
 
 
 def _maintenance_deductions(report: Mapping[str, Any], raw: Counter) -> dict[str, list[list[str]]]:
@@ -1165,7 +1487,52 @@ def _load_maintenance_registry(path: Path) -> Any:
 
 
 ROTATE_INTERVAL = timedelta(hours=1)
+COMPRESS_AFTER_DAYS = 2
 _rotated_at: dict[str, datetime] = {}
+
+
+def _compress_old_raw(root: Path, now: datetime) -> int:
+    """Gzip owned raw JSONL files older than COMPRESS_AFTER_DAYS to bound disk usage."""
+    raw_dir = root / "raw"
+    if not raw_dir.exists():
+        return 0
+    cutoff = (now - timedelta(days=COMPRESS_AFTER_DAYS)).date()
+    floor = cutoff.strftime("%Y%m%d")
+    compressed = 0
+    with os.scandir(raw_dir) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".jsonl") or entry.name[:8] >= floor:
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            raw_match = re.fullmatch(r"(\d{8})-\d{6}-[A-Za-z0-9_]+\.jsonl", entry.name)
+            if not raw_match:
+                continue
+            try:
+                file_day = datetime.strptime(raw_match[1], "%Y%m%d").date()
+            except ValueError:
+                continue
+            if file_day >= cutoff:
+                continue
+            src_path = Path(entry.path)
+            gz_path = Path(entry.path + ".gz")
+            if gz_path.exists():
+                continue
+            fd, tmp = tempfile.mkstemp(prefix=".gz-", dir=raw_dir)
+            os.close(fd)
+            tmp_path = Path(tmp)
+            try:
+                os.chmod(tmp_path, 0o600)
+                with src_path.open("rb") as src, gzip.open(tmp_path, "wb", compresslevel=6) as dst:
+                    while chunk := src.read(1 << 20):
+                        dst.write(chunk)
+                os.replace(tmp_path, gz_path)
+                src_path.unlink()
+                compressed += 1
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+    return compressed
 
 
 def _rotate(root: Path, now: datetime) -> None:
@@ -1192,7 +1559,7 @@ def _rotate(root: Path, now: datetime) -> None:
                 path = Path(entry.path)
                 if entry.is_symlink() or not entry.is_file():
                     continue
-                raw_match = re.fullmatch(r"(\d{8})-\d{6}-[A-Za-z0-9_]+\.jsonl", path.name) if folder == "raw" else None
+                raw_match = re.fullmatch(r"(\d{8})-\d{6}-[A-Za-z0-9_]+\.jsonl(?:\.gz)?", path.name) if folder == "raw" else None
                 daily_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.jsonl?", path.name) if folder != "raw" else None
                 try:
                     if raw_match:
@@ -1420,13 +1787,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.snapshot_counts and not args.offline:
                 raise ValueError("saved S7 evidence requires --offline")
             raw_dir = args.raw_dir or args.root / "raw"
-            # A poll just after midnight can contain the previous day's last
-            # minute. Older retained days cannot add evidence to this window.
-            prefixes = {day_bounds(args.day)[0].strftime("%Y%m%d"), end.strftime("%Y%m%d")}
-            paths = [path for path in raw_dir.glob("*.jsonl") if not re.match(r"\d{8}-", path.name) or path.name[:8] in prefixes]
-            records = read_raw(paths)
-            minute_rows, preliminary = aggregate_day(records, args.day, generated_at=args.generated_at)
-            write_tables = [check["table"] for check in preliminary["commit_checks"]]
+            paths = _raw_paths_for_day(raw_dir, args.day)
+            summary = _summarize_raw_paths(paths, args.day)
+            write_tables = summary.write_tables
             reconciliation: dict[str, Any] = {"counts": {}}
             if args.offline:
                 if args.snapshot_counts:
@@ -1439,11 +1802,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except Exception as exc:
                     reconciliation = {"counts": {}, "error_type": type(exc).__name__}
             registry = _load_maintenance_registry(args.root / "maintenance-receipts" / f"{args.day}.json")
-            minute_rows, report = aggregate_day(records, args.day, snapshot_counts=reconciliation["counts"],
-                                               generated_at=args.generated_at, maintenance_registry=registry)
+            minute_rows, report = _finalize_day_summary(
+                summary,
+                snapshot_counts=reconciliation["counts"],
+                generated_at=args.generated_at,
+                maintenance_registry=registry,
+            )
             report["commit_check_evidence"] = {key: value for key, value in reconciliation.items() if key != "counts"}
             _atomic_write(args.root / "minute" / f"{args.day}.jsonl", "".join(json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n" for row in minute_rows))
             _atomic_write(day_path, json_text(report))
+            if args.raw_dir is None:
+                _compress_old_raw(args.root, utc_datetime(args.generated_at) if args.generated_at else end)
             print(json_text(report), end="")
             # A measured failure is a successfully produced artifact. This lets
             # cron's aggregate && verdict && line also publish NOT_PASS days.
