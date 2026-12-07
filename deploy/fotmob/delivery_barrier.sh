@@ -48,6 +48,7 @@ barrier_sql() {
 }
 barrier_init() {
   BARRIER_JOURNAL="$FOTMOB_STATE_DIR/fotmob-delivery-pauses"
+  BARRIER_VAR_KEY="fotmob.delivery_barrier.v1"
   BARRIER_DAGS="'dag_orchestrate_fotmob','dag_trigger_fotmob_daily','dag_refresh_fotmob','dag_backfill_fotmob','dag_collect_fotmob_players','dag_refresh_fotmob_c1'"
 }
 barrier_journal_valid() {
@@ -76,7 +77,7 @@ barrier_release() {
       *) return 1 ;;
     esac
   done < "$BARRIER_JOURNAL"
-  restored=$(barrier_sql "BEGIN; $sql SELECT count(*) FROM dag WHERE dag_id IN ($BARRIER_DAGS) AND is_paused=false; COMMIT;") || return 1
+  restored=$(barrier_sql "BEGIN; DELETE FROM variable WHERE key='$BARRIER_VAR_KEY'; $sql SELECT count(*) FROM dag WHERE dag_id IN ($BARRIER_DAGS) AND is_paused=false; COMMIT;") || return 1
   [ "$restored" = "$(grep -c '|f$' "$BARRIER_JOURNAL" || true)" ] || return 1
   rm -f -- "$BARRIER_JOURNAL"
 }
@@ -117,7 +118,7 @@ barrier_acquire() {
     # Блокировка dag сериализует паузу с созданием scheduled DagRun. Если
     # queued/running запуск всё же появился (например, ручной), снимаем лишь
     # собственную паузу и повторяем drain. Исходные паузы владельца сохраняем.
-    paused=$(barrier_sql "BEGIN; SELECT dag_id FROM dag WHERE dag_id IN ($BARRIER_DAGS) FOR UPDATE; UPDATE dag SET is_paused=true WHERE dag_id IN ($BARRIER_DAGS) AND NOT EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); UPDATE dag SET is_paused=false WHERE dag_id IN ($owned) AND EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); SELECT CASE WHEN count(*) FILTER (WHERE dag_id <> 'dag_refresh_fotmob_c1') = 5 AND bool_and(is_paused) THEN 0 ELSE 1 END FROM dag WHERE dag_id IN ($BARRIER_DAGS); COMMIT;") || return 1
+    paused=$(barrier_sql "BEGIN; INSERT INTO variable (key, val, is_encrypted) VALUES ('$BARRIER_VAR_KEY', '1', false) ON CONFLICT (key) DO UPDATE SET val = EXCLUDED.val, is_encrypted = false; SELECT dag_id FROM dag WHERE dag_id IN ($BARRIER_DAGS) FOR UPDATE; UPDATE dag SET is_paused=true WHERE dag_id IN ($BARRIER_DAGS) AND NOT EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); UPDATE dag SET is_paused=false WHERE dag_id IN ($owned) AND EXISTS (SELECT 1 FROM dag_run WHERE dag_run.dag_id=dag.dag_id AND state IN ('running','queued')); SELECT CASE WHEN count(*) FILTER (WHERE dag_id <> 'dag_refresh_fotmob_c1') = 5 AND bool_and(is_paused) THEN 0 ELSE 1 END FROM dag WHERE dag_id IN ($BARRIER_DAGS); COMMIT;") || return 1
     paused=${paused##*$'\n'}
     case "$paused" in 0|1) ;; *) return 1 ;; esac
     idle=0
