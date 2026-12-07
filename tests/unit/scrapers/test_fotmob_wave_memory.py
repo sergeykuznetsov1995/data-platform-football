@@ -847,3 +847,127 @@ def test_bounded_recovery_spills_each_stored_scope_once(monkeypatch):
     with pytest.raises(CatalogReached):
         _run_native_admitted(runner, args, service=service)
     assert sorted(spilled) == [(11, "2025/2026"), (22, "2025/2026")]
+
+
+def test_wave_memory_line_reports_the_known_owners(caplog):
+    """The wave logs its memory and the size of its owners in one fixed line (#2548)."""
+    import logging
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+
+    from dags.scripts import run_fotmob_scraper as runner
+
+    repository = SimpleNamespace(
+        _manifest_index={"a": 1, "b": 2},
+        _match_source_index={"a": 1},
+        match_source_shared=1,
+        _pending_rows=0,
+        _seen_keys={"fotmob_field_inventory": {("x",), ("y",)}},
+        _submitted_datasets=set(),
+    )
+    service = SimpleNamespace(_catalog_profile_fetches={"55": object()})
+    started = datetime(2026, 12, 6, 14, 0, 0)
+
+    with caplog.at_level(logging.INFO, logger="dags.scripts.run_fotmob_scraper"):
+        runner._log_wave_memory(
+            repository, service, [1, 2], started, now=started + timedelta(seconds=300)
+        )
+        # A repository without the attributes (the in-memory test double) is n/a.
+        runner._log_wave_memory(SimpleNamespace(), SimpleNamespace(), [], started, now=started)
+
+    first, second = [record.getMessage() for record in caplog.records]
+    head = "FotMob wave memory: elapsed_s=300 rss_mib="
+    assert first.startswith(head)
+    rss_mib = int(first[len(head):first.index(" manifest_index=")])
+    assert rss_mib > 0
+    assert first[first.index(" manifest_index="):] == (
+        " manifest_index=2 match_source_index=1 match_source_shared=1 pending_rows=0"
+        " late_bundles=2 profile_fetches=1 submitted_datasets=0 seen_keys=2"
+    )
+    assert second.startswith("FotMob wave memory: elapsed_s=0 rss_mib=")
+    assert second.endswith(
+        " manifest_index=n/a match_source_index=n/a match_source_shared=n/a"
+        " pending_rows=n/a late_bundles=0 profile_fetches=n/a submitted_datasets=n/a"
+        " seen_keys=n/a"
+    )
+
+
+def test_bounded_refresh_wave_logs_its_memory_before_the_final_flush(caplog):
+    """A wave reports its memory at its start and once more right before finish().
+
+    The production end-of-wave growth was not reproduced offline, so the line
+    is what attributes it after delivery (#2548).
+    """
+    import logging
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    import socket
+    from unittest.mock import patch
+
+    from dags.scripts import run_fotmob_scraper as runner
+    from scrapers.fotmob import repository as repository_module
+    from scrapers.fotmob import service as service_module
+    from tests.unit.scrapers.test_run_fotmob_scraper import _run_native_admitted
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = datetime(2026, 11, 21, 0, 25, 0)
+            return value.replace(tzinfo=timezone.utc) if tz else value
+
+    competition_ids = [31, 32]
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [{"leagues": [{"id": cid, "name": f"League {cid}"} for cid in competition_ids]}]
+        }
+    }
+    for cid in competition_ids:
+        profile = _competition_payload(cid, f"League {cid}")
+        match_id = 20000 + cid
+        profile["fixtures"]["allMatches"][0].update(
+            id=match_id, pageUrl=f"/matches/a-vs-b/test#{match_id}"
+        )
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = profile
+        responses[
+            canonicalize_target("matchDetails", {"matchId": str(match_id)}).canonical_url
+        ] = {
+            "general": {"matchId": match_id},
+            "content": {"matchFacts": {"events": []}, "stats": {"x": 1}},
+        }
+    service = FotMobIngestService(
+        transport=StubTransport(responses),
+        repository=MemoryFotMobRepository(),
+        mode=RunMode.DAILY,
+        budget=TransportBudget(max_requests=1_000, max_direct_bytes=10_000_000),
+        run_id="wave-memory-line",
+        max_workers=1,
+    )
+    args = runner._argument_parser().parse_args([
+        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--entities", "season,matches", "--run-id", "wave-memory-line",
+    ])
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(runner, "datetime", Clock))
+        stack.enter_context(patch.object(service_module, "utc_now", lambda: Clock.now()))
+        stack.enter_context(patch.object(repository_module, "utc_now", lambda: Clock.now()))
+        network = stack.enter_context(
+            patch.object(socket.socket, "connect", side_effect=AssertionError("offline only"))
+        )
+        with caplog.at_level(logging.INFO, logger="dags.scripts.run_fotmob_scraper"):
+            rc, report = _run_native_admitted(runner, args, service=service)
+    assert not network.called
+
+    assert rc == 0 and report["status"] == "success", report["errors"]
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("FotMob wave memory:")
+    ]
+    # The first scope of the wave and the moment before the final flush; a
+    # wave this short logs nothing in between, whatever the host's uptime is.
+    assert len(lines) == 2
+    first_scope, last = lines[0], lines[-1]
+    assert " late_bundles=0 " in first_scope
+    assert " late_bundles=2 " in last
+    assert last.startswith("FotMob wave memory: elapsed_s=0 rss_mib=")
+    assert " manifest_index=n/a match_source_index=n/a " in last

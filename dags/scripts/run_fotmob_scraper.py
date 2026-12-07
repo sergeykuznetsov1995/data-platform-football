@@ -20,6 +20,7 @@ import re
 import signal
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -193,6 +194,9 @@ WRITER_LOCK_SCOPE = "flush"
 # держатель, и о нём лучше узнать красным раном, чем ждать час.
 WRITER_LOCK_WAIT_SECONDS = 600.0
 WRITER_LOCK_POLL_SECONDS = 2.0
+# How often a wave logs its memory (#2548): the end-of-wave growth seen in
+# production was not reproduced offline, so the wave reports itself.
+WAVE_MEMORY_REPORT_SECONDS = 300.0
 _WRITER_LOCK_KEY = int.from_bytes(
     hashlib.blake2b(b"fotmob-bronze-writer", digest_size=8).digest(),
     "big",
@@ -1427,6 +1431,51 @@ def deterministic_target_batch_id_for_catalog(service, catalog):
     )
 
 
+def _log_wave_memory(repository, service, late_bundles, started_at, now=None):
+    """Log the wave's memory and the size of its known owners.
+
+    One cheap line (#2548): the wave's own view of what it holds, so a growth
+    seen in production can be attributed to an owner.  Nothing here may fail
+    the wave; a value the repository does not have is logged as ``n/a``.
+    """
+
+    def size(value):
+        try:
+            return len(value)
+        except TypeError:
+            return "n/a"
+
+    try:
+        with open("/proc/self/statm", "rb") as handle:
+            rss_mib = round(
+                int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+            )
+    except (OSError, ValueError, IndexError):
+        rss_mib = "n/a"
+    if now is None:
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+    elapsed_s = max(0, int((now - started_at).total_seconds()))
+    try:
+        seen_keys = sum(len(keys) for keys in repository._seen_keys.values())
+    except AttributeError:
+        seen_keys = "n/a"
+    logger.info(
+        "FotMob wave memory: elapsed_s=%s rss_mib=%s manifest_index=%s "
+        "match_source_index=%s match_source_shared=%s pending_rows=%s "
+        "late_bundles=%s profile_fetches=%s submitted_datasets=%s seen_keys=%s",
+        elapsed_s,
+        rss_mib,
+        size(getattr(repository, "_manifest_index", None)),
+        size(getattr(repository, "_match_source_index", None)),
+        getattr(repository, "match_source_shared", "n/a"),
+        getattr(repository, "_pending_rows", "n/a"),
+        size(late_bundles),
+        size(getattr(service, "_catalog_profile_fetches", None)),
+        size(getattr(repository, "_submitted_datasets", None)),
+        seen_keys,
+    )
+
+
 def _run_native(args, *, service=None, raw_store=None) -> tuple[int, dict[str, Any]]:
     """Run source-native discovery and a deterministic, budgeted work plan."""
     with WaveStore() as wave_store:
@@ -2521,6 +2570,19 @@ def _run_native_wave(
     replay_gap_entries: list[dict[str, Any]] = []
 
     late_bundles = []
+    memory_reported_at = [None]
+
+    def report_wave_memory(*, force=False):
+        # Every five minutes of wave time, and once before the final flush.
+        now = time.monotonic()
+        previous = memory_reported_at[0]
+        if (
+            force
+            or previous is None
+            or now - previous >= WAVE_MEMORY_REPORT_SECONDS
+        ):
+            memory_reported_at[0] = now
+            _log_wave_memory(service.repository, service, late_bundles, started_at)
 
     def finalize_scope(
         item, bundle, scope_operations, player_ids, calendar_unavailable, observed_at,
@@ -2858,6 +2920,7 @@ def _run_native_wave(
         scope_key = format_scope_token(item.competition_id, item.source_season_key)
         campaign_scope_complete = item.identity in campaign_completed_scopes
         observed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        report_wave_memory()
         deadline_at = getattr(args, "deadline_at", None)
         deferred_reason = None
         if deadline_at is not None and observed_at >= deadline_at:
@@ -3240,6 +3303,7 @@ def _run_native_wave(
         completed_transfer_competition_ids = []
 
     for context in late_bundles:
+        report_wave_memory()
         item, bundle, scope_operations, player_ids, calendar_unavailable, _ = context
         if bounded_wave:
             bundle = wave_store.load(bundle)
@@ -3373,6 +3437,7 @@ def _run_native_wave(
                 "completion journal"
             )
 
+    report_wave_memory(force=True)
     rc, payload = finish()
     replay_missing_inputs = (
         _replay_missing_raw_evidence(

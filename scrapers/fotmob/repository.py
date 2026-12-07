@@ -2894,12 +2894,21 @@ class FotMobRepository:
         ):
             return
         observed = source_observed_at(row)
-        key = str(row.get("target_key"))
+        if observed is not None:
+            self._keep_match_source(index, str(row.get("target_key")), dict(row))
+
+    @staticmethod
+    def _keep_match_source(
+        index: dict[str, dict[str, Any]], key: str, view: dict[str, Any]
+    ) -> None:
+        """Index the newer source observation; ``view`` is kept itself, not copied."""
+
+        observed = source_observed_at(view)
+        if observed is None:
+            return
         previous = index.get(key)
-        if observed is not None and (
-            previous is None or observed >= source_observed_at(previous)
-        ):
-            index[key] = dict(row)
+        if previous is None or observed >= source_observed_at(previous):
+            index[key] = view
 
     def latest_match_source(self, target_key: str) -> Optional[dict[str, Any]]:
         """Last published successful source observation, unaffected by failures."""
@@ -2919,11 +2928,42 @@ class FotMobRepository:
                           AND NOT coalesce(stale, false)
                     """)
                     for row in rows:
-                        self._index_match_source(dict(zip(columns, row)), loaded)
+                        # The query has already applied the filters of
+                        # _index_match_source.  For most matches the preload
+                        # holds this very observation: index its dict rather
+                        # than a second copy per match (#2548).
+                        view = _indexed_view(
+                            self._manifest_index, str(row[0]), row, self._READ_COLUMNS
+                        )
+                        if view is None:
+                            view = dict(zip(columns, row))
+                        self._keep_match_source(loaded, str(row[0]), view)
+                    # The row list is not needed once the index is built.
+                    del rows
             self._match_source_index = loaded
         for row in self._pending_manifest:
             self._index_match_source(row)
-        return self._match_source_index.get(str(target_key))
+        found = self._match_source_index.get(str(target_key))
+        if found is None or "target_type" in found:
+            return found
+        # A view shared with the preload lacks the target_type column of this
+        # query and may carry keys of its own (run_id): the answer keeps
+        # exactly the columns a row of this query always had.
+        answer = {column: found[column] for column in self._READ_COLUMNS}
+        answer["target_type"] = "match"
+        return answer
+
+    @property
+    def match_source_shared(self) -> Optional[int]:
+        """Rows of the loaded match-source index that are the preload's dict.
+
+        A view of the preload has no ``target_type`` key; a row of the lazy
+        query, and a committed or pending manifest row, always has one (#2548).
+        """
+
+        if self._match_source_index is None:
+            return None
+        return sum(1 for view in self._match_source_index.values() if "target_type" not in view)
 
     def stored_match_rows(self, match_ids: Optional[Iterable[int]] = None) -> list[dict[str, Any]]:
         """Read exact saved calendar metadata; never discover via HTTP."""
