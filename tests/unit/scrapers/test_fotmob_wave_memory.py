@@ -710,12 +710,14 @@ class _TracedDetails(dict):
     """dict subclass with a per-season payload; weak-referenceable."""
 
 
-def test_bounded_refresh_wave_holds_no_roots_or_season_packages_at_first_late():
+@pytest.mark.parametrize("mode", ["refresh", "daily", "backfill"])
+def test_bounded_wave_holds_no_roots_or_season_packages_at_first_late(mode):
     """Nothing fetched for the primary pass stays alive once the late pass starts.
 
-    The unbounded refresh kept one root FetchResult per competition and one
+    The unbounded wave kept one root FetchResult per competition and one
     season package per scope alive until the late pass, so peak memory grew
-    with the catalog.  The bounded wave keeps them only in the spool.
+    with the catalog.  The bounded wave keeps them only in the spool across
+    refresh, daily and backfill modes (#2548).
     """
     import gc
     from contextlib import ExitStack
@@ -754,13 +756,29 @@ def test_bounded_refresh_wave_holds_no_roots_or_season_packages_at_first_late():
             "general": {"matchId": match_id},
             "content": {"matchFacts": {"events": []}, "stats": {"x": 1}},
         }
+        if mode == "backfill":
+            prev = _competition_payload(cid, f"League {cid}")
+            prev["details"]["selectedSeason"] = "2024/2025"
+            prev_match_id = 30000 + cid
+            prev["fixtures"]["allMatches"][0].update(
+                id=prev_match_id, pageUrl=f"/matches/a-vs-b/prev#{prev_match_id}"
+            )
+            responses[
+                canonicalize_target("leagues", {"id": cid, "season": "2024/2025"}).canonical_url
+            ] = prev
+            responses[
+                canonicalize_target("matchDetails", {"matchId": str(prev_match_id)}).canonical_url
+            ] = {
+                "general": {"matchId": prev_match_id},
+                "content": {"matchFacts": {"events": []}, "stats": {"x": 1}},
+            }
 
     transport = _TracingTransport(responses)
     repository = MemoryFotMobRepository()
     service = FotMobIngestService(
         transport=transport,
         repository=repository,
-        mode=RunMode.DAILY,
+        mode=RunMode.BACKFILL if mode == "backfill" else RunMode.DAILY,
         budget=TransportBudget(max_requests=10_000, max_direct_bytes=100_000_000),
         run_id="late-retention",
         max_workers=1,
@@ -792,7 +810,7 @@ def test_bounded_refresh_wave_holds_no_roots_or_season_packages_at_first_late():
 
     service.sync_season, service.sync_match_payloads = tag_season, trace_match
     args = runner._argument_parser().parse_args([
-        "--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1",
+        "--mode", mode, "--catalog-contract", "fotmob-catalog-v1",
         "--entities", "season,matches", "--run-id", "late-retention",
     ])
     with ExitStack() as stack:

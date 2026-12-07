@@ -52,7 +52,7 @@ from scrapers.fotmob.domain import (
 from scrapers.fotmob.match_refresh import match_time, source_observed_at
 from scrapers.fotmob.planner import ScopeAttemptState
 from scrapers.fotmob.player_collector import PLAYER_COLLECTOR_NOT_AVAILABLE_COOLDOWN
-from scrapers.fotmob.row_identity import OBSERVATION_COLUMNS, row_multiset
+from scrapers.fotmob.row_identity import OBSERVATION_COLUMNS, multiset_signature, row_multiset
 
 
 logger = logging.getLogger(__name__)
@@ -1358,10 +1358,12 @@ class FotMobRepository:
         staged_submissions: set[tuple[Any, ...]] = set()
         for table, entity_type, partition_cols, rows in prepared:
             columns = sorted(set().union(*(row.keys() for row in rows)) - OBSERVATION_COLUMNS)
+            # The set survives the whole run: the multiset is kept as its exact
+            # compact signature, not as a tuple with two objects per row (#2548).
             identity = (
                 table, entity_type, partition_cols, commit.batch_id,
                 tuple(columns),
-                tuple(sorted(row_multiset(rows, columns, {}).items())),
+                multiset_signature(row_multiset(rows, columns, {})),
             )
             if identity in self._submitted_datasets or identity in staged_submissions:
                 continue
