@@ -1820,7 +1820,11 @@ def _run_native_wave(
     requested_competition_ids = explicit_ids | daily_competition_ids
     entities = _selected_native_entities(args)
 
-    bounded_wave = automatic_catalog and args.mode == "refresh" and "matches" in entities
+    bounded_wave = (
+        automatic_catalog
+        and args.mode in {"refresh", "daily", "backfill"}
+        and "matches" in entities
+    )
 
     match_bundles = WaveMap(wave_store) if bounded_wave else {}
 
