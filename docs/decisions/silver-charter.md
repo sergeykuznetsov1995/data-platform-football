@@ -79,8 +79,8 @@ many rows is a derivation (forbidden). `100*acc/total` on a match-row = OK;
 
 Every Silver table MUST have:
 
-> Sources with a declared core schema (§8; today only FotMob) replace the partition/season/
-> key-naming rules below with §8. Everything else in this section applies to them unchanged.
+> Sources with a declared core schema (§8; registered: FotMob, ClubElo) replace the partition/
+> season/key-naming rules below with §8. Everything else in this section applies to them unchanged.
 
 - **Partition keys** (last in SELECT): `league` (varchar), `season` (varchar slug `'2425'`).
   Partitioning `ARRAY['league','season']` is applied by `run_silver_transform` — do **not**
@@ -208,7 +208,8 @@ A source may declare its Silver core table-by-table in `configs/medallion/<sourc
 (registered in `CORE_SCHEMAS` of the checker). For such a source — and **only** for the tables its
 schema declares — the rules below replace the §4 partition/season/key-naming rules. Every other
 source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-10-31,
-`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677).
+`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677) and **ClubElo** (#2041, owner
+decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040).
 
 1. **Source context instead of the `(league, season)` slug.** Context-scoped tables are keyed and
    partitioned by the schema's `context_columns` — the source's own competition and season keys.
@@ -229,6 +230,18 @@ source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-
    `opta_id` + `local_player_key` alongside; the row is kept.
 5. **Optional-field conform failures** → NULL in the column plus `{column, raw, reason}` in the
    row's `_conform_issues_json` (FotMob owner decision 2026-10-09 #2).
+6. **Seasonless / leagueless sources** (ClubElo, #2041). A source with no competition keys of its
+   own registers with `context_columns: []` — every table `scope: global`, unpartitioned, no
+   `league` / `season` columns. This is §8 proper, not a §7 EXCEPTION: fake NULL `league`/`season`
+   would assert a dimension the source does not have (every Gold JOIN would have to filter it back
+   out), so §8-with-empty-context was chosen over the §7 exception route. The slug is derived where
+   the source meets others (Gold / xref). *ClubElo invariants:* global club ratings keyed by
+   `rating_date` and `club_key` (`slug`, or `~CC:Name` for unlinked provisional clubs — `slug` is
+   not identity); `model_version` is a declared column of every table (R-17 — `web-2026` values
+   are never glued to the `api-legacy` archive); no `_conform_issues_json` (the one conformed
+   field, `elo_delta_1d`, keeps its `*_raw` twin); history rows are read only fenced by the
+   manifest (`status='done'` on `(slug, _batch_id)`); match tables carry a per-column `timing`
+   legend (identity / pre_match / post_match / metadata) for ML anti-leakage.
 
 Unchanged: pure SELECT (R6), dedup canon (§4; FotMob orders by `_observed_at` then
 `_ingested_at`), the Silver/Gold boundary (§2, R1), R2/R4, and the xref predicate (R3) whenever
@@ -251,3 +264,4 @@ columns for context-scoped tables instead of `league`/`season`.
 | 2026-06-08 | `match_cards` / `match_substitutions` moved REVIEW→EXCEPTION (cross-source E3/E4 facts feeding thin `gold.fct_card` / `fct_substitution`); Gold migration tracked separately. | #368 / #382 |
 | 2026-06-08 | #370 team-wave: 4 `*_team_season` rollups migrated Silver→Gold (`gold.*_team_season`, Stage 1.5 of `dag_transform_fbref_gold`); `fct_team_season_stats` + audit repointed; `fbref_team_season_profile` reclassified COMPLIANT; R1 detector tightened to require a match/event source. | #370 |
 | 2026-10-31 | §8 source core schemas (first: FotMob): source context instead of the slug, global profiles, raw `*_json` remainder, source ids; checker R7 + S4. | #2016 |
+| 2026-12-07 | §8: registered ClubElo (#2041) — seasonless/leagueless core schema: `context_columns: []`, all tables `scope: global` and unpartitioned (point 6); `club_key` identity, manifest `status='done'` fencing, match-column timing legend. | #2041 |

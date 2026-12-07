@@ -14,6 +14,12 @@ S2 sanctioned year-start allowlist (#373):
   yields a **WARN**, not an ERROR.
 - a non-allowlisted table with bigint ``season`` still yields an **ERROR**.
 - a table with proper varchar ``season`` yields no S2 finding.
+
+Charter §8 core schemas:
+- FotMob (#2016): context columns replace league/season (S1), declared columns
+  and types are checked (S4), R7 blocks undeclared SQL files.
+- ClubElo (#2041): the real seasonless/leagueless schema — global tables, no
+  league/season, source ids (game_id, segment_id) without S3.
 """
 
 from __future__ import annotations
@@ -237,9 +243,87 @@ class TestFotmobCoreLayerA:
         f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_standings\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
-    def test_only_fotmob_is_a_core_schema_source(self):
-        # #2016 registers FotMob only; other sources opt in with their own schema file.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob'}
+    def test_registered_core_schema_sources(self):
+        # #2016 FotMob, #2041 ClubElo; other sources opt in with their own schema file.
+        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo'}
+        loaded = mod.load_core_schemas()
+        for src in ('fotmob', 'clubelo'):
+            assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
         assert mod._load_yaml(tmp_path / 'absent.yaml') == {}
+
+
+# ---- Charter §8: ClubElo core schema (#2041) --------------------------------
+
+# The real registered schema (seasonless/leagueless: context_columns [], all global).
+_CLUBELO_CORE = mod.load_core_schemas()['clubelo']
+
+
+def _clubelo_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared table: declared + lineage + runner columns."""
+    cols = [(c['name'], c['type'].lower()) for c in _CLUBELO_CORE['tables'][table]['columns']]
+    cols += [(c['name'], c['type'].lower()) for c in _CLUBELO_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestClubeloCoreSchema:
+    """Layer B against the real schema: global tables need neither league/season nor ids."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'clubelo': _CLUBELO_CORE})
+
+    def test_all_declared_tables_clean_without_league_season(self):
+        for table in _CLUBELO_CORE['tables']:
+            assert self._schema(table, _clubelo_cols(table)) == [], table
+
+    def test_source_ids_game_id_segment_id_do_not_trip_s3(self):
+        # §8: ids are source ids, the bare-*_id heuristic (S3) is not applied.
+        fixture = self._schema('clubelo_fixture', _clubelo_cols('clubelo_fixture'))
+        assert ('game_id', 'bigint') in _clubelo_cols('clubelo_fixture')
+        assert fixture == []
+        assert ('segment_id', 'integer') in _clubelo_cols('clubelo_club_elo_history')
+
+    def test_missing_silver_created_at_is_error(self):
+        cols = _clubelo_cols('clubelo_club_rating_daily', drop=('_silver_created_at',))
+        found = self._schema('clubelo_club_rating_daily', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S1', 'ERROR')]
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'bigint' if n == 'elo' else t) for n, t in _clubelo_cols('clubelo_club_rating_daily')]
+        found = self._schema('clubelo_club_rating_daily', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _clubelo_cols('clubelo_club', extra=[('extra_col', 'varchar')])
+        found = self._schema('clubelo_club', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_clubelo_table_falls_back_to_standard_rules(self):
+        # Not declared in the schema → §4 applies again: league/season + bare ids.
+        cols = [('game_id', 'bigint'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('clubelo_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestClubeloCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql'
+        f.write_text('SELECT club_key FROM iceberg.bronze.clubelo_rank_snapshot\n')
+        return mod.audit_file(f, {'clubelo': _CLUBELO_CORE})
+
+    def test_all_declared_stems_pass_cleanly(self, tmp_path):
+        # Declared names skip R5 — e.g. clubelo_club has no grain token.
+        for stem in _CLUBELO_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_undeclared_clubelo_file_is_unsanctioned_error(self, tmp_path):
+        found = self._audit(tmp_path, 'clubelo_extra')
+        assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7']
+        assert mod.has_unsanctioned_error('clubelo_extra', found)
+
+    def test_non_registered_sources_keep_naming_rule(self, tmp_path):
+        f = tmp_path / 'sofascore_clubs.sql'
+        f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_league_table\n')
+        assert [f_['rule'] for f_ in mod.audit_file(f, {'clubelo': _CLUBELO_CORE})] == ['R5']

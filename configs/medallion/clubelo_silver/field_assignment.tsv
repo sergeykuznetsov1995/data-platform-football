@@ -1,0 +1,156 @@
+bronze_table	bronze_column	bronze_type	assignment	silver_table	silver_column	secondary_targets	reason
+clubelo_rank_snapshot	rating_date	DATE	column	clubelo_club_rating_daily	rating_date	clubelo_club.first_rating_date,clubelo_club.last_rating_date,clubelo_club.rating_days_count	—
+clubelo_rank_snapshot	page_created_at	TIMESTAMP(6)	column	clubelo_club_rating_daily	page_created_at		—
+clubelo_rank_snapshot	fetched_at	TIMESTAMP(6)	column	clubelo_club_rating_daily	fetched_at		—
+clubelo_rank_snapshot	club_key	VARCHAR	column	clubelo_club_rating_daily	club_key	clubelo_club.club_key	—
+clubelo_rank_snapshot	slug	VARCHAR	column	clubelo_club_rating_daily	slug	clubelo_club.slug	—
+clubelo_rank_snapshot	name	VARCHAR	column	clubelo_club_rating_daily	name	clubelo_club.name	—
+clubelo_rank_snapshot	country	VARCHAR	column	clubelo_club_rating_daily	country	clubelo_club.country	—
+clubelo_rank_snapshot	level	INTEGER	column	clubelo_club_rating_daily	level	clubelo_club.level	—
+clubelo_rank_snapshot	level_group	VARCHAR	column	clubelo_club_rating_daily	level_group	clubelo_club.level_group	—
+clubelo_rank_snapshot	level_section	VARCHAR	column	clubelo_club_rating_daily	level_section	clubelo_club.level_section	—
+clubelo_rank_snapshot	rank	INTEGER	column	clubelo_club_rating_daily	rank		—
+clubelo_rank_snapshot	elo	INTEGER	column	clubelo_club_rating_daily	elo		—
+clubelo_rank_snapshot	elo_precise	DOUBLE	column	clubelo_club_rating_daily	elo_precise		—
+clubelo_rank_snapshot	golo	DOUBLE	column	clubelo_club_rating_daily	golo		—
+clubelo_rank_snapshot	elo_delta_1d_raw	VARCHAR	column	clubelo_club_rating_daily	elo_delta_1d_raw	clubelo_club_rating_daily.elo_delta_1d	—
+clubelo_rank_snapshot	is_provisional	BOOLEAN	column	clubelo_club_rating_daily	is_provisional	clubelo_club.is_provisional	—
+clubelo_rank_snapshot	model_version	VARCHAR	column	clubelo_club_rating_daily	model_version	clubelo_club.model_version	—
+clubelo_rank_snapshot	_source	VARCHAR	lineage	clubelo_club_rating_daily	_bronze_source	clubelo_club._bronze_source	—
+clubelo_rank_snapshot	_ingested_at	TIMESTAMP(6)	lineage	clubelo_club_rating_daily	_bronze_ingested_at	clubelo_club._bronze_ingested_at	—
+clubelo_rank_snapshot	_batch_id	VARCHAR	lineage	clubelo_club_rating_daily	_bronze_batch_id	clubelo_club._bronze_batch_id	—
+clubelo_club_elo_point	slug	VARCHAR	column	clubelo_club_elo_history	slug		—
+clubelo_club_elo_point	point_seq	INTEGER	column	clubelo_club_elo_history	point_seq		—
+clubelo_club_elo_point	point_date	DATE	column	clubelo_club_elo_history	point_date		—
+clubelo_club_elo_point	elo	DOUBLE	column	clubelo_club_elo_history	elo		—
+clubelo_club_elo_point	golo	DOUBLE	column	clubelo_club_elo_history	golo		—
+clubelo_club_elo_point	segment_id	INTEGER	column	clubelo_club_elo_history	segment_id		—
+clubelo_club_elo_point	captured_rating_date	DATE	column	clubelo_club_elo_history	captured_rating_date		—
+clubelo_club_elo_point	fetched_at	TIMESTAMP(6)	column	clubelo_club_elo_history	fetched_at		—
+clubelo_club_elo_point	model_version	VARCHAR	column	clubelo_club_elo_history	model_version		—
+clubelo_club_elo_point	_source	VARCHAR	lineage	clubelo_club_elo_history	_bronze_source		—
+clubelo_club_elo_point	_ingested_at	TIMESTAMP(6)	lineage	clubelo_club_elo_history	_bronze_ingested_at		—
+clubelo_club_elo_point	_batch_id	VARCHAR	lineage	clubelo_club_elo_history	_bronze_batch_id		—
+clubelo_club_match	slug	VARCHAR	column	clubelo_club_match	slug		—
+clubelo_club_match	captured_rating_date	DATE	column	clubelo_club_match	captured_rating_date		—
+clubelo_club_match	row_seq	INTEGER	column	clubelo_club_match	row_seq		—
+clubelo_club_match	match_date	DATE	column	clubelo_club_match	match_date		—
+clubelo_club_match	venue	VARCHAR	column	clubelo_club_match	venue		—
+clubelo_club_match	opp_slug	VARCHAR	column	clubelo_club_match	opp_slug	clubelo_club_match.has_opp_slug	—
+clubelo_club_match	opp_tlc	VARCHAR	column	clubelo_club_match	opp_tlc		—
+clubelo_club_match	opp_name	VARCHAR	column	clubelo_club_match	opp_name		—
+clubelo_club_match	opp_country	VARCHAR	column	clubelo_club_match	opp_country		—
+clubelo_club_match	opp_rank	INTEGER	column	clubelo_club_match	opp_rank		—
+clubelo_club_match	prior_delta	DOUBLE	column	clubelo_club_match	prior_delta		—
+clubelo_club_match	prior_delta_sigma	DOUBLE	column	clubelo_club_match	prior_delta_sigma		—
+clubelo_club_match	hfa	DOUBLE	column	clubelo_club_match	hfa		—
+clubelo_club_match	elo_pct	DOUBLE	column	clubelo_club_match	elo_pct		—
+clubelo_club_match	ft	VARCHAR	column	clubelo_club_match	ft		—
+clubelo_club_match	et	VARCHAR	column	clubelo_club_match	et		—
+clubelo_club_match	pen	VARCHAR	column	clubelo_club_match	pen		—
+clubelo_club_match	game_delta	DOUBLE	column	clubelo_club_match	game_delta		—
+clubelo_club_match	game_delta_sigma	DOUBLE	column	clubelo_club_match	game_delta_sigma		—
+clubelo_club_match	post_game_delta	DOUBLE	column	clubelo_club_match	post_game_delta		—
+clubelo_club_match	post_game_delta_sigma	DOUBLE	column	clubelo_club_match	post_game_delta_sigma		—
+clubelo_club_match	elo_change	DOUBLE	column	clubelo_club_match	elo_change		—
+clubelo_club_match	new_elo	INTEGER	column	clubelo_club_match	new_elo		—
+clubelo_club_match	new_rank	INTEGER	column	clubelo_club_match	new_rank		—
+clubelo_club_match	has_result	BOOLEAN	column	clubelo_club_match	has_result		—
+clubelo_club_match	fetched_at	TIMESTAMP(6)	column	clubelo_club_match	fetched_at		—
+clubelo_club_match	model_version	VARCHAR	column	clubelo_club_match	model_version		—
+clubelo_club_match	_source	VARCHAR	lineage	clubelo_club_match	_bronze_source		—
+clubelo_club_match	_ingested_at	TIMESTAMP(6)	lineage	clubelo_club_match	_bronze_ingested_at		—
+clubelo_club_match	_batch_id	VARCHAR	lineage	clubelo_club_match	_bronze_batch_id		—
+clubelo_result	match_date	DATE	column	clubelo_result	match_date		—
+clubelo_result	home_key	VARCHAR	column	clubelo_result	home_key		—
+clubelo_result	away_key	VARCHAR	column	clubelo_result	away_key		—
+clubelo_result	row_seq	INTEGER	column	clubelo_result	row_seq		—
+clubelo_result	home_slug	VARCHAR	column	clubelo_result	home_slug	clubelo_result.has_home_slug	—
+clubelo_result	home_tlc	VARCHAR	column	clubelo_result	home_tlc		—
+clubelo_result	home_name	VARCHAR	column	clubelo_result	home_name		—
+clubelo_result	home_country	VARCHAR	column	clubelo_result	home_country		—
+clubelo_result	home_rank	INTEGER	column	clubelo_result	home_rank		—
+clubelo_result	away_slug	VARCHAR	column	clubelo_result	away_slug	clubelo_result.has_away_slug	—
+clubelo_result	away_tlc	VARCHAR	column	clubelo_result	away_tlc		—
+clubelo_result	away_name	VARCHAR	column	clubelo_result	away_name		—
+clubelo_result	away_country	VARCHAR	column	clubelo_result	away_country		—
+clubelo_result	away_rank	INTEGER	column	clubelo_result	away_rank		—
+clubelo_result	prior_delta	DOUBLE	column	clubelo_result	prior_delta		—
+clubelo_result	prior_delta_sigma	DOUBLE	column	clubelo_result	prior_delta_sigma		—
+clubelo_result	prior_delta_raw	VARCHAR	column	clubelo_result	prior_delta_raw		—
+clubelo_result	hfa	DOUBLE	column	clubelo_result	hfa		—
+clubelo_result	elo_pct	DOUBLE	column	clubelo_result	elo_pct		—
+clubelo_result	ft	VARCHAR	column	clubelo_result	ft		—
+clubelo_result	et	VARCHAR	column	clubelo_result	et		—
+clubelo_result	pen	VARCHAR	column	clubelo_result	pen		—
+clubelo_result	game_delta	DOUBLE	column	clubelo_result	game_delta		—
+clubelo_result	game_delta_sigma	DOUBLE	column	clubelo_result	game_delta_sigma		—
+clubelo_result	post_game_delta	DOUBLE	column	clubelo_result	post_game_delta		—
+clubelo_result	post_game_delta_sigma	DOUBLE	column	clubelo_result	post_game_delta_sigma		—
+clubelo_result	is_final	BOOLEAN	column	clubelo_result	is_final		—
+clubelo_result	rating_date	DATE	column	clubelo_result	rating_date		—
+clubelo_result	page_created_at	TIMESTAMP(6)	column	clubelo_result	page_created_at		—
+clubelo_result	fetched_at	TIMESTAMP(6)	column	clubelo_result	fetched_at		—
+clubelo_result	model_version	VARCHAR	column	clubelo_result	model_version		—
+clubelo_result	_source	VARCHAR	lineage	clubelo_result	_bronze_source		—
+clubelo_result	_ingested_at	TIMESTAMP(6)	lineage	clubelo_result	_bronze_ingested_at		—
+clubelo_result	_batch_id	VARCHAR	lineage	clubelo_result	_bronze_batch_id		—
+clubelo_fixture	rating_date	DATE	column	clubelo_fixture	rating_date		—
+clubelo_fixture	game_id	BIGINT	column	clubelo_fixture	game_id		—
+clubelo_fixture	kickoff_utc	TIMESTAMP(6)	column	clubelo_fixture	kickoff_utc		—
+clubelo_fixture	competition	VARCHAR	column	clubelo_fixture	competition		—
+clubelo_fixture	so_far_unit	VARCHAR	column	clubelo_fixture	so_far_unit		—
+clubelo_fixture	row_seq	INTEGER	column	clubelo_fixture	row_seq		—
+clubelo_fixture	draw_pct	DOUBLE	column	clubelo_fixture	draw_pct		—
+clubelo_fixture	home_key	VARCHAR	column	clubelo_fixture	home_key		—
+clubelo_fixture	home_slug	VARCHAR	column	clubelo_fixture	home_slug	clubelo_fixture.has_home_slug	—
+clubelo_fixture	home_tlc	VARCHAR	column	clubelo_fixture	home_tlc		—
+clubelo_fixture	home_name	VARCHAR	column	clubelo_fixture	home_name		—
+clubelo_fixture	home_country	VARCHAR	column	clubelo_fixture	home_country		—
+clubelo_fixture	home_rank	INTEGER	column	clubelo_fixture	home_rank		—
+clubelo_fixture	home_so_far	DOUBLE	column	clubelo_fixture	home_so_far		—
+clubelo_fixture	home_win_pct	DOUBLE	column	clubelo_fixture	home_win_pct		—
+clubelo_fixture	home_stake	VARCHAR	column	clubelo_fixture	home_stake		—
+clubelo_fixture	home_stake_chance	VARCHAR	column	clubelo_fixture	home_stake_chance		—
+clubelo_fixture	home_stake_if_win	VARCHAR	column	clubelo_fixture	home_stake_if_win		—
+clubelo_fixture	home_stake_if_draw	VARCHAR	column	clubelo_fixture	home_stake_if_draw		—
+clubelo_fixture	home_stake_if_loss	VARCHAR	column	clubelo_fixture	home_stake_if_loss		—
+clubelo_fixture	away_key	VARCHAR	column	clubelo_fixture	away_key		—
+clubelo_fixture	away_slug	VARCHAR	column	clubelo_fixture	away_slug	clubelo_fixture.has_away_slug	—
+clubelo_fixture	away_tlc	VARCHAR	column	clubelo_fixture	away_tlc		—
+clubelo_fixture	away_name	VARCHAR	column	clubelo_fixture	away_name		—
+clubelo_fixture	away_country	VARCHAR	column	clubelo_fixture	away_country		—
+clubelo_fixture	away_rank	INTEGER	column	clubelo_fixture	away_rank		—
+clubelo_fixture	away_so_far	DOUBLE	column	clubelo_fixture	away_so_far		—
+clubelo_fixture	away_win_pct	DOUBLE	column	clubelo_fixture	away_win_pct		—
+clubelo_fixture	away_stake	VARCHAR	column	clubelo_fixture	away_stake		—
+clubelo_fixture	away_stake_chance	VARCHAR	column	clubelo_fixture	away_stake_chance		—
+clubelo_fixture	away_stake_if_win	VARCHAR	column	clubelo_fixture	away_stake_if_win		—
+clubelo_fixture	away_stake_if_draw	VARCHAR	column	clubelo_fixture	away_stake_if_draw		—
+clubelo_fixture	away_stake_if_loss	VARCHAR	column	clubelo_fixture	away_stake_if_loss		—
+clubelo_fixture	page_created_at	TIMESTAMP(6)	column	clubelo_fixture	page_created_at		—
+clubelo_fixture	fetched_at	TIMESTAMP(6)	column	clubelo_fixture	fetched_at		—
+clubelo_fixture	model_version	VARCHAR	column	clubelo_fixture	model_version		—
+clubelo_fixture	_source	VARCHAR	lineage	clubelo_fixture	_bronze_source		—
+clubelo_fixture	_ingested_at	TIMESTAMP(6)	lineage	clubelo_fixture	_bronze_ingested_at		—
+clubelo_fixture	_batch_id	VARCHAR	lineage	clubelo_fixture	_bronze_batch_id		—
+clubelo_history_manifest	slug	VARCHAR	excluded				операционный ключ манифеста: часть ключа ограждения (slug, _batch_id) точек и матчей, отдельной колонкой в Silver не проецируется
+clubelo_history_manifest	status	VARCHAR	column	clubelo_club	has_history		признак has_history = EXISTS status='done'; сам статус 'done' ограждает точки и матчи истории (fence на slug, _batch_id)
+clubelo_history_manifest	http_status	INTEGER	excluded				операционное поле прогона (диагностика HTTP-ответа страницы клуба), аналитической ценности не имеет
+clubelo_history_manifest	error	VARCHAR	excluded				операционное поле прогона (текст сбоя страницы клуба), нужно только для диагностики сборщика
+clubelo_history_manifest	points	INTEGER	excluded				счётчик строк прогона; число точек восстанавливается из clubelo_club_elo_history после ограждения
+clubelo_history_manifest	first_point	DATE	excluded				граница захвата прогона; первый рейтинг клуба даёт clubelo_club.first_rating_date из снимков
+clubelo_history_manifest	last_point	DATE	excluded				граница захвата прогона; последний рейтинг клуба даёт clubelo_club.last_rating_date из снимков
+clubelo_history_manifest	matches	INTEGER	excluded				счётчик строк прогона; число матчей ленты восстанавливается из clubelo_club_match после ограждения
+clubelo_history_manifest	fetched_at	TIMESTAMP(6)	excluded				время прогона: упорядочивание ограждающих батчей манифеста, в Silver не проецируется
+clubelo_history_manifest	captured_rating_date	DATE	excluded				дата захвата прогона: упорядочивание батчей манифеста, данные берутся из самих строк точек и матчей
+clubelo_history_manifest	rating_date	DATE	excluded				дата /Ranking, по которой шёл прогон истории; к рейтингам и матчам клуба не относится
+clubelo_history_manifest	club_name	VARCHAR	column	clubelo_club	manifest_club_name		имя с последней status='done' строки манифеста по slug
+clubelo_history_manifest	elo	INTEGER	excluded				заголовок страницы клуба на момент прогона; текущий Elo даёт clubelo_club_rating_daily.elo
+clubelo_history_manifest	elo_best	INTEGER	excluded				заголовок страницы клуба на момент прогона; исторический максимум — аналитика Gold, не Silver
+clubelo_history_manifest	elo_best_reached_on	DATE	excluded				заголовок страницы клуба на момент прогона; аналитика Gold, не Silver
+clubelo_history_manifest	golo	DOUBLE	excluded				заголовок страницы клуба на момент прогона; дублируется точками clubelo_club_elo_history.golo
+clubelo_history_manifest	model_version	VARCHAR	excluded				метка модели прогона манифеста; R-17 сохраняет model_version самих строк данных, а не манифеста
+clubelo_history_manifest	_source	VARCHAR	excluded				провенанс манифеста; lineage-колонки Silver берутся из таблиц данных, а не из манифеста
+clubelo_history_manifest	_ingested_at	TIMESTAMP(6)	excluded				время загрузки манифеста: упорядочивание батчей при ограждении, в Silver не проецируется
+clubelo_history_manifest	_batch_id	VARCHAR	excluded				ключ ограждения (slug, _batch_id) точек и матчей истории, отдельной колонкой не проецируется
