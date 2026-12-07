@@ -1532,14 +1532,17 @@ if [ "$delivered" = 0 ]; then
       fi
     else
       log "дерево не переключалось (HEAD=$head_after) — откат не требуется"
-      if [ "$IS_PROD" = 1 ] && [ -e "$STATE/fotmob-delivery-pauses" ] \
-         && confirm_rollback >/dev/null && barrier_ignore_md5 >/dev/null; then
-        barrier_release || barrier_failed
-        rm -f "$ATTEMPTED"
-        log "барьер доставки снят без изменения дерева — суточная защёлка сброшена для повтора в окно"
-        if ! said_today "$STATE/fotmob-barrier-retry-$(date -u +%F)"; then
-          tg_durable "⏳ FotMob B6: барьер доставки не дождался паузы (rc=$rc). Дерево не тронуто, паузы сняты, повторю в это же окно. Лог: $LOG"
-          mark_said "$STATE/fotmob-barrier-retry-$(date -u +%F)"
+      if [ "$IS_PROD" = 1 ] && { [ -e "$STATE/fotmob-delivery-pauses" ] || [ -L "$STATE/fotmob-delivery-pauses" ]; }; then
+        if confirm_rollback >/dev/null && barrier_ignore_md5 >/dev/null; then
+          barrier_release || barrier_failed
+          rm -f "$ATTEMPTED"
+          log "барьер доставки снят без изменения дерева — суточная защёлка сброшена для повтора в окно"
+          if ! said_today "$STATE/fotmob-barrier-retry-$(date -u +%F)"; then
+            tg_durable "⏳ FotMob B6: барьер доставки не дождался паузы (rc=$rc). Дерево не тронуто, паузы сняты, повторю в это же окно. Лог: $LOG"
+            mark_said "$STATE/fotmob-barrier-retry-$(date -u +%F)"
+          fi
+        else
+          barrier_failed
         fi
       else
         tg_durable "⚠️ FotMob B6 не доставлен (rc=$rc, предполётная проверка). Дерево не тронуто, следующая попытка — завтра в окно. Разбор: $LOG"

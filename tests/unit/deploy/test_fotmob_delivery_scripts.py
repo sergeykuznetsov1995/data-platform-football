@@ -2030,3 +2030,38 @@ def test_untouched_barrier_refusal_releases_pauses_and_resets_daily_latch(tmp_pa
     sent = w["sent"].read_text(encoding="utf-8")
     assert sent.count("барьер доставки не дождался паузы") == 1
     assert sent.count("начинаю доставку B6") == 1
+
+
+@pytest.mark.unit
+def test_untouched_barrier_failure_escalates_when_rollback_cannot_be_confirmed(tmp_path: Path) -> None:
+    """Если барьер уже записал журнал пауз, но дерево/метабаза не проходят confirm_rollback,
+    автомат обязан вызвать barrier_failed (SOS + OFF + сохранить INFLIGHT и журнал),
+    а не молча списать сбой на предполётную проверку."""
+    w = _phase2_world(tmp_path, "")
+    _git(w["repo"], "checkout", "-q", "--detach", w["one"])
+    (w["state"] / "fotmob-b6-accepted").unlink()
+    w["log"].write_text("")
+    validation = Path(w["values"]["FOTMOB_VALIDATION_ROOT"])
+    _git(tmp_path, "clone", "-q", str(w["repo"]), str(validation))
+    _git(validation, "checkout", "-q", "--detach", w["two"])
+    _date_stub(w["stubs"], "2000")
+    docker = w["stubs"] / "docker"
+    docker.write_text(docker.read_text().replace('case "$*" in\n', 'case "$*" in\n'
+        '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
+        '  *"last_parsed_time >"*) echo 7 ;;\n', 1))
+    w["values"]["FOTMOB_REPOSITORY_MD5"] = w["values"]["FOTMOB_NEW_CODE_MD5"]
+    _write_env(w["env_file"], **w["values"])
+    (w["state"] / "fotmob-campaign.hold").touch()
+    _trace_barrier(w, tmp_path, failure="timeout")
+    # Делаем .airflowignore отвязанным (internal-ignore), чтобы barrier_ignore_md5 вернул ошибку.
+    docker.write_text(docker.read_text().replace(
+        str(tmp_path / "external.airflowignore"), str(w["repo"] / "dags/.airflowignore")
+    ))
+    proc = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"], extra_env={"BARRIER_WAIT": "0"})
+    assert proc.returncode == 1
+    assert (w["state"] / "fotmob-delivery-pauses").is_file(), "журнал пауз должен сохраниться"
+    assert (w["state"] / "fotmob-b6-inflight").is_file(), "INFLIGHT должен сохраниться"
+    assert (w["state"] / "fotmob-auto-deliver.off").is_file(), "автомат должен заглушиться"
+    sent = w["sent"].read_text(encoding="utf-8")
+    assert "барьер доставки не подтверждён" in sent
+    assert "предполётная проверка" not in sent
