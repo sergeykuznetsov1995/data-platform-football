@@ -1813,3 +1813,111 @@ def test_postponed_matches_become_stale_after_three_days() -> None:
         184196,
         184203,
     )
+
+
+@pytest.mark.unit
+def test_exact_raw_ucl_2016_460263_status_final_agt_and_linescore_sentinel() -> None:
+    """#2281: exact raw uefa.champions/2016 event 460263 (STATUS_FINAL_AGT + '-1' linescore)."""
+    from scrapers.espn.core_lists import parse_season
+    from scrapers.espn.parser_contracts import STATUS_MAP_VERSION
+    from scrapers.espn.schedule_parser import schedule_row_from_header
+
+    season_raw = json.loads(_probe_bytes("season_uefa.champions_2016.json"))
+    core, _ = parse_season(season_raw)
+    competition, edition = _scope(
+        espn_id=775, slug="uefa.champions", year=core.year,
+        start=core.start, end=core.end,
+    )
+    raw = _probe_bytes("summary_ucl_2016_460263.json")
+
+    schedule = schedule_row_from_header(raw, competition=competition, edition=edition)
+    assert schedule.event_id == 460263
+    assert schedule.status == "STATUS_FINAL_AGT"
+    assert schedule.status_map_version == STATUS_MAP_VERSION == "espn-status-v4"
+    assert schedule.parse_state is ScheduleParseState.PARSED
+    assert schedule.terminal is True
+    assert schedule.played_final is True
+    assert schedule.terminal_nonplayed is False
+    assert (schedule.home_score, schedule.away_score) == (1, 1)
+
+    parsed = parse_summary(raw, competition=competition, edition=edition, event=schedule)
+    assert parsed.disposition is SummaryDisposition.CAPTURED
+    assert parsed.reason is None
+    assert parsed.anomalies == ()
+    assert len(parsed.lineup) == 36
+    assert len(parsed.events) == 28
+    assert len(parsed.matchsheet) == 2
+    by_side = {row.home_away: row for row in parsed.matchsheet}
+    assert (by_side["home"].score_h1, by_side["home"].score_h2, by_side["home"].score_et) == (
+        1, None, 0
+    )
+    assert (by_side["away"].score_h1, by_side["away"].score_h2, by_side["away"].score_et) == (
+        0, 0, 0
+    )
+
+    # Neighboring unknown/ambiguous status remains quarantined, never blindly terminal.
+    unknown_doc = json.loads(raw)
+    unknown_doc["header"]["competitions"][0]["status"]["type"]["name"] = "STATUS_FINAL_UNKNOWN"
+    quarantined = schedule_row_from_header(
+        _raw(unknown_doc), competition=competition, edition=edition
+    )
+    assert quarantined.parse_state is ScheduleParseState.QUARANTINED
+    assert quarantined.terminal is False
+    assert quarantined.played_final is False
+
+    # Neighboring non-sentinel negative linescore (e.g. '-2') still fails closed.
+    bad_ls = json.loads(raw)
+    bad_ls["header"]["competitions"][0]["competitors"][0]["linescores"][1] = {
+        "displayValue": "-2"
+    }
+    malformed = parse_summary(
+        _raw(bad_ls), competition=competition, edition=edition, event=schedule
+    )
+    assert malformed.disposition is SummaryDisposition.SOURCE_MALFORMED
+    assert "linescores[1]" in (malformed.reason or "")
+
+
+@pytest.mark.unit
+def test_exact_raw_fra1_2018_540462_playoff_final_inside_widened_season() -> None:
+    """#2333: exact raw fra.1/2018 event 540462 (2019-06-02) inside type 4 playoff window."""
+    from scrapers.espn.core_lists import parse_season
+    from scrapers.espn.schedule_parser import schedule_row_from_header
+
+    season_raw = json.loads(_probe_bytes("season_fra1_2018.json"))
+    # Strip season.type so widening must come from season.types (type 4: through 2019-06-30).
+    season_without_current_type = {k: v for k, v in season_raw.items() if k != "type"}
+    core, types = parse_season(season_without_current_type)
+    assert (core.start, core.end) == (date(2018, 6, 1), date(2019, 6, 30))
+    assert any(item.id == 4 and item.end_date == date(2019, 6, 30) for item in types)
+
+    competition, edition = _scope(
+        espn_id=710, slug="fra.1", year=core.year,
+        start=core.start, end=core.end,
+    )
+    raw = _probe_bytes("summary_fra1_2018_540462.json")
+
+    schedule = schedule_row_from_header(raw, competition=competition, edition=edition)
+    assert schedule.event_id == 540462
+    assert schedule.status == "STATUS_FULL_TIME"
+    assert schedule.parse_state is ScheduleParseState.PARSED
+    assert schedule.played_final is True
+    assert (schedule.home_score, schedule.away_score) == (3, 1)
+
+    parsed = parse_summary(raw, competition=competition, edition=edition, event=schedule)
+    assert parsed.disposition is SummaryDisposition.CAPTURED
+    assert parsed.reason is None
+    assert parsed.anomalies == ()
+    assert len(parsed.lineup) == 36
+    assert len(parsed.events) == 106
+    assert len(parsed.matchsheet) == 2
+
+    # Neighboring invalid cases still fail closed: date outside widened window or wrong year.
+    after_window = json.loads(raw)
+    after_window["header"]["competitions"][0]["date"] = "2019-07-05T19:00Z"
+    with pytest.raises(EspnParseError, match="is outside 710:2018"):
+        schedule_row_from_header(_raw(after_window), competition=competition, edition=edition)
+
+    wrong_year = json.loads(raw)
+    wrong_year["header"]["season"]["year"] = 2017
+    with pytest.raises(EspnParseError, match="is outside 710:2018"):
+        schedule_row_from_header(_raw(wrong_year), competition=competition, edition=edition)

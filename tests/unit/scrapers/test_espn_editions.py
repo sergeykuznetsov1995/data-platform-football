@@ -317,3 +317,22 @@ def test_plan_editions_widens_cached_dates_monotonically() -> None:
         narrower, [widened], {}, competition_slug="nor.1.promotion.relegation"
     ).keep[0]
     assert (kept.start, kept.end) == (date(2026, 11, 20), date(2026, 12, 31))
+
+
+@pytest.mark.unit
+def test_fill_edition_widens_bounds_from_stage_types() -> None:
+    """#2333: fill_edition widens EditionState dates to cover stage types."""
+    state = EditionState(
+        "fra.1",
+        2018,
+        "2018-19 French Ligue 1",
+        date(2018, 6, 1),
+        date(2019, 5, 30),
+    )
+    types = (
+        SeasonType(1, "Regular Season", date(2018, 7, 1), date(2019, 5, 30)),
+        SeasonType(4, "Promotion Playoff Finals", date(2019, 5, 27), date(2019, 6, 30)),
+    )
+    filled = fill_edition(state, types, {1: [100], 4: [540462]})
+    assert (filled.start, filled.end) == (date(2018, 6, 1), date(2019, 6, 30))
+    assert filled.event_ids == frozenset({100, 540462})

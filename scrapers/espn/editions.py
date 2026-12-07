@@ -172,7 +172,21 @@ def fill_edition(
     ids: set[int] = set()
     for item in types:
         ids.update(events_by_type[item.id])
-    return replace(state, types=tuple(types), event_ids=frozenset(ids))
+    start = min(
+        (item.start_date for item in types if item.start_date is not None),
+        default=state.start,
+    )
+    end = max(
+        (item.end_date for item in types if item.end_date is not None),
+        default=state.end,
+    )
+    return replace(
+        state,
+        start=min(state.start, start),
+        end=max(state.end, end),
+        types=tuple(types),
+        event_ids=frozenset(ids),
+    )
 
 
 def _priority(indexed: tuple[int, EditionState]) -> tuple[bool, int]:

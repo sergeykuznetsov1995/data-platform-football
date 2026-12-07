@@ -161,11 +161,24 @@ def _count(value: Any, field: str) -> int | None:
     return optional_nonnegative_int(value, field)
 
 
+def _linescore_period(value: Any, field: str) -> int | None:
+    """One period score from competitor.linescores; ESPN uses -1 when unrecorded (#2281)."""
+
+    raw = value.get("value", value.get("displayValue")) if isinstance(value, Mapping) else value
+    if (
+        (type(raw) is int and raw == -1)
+        or (isinstance(raw, float) and raw == -1.0)
+        or (isinstance(raw, str) and raw.strip() == "-1")
+    ):
+        return None
+    return _count(value, field)
+
+
 def _linescores(competitor: Mapping[str, Any], field: str) -> tuple[int | None, ...]:
     if competitor.get("linescores") is None:
         return None, None, None
     periods = [
-        _count(item, f"{field}.linescores[{index}]")
+        _linescore_period(item, f"{field}.linescores[{index}]")
         for index, item in enumerate(
             required_list(competitor["linescores"], f"{field}.linescores")
         )

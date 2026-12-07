@@ -323,3 +323,44 @@ def test_legacy_parts_keep_wrong_label_via_schedule_scope(legacy, part, link):
     rows = legacy.run(render_legacy_parts_sql((("eng.1", 2016), ("eng.1", 2017))))
     assert (part, "eng.1", "1516", 2, 0) in rows
     assert all(row[2] != '1415' for row in rows)
+
+
+def test_core_evidence_rejects_saved_pages_with_page_index_two_two():
+    """#2341: proof of season completeness must reject [2, 2] saved pages."""
+    from tests.unit.scrapers.test_espn_history import PROBES
+
+    season = json.loads((PROBES / "season_eng1_2015.json").read_bytes())
+    page1_valid = {
+        "count": 2,
+        "pageIndex": 1,
+        "pageSize": 1,
+        "pageCount": 2,
+        "items": [
+            {
+                "$ref": "http://sports.core.api.espn.com/v2/sports/soccer/leagues/eng.1/events/422285"
+            }
+        ],
+    }
+    page2 = {
+        "count": 2,
+        "pageIndex": 2,
+        "pageSize": 1,
+        "pageCount": 2,
+        "items": [
+            {
+                "$ref": "http://sports.core.api.espn.com/v2/sports/soccer/leagues/eng.1/events/422286"
+            }
+        ],
+    }
+    page1_spoofed = {**page1_valid, "pageIndex": 2}
+    with pytest.raises(EspnParseError, match="page 1 reports pageIndex=2"):
+        core_evidence(
+            season,
+            {1: [json.dumps(page1_spoofed).encode(), json.dumps(page2).encode()]},
+        )
+
+    evidence = core_evidence(
+        season,
+        {1: [json.dumps(page1_valid).encode(), json.dumps(page2).encode()]},
+    )
+    assert evidence.types == ((1, (422285, 422286)),)

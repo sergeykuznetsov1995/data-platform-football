@@ -250,3 +250,66 @@ def test_core_season_widens_bounds_to_cover_current_stage() -> None:
     assert season.year == 2026
     assert season.start == date(2026, 10, 18)
     assert season.end == date(2027, 6, 4)
+
+
+@pytest.mark.unit
+def test_collect_refs_rejects_non_first_page_index_even_with_distinct_ids() -> None:
+    """#2341: [2, 2] with distinct IDs and matching count must not pass."""
+    page1_bad = _raw(
+        {
+            "count": 2,
+            "pageIndex": 2,
+            "pageSize": 1,
+            "pageCount": 2,
+            "items": [
+                {
+                    "$ref": "http://sports.core.api.espn.com/v2/sports/soccer/leagues/eng.1/events/101"
+                }
+            ],
+        }
+    )
+    page2 = _raw(
+        {
+            "count": 2,
+            "pageIndex": 2,
+            "pageSize": 1,
+            "pageCount": 2,
+            "items": [
+                {
+                    "$ref": "http://sports.core.api.espn.com/v2/sports/soccer/leagues/eng.1/events/102"
+                }
+            ],
+        }
+    )
+    with pytest.raises(EspnParseError, match="page 1 reports pageIndex=2"):
+        collect_refs(lambda number: page1_bad if number == 1 else page2)
+
+    # Valid [1, 2], single-page [1], and empty pageCount=0 remain accepted.
+    page1_ok = _raw({**json.loads(page1_bad), "pageIndex": 1})
+    assert len(collect_refs(lambda number: page1_ok if number == 1 else page2)) == 2
+    single_ok = _raw({**json.loads(page1_ok), "count": 1, "pageCount": 1})
+    assert len(collect_refs(lambda number: single_ok)) == 1
+    empty_ok = _raw({"count": 0, "pageIndex": 0, "pageSize": 100, "pageCount": 0, "items": []})
+    assert collect_refs(lambda number: empty_ok) == ()
+
+
+@pytest.mark.unit
+def test_parse_season_widens_bounds_from_all_types_on_exact_fra1_2018() -> None:
+    """#2333: fra.1/2018 nominal end is 2019-05-30 while type 4 runs through 2019-06-30."""
+    raw = _json("season_fra1_2018.json")
+    season, types = parse_season(raw)
+    assert season.year == 2018
+    assert season.start == date(2018, 6, 1)
+    assert season.end == date(2019, 6, 30)
+    assert [item.id for item in types] == [1, 2, 3, 4]
+
+    # Even if season.type points to Regular Season (ending 2019-05-30) or is absent,
+    # parse_season must still widen bounds across every embedded SeasonType.
+    regular = next(item for item in raw["types"]["items"] if item["id"] == "1")
+    with_regular = {**raw, "type": regular}
+    season_regular, _ = parse_season(with_regular)
+    assert (season_regular.start, season_regular.end) == (date(2018, 6, 1), date(2019, 6, 30))
+
+    without_current_type = {k: v for k, v in raw.items() if k != "type"}
+    season_no_type, _ = parse_season(without_current_type)
+    assert (season_no_type.start, season_no_type.end) == (date(2018, 6, 1), date(2019, 6, 30))
