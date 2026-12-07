@@ -39,6 +39,21 @@ def test_caddyfile_serves_landing_as_static_site():
     assert "reverse_proxy" not in body, "лендинг — статика, не прокси"
 
 
+def test_caddyfile_protects_status_with_basic_auth_and_no_store():
+    text = CADDYFILE.read_text(encoding="utf-8")
+    block = re.search(r"https://football\.\{\$PLATFORM_DOMAIN\} \{(.*?)\n\}", text, re.S)
+    assert block, "нет блока football.{$PLATFORM_DOMAIN}"
+    body = block.group(1)
+    assert "redir @status_bare /status/ 308" in body
+    status_handle = re.search(r"handle_path /status/\* \{(.*?)\n\t\}", body, re.S)
+    assert status_handle, "нет защищённого блока handle_path /status/*"
+    sbody = status_handle.group(1)
+    assert "basic_auth" in sbody and "import /config/status_basic_auth.caddy" in sbody
+    assert "root * /data/status" in sbody
+    assert 'Cache-Control "no-store, no-cache, must-revalidate"' in sbody
+    assert 'X-Robots-Tag "noindex, nofollow"' in sbody
+
+
 def test_compose_mounts_landing_into_caddy_read_only():
     volumes = _service("caddy")["volumes"]
     assert "./configs/caddy/landing:/srv/landing:ro" in volumes
