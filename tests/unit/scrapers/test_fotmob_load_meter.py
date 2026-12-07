@@ -1406,3 +1406,58 @@ def test_raw_compression_and_gzip_readback_and_rotation(tmp_path):
     meter._rotate(tmp_path, meter.utc_datetime("2026-11-05T00:05:00Z"))
     assert not ancient_gz.exists()
     assert gz_file.is_file()
+
+
+def test_raw_paths_prefers_gz_and_compression_skips_expired_and_nonfatal_oserror(tmp_path, monkeypatch):
+    """During handoff .jsonl.gz is preferred; expired files (>=35d) are left to _rotate;
+    compression OSError in CLI aggregate does not fail the aggregate step."""
+    import gzip
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    plain = raw_dir / "20261101-000100-both.jsonl"
+    gz = raw_dir / "20261101-000100-both.jsonl.gz"
+    expired = raw_dir / "20260901-000100-expired.jsonl"
+    records = list(build_day({"queries": {0: [(INSERT, "src_fotmob")]}}))
+    payload = "".join(json.dumps(r) + "\n" for r in records)
+    plain.write_text(payload, encoding="utf-8")
+    with gzip.open(gz, "wt", encoding="utf-8") as dst:
+        dst.write(payload)
+    expired.write_text("{}\n", encoding="utf-8")
+
+    # Prefer durable .jsonl.gz when both coexist.
+    assert meter._raw_paths_for_day(raw_dir, DAY) == [gz]
+
+    # Expired raw file (>=35d old) is NOT compressed by _compress_old_raw (avoids race with _rotate).
+    compressed = meter._compress_old_raw(tmp_path, meter.utc_datetime("2026-11-05T00:05:00Z"))
+    assert compressed == 0
+    assert expired.is_file() and not (raw_dir / "20260901-000100-expired.jsonl.gz").exists()
+
+    # Best-effort compression failure in CLI aggregate must not abort day publication.
+    monkeypatch.setattr(meter, "_compress_old_raw", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ENOSPC")))
+    assert meter.main(["aggregate", "--root", str(tmp_path), "--day", DAY, "--offline"]) == 0
+    assert (tmp_path / "day" / f"{DAY}.json").is_file()
+
+
+def test_streaming_repeat_with_missing_or_null_query_matches_aggregate_day(tmp_path):
+    """Repeat snapshots with missing or null query without physical/principal conflict match aggregate_day."""
+    raw_dir = tmp_path / "raw"
+    bad_repeat_null = snapshot("q_null", INSERT, "2026-11-01T00:05:10Z", poll_id="p2")
+    bad_repeat_null["query"] = None
+    bad_repeat_missing = snapshot("q_missing", INSERT, "2026-11-01T00:06:10Z", poll_id="p2")
+    del bad_repeat_missing["query"]
+    records = [
+        *build_day(),
+        snapshot("q_null", INSERT, "2026-11-01T00:05:10Z", poll_id="p1"),
+        bad_repeat_null,
+        snapshot("q_missing", INSERT, "2026-11-01T00:06:10Z", poll_id="p1"),
+        bad_repeat_missing,
+    ]
+    write_raw(raw_dir, records)
+    paths = meter._raw_paths_for_day(raw_dir, DAY)
+    exp_rows, exp_rep = meter.aggregate_day(meter.read_raw(paths), DAY, snapshot_counts={MATCHES: 2})
+    summary = meter._summarize_raw_paths(paths, DAY)
+    act_rows, act_rep = meter._finalize_day_summary(summary, snapshot_counts={MATCHES: 2})
+    assert act_rows == exp_rows
+    assert act_rep == exp_rep
+    assert act_rep["conflicting_query_ids"] == ["q_missing", "q_null"]

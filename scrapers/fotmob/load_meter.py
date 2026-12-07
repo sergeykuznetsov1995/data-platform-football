@@ -491,13 +491,28 @@ def _raw_paths_for_day(raw_dir: Path, day: str) -> list[Path]:
     start, end = day_bounds(day)
     prefixes = {start.strftime("%Y%m%d"), end.strftime("%Y%m%d")}
     by_stem: dict[str, Path] = {}
-    for pattern in ("*.jsonl", "*.jsonl.gz"):
+    for pattern in ("*.jsonl.gz", "*.jsonl"):
         for path in sorted(raw_dir.glob(pattern), key=lambda p: (p.name, str(p))):
             if re.match(r"\d{8}-", path.name) and path.name[:8] not in prefixes:
                 continue
             stem = path.name[:-3] if path.name.endswith(".gz") else path.name
             by_stem.setdefault(stem, path)
     return sorted(by_stem.values(), key=lambda p: (p.name, str(p)))
+
+
+def _iter_heartbeats(paths: Iterable[Path]) -> Iterator[dict[str, Any]]:
+    """Fast Pass-1 reader: skips json.loads on non-heartbeat lines."""
+    for path in sorted(paths, key=lambda p: (p.name, str(p))):
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as source:
+            for line in source:
+                if '"heartbeat"' not in line or not line.strip():
+                    continue
+                record = json.loads(line)
+                if not isinstance(record, dict):
+                    raise ValueError("raw JSONL must contain objects")
+                if record.get("grain") == "heartbeat":
+                    yield record
 
 
 def _query_time(record: Mapping[str, Any]) -> datetime:
@@ -736,6 +751,7 @@ class _StreamQueryState:
         "other_parsed_diff",
         "other_has_fotmob",
         "other_write_mismatch",
+        "other_invalid_query",
     )
 
     def __init__(self, record: Mapping[str, Any], instant: datetime, tables: set[str]) -> None:
@@ -772,15 +788,21 @@ class _StreamQueryState:
         self.other_parsed_diff = False
         self.other_has_fotmob = False
         self.other_write_mismatch = False
+        self.other_invalid_query: str | None = None
 
     def add_repeat(self, record: Mapping[str, Any], tables: set[str]) -> bool:
-        sql = record["query"]
+        has_query = "query" in record
+        sql = record.get("query")
         rec_sha = hashlib.sha256(sql.encode("utf-8")).hexdigest() if isinstance(sql, str) else None
         conflict = _core_key(record, rec_sha) != self.core_key
         _extract_physical(record, self.physical, self.outputs)
         if record.get("user") != self.user:
             self.principal_conflict = True
-        if rec_sha != self.sql_sha256:
+        if not has_query or not isinstance(sql, str):
+            self.all_same_sql = False
+            if self.other_invalid_query is None:
+                self.other_invalid_query = "missing" if not has_query else "non_str"
+        elif rec_sha != self.sql_sha256:
             self.all_same_sql = False
             other = parse_sql(sql, tables)
             if other.operations or other.unparsed_fotmob:
@@ -801,6 +823,10 @@ class _StreamQueryState:
             self.principal_conflict and bool(operations or self.physical)
         )
         write = parsed.stmt_type in WRITE_TYPES
+        if (self.physical or self.principal_conflict) and self.other_invalid_query is not None:
+            if self.other_invalid_query == "missing":
+                raise KeyError("query")
+            raise TypeError("repeat query must be a string")
         if self.principal_conflict and self.other_has_fotmob:
             uncertain = True
         if self.physical and self.other_parsed_diff:
@@ -975,10 +1001,7 @@ def _finalize_day_summary(
 def _summarize_raw_paths(paths: Sequence[Path], day: str) -> _DaySummary:
     """Stream raw JSONL(.gz) files in two passes so full SQL strings never stay in RAM."""
     start, end = day_bounds(day)
-    heartbeats: list[dict[str, Any]] = []
-    for record in iter_raw(paths):
-        if record.get("grain") == "heartbeat":
-            heartbeats.append(record)
+    heartbeats: list[dict[str, Any]] = list(_iter_heartbeats(paths))
     reasons, relevant = _coverage(heartbeats, start, end)
     tables = set(discovered_tables(name for beat in relevant for name in beat.get("discovered_tables", [])))
     seen: dict[str, _StreamQueryState] = {}
@@ -1497,13 +1520,17 @@ def _compress_old_raw(root: Path, now: datetime) -> int:
     if not raw_dir.exists():
         return 0
     cutoff = (now - timedelta(days=COMPRESS_AFTER_DAYS)).date()
+    rotate_cutoff = (now - timedelta(days=35)).date()
     floor = cutoff.strftime("%Y%m%d")
     compressed = 0
     with os.scandir(raw_dir) as entries:
         for entry in entries:
             if not entry.name.endswith(".jsonl") or entry.name[:8] >= floor:
                 continue
-            if entry.is_symlink() or not entry.is_file():
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+            except FileNotFoundError:
                 continue
             raw_match = re.fullmatch(r"(\d{8})-\d{6}-[A-Za-z0-9_]+\.jsonl", entry.name)
             if not raw_match:
@@ -1512,22 +1539,29 @@ def _compress_old_raw(root: Path, now: datetime) -> int:
                 file_day = datetime.strptime(raw_match[1], "%Y%m%d").date()
             except ValueError:
                 continue
-            if file_day >= cutoff:
+            if file_day >= cutoff or file_day < rotate_cutoff:
                 continue
             src_path = Path(entry.path)
             gz_path = Path(entry.path + ".gz")
             if gz_path.exists():
                 continue
             fd, tmp = tempfile.mkstemp(prefix=".gz-", dir=raw_dir)
-            os.close(fd)
             tmp_path = Path(tmp)
             try:
-                os.chmod(tmp_path, 0o600)
-                with src_path.open("rb") as src, gzip.open(tmp_path, "wb", compresslevel=6) as dst:
-                    while chunk := src.read(1 << 20):
-                        dst.write(chunk)
+                try:
+                    src = src_path.open("rb")
+                except FileNotFoundError:
+                    os.close(fd)
+                    tmp_path.unlink(missing_ok=True)
+                    continue
+                with src, os.fdopen(fd, "wb") as raw_dst:
+                    with gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_dst) as dst:
+                        while chunk := src.read(1 << 20):
+                            dst.write(chunk)
+                    raw_dst.flush()
+                    os.fsync(raw_dst.fileno())
                 os.replace(tmp_path, gz_path)
-                src_path.unlink()
+                src_path.unlink(missing_ok=True)
                 compressed += 1
             except Exception:
                 tmp_path.unlink(missing_ok=True)
@@ -1557,7 +1591,10 @@ def _rotate(root: Path, now: datetime) -> None:
                 if entry.name[:len(floor)] > floor:
                     continue
                 path = Path(entry.path)
-                if entry.is_symlink() or not entry.is_file():
+                try:
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                except FileNotFoundError:
                     continue
                 raw_match = re.fullmatch(r"(\d{8})-\d{6}-[A-Za-z0-9_]+\.jsonl(?:\.gz)?", path.name) if folder == "raw" else None
                 daily_match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.jsonl?", path.name) if folder != "raw" else None
@@ -1571,7 +1608,7 @@ def _rotate(root: Path, now: datetime) -> None:
                 except ValueError:
                     continue
                 if file_day < cutoff:
-                    path.unlink()
+                    path.unlink(missing_ok=True)
     _rotated_at[str(root)] = stamp
 
 
@@ -1812,7 +1849,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             _atomic_write(args.root / "minute" / f"{args.day}.jsonl", "".join(json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n" for row in minute_rows))
             _atomic_write(day_path, json_text(report))
             if args.raw_dir is None:
-                _compress_old_raw(args.root, utc_datetime(args.generated_at) if args.generated_at else end)
+                try:
+                    _compress_old_raw(args.root, utc_datetime(args.generated_at) if args.generated_at else end)
+                except OSError as exc:
+                    print(f"fotmob_load_meter: compress skipped ({type(exc).__name__})", file=sys.stderr)
             print(json_text(report), end="")
             # A measured failure is a successfully produced artifact. This lets
             # cron's aggregate && verdict && line also publish NOT_PASS days.
