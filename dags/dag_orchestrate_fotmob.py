@@ -37,6 +37,7 @@ UTC = timezone.utc
 LOGGER = logging.getLogger(__name__)
 ISOLATED_STACK_ENV = "FOTMOB_ISOLATED_STACK"
 SCHEDULER_STATE_VARIABLE = "fotmob.scheduler.state.v1"
+DELIVERY_BARRIER_VARIABLE = "fotmob.delivery_barrier.v1"
 INGEST_DAG_ID = "dag_ingest_fotmob"
 OWNER_DAG_ID = "dag_orchestrate_fotmob"
 AUTOMATIC_ADMITTED_DAGS = frozenset(
@@ -130,6 +131,17 @@ def _load_state() -> FotMobSchedulerState:
 
 def _store_state(state: FotMobSchedulerState) -> None:
     Variable.set(SCHEDULER_STATE_VARIABLE, state.to_dict(), serialize_json=True)
+
+
+def _delivery_barrier_active(context: Mapping[str, Any] | None = None) -> bool:
+    """Return True while the delivery barrier forbids starting new child waves."""
+
+    if isinstance(context, Mapping) and "delivery_barrier_active" in context:
+        return bool(context.get("delivery_barrier_active"))
+    raw = Variable.get(DELIVERY_BARRIER_VARIABLE, default_var="")
+    if raw is None:
+        return False
+    return str(raw).strip().casefold() not in {"", "0", "false", "no", "off"}
 
 
 def _ingest_child_active() -> bool:
@@ -350,6 +362,9 @@ def _attest_owner_runtime(**context: Any) -> dict[str, Any]:
 def select_fotmob_lane(**context: Any) -> dict[str, Any] | bool:
     """Short-circuit an idle tick, otherwise publish one immutable decision."""
 
+    if _delivery_barrier_active(context):
+        LOGGER.info("FotMob delivery barrier is active; skipping lane selection")
+        return False
     refresh_done_today, last_failure_ended_at = _context_child_observations(context)
     transfer_status = _context_transfer_status(context, use_report=True)
     now = _context_utc_now(context)
@@ -395,6 +410,9 @@ def _selected_launch(
 
 
 def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
+    if _delivery_barrier_active(context):
+        LOGGER.info("FotMob delivery barrier is active; rejecting child launch")
+        return False
     raw, selected_state, selected_lane = _selected_launch(context)
     current = _load_state()
     if current != selected_state:
@@ -438,6 +456,9 @@ def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
     ):
         return False
     if deadline is not None and now >= deadline:
+        return False
+    if _delivery_barrier_active(context):
+        LOGGER.info("FotMob delivery barrier became active; rejecting child launch")
         return False
     return True
 
@@ -753,6 +774,7 @@ if os.environ.get(ISOLATED_STACK_ENV) == "1":
 
 
 __all__ = [
+    "DELIVERY_BARRIER_VARIABLE",
     "FotMobLane",
     "FotMobSchedulerState",
     "SCHEDULER_STATE_VARIABLE",

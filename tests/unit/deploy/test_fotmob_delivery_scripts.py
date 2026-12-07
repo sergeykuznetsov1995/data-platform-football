@@ -1647,6 +1647,7 @@ def test_checkout_barrier_rolls_back_when_c1_appears_after_apply(tmp_path: Path,
         ])
         db.execute("CREATE TABLE dag_run (dag_id TEXT, state TEXT)")
         db.execute("CREATE TABLE task_instance (dag_id TEXT, state TEXT)")
+        db.execute("CREATE TABLE variable (key TEXT PRIMARY KEY, val TEXT, is_encrypted BOOLEAN)")
         if live_parent:
             db.execute("INSERT INTO dag_run VALUES ('dag_orchestrate_fotmob', 'running')")
             db.executemany("INSERT INTO task_instance VALUES ('dag_orchestrate_fotmob', ?)",
@@ -1703,7 +1704,11 @@ else:
     assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
     with sqlite3.connect(db_path) as db:
         paused = dict(db.execute("SELECT dag_id, is_paused FROM dag"))
+        barrier_vars = db.execute(
+            "SELECT key, val, is_encrypted FROM variable WHERE key='fotmob.delivery_barrier.v1'"
+        ).fetchall()
     assert {dag for dag, value in paused.items() if value} == {"dag_backfill_fotmob", "dag_refresh_fotmob_c1"}
+    assert barrier_vars == []
     assert not (w["state"] / "fotmob-delivery-pauses").exists()
 
 
@@ -1918,3 +1923,110 @@ def test_phase2_rolls_back_the_fourth_consecutive_infrastructure_wave(tmp_path: 
     assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
     verdict = w["state"] / f"fotmob-wave-verdict-{w['two_short']}-{WAVE_TC}"
     assert "fotmob_orchestrated__infra3 rollback" in verdict.read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
+def test_checkout_barrier_sets_and_clears_airflow_variable_in_metadb(tmp_path: Path) -> None:
+    """barrier_acquire выставляет переменную fotmob.delivery_barrier.v1 (is_encrypted=false),
+    чтобы оркестратор не стартовал новую волну во время drain; barrier_release удаляет её."""
+    import sqlite3
+    import sys
+
+    w = _phase2_world(tmp_path, "")
+    _date_stub(w["stubs"], "2000")
+    db_path = tmp_path / "metadata.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE dag (dag_id TEXT PRIMARY KEY, is_paused BOOLEAN)")
+        db.executemany("INSERT INTO dag VALUES (?, ?)", [
+            (dag, dag == "dag_backfill_fotmob") for dag in BARRIER_PRODUCERS
+        ])
+        db.execute("CREATE TABLE dag_run (dag_id TEXT, state TEXT)")
+        db.execute("CREATE TABLE task_instance (dag_id TEXT, state TEXT)")
+        db.execute("CREATE TABLE variable (key TEXT PRIMARY KEY, val TEXT, is_encrypted BOOLEAN)")
+    sql_runner = tmp_path / "metadata.py"
+    sql_runner.write_text('''import sqlite3
+import sys
+
+class BoolAnd:
+    def __init__(self):
+        self.value = True
+    def step(self, value):
+        self.value = self.value and bool(value)
+    def finalize(self):
+        return self.value
+
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.create_aggregate("bool_and", 1, BoolAnd)
+for statement in sys.argv[-1].split(";"):
+    if not statement.strip():
+        continue
+    cursor = db.execute(statement.replace(" FOR UPDATE", ""))
+    if cursor.description:
+        for row in cursor:
+            print("|".join("t" if value == 1 else "f" if value == 0 else str(value)
+                           for value in row) if len(row) == 2 else row[0])
+''')
+    docker = w["stubs"] / "docker"
+    fallback = w["stubs"] / "docker-fallback"
+    shutil.copy(docker, fallback)
+    _stub(w["stubs"], "docker", 'case "$*" in\n'
+          '  *psql*) exec "' + sys.executable + '" "' + str(sql_runner) + '" "' + str(db_path) + '" "${@: -1}" ;;\n'
+          'esac\nexec "' + str(fallback) + '" "$@"\n')
+    script = tmp_path / "acquire.sh"
+    script.write_text(f'. "{DEPLOY / "delivery_barrier.sh"}"\nbarrier_acquire\n')
+    proc = _run(script, env_file=w["env_file"], stubs=w["stubs"],
+                extra_env={**w["values"], "TREE": str(w["repo"]), "BARRIER_WAIT": "2"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    with sqlite3.connect(db_path) as db:
+        rows = db.execute(
+            "SELECT key, val, is_encrypted FROM variable WHERE key='fotmob.delivery_barrier.v1'"
+        ).fetchall()
+    assert rows == [("fotmob.delivery_barrier.v1", "1", 0)]
+
+    release = tmp_path / "release.sh"
+    release.write_text(f'. "{DEPLOY / "delivery_barrier.sh"}"\nbarrier_release\n')
+    proc2 = _run(release, env_file=w["env_file"], stubs=w["stubs"],
+                 extra_env={**w["values"], "TREE": str(w["repo"])})
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    with sqlite3.connect(db_path) as db:
+        rows_after = db.execute(
+            "SELECT key, val, is_encrypted FROM variable WHERE key='fotmob.delivery_barrier.v1'"
+        ).fetchall()
+    assert rows_after == []
+
+
+@pytest.mark.unit
+def test_untouched_barrier_refusal_releases_pauses_and_resets_daily_latch(tmp_path: Path) -> None:
+    """Если барьер не дождался паузы до checkout (дерево не тронуто), автомат сразу
+    снимает паузы и сбрасывает суточную защёлку, чтобы повторить в это же окно."""
+    w = _phase2_world(tmp_path, "")
+    _git(w["repo"], "checkout", "-q", "--detach", w["one"])
+    (w["state"] / "fotmob-b6-accepted").unlink()
+    w["log"].write_text("")
+    validation = Path(w["values"]["FOTMOB_VALIDATION_ROOT"])
+    _git(tmp_path, "clone", "-q", str(w["repo"]), str(validation))
+    _git(validation, "checkout", "-q", "--detach", w["two"])
+    _date_stub(w["stubs"], "2000")
+    docker = w["stubs"] / "docker"
+    docker.write_text(docker.read_text().replace('case "$*" in\n', 'case "$*" in\n'
+        '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
+        '  *"last_parsed_time >"*) echo 7 ;;\n', 1))
+    w["values"]["FOTMOB_REPOSITORY_MD5"] = w["values"]["FOTMOB_NEW_CODE_MD5"]
+    _write_env(w["env_file"], **w["values"])
+    (w["state"] / "fotmob-campaign.hold").touch()
+    events = _trace_barrier(w, tmp_path, failure="timeout")
+    # На каждом тике b6 упирается в барьер (BARRIER_WAIT=0), дерево остаётся на откате.
+    for tick in range(2):
+        proc = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"], extra_env={"BARRIER_WAIT": "0"})
+        assert proc.returncode == 1, proc.stderr + proc.stdout
+        assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
+        assert not (w["state"] / "fotmob-delivery-pauses").exists(), f"tick {tick}: pauses must be released"
+        assert not (w["state"] / "fotmob-b6-inflight").exists(), f"tick {tick}: inflight must be cleared"
+        assert not list(w["state"].glob("fotmob-auto-deliver-attempted-*")), (
+            f"tick {tick}: untouched barrier refusal must not burn daily latch"
+        )
+    assert "checkout" not in events.read_text()
+    assert events.read_text().splitlines().count("release") == 2
+    sent = w["sent"].read_text(encoding="utf-8")
+    assert sent.count("барьер доставки не дождался паузы") == 1
+    assert sent.count("начинаю доставку B6") == 1

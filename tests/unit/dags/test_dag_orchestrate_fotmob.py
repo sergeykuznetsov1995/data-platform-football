@@ -1310,3 +1310,137 @@ def test_transfer_success_preserves_cursor_and_daily_date_across_state_retry(mon
     assert first["daily_date"] == state.to_dict()["daily_date"]
     assert first["next_background_lane"] == state.next_background_lane.value
     assert first["generation"] == state.generation + 1
+
+
+@pytest.mark.parametrize(
+    ("raw_val", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("0", False),
+        ("false", False),
+        ("1", True),
+        ("2026-12-07T09:45:03Z", True),
+    ],
+)
+def test_delivery_barrier_variable_controls_lane_selection_and_launch(
+    monkeypatch, raw_val, expected
+):
+    module = _reload_owner(monkeypatch, isolated=False)
+    state = module.FotMobSchedulerState.initial()
+    monkeypatch.setattr(module, "_load_state", lambda: state)
+    monkeypatch.setattr(
+        module.Variable,
+        "get",
+        lambda key, default_var=None, **kwargs: (
+            raw_val if key == module.DELIVERY_BARRIER_VARIABLE else default_var
+        ),
+    )
+
+    assert module._delivery_barrier_active() is expected
+
+    now = datetime(2026, 8, 8, 9, 45, tzinfo=timezone.utc)
+    decision = module.select_fotmob_lane(
+        now_utc=now,
+        child_running=False,
+        refresh_done_today=False,
+        last_failure_ended_at=None,
+        transfer_status=_transfer_status(complete=True),
+    )
+    if expected:
+        assert decision is False
+    else:
+        assert isinstance(decision, dict) and decision["lane"] == "refresh"
+
+    ti = SimpleNamespace(
+        xcom_pull=lambda **kwargs: {
+            "lane": "refresh",
+            "state": state.to_dict(),
+            "conf": module.build_child_conf(module.FotMobLane.REFRESH, now),
+        }
+    )
+    admitted = module._launch_still_admitted(
+        {
+            "ti": ti,
+            "now_utc": now,
+            "child_running": False,
+            "refresh_done_today": False,
+            "last_failure_ended_at": None,
+            "transfer_status": _transfer_status(complete=True),
+        }
+    )
+    assert admitted is (not expected)
+
+
+def test_trigger_skips_and_releases_publication_when_delivery_barrier_activates(monkeypatch):
+    from airflow.exceptions import AirflowSkipException
+    from airflow.operators.trigger_dagrun import TriggerDagRunOperator
+
+    module = _reload_owner(monkeypatch, isolated=False)
+    state = module.FotMobSchedulerState.initial()
+    now = datetime(2026, 8, 8, 9, 45, tzinfo=timezone.utc)
+    decision = {
+        "lane": "refresh",
+        "selected_date": "2026-08-08",
+        "state": state.to_dict(),
+        "state_generation": state.generation,
+        "conf": module.build_child_conf(module.FotMobLane.REFRESH, now),
+    }
+    publication = {"generation_id": "gen-barrier-1", "binding": {}}
+    pushed = {}
+
+    class _TI:
+        def xcom_pull(self, task_ids=None, key=None):
+            if task_ids == module.DECISION_TASK_ID:
+                return decision
+            if task_ids == module.INITIALIZER_TASK_ID:
+                return publication
+            return pushed.get((task_ids, key))
+
+        def xcom_push(self, key, value):
+            pushed[(module.TRIGGER_TASK_ID, key)] = value
+
+    released = []
+    triggered = []
+    monkeypatch.setattr(module, "_load_state", lambda: state)
+    monkeypatch.setattr(
+        module,
+        "_release_unstarted_publication",
+        lambda ctx: released.append(ctx) or {"status": "released", "released": True},
+    )
+    monkeypatch.setattr(
+        TriggerDagRunOperator,
+        "execute",
+        lambda self, ctx: triggered.append(ctx),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module.Variable,
+        "get",
+        lambda key, default_var=None, **kwargs: (
+            "1" if key == module.DELIVERY_BARRIER_VARIABLE else default_var
+        ),
+    )
+
+    op = module.BoundaryCheckedTriggerDagRunOperator(
+        task_id=module.TRIGGER_TASK_ID,
+        trigger_dag_id=module.INGEST_DAG_ID,
+    )
+    with pytest.raises(AirflowSkipException):
+        op.execute(
+            {
+                "ti": _TI(),
+                "now_utc": now,
+                "child_running": False,
+                "refresh_done_today": False,
+                "last_failure_ended_at": None,
+                "transfer_status": _transfer_status(complete=True),
+            }
+        )
+    assert triggered == []
+    assert len(released) == 1
+    assert pushed[(module.TRIGGER_TASK_ID, module.LAUNCH_REJECTED_XCOM_KEY)] == {
+        "safe_release": True,
+        "state_advanced": False,
+        "verdict": "skipped",
+    }

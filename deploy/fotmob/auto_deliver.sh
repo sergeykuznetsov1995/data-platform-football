@@ -1332,7 +1332,9 @@ if [ "$delivered" = 0 ]; then
   log "ОКНО ОТКРЫТО (раннеров 0, активных ранов 0) — запускаю $DELIVER apply"
   # Единственное сообщение, которое НЕ дожимается очередью: «начинаю» ценно только
   # вовремя, а исход доставки в любом случае придёт отдельным durable-алертом.
-  tg "🚚 FotMob: окно открыто, начинаю доставку B6 (автомат)"
+  if ! said_today "$STATE/fotmob-barrier-retry-$(date -u +%F)"; then
+    tg "🚚 FotMob: окно открыто, начинаю доставку B6 (автомат)"
+  fi
 
   # Сохраняем проверенный пакет ДО INFLIGHT/checkout: восстановление не зависит
   # от сохранности исходного файла и указателя следующего релиза.
@@ -1530,7 +1532,18 @@ if [ "$delivered" = 0 ]; then
       fi
     else
       log "дерево не переключалось (HEAD=$head_after) — откат не требуется"
-      tg_durable "⚠️ FotMob B6 не доставлен (rc=$rc, предполётная проверка). Дерево не тронуто, следующая попытка — завтра в окно. Разбор: $LOG"
+      if [ "$IS_PROD" = 1 ] && [ -e "$STATE/fotmob-delivery-pauses" ] \
+         && confirm_rollback >/dev/null && barrier_ignore_md5 >/dev/null; then
+        barrier_release || barrier_failed
+        rm -f "$ATTEMPTED"
+        log "барьер доставки снят без изменения дерева — суточная защёлка сброшена для повтора в окно"
+        if ! said_today "$STATE/fotmob-barrier-retry-$(date -u +%F)"; then
+          tg_durable "⏳ FotMob B6: барьер доставки не дождался паузы (rc=$rc). Дерево не тронуто, паузы сняты, повторю в это же окно. Лог: $LOG"
+          mark_said "$STATE/fotmob-barrier-retry-$(date -u +%F)"
+        fi
+      else
+        tg_durable "⚠️ FotMob B6 не доставлен (rc=$rc, предполётная проверка). Дерево не тронуто, следующая попытка — завтра в окно. Разбор: $LOG"
+      fi
       rm -f "$INFLIGHT"
     fi
     exit 1
