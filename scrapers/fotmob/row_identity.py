@@ -95,3 +95,20 @@ def row_multiset(
     """Row order is irrelevant; duplicate multiplicity is significant."""
 
     return Counter(row_digest(row, columns, types) for row in rows)
+
+
+def multiset_signature(multiset: Mapping[str, int]) -> bytes:
+    """Exact compact form of a row multiset for sets that live a whole run.
+
+    Two multisets are equal iff their signatures are.  The form reads back
+    without ambiguity: every digest of ``row_digest`` is exactly 32 bytes, so
+    a reader takes 32 bytes, ``#`` and the decimal multiplicity up to ``;`` or
+    the end, again and again; the digest order is the multiset's sorted order.
+    A tuple of ``(digest, count)`` pairs keeps about 180 bytes per row in a
+    set; this keeps about 35 (#2548).
+    """
+
+    return b";".join(
+        bytes.fromhex(digest) + b"#" + str(count).encode("ascii")
+        for digest, count in sorted(multiset.items())
+    )

@@ -4,7 +4,7 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 
-from scrapers.fotmob.row_identity import identity_value, row_multiset
+from scrapers.fotmob.row_identity import identity_value, multiset_signature, row_multiset
 
 
 @pytest.mark.parametrize(("stored", "pending"), [(None, "false"), (False, "true"), ("false", '"false"'), ('{"x":1}', '{"x":2}')])
@@ -35,6 +35,52 @@ def test_identity_preserves_duplicate_multiplicity_and_ignores_row_order():
     fewer = row_multiset([{'id': '1'}, {'id': '2'}], ['id'], {})
     assert left == same
     assert left != fewer
+
+
+def _read_signature(signature):
+    """The reading rule of multiset_signature: 32 bytes, '#', digits up to ';' or the end."""
+
+    multiset, position = {}, 0
+    while position < len(signature):
+        digest = signature[position:position + 32].hex()
+        assert signature[position + 32:position + 33] == b"#"
+        end = signature.find(b";", position + 33)
+        end = len(signature) if end < 0 else end
+        multiset[digest] = int(signature[position + 33:end])
+        position = end + 1
+    return multiset
+
+
+def test_multiset_signature_is_an_exact_compact_form_of_the_multiset():
+    rows = lambda *ids: [{'id': value} for value in ids]  # noqa: E731
+    left = row_multiset(rows('1', '2', '1'), ['id'], {})
+    same = row_multiset(rows('2', '1', '1'), ['id'], {})
+    fewer = row_multiset(rows('1', '2'), ['id'], {})
+    other = row_multiset(rows('1', '3'), ['id'], {})
+    empty = row_multiset([], ['id'], {})
+    signatures = {multiset_signature(multiset) for multiset in (left, same, fewer, other, empty)}
+    assert multiset_signature(left) == multiset_signature(same)
+    assert len(signatures) == 4, "multiplicity, another digest and emptiness must all differ"
+    assert multiset_signature(empty) == b""
+    # Per row: the digest's 32 bytes, a separator, the multiplicity; rows are separated too.
+    assert len(multiset_signature(left)) == 2 * 34 + 1
+    assert len(multiset_signature(row_multiset(rows(*[str(i) for i in range(10)]), ['id'], {}))) == 10 * 34 + 9
+
+
+@pytest.mark.parametrize(('digests', 'counts'), [
+    (['23' * 32, '3b' * 32], [1, 1]),  # digests made of the separator bytes only
+    (['233b' * 16, '3b23' * 16, '0123456789abcdef' * 4], [1, 2, 12]),
+    (['00' * 32], [300]),
+])
+def test_multiset_signature_reads_back_even_when_a_digest_contains_separator_bytes(digests, counts):
+    multiset = dict(zip(digests, counts))
+    signature = multiset_signature(multiset)
+    assert _read_signature(signature) == multiset
+    for digest, count in multiset.items():
+        changed = dict(multiset)
+        changed[digest] = count + 1
+        assert multiset_signature(changed) != signature, "a multiplicity is part of the form"
+        assert _read_signature(multiset_signature(changed)) == changed
 
 
 @pytest.mark.parametrize(('value', 'kind'), [

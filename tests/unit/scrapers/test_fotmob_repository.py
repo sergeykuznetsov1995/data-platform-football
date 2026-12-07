@@ -2719,6 +2719,36 @@ def test_field_inventory_rows_are_deduplicated_across_a_buffered_batch():
     assert set(frame["json_path"]) == {"content.stats", "content.lineup"}
 
 
+def test_identical_dataset_submitted_twice_in_a_run_is_written_once_as_one_compact_identity():
+    # A target committed twice in one run (a retry, the late pass) brings the same
+    # batch: the second dataset is dropped before it reaches the buffer, whatever
+    # its row order.  The identity that proves it lives until the run ends, so it
+    # keeps the row multiset as one compact signature, not two objects per row.
+    writer = RecordingWriter()
+    repository = FotMobRepository(writer=writer, batch_size=50)
+    rows = [
+        {"competition_id": "47", "source_season_key": "2025/2026", "match_id": str(index)}
+        for index in range(5)
+    ]
+    partition = ("competition_id", "source_season_key")
+    first = _commit(target_key="https://example/m/1", target_type="match", content_hash="b" * 64)
+    second = _commit(
+        target_key="https://example/m/1", target_type="match", content_hash="b" * 64,
+        fetched_at=datetime(2026, 7, 11, 9, 30),
+    )
+    assert first.batch_id == second.batch_id
+    repository.commit(first, [TableRows("fotmob_matches", [dict(row) for row in rows], "matches", partition)])
+    repository.flush()
+    repository.commit(second, [TableRows("fotmob_matches", [dict(row) for row in reversed(rows)], "matches", partition)])
+    repository.flush()
+
+    matches = [call for call in writer.calls if call[1]["table"] == "fotmob_matches"]
+    assert [len(call[0]) for call in matches] == [5]
+    (identity,) = repository._submitted_datasets
+    assert identity[:5] == ("fotmob_matches", "matches", partition, first.batch_id, tuple(sorted(rows[0])))
+    assert isinstance(identity[5], bytes) and len(identity[5]) == 5 * 34 + 4
+
+
 def test_deduplication_never_collapses_rows_that_carry_identity():
     # Matches, players, teams… all carry their own id: two targets are two rows.
     writer = RecordingWriter()
