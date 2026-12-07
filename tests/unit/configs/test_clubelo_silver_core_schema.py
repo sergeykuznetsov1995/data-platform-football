@@ -341,6 +341,7 @@ def test_xref_contract(schema, tables):
 def test_tsv_header_rows_and_no_quoting(assignment_rows):
     raw = ASSIGNMENT_PATH.read_text(encoding='utf-8')
     assert '"' not in raw  # NO quoting
+    assert all(line == line.rstrip(' \t') for line in raw.splitlines()), 'trailing whitespace in TSV'
     assert len(assignment_rows) == BRONZE_ROWS
     for r in assignment_rows:
         assert r['bronze_table'] and r['bronze_column'] and r['bronze_type'], r
