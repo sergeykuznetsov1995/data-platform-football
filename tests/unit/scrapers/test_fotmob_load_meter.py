@@ -1295,3 +1295,169 @@ def test_cli_aggregate_still_queries_s7_for_housekeeping_only_table(tmp_path, mo
     capsys.readouterr()
     assert meter.main(["line", "--root", str(tmp_path), "--day", DAY]) == 0
     assert "verdict=PASS" in capsys.readouterr().out
+
+
+def test_streaming_raw_aggregation_matches_aggregate_day_exactly(tmp_path):
+    """Streaming two-pass raw aggregation produces bit-for-bit identical output."""
+    raw_dir = tmp_path / "raw"
+    records = [
+        *build_day({
+            "queries": {
+                0: [
+                    (INSERT, "src_fotmob"),
+                    (EXPIRE_SNAPSHOTS, "airflow"),
+                    ("SELECT * FROM iceberg.bronze.other_table", "airflow"),
+                    ("BROKEN SQL fotmob_matches", "unknown_user"),
+                ],
+                1: [(f"SELECT count(*) FROM {MANIFEST}", "src_fotmob")],
+            }
+        }),
+        # Duplicate identical snapshot + conflicting repeat + out-of-window record
+        snapshot("dup_ok", INSERT, "2026-11-01T00:05:10Z", poll_id="p1"),
+        snapshot("dup_ok", INSERT, "2026-11-01T00:05:10Z", poll_id="p2"),
+        snapshot("dup_conflict", INSERT, "2026-11-01T00:06:10Z", poll_id="p1"),
+        snapshot("dup_conflict", UPDATE, "2026-11-01T00:06:10Z", poll_id="p2"),
+        snapshot("out_of_day", INSERT, "2026-11-02T00:00:10Z", poll_id="p3"),
+    ]
+    write_raw(raw_dir, records)
+    paths = meter._raw_paths_for_day(raw_dir, DAY)
+    expected_rows, expected_report = meter.aggregate_day(
+        meter.read_raw(paths),
+        DAY,
+        snapshot_counts={MATCHES: 3},
+        maintenance_registry={"day_utc": DAY, "receipts": []},
+    )
+    summary = meter._summarize_raw_paths(paths, DAY)
+    actual_rows, actual_report = meter._finalize_day_summary(
+        summary,
+        snapshot_counts={MATCHES: 3},
+        maintenance_registry={"day_utc": DAY, "receipts": []},
+    )
+    assert actual_rows == expected_rows
+    assert actual_report == expected_report
+
+
+def test_streaming_raw_aggregation_does_not_retain_full_sql_in_memory(tmp_path):
+    """Large SQL statements are parsed on the fly and never retained in _DaySummary."""
+    import gc
+    import tracemalloc
+
+    def measure(label: str, padding: str) -> tuple[int, int, meter._DaySummary]:
+        raw_dir = tmp_path / label
+        raw_dir.mkdir()
+        with (raw_dir / "20261101-000100-big.jsonl").open("w", encoding="utf-8") as out:
+            for beat in build_day():
+                out.write(json.dumps(beat) + "\n")
+            for idx in range(40):
+                sql = f"INSERT INTO iceberg.bronze.other_source VALUES ('{padding}_{idx}')"
+                rec = snapshot(f"big_{idx}", sql, "2026-11-01T00:01:00Z", user="airflow", poll_id="p1")
+                out.write(json.dumps(rec) + "\n")
+                rec2 = snapshot(f"big_{idx}", sql, "2026-11-01T00:01:00Z", user="airflow", poll_id="p2")
+                out.write(json.dumps(rec2) + "\n")
+        paths = meter._raw_paths_for_day(raw_dir, DAY)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            summary = meter._summarize_raw_paths(paths, DAY)
+            current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        return current, peak, summary
+
+    small_cur, _, _ = measure("small", "x")
+    big_cur, big_peak, summary = measure("big", "x" * 200_000)
+    # 40 queries x 200 KB x 2 occurrences = 16 MB raw JSON: neither retained summary
+    # nor peak allocation should grow with the total raw SQL volume.
+    assert (big_cur - small_cur) < 500_000
+    assert big_peak < 8_000_000
+    assert summary.duplicates == 40
+    assert summary.unparsed_queries == 0
+
+
+def test_raw_compression_and_gzip_readback_and_rotation(tmp_path):
+    """Old raw files (>2 days) compress to .jsonl.gz, read back identically, and rotate at 35 days."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    old_to_compress = raw_dir / "20261101-000100-poll1.jsonl"
+    recent = raw_dir / "20261104-000100-poll2.jsonl"
+    ancient_gz = raw_dir / "20260901-000100-old.jsonl.gz"
+    records = list(build_day({"queries": {0: [(INSERT, "src_fotmob")]}}))
+    payload = "".join(json.dumps(r) + "\n" for r in records)
+    old_to_compress.write_text(payload, encoding="utf-8")
+    recent.write_text("{}\n", encoding="utf-8")
+    import gzip
+    with gzip.open(ancient_gz, "wt", encoding="utf-8") as gz:
+        gz.write("{}\n")
+
+    compressed = meter._compress_old_raw(tmp_path, meter.utc_datetime("2026-11-05T00:05:00Z"))
+    assert compressed == 1
+    assert not old_to_compress.exists()
+    gz_file = raw_dir / "20261101-000100-poll1.jsonl.gz"
+    assert gz_file.is_file()
+    assert recent.is_file()
+
+    # Streaming readback from .jsonl.gz matches original records identically.
+    paths = meter._raw_paths_for_day(raw_dir, DAY)
+    assert paths == [gz_file]
+    assert meter.read_raw(paths) == records
+
+    # Rotation removes owned .jsonl.gz files older than 35 days while keeping recent .jsonl.gz.
+    meter._rotated_at.clear()
+    meter._rotate(tmp_path, meter.utc_datetime("2026-11-05T00:05:00Z"))
+    assert not ancient_gz.exists()
+    assert gz_file.is_file()
+
+
+def test_raw_paths_prefers_gz_and_compression_skips_expired_and_nonfatal_oserror(tmp_path, monkeypatch):
+    """During handoff .jsonl.gz is preferred; expired files (>=35d) are left to _rotate;
+    compression OSError in CLI aggregate does not fail the aggregate step."""
+    import gzip
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    plain = raw_dir / "20261101-000100-both.jsonl"
+    gz = raw_dir / "20261101-000100-both.jsonl.gz"
+    expired = raw_dir / "20260901-000100-expired.jsonl"
+    records = list(build_day({"queries": {0: [(INSERT, "src_fotmob")]}}))
+    payload = "".join(json.dumps(r) + "\n" for r in records)
+    plain.write_text(payload, encoding="utf-8")
+    with gzip.open(gz, "wt", encoding="utf-8") as dst:
+        dst.write(payload)
+    expired.write_text("{}\n", encoding="utf-8")
+
+    # Prefer durable .jsonl.gz when both coexist.
+    assert meter._raw_paths_for_day(raw_dir, DAY) == [gz]
+
+    # Expired raw file (>=35d old) is NOT compressed by _compress_old_raw (avoids race with _rotate).
+    compressed = meter._compress_old_raw(tmp_path, meter.utc_datetime("2026-11-05T00:05:00Z"))
+    assert compressed == 0
+    assert expired.is_file() and not (raw_dir / "20260901-000100-expired.jsonl.gz").exists()
+
+    # Best-effort compression failure in CLI aggregate must not abort day publication.
+    monkeypatch.setattr(meter, "_compress_old_raw", lambda *_a, **_k: (_ for _ in ()).throw(OSError("ENOSPC")))
+    assert meter.main(["aggregate", "--root", str(tmp_path), "--day", DAY, "--offline"]) == 0
+    assert (tmp_path / "day" / f"{DAY}.json").is_file()
+
+
+def test_streaming_repeat_with_missing_or_null_query_matches_aggregate_day(tmp_path):
+    """Repeat snapshots with missing or null query without physical/principal conflict match aggregate_day."""
+    raw_dir = tmp_path / "raw"
+    bad_repeat_null = snapshot("q_null", INSERT, "2026-11-01T00:05:10Z", poll_id="p2")
+    bad_repeat_null["query"] = None
+    bad_repeat_missing = snapshot("q_missing", INSERT, "2026-11-01T00:06:10Z", poll_id="p2")
+    del bad_repeat_missing["query"]
+    records = [
+        *build_day(),
+        snapshot("q_null", INSERT, "2026-11-01T00:05:10Z", poll_id="p1"),
+        bad_repeat_null,
+        snapshot("q_missing", INSERT, "2026-11-01T00:06:10Z", poll_id="p1"),
+        bad_repeat_missing,
+    ]
+    write_raw(raw_dir, records)
+    paths = meter._raw_paths_for_day(raw_dir, DAY)
+    exp_rows, exp_rep = meter.aggregate_day(meter.read_raw(paths), DAY, snapshot_counts={MATCHES: 2})
+    summary = meter._summarize_raw_paths(paths, DAY)
+    act_rows, act_rep = meter._finalize_day_summary(summary, snapshot_counts={MATCHES: 2})
+    assert act_rows == exp_rows
+    assert act_rep == exp_rep
+    assert act_rep["conflicting_query_ids"] == ["q_missing", "q_null"]
