@@ -138,16 +138,37 @@ def _get_trino_connection(
     port: int = None,
     catalog: str = 'iceberg',
     session_properties: Optional[Dict[str, str]] = None,
+    user: Optional[str] = None,
+    password: Optional[str] = None,
+    source: Optional[str] = None,
 ) -> trino_lib.dbapi.Connection:
     """Create a Trino DBAPI connection.
 
-    Supports two modes based on environment:
-    - TRINO_PASSWORD set: HTTPS with basic auth (production)
-    - TRINO_PASSWORD not set: HTTP without auth (development/no certs)
+    Supports two modes based on environment (or explicit source credentials):
+    - Explicit ``user``: fail-closed HTTPS basic auth; requires nonempty ``password``
+      and never falls back to ``TRINO_PASSWORD`` or unauthenticated HTTP.
+    - Default (``user is None``): ``TRINO_PASSWORD`` set -> HTTPS basic auth;
+      unset -> HTTP without auth (development/no certs).
     """
     host = host or os.environ.get('TRINO_HOST', 'trino')
-    user = os.environ.get('TRINO_USER', 'airflow')
-    password = os.environ.get('TRINO_PASSWORD')
+    explicit_user = user is not None
+    if explicit_user:
+        effective_user = user
+        effective_password = password
+        if not effective_password:
+            raise RuntimeError(
+                f"Trino user {effective_user!r} requires a nonempty password"
+            )
+    else:
+        effective_user = os.environ.get('TRINO_USER', 'airflow')
+        if password is not None:
+            if not password:
+                raise RuntimeError(
+                    f"Trino user {effective_user!r} requires a nonempty password"
+                )
+            effective_password = password
+        else:
+            effective_password = os.environ.get('TRINO_PASSWORD')
 
     # Disable Trino dynamic filtering for all pipeline transforms. Iceberg's
     # manifest Evaluator throws NullPointerException in CharSequenceSet.contains
@@ -160,17 +181,24 @@ def _get_trino_connection(
     if session_properties:
         effective_session_properties.update(session_properties)
 
-    if password:
+    extra_kwargs: Dict[str, Any] = {}
+    if source is not None:
+        extra_kwargs['source'] = source
+
+    if effective_password:
         port = port or int(os.environ.get('TRINO_PORT', 8443))
         return trino_lib.dbapi.connect(
             host=host,
             port=port,
-            user=user,
+            user=effective_user,
             catalog=catalog,
             http_scheme='https',
-            auth=trino_lib.auth.BasicAuthentication(user, password),
+            auth=trino_lib.auth.BasicAuthentication(
+                effective_user, effective_password
+            ),
             verify=False,
             session_properties=effective_session_properties,
+            **extra_kwargs,
         )
 
     port = port or int(os.environ.get('TRINO_PORT', 8080))
@@ -178,9 +206,10 @@ def _get_trino_connection(
     return trino_lib.dbapi.connect(
         host=host,
         port=port,
-        user=user,
+        user=effective_user,
         catalog=catalog,
         session_properties=effective_session_properties,
+        **extra_kwargs,
     )
 
 
@@ -228,6 +257,9 @@ def run_silver_transform(
     trino_port: int = None,
     add_timestamp: bool = True,
     fbref_control_run_id: Optional[str] = None,
+    trino_user: Optional[str] = None,
+    trino_password: Optional[str] = None,
+    trino_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a Silver-layer transformation via an atomic ``CREATE OR REPLACE`` (#265).
@@ -318,7 +350,18 @@ def run_silver_transform(
     )
 
     # --- 2. Connect to Trino ---
-    conn = _get_trino_connection(host=trino_host, port=trino_port, catalog=catalog)
+    conn_kwargs: Dict[str, Any] = {
+        'host': trino_host,
+        'port': trino_port,
+        'catalog': catalog,
+    }
+    if trino_user is not None:
+        conn_kwargs['user'] = trino_user
+    if trino_password is not None:
+        conn_kwargs['password'] = trino_password
+    if trino_source is not None:
+        conn_kwargs['source'] = trino_source
+    conn = _get_trino_connection(**conn_kwargs)
 
     try:
         # --- 3. Ensure schema exists ---

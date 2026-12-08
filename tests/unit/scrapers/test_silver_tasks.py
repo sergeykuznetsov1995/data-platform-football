@@ -59,6 +59,58 @@ class TestGetTrinoConnection:
             'task_concurrency': '4',
             'redistribute_writes': 'false',
         }
+        assert 'source' not in connect.call_args.kwargs
+
+    def test_explicit_source_user_uses_https_and_source_tag(self, monkeypatch):
+        mod = _import_silver_tasks()
+        monkeypatch.setenv('TRINO_USER', 'airflow')
+        monkeypatch.setenv('TRINO_PASSWORD', 'shared-secret')
+        monkeypatch.delenv('TRINO_PORT', raising=False)
+        connection = MagicMock()
+
+        with patch.object(
+            mod.trino_lib.dbapi,
+            'connect',
+            return_value=connection,
+        ) as connect:
+            result = mod._get_trino_connection(
+                host='trino',
+                catalog='iceberg',
+                user='src_clubelo',
+                password='clubelo-secret',
+                source='clubelo:silver',
+            )
+
+        assert result is connection
+        kwargs = connect.call_args.kwargs
+        assert kwargs['user'] == 'src_clubelo'
+        assert kwargs['port'] == 8443
+        assert kwargs['http_scheme'] == 'https'
+        assert kwargs['verify'] is False
+        assert kwargs['source'] == 'clubelo:silver'
+        assert kwargs['auth']._username == 'src_clubelo'
+        assert kwargs['auth']._password == 'clubelo-secret'
+
+    @pytest.mark.parametrize('bad_password', [None, ''])
+    def test_explicit_user_fails_closed_without_password(
+        self, monkeypatch, bad_password
+    ):
+        mod = _import_silver_tasks()
+        monkeypatch.setenv('TRINO_PASSWORD', 'shared-secret')
+
+        with pytest.raises(RuntimeError, match="src_clubelo.*nonempty password"):
+            mod._get_trino_connection(
+                host='trino',
+                user='src_clubelo',
+                password=bad_password,
+            )
+
+    def test_explicit_empty_password_with_default_user_fails_closed(self, monkeypatch):
+        mod = _import_silver_tasks()
+        monkeypatch.delenv('TRINO_PASSWORD', raising=False)
+
+        with pytest.raises(RuntimeError, match="airflow.*nonempty password"):
+            mod._get_trino_connection(host='trino', password='')
 
 
 class TestResolveSqlPath:
@@ -244,6 +296,42 @@ class TestRunSilverTransform:
         assert "CREATE OR REPLACE TABLE iceberg.silver.t" in ctas_sql
         assert "partitioning = ARRAY['league', 'season']" in ctas_sql
         assert "SELECT 1 AS league, 2 AS season" in ctas_sql
+
+    def test_unpartitioned_ctas_forwards_explicit_trino_identity(self, tmp_path):
+        sql_file = tmp_path / "global.sql"
+        sql_file.write_text("SELECT 'Arsenal' AS club_key")
+        mock_conn, mock_cursor = self._make_conn(
+            fetchall_side_effect=[[], [], [[1]]]
+        )
+        mod = _import_silver_tasks()
+
+        with patch.object(
+            mod, '_get_trino_connection', return_value=mock_conn
+        ) as get_conn:
+            result = mod.run_silver_transform(
+                sql_file=str(sql_file),
+                table_name='clubelo_club',
+                schema='silver',
+                partition_columns=[],
+                trino_user='src_clubelo',
+                trino_password='clubelo-secret',
+                trino_source='clubelo:silver',
+            )
+
+        assert result['status'] == 'success'
+        assert result['rows'] == 1
+        assert get_conn.call_args.kwargs == {
+            'host': None,
+            'port': None,
+            'catalog': 'iceberg',
+            'user': 'src_clubelo',
+            'password': 'clubelo-secret',
+            'source': 'clubelo:silver',
+        }
+        ctas_sql = mock_cursor.execute.call_args_list[1][0][0]
+        assert "CREATE OR REPLACE TABLE iceberg.silver.clubelo_club" in ctas_sql
+        assert "partitioning" not in ctas_sql
+        assert "CURRENT_TIMESTAMP AS _silver_created_at" in ctas_sql
 
     def test_renders_canonical_fotmob_league_map(self, tmp_path):
         sql_file = tmp_path / "fotmob.sql"
