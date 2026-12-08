@@ -77,12 +77,46 @@ class TestCredentialsAndTransform:
         with pytest.raises(RuntimeError, match="TRINO_SRC_CLUBELO_PASSWORD"):
             mod.clubelo_silver_password()
 
-    def test_run_transform_uses_unpartitioned_runner_as_src_clubelo(self, monkeypatch):
+    def test_open_trino_connection_uses_https_src_clubelo_and_source_tag(self, monkeypatch):
+        import trino
+
         monkeypatch.setenv("TRINO_SRC_CLUBELO_PASSWORD", "clubelo-secret")
+        monkeypatch.setenv("TRINO_USER", "airflow")
+        monkeypatch.setenv("TRINO_PASSWORD", "shared-secret")
+        monkeypatch.delenv("TRINO_PORT", raising=False)
         captured = {}
+        fake_conn = MagicMock()
+
+        def fake_connect(**kwargs):
+            captured.update(kwargs)
+            return fake_conn
+
+        monkeypatch.setattr(trino.dbapi, "connect", fake_connect)
+
+        conn = mod._open_trino_connection()
+        assert conn is fake_conn
+        assert captured["user"] == "src_clubelo"
+        assert captured["port"] == 8443
+        assert captured["http_scheme"] == "https"
+        assert captured["verify"] is False
+        assert captured["source"] == "clubelo:silver"
+        assert captured["session_properties"] == {"enable_dynamic_filtering": "false"}
+        assert captured["auth"]._username == "src_clubelo"
+        assert captured["auth"]._password == "clubelo-secret"
+
+    def test_run_transform_uses_unpartitioned_runner_as_src_clubelo(self, monkeypatch):
+        import os
+
+        monkeypatch.setenv("TRINO_SRC_CLUBELO_PASSWORD", "clubelo-secret")
+        monkeypatch.setenv("TRINO_USER", "airflow")
+        monkeypatch.setenv("TRINO_PASSWORD", "shared-secret")
+        captured = {}
+        seen_env = {}
 
         def fake_run_silver_transform(**kwargs):
             captured.update(kwargs)
+            seen_env["TRINO_USER"] = os.environ.get("TRINO_USER")
+            seen_env["TRINO_PASSWORD"] = os.environ.get("TRINO_PASSWORD")
             return {"table": "iceberg.silver.clubelo_club", "rows": 2035, "status": "success", "error": None}
 
         monkeypatch.setattr("utils.silver_tasks.run_silver_transform", fake_run_silver_transform)
@@ -93,6 +127,9 @@ class TestCredentialsAndTransform:
         )
 
         assert out["status"] == "success"
+        assert seen_env == {"TRINO_USER": "src_clubelo", "TRINO_PASSWORD": "clubelo-secret"}
+        assert os.environ["TRINO_USER"] == "airflow"
+        assert os.environ["TRINO_PASSWORD"] == "shared-secret"
         assert captured == {
             "sql_file": "dags/sql/silver/clubelo_club.sql",
             "table_name": "clubelo_club",
@@ -100,10 +137,30 @@ class TestCredentialsAndTransform:
             "catalog": "iceberg",
             "partition_columns": [],
             "add_timestamp": True,
-            "trino_user": "src_clubelo",
-            "trino_password": "clubelo-secret",
-            "trino_source": "clubelo:silver",
         }
+
+    def test_run_transform_restores_env_on_failure(self, monkeypatch):
+        import os
+
+        monkeypatch.setenv("TRINO_SRC_CLUBELO_PASSWORD", "clubelo-secret")
+        monkeypatch.delenv("TRINO_USER", raising=False)
+        monkeypatch.setenv("TRINO_PASSWORD", "shared-secret")
+
+        def boom(**kwargs):
+            assert os.environ["TRINO_USER"] == "src_clubelo"
+            assert os.environ["TRINO_PASSWORD"] == "clubelo-secret"
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("utils.silver_tasks.run_silver_transform", boom)
+
+        with pytest.raises(RuntimeError, match="boom"):
+            mod.run_clubelo_silver_transform(
+                sql_file="dags/sql/silver/clubelo_club.sql",
+                table_name="clubelo_club",
+            )
+
+        assert "TRINO_USER" not in os.environ
+        assert os.environ["TRINO_PASSWORD"] == "shared-secret"
 
 
 class TestCheckBronzeReady:

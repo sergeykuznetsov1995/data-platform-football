@@ -12,11 +12,15 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, Sequence, Tuple
+from typing import Any, Dict, Iterator, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
+
+_TRINO_ENV_LOCK = threading.Lock()
 
 CLUBELO_TRINO_USER = "src_clubelo"
 CLUBELO_TRINO_PASSWORD_ENV = "TRINO_SRC_CLUBELO_PASSWORD"
@@ -185,15 +189,49 @@ def clubelo_silver_password() -> str:
 
 
 def _open_trino_connection(catalog: str = "iceberg"):
-    """Open a Trino connection authenticated as ``src_clubelo``."""
-    from utils.silver_tasks import _get_trino_connection
+    """Open an HTTPS Trino connection authenticated as ``src_clubelo``."""
+    import trino
 
-    return _get_trino_connection(
-        catalog=catalog,
+    password = clubelo_silver_password()
+    return trino.dbapi.connect(
+        host=os.environ.get("TRINO_HOST", "trino"),
+        port=int(os.environ.get("TRINO_PORT", "8443")),
         user=CLUBELO_TRINO_USER,
-        password=clubelo_silver_password(),
+        catalog=catalog,
+        http_scheme="https",
+        auth=trino.auth.BasicAuthentication(CLUBELO_TRINO_USER, password),
+        verify=False,
         source=CLUBELO_TRINO_SOURCE,
+        session_properties={"enable_dynamic_filtering": "false"},
     )
+
+
+@contextmanager
+def _clubelo_trino_env() -> Iterator[None]:
+    """Scope ``TRINO_USER`` / ``TRINO_PASSWORD`` to ``src_clubelo`` for shared runners.
+
+    ``dags/utils/silver_tasks.py`` is pinned in the shared scheduler's runtime
+    contract lock and reads ``TRINO_USER`` / ``TRINO_PASSWORD`` from ``os.environ``.
+    Validating ``TRINO_SRC_CLUBELO_PASSWORD`` up front fails closed before any
+    connection attempt and restores the exact prior environment in ``finally``.
+    """
+    password = clubelo_silver_password()
+    with _TRINO_ENV_LOCK:
+        prev_user = os.environ.get("TRINO_USER")
+        prev_password = os.environ.get("TRINO_PASSWORD")
+        os.environ["TRINO_USER"] = CLUBELO_TRINO_USER
+        os.environ["TRINO_PASSWORD"] = password
+        try:
+            yield
+        finally:
+            if prev_user is None:
+                os.environ.pop("TRINO_USER", None)
+            else:
+                os.environ["TRINO_USER"] = prev_user
+            if prev_password is None:
+                os.environ.pop("TRINO_PASSWORD", None)
+            else:
+                os.environ["TRINO_PASSWORD"] = prev_password
 
 
 def _fetch_all(conn, sql: str):
@@ -352,17 +390,15 @@ def run_clubelo_silver_transform(
     """Materialize one unpartitioned ClubElo Silver table via ``run_silver_transform``."""
     from utils.silver_tasks import run_silver_transform
 
-    return run_silver_transform(
-        sql_file=sql_file,
-        table_name=table_name,
-        schema="silver",
-        catalog="iceberg",
-        partition_columns=[],
-        add_timestamp=True,
-        trino_user=CLUBELO_TRINO_USER,
-        trino_password=clubelo_silver_password(),
-        trino_source=CLUBELO_TRINO_SOURCE,
-    )
+    with _clubelo_trino_env():
+        return run_silver_transform(
+            sql_file=sql_file,
+            table_name=table_name,
+            schema="silver",
+            catalog="iceberg",
+            partition_columns=[],
+            add_timestamp=True,
+        )
 
 
 def build_bronze_reconciliation_sql() -> str:
