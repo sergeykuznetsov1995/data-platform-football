@@ -14,7 +14,7 @@ import logging
 import os
 import re
 from collections import Counter
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 from scrapers.fbref.browser_runtime import (
