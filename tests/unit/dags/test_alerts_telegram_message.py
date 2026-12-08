@@ -304,83 +304,58 @@ class TestPaidAlertAuthorityAndReceipt:
         assert abs(verified["telegram_message_date"] - int(time.time())) <= 2
 
     @pytest.mark.parametrize(
-        ("raw", "message"),
+        ("raw_or_spec", "message"),
         (
             (_canonical_bytes({"ok": False}), "does not prove exact delivery"),
             (b"not-json", "not canonical JSON"),
             (
-                _canonical_bytes(
-                    {
-                        "ok": True,
-                        "result": {
-                            "chat": {"id": -999},
-                            "date": int(time.time()),
-                            "from": {"id": 123456789, "is_bot": True},
-                            "message_id": 77,
-                            "text": _paid_rendered_text(),
-                        },
-                    }
-                ),
+                {
+                    "chat_id": -999,
+                    "date_offset": 0,
+                    "bot_id": 123456789,
+                    "message_id": 77,
+                    "text": _paid_rendered_text(),
+                },
                 "does not prove exact delivery",
             ),
             (
-                _canonical_bytes(
-                    {
-                        "ok": True,
-                        "result": {
-                            "chat": {"id": -100123},
-                            "date": int(time.time()),
-                            "from": {"id": 123456789, "is_bot": True},
-                            "message_id": 0,
-                            "text": _paid_rendered_text(),
-                        },
-                    }
-                ),
+                {
+                    "chat_id": -100123,
+                    "date_offset": 0,
+                    "bot_id": 123456789,
+                    "message_id": 0,
+                    "text": _paid_rendered_text(),
+                },
                 "does not prove exact delivery",
             ),
             (
-                _canonical_bytes(
-                    {
-                        "ok": True,
-                        "result": {
-                            "chat": {"id": -100123},
-                            "date": int(time.time()),
-                            "from": {"id": 999999, "is_bot": True},
-                            "message_id": 77,
-                            "text": _paid_rendered_text(),
-                        },
-                    }
-                ),
+                {
+                    "chat_id": -100123,
+                    "date_offset": 0,
+                    "bot_id": 999999,
+                    "message_id": 77,
+                    "text": _paid_rendered_text(),
+                },
                 "does not prove exact delivery",
             ),
             (
-                _canonical_bytes(
-                    {
-                        "ok": True,
-                        "result": {
-                            "chat": {"id": -100123},
-                            "date": int(time.time()),
-                            "from": {"id": 123456789, "is_bot": True},
-                            "message_id": 77,
-                            "text": "replayed unrelated message",
-                        },
-                    }
-                ),
+                {
+                    "chat_id": -100123,
+                    "date_offset": 0,
+                    "bot_id": 123456789,
+                    "message_id": 77,
+                    "text": "replayed unrelated message",
+                },
                 "does not prove exact delivery",
             ),
             (
-                _canonical_bytes(
-                    {
-                        "ok": True,
-                        "result": {
-                            "chat": {"id": -100123},
-                            "date": int(time.time()) - 600,
-                            "from": {"id": 123456789, "is_bot": True},
-                            "message_id": 77,
-                            "text": _paid_rendered_text(),
-                        },
-                    }
-                ),
+                {
+                    "chat_id": -100123,
+                    "date_offset": -600,
+                    "bot_id": 123456789,
+                    "message_id": 77,
+                    "text": _paid_rendered_text(),
+                },
                 "does not prove exact delivery",
             ),
         ),
@@ -390,9 +365,24 @@ class TestPaidAlertAuthorityAndReceipt:
         alerts_module,
         monkeypatch,
         tmp_path,
-        raw,
+        raw_or_spec,
         message,
     ):
+        if isinstance(raw_or_spec, dict):
+            raw = _canonical_bytes(
+                {
+                    "ok": True,
+                    "result": {
+                        "chat": {"id": raw_or_spec["chat_id"]},
+                        "date": int(time.time()) + raw_or_spec["date_offset"],
+                        "from": {"id": raw_or_spec["bot_id"], "is_bot": True},
+                        "message_id": raw_or_spec["message_id"],
+                        "text": raw_or_spec["text"],
+                    },
+                }
+            )
+        else:
+            raw = raw_or_spec
         authority = _paid_alert_setup(alerts_module, monkeypatch, tmp_path)
         response = MagicMock()
         response.status = 200

@@ -54,7 +54,7 @@ jobs:
         # unit-suite): они истинны только на production-хосте и красные на
         # любом hosted runner; локальный полный suite их по-прежнему гоняет.
         run: |
-          pytest -q tests/unit \
+          pytest -q -p xdist -n auto --dist loadscope tests/unit \
             --ignore=tests/unit/scripts/test_bench_whoscored_capacity.py \
             --ignore=tests/unit/scripts/test_whoscored_production_admission.py \
             --ignore=tests/unit/scripts/test_whoscored_go_decision.py \

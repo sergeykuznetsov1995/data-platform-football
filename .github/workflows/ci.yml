@@ -81,8 +81,12 @@ jobs:
             exit 0
           fi
           printf 'Selected: %s\n' "${targets[@]}"
+          xdist_args=()
+          if [[ "${targets[0]}" == "tests/unit" ]] || ((${#targets[@]} > 10)); then
+            xdist_args=(-p xdist -n auto --dist loadscope)
+          fi
           # Host-only WhoScored seals stay in local/nightly profiles, not hosted CI.
-          pytest -q "${targets[@]}" \
+          pytest -q "${xdist_args[@]}" "${targets[@]}" \
             --ignore=tests/unit/scripts/test_bench_whoscored_capacity.py \
             --ignore=tests/unit/scripts/test_whoscored_production_admission.py \
             --ignore=tests/unit/scripts/test_whoscored_go_decision.py \

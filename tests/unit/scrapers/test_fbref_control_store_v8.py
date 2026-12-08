@@ -816,26 +816,26 @@ def test_publication_guard_rejects_owner_once_airflow_evidence_is_terminal():
 @pytest.mark.parametrize(
     ("lock", "run_id"),
     [
-        (None, str(uuid.uuid4())),
+        (None, "11111111-1111-4111-8111-111111111111"),
         (
             {
-                "owner_run_id": uuid.uuid4(),
+                "owner_run_id": uuid.UUID("22222222-2222-4222-8222-222222222222"),
                 "released_at": None,
                 "active": True,
             },
-            str(uuid.uuid4()),
+            "33333333-3333-4333-8333-333333333333",
         ),
         (
             {
-                "owner_run_id": uuid.uuid4(),
-                "released_at": datetime.now(timezone.utc),
+                "owner_run_id": uuid.UUID("44444444-4444-4444-8444-444444444444"),
+                "released_at": datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
                 "active": False,
             },
             None,
         ),
         (
             {
-                "owner_run_id": uuid.uuid4(),
+                "owner_run_id": uuid.UUID("55555555-5555-4555-8555-555555555555"),
                 "released_at": None,
                 "active": False,
             },
