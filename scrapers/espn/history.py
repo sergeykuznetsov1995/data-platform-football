@@ -70,7 +70,7 @@ from typing import Any, Callable, Iterable, Sequence
 from . import urls
 from .bronze_rows import MatchPayload
 from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE
-from .bronze_writer import TournamentBatch, write_tournament_batch
+from .bronze_writer import TournamentBatch, write_ready_batches, write_tournament_batch
 from .deep_store import client_state_dir
 from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, parse_season
 from .denominator import Denominator
@@ -123,11 +123,13 @@ IDLE, BUDGET, LIVE_DEBT, LANE_CLOSED, STOPPED, ERROR = (
 )
 HISTORY_YEARS = 10
 LIST_LIMIT = 100
-# #2142: a batch is written after the fetch, even past the budget, so its write
-# must fit the gap between BUDGET (12 min) and the task timeout (18 min).  On
-# prod a write costs ~2.6 s per match: 380 matches took 900-1000 s and never
-# fit; 50 take ~2.5 min.  A smaller batch only adds commits, never lost work.
-BATCH_MATCHES = 50
+# #2142 / #2582: a batch is written after the fetch, even past the budget, so
+# its write must fit the 6-min gap between BUDGET (12 min) and TASK_TIMEOUT
+# (18 min) while honoring #2130's 60 s per-table trino_budget.  With
+# ready_replace and parallel child writes, 20 matches keep match/team_stats in
+# inline MERGE and lineup/events within 1-2 compact CTAS/INSERT statements
+# (~1-2 min per batch instead of 25+ min with 50 matches and verbose VALUES).
+BATCH_MATCHES = 20
 MAX_ATTEMPTS = 2
 CLOSED_AFTER = timedelta(days=7)
 DEFAULT_SCOPE_PATH = (
@@ -410,6 +412,8 @@ class _Runner:
         stop_file: Path | None,
         now_fn: Callable[[], datetime],
         worker_client_factory=None,
+        child_trino_factory=None,
+        replace_frame=None,
     ) -> None:
         self.client = client
         self.trino = trino
@@ -427,6 +431,8 @@ class _Runner:
         self.matches = self.failed = self.batches = 0
         self._journalled = 0
         self.worker_client_factory = worker_client_factory
+        self.child_trino_factory = child_trino_factory
+        self.replace_frame = replace_frame
         self._workers = []
         self._worker_slots = {}
         self._worker_journalled = {}
@@ -503,20 +509,26 @@ class _Runner:
         if hasattr(self.client, "flush_attempts"):
             # Same lane as the measurement publisher: never queue behind its MERGE.
             self.client.flush_attempts(self.conn, blocking=False)
-        entries = self.client.ledger
-        new = entries[self._journalled :]
-        if new:
-            flush_journal(
-                self.conn, journal_rows(new, run_id=self.run_id, task_id=self.task_id)
-            )
-        self._journalled = len(entries)
+        pending = list(self.client.ledger[self._journalled :])
+        client_end = self._journalled + len(pending)
+        worker_ends: list[tuple[int, int]] = []
         for worker in self._workers:
             entries = worker.ledger
             offset = self._worker_journalled.get(id(worker), 0)
-            if entries[offset:]:
-                flush_journal(self.conn, journal_rows(entries[offset:], run_id=self.run_id,
-                                                       task_id=self.task_id))
-            self._worker_journalled[id(worker)] = len(entries)
+            chunk = entries[offset:]
+            if chunk:
+                pending.extend(chunk)
+                worker_ends.append((id(worker), offset + len(chunk)))
+        if pending:
+            # #2582: combine client + every parallel worker into one journal INSERT
+            # so trino_budget does not sleep 60 s per worker on espn_request_journal_v1.
+            flush_journal(
+                self.conn,
+                journal_rows(pending, run_id=self.run_id, task_id=self.task_id),
+            )
+        self._journalled = client_end
+        for worker_id, end in worker_ends:
+            self._worker_journalled[worker_id] = end
 
     def _season(self, slug: str, year: int) -> _Season:
         key = (slug, year)
@@ -604,8 +616,18 @@ class _Runner:
         step = self.client.gate.snapshot()['step'] if hasattr(self.client, 'gate') else 0
         succeeded = False
         try:
-            write_tournament_batch(TournamentBatch(slug, year, payloads), trino=self.trino,
-                                   state_dir=client_state_dir(self.client))
+            batch = TournamentBatch(slug, year, payloads)
+            state_dir = client_state_dir(self.client)
+            if self.child_trino_factory is not None or self.replace_frame is not None:
+                write_ready_batches(
+                    [batch],
+                    trino=self.trino,
+                    state_dir=state_dir,
+                    child_trino_factory=self.child_trino_factory,
+                    replace_frame=self.replace_frame,
+                )
+            else:
+                write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
             succeeded = True
         finally:
             if self._pace_store is not None:
@@ -961,6 +983,8 @@ def run_history(
     task_id: str = "run_history",
     now_fn: Callable[[], datetime] = _utcnow,
     worker_client_factory=None,
+    child_trino_factory=None,
+    replace_frame=None,
 ) -> HistoryRun:
     """One run of the history lane until the queue, the budget or the gate ends it.
 
@@ -984,6 +1008,8 @@ def run_history(
         stop_file=stop_file,
         now_fn=now_fn,
         worker_client_factory=worker_client_factory,
+        child_trino_factory=child_trino_factory,
+        replace_frame=replace_frame,
     ).run()
 
 

@@ -112,7 +112,7 @@ def _run_start(context: dict[str, Any]) -> datetime:
 
 
 def run_history(**context: Any) -> dict[str, Any]:
-    from scrapers.espn import history
+    from scrapers.espn import history, ready_replace
     from scrapers.espn.denominator import load_denominator
 
     stop_file = history.default_stop_file()
@@ -138,6 +138,8 @@ def run_history(**context: Any) -> dict[str, Any]:
             deadline=_run_start(context) + BUDGET,
             stop_file=stop_file,
             task_id=RUN_TASK_ID,
+            child_trino_factory=_trino,
+            replace_frame=ready_replace.replace_ready_frame,
         )
     finally:
         try:

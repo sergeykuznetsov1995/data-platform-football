@@ -158,6 +158,10 @@ def test_run_uses_the_history_lane_scope_budget_and_stop_file(dag_module, monkey
 
     assert seen["scope"] == load_scope() and seen["run_id"] == "scheduled__1"
     assert seen["task_id"] == "run_history"
+    from scrapers.espn import ready_replace
+
+    assert seen["child_trino_factory"] is dag_module._trino
+    assert seen["replace_frame"] is ready_replace.replace_ready_frame
     assert timedelta(minutes=11) < seen["deadline"] - before <= timedelta(minutes=12, seconds=5)
     assert closed == [True]
 
