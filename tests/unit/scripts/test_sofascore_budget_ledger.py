@@ -93,3 +93,53 @@ def test_reservation_without_created_at_counts_as_expired(tmp_path):
     snapshot = ledger.snapshot(RUN)
     assert [item["endpoint"] for item in snapshot["reaped"]] == ["legacy"]
     assert snapshot["reaped"][0]["created_at"] is None
+
+
+def test_atomic_writes_do_not_double_close_wrapped_fd(tmp_path, monkeypatch):
+    from scripts.proxy_filter import budget as budget_mod
+
+    ledger = _ledger(tmp_path)
+    closed_fds = []
+    real_close = budget_mod.os.close
+
+    def track_close(fd):
+        closed_fds.append(fd)
+        real_close(fd)
+
+    class _ExplodingStream:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def __enter__(self):
+            self._stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._stream.__exit__(*args)
+
+        def write(self, _text):
+            raise OSError("injected stream write failure")
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return self._stream.fileno()
+
+    real_fdopen = budget_mod.os.fdopen
+    monkeypatch.setattr(budget_mod.os, "close", track_close)
+    monkeypatch.setattr(
+        budget_mod.os,
+        "fdopen",
+        lambda fd, mode, encoding=None: _ExplodingStream(real_fdopen(fd, mode, encoding=encoding)),
+    )
+
+    closed_fds.clear()
+    with pytest.raises(OSError, match="injected stream write failure"):
+        ledger._write({"schema_version": 1, "runs": {}})
+    # os.fdopen owns and closes the FD once; the except block must NOT call os.close(fd).
+    assert closed_fds == []
+
+    with pytest.raises(OSError, match="injected stream write failure"):
+        budget_mod._write_artifact_atomic(tmp_path / "artifact.json", {"ok": True})
+    assert closed_fds == []

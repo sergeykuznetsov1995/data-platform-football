@@ -262,6 +262,7 @@ _TLS_ECH_EXTENSION_TYPES = frozenset({0xFE0D, 0xFFCE})
 # (#1247 A2).
 LEASE_UPSTREAM_CONNECT_TIMEOUT_SECONDS = 5.0
 LEASE_PROVIDER_HEAD_TIMEOUT_SECONDS = 4.0
+LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS = 5.0
 LEASE_UPSTREAM_FAILOVER_ATTEMPTS = 2
 # A dead Decodo exit answers the first CONNECT with a small non-TLS error
 # page and closes (#1247 A2).  Draining that bounded body proves the whole
@@ -1507,6 +1508,7 @@ _RESTORED_PARENT_PHASE_BYTES: dict[tuple[str, str], dict[str, int]] = {}
 _run_up_bytes: dict[str, int] = defaultdict(int)
 _run_down_bytes: dict[str, int] = defaultdict(int)
 _run_reserved_bytes: dict[str, int] = defaultdict(int)
+_parent_run_reserved_bytes: dict[tuple[str, str], int] = defaultdict(int)
 _url_up_bytes: dict[tuple[str, str], int] = defaultdict(int)
 _url_down_bytes: dict[tuple[str, str], int] = defaultdict(int)
 _url_reserved_bytes: dict[tuple[str, str], int] = defaultdict(int)
@@ -1591,8 +1593,33 @@ def _load_blocklist(path: str | None) -> set[str]:
 
 
 def _is_blocked(host: str) -> bool:
-    h = host.lower()
+    h = host.lower().rstrip(".")
     return any(h == b or h.endswith("." + b) for b in BLOCKLIST)
+
+
+def _is_non_public_host(host: str) -> bool:
+    normalized = str(host or "").strip().lower().rstrip(".")
+    ip_str = normalized[1:-1] if normalized.startswith("[") and normalized.endswith("]") else normalized
+    if not ip_str:
+        return True
+    if ip_str == "localhost" or ip_str.endswith((".localhost", ".local", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
 
 
 def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
@@ -1600,10 +1627,16 @@ def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
     try:
         if method == "CONNECT":
             parsed = urlsplit(f"//{target}")
-            return (parsed.hostname or "", parsed.port or 443)
+            port = 443 if parsed.port is None else parsed.port
+            if not parsed.hostname or port <= 0 or port > 65535:
+                return "", 0
+            return (parsed.hostname, port)
         parsed = urlsplit(target)
         default_port = 443 if parsed.scheme.lower() == "https" else 80
-        return (parsed.hostname or target, parsed.port or default_port)
+        port = default_port if parsed.port is None else parsed.port
+        if port <= 0 or port > 65535:
+            return "", 0
+        return (parsed.hostname or target, port)
     except ValueError:
         return "", 0
 
@@ -1611,6 +1644,8 @@ def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
 def _lease_host_allowed(lease: Lease | None, host: str, port: int = 443) -> bool:
     """Enforce exact source host/port scope before a residential dial."""
     normalized = host.lower().rstrip(".")
+    if not normalized or port <= 0 or port > 65535:
+        return False
     if lease is not None and lease.source == "fbref":
         # FBref's browser bootstrap still sends absolute-form HTTP requests;
         # keep that route while rejecting every other port and host.
@@ -1648,8 +1683,10 @@ def _lease_host_allowed(lease: Lease | None, host: str, port: int = 443) -> bool
     }:
         return normalized in TRANSFERMARKT_PROXY_ALLOWED_HOSTS
     # Unknown lease sources never receive an unrestricted paid exit.  A
-    # credential-less development listener is handled separately by ``handle``.
-    return lease is None
+    # credential-less development listener is still blocked from local/private nets.
+    if lease is None:
+        return not _is_non_public_host(normalized)
+    return False
 
 
 def _control_token_for_source(source: str) -> str:
@@ -1872,6 +1909,32 @@ def _residential_manager(
     elif allow_file_fallback:
 
         n = mgr.load_from_file_custom_format(proxy_file)
+        loaded_proxies = list(getattr(mgr, "_proxies", ()))
+        identities: set[tuple[str, int, str]] = set()
+        for index, item in enumerate(loaded_proxies):
+            host = _normalise_proxy_host(item.host, index=index)
+            port = item.port
+            if (
+                isinstance(port, bool)
+                or not isinstance(port, int)
+                or not 1 <= port <= 65535
+            ):
+                raise _pool_error(index, "port", "must be an integer in 1..65535")
+            username = _normalise_proxy_credential(
+                item.username, index=index, field="username", max_length=1024
+            )
+            password = _normalise_proxy_credential(
+                item.password, index=index, field="password", max_length=4096
+            )
+            identity = (host, port, username)
+            if identity in identities:
+                raise _pool_error(
+                    index, "entry", "duplicates an earlier endpoint identity"
+                )
+            identities.add(identity)
+            item.host = host
+            item.username = username
+            item.password = password
         source = "explicit file fallback"
     else:
         raise ProxyPoolConfigurationError(
@@ -1937,7 +2000,11 @@ def _refresh_daily_counter() -> None:
         _daily_day = day
         _daily_up_bytes = 0
         _daily_down_bytes = 0
-        _daily_reserved_bytes = 0
+        _daily_reserved_bytes = sum(
+            lease.reserved_bytes
+            for lease in LEASES.values()
+            if _uses_shared_daily_budget(lease.source)
+        )
 
 
 def _daily_total_bytes() -> int:
@@ -2007,10 +2074,18 @@ def _canonical_url(value: Any) -> str:
                 for key, item in parse_qsl(parts.query, keep_blank_values=True)
             )
         )
+        try:
+            hostname = (parts.hostname or "").lower()
+            port = parts.port
+            if ":" in hostname and not hostname.startswith("["):
+                hostname = f"[{hostname}]"
+            safe_netloc = f"{hostname}:{port}" if port is not None else hostname
+        except ValueError:
+            safe_netloc = parts.netloc.rsplit("@", 1)[-1].lower()
         return urlunsplit(
             (
                 parts.scheme.lower(),
-                parts.netloc.lower(),
+                safe_netloc,
                 parts.path or "/",
                 query,
                 "",
@@ -3220,7 +3295,14 @@ def _create_lease(
     if _uses_shared_daily_budget(source):
         available_components.append(DAILY_BUDGET_BYTES - _daily_total_bytes())
     if parent_envelope is not None:
-        available_components.append(parent_envelope.parent_cap_bytes - parent_envelope.parent_spent_provider_bytes)
+        parent_reserved = _parent_run_reserved_bytes.get(
+            (dag_id, parent_envelope.base_run_id), 0
+        )
+        available_components.append(
+            parent_envelope.parent_cap_bytes
+            - parent_envelope.parent_spent_provider_bytes
+            - parent_reserved
+        )
     available = min(available_components)
     if available <= 0:
         raise RuntimeError("paid-proxy DagRun or URL budget exhausted")
@@ -3463,6 +3545,12 @@ def _extend_fbref_lease(lease: Lease, new_max_bytes: int) -> dict[str, Any]:
     return _control_report(lease)
 
 
+def _parent_run_key(lease: Lease) -> tuple[str, str] | None:
+    if lease.source == "sofascore" and lease.base_run_id:
+        return (lease.dag_id, lease.base_run_id)
+    return None
+
+
 def _lease_budget_capacity(lease: Lease, *, include_reservations: bool) -> int:
     """Return exact spend capacity, optionally subtracting in-flight I/O.
 
@@ -3500,12 +3588,18 @@ def _lease_budget_capacity(lease: Lease, *, include_reservations: bool) -> int:
         - _url_total_bytes(run_key, lease.canonical_url)
         - url_reserved,
     )
+    parent_key = _parent_run_key(lease)
+    parent_reserved = (
+        max(lease_reserved, _parent_run_reserved_bytes[parent_key])
+        if (include_reservations and parent_key is not None)
+        else lease_reserved
+    )
     parent_remaining = (
         max(
             0,
             lease.parent_run_cap_bytes
             - lease.parent_run_spent_provider_bytes
-            - lease_reserved,
+            - parent_reserved,
         )
         if lease.source == "sofascore"
         else daily_remaining
@@ -3538,7 +3632,7 @@ def _notify_reservation_turnover() -> None:
 
 
 async def _wait_for_reservation_turnover(lease: Lease) -> None:
-    """Wait no longer than the lease TTL for another exact I/O reservation."""
+    """Wait bounded time (never past lease TTL) for another exact I/O reservation."""
 
     waiter = asyncio.get_running_loop().create_future()
     _RESERVATION_TURNOVER_WAITERS.add(waiter)
@@ -3548,7 +3642,12 @@ async def _wait_for_reservation_turnover(lease: Lease) -> None:
         # makes close/revoke visible before this coroutine suspends.
         if not lease.usable or _lease_authoritative_remaining(lease) <= 0:
             return
-        async with asyncio.timeout(_lease_operation_timeout(lease)):
+        async with asyncio.timeout(
+            _lease_operation_timeout(
+                lease,
+                ceiling_seconds=LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS,
+            )
+        ):
             await waiter
     finally:
         _RESERVATION_TURNOVER_WAITERS.discard(waiter)
@@ -3565,6 +3664,9 @@ def _reserve_lease_bytes(lease: Lease, wanted: int) -> int:
         _daily_reserved_bytes += count
     _run_reserved_bytes[lease.dagrun_key] += count
     _url_reserved_bytes[(lease.dagrun_key, lease.canonical_url)] += count
+    parent_key = _parent_run_key(lease)
+    if parent_key is not None:
+        _parent_run_reserved_bytes[parent_key] += count
 
     return count
 
@@ -3578,6 +3680,11 @@ def _release_lease_reservation(lease: Lease, count: int) -> None:
     url_key = (run_key, lease.canonical_url)
     _run_reserved_bytes[run_key] = max(0, _run_reserved_bytes[run_key] - count)
     _url_reserved_bytes[url_key] = max(0, _url_reserved_bytes[url_key] - count)
+    parent_key = _parent_run_key(lease)
+    if parent_key is not None:
+        _parent_run_reserved_bytes[parent_key] = max(
+            0, _parent_run_reserved_bytes[parent_key] - count
+        )
 
     if count:
         _notify_reservation_turnover()
@@ -3586,11 +3693,21 @@ def _release_lease_reservation(lease: Lease, count: int) -> None:
 def _safe_accounting_exception(lease: Lease | None, error: BaseException) -> str:
     parts = []
     seen = set()
+    control_secrets = (
+        CONTROL_TOKEN,
+        TRANSFERMARKT_CONTROL_TOKEN,
+        TRANSFERMARKT_BACKFILL_CONTROL_TOKEN,
+    )
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         message = str(error)
         message = re.sub(r"https?://[^\s/@]+:[^\s/@]+@", "http://[REDACTED]@", message)
-        for secret in ((CONTROL_TOKEN, lease.token, *lease.upstream) if lease is not None else (CONTROL_TOKEN,)):
+        secrets_to_redact = (
+            (*control_secrets, lease.token, *lease.upstream)
+            if lease is not None
+            else control_secrets
+        )
+        for secret in secrets_to_redact:
             if isinstance(secret, str) and len(secret) >= 4:
                 message = message.replace(secret, "[REDACTED]")
         message = re.sub(r"(?i)(token|password|authorization|secret)([=:]\s*)[^\s,;]+", r"\1\2[REDACTED]", message)
@@ -3698,6 +3815,17 @@ def _account_lease_bytes(lease: Lease, host: str, direction: str, count: int) ->
         )
         lease.parent_run_cap_bytes = envelope.parent_cap_bytes
         lease.parent_run_spent_provider_bytes = envelope.parent_spent_provider_bytes
+        for sibling in LEASES.values():
+            if (
+                sibling is not lease
+                and sibling.source == "sofascore"
+                and sibling.dag_id == lease.dag_id
+                and sibling.base_run_id == lease.base_run_id
+            ):
+                sibling.parent_run_cap_bytes = envelope.parent_cap_bytes
+                sibling.parent_run_spent_provider_bytes = (
+                    envelope.parent_spent_provider_bytes
+                )
         # Persist the immutable allocation charge before any later lease can
         # reuse this remaining allowance.  The pre-read reservation already
         # guarantees that this chunk cannot cross the cap.
@@ -5751,7 +5879,7 @@ async def _open_lease_upstream_tunnel(
                     content_length=_dead_exit_body_length(response_headers),
                 )
                 if drained is None:
-                    # Unproven tail: the caller latches as before.
+                    # Unproven tail: the caller latches cleanly before any closed check.
                     return srv_r, srv_w, status, response_headers
                 raise _ProviderConnectRejected(code)
             return srv_r, srv_w, status, response_headers
@@ -5936,6 +6064,7 @@ async def handle(
     mgr,
     *,
     require_lease: bool = False,
+    allow_control: bool = True,
 ) -> None:
     global _active
     try:
@@ -5968,7 +6097,12 @@ async def handle(
             return
         method, target = parts[0].upper(), parts[1]
         control_path = urlsplit(target).path
-        if control_path == "/health" or control_path.startswith("/v1/"):
+        is_control_target = (
+            allow_control
+            and target.startswith("/")
+            and (control_path == "/health" or control_path.startswith("/v1/"))
+        )
+        if is_control_target:
             try:
                 headers = _strict_control_header_map(raw_headers)
             except ValueError:
@@ -5976,12 +6110,12 @@ async def handle(
                     client_w, 400, {"error": "invalid control request headers"}
                 )
                 return
+            if await _handle_control_delete_short(method, target, headers, client_w):
+                return
+            if await _handle_control(method, target, headers, client_r, client_w, mgr):
+                return
         else:
             headers = _header_map(raw_headers)
-        if await _handle_control_delete_short(method, target, headers, client_w):
-            return
-        if await _handle_control(method, target, headers, client_r, client_w, mgr):
-            return
         host, port = _proxy_target_host_port(method, target)
 
         if _is_blocked(host):
@@ -6065,6 +6199,7 @@ async def handle(
                     except _LeaseBudgetRefused:
                         client_w.write(b'HTTP/1.1 429 Too Many Requests\r\n\r\n')
                         await client_w.drain()
+                        client_w.close()
                         return
 
                     except _ProviderConnectRejected as exc:
@@ -6100,14 +6235,6 @@ async def handle(
                         await client_w.drain()
                         client_w.close()
                         return
-                    if lease.closed:
-                        # Closed while dialing (close/reaper/latch): the leg was
-                        # outside tunnel_writers, so close it here and never
-                        # acknowledge or pump on a closed lease.
-                        srv_w.close()
-                        client_w.close()
-                        return
-                    lease.tunnel_writers.add(client_w)
                 else:
                     srv_r, srv_w = await _open_upstream_connection(up_host, up_port)
                     connect_request = (
@@ -6119,6 +6246,8 @@ async def handle(
                     ):
                         client_w.write(b"HTTP/1.1 429 Too Many Requests\r\n\r\n")
                         await client_w.drain()
+                        srv_w.close()
+                        client_w.close()
                         return
                     status = await srv_r.readline()
                     await _read_headers(srv_r)
@@ -6132,25 +6261,40 @@ async def handle(
                         lease,
                     )
                     if lease is not None:
+                        already_closed = lease.closed
                         try:
-                            # For other leases the HTTP tunnel is not established
-                            # yet, so queue the local error before the uncertainty
-
-                            # its local 200 to obtain SNI and can only close.
-                            _write_connect_rejection(client_w, upstream_class)
-                            _record_connect_rejected(lease, upstream_class)
+                            if not already_closed:
+                                # For other leases the HTTP tunnel is not established
+                                # yet, so queue the local error before the uncertainty
+                                # latch; concurrent closes already tore down the leg.
+                                _write_connect_rejection(client_w, upstream_class)
+                                _record_connect_rejected(lease, upstream_class)
                         finally:
                             # A complete non-200/invalid head can already have a
                             # response body in StreamReader read-ahead.  Retain
                             # the whole remaining escrow rather than discarding
                             # those unobservable provider bytes on close.
-                            _latch_lease_accounting_uncertainty(lease, reason=f"provider_connect_rejected_{connect_code}")
+                            _latch_lease_accounting_uncertainty(
+                                lease,
+                                reason=f"provider_connect_rejected_{connect_code}",
+                            )
+                            srv_w.close()
+                            client_w.close()
                         return
                     _write_connect_rejection(client_w, upstream_class)
                     await client_w.drain()
                     client_w.close()
                     srv_w.close()
                     return
+                if lease is not None:
+                    if lease.closed:
+                        # Closed while dialing (close/reaper/latch): the leg was
+                        # outside tunnel_writers, so close it here and never
+                        # acknowledge or pump on a closed lease.
+                        srv_w.close()
+                        client_w.close()
+                        return
+                    lease.tunnel_writers.add(client_w)
                 DEAD_EXITS.pop(
                     _upstream_fingerprint(
                         lease.upstream
@@ -6218,11 +6362,19 @@ async def handle(
                 forwarded_headers = b"".join(
                     line
                     for line in raw_headers
-                    if not line.lower().startswith(b"proxy-authorization:")
+                    if not line.lower().startswith(
+                        (
+                            b"proxy-authorization:",
+                            b"connection:",
+                            b"proxy-connection:",
+                            b"keep-alive:",
+                        )
+                    )
                 )
                 request_head = (
                     first
                     + forwarded_headers
+                    + b"Connection: close\r\nProxy-Connection: close\r\n"
                     + f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
                 )
                 if not await _write_upstream(
@@ -6230,6 +6382,8 @@ async def handle(
                 ):
                     client_w.write(b"HTTP/1.1 429 Too Many Requests\r\n\r\n")
                     await client_w.drain()
+                    srv_w.close()
+                    client_w.close()
                     return
                 await _run_tunnel_pumps(
                     client_r,
@@ -6678,7 +6832,7 @@ async def main() -> None:
                 + ", ".join("--" + dest.replace("_", "-") for dest in supplied)
             )
 
-    if str(args.source_mode) in {'sofascore-only'} and bool(getattr(args, 'allow_legacy_noauth', False)):
+    if str(args.source_mode) in {'sofascore-only', 'transfermarkt-only'} and bool(getattr(args, 'allow_legacy_noauth', False)):
         # Reject the unsafe combination before runtime validation, protected
         # state initialization, pool loading, or any listener/network effect.
         # Shared legacy sources retain their explicitly requested compatibility.
@@ -7062,22 +7216,26 @@ async def main() -> None:
         )
     if backfill_pool_json:
         try:
-            production_raw = str(os.environ.get(PROXY_POOL_ENV, "")).strip()
             backfill_records = _parse_proxy_pool_json(backfill_pool_json)
-            if production_raw:
-                production_records = _parse_proxy_pool_json(production_raw)
-                production_identities = {
-                    (item["host"], item["port"], item["username"])
-                    for item in production_records
-                }
-                backfill_identities = {
-                    (item["host"], item["port"], item["username"])
-                    for item in backfill_records
-                }
-                if production_identities & backfill_identities:
-                    raise ProxyPoolConfigurationError(
-                        "Transfermarkt backfill pool overlaps the production pool"
-                    )
+            production_identities = {
+                (item.host, item.port, item.username)
+                for item in getattr(mgr, "_proxies", ())
+            }
+            if not production_identities:
+                production_raw = str(os.environ.get(PROXY_POOL_ENV, "")).strip()
+                if production_raw:
+                    production_identities = {
+                        (item["host"], item["port"], item["username"])
+                        for item in _parse_proxy_pool_json(production_raw)
+                    }
+            backfill_identities = {
+                (item["host"], item["port"], item["username"])
+                for item in backfill_records
+            }
+            if production_identities & backfill_identities:
+                raise ProxyPoolConfigurationError(
+                    "Transfermarkt backfill pool overlaps the production pool"
+                )
             TRANSFERMARKT_BACKFILL_PROXY_MANAGER, _ = _residential_manager(
                 proxy_pool_json=backfill_pool_json,
                 proxy_file="",
@@ -7147,7 +7305,9 @@ async def main() -> None:
     if lease_listen:
         lease_host, lease_port = str(lease_listen).rsplit(":", 1)
         lease_server = await asyncio.start_server(
-            lambda r, w: handle(r, w, mgr, require_lease=True),
+            lambda r, w: handle(
+                r, w, mgr, require_lease=True, allow_control=False
+            ),
             lease_host,
             int(lease_port),
         )

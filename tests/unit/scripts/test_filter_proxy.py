@@ -5906,6 +5906,8 @@ def test_fbref_absolute_http_replaces_browser_lease_auth_with_provider_auth(
         f"GET {target} HTTP/1.1\r\n".encode()
         + b"Host: www.fbref.com\r\n"
         + b"User-Agent: browser-test\r\n"
+        + b"Connection: close\r\n"
+        + b"Proxy-Connection: close\r\n"
         + f"Proxy-Authorization: Basic {provider_auth}\r\n\r\n".encode()
     )
     assert forwarded.count(b"Proxy-Authorization:") == 1
@@ -9302,3 +9304,371 @@ def test_parent_retirement_post_replace_failure_cannot_reopen_a_new_phase(shared
     assert parent.flush()
     (marker,) = json.loads(Path(parent.path).read_text())["runs"].values()
     assert marker["retired"] and marker["spent_provider_bytes"] == 100
+
+
+# --- Phase 1B gateway core hardening regressions -----------------------------
+
+
+def test_transfermarkt_only_forbids_allow_legacy_noauth(shared_mod, monkeypatch, tmp_path):
+    with pytest.raises(SystemExit, match="allow-legacy-noauth"):
+        _boot_transfermarkt_only(
+            shared_mod,
+            monkeypatch,
+            tmp_path,
+            extra_argv=("--allow-legacy-noauth",),
+        )
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "",
+        "localhost",
+        "sub.localhost",
+        "metadata.local",
+        "host.internal",
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "::1",
+        "[::1]",
+        "::ffff:127.0.0.1",
+    ],
+)
+def test_unauthenticated_listener_blocks_non_public_targets(shared_mod, host):
+    assert shared_mod._lease_host_allowed(None, host, 443) is False
+
+
+def test_unauthenticated_listener_allows_public_target(shared_mod):
+    assert shared_mod._lease_host_allowed(None, "example.com", 443) is True
+
+
+def test_plain_http_forces_connection_close_and_closes_writers_on_429(
+    shared_mod, monkeypatch
+):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_fbref_lease(shared_mod, mgr, max_bytes=1000)
+    client_auth = base64.b64encode(f"lease:{lease.token}".encode()).decode()
+    upstream_writer = _FakeUpstreamWriter()
+    upstream_reader = _FakeUpstreamReader(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"
+    )
+
+    async def fake_open(host, port):
+        return upstream_reader, upstream_writer
+
+    monkeypatch.setattr(shared_mod, "_open_upstream_connection", fake_open)
+    client_writer = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(
+                [
+                    b"GET http://www.fbref.com/en/ HTTP/1.1\r\n",
+                    b"Host: www.fbref.com\r\n",
+                    b"Connection: keep-alive\r\n",
+                    b"Proxy-Connection: keep-alive\r\n",
+                    b"Keep-Alive: timeout=5, max=100\r\n",
+                    f"Proxy-Authorization: Basic {client_auth}\r\n".encode(),
+                    b"\r\n",
+                ]
+            ),
+            client_writer,
+            mgr,
+            require_lease=True,
+        )
+    )
+    forwarded = bytes(upstream_writer.data)
+    assert b"keep-alive" not in forwarded.lower()
+    assert b"Connection: close\r\nProxy-Connection: close\r\n" in forwarded
+
+    upstream_writer_429 = _FakeUpstreamWriter()
+    client_writer_429 = _ClientWriter()
+
+    async def refuse_write(*_args, **_kwargs):
+        return False
+
+    async def open_429(*_args):
+        return upstream_reader, upstream_writer_429
+
+    monkeypatch.setattr(shared_mod, "_open_upstream_connection", open_429)
+    monkeypatch.setattr(shared_mod, "_write_upstream", refuse_write)
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(
+                [
+                    b"GET http://www.fbref.com/en/ HTTP/1.1\r\n",
+                    b"Host: www.fbref.com\r\n",
+                    f"Proxy-Authorization: Basic {client_auth}\r\n".encode(),
+                    b"\r\n",
+                ]
+            ),
+            client_writer_429,
+            mgr,
+            require_lease=True,
+        )
+    )
+    assert b"429 Too Many Requests" in bytes(client_writer_429.payload)
+    assert upstream_writer_429.closed is True
+    assert client_writer_429.closed is True
+
+
+def test_utc_day_rollover_preserves_active_daily_reservations(shared_mod, monkeypatch):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_fbref_lease(shared_mod, mgr, max_bytes=1000)
+    shared_mod._daily_day = "2026-12-08"
+    shared_mod._daily_up_bytes = 500
+    shared_mod._daily_down_bytes = 200
+    assert shared_mod._reserve_lease_bytes(lease, 128) == 128
+    assert shared_mod._daily_reserved_bytes == 128
+
+    monkeypatch.setattr(shared_mod, "_utc_day", lambda: "2026-12-09")
+    shared_mod._refresh_daily_counter()
+    assert shared_mod._daily_day == "2026-12-09"
+    assert shared_mod._daily_up_bytes == 0
+    assert shared_mod._daily_down_bytes == 0
+    assert shared_mod._daily_reserved_bytes == 128
+
+
+def test_wait_for_reservation_turnover_has_bounded_ceiling(shared_mod, monkeypatch):
+    assert shared_mod.LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS == 5.0
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_sofascore_lease(shared_mod, mgr, budget=4096)
+    lease.expires_at = shared_mod._wall_time() + 3600.0
+    monkeypatch.setattr(shared_mod, "LEASE_RESERVATION_TURNOVER_TIMEOUT_SECONDS", 0.05)
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await shared_mod._wait_for_reservation_turnover(lease)
+
+    asyncio.run(exercise())
+
+
+def test_concurrent_sofascore_leases_share_parent_run_reservations_and_spend(shared_mod):
+    shared_mod.SOURCE_MODE = "sofascore-only"
+    shared_mod.SOFASCORE_MAX_ACTIVE_LEASES = 2
+    shared_mod.SOFASCORE_DAGRUN_BUDGET_BYTES = 1000
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    meta_a = _sofascore_context(run_id="scheduled__conc::season", budget=1000, task_id="task_a")
+    meta_b = _sofascore_context(run_id="scheduled__conc::season_fields", budget=1000, task_id="task_b")
+    lease_a = shared_mod._create_lease(mgr, max_bytes=1000, ttl_seconds=30, metadata=meta_a, require_context=True)
+    lease_b = shared_mod._create_lease(mgr, max_bytes=1000, ttl_seconds=30, metadata=meta_b, require_context=True)
+    shared_mod._begin_endpoint_request(lease_a, "event")
+    shared_mod._begin_endpoint_request(lease_b, "event")
+
+    reserved = shared_mod._reserve_lease_bytes(lease_a, 700)
+    assert reserved == 700
+    assert shared_mod._parent_run_reserved_bytes[("dag_ingest_sofascore", "scheduled__conc")] == 700
+    # When shared parent remaining drops below lease_b.max_bytes, lease_b sees lease_a's reservation.
+    lease_b.parent_run_cap_bytes = 1200
+    assert shared_mod._lease_remaining(lease_b) == 500
+
+    shared_mod._account_lease_bytes(lease_a, "www.sofascore.com", "down", 400)
+    assert lease_b.parent_run_spent_provider_bytes == lease_a.parent_run_spent_provider_bytes
+    assert lease_b.parent_run_spent_provider_bytes == 400
+    shared_mod._release_lease_reservation(lease_a, 700)
+    assert shared_mod._parent_run_reserved_bytes[("dag_ingest_sofascore", "scheduled__conc")] == 0
+
+
+def test_file_fallback_validates_entries_and_checks_backfill_overlap(
+    shared_mod, monkeypatch, tmp_path
+):
+    bad_file = tmp_path / "bad_proxies.txt"
+    bad_file.write_text("bad host name:10000:user:pass\n", encoding="utf-8")
+    with pytest.raises(shared_mod.ProxyPoolConfigurationError, match="hostname"):
+        shared_mod._residential_manager(
+            proxy_pool_json=None,
+            proxy_file=str(bad_file),
+            allow_file_fallback=True,
+        )
+
+    dup_file = tmp_path / "dup_proxies.txt"
+    dup_file.write_text(
+        "pool.example:10000:user:pass1\npool.example:10000:user:pass2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(shared_mod.ProxyPoolConfigurationError, match="duplicates"):
+        shared_mod._residential_manager(
+            proxy_pool_json=None,
+            proxy_file=str(dup_file),
+            allow_file_fallback=True,
+        )
+
+    good_file = tmp_path / "good_proxies.txt"
+    good_file.write_text("pool.example:10000:shared-user:pass1\n", encoding="utf-8")
+    backfill_json = json.dumps(
+        [{"host": "pool.example", "port": 10000, "username": "shared-user", "password": "p"}]
+    )
+    real_manager = shared_mod._residential_manager
+
+    def use_fallback_then_fail_overlap(**kwargs):
+        if kwargs.get("proxy_pool_json") == backfill_json:
+            raise AssertionError("overlap check must run before building backfill manager")
+        return real_manager(
+            proxy_pool_json=None,
+            proxy_file=str(good_file),
+            allow_file_fallback=True,
+        )
+
+    with monkeypatch.context() as patch:
+        _boot_args = [
+            "filter_proxy.py",
+            "--source-mode",
+            "transfermarkt-only",
+            "--out",
+            str(tmp_path / "bytes.json"),
+            "--pidfile",
+            str(tmp_path / "filter.pid"),
+            "--ledger",
+            str(tmp_path / "paid_requests.jsonl"),
+            "--transfermarkt-permit-state",
+            str(tmp_path / "tm_permits.json"),
+        ]
+        patch.setattr(shared_mod.sys, "argv", _boot_args)
+        patch.setattr(shared_mod, "_residential_manager", use_fallback_then_fail_overlap)
+        patch.setenv("PROXY_FILTER_CONTROL_TOKEN", "c" * 32)
+        patch.setenv("TM_PROXY_CONTROL_TOKEN", "t" * 32)
+        patch.setenv("PROXY_POOL_JSON", "")
+        patch.setenv("TRANSFERMARKT_BACKFILL_PROXY_POOL_JSON", backfill_json)
+        with pytest.raises(SystemExit, match="overlaps the production pool"):
+            asyncio.run(shared_mod.main())
+
+
+def test_dead_exit_unproven_tail_still_latches_if_lease_closes_concurrently(
+    shared_mod, monkeypatch
+):
+    mgr = _FakeManager(
+        ["http://u:p@pool.invalid:10000", "http://u:p@pool.invalid:10001"]
+    )
+    lease = _make_sofascore_lease(shared_mod, mgr, budget=65536)
+    _shrink_failover_timeouts(shared_mod, monkeypatch)
+    _relax_provider_head_timeout(shared_mod, monkeypatch)
+
+    head = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+
+    async def fake_open(host, port):
+        return _FakeUpstreamReader(head + b"x" * 2000), _FakeUpstreamWriter()
+
+    _patch_upstream_opener(shared_mod, monkeypatch, fake_open)
+    original_drain = shared_mod._drain_dead_exit_response
+
+    async def close_during_drain(*args, **kwargs):
+        lease.closed = True
+        return await original_drain(*args, **kwargs)
+
+    monkeypatch.setattr(shared_mod, "_drain_dead_exit_response", close_during_drain)
+    client_writer = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(_connect_header_lines(lease)),
+            client_writer,
+            mgr,
+            require_lease=True,
+        )
+    )
+    assert lease.accounting_uncertain is True
+    assert lease.accounting_uncertain_reason == "provider_connect_rejected_502"
+    assert client_writer.closed is True
+
+
+def test_control_dispatch_gated_by_allow_control_and_origin_form(
+    shared_mod, monkeypatch
+):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    called = []
+
+    async def fail_control(*_args, **_kwargs):
+        called.append(True)
+        return True
+
+    monkeypatch.setattr(shared_mod, "_handle_control", fail_control)
+
+    w1 = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader([b"GET /health HTTP/1.1\r\n", b"\r\n"]),
+            w1,
+            mgr,
+            require_lease=True,
+            allow_control=False,
+        )
+    )
+    assert called == []
+    assert b"407 Proxy Authentication Required" in bytes(w1.payload)
+
+    w2 = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(
+                [b"GET http://example.com/v1/leases HTTP/1.1\r\n", b"\r\n"]
+            ),
+            w2,
+            mgr,
+            require_lease=True,
+            allow_control=True,
+        )
+    )
+    assert called == []
+    assert b"407 Proxy Authentication Required" in bytes(w2.payload)
+
+
+def test_safe_redaction_canonical_userinfo_trailing_dot_and_zero_port(shared_mod):
+    shared_mod.CONTROL_TOKEN = "ctrl-secret-token-value-123456"
+    shared_mod.TRANSFERMARKT_CONTROL_TOKEN = "tm-secret-token-value-123456"
+    shared_mod.TRANSFERMARKT_BACKFILL_CONTROL_TOKEN = "tmbf-secret-token-value-1234"
+    err = RuntimeError(
+        "boom tm-secret-token-value-123456 and tmbf-secret-token-value-1234"
+    )
+    redacted = shared_mod._safe_accounting_exception(None, err)
+    assert "tm-secret-token-value-123456" not in redacted
+    assert "tmbf-secret-token-value-1234" not in redacted
+    assert "[REDACTED]" in redacted
+
+    canonical = shared_mod._canonical_url(
+        "https://SecretUser:SecretPass@WWW.SofaScore.com:8443/api/v1?token=abc&x=1#frag"
+    )
+    assert canonical == "https://www.sofascore.com:8443/api/v1?token=%5BREDACTED%5D&x=1"
+    assert "SecretUser" not in canonical and "SecretPass" not in canonical
+    malformed = shared_mod._canonical_url(
+        "https://SecretUser:SecretPass@example.com:badport/api/v1#frag"
+    )
+    assert malformed == "https://example.com:badport/api/v1"
+    assert "SecretUser" not in malformed and "SecretPass" not in malformed
+
+    shared_mod.BLOCKLIST = {"doubleclick.net"}
+    assert shared_mod._is_blocked("doubleclick.net.") is True
+    assert shared_mod._is_blocked("sub.doubleclick.net.") is True
+
+    assert shared_mod._proxy_target_host_port("CONNECT", "example.com:0") == ("", 0)
+    assert shared_mod._proxy_target_host_port("GET", "http://example.com:0/x") == ("", 0)
+
+
+def test_non_sofascore_provider_connect_rejection_closes_client_socket(
+    shared_mod, monkeypatch
+):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_fbref_lease(shared_mod, mgr, max_bytes=4096)
+    _shrink_failover_timeouts(shared_mod, monkeypatch)
+    _relax_provider_head_timeout(shared_mod, monkeypatch)
+    upstream_writer = _FakeUpstreamWriter()
+
+    async def fake_open(host, port):
+        return _FakeUpstreamReader(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+        ), upstream_writer
+
+    _patch_upstream_opener(shared_mod, monkeypatch, fake_open)
+    client_writer = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(_connect_header_lines(lease, host="www.fbref.com")),
+            client_writer,
+            mgr,
+            require_lease=True,
+        )
+    )
+    assert lease.accounting_uncertain is True
+    assert b"502 Bad Gateway" in bytes(client_writer.payload)
+    assert upstream_writer.closed is True
+    assert client_writer.closed is True

@@ -1520,6 +1520,7 @@ services:
       LOG_HTML: "false"
       CAPTCHA_SOLVER: none
       TZ: UTC
+      FLARESOLVERR_BLOCK_ADTECH: "true"
     shm_size: "1g"
     healthcheck:
       # v3.4.6 image dropped wget (only curl is present); /health returns
@@ -1613,9 +1614,9 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 1G
         reservations:
-          memory: 64M
+          memory: 256M
     networks:
       - backend
 
