@@ -35,6 +35,11 @@ SeaweedFS S3, каталог — Lakekeeper. Текущий фокус — Bronz
 
 - Сбор и контракты — `scrapers/<source>/`; запуски — по карте источников;
   общие задачи — `dags/utils/`; справочники — `configs/medallion/`.
+  Для нового и изменяемого кода используй opt-in примитивы в `scrapers/base/`
+  (`atomic_state.py`, `safe_raw.py`, `resource_guards.py`, `dag_env.py`) и держи
+  чистым проход `scripts/audit_scraper_guardrails.py` (без переписывания
+  стабильных legacy-парсеров). Допуск новых/спящих источников в Bronze и переход
+  Bronze → Silver регламентирует [чеклист источников и Silver](docs/operations/NEW-SOURCE-AND-SILVER-CHECKLIST.md).
 - Для transforms обязательны [Silver charter](docs/decisions/silver-charter.md),
   [SQL-памятка](dags/sql/silver/README.md), [Gold-дизайн](docs/design/gold-star-schema.md)
   и [правила имён](docs/decisions/canonical-naming.md).
@@ -82,7 +87,7 @@ SeaweedFS S3, каталог — Lakekeeper. Текущий фокус — Bronz
   зелёный CI, без модельного ревью) допустимо сливать после зелёного CI в рамках уже
   разрешённой задачи; high-risk изменения, смена контрактов, production-операции и
   платные расходы по-прежнему требуют явного разрешения владельца. Доставка — автоматом
-  по регламенту источника, ручная требует предусмотренного отдельного разрешения.
+  по регламенту источника и [контракту автодоставки](deploy/shared/auto_deliver_contract.md), ручная требует предусмотренного отдельного разрешения.
 - Каждая issue содержит секцию «Приёмка» по [шаблону](.github/ISSUE_TEMPLATE/task.md).
   Разрешение владельца на production/paid действие сохраняется. Допуск раздела в штатное
   расписание — после разрешённого bounded E2E/canary с receipt, readback и DQ одного запуска
@@ -95,7 +100,7 @@ SeaweedFS S3, каталог — Lakekeeper. Текущий фокус — Bronz
   merge, если нужна последующая приёмка; в таком PR не используй `Closes`/`Fixes`.
   Названия и доска — в [правилах tracker](.github/PROJECT_README.md).
 - Обновляй handoff и статус по доказательствам; держи `*-latest.md` компактными
-  (~150–250 строк / <15 КБ), перенося старую историю в `/root/handoffs/archive/`.
+  (~150–250 строк / <15 КБ) по [шаблону handoff](docs/operations/HANDOFF-TEMPLATE.md), перенося старую историю в `/root/handoffs/archive/`.
   Наблюдение продолжай в пределах разрешённой задачи через доступный `task-watch`;
   файл ожидания сам по себе не доказывает пробуждение. Уборка на общем хосте —
   штатным janitor без обходов.
