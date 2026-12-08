@@ -596,12 +596,23 @@ class FlareSolverrClient:
         except requests.exceptions.RequestException:
             return False
 
-    def create_session(self, session_id: str, proxy_url: Optional[str] = None) -> None:
+    def create_session(
+        self,
+        session_id: str,
+        proxy_url: Optional[str] = None,
+        *,
+        _destroy_on_timeout: bool = True,
+    ) -> None:
         """Create a named FlareSolverr browser session, optionally bound to a proxy."""
         payload: dict = {"cmd": "sessions.create", "session": session_id}
         if proxy_url:
             payload["proxy"] = _proxy_payload(proxy_url)
-        self._post(payload)
+        try:
+            self._post(payload)
+        except FlareSolverrTimeout:
+            if _destroy_on_timeout:
+                self.destroy_session(session_id)
+            raise
         # A fresh session re-solves the Cloudflare challenge → a cold-start.
         # Counting these is the cheapest signal for the dominant traffic driver
         # (issue #616): SoFIFA rotates every 4 requests, WhoScored every 8–10.
@@ -901,7 +912,7 @@ class FlareSolverrClient:
     def __enter__(self) -> Tuple["FlareSolverrClient", str]:
         session_id = f"fs-{uuid.uuid4().hex[:8]}"
         try:
-            self.create_session(session_id)
+            self.create_session(session_id, _destroy_on_timeout=False)
         except Exception:
             # A lost create response may still have created the server-side
             # browser. The deterministic id makes best-effort cleanup safe.

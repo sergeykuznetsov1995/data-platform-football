@@ -48,6 +48,18 @@ services:
       - /var/lib/clubelo-gw/bytes.json
       - --ledger
       - /var/lib/clubelo-gw/paid_requests.jsonl
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8899/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
     volumes:
       - type: bind
         source: ${CLUBELO_RELEASE_ROOT:?set frozen repository outside /opt/airflow}

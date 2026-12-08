@@ -7,6 +7,8 @@ Supports both undetected-chromedriver and standard Selenium drivers.
 """
 
 import logging
+import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from typing import List, Optional
@@ -64,6 +66,43 @@ class DriverFactory:
     def proxy_extension_path(self) -> Optional[str]:
         """Get path to proxy extension (if created)."""
         return self._proxy_extension_path
+
+    def cleanup_proxy_extension(self) -> None:
+        """Remove temporary proxy auth extension directory if present."""
+        ext_path = self._proxy_extension_path
+        self._proxy_extension_path = None
+        if not ext_path:
+            return
+        extension_dir = os.path.dirname(ext_path)
+        if extension_dir and os.path.exists(extension_dir):
+            shutil.rmtree(extension_dir, ignore_errors=True)
+
+    def _apply_proxy_options(self, options) -> None:
+        """Configure proxy on ChromeOptions without exposing credentials in argv."""
+        if not self.config.proxy:
+            options.add_argument('--no-proxy-server')
+            return
+        proxy_info = parse_proxy_url(self.config.proxy)
+        if proxy_info['username'] is not None or proxy_info['password'] is not None:
+            self._proxy_extension_path = create_proxy_auth_extension(
+                proxy_host=proxy_info['host'],
+                proxy_port=proxy_info['port'],
+                proxy_user=proxy_info['username'] or '',
+                proxy_pass=proxy_info['password'] or '',
+                proxy_scheme=proxy_info['scheme'],
+            )
+            options.add_extension(self._proxy_extension_path)
+            logger.info(
+                f"Using proxy auth extension for "
+                f"{proxy_info['host']}:{proxy_info['port']}"
+            )
+        else:
+            proxy_url = (
+                f"{proxy_info['scheme']}://"
+                f"{proxy_info['host']}:{proxy_info['port']}"
+            )
+            options.add_argument(f'--proxy-server={proxy_url}')
+            logger.info(f"Using proxy: {proxy_url}")
 
     def create_driver(self):
         """
@@ -140,32 +179,7 @@ class DriverFactory:
             options.add_argument(f'--user-agent={self.config.user_agent}')
 
         # Handle proxy settings
-        if self.config.proxy:
-            proxy_info = parse_proxy_url(self.config.proxy)
-
-            if proxy_info['username'] and proxy_info['password']:
-                # Proxy with authentication - use extension
-                self._proxy_extension_path = create_proxy_auth_extension(
-                    proxy_host=proxy_info['host'],
-                    proxy_port=proxy_info['port'],
-                    proxy_user=proxy_info['username'],
-                    proxy_pass=proxy_info['password'],
-                )
-                options.add_extension(self._proxy_extension_path)
-                logger.info(
-                    f"Using proxy auth extension for "
-                    f"{proxy_info['host']}:{proxy_info['port']}"
-                )
-            else:
-                # Proxy without authentication - use command line
-                proxy_url = (
-                    f"{proxy_info['scheme']}://"
-                    f"{proxy_info['host']}:{proxy_info['port']}"
-                )
-                options.add_argument(f'--proxy-server={proxy_url}')
-                logger.info(f"Using proxy: {proxy_url}")
-        else:
-            options.add_argument('--no-proxy-server')
+        self._apply_proxy_options(options)
 
         for arg in self.config.extra_arguments:
             options.add_argument(arg)
@@ -177,16 +191,19 @@ class DriverFactory:
         chromedriver_path = self._find_chromedriver()
 
         # Create driver with use_subprocess for better detection evasion
-        driver = uc.Chrome(
-            options=options,
-            version_main=version_main,
-            use_subprocess=True,
-            driver_executable_path=chromedriver_path,
-        )
-        driver.set_page_load_timeout(self.config.page_load_timeout)
-        driver.implicitly_wait(self.config.implicit_wait)
-
-        return driver
+        try:
+            driver = uc.Chrome(
+                options=options,
+                version_main=version_main,
+                use_subprocess=True,
+                driver_executable_path=chromedriver_path,
+            )
+            driver.set_page_load_timeout(self.config.page_load_timeout)
+            driver.implicitly_wait(self.config.implicit_wait)
+            return driver
+        except BaseException:
+            self.cleanup_proxy_extension()
+            raise
 
     def _create_standard_driver(self):
         """Create standard Chrome driver (fallback)."""
@@ -211,19 +228,19 @@ class DriverFactory:
         options.add_argument('--disable-blink-features=AutomationControlled')
 
         # Handle proxy settings - bypass system proxy if no explicit proxy configured
-        if self.config.proxy:
-            options.add_argument(f'--proxy-server={self.config.proxy}')
-        else:
-            options.add_argument('--no-proxy-server')
+        self._apply_proxy_options(options)
 
         if self.config.user_agent:
             options.add_argument(f'--user-agent={self.config.user_agent}')
 
-        driver = webdriver.Chrome(options=options)
-        driver.set_page_load_timeout(self.config.page_load_timeout)
-        driver.implicitly_wait(self.config.implicit_wait)
-
-        return driver
+        try:
+            driver = webdriver.Chrome(options=options)
+            driver.set_page_load_timeout(self.config.page_load_timeout)
+            driver.implicitly_wait(self.config.implicit_wait)
+            return driver
+        except BaseException:
+            self.cleanup_proxy_extension()
+            raise
 
     def _detect_chrome_version(self) -> Optional[int]:
         """

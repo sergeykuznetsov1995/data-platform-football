@@ -199,6 +199,8 @@ def test_clubelo_compose_environment_wiring():
     assert service["volumes"][0]["read_only"] is True
     assert service["networks"] == ["dp-backend"]
     assert gateway["networks"]["dp-backend"]["external"] is True
+    assert "healthcheck" in service
+    assert service["deploy"]["resources"]["limits"]["memory"] == "1G"
 
 
 def test_gateway_caps_cover_solver_and_history(mod):

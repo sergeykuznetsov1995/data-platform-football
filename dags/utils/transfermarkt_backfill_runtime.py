@@ -1032,16 +1032,25 @@ def strict_cutover_preflight(
     if raw_store is None:
         raise BackfillRuntimeError("Transfermarkt raw store is unavailable")
 
-    if proxy_health_get is None:
-        import requests
-
-        proxy_health_get = requests.get
     try:
-        response = proxy_health_get(
-            f"{proxy_url}/v1/auth-check",
-            headers={"X-Proxy-Control-Token": proxy_token},
-            timeout=5,
-        )
+        if proxy_health_get is None:
+            import requests
+
+            with requests.Session() as health_session:
+                health_session.trust_env = False
+                response = health_session.get(
+                    f"{proxy_url}/v1/auth-check",
+                    headers={"X-Proxy-Control-Token": proxy_token},
+                    timeout=5,
+                    allow_redirects=False,
+                )
+        else:
+            response = proxy_health_get(
+                f"{proxy_url}/v1/auth-check",
+                headers={"X-Proxy-Control-Token": proxy_token},
+                timeout=5,
+                allow_redirects=False,
+            )
         status_code = int(getattr(response, "status_code", 0) or 0)
         health = response.json()
     except Exception as exc:  # noqa: BLE001 - network adapter boundary

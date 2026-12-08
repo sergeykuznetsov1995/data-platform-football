@@ -676,3 +676,44 @@ class TestClassifyError:
     def test_unknown_errors(self):
         assert classify_error("Some random error") == 'unknown'
         assert classify_error("") == 'unknown'
+
+
+class TestProxySecurityAndConcurrency:
+    def test_proxy_repr_hides_credentials_and_quotes_special_chars(self):
+        proxy = Proxy(host='proxy.invalid', port=8080, username='u@1', password='p:s/word')
+        assert 'p:s/word' not in repr(proxy)
+        assert 'u@1' not in repr(proxy)
+        assert proxy.url == 'http://u%401:p%3As%2Fword@proxy.invalid:8080'
+
+    def test_timeout_ban_does_not_reban_on_different_error_after_auto_unban(self):
+        manager = ProxyManager(unban_cooldown_seconds=600.0)
+        manager.config.min_success_rate = 0.0
+        manager.add_proxy('proxy1.invalid', 8080)
+        proxy = manager.get_proxy()
+        manager.record_result(proxy, success=False, error_type='timeout')
+        assert proxy.is_banned is True
+        proxy.banned_at = time.time() - 601.0
+        assert manager.get_proxy() is proxy
+        # Different error type must not trip the stale timeout_ban_threshold check.
+        manager.record_result(proxy, success=False, error_type='rate_limit')
+        assert proxy.is_banned is False
+        # Subsequent success clears error_counts.
+        manager.record_result(proxy, success=True)
+        assert proxy.error_counts == {}
+
+    def test_cooldown_fallback_picks_earliest_last_used(self):
+        manager = ProxyManager(rotation_strategy='round_robin', cooldown_seconds=60.0)
+        manager.add_proxy('newer.invalid', 8080)
+        manager.add_proxy('older.invalid', 8080)
+        now = time.time()
+        manager._proxies[0].last_used = now - 5.0
+        manager._proxies[1].last_used = now - 30.0
+        selected = manager.get_proxy(respect_cooldown=True)
+        assert selected.host == 'older.invalid'
+
+    def test_add_proxy_validates_host_and_port(self):
+        manager = ProxyManager()
+        with pytest.raises(ValueError):
+            manager.add_proxy('', 8080)
+        with pytest.raises(ValueError):
+            manager.add_proxy('proxy.invalid', 70000)

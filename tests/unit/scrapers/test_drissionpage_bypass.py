@@ -366,3 +366,61 @@ class TestDrissionPageXvfb:
 
         # Display may or may not be None depending on import caching
         # Key is no exception is raised
+
+    def test_create_options_refuses_authenticated_proxy_without_direct_fallback(self):
+        from scrapers.base.browser.drissionpage_bypass import DrissionPageBypass
+
+        mock_options = MagicMock()
+        bypass = DrissionPageBypass(proxy="proxy.invalid:8080:alice:secret")
+        with patch(
+            "scrapers.base.browser.drissionpage_bypass._import_drissionpage",
+            return_value=(MagicMock(), lambda: mock_options),
+        ), patch("shutil.which", return_value="/usr/bin/chromium"):
+            with pytest.raises(ValueError, match="refusing direct fallback"):
+                bypass._create_options()
+
+    def test_parse_proxy_url_and_redact_credentials_on_error(self, caplog):
+        from scrapers.base.browser.drissionpage_bypass import DrissionPageBypass
+
+        bypass = DrissionPageBypass(proxy="http://alice:supersecret@proxy.invalid:8080")
+        parsed = bypass._parse_proxy("http://alice:supersecret@proxy.invalid:8080")
+        assert parsed["host"] == "proxy.invalid"
+        assert parsed["port"] == 8080
+        assert parsed["username"] == "alice"
+
+        with patch(
+            "scrapers.base.browser.drissionpage_bypass._import_drissionpage",
+            return_value=(MagicMock(), MagicMock()),
+        ), patch.object(bypass, "_create_options", side_effect=RuntimeError("boom http://alice:supersecret@proxy.invalid:8080")):
+            res = bypass.get_page("https://example.com")
+        assert res is None
+        assert "supersecret" not in caplog.text
+
+    def test_xvfb_restores_previous_display(self, monkeypatch):
+        import os
+        from scrapers.base.browser.drissionpage_bypass import DrissionPageBypass
+
+        # Case 1: DISPLAY originally set; real pyvirtualdisplay mutates DISPLAY inside start().
+        monkeypatch.setenv("DISPLAY", ":99")
+        bypass = DrissionPageBypass()
+        mock_display = Mock()
+        mock_display.new_display_var = ":42"
+        mock_display.start.side_effect = lambda: os.environ.__setitem__("DISPLAY", ":42")
+        mock_display.stop.side_effect = lambda: os.environ.__setitem__("DISPLAY", ":99")
+        with patch("pyvirtualdisplay.Display", return_value=mock_display):
+            bypass._start_xvfb()
+            assert os.environ["DISPLAY"] == ":42"
+        bypass._stop_xvfb()
+        assert os.environ["DISPLAY"] == ":99"
+
+        # Case 2: DISPLAY originally unset; must stay unset after _stop_xvfb().
+        monkeypatch.delenv("DISPLAY", raising=False)
+        bypass2 = DrissionPageBypass()
+        mock_display2 = Mock()
+        mock_display2.new_display_var = ":43"
+        mock_display2.start.side_effect = lambda: os.environ.__setitem__("DISPLAY", ":43")
+        with patch("pyvirtualdisplay.Display", return_value=mock_display2):
+            bypass2._start_xvfb()
+            assert os.environ["DISPLAY"] == ":43"
+        bypass2._stop_xvfb()
+        assert "DISPLAY" not in os.environ

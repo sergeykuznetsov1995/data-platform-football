@@ -2,6 +2,7 @@
 
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -11,7 +12,14 @@ _UPSTREAM_FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{16}\Z", re.ASCII)
 
 
 class ClubEloLease:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        close_timeout_seconds: float = 15.0,
+        close_poll_interval_seconds: float = 0.25,
+        _sleep=time.sleep,
+        _monotonic=time.monotonic,
+    ):
         self.session = requests.Session()
         self.session.trust_env = False
         self.url = os.environ.get(
@@ -21,6 +29,10 @@ class ClubEloLease:
         self.token = None
         self.proxy_url = None
         self.upstream_fingerprint = None
+        self._close_timeout_seconds = max(0.0, float(close_timeout_seconds))
+        self._close_poll_interval_seconds = max(0.01, float(close_poll_interval_seconds))
+        self._sleep = _sleep
+        self._monotonic = _monotonic
 
     def acquire(self):
         control_token = os.environ.get("CLUBELO_PROXY_CONTROL_TOKEN", "").strip()
@@ -79,12 +91,24 @@ class ClubEloLease:
     def close(self):
         try:
             if self.lease_id and self.token:
-                lease_id, self.lease_id = self.lease_id, None
-                with self.session.delete(
-                    self.url + "/v1/leases/" + quote(lease_id, safe=""),
-                    headers={"Authorization": "Bearer " + self.token},
-                    timeout=15, allow_redirects=False,
-                ) as response:
-                    response.raise_for_status()
+                lease_id = self.lease_id
+                target_url = self.url + "/v1/leases/" + quote(lease_id, safe="")
+                headers = {"Authorization": "Bearer " + self.token}
+                deadline = self._monotonic() + self._close_timeout_seconds
+                while True:
+                    with self.session.delete(
+                        target_url,
+                        headers=headers,
+                        timeout=15,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status_code == 409:
+                            remaining = deadline - self._monotonic()
+                            if remaining > 0:
+                                self._sleep(min(self._close_poll_interval_seconds, remaining))
+                                continue
+                        response.raise_for_status()
+                        self.lease_id = None
+                        break
         finally:
             self.session.close()

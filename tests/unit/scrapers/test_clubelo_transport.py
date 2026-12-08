@@ -704,3 +704,15 @@ def test_attempt_record_sanitizes_non_fingerprint_values(bootstrap, caplog, fing
     assert len(records) == 1
     assert records[0]["upstream_fingerprint"] is None
     assert records[0]["lease_id"] == "lease-7741"
+
+
+def test_transport_close_clears_proxies_and_rejects_oversized_response(monkeypatch):
+    from scrapers.clubelo import transport as ce_transport
+
+    monkeypatch.setattr(ce_transport, "MAX_RESPONSE_BYTES", 8)
+    session = FakeSession({"/Ranking": FakeResponse(200, b"0123456789")})
+    with _transport(session) as t:
+        t.session.proxies = {"https": "http://lease:tok@clubelo_proxy_filter:8900"}
+        with pytest.raises(ClubEloFetchError, match="exceeded"):
+            t.get("/Ranking")
+    assert session.proxies == {}

@@ -580,3 +580,18 @@ class TestReadVersions:
 
         assert 260035 in df.index
         assert reader.get.call_args.args[0] == 'https://sofifa.com'
+
+    def test_init_failure_destroys_created_session_and_get_disables_media(self, mock_fs_client):
+        import soccerdata as sd
+        from scrapers.sofifa.flaresolverr_reader import FlareSolverrSoFIFAReader
+
+        with patch.object(sd.SoFIFA, '__init__', side_effect=RuntimeError('read_versions boom')):
+            with pytest.raises(RuntimeError, match='read_versions boom'):
+                FlareSolverrSoFIFAReader(flaresolverr_url='http://flaresolverr:8191')
+        assert mock_fs_client.create_session.call_count == 1
+        assert mock_fs_client.destroy_session.call_count == 1
+
+    def test_fs_get_passes_disable_media_true(self, mock_fs_client, reader):
+        mock_fs_client.get.return_value = {'html': '<html>ok</html>', 'status': 200}
+        reader._download_and_save('https://sofifa.com/')
+        assert mock_fs_client.get.call_args.kwargs.get('disable_media') is True

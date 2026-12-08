@@ -76,3 +76,52 @@ class TestDriverFactoryCFInvariants:
         assert "--use-angle=swiftshader" in options.arguments
         # Sanity: options were actually built (guards against a no-op test).
         assert "--no-sandbox" in options.arguments
+
+    def test_standard_driver_uses_extension_for_auth_proxy(self):
+        """_create_standard_driver must never pass user:pass@ in --proxy-server."""
+        import os
+        from scrapers.base.browser.driver_factory import (
+            BrowserConfig,
+            DriverFactory,
+        )
+
+        factory = DriverFactory(BrowserConfig(proxy="http://user1:secretPass@proxy.invalid:9000"))
+        try:
+            with patch("selenium.webdriver.Chrome") as mock_chrome:
+                factory._create_standard_driver()
+                options = mock_chrome.call_args.kwargs["options"]
+
+            assert not any("secretPass" in arg or "user1" in arg for arg in options.arguments)
+            assert factory.proxy_extension_path is not None
+            assert os.path.exists(factory.proxy_extension_path)
+        finally:
+            factory.cleanup_proxy_extension()
+
+    def test_undetected_driver_cleans_extension_on_chrome_failure(self):
+        import os
+        from scrapers.base.browser.driver_factory import (
+            BrowserConfig,
+            DriverFactory,
+        )
+
+        mock_options = MagicMock()
+        mock_uc = MagicMock()
+        mock_uc.ChromeOptions.return_value = mock_options
+        mock_uc.Chrome.side_effect = RuntimeError("chrome launch failed")
+
+        factory = DriverFactory(BrowserConfig(proxy="http://u:p@proxy.invalid:8080"))
+        created_ext_paths = []
+        mock_options.add_extension.side_effect = lambda path: created_ext_paths.append(path)
+
+        with patch("scrapers.base.browser.driver_factory.uc", mock_uc), patch(
+            "scrapers.base.browser.driver_factory.find_chrome_binary",
+            return_value="/usr/bin/chromium",
+        ), patch.object(factory, "_detect_chrome_version", return_value=120), patch.object(
+            factory, "_find_chromedriver", return_value="/usr/bin/chromedriver"
+        ):
+            with pytest.raises(RuntimeError, match="chrome launch failed"):
+                factory._create_undetected_driver()
+
+        assert len(created_ext_paths) == 1
+        assert not os.path.exists(os.path.dirname(created_ext_paths[0]))
+        assert factory.proxy_extension_path is None

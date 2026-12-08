@@ -1769,3 +1769,24 @@ def test_http_client_close_closes_proxy_filter_lease_provider_session():
     session.close.assert_called_once_with()
     assert provider._control_client is None
     assert callable(provider.close)
+
+
+@pytest.mark.unit
+def test_proxy_filter_lease_provider_sets_trust_env_false_and_rejects_url_creds():
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider
+
+    with pytest.raises(ValueError, match='embedded credentials'):
+        ProxyFilterLeaseProvider(
+            'http://u:p@transfermarkt_gw:8899',
+            control_token='k' * 32,
+        )
+
+    provider = ProxyFilterLeaseProvider(
+        'http://transfermarkt_gw:8899',
+        control_token='k' * 32,
+    )
+    try:
+        client = provider._client()
+        assert client.trust_env is False
+    finally:
+        provider.close_session()

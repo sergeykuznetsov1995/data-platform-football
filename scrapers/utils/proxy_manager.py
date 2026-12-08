@@ -15,15 +15,18 @@ Features:
 
 import logging
 import random
+import re
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, unquote, urlparse
 
 logger = logging.getLogger(__name__)
+_PROXY_CRED_URL_RE = re.compile(r'([a-zA-Z0-9+.-]+://)([^/\s:@]+):([^/\s:@]+)@')
 
 
 class ErrorType(Enum):
@@ -51,8 +54,8 @@ class Proxy:
     host: str
     port: int
     proxy_type: ProxyType = ProxyType.HTTP
-    username: Optional[str] = None
-    password: Optional[str] = None
+    username: Optional[str] = field(default=None, repr=False)
+    password: Optional[str] = field(default=None, repr=False)
 
     # Statistics
     success_count: int = 0
@@ -72,7 +75,7 @@ class Proxy:
         """Get proxy URL."""
         auth = ''
         if self.username and self.password:
-            auth = f'{self.username}:{self.password}@'
+            auth = f"{quote(self.username, safe='')}:{quote(self.password, safe='')}@"
 
         protocol = self.proxy_type.value
         if self.proxy_type == ProxyType.TOR:
@@ -85,7 +88,7 @@ class Proxy:
         """HTTP URL used by requests/soccerdata and pool exclusions."""
         auth = ''
         if self.username and self.password:
-            auth = f'{self.username}:{self.password}@'
+            auth = f"{quote(self.username, safe='')}:{quote(self.password, safe='')}@"
         return f'http://{auth}{self.host}:{self.port}'
 
     @property
@@ -128,6 +131,7 @@ class Proxy:
         self.last_used = time.time()
         self.is_banned = False
         self.banned_at = None
+        self.error_counts.clear()
 
     def record_failure(self, error_type: str = 'unknown') -> None:
         """
@@ -231,10 +235,10 @@ class ProxyManager:
             unban_cooldown_seconds=unban_cooldown_seconds,
         )
 
+        self._lock = threading.RLock()
         self._proxies: List[Proxy] = []
         self._current_index = 0
         self._consecutive_failures: Dict[str, int] = {}
-        self._error_type_counts: Dict[str, Dict[str, int]] = {}  # proxy_key -> error_type -> count
 
         if use_tor:
             self._setup_tor()
@@ -267,15 +271,22 @@ class ProxyManager:
             username: Optional auth username
             password: Optional auth password
         """
+        clean_host = (host or '').strip()
+        if not clean_host:
+            raise ValueError("Proxy host must not be empty")
+        port_num = int(port)
+        if not (1 <= port_num <= 65535):
+            raise ValueError(f"Proxy port out of range: {port_num}")
         proxy = Proxy(
-            host=host,
-            port=port,
+            host=clean_host,
+            port=port_num,
             proxy_type=proxy_type,
             username=username,
             password=password,
         )
-        self._proxies.append(proxy)
-        logger.debug(f"Added proxy {host}:{port}")
+        with self._lock:
+            self._proxies.append(proxy)
+        logger.debug(f"Added proxy {clean_host}:{port_num}")
 
     def add_proxy_url(self, url: str) -> None:
         """
@@ -296,10 +307,10 @@ class ProxyManager:
 
         self.add_proxy(
             host=parsed.hostname or '',
-            port=parsed.port or 8080,
+            port=8080 if parsed.port is None else parsed.port,
             proxy_type=proxy_type,
-            username=parsed.username,
-            password=parsed.password,
+            username=unquote(parsed.username) if parsed.username is not None else None,
+            password=unquote(parsed.password) if parsed.password is not None else None,
         )
 
     def load_from_file(self, filepath: str) -> int:
@@ -321,7 +332,8 @@ class ProxyManager:
                         self.add_proxy_url(line)
                         count += 1
                     except Exception as e:
-                        logger.warning(f"Failed to parse proxy URL: {e}")
+                        safe_err = _PROXY_CRED_URL_RE.sub(r'\1***:***@', str(e))
+                        logger.warning(f"Failed to parse proxy URL ({type(e).__name__}): {safe_err}")
 
         logger.info(f"Loaded {count} proxies from {filepath}")
         return count
@@ -500,79 +512,111 @@ class ProxyManager:
             Proxy instance or None if no proxy can become available within the
             optional bounded wait.
         """
-        self._reactivate_expired_bans()
-        available = [
-            p for p in self._proxies
-            if not p.is_banned
-            and (not excluded_http_urls or p.http_url not in excluded_http_urls)
-        ]
+        while True:
+            wait_seconds = 0.0
+            with self._lock:
+                self._reactivate_expired_bans()
+                available = [
+                    p for p in self._proxies
+                    if not p.is_banned
+                    and (not excluded_http_urls or p.http_url not in excluded_http_urls)
+                ]
 
-        if not available:
-            logger.warning("No available proxies")
-            return None
+                if not available:
+                    logger.warning("No available proxies")
+                    return None
 
-        now = time.time()
+                now = time.time()
 
-        # Filter by cooldown if enabled
-        if respect_cooldown and self.config.cooldown_seconds > 0:
-            cooled_down = [
-                p for p in available
-                if now - p.last_used >= self.config.cooldown_seconds
-            ]
-            if cooled_down:
-                available = cooled_down
-            else:
-                # Legacy callers keep the old immediate-fallback behaviour.
-                # Paid browser sessions pass a bound: silently reusing a hot
-                # exit defeats quarantine and commonly produces another 403.
-                available = sorted(available, key=lambda p: p.last_used)
-                wait_seconds = max(
-                    0.0,
-                    self.config.cooldown_seconds
-                    - (now - available[0].last_used),
-                )
-                if max_cooldown_wait_seconds is not None:
-                    maximum = max(0.0, float(max_cooldown_wait_seconds))
-                    if wait_seconds > maximum:
-                        logger.warning(
-                            "No proxy leaves cooldown within %.1fs "
-                            "(earliest %.1fs)",
-                            maximum,
-                            wait_seconds,
-                        )
-                        return None
-                    logger.info(
-                        "All %d proxies are cooling down; waiting %.1fs",
-                        len(available),
-                        wait_seconds,
-                    )
-                    (sleep or time.sleep)(wait_seconds)
-                    earliest = available[0].last_used
-                    available = [
-                        proxy
-                        for proxy in available
-                        if proxy.last_used == earliest
+                # Filter by cooldown if enabled
+                if respect_cooldown and self.config.cooldown_seconds > 0:
+                    cooled_down = [
+                        p for p in available
+                        if now - p.last_used >= self.config.cooldown_seconds
                     ]
+                    if cooled_down:
+                        available = cooled_down
+                    else:
+                        # Paid browser sessions pass a bound: silently reusing a hot
+                        # exit defeats quarantine and commonly produces another 403.
+                        available = sorted(available, key=lambda p: p.last_used)
+                        wait_seconds = max(
+                            0.0,
+                            self.config.cooldown_seconds
+                            - (now - available[0].last_used),
+                        )
+                        if max_cooldown_wait_seconds is not None:
+                            maximum = max(0.0, float(max_cooldown_wait_seconds))
+                            if wait_seconds > maximum:
+                                logger.warning(
+                                    "No proxy leaves cooldown within %.1fs "
+                                    "(earliest %.1fs)",
+                                    maximum,
+                                    wait_seconds,
+                                )
+                                return None
+                            logger.info(
+                                "All %d proxies are cooling down; waiting %.1fs",
+                                len(available),
+                                wait_seconds,
+                            )
+                            if wait_seconds <= 0.0:
+                                earliest = available[0].last_used
+                                available = [
+                                    proxy
+                                    for proxy in available
+                                    if proxy.last_used == earliest
+                                ]
+                        else:
+                            logger.debug(
+                                "All %d proxies in cooldown; selecting the one with "
+                                "the shortest remaining wait",
+                                len(available),
+                            )
+                            earliest = available[0].last_used
+                            available = [
+                                proxy
+                                for proxy in available
+                                if proxy.last_used == earliest
+                            ]
+
+                if wait_seconds <= 0.0 or max_cooldown_wait_seconds is None:
+                    if self.config.rotation_strategy == 'random':
+                        return random.choice(available)
+
+                    elif self.config.rotation_strategy == 'weighted':
+                        # Weight by success rate
+                        weights = [p.success_rate for p in available]
+                        return random.choices(available, weights=weights, k=1)[0]
+
+                    else:  # round_robin
+                        self._current_index = self._current_index % len(available)
+                        proxy = available[self._current_index]
+                        self._current_index += 1
+                        return proxy
+
+            (sleep or time.sleep)(wait_seconds)
+            with self._lock:
+                candidates = [
+                    p for p in self._proxies
+                    if not p.is_banned
+                    and (not excluded_http_urls or p.http_url not in excluded_http_urls)
+                ]
+                if not candidates:
+                    return None
+                candidates = sorted(candidates, key=lambda p: p.last_used)
+                earliest = candidates[0].last_used
+                available = [p for p in candidates if p.last_used == earliest]
+                if self.config.rotation_strategy == 'random':
+                    return random.choice(available)
+                elif self.config.rotation_strategy == 'weighted':
+                    weights = [p.success_rate for p in available]
+                    return random.choices(available, weights=weights, k=1)[0]
                 else:
-                    logger.debug(
-                        "All %d proxies in cooldown; selecting the one with "
-                        "the shortest remaining wait",
-                        len(available),
-                    )
-
-        if self.config.rotation_strategy == 'random':
-            return random.choice(available)
-
-        elif self.config.rotation_strategy == 'weighted':
-            # Weight by success rate
-            weights = [p.success_rate for p in available]
-            return random.choices(available, weights=weights, k=1)[0]
-
-        else:  # round_robin
-            self._current_index = self._current_index % len(available)
-            proxy = available[self._current_index]
-            self._current_index += 1
-            return proxy
+                    self._current_index = self._current_index % len(available)
+                    proxy = available[self._current_index]
+                    self._current_index += 1
+                    return proxy
 
     def record_result(
         self,
@@ -590,68 +634,70 @@ class ProxyManager:
             error_type: Type of error if failed (rate_limit, forbidden, cloudflare, etc.)
             response_time: Response time in seconds
         """
-        proxy_key = f"{proxy.host}:{proxy.port}"
+        with self._lock:
+            proxy_key = f"{proxy.host}:{proxy.port}"
 
-        # Record response time if provided
-        if response_time is not None:
-            proxy.record_response_time(response_time)
+            # Record response time if provided
+            if response_time is not None:
+                proxy.record_response_time(response_time)
 
-        if success:
-            proxy.record_success()
-            self._consecutive_failures[proxy_key] = 0
-        else:
-            error_type = error_type or 'unknown'
-            proxy.record_failure(error_type)
-            self._consecutive_failures[proxy_key] = (
-                self._consecutive_failures.get(proxy_key, 0) + 1
-            )
-
-            # Track error types per proxy
-            if proxy_key not in self._error_type_counts:
-                self._error_type_counts[proxy_key] = {}
-            self._error_type_counts[proxy_key][error_type] = (
-                self._error_type_counts[proxy_key].get(error_type, 0) + 1
-            )
-
-            # Ban faster for Cloudflare blocks
-            cloudflare_failures = proxy.error_counts.get('cloudflare', 0)
-            if cloudflare_failures >= self.config.cloudflare_ban_threshold:
-                logger.warning(
-                    f"Proxy {proxy_key} banned due to {cloudflare_failures} Cloudflare blocks"
+            if success:
+                proxy.record_success()
+                self._consecutive_failures[proxy_key] = 0
+            else:
+                error_type = error_type or 'unknown'
+                proxy.record_failure(error_type)
+                self._consecutive_failures[proxy_key] = (
+                    self._consecutive_failures.get(proxy_key, 0) + 1
                 )
-                proxy.mark_banned()
-                return
 
-            # Ban immediately on timeout — dead proxies waste ~10s each and
-            # round-robin keeps picking them until ban_threshold=5 consecutive.
-            timeout_failures = proxy.error_counts.get('timeout', 0)
-            if timeout_failures >= self.config.timeout_ban_threshold:
-                logger.warning(
-                    f"Proxy {proxy_key} banned after {timeout_failures} timeout(s)"
-                )
-                proxy.mark_banned()
-                return
+                # Ban faster for Cloudflare blocks
+                cloudflare_failures = proxy.error_counts.get('cloudflare', 0)
+                if (
+                    error_type == 'cloudflare'
+                    and cloudflare_failures >= self.config.cloudflare_ban_threshold
+                ):
+                    logger.warning(
+                        f"Proxy {proxy_key} banned due to {cloudflare_failures} Cloudflare blocks"
+                    )
+                    proxy.mark_banned()
+                    return
 
-            # Check if should ban based on consecutive failures
-            total_attempts = proxy.success_count + proxy.failure_count
-            if self._consecutive_failures[proxy_key] >= self.config.ban_threshold:
-                proxy.mark_banned()
-            elif (
-                total_attempts >= self.config.ban_threshold
-                and proxy.success_rate < self.config.min_success_rate
-            ):
-                # Only apply the success-rate gate once the proxy has enough
-                # attempts for the rate to be meaningful — otherwise a single
-                # transient failure (0/1=0 < min_success_rate) permabans a fresh
-                # proxy and can wipe the whole pool in one rotation pass (#470).
-                proxy.mark_banned()
+                # Ban immediately on timeout — dead proxies waste ~10s each and
+                # round-robin keeps picking them until ban_threshold=5 consecutive.
+                timeout_failures = proxy.error_counts.get('timeout', 0)
+                if (
+                    error_type == 'timeout'
+                    and timeout_failures >= self.config.timeout_ban_threshold
+                ):
+                    logger.warning(
+                        f"Proxy {proxy_key} banned after {timeout_failures} timeout(s)"
+                    )
+                    proxy.mark_banned()
+                    return
+
+                # Check if should ban based on consecutive failures
+                total_attempts = proxy.success_count + proxy.failure_count
+                if self._consecutive_failures[proxy_key] >= self.config.ban_threshold:
+                    proxy.mark_banned()
+                elif (
+                    total_attempts >= self.config.ban_threshold
+                    and proxy.success_rate < self.config.min_success_rate
+                ):
+                    # Only apply the success-rate gate once the proxy has enough
+                    # attempts for the rate to be meaningful — otherwise a single
+                    # transient failure (0/1=0 < min_success_rate) permabans a fresh
+                    # proxy and can wipe the whole pool in one rotation pass (#470).
+                    proxy.mark_banned()
 
     def unban_all(self) -> None:
         """Unban all proxies."""
-        for proxy in self._proxies:
-            proxy.is_banned = False
-            proxy.banned_at = None
-        self._consecutive_failures.clear()
+        with self._lock:
+            for proxy in self._proxies:
+                proxy.is_banned = False
+                proxy.banned_at = None
+                proxy.error_counts.clear()
+            self._consecutive_failures.clear()
         logger.info("All proxies unbanned")
 
     def get_http_proxy_url(
@@ -682,58 +728,66 @@ class ProxyManager:
         Returns:
             Current Proxy instance or None if no proxies available
         """
-        available = [p for p in self._proxies if not p.is_banned]
-        if not available:
-            return None
+        with self._lock:
+            available = [p for p in self._proxies if not p.is_banned]
+            if not available:
+                return None
 
-        if self.config.rotation_strategy == 'round_robin':
-            idx = (self._current_index - 1) % len(available)
-            return available[idx] if available else None
-        return available[0] if available else None
+            if self.config.rotation_strategy == 'round_robin':
+                idx = (self._current_index - 1) % len(available)
+                return available[idx] if available else None
+            return available[0] if available else None
 
     @property
     def available_count(self) -> int:
         """Get count of available (non-banned) proxies."""
-        return sum(1 for p in self._proxies if not p.is_banned)
+        with self._lock:
+            return sum(1 for p in self._proxies if not p.is_banned)
 
     @property
     def total_count(self) -> int:
         """Get total proxy count."""
-        return len(self._proxies)
+        with self._lock:
+            return len(self._proxies)
 
     def get_stats(self) -> Dict[str, Any]:
         """Get proxy pool statistics with detailed metrics."""
         now = time.time()
-        return {
-            'total': self.total_count,
-            'available': self.available_count,
-            'banned': self.total_count - self.available_count,
-            'in_cooldown': sum(
-                1 for p in self._proxies
-                if not p.is_banned and now - p.last_used < self.config.cooldown_seconds
-            ),
-            'error_type_totals': self._get_error_type_totals(),
-            'proxies': [
-                {
-                    'proxy': p.masked_url,
-                    'success_rate': round(p.success_rate, 3),
-                    'is_banned': p.is_banned,
-                    'success_count': p.success_count,
-                    'failure_count': p.failure_count,
-                    'avg_response_time': round(p.avg_response_time, 2),
-                    'error_counts': p.error_counts,
-                    'seconds_since_use': round(now - p.last_used, 1) if p.last_used > 0 else None,
-                }
-                for p in self._proxies
-            ]
-        }
+        with self._lock:
+            proxies = list(self._proxies)
+            avail = sum(1 for p in proxies if not p.is_banned)
+            total = len(proxies)
+            return {
+                'total': total,
+                'available': avail,
+                'banned': total - avail,
+                'in_cooldown': sum(
+                    1 for p in proxies
+                    if not p.is_banned and now - p.last_used < self.config.cooldown_seconds
+                ),
+                'error_type_totals': self._get_error_type_totals(),
+                'proxies': [
+                    {
+                        'proxy': p.masked_url,
+                        'success_rate': round(p.success_rate, 3),
+                        'is_banned': p.is_banned,
+                        'success_count': p.success_count,
+                        'failure_count': p.failure_count,
+                        'avg_response_time': round(p.avg_response_time, 2),
+                        'error_counts': dict(p.error_counts),
+                        'seconds_since_use': round(now - p.last_used, 1) if p.last_used > 0 else None,
+                    }
+                    for p in proxies
+                ]
+            }
 
     def _get_error_type_totals(self) -> Dict[str, int]:
         """Get total error counts by type across all proxies."""
         totals: Dict[str, int] = {}
-        for proxy in self._proxies:
-            for error_type, count in proxy.error_counts.items():
-                totals[error_type] = totals.get(error_type, 0) + count
+        with self._lock:
+            for proxy in self._proxies:
+                for error_type, count in proxy.error_counts.items():
+                    totals[error_type] = totals.get(error_type, 0) + count
         return totals
 
     def get_best_proxies(self, limit: int = 10) -> List[Proxy]:
@@ -746,13 +800,14 @@ class ProxyManager:
         Returns:
             List of best performing proxies
         """
-        available = [p for p in self._proxies if not p.is_banned]
-        sorted_proxies = sorted(
-            available,
-            key=lambda p: (p.success_rate, -p.avg_response_time),
-            reverse=True
-        )
-        return sorted_proxies[:limit]
+        with self._lock:
+            available = [p for p in self._proxies if not p.is_banned]
+            sorted_proxies = sorted(
+                available,
+                key=lambda p: (p.success_rate, -p.avg_response_time),
+                reverse=True
+            )
+            return sorted_proxies[:limit]
 
     def get_cooldown_status(self) -> Dict[str, float]:
         """
@@ -763,12 +818,13 @@ class ProxyManager:
         """
         now = time.time()
         status = {}
-        for proxy in self._proxies:
-            if proxy.is_banned:
-                continue
-            remaining = max(0, self.config.cooldown_seconds - (now - proxy.last_used))
-            proxy_key = f"{proxy.host}:{proxy.port}"
-            status[proxy_key] = round(remaining, 1)
+        with self._lock:
+            for proxy in self._proxies:
+                if proxy.is_banned:
+                    continue
+                remaining = max(0, self.config.cooldown_seconds - (now - proxy.last_used))
+                proxy_key = f"{proxy.host}:{proxy.port}"
+                status[proxy_key] = round(remaining, 1)
         return status
 
 

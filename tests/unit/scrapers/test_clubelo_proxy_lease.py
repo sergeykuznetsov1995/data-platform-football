@@ -157,3 +157,115 @@ def test_invalid_fingerprint_fails_closed_and_keeps_cleanup(control, fingerprint
     )
     lease.close()
     assert calls[1][0] == "delete"
+
+
+def test_close_retries_409_lease_close_pending_until_200(control):
+    calls, Response = control
+    clock = {"t": 0.0}
+    sleeps = []
+
+    class SequenceSession:
+        def __init__(self):
+            self.headers = {}
+            self.delete_calls = 0
+
+        def post(self, url, **kwargs):
+            calls.append(("post", url, kwargs))
+            return Response()
+
+        def delete(self, url, **kwargs):
+            self.delete_calls += 1
+            calls.append(("delete", url, kwargs))
+
+            class Resp:
+                status_code = 409 if self.delete_calls < 3 else 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def raise_for_status(self):
+                    if self.status_code >= 400:
+                        raise RuntimeError(f"HTTP {self.status_code}")
+
+            return Resp()
+
+        def close(self):
+            calls.append(("close",))
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        clock["t"] += dt
+
+    import requests as _req
+    _orig = _req.Session
+    _req.Session = SequenceSession
+    try:
+        lease = ClubEloLease(
+            close_timeout_seconds=5.0,
+            close_poll_interval_seconds=0.25,
+            _sleep=fake_sleep,
+            _monotonic=lambda: clock["t"],
+        ).acquire()
+        lease.close()
+    finally:
+        _req.Session = _orig
+
+    assert sum(1 for c in calls if c[0] == "delete") == 3
+    assert sleeps == [0.25, 0.25]
+    assert lease.lease_id is None
+
+
+def test_close_409_past_deadline_raises_and_preserves_lease_id(control):
+    calls, Response = control
+    clock = {"t": 0.0}
+
+    class Always409Session:
+        def __init__(self):
+            self.headers = {}
+
+        def post(self, url, **kwargs):
+            calls.append(("post", url, kwargs))
+            return Response()
+
+        def delete(self, url, **kwargs):
+            calls.append(("delete", url, kwargs))
+
+            class Resp:
+                status_code = 409
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def raise_for_status(self):
+                    raise RuntimeError("409 lease_close_pending")
+
+            return Resp()
+
+        def close(self):
+            calls.append(("close",))
+
+    def fake_sleep(dt):
+        clock["t"] += dt
+
+    import requests as _req
+    _orig = _req.Session
+    _req.Session = Always409Session
+    try:
+        lease = ClubEloLease(
+            close_timeout_seconds=0.5,
+            close_poll_interval_seconds=0.25,
+            _sleep=fake_sleep,
+            _monotonic=lambda: clock["t"],
+        ).acquire()
+        with pytest.raises(RuntimeError, match="409 lease_close_pending"):
+            lease.close()
+    finally:
+        _req.Session = _orig
+
+    assert lease.lease_id == "lease-id"

@@ -129,6 +129,14 @@ class CloudflareBypass:
         self.close()
         return False
 
+    def __del__(self):
+        factory = getattr(self, "_driver_factory", None)
+        if factory is not None:
+            try:
+                factory.cleanup_proxy_extension()
+            except Exception:
+                pass
+
     def close(self) -> None:
         """Close the browser, Xvfb, and cleanup temp files."""
         if self._driver is not None:
@@ -142,14 +150,9 @@ class CloudflareBypass:
         self._stop_xvfb()
 
         # Cleanup proxy extension temp directory
-        if self._driver_factory and self._driver_factory.proxy_extension_path:
+        if self._driver_factory:
             try:
-                extension_dir = os.path.dirname(
-                    self._driver_factory.proxy_extension_path
-                )
-                if extension_dir and os.path.exists(extension_dir):
-                    shutil.rmtree(extension_dir)
-                    logger.debug(f"Cleaned up proxy extension: {extension_dir}")
+                self._driver_factory.cleanup_proxy_extension()
             except Exception as e:
                 logger.warning(f"Error cleaning up proxy extension: {e}")
 
