@@ -58,6 +58,10 @@ STAGING_CTAS = re.compile(rf"create\s+table\s+(?:if\s+not\s+exists\s+)?{STAGED}\
 # DESCRIBE reports table metadata and has no data-table I/O.
 META_DESCRIBE = re.compile(r"(?:describe|show\s+columns\s+from|show\s+create\s+table)\s+"
                            r"(?:table\s+|from\s+)?[\w.$]+\s*;?")
+# ClubElo Silver DDL with no Bronze I/O (run_silver_transform ensures schema
+# before CTAS and may DROP a silver table on positional schema drift #741).
+SILVER_SCHEMA_DDL = re.compile(r"create\s+schema\s+(?:if\s+not\s+exists\s+)?(?:iceberg\.)?silver\s*;?")
+SILVER_DROP = re.compile(r"drop\s+table\s+(?:if\s+exists\s+)?(?:iceberg\.)?silver\.clubelo_[a-z0-9_]+\s*;?")
 # The platform's Iceberg maintenance is DDL by the shared account. It reports
 # an output but expires snapshots and removes orphans without committing data.
 # The whole statement must be that one procedure call.
@@ -193,7 +197,7 @@ def event_violations(facts):
 
 def physical(entry):
     counts = Counter()
-    data = bad = staged = False
+    data = bad = staged = silver = False
     for item in entry:
         if not isinstance(item, dict):
             bad = True
@@ -208,10 +212,13 @@ def physical(entry):
         if STAGING.fullmatch(table):
             staged = True
             continue
+        if (catalog, schema) == ("iceberg", "silver") and TABLE.fullmatch(table):
+            silver = True
+            continue
         data = True
         if (catalog, schema) == ("iceberg", "bronze") and TABLE.fullmatch(table):
             counts[table] += 1
-    return counts, data, bad, staged
+    return counts, data, bad, staged, silver
 
 
 def classify(event, monitor_user):
@@ -227,8 +234,8 @@ def classify(event, monitor_user):
     io_meta = io_meta if isinstance(io_meta, dict) else {}
     inputs = io_meta.get("inputs")
     output = io_meta.get("output")
-    reads, input_data, bad_in, staged_in = physical(inputs if isinstance(inputs, list) else [])
-    writes, output_data, bad_out, staged_out = physical(output if isinstance(output, list) else [output] if output is not None else [])
+    reads, input_data, bad_in, staged_in, silver_in = physical(inputs if isinstance(inputs, list) else [])
+    writes, output_data, bad_out, staged_out, silver_out = physical(output if isinstance(output, list) else [output] if output is not None else [])
     broken = bad_in or bad_out or (inputs is not None and not isinstance(inputs, list))
     if not (own or reads or writes or "clubelo_" in sql):
         if (broken or not meta.get("queryId") or not event.get("endTime")
@@ -256,11 +263,13 @@ def classify(event, monitor_user):
             raise ValueError("malformed IO")
         if not own or PROBE.fullmatch(clean_sql):
             return None
-        # Known metadata-only operations have no data-table I/O. A staging
-        # table is not one: a statement that also touches another data table
-        # is classified like any other.
+        # Known metadata-only operations and pure ClubElo Silver reads/DDL have
+        # no Bronze data-table I/O. Statements touching any other data table
+        # remain classified like any other event.
         if not (input_data or output_data or broken) and (
-            staged or (inputs and not bad_in)
+            staged or silver_in or silver_out or (inputs and not bad_in)
+            or SILVER_SCHEMA_DDL.fullmatch(clean_sql)
+            or SILVER_DROP.fullmatch(clean_sql)
             or re.fullmatch(r"show\s+(catalogs|schemas|tables)(\s+(from|in)\s+[\w.]+)?(\s+like)?(\s+escape)?\s*;?", clean_sql)
             or (re.match(r"select\b", clean_sql) and META_FROM.search(clean_sql)
                 and len(re.findall(r"\b(?:from|join|select|union)\b", clean_sql)) == 2)
@@ -286,9 +295,12 @@ def classify(event, monitor_user):
     stats = event.get("statistics")
     partial = meta.get("complete") is False or (isinstance(stats, dict) and stats.get("complete") is False)
     success = meta.get("queryState") == "FINISHED" and event.get("failureInfo") is None and not partial
+    # src_clubelo writing a ClubElo Silver table from Bronze reads is a valid
+    # Silver build (Bronze inputs are still counted in reads; no Bronze output).
+    silver_write = own and silver_out and not output_data and not (hints - read_hints)
     uncertain = (broken or not (reads or writes) or bool(hints.difference(reads, writes))
                  or bool(read_hints.difference(reads))
-                 or (not writes and bool(WRITE.search(clean_sql)) and bool(hints))
+                 or (not writes and not silver_write and bool(WRITE.search(clean_sql)) and bool(hints))
                  or not success)
     return {"actor": actor, "reads": reads, "outputs": sorted(writes), "finished": success,
             "uncertain": uncertain, "maintenance": MAINTENANCE.fullmatch(clean_sql) is not None}

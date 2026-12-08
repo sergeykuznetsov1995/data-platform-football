@@ -1114,3 +1114,71 @@ def test_oversized_trino_event_streams_without_clubelo_dropped_gap_and_keeps_dq(
     h3.send_response.assert_called_once_with(201)
     assert obj.health()["malformed_total"] == 1
     assert query(root, "SELECT count(*) FROM gaps WHERE reason='dropped_event'") != [(0,)]
+
+
+def test_clubelo_silver_ctas_reads_ddl_pass_and_enforce_boundaries(tmp_path):
+    silver_table = "clubelo_club_rating_daily"
+    bronze_table = "clubelo_rank_snapshot"
+
+    # 1. Pure Silver read, CREATE SCHEMA, and DROP TABLE by src_clubelo have no Bronze I/O.
+    for sql, inputs, out in [
+        (f"SELECT COUNT(*) FROM iceberg.silver.{silver_table}", [physical(silver_table, schema="silver")], None),
+        ("CREATE SCHEMA IF NOT EXISTS iceberg.silver", [], None),
+        (f"DROP TABLE IF EXISTS iceberg.silver.{silver_table}", [], None),
+        (f"DROP TABLE IF EXISTS iceberg.silver.{silver_table}", [], physical(silver_table, schema="silver")),
+    ]:
+        ev = event(1, reads=(), sql=sql)
+        ev["ioMetadata"] = {"inputs": inputs, "output": out}
+        assert club.classify(ev, None) is None
+
+    # 2. Silver CTAS reading Bronze and writing iceberg.silver.clubelo_* counts Bronze reads cleanly.
+    ctas_sql = (
+        f"CREATE OR REPLACE TABLE iceberg.silver.{silver_table} AS "
+        f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at FROM "
+        f"(SELECT * FROM iceberg.bronze.{bronze_table})"
+    )
+    ctas = event(2, reads=(bronze_table,), sql=ctas_sql)
+    ctas["ioMetadata"]["output"] = physical(silver_table, schema="silver")
+    facts = club.classify(ctas, None)
+    assert facts == {
+        "actor": "source",
+        "reads": {bronze_table: 1},
+        "outputs": [],
+        "finished": True,
+        "uncertain": False,
+        "maintenance": False,
+    }
+
+    # Full day with Silver CTAS + Silver readback aggregates to PASS with zero Bronze snapshots needed.
+    root = tmp_path / "club"
+    sink = club.Sink(root)
+    sink.capture(ctas, NOW.isoformat())
+    coverage(root)
+    report = club.aggregate(root, DAY, monitor(tmp_path, {bronze_table: 0}))
+    assert report["verdict"] == "PASS"
+    assert report["incomplete"] == []
+    assert report["violations"] == []
+    assert report["tables"][bronze_table]["input_records"]["source"] == 1
+
+    # 3. Same Silver CTAS run as shared airflow still triggers unattributed_airflow_read.
+    airflow_ctas = copy.deepcopy(ctas)
+    airflow_ctas["metadata"]["queryId"] = "20260301_120000_00003_wm2jf"
+    airflow_ctas["context"]["user"] = "airflow"
+    sink.capture(airflow_ctas, NOW.isoformat())
+    report_af = club.aggregate(root, DAY, monitor(tmp_path, {bronze_table: 0}))
+    assert report_af["verdict"] == "INCOMPLETE"
+    assert "unattributed_airflow_read" in report_af["incomplete"]
+
+    # 4. Writing a non-clubelo Silver table, mixing foreign tables, or failed Silver CTAS stay uncertain.
+    foreign_silver = copy.deepcopy(ctas)
+    foreign_silver["ioMetadata"]["output"] = physical("other_table", schema="silver")
+    assert club.classify(foreign_silver, None)["uncertain"] is True
+
+    mixed_read = event(4, reads=(), sql=f"SELECT * FROM iceberg.silver.{silver_table} JOIN iceberg.other.dim_match ON true")
+    mixed_read["ioMetadata"]["inputs"] = [physical(silver_table, schema="silver"), physical("dim_match", schema="other")]
+    assert club.classify(mixed_read, None)["uncertain"] is True
+
+    failed_ctas = copy.deepcopy(ctas)
+    failed_ctas["metadata"]["queryState"] = "FAILED"
+    failed_ctas["failureInfo"] = {"errorCode": 1}
+    assert club.classify(failed_ctas, None)["uncertain"] is True
