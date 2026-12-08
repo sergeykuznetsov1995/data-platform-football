@@ -354,31 +354,37 @@ def evaluate(snapshot: Snapshot) -> Verdict:
             },
         )
 
+    for item, _ in stuck:
+        item_id = str(item.get("id") or "")
+        created = _as_float(item.get("created_at"))
+        age = None if created is None else snapshot.now - created
+        if age is not None and age < LATCH_GRACE_SECONDS:
+            return Verdict(
+                NONE,
+                f"lease {item_id} is {age:.0f}s old; inside the grace window",
+                lease_id=item_id,
+            )
+
+    for item, _ in stuck:
+        if not str(item.get("id") or ""):
+            return Verdict(ALERT, "stuck lease has no id in the dump")
+
+    for item, _ in stuck:
+        item_id = str(item.get("id") or "")
+        if item_id not in snapshot.wal_open_lease_ids:
+            # Restarting now would drop this attempt's durable claim for good: the
+            # WAL replay is the only thing that releases it, and it is not there.
+            # This is exactly how alloc-cd08d5ed became permanently orphaned after
+            # the WAL was moved aside on 2026-07-28.
+            return Verdict(
+                FREEZE,
+                f"lease {item_id} holds the slot but has no open claim_intent in the "
+                "live WAL; a restart would orphan its allocation claim permanently",
+                lease_id=item_id,
+            )
+
     lease, reason = stuck[0]
     lease_id = str(lease.get("id") or "")
-    created = _as_float(lease.get("created_at"))
-    age = None if created is None else snapshot.now - created
-    if age is not None and age < LATCH_GRACE_SECONDS:
-        return Verdict(
-            NONE,
-            f"lease {lease_id} is {age:.0f}s old; inside the grace window",
-            lease_id=lease_id,
-        )
-
-    if not lease_id:
-        return Verdict(ALERT, "stuck lease has no id in the dump")
-
-    if lease_id not in snapshot.wal_open_lease_ids:
-        # Restarting now would drop this attempt's durable claim for good: the
-        # WAL replay is the only thing that releases it, and it is not there.
-        # This is exactly how alloc-cd08d5ed became permanently orphaned after
-        # the WAL was moved aside on 2026-07-28.
-        return Verdict(
-            FREEZE,
-            f"lease {lease_id} holds the slot but has no open claim_intent in the "
-            "live WAL; a restart would orphan its allocation claim permanently",
-            lease_id=lease_id,
-        )
 
     if snapshot.wal_size_bytes > WAL_OOM_RISK_BYTES:
         return Verdict(

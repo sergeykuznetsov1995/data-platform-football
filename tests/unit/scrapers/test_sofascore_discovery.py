@@ -863,7 +863,17 @@ class _FakeProxyFilter:
         self.close_error = None
 
     # --- control plane (requests.Session-shaped) ---
-    def request(self, method, url, *, json=None, headers=None, timeout=None):
+    def request(
+        self,
+        method,
+        url,
+        *,
+        json=None,
+        headers=None,
+        timeout=None,
+        allow_redirects=None,
+    ):
+        assert allow_redirects is False
         assert headers["X-Proxy-Control-Token"] == CONTROL_TOKEN
         path = url[len(CONTROL_URL):]
         if method == "POST" and path == "/v1/leases":

@@ -1123,6 +1123,7 @@ class _TrackingSessionsStorage:
         self._state_lock = threading.RLock()
         self._session_locks_guard = threading.Lock()
         self._session_locks: dict[str, threading.RLock] = {}
+        self._session_lock_refs: dict[str, int] = {}
         self._states: dict[str, _OwnerLifecycleState] = {}
         self._retained_destroy: dict[str, Any] = {}
         self._scheduled_destroy: set[str] = set()
@@ -1155,6 +1156,32 @@ class _TrackingSessionsStorage:
         with self._session_locks_guard:
             return self._session_locks.setdefault(session_id, threading.RLock())
 
+    @contextmanager
+    def _hold_session_lock(self, session_id: str):
+        with self._session_locks_guard:
+            lock = self._session_locks.setdefault(session_id, threading.RLock())
+            self._session_lock_refs[session_id] = (
+                self._session_lock_refs.get(session_id, 0) + 1
+            )
+        evict = False
+        try:
+            with lock:
+                try:
+                    yield
+                finally:
+                    with self._state_lock:
+                        in_retained = session_id in self._retained_destroy
+                    evict = not in_retained and not self._delegate.exists(session_id)
+        finally:
+            with self._session_locks_guard:
+                remaining = self._session_lock_refs.get(session_id, 1) - 1
+                if remaining <= 0:
+                    self._session_lock_refs.pop(session_id, None)
+                    if evict and self._session_locks.get(session_id) is lock:
+                        self._session_locks.pop(session_id, None)
+                else:
+                    self._session_lock_refs[session_id] = remaining
+
     def exists(self, session_id: str) -> bool:
         return self._delegate.exists(session_id)
 
@@ -1174,13 +1201,13 @@ class _TrackingSessionsStorage:
             # Named ordinary sessions use the same re-entrant lifecycle lock.
             # In particular, never let delegate.create(force_new=True) call
             # delegate.destroy directly and bypass the active-XHR lease.
-            with self._session_lock(session_id):
+            with self._hold_session_lock(session_id):
                 if force_new:
                     self.destroy(session_id)
                 if self._delegate.exists(session_id):
                     return self._delegate.sessions[session_id], False
                 return self._delegate.create(session_id, proxy, False)
-        with self._session_lock(session_id):
+        with self._hold_session_lock(session_id):
             if force_new:
                 self.destroy(session_id)
             if self._delegate.exists(session_id):
@@ -1222,14 +1249,10 @@ class _TrackingSessionsStorage:
     def destroy(self, session_id: str) -> bool:
         owner = _capacity_owner(session_id)
         if owner is None:
-            with self._session_lock(session_id):
+            with self._hold_session_lock(session_id):
                 with self._execution_locks.acquire(session_id, self, None):
-                    destroyed = self._delegate.destroy(session_id)
-            if destroyed:
-                with self._session_locks_guard:
-                    self._session_locks.pop(session_id, None)
-            return destroyed
-        with self._session_lock(session_id):
+                    return self._delegate.destroy(session_id)
+        with self._hold_session_lock(session_id):
             # Wait for any active launch/collection before removing the
             # session from upstream storage or calling close/quit.  Cleanup is
             # scheduled on a daemon thread, so this does not block its HTTP
@@ -1243,8 +1266,6 @@ class _TrackingSessionsStorage:
                     if session is None:
                         state.active.discard(session_id)
                         state.pending_destroy.discard(session_id)
-                        with self._session_locks_guard:
-                            self._session_locks.pop(session_id, None)
                         return False
                     state.active.discard(session_id)
                     state.failed_destroy.discard(session_id)
@@ -1266,8 +1287,6 @@ class _TrackingSessionsStorage:
                     state.pending_destroy.discard(session_id)
                     state.failed_destroy.discard(session_id)
                     self._retained_destroy.pop(session_id, None)
-        with self._session_locks_guard:
-            self._session_locks.pop(session_id, None)
         return True
 
     def get(self, session_id: str, ttl: Any = None) -> tuple[Any, bool]:

@@ -2548,7 +2548,20 @@ def test_tracking_storage_destroy_evicts_session_lock_entry():
         LifecycleStorage(lambda _proxy: driver), execution_locks=locks
     )
     storage.create(session_id)
-    assert session_id in storage._session_locks
+    initial_lock = storage._session_locks[session_id]
+    observed_during_recreate = []
+    real_delegate_create = storage._delegate.create
+
+    def spy_delegate_create(sid, proxy=None, force_new=False):
+        observed_during_recreate.append(storage._session_locks.get(sid))
+        return real_delegate_create(sid, proxy, force_new)
+
+    storage._delegate.create = spy_delegate_create
+    storage.create(session_id, force_new=True)
+    assert observed_during_recreate == [initial_lock]
+    assert storage._session_locks[session_id] is initial_lock
+    assert storage._session_lock_refs == {}
 
     assert storage.destroy(session_id) is True
     assert session_id not in storage._session_locks
+    assert storage._session_lock_refs == {}

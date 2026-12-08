@@ -550,3 +550,45 @@ def test_restart_gateway_queries_logs_since_restart_timestamp(monkeypatch):
     log_cmd = [cmd for cmd in seen_commands if cmd[:2] == ["docker", "logs"]][0]
     since_arg = log_cmd[log_cmd.index("--since") + 1]
     assert since_arg != "5m" and since_arg.endswith("Z") and "T" in since_arg
+
+
+def test_multi_stuck_leases_freeze_if_any_lacks_open_wal_claim():
+    stuck_one = _lease(
+        id="lease-stuck-1",
+        accounting_uncertain=True,
+        reserved_bytes=1024,
+        active_tunnels=0,
+    )
+    stuck_two = _lease(
+        id="lease-stuck-2",
+        accounting_uncertain=True,
+        reserved_bytes=512,
+        active_tunnels=0,
+    )
+    verdict = watchdog.evaluate(
+        _snapshot(
+            [stuck_one, stuck_two],
+            open_ids=["lease-stuck-1"],
+        )
+    )
+    assert verdict.action == watchdog.FREEZE
+    assert verdict.lease_id == "lease-stuck-2"
+
+
+def test_multi_stuck_leases_wait_if_any_inside_grace_window():
+    stuck_old = _lease(
+        id="lease-stuck-old",
+        accounting_uncertain=True,
+        reserved_bytes=1024,
+        active_tunnels=0,
+    )
+    stuck_young = _lease(
+        id="lease-stuck-young",
+        created_at=NOW - 5.0,
+        accounting_uncertain=True,
+        reserved_bytes=512,
+        active_tunnels=0,
+    )
+    verdict = watchdog.evaluate(_snapshot([stuck_old, stuck_young]))
+    assert verdict.action == watchdog.NONE
+    assert verdict.lease_id == "lease-stuck-young"
