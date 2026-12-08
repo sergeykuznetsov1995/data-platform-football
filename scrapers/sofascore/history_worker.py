@@ -15,6 +15,10 @@ from datetime import datetime, timedelta, timezone
 from scrapers.sofascore import history_controller as controller
 from dags.utils import sofascore_all_mens_state as state
 
+DEADLINE_RESERVE_SECONDS = 10 * 60
+NEW_SCOPE_MIN_HEADROOM_SECONDS = 45 * 60
+RETRY_SLEEP_SECONDS = 120
+
 
 def door_open(dag_id, pool):
     """Read-only admission. Missing/failed metadata is never an open door."""
@@ -210,7 +214,7 @@ def run_slot(*, checkpoint, campaign_id, run_id, slot, state_path, failures_path
         run = report["run"]
         active = run.get("slots", {}).get(str(slot))
         if active is None:
-            if not admitted() or clock() >= datetime.fromisoformat(run["deadline"]) - timedelta(minutes=10):
+            if not admitted() or clock() >= datetime.fromisoformat(run["deadline"]) - timedelta(seconds=NEW_SCOPE_MIN_HEADROOM_SECONDS):
                 break
         claimed = controller.claim_scope(checkpoint, campaign_id=campaign_id, run_id=run_id, slot=slot, now=clock())
         if claimed is None:
@@ -232,7 +236,7 @@ def run_slot(*, checkpoint, campaign_id, run_id, slot, state_path, failures_path
                     outcome = outcome or {"status": "failed", "reason": "history retry budget exhausted after interruption",
                                           "source_requests": None}
                     break
-                timeout = min(4 * 3600, (datetime.fromisoformat(run["deadline"]) - clock()).total_seconds() - 600)
+                timeout = min(4 * 3600, (datetime.fromisoformat(run["deadline"]) - clock()).total_seconds() - DEADLINE_RESERVE_SECONDS)
                 if timeout <= 0:
                     outcome = {"status": "not_started" if item["attempts"] == 0 else "failed", "reason": "history deadline reached",
                                "source_requests": 0 if item["attempts"] == 0 else None}
@@ -247,10 +251,13 @@ def run_slot(*, checkpoint, campaign_id, run_id, slot, state_path, failures_path
                     terminated = isinstance(exc, KeyboardInterrupt)
                     outcome = {"status": "failed", "reason": f"scope process: {type(exc).__name__}: {exc}", "source_requests": None}
                 item = controller.read_summary(checkpoint, campaign_id)["run"]["items"][str(index)]
-                if terminated or outcome["status"] in {"success", "partial", "waiting"} or item["attempts"] >= 2 or not admitted() or timeout <= 120:
+                remaining = (datetime.fromisoformat(run["deadline"]) - clock()).total_seconds() - DEADLINE_RESERVE_SECONDS
+                if (terminated or outcome["status"] in {"success", "partial", "waiting"}
+                        or item["attempts"] >= 2 or not admitted()
+                        or remaining <= RETRY_SLEEP_SECONDS):
                     break
                 try:
-                    sleep(120)
+                    sleep(RETRY_SLEEP_SECONDS)
                 except KeyboardInterrupt:
                     terminated = True
                     break

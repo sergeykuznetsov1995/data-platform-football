@@ -912,3 +912,55 @@ def test_unproven_partial_is_still_failed(tmp_path, damage):
     dest = Path(env['SOFASCORE_SCOPE_RESULT_PATH']); dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(report))
     assert scope_outcome(env, 0)['status'] == 'failed'
+
+
+def test_slot_does_not_claim_new_scope_without_minimum_deadline_headroom(tmp_path):
+    from datetime import timedelta
+    from scrapers.sofascore.history_worker import run_slot
+    _, _, path = slot_queue(tmp_path)
+    # 20 minutes before 6h deadline (< 45m headroom): slot must exit cleanly
+    # instead of starting a doomed season that will time out at deadline-10m.
+    near_deadline = NOW + timedelta(hours=5, minutes=40)
+    assert run_slot(
+        checkpoint=path, campaign_id='history-test', run_id='run1', slot=0,
+        state_path=tmp_path / 'state.json', failures_path=tmp_path / 'failures.json',
+        admitted=lambda: True,
+        execute=lambda *a: pytest.fail('must not start a new scope with insufficient headroom'),
+        clock=lambda: near_deadline,
+        release='test',
+    ) == 0
+    assert controller.read_summary(path, 'history-test')['run']['cursor'] == 0
+    assert not (tmp_path / 'failures.json').exists()
+
+
+def test_slot_timeout_at_deadline_skips_retry_sleep_and_accounts_cleanly(tmp_path):
+    import subprocess
+    from datetime import timedelta
+    from scrapers.sofascore.history_worker import run_slot
+    _, _, path = slot_queue(tmp_path, ids=(8,))
+    # Start 50m before 6h deadline (> 45m claim headroom), then execute runs
+    # until deadline-10m and raises TimeoutExpired. Worker must recompute
+    # remaining time after execute and skip sleep(120) so it accounts cleanly
+    # before Airflow execution_timeout.
+    current = [NOW + timedelta(hours=5, minutes=10)]
+    attempts = []
+
+    def execute(env, timeout):
+        attempts.append(timeout)
+        current[0] = NOW + timedelta(hours=5, minutes=50)
+        raise subprocess.TimeoutExpired(cmd=['python'], timeout=timeout)
+
+    assert run_slot(
+        checkpoint=path, campaign_id='history-test', run_id='run1', slot=0,
+        state_path=tmp_path / 'state.json', failures_path=tmp_path / 'failures.json',
+        admitted=lambda: True,
+        execute=execute,
+        clock=lambda: current[0],
+        sleep=lambda _: pytest.fail('must not sleep past run deadline'),
+        release='test',
+    ) == 1
+    assert len(attempts) == 1
+    item = controller.read_summary(path, 'history-test')['run']['items']['0']
+    assert item['accounted'] is True
+    assert item['attempts'] == 1
+    assert 'TimeoutExpired' in item['outcome']['reason']

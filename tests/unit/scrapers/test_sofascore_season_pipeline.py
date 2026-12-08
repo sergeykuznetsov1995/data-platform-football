@@ -2840,6 +2840,216 @@ def test_season_retry_409_fails_closed_for_non_matching_cases(
 
 
 @pytest.mark.unit
+def test_season_retry_empty_allocations_defers_new_referee_profiles_and_passes_dq(
+    tmp_path, monkeypatch
+):
+    """When season-plan.json had allocations=[] (season complete on attempt 1) and
+    attempt 1 matches discovered new optional referee_profiles before failing,
+    attempt 2 must defer those optional referee_profiles instead of crashing on
+    missing workload_class / budget=None."""
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+
+    sched_spec = build_schedule_page_spec(
+        direction="last", page=0, source_tournament_id="215", source_season_id="37158",
+        freshness_key="final", paid_proxy=True,
+    )
+    bad_ref_spec = build_referee_profile_spec(
+        source_tournament_id="215", source_season_id="37158", referee_id=700001,
+        freshness_key="final", paid_proxy=True,
+    )
+    new_ref_spec = build_referee_profile_spec(
+        source_tournament_id="215", source_season_id="37158", referee_id=799999,
+        freshness_key="final", paid_proxy=True,
+    )
+    manifest = InMemoryManifestStore()
+    manifest.upsert(
+        EndpointManifest(
+            key=bad_ref_spec.key,
+            status=ManifestStatus.SCHEMA_ERROR,
+            run_id="r1",
+            task_id="t1",
+            attempts=1,
+            row_count=0,
+            error_type="SchemaValidationError",
+            error_message="bad referee",
+            raw_content_hash="abc123",
+            raw_blob_key="raw/ref/700001.json.gz",
+        )
+    )
+    plan = SimpleNamespace(
+        specs=(sched_spec, bad_ref_spec, new_ref_spec),
+        pending_keys=(bad_ref_spec.key, new_ref_spec.key),
+        missing_raw_keys=(new_ref_spec.key,),
+        schedule_event_ids=("1001", "1002"),
+        finished_event_ids=("1001", "1002"),
+        team_ids=("10", "20"),
+        referee_ids=("700001", "799999"),
+        complete=False,
+        match_phase_ready=True,
+        schedule_chain_complete=True,
+        player_universe_evidence_gaps=(),
+    )
+    runtime = SimpleNamespace(
+        raw_store=object(),
+        manifest_store=manifest,
+        engine=SimpleNamespace(
+            budget=None,
+            metrics=SimpleNamespace(snapshot=lambda: {"paid_proxy_bytes": 0}),
+        ),
+    )
+    workload_plan = SimpleNamespace(
+        dag_id="dag_backfill_sofascore_all_mens",
+        freshness_key=lambda scope: "final",
+    )
+
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (215, 37158))
+    monkeypatch.setattr(
+        "scrapers.sofascore.writer_lock.season_capture_lock",
+        lambda *args, **kwargs: contextmanager(lambda: (yield))(),
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run",
+        lambda *args, **kwargs: False,
+    )
+
+    output = tmp_path / "season-empty-alloc.json"
+    rc = runner._run_season_capture_engine(
+        leagues=["SS-215"],
+        season=2122,
+        output_path=str(output),
+        force_replace=False,
+        entity="all",
+        capture_runtime=runtime,
+        workload_plan=workload_plan,
+        workload_allocations=[],
+        offline_replay=False,
+    )
+
+    assert rc == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["errors"] == []
+    assert payload["manifest_committed"] is True
+    assert payload["match_phase_ready"] is True
+    assert payload["full_complete"] is False
+    assert payload["planned_endpoints"] == 2
+    assert payload["terminal_endpoints"] == 1
+    assert payload["rejected_endpoints"] == 1
+    assert payload["schedule_inventory"]["finished_matches"] == 2
+    assert payload["traffic"]["paid_proxy_bytes"] == 0
+    statuses = {item["status"] for item in payload["optional_endpoint_errors"]}
+    assert statuses == {"schema_error", "deferred_no_season_allocation"}
+    counters, _rej, violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", **payload}],
+        require_complete=True,
+    )
+    assert violations == []
+    assert counters["terminal_endpoints"] == 1
+    assert counters["rejected_endpoints"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_required",
+        "season_fields",
+        "force_replace",
+        "no_workload_plan",
+        "schedule_chain_incomplete",
+        "match_phase_not_ready",
+    ],
+)
+def test_season_retry_empty_allocations_fails_closed_for_non_matching_cases(
+    tmp_path, monkeypatch, case
+):
+    from dags.scripts import run_sofascore_scraper as runner
+
+    sched_spec = build_schedule_page_spec(
+        direction="last", page=0, source_tournament_id="215", source_season_id="37158",
+        freshness_key="final", paid_proxy=True,
+    )
+    new_ref_spec = build_referee_profile_spec(
+        source_tournament_id="215", source_season_id="37158", referee_id=799999,
+        freshness_key="final", paid_proxy=True,
+    )
+    missing = (sched_spec.key,) if case == "missing_required" else (new_ref_spec.key,)
+    plan = SimpleNamespace(
+        specs=(sched_spec, new_ref_spec),
+        pending_keys=missing,
+        missing_raw_keys=missing,
+        schedule_event_ids=("1001",),
+        finished_event_ids=("1001",),
+        team_ids=("10",),
+        referee_ids=("799999",),
+        complete=False,
+        match_phase_ready=(case not in {"missing_required", "match_phase_not_ready"}),
+        schedule_chain_complete=(case != "schedule_chain_incomplete"),
+        player_universe_evidence_gaps=(),
+    )
+    runtime = SimpleNamespace(
+        raw_store=object(),
+        manifest_store=InMemoryManifestStore(),
+        engine=SimpleNamespace(
+            run_id="r1",
+            budget=None,
+            metrics=SimpleNamespace(snapshot=lambda: {"paid_proxy_bytes": 0}),
+        ),
+    )
+    workload_plan = None if case == "no_workload_plan" else SimpleNamespace(
+        dag_id="dag_backfill_sofascore_all_mens",
+        freshness_key=lambda scope: "final",
+    )
+
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (215, 37158))
+    monkeypatch.setattr(
+        runner,
+        "_paid_capture_blocker",
+        lambda _rt: "static workload policy requires one explicit workload_class",
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.writer_lock.season_capture_lock",
+        lambda *args, **kwargs: contextmanager(lambda: (yield))(),
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_fields_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run",
+        lambda *args, **kwargs: False,
+    )
+
+    output = tmp_path / f"season-empty-alloc-{case}.json"
+    rc = runner._run_season_capture_engine(
+        leagues=["SS-215"],
+        season=2122,
+        output_path=str(output),
+        force_replace=(case == "force_replace"),
+        entity="all",
+        capture_runtime=runtime,
+        workload_plan=workload_plan,
+        workload_allocations=[],
+        offline_replay=False,
+        season_fields=(case == "season_fields"),
+    )
+
+    assert rc == 1
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert any(
+        "production paid tournament capture disabled" in err for err in payload["errors"]
+    ), payload["errors"]
+
+
+@pytest.mark.unit
 def test_runner_live_player_reports_committed_not_deferred_completeness(
     tmp_path,
     monkeypatch,
