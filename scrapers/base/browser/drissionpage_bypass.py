@@ -25,10 +25,24 @@ import gc
 import logging
 import os
 import random
+import re
 import time
 from typing import Optional
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
+_PROXY_CREDS_RE = re.compile(r'([a-zA-Z0-9+.-]+://)([^/\s:@]+):([^/\s:@]+)@')
+
+
+def _redact_proxy_secrets(text: str, raw_proxy: Optional[str] = None) -> str:
+    redacted = _PROXY_CREDS_RE.sub(r'\1***:***@', text)
+    if raw_proxy:
+        parts = raw_proxy.split(':')
+        if '://' not in raw_proxy and len(parts) >= 4:
+            redacted = redacted.replace(raw_proxy, f'{parts[0]}:{parts[1]}:***:***')
+        else:
+            redacted = redacted.replace(raw_proxy, '***')
+    return redacted
 
 # Lazy import to avoid errors when DrissionPage is not installed
 ChromiumPage = None
@@ -99,12 +113,16 @@ class DrissionPageBypass:
 
         self._page = None
         self._xvfb_display = None
+        self._prev_display: Optional[str] = None
+        self._had_prev_display = False
 
     def _start_xvfb(self):
         """Start Xvfb virtual display for headless mode."""
         if self._xvfb_display is not None:
             return
 
+        self._had_prev_display = 'DISPLAY' in os.environ
+        self._prev_display = os.environ.get('DISPLAY')
         try:
             from pyvirtualdisplay import Display
 
@@ -122,10 +140,16 @@ class DrissionPageBypass:
             os.environ['DISPLAY'] = self._xvfb_display.new_display_var
             logger.info(f"Started Xvfb display: {width}x{height}, DISPLAY={os.environ['DISPLAY']}")
         except ImportError:
+            self._xvfb_display = None
+            self._prev_display = None
+            self._had_prev_display = False
             logger.warning(
                 "pyvirtualdisplay not available. Install with: pip install pyvirtualdisplay"
             )
         except Exception as e:
+            self._xvfb_display = None
+            self._prev_display = None
+            self._had_prev_display = False
             logger.warning(f"Failed to start Xvfb: {e}")
 
     def _stop_xvfb(self):
@@ -138,6 +162,12 @@ class DrissionPageBypass:
                 logger.warning(f"Error stopping Xvfb: {e}")
             finally:
                 self._xvfb_display = None
+                if self._had_prev_display and self._prev_display is not None:
+                    os.environ['DISPLAY'] = self._prev_display
+                else:
+                    os.environ.pop('DISPLAY', None)
+                self._prev_display = None
+                self._had_prev_display = False
 
     def _create_options(self):
         """Create ChromiumOptions with anti-fingerprint settings."""
@@ -206,15 +236,12 @@ class DrissionPageBypass:
         # Proxy configuration
         if self.proxy:
             proxy_info = self._parse_proxy(self.proxy)
-            if proxy_info.get('username'):
-                # DrissionPage does NOT support proxy with auth via --proxy-server
-                # Using proxy without auth will result in "Proxy Authentication Required"
-                # Skip proxy entirely - go direct without proxy
-                logger.warning(
-                    "DrissionPage: proxy requires auth but auth not supported, "
-                    "proceeding WITHOUT proxy (direct connection)"
+            if proxy_info.get('username') or proxy_info.get('password'):
+                # DrissionPage does NOT support proxy with auth via --proxy-server;
+                # refuse to silently downgrade to a direct connection (IP leak).
+                raise ValueError(
+                    "DrissionPage does not support authenticated proxies; refusing direct fallback"
                 )
-                # Do NOT set --proxy-server when auth is required
             else:
                 co.set_argument(f"--proxy-server={proxy_info['host']}:{proxy_info['port']}")
                 logger.info(f"DrissionPage using proxy: {proxy_info['host']}:{proxy_info['port']}")
@@ -226,25 +253,48 @@ class DrissionPageBypass:
         Parse proxy string into components.
 
         Supports formats:
+        - scheme://user:pass@host:port / scheme://host:port
         - host:port:user:pass (residential proxy format)
         - host:port (no auth)
         """
+        if '://' in proxy:
+            parsed = urlparse(proxy)
+            if not parsed.hostname or parsed.port is None:
+                raise ValueError("Invalid proxy format")
+            return {
+                'host': parsed.hostname,
+                'port': int(parsed.port),
+                'username': unquote(parsed.username) if parsed.username is not None else None,
+                'password': unquote(parsed.password) if parsed.password is not None else None,
+            }
         parts = proxy.split(':')
         if len(parts) >= 4:
+            try:
+                port = int(parts[1])
+            except ValueError as exc:
+                raise ValueError("Invalid proxy format") from exc
+            if not parts[0] or not (1 <= port <= 65535):
+                raise ValueError("Invalid proxy format")
             return {
                 'host': parts[0],
-                'port': int(parts[1]),
+                'port': port,
                 'username': parts[2],
                 'password': ':'.join(parts[3:]),
             }
         elif len(parts) == 2:
+            try:
+                port = int(parts[1])
+            except ValueError as exc:
+                raise ValueError("Invalid proxy format") from exc
+            if not parts[0] or not (1 <= port <= 65535):
+                raise ValueError("Invalid proxy format")
             return {
                 'host': parts[0],
-                'port': int(parts[1]),
+                'port': port,
                 'username': None,
                 'password': None,
             }
-        raise ValueError(f"Invalid proxy format: {proxy}")
+        raise ValueError("Invalid proxy format")
 
     def _is_cloudflare_blocked(self, html: str) -> bool:
         """Check if page contains Cloudflare challenge."""
@@ -360,6 +410,7 @@ class DrissionPageBypass:
             # Create page
             logger.info(f"DrissionPage navigating to: {url}")
             page = _ChromiumPage(options)
+            self._page = page
 
             # Set timeouts
             page.set.timeouts(
@@ -395,17 +446,20 @@ class DrissionPageBypass:
             return html
 
         except Exception as e:
+            safe_err = _redact_proxy_secrets(str(e), self.proxy)
             logger.error(
-                f"DrissionPage error ({type(e).__name__}): {e}",
-                exc_info=True  # Traceback для отладки
+                f"DrissionPage error ({type(e).__name__}): {safe_err}",
+                exc_info=not bool(self.proxy),
             )
             return None
 
         finally:
             # CRITICAL: Always close browser and cleanup
-            if page is not None:
+            target_page = page if page is not None else self._page
+            self._page = None
+            if target_page is not None:
                 try:
-                    page.quit()
+                    target_page.quit()
                     logger.debug("DrissionPage browser closed")
                 except Exception as e:
                     logger.warning(f"Error closing DrissionPage browser: {e}")

@@ -3929,10 +3929,9 @@ def _run_entity_unbounded(
     failure_phase = 'platform'
     career_soft_stop = None
 
-    # Keep the configured path even when missing. The scraper owns the
-    # fail-closed proxy policy; converting it to None here used to enable the
-    # expensive/blocked direct-egress fallback.
-    proxy_file = os.environ.get('PROXY_FILE', '/opt/airflow/proxys.txt')
+    # Keep an explicitly configured path even when missing, but never silently
+    # default to the shared residential pool file when PROXY_FILE is unset.
+    proxy_file = os.environ.get('PROXY_FILE') or None
 
     try:
         if spec.name == ENTITY_ATTENDANCE:

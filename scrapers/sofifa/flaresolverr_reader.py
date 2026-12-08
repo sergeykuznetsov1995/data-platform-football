@@ -254,7 +254,11 @@ class FlareSolverrSoFIFAReader(sd.SoFIFA):
         )
         if data_dir is not None:
             kw["data_dir"] = data_dir
-        super().__init__(**kw)
+        try:
+            super().__init__(**kw)
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
     def _new_session_id() -> str:
@@ -578,6 +582,7 @@ class FlareSolverrSoFIFAReader(sd.SoFIFA):
                     url,
                     self._session_id,
                     max_timeout_ms=self._max_timeout_ms,
+                    disable_media=True,
                 )
             except (FlareSolverrTabCrashed, FlareSolverrCFChallengeFailed) as e:
                 attempt += 1

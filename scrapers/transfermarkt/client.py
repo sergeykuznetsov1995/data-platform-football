@@ -336,6 +336,8 @@ class ProxyFilterLeaseProvider:
         parsed = urlsplit(base)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("proxy lease control URL must be absolute HTTP(S)")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("proxy lease control URL must not contain embedded credentials")
         resolved = str(
             control_token
             if control_token is not None
@@ -387,6 +389,7 @@ class ProxyFilterLeaseProvider:
             import requests
 
             self._control_client = requests.Session()
+            self._control_client.trust_env = False
         return self._control_client
 
     def close_session(self) -> None:
@@ -414,6 +417,7 @@ class ProxyFilterLeaseProvider:
             f"{self.control_base_url}{path}",
             json=dict(payload) if payload is not None else None,
             headers=headers,
+            allow_redirects=False,
             timeout=(self._admission_timeout() if path == "/v1/leases" or path.endswith("/consume") else self._settlement_timeout()),
         )
         status = int(getattr(response, "status_code", 0) or 0)

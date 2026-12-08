@@ -7,6 +7,7 @@ Provides decorators and context managers for resilient operations.
 """
 
 import logging
+import re
 from functools import wraps
 from typing import Any, Callable, Optional, Tuple, Type, Union
 
@@ -19,11 +20,46 @@ from tenacity import (
     stop_after_delay,
     wait_exponential,
     wait_random_exponential,
-    before_sleep_log,
-    after_log,
 )
 
 logger = logging.getLogger(__name__)
+_PROXY_CREDS_RE = re.compile(r'([a-zA-Z0-9+.-]+://)([^/\s:@]+):([^/\s:@]+)@')
+
+
+def _redact_exc_message(exc: Optional[BaseException]) -> str:
+    if exc is None:
+        return ''
+    return _PROXY_CREDS_RE.sub(r'\1***:***@', str(exc))
+
+
+def _redacting_before_sleep(target_logger: logging.Logger, level: int) -> Callable:
+    def _log(retry_state) -> None:
+        outcome = retry_state.outcome
+        exc = outcome.exception() if outcome and outcome.failed else None
+        fn = getattr(retry_state.fn, '__name__', repr(retry_state.fn))
+        wait_s = retry_state.next_action.sleep if retry_state.next_action else 0.0
+        target_logger.log(
+            level,
+            "Retrying %s in %.2f seconds as it raised %s: %s.",
+            fn,
+            wait_s,
+            type(exc).__name__ if exc else "Exception",
+            _redact_exc_message(exc),
+        )
+    return _log
+
+
+def _redacting_after(target_logger: logging.Logger, level: int) -> Callable:
+    def _log(retry_state) -> None:
+        fn = getattr(retry_state.fn, '__name__', repr(retry_state.fn))
+        target_logger.log(
+            level,
+            "Finished call to '%s' after %.3f(s), this was attempt #%d.",
+            fn,
+            retry_state.seconds_since_start,
+            retry_state.attempt_number,
+        )
+    return _log
 
 # Common retryable exceptions
 RETRYABLE_EXCEPTIONS: Tuple[Type[Exception], ...] = (
@@ -106,7 +142,9 @@ class RetryPolicy:
         self.max_wait = max_wait
         self.exponential_base = exponential_base
         self.jitter = jitter
-        self.retryable_exceptions = retryable_exceptions or RETRYABLE_EXCEPTIONS
+        self.retryable_exceptions = (
+            retryable_exceptions if retryable_exceptions is not None else RETRYABLE_EXCEPTIONS
+        )
         self.log_level = log_level
 
     def _get_wait_strategy(self):
@@ -159,8 +197,8 @@ class RetryPolicy:
             wait=self._get_wait_strategy(),
             stop=self._get_stop_strategy(),
             retry=self._get_retry_condition(),
-            before_sleep=before_sleep_log(logger, self.log_level),
-            after=after_log(logger, self.log_level),
+            before_sleep=_redacting_before_sleep(logger, self.log_level),
+            after=_redacting_after(logger, self.log_level),
             reraise=True,
         )
 
@@ -177,8 +215,8 @@ class RetryPolicy:
             wait=self._get_wait_strategy(),
             stop=self._get_stop_strategy(),
             retry=self._get_retry_condition(),
-            before_sleep=before_sleep_log(logger, self.log_level),
-            after=after_log(logger, self.log_level),
+            before_sleep=_redacting_before_sleep(logger, self.log_level),
+            after=_redacting_after(logger, self.log_level),
             reraise=True,
         )
 

@@ -68,6 +68,8 @@ _SLUG_PATH = re.compile(r"^/(?:[^/\\?#%\s]| )+$")
 BLOCK_STATUSES = frozenset({403, 429})
 BOOTSTRAP_ATTEMPTS = 3
 BOOTSTRAP_RETRY_PAUSE = 10.0
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 # #2246: one parseable, credential-free JSON record per bootstrap attempt,
 # logged as ``BOOTSTRAP_LOG_PREFIX + " " + json.dumps(record)``.
 BOOTSTRAP_LOG_PREFIX = "clubelo_bootstrap_attempt"
@@ -198,6 +200,11 @@ class ClubEloTransport:
             return
         self._closed = True
         self._release_bootstrap()
+        try:
+            if isinstance(getattr(self.session, "proxies", None), dict):
+                self.session.proxies.clear()
+        except Exception:
+            logger.warning("ClubElo transport cleanup failed: proxy clear")
         try:
             self.session.close()
         except Exception:
@@ -388,8 +395,36 @@ class ClubEloTransport:
                     raise ClubEloBlocked(
                         f"{path}: HTTP {status}, site blocked the request"
                     )
+                content_length = headers.get("content-length")
+                if content_length is not None:
+                    try:
+                        if int(content_length) > MAX_RESPONSE_BYTES:
+                            raise ClubEloFetchError(
+                                f"{path}: response Content-Length exceeds {MAX_RESPONSE_BYTES} bytes"
+                            )
+                    except ValueError:
+                        pass
                 try:
-                    wire = response.raw.read(decode_content=False)
+                    raw = response.raw
+                    if hasattr(raw, "stream"):
+                        chunks = []
+                        total = 0
+                        for chunk in raw.stream(_READ_CHUNK_BYTES, decode_content=False):
+                            total += len(chunk)
+                            if total > MAX_RESPONSE_BYTES:
+                                raise ClubEloFetchError(
+                                    f"{path}: response exceeded {MAX_RESPONSE_BYTES} bytes"
+                                )
+                            chunks.append(chunk)
+                        wire = b"".join(chunks)
+                    else:
+                        wire = raw.read(decode_content=False)
+                        if len(wire) > MAX_RESPONSE_BYTES:
+                            raise ClubEloFetchError(
+                                f"{path}: response exceeded {MAX_RESPONSE_BYTES} bytes"
+                            )
+                except ClubEloFetchError:
+                    raise
                 except Exception as exc:  # urllib3 errors mid-body are network errors
                     last_error = type(exc).__name__
                     continue

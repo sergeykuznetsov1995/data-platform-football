@@ -1080,3 +1080,16 @@ class TestIsChromiumErrorPage:
     )
     def test_passes_real_html(self, html):
         assert is_chromium_error_page(html) is False
+
+
+@pytest.mark.unit
+def test_create_session_timeout_destroys_orphan_session():
+    from scrapers.base.flaresolverr_client import FlareSolverrTimeout
+
+    client = FlareSolverrClient()
+    with patch.object(client, "_post", side_effect=FlareSolverrTimeout("timed out")), patch.object(
+        client, "destroy_session"
+    ) as destroy_mock:
+        with pytest.raises(FlareSolverrTimeout):
+            client.create_session("orphan-1")
+    destroy_mock.assert_called_once_with("orphan-1")

@@ -237,3 +237,27 @@ class TestHttpErrorRetry:
 
         assert policy.execute(f) == "ok"
         assert calls[0] == 3
+
+    def test_redacts_proxy_credentials_from_retry_logs(self, caplog):
+        policy = RetryPolicy(max_attempts=2, min_wait=0.01, max_wait=0.01)
+
+        def f():
+            raise ConnectionError("Proxy http://user1:supersecret@proxy.invalid:8080 failed")
+
+        with caplog.at_level("WARNING"):
+            with pytest.raises(ConnectionError):
+                policy.execute(f)
+        assert "supersecret" not in caplog.text
+        assert "http://***:***@proxy.invalid:8080" in caplog.text
+
+    def test_empty_retryable_exceptions_disables_retries(self):
+        policy = RetryPolicy(max_attempts=3, min_wait=0.01, max_wait=0.01, retryable_exceptions=())
+        calls = [0]
+
+        def f():
+            calls[0] += 1
+            raise ConnectionError("no retry")
+
+        with pytest.raises(ConnectionError):
+            policy.execute(f)
+        assert calls[0] == 1
