@@ -7,7 +7,7 @@ from datetime import date, datetime
 from enum import Enum
 
 PARSER_VERSION = "espn-native-parser-v7"  # v7: season/stage/group context, officials list and substitution pairs (#2108)
-STATUS_MAP_VERSION = "espn-status-v3"  # v3: recovered stale finals (#2190)
+STATUS_MAP_VERSION = "espn-status-v4"  # v4: STATUS_FINAL_AGT (#2281)
 LINEUP_STAT_MAP_VERSION = "espn-lineup-stat-map-v1"
 MATCHSHEET_STAT_MAP_VERSION = "espn-matchsheet-stat-map-v2"
 

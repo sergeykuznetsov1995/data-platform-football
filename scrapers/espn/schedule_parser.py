@@ -75,6 +75,7 @@ STATUS_MAP: Mapping[str, _Status] = MappingProxyType(
         "STATUS_FULL_TIME": _PLAYED,
         "STATUS_FINAL": _PLAYED,
         "STATUS_FINAL_AET": _PLAYED,
+        "STATUS_FINAL_AGT": _PLAYED,
         "STATUS_FINAL_PEN": _PLAYED,
         "STATUS_END_OF_REGULATION": _PLAYED,
         "STATUS_END_OF_EXTRA_TIME": _PLAYED,

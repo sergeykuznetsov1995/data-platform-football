@@ -10,7 +10,7 @@ code.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 import logging
 import re
@@ -113,6 +113,10 @@ def collect_refs(
     """Every ``$ref`` of a paged core list, pages 1..pageCount."""
 
     first = parse_ref_page(decode_object(fetch_page(1), f"{field} page 1"), field)
+    if first.page_count > 0 and first.page_index != 1:
+        raise EspnParseError(
+            f"{field} page 1 reports pageIndex={first.page_index}"
+        )
     refs = list(first.refs)
     for number in range(2, first.page_count + 1):
         page = parse_ref_page(
@@ -227,7 +231,24 @@ def parse_league_current_season(detail: Any) -> CoreSeason:
 def parse_season(payload: Any) -> tuple[CoreSeason, tuple[SeasonType, ...]]:
     raise_on_error_body(payload, "season")
     node = required_mapping(payload, "season")
-    return _core_season(node, "season"), parse_types(node.get("types"), "season.types")
+    season = _core_season(node, "season")
+    types = parse_types(node.get("types"), "season.types")
+    # ESPN occasionally gives a nominal season window narrower than one of its
+    # stage types (e.g. fra.1 2018 ends 2019-05-30 while Promotion Playoff
+    # Finals type 4 runs through 2019-06-30; #2333).
+    start = min(
+        (item.start_date for item in types if item.start_date is not None),
+        default=season.start,
+    )
+    end = max(
+        (item.end_date for item in types if item.end_date is not None),
+        default=season.end,
+    )
+    start = min(season.start, start)
+    end = max(season.end, end)
+    if (start, end) != (season.start, season.end):
+        season = replace(season, start=start, end=end)
+    return season, types
 
 
 def parse_event_status(payload: Any) -> str:
