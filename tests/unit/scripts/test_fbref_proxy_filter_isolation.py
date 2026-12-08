@@ -34,7 +34,9 @@ SHARED_FILTER_SHA256 = (
     # #2167: compact SofaScore state and retired parent markers; FBref unchanged.
     # #1368: signed season_fields phase across the shared transport; FBref unchanged.
     # #2405: Transfermarkt source stop, its one probe and refusal counters; FBref unchanged.
-    "bf6d6d8c317bda39f80b70f52255373eecacbf10554efc03026c37e34ef4d472"
+    # Proxy review Phase 1B: gateway core hardening (SSRF, HTTP close, rollover,
+    # turnover timeout, parent reservations, fallback validation, control-plane gate).
+    "c3734497ba88c8d0338d6bbbecc25c2f67f93355d5c790891eec002aecda7a29"
 )
 
 
@@ -251,3 +253,267 @@ def test_fbref_reservation_turnover_timeout_breaks_up_down_deadlock(monkeypatch)
     assert srv_writer.closed is True
     assert peer_writer.closed is True
     assert fbref._RESERVATION_TURNOVER_WAITERS == set()
+
+
+def test_fbref_only_forbids_allow_legacy_noauth_and_blocks_non_public_noauth(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    import sys
+
+    import pytest
+
+    fbref = _load(FBREF_FILTER, "fbref_filter_noauth_guard")
+    assert fbref._lease_host_allowed(None, "127.0.0.1", 443) is False
+    assert fbref._lease_host_allowed(None, "localhost", 443) is False
+    assert fbref._proxy_target_host_port("CONNECT", "www.fbref.com:0") == ("", 0)
+
+    fbref.BLOCKLIST = {"doubleclick.net"}
+    assert fbref._is_blocked("ad.doubleclick.net.") is True
+    assert (
+        fbref._canonical_url("https://user:secret@www.fbref.com/en/?a=1#f")
+        == "https://www.fbref.com/en/?a=1"
+    )
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "filter_proxy.py",
+            "--source-mode",
+            "fbref-only",
+            "--allow-legacy-noauth",
+            "--out",
+            str(tmp_path / "bytes.json"),
+        ],
+    )
+    with pytest.raises(SystemExit, match="allow-legacy-noauth"):
+        asyncio.run(fbref.main())
+
+
+def test_fbref_partial_ledger_append_rolls_back_and_repairs(monkeypatch, tmp_path):
+    import pytest
+
+    fbref = _load(FBREF_FILTER, "fbref_filter_ledger_repair")
+    ledger_path = tmp_path / "paid_requests.jsonl"
+    fbref.LEDGER_PATH = str(ledger_path)
+    now = fbref._wall_time()
+    lease = fbref.Lease(
+        lease_id="fbref-repair-1",
+        token="secret",
+        upstream=("pool.invalid", 10000, "u", "p"),
+        created_at=now,
+        expires_at=now + 60.0,
+        max_bytes=1000,
+        dag_id="dag_fbref_history_controller",
+        run_id="run-repair",
+        source="fbref",
+    )
+    fbref._append_budget_event("lease_created", lease, max_bytes=1000)
+    baseline = ledger_path.read_bytes()
+
+    real_write = fbref.os.write
+    calls = {"count": 0}
+
+    def truncated_then_ok(fd, data):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return real_write(fd, bytes(data)[:7])
+        if calls["count"] == 2:
+            raise OSError("simulated disk write stall")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(fbref.os, "write", truncated_then_ok)
+    with pytest.raises(OSError, match="simulated disk write stall"):
+        fbref._append_budget_event("bytes", lease, host="www.fbref.com", direction="down", bytes=50)
+
+    monkeypatch.undo()
+    fbref._repair_paid_ledger_append()
+    lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert ledger_path.read_bytes().startswith(baseline)
+    assert fbref._PAID_LEDGER_PENDING_APPEND is None
+
+
+def test_fbref_ledger_rotation_archives_and_preserves_restored_counters(
+    monkeypatch, tmp_path
+):
+    import gzip
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    fbref = _load(FBREF_FILTER, "fbref_filter_rotation")
+    ledger_path = tmp_path / "paid_requests.jsonl"
+    fbref.LEDGER_PATH = str(ledger_path)
+    monkeypatch.setenv("FBREF_LEDGER_MAX_BYTES", "500")
+    monkeypatch.setenv("FBREF_LEDGER_KEEP_ARCHIVES", "2")
+
+    now_dt = datetime.now(timezone.utc)
+    old_day = (now_dt - timedelta(days=5)).isoformat()
+    today_t1 = now_dt.replace(hour=0, minute=1, second=0, microsecond=0).isoformat()
+    today_t2 = now_dt.replace(hour=0, minute=2, second=0, microsecond=0).isoformat()
+
+    rows = [
+        {
+            "event_type": "bytes",
+            "occurred_at": old_day,
+            "dag_id": "dag_fbref_history_controller",
+            "run_id": "old-run",
+            "lease_id": "l-old",
+            "canonical_url": "https://www.fbref.com/old",
+            "source": "fbref",
+            "direction": "down",
+            "bytes": 999,
+            "padding": "x" * 200,
+        }
+        for _ in range(5)
+    ] + [
+        {
+            "event_type": "bytes",
+            "occurred_at": today_t1,
+            "dag_id": "dag_fbref_history_controller",
+            "run_id": "today-run",
+            "lease_id": "l-1",
+            "canonical_url": "https://www.fbref.com/en/",
+            "source": "fbref",
+            "direction": "down",
+            "bytes": 120,
+            "padding": "y" * 200,
+        },
+        {
+            "event_type": "bytes",
+            "occurred_at": today_t2,
+            "dag_id": "dag_fbref_history_controller",
+            "run_id": "today-run",
+            "lease_id": "l-2",
+            "canonical_url": "https://www.fbref.com/en/",
+            "source": "fbref",
+            "direction": "down",
+            "bytes": 80,
+            "padding": "z" * 200,
+        },
+    ]
+    ledger_path.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+    )
+
+    # Pre-create 2 older archives to verify pruning keeps newest 2 total.
+    (tmp_path / "paid_requests.jsonl.2026-01-01-0001.gz").write_bytes(b"old1")
+    (tmp_path / "paid_requests.jsonl.2026-01-02-0002.gz").write_bytes(b"old2")
+
+    assert fbref._maybe_rotate_fbref_ledger(str(ledger_path)) is True
+    archives = sorted(tmp_path.glob("paid_requests.jsonl.*.gz"))
+    assert len(archives) == 2
+    assert (tmp_path / "paid_requests.jsonl.2026-01-01-0001.gz").exists() is False
+    newest_gz = [p for p in archives if "2026-01-02" not in p.name][0]
+    with gzip.open(newest_gz, "rt", encoding="utf-8") as gz_in:
+        assert len(gz_in.read().splitlines()) == len(rows)
+
+    restored = fbref._restore_budget_ledger(str(ledger_path), restore_daily=True)
+    assert restored == 1
+    assert fbref._daily_down_bytes == 200
+    assert fbref._run_down_bytes["dag_fbref_history_controller/today-run"] == 200
+    assert (
+        fbref._url_down_bytes[
+            ("dag_fbref_history_controller/today-run", "https://www.fbref.com/en/")
+        ]
+        == 200
+    )
+
+
+def test_fbref_handle_closes_on_concurrent_close_blocks_8900_control_and_keeps_rollover_reserves(
+    monkeypatch, tmp_path
+):
+    import asyncio
+    import base64
+
+    fbref = _load(FBREF_FILTER, "fbref_filter_handle_hardening")
+    fbref.LEDGER_PATH = str(tmp_path / "paid.jsonl")
+    fbref.CONTROL_TOKEN = "c" * 32
+    now = fbref._wall_time()
+    lease = fbref.Lease(
+        lease_id="fbref-close-race",
+        token="secret-token",
+        upstream=("pool.invalid", 10000, "u", "p"),
+        created_at=now,
+        expires_at=now + 60.0,
+        max_bytes=4096,
+        dag_id="dag_fbref_history_controller",
+        run_id="run-race",
+        source="fbref",
+    )
+    fbref.LEASES[lease.lease_id] = lease
+    fbref.LEASE_TOKENS[lease.token] = lease.lease_id
+
+    # Reserve bytes and simulate UTC rollover.
+    fbref._daily_day = "2026-12-08"
+    assert fbref._reserve_lease_bytes(lease, 64) == 64
+    monkeypatch.setattr(fbref, "_utc_day", lambda: "2026-12-09")
+    fbref._refresh_daily_counter()
+    assert fbref._daily_reserved_bytes == 64
+    fbref._release_lease_reservation(lease, 64)
+
+    class _Reader:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        async def readline(self):
+            return self._lines.pop(0) if self._lines else b""
+
+        async def read(self, _n):
+            return b""
+
+    class _Writer:
+        def __init__(self):
+            self.payload = bytearray()
+            self.closed = False
+
+        def write(self, data):
+            self.payload.extend(data)
+
+        async def drain(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    srv_writer = _Writer()
+
+    async def close_mid_dial(*_args, **_kwargs):
+        lease.closed = True
+        return _Reader([]), srv_writer, b"HTTP/1.1 200 Connection established\r\n", []
+
+    monkeypatch.setattr(fbref, "_open_lease_upstream_tunnel", close_mid_dial)
+    auth = base64.b64encode(f"lease:{lease.token}".encode()).decode()
+    client_writer = _Writer()
+    asyncio.run(
+        fbref.handle(
+            _Reader(
+                [
+                    b"CONNECT www.fbref.com:443 HTTP/1.1\r\n",
+                    b"Host: www.fbref.com:443\r\n",
+                    f"Proxy-Authorization: Basic {auth}\r\n".encode(),
+                    b"\r\n",
+                ]
+            ),
+            client_writer,
+            object(),
+            require_lease=True,
+        )
+    )
+    assert b"200 Connection established" not in bytes(client_writer.payload)
+    assert srv_writer.closed is True
+    assert client_writer.closed is True
+
+    # allow_control=False (lease listener :8900) blocks /health and /v1/*.
+    w_ctrl = _Writer()
+    asyncio.run(
+        fbref.handle(
+            _Reader([b"GET /health HTTP/1.1\r\n", b"\r\n"]),
+            w_ctrl,
+            object(),
+            require_lease=True,
+            allow_control=False,
+        )
+    )
+    assert b"407 Proxy Authentication Required" in bytes(w_ctrl.payload)

@@ -34,6 +34,7 @@ import asyncio
 import base64
 import binascii
 import fcntl
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -43,9 +44,11 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import sys
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -196,6 +199,8 @@ SOFASCORE_PARENT_ENVELOPE_PATH = (
 
 
 MAX_LEDGER_EVENT_BYTES = 256 * 1024
+DEFAULT_FBREF_LEDGER_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_FBREF_LEDGER_KEEP_ARCHIVES = 7
 MAX_ALLOCATION_WAL_EVENT_BYTES = 4 * 1024 * 1024
 MAX_CONTROL_BODY_BYTES = 4 * 1024 * 1024
 MAX_PROVIDER_RESPONSE_HEAD_BYTES = 64 * 1024
@@ -1107,6 +1112,8 @@ _ACTIVE_PROVIDER_READERS = 0
 # asyncio.Event so unit tests may exercise a freshly loaded module through more
 # than one ``asyncio.run`` without binding a primitive to a closed loop.
 _RESERVATION_TURNOVER_WAITERS: set[asyncio.Future] = set()
+_REGISTRY_LOCK = threading.RLock()
+_PAID_LEDGER_PENDING_APPEND: tuple[int, bytes] | None = None
 
 
 def _lease_has_active_operations(lease: Lease) -> bool:
@@ -1198,8 +1205,37 @@ def _load_blocklist(path: str | None) -> set[str]:
 
 
 def _is_blocked(host: str) -> bool:
-    h = host.lower()
+    h = host.lower().rstrip(".")
     return any(h == b or h.endswith("." + b) for b in BLOCKLIST)
+
+
+def _is_non_public_host(host: str) -> bool:
+    normalized = str(host or "").strip().lower().rstrip(".")
+    ip_str = (
+        normalized[1:-1]
+        if normalized.startswith("[") and normalized.endswith("]")
+        else normalized
+    )
+    if not ip_str:
+        return True
+    if ip_str == "localhost" or ip_str.endswith((".localhost", ".local", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
 
 
 def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
@@ -1207,10 +1243,16 @@ def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
     try:
         if method == "CONNECT":
             parsed = urlsplit(f"//{target}")
-            return (parsed.hostname or "", parsed.port or 443)
+            port = 443 if parsed.port is None else parsed.port
+            if not parsed.hostname or port <= 0 or port > 65535:
+                return "", 0
+            return (parsed.hostname, port)
         parsed = urlsplit(target)
         default_port = 443 if parsed.scheme.lower() == "https" else 80
-        return (parsed.hostname or target, parsed.port or default_port)
+        port = default_port if parsed.port is None else parsed.port
+        if port <= 0 or port > 65535:
+            return "", 0
+        return (parsed.hostname or target, port)
     except ValueError:
         return "", 0
 
@@ -1218,6 +1260,8 @@ def _proxy_target_host_port(method: str, target: str) -> tuple[str, int]:
 def _lease_host_allowed(lease: Lease | None, host: str, port: int = 443) -> bool:
     """Enforce exact source host/port scope before a residential dial."""
     normalized = host.lower().rstrip(".")
+    if not normalized or port <= 0 or port > 65535:
+        return False
     if lease is not None and lease.source == "fbref":
         # FBref's browser bootstrap still sends absolute-form HTTP requests;
         # keep that route while rejecting every other port and host.
@@ -1260,8 +1304,10 @@ def _lease_host_allowed(lease: Lease | None, host: str, port: int = 443) -> bool
     if lease is not None and lease.source == "clubelo":
         return normalized in {"clubelo.com", "challenges.cloudflare.com"}
     # Unknown lease sources never receive an unrestricted paid exit.  A
-    # credential-less development listener is handled separately by ``handle``.
-    return lease is None
+    # credential-less development listener is still blocked from local/private nets.
+    if lease is None:
+        return not _is_non_public_host(normalized)
+    return False
 
 
 def _control_token_for_source(source: str) -> str:
@@ -1487,6 +1533,32 @@ def _residential_manager(
     elif allow_file_fallback:
 
         n = mgr.load_from_file_custom_format(proxy_file)
+        loaded_proxies = list(getattr(mgr, "_proxies", ()))
+        identities: set[tuple[str, int, str]] = set()
+        for index, item in enumerate(loaded_proxies):
+            host = _normalise_proxy_host(item.host, index=index)
+            port = item.port
+            if (
+                isinstance(port, bool)
+                or not isinstance(port, int)
+                or not 1 <= port <= 65535
+            ):
+                raise _pool_error(index, "port", "must be an integer in 1..65535")
+            username = _normalise_proxy_credential(
+                item.username, index=index, field="username", max_length=1024
+            )
+            password = _normalise_proxy_credential(
+                item.password, index=index, field="password", max_length=4096
+            )
+            identity = (host, port, username)
+            if identity in identities:
+                raise _pool_error(
+                    index, "entry", "duplicates an earlier endpoint identity"
+                )
+            identities.add(identity)
+            item.host = host
+            item.username = username
+            item.password = password
         source = "explicit file fallback"
     else:
         raise ProxyPoolConfigurationError(
@@ -1600,7 +1672,11 @@ def _refresh_daily_counter() -> None:
         _daily_day = day
         _daily_up_bytes = 0
         _daily_down_bytes = 0
-        _daily_reserved_bytes = 0
+        _daily_reserved_bytes = sum(
+            lease.reserved_bytes
+            for lease in LEASES.values()
+            if _uses_shared_daily_budget(lease.source)
+        )
 
 
 def _daily_total_bytes() -> int:
@@ -1653,10 +1729,18 @@ def _canonical_url(value: Any) -> str:
                 for key, item in parse_qsl(parts.query, keep_blank_values=True)
             )
         )
+        hostname = (parts.hostname or "").lower()
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = f"[{hostname}]"
+        safe_netloc = (
+            f"{hostname}:{parts.port}"
+            if parts.port is not None
+            else hostname
+        )
         return urlunsplit(
             (
                 parts.scheme.lower(),
-                parts.netloc.lower(),
+                safe_netloc,
                 parts.path or "/",
                 query,
                 "",
@@ -1665,9 +1749,44 @@ def _canonical_url(value: Any) -> str:
     return raw.split("#", 1)[0]
 
 
-def _append_budget_event(event_type: str, lease: Lease, **values: Any) -> None:
-    """Append and fsync exact paid accounting before another lease is served."""
+def _repair_paid_ledger_append() -> None:
+    global _PAID_LEDGER_PENDING_APPEND
+    with _REGISTRY_LOCK:
+        if _PAID_LEDGER_PENDING_APPEND is None:
+            return
+        start, payload = _PAID_LEDGER_PENDING_APPEND
+        descriptor = os.open(LEDGER_PATH, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            # Complete the exact original event, not a second charge with a
+            # fresh ID. Until fsync succeeds no later writer or paid I/O runs.
+            os.ftruncate(descriptor, start)
+            os.lseek(descriptor, start, os.SEEK_SET)
+            remaining = memoryview(payload)
+            while remaining:
+                count = os.write(descriptor, remaining)
+                if count <= 0:
+                    raise OSError("paid journal repair made no progress")
+                remaining = remaining[count:]
+            os.fsync(descriptor)
+            directory = os.open(os.path.dirname(LEDGER_PATH) or ".", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            _PAID_LEDGER_PENDING_APPEND = None
+        finally:
+            os.close(descriptor)
 
+
+def _append_budget_event(event_type: str, lease: Lease, **values: Any) -> None:
+    with _REGISTRY_LOCK:
+        _repair_paid_ledger_append()
+        _append_budget_event_unlocked(event_type, lease, **values)
+
+
+def _append_budget_event_unlocked(event_type: str, lease: Lease, **values: Any) -> None:
+    """Append and fsync exact paid accounting before another lease is served."""
+    global _PAID_LEDGER_PENDING_APPEND
 
     if not LEDGER_PATH:
         raise RuntimeError("paid request ledger path is not configured")
@@ -1719,6 +1838,7 @@ def _append_budget_event(event_type: str, lease: Lease, **values: Any) -> None:
     flags = os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     flags |= os.O_CREAT
     descriptor = os.open(LEDGER_PATH, flags, 0o600)
+    start = os.fstat(descriptor).st_size
     try:
         os.fchmod(descriptor, 0o600)
         pending = memoryview(payload)
@@ -1728,8 +1848,188 @@ def _append_budget_event(event_type: str, lease: Lease, **values: Any) -> None:
                 raise OSError("paid byte ledger write made no progress")
             pending = pending[written:]
         os.fsync(descriptor)
+    except BaseException:
+        _PAID_LEDGER_PENDING_APPEND = (start, payload)
+        try:
+            _repair_paid_ledger_append()
+        except Exception:
+            pass  # Paid I/O and subsequent appends remain fail-closed.
+        raise
     finally:
         os.close(descriptor)
+
+
+def _fbref_ledger_max_bytes() -> int:
+    raw = str(os.environ.get("FBREF_LEDGER_MAX_BYTES", "") or "").strip()
+    if not raw:
+        return DEFAULT_FBREF_LEDGER_MAX_BYTES
+    return max(0, int(raw))
+
+
+def _fbref_ledger_keep_archives() -> int:
+    raw = str(os.environ.get("FBREF_LEDGER_KEEP_ARCHIVES", "") or "").strip()
+    if not raw:
+        return DEFAULT_FBREF_LEDGER_KEEP_ARCHIVES
+    return max(1, int(raw))
+
+
+def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
+    """Archive an oversized FBref ledger and keep only today's compact totals."""
+    if not path:
+        return False
+    with _REGISTRY_LOCK:
+        if _PAID_LEDGER_PENDING_APPEND is not None:
+            return False
+        if any(
+            not lease.closed or _lease_has_active_lifecycle(lease)
+            for lease in LEASES.values()
+        ):
+            return False
+        max_bytes = _fbref_ledger_max_bytes()
+        if not force and max_bytes <= 0:
+            return False
+        try:
+            file_stat = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError("paid request ledger path is not a regular file")
+        if not force and file_stat.st_size < max_bytes:
+            return False
+
+        today = _utc_day()
+        grouped: dict[tuple[str, str, str, str, str, str], int] = defaultdict(int)
+        latest_occurred: dict[tuple[str, str, str, str, str, str], str] = {}
+        with open(path, "rb") as stream:
+            while True:
+                raw = stream.readline(MAX_LEDGER_EVENT_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LEDGER_EVENT_BYTES:
+                    raise ValueError("paid byte event exceeds bounded line limit")
+                event = json.loads(raw.decode("utf-8"))
+                if not isinstance(event, dict):
+                    raise ValueError("paid byte event must be a JSON object")
+                if event.get("event_type") != "bytes":
+                    continue
+                occurred = str(event.get("occurred_at") or "")
+                if occurred[:10] != today:
+                    continue
+                count = max(0, int(event.get("bytes", 0)))
+                direction = str(event.get("direction") or "")
+                if direction not in ("up", "down") or count <= 0:
+                    raise ValueError("invalid paid byte event")
+                dag_id = str(event.get("dag_id") or "")
+                run_id = str(event.get("run_id") or "")
+                lease_id = "" if (dag_id and run_id) else str(event.get("lease_id") or "")
+                canonical = _canonical_url(event.get("canonical_url"))
+                source = str(event.get("source") or "")
+                key = (dag_id, run_id, lease_id, canonical, source, direction)
+                grouped[key] += count
+                if occurred > latest_occurred.get(key, ""):
+                    latest_occurred[key] = occurred
+
+        parent_dir = os.path.dirname(path) or "."
+        base_name = os.path.basename(path)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_path = os.path.join(
+            parent_dir, f"{base_name}.{today}-{stamp}-{uuid_hex(8)}.gz"
+        )
+        tmp_gz = f"{archive_path}.tmp-{os.getpid()}-{uuid_hex(8)}"
+        tmp_compact = f"{path}.compact-{os.getpid()}-{uuid_hex(8)}"
+        try:
+            gz_fd = os.open(tmp_gz, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            gz_wrapped = False
+            try:
+                with os.fdopen(gz_fd, "wb") as raw_gz:
+                    gz_wrapped = True
+                    with gzip.GzipFile(fileobj=raw_gz, mode="wb") as gz_stream, open(
+                        path, "rb"
+                    ) as source_stream:
+                        shutil.copyfileobj(source_stream, gz_stream, length=1024 * 1024)
+                    raw_gz.flush()
+                    os.fsync(raw_gz.fileno())
+            except BaseException:
+                if not gz_wrapped:
+                    try:
+                        os.close(gz_fd)
+                    except OSError:
+                        pass
+                raise
+            os.replace(tmp_gz, archive_path)
+
+            compact_fd = os.open(
+                tmp_compact, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+            )
+            compact_wrapped = False
+            try:
+                with os.fdopen(compact_fd, "wb") as compact_fh:
+                    compact_wrapped = True
+                    for key in sorted(grouped):
+                        dag_id, run_id, lease_id, canonical, source, direction = key
+                        summary_event = {
+                            "event_version": "paid-proxy-v2",
+                            "event_id": uuid_hex(24),
+                            "occurred_at": latest_occurred[key],
+                            "event_type": "bytes",
+                            "lease_id": lease_id,
+                            "route": "paid_proxy",
+                            "dag_id": dag_id,
+                            "run_id": run_id,
+                            "canonical_url": canonical,
+                            "source": source,
+                            "direction": direction,
+                            "bytes": grouped[key],
+                        }
+                        compact_fh.write(
+                            (
+                                json.dumps(
+                                    summary_event,
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                    compact_fh.flush()
+                    os.fsync(compact_fh.fileno())
+            except BaseException:
+                if not compact_wrapped:
+                    try:
+                        os.close(compact_fd)
+                    except OSError:
+                        pass
+                raise
+            os.replace(tmp_compact, path)
+            dir_fd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            for leftover in (tmp_gz, tmp_compact):
+                try:
+                    os.unlink(leftover)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+        keep = _fbref_ledger_keep_archives()
+        prefix = f"{base_name}."
+        archives = sorted(
+            entry.path
+            for entry in os.scandir(parent_dir)
+            if entry.name.startswith(prefix)
+            and entry.name.endswith(".gz")
+            and entry.is_file(follow_symlinks=False)
+        )
+        for obsolete in archives[:-keep] if len(archives) > keep else ():
+            try:
+                os.unlink(obsolete)
+            except OSError:
+                pass
+        return True
 
 
 def _restore_budget_ledger(path: str, *, restore_daily: bool = True) -> int:
@@ -2829,6 +3129,7 @@ async def _wait_for_reservation_turnover(lease: Lease) -> None:
 def _reserve_lease_bytes(lease: Lease, wanted: int) -> int:
     """Atomically reserve allowance before an async read/write yields control."""
     global _daily_reserved_bytes
+    _repair_paid_ledger_append()
     count = min(max(0, wanted), _lease_remaining(lease))
     lease.reserved_bytes += count
     if _uses_shared_daily_budget(lease.source):
@@ -4612,6 +4913,7 @@ async def handle(
     mgr,
     *,
     require_lease: bool = False,
+    allow_control: bool = True,
 ) -> None:
     global _active
     try:
@@ -4644,7 +4946,12 @@ async def handle(
             return
         method, target = parts[0].upper(), parts[1]
         control_path = urlsplit(target).path
-        if control_path == "/health" or control_path.startswith("/v1/"):
+        is_control_target = (
+            allow_control
+            and target.startswith("/")
+            and (control_path == "/health" or control_path.startswith("/v1/"))
+        )
+        if is_control_target:
             try:
                 headers = _strict_control_header_map(raw_headers)
             except ValueError:
@@ -4652,12 +4959,12 @@ async def handle(
                     client_w, 400, {"error": "invalid control request headers"}
                 )
                 return
+            if await _handle_control_delete_short(method, target, headers, client_w):
+                return
+            if await _handle_control(method, target, headers, client_r, client_w, mgr):
+                return
         else:
             headers = _header_map(raw_headers)
-        if await _handle_control_delete_short(method, target, headers, client_w):
-            return
-        if await _handle_control(method, target, headers, client_r, client_w, mgr):
-            return
         host, port = _proxy_target_host_port(method, target)
 
         if _is_blocked(host):
@@ -4720,6 +5027,7 @@ async def handle(
                 conn_count[host] += 1
 
                 if lease is not None:
+                    lease.tunnel_writers.discard(client_w)
                     # Bounded dial + metered head, failing a silent exit over to
                     # a fresh pool entry so one dead exit cannot latch the slot.
                     try:
@@ -4753,6 +5061,11 @@ async def handle(
                         await client_w.drain()
                         client_w.close()
                         return
+                    if lease.closed:
+                        srv_w.close()
+                        client_w.close()
+                        return
+                    lease.tunnel_writers.add(client_w)
                 else:
                     srv_r, srv_w = await _open_upstream_connection(up_host, up_port)
                     connect_request = (
@@ -4764,6 +5077,8 @@ async def handle(
                     ):
                         client_w.write(b"HTTP/1.1 429 Too Many Requests\r\n\r\n")
                         await client_w.drain()
+                        srv_w.close()
+                        client_w.close()
                         return
                     status = await srv_r.readline()
                     await _read_headers(srv_r)
@@ -4837,11 +5152,19 @@ async def handle(
                 forwarded_headers = b"".join(
                     line
                     for line in raw_headers
-                    if not line.lower().startswith(b"proxy-authorization:")
+                    if not line.lower().startswith(
+                        (
+                            b"proxy-authorization:",
+                            b"connection:",
+                            b"proxy-connection:",
+                            b"keep-alive:",
+                        )
+                    )
                 )
                 request_head = (
                     first
                     + forwarded_headers
+                    + b"Connection: close\r\nProxy-Connection: close\r\n"
                     + f"Proxy-Authorization: Basic {auth}\r\n\r\n".encode()
                 )
                 if not await _write_upstream(
@@ -4849,6 +5172,8 @@ async def handle(
                 ):
                     client_w.write(b"HTTP/1.1 429 Too Many Requests\r\n\r\n")
                     await client_w.drain()
+                    srv_w.close()
+                    client_w.close()
                     return
                 await _run_tunnel_pumps(
                     client_r,
@@ -4948,6 +5273,7 @@ async def _periodic_dump(out_path: str, interval: float = 2.0) -> None:
         await asyncio.sleep(interval)
         try:
             _reap_expired_leases()
+            _maybe_rotate_fbref_ledger(LEDGER_PATH)
             _dump(out_path, quiet=True)
         except Exception:  # noqa: BLE001
             log.exception("periodic proxy lease cleanup/report failed")
@@ -5210,6 +5536,13 @@ async def main() -> None:
     ap.add_argument("--budget-endpoint")
     ap.add_argument("--budget-workload-class")
     args = ap.parse_args()
+
+    if str(args.source_mode) in {"fbref-only"} and bool(
+        getattr(args, "allow_legacy_noauth", False)
+    ):
+        raise SystemExit(
+            f"--allow-legacy-noauth is forbidden with --source-mode={args.source_mode}"
+        )
 
     fbref_safety_circuit_mib = int(
         os.environ.get("FBREF_PROXY_SAFETY_CIRCUIT_MIB", "0") or 0
@@ -5496,6 +5829,11 @@ async def main() -> None:
     report_daily = (_daily_up_bytes, _daily_down_bytes)
     _daily_day = ""
     _daily_up_bytes = _daily_down_bytes = 0
+    try:
+        if _maybe_rotate_fbref_ledger(LEDGER_PATH):
+            log.info("rotated oversized FBref paid byte ledger: %s", LEDGER_PATH)
+    except Exception:  # noqa: BLE001
+        log.exception("FBref ledger startup rotation failed; retaining original")
     restored_events = _restore_budget_ledger(LEDGER_PATH, restore_daily=True)
     if sum(report_daily) > _daily_total_bytes():
         # Conservative compatibility for bytes recorded before the WAL was
@@ -5548,22 +5886,26 @@ async def main() -> None:
         )
     if backfill_pool_json:
         try:
-            production_raw = str(os.environ.get(PROXY_POOL_ENV, "")).strip()
             backfill_records = _parse_proxy_pool_json(backfill_pool_json)
-            if production_raw:
-                production_records = _parse_proxy_pool_json(production_raw)
-                production_identities = {
-                    (item["host"], item["port"], item["username"])
-                    for item in production_records
-                }
-                backfill_identities = {
-                    (item["host"], item["port"], item["username"])
-                    for item in backfill_records
-                }
-                if production_identities & backfill_identities:
-                    raise ProxyPoolConfigurationError(
-                        "Transfermarkt backfill pool overlaps the production pool"
-                    )
+            production_identities = {
+                (item.host, item.port, item.username)
+                for item in getattr(mgr, "_proxies", ())
+            }
+            if not production_identities:
+                production_raw = str(os.environ.get(PROXY_POOL_ENV, "")).strip()
+                if production_raw:
+                    production_identities = {
+                        (item["host"], item["port"], item["username"])
+                        for item in _parse_proxy_pool_json(production_raw)
+                    }
+            backfill_identities = {
+                (item["host"], item["port"], item["username"])
+                for item in backfill_records
+            }
+            if production_identities & backfill_identities:
+                raise ProxyPoolConfigurationError(
+                    "Transfermarkt backfill pool overlaps the production pool"
+                )
             TRANSFERMARKT_BACKFILL_PROXY_MANAGER, _ = _residential_manager(
                 proxy_pool_json=backfill_pool_json,
                 proxy_file="",
@@ -5633,7 +5975,9 @@ async def main() -> None:
     if lease_listen:
         lease_host, lease_port = str(lease_listen).rsplit(":", 1)
         lease_server = await asyncio.start_server(
-            lambda r, w: handle(r, w, mgr, require_lease=True),
+            lambda r, w: handle(
+                r, w, mgr, require_lease=True, allow_control=False
+            ),
             lease_host,
             int(lease_port),
         )

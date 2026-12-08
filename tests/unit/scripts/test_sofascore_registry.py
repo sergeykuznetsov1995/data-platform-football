@@ -834,3 +834,19 @@ def test_missing_parent_returns_none_without_creating_directories(tmp_path):
     assert registry.compact(str(missing), RLock(), kind="wal", now=NOW) is None
     assert not (tmp_path / "absent").exists()
     assert not (tmp_path / registry.COMPACTION_LOCK_NAME).exists()
+
+
+def test_projected_bytes_ignores_vanishing_temp_files(tmp_path, monkeypatch):
+    path = tmp_path / "paid.jsonl"
+    path.write_text("{}\n", encoding="utf-8")
+    vanishing = tmp_path / "race.tmp"
+    vanishing.write_bytes(b"temporary")
+    real_lstat = registry.os.lstat
+
+    def lstat_with_vanishing(target):
+        if os.fspath(target) == str(vanishing):
+            raise FileNotFoundError(str(target))
+        return real_lstat(target)
+
+    monkeypatch.setattr(registry.os, "lstat", lstat_with_vanishing)
+    assert registry._projected_bytes(str(path), 10, 5, ()) == 15

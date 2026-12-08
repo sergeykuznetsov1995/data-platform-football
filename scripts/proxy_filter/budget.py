@@ -618,17 +618,20 @@ class SharedBudgetLedger:
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY,
                 0o600,
             )
+            wrapped = False
             try:
                 with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    wrapped = True
                     stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
                     stream.flush()
                     os.fsync(stream.fileno())
             except BaseException:
                 # fdopen owns and closes the descriptor after successful wrap.
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+                if not wrapped:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
                 raise
             os.replace(temporary, self.path)
             directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -1024,16 +1027,19 @@ def _write_artifact_atomic(path: Path, payload: Mapping[str, object]) -> None:
     )
     try:
         descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        wrapped = False
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                wrapped = True
                 stream.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         except BaseException:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
+            if not wrapped:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             raise
         os.replace(temporary, path)
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

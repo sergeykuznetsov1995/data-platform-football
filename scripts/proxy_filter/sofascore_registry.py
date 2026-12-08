@@ -357,8 +357,14 @@ def _projected_bytes(path, after, archive_bytes, temporary_paths):
     excluded = {Path(path), *_archives(path), *(Path(p) for p in temporary_paths if p)}
     total = after + archive_bytes
     for p in Path(path).parent.iterdir():
-        if p not in excluded and p.is_file() and p.name.endswith((".json", ".jsonl", ".bak", ".tmp", ".gz")):
-            total += p.stat().st_size
+        if p in excluded or not p.name.endswith((".json", ".jsonl", ".bak", ".tmp", ".gz")):
+            continue
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
     return total
 
 
