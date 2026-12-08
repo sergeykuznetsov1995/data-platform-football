@@ -174,3 +174,22 @@ def test_phase_report_retains_endpoint_and_rejection_accounting(tmp_path):
     report = cycle._phase_report(path)
     for name, value in fields.items():
         assert report[name] == value
+
+
+def test_phase_report_retains_unstarted_players_fallback_reason(tmp_path):
+    path = tmp_path / "players.json"
+    path.write_text(
+        json.dumps(
+            {
+                "entity": "player_capture",
+                "fallback": False,
+                "fallback_reason": "season_has_no_finished_matches",
+                "errors": [],
+                "traffic": {"paid_proxy_bytes": 0, "request_count": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = cycle._phase_report(path)
+    assert report["fallback"] is False
+    assert report["fallback_reason"] == "season_has_no_finished_matches"

@@ -262,9 +262,10 @@ def scope_runner(monkeypatch):
     calls = []
 
     def run(partition, connection, *, contract=None, require_complete=True,
-            require_player_universe=True):
+            require_player_universe=True, verify_unstarted_season=False):
         calls.append((
-            partition, connection, contract, require_complete, require_player_universe
+            partition, connection, contract, require_complete,
+            require_player_universe, verify_unstarted_season,
         ))
         return {
             "status": "success", "league": "SS-17", "season": "2526",
@@ -293,7 +294,7 @@ def test_scope_maps_identity_and_aggregates_rejected_separately(scope_runner):
     _assert_identity(report)
     assert report["status"] == "success"
     assert scope_runner == [
-        (ActiveRegistryPartition("SS-17", "2526", 17, 76986), connection, contract, True, False)
+        (ActiveRegistryPartition("SS-17", "2526", 17, 76986), connection, contract, True, False, False)
     ]
     assert report["planned_endpoints"] == 7
     assert report["terminal_endpoints"] == 6
@@ -331,7 +332,7 @@ def test_complete_scope_accepts_clean_all_skipped_matches_noop(scope_runner):
     assert report["rejected_endpoints"] == 0
     # Partition DQ still enforces full completeness across stored Bronze rows.
     assert scope_runner == [
-        (ActiveRegistryPartition("SS-17", "2526", 17, 76986), connection, contract, True, False)
+        (ActiveRegistryPartition("SS-17", "2526", 17, 76986), connection, contract, True, False, False)
     ]
 
 
@@ -408,10 +409,67 @@ def test_query_builder_respects_player_universe_scope():
         "SS-17", "2526", 17, 76986, require_player_universe=False
     )}
     assert "player_profile_expected_universe_nonempty" not in names
+    assert "unstarted_season_has_no_finished_matches" not in names
     names = {query.name for query in dq.build_bronze_partition_dq_queries(
         "SS-17", "2526", 17, 76986, require_player_universe=True
     )}
     assert "player_profile_expected_universe_nonempty" in names
+    assert "unstarted_season_has_no_finished_matches" not in names
+    unstarted_queries = dq.build_bronze_partition_dq_queries(
+        "SS-246", "2027", 246, 94444,
+        require_player_universe=False,
+        verify_unstarted_season=True,
+    )
+    unstarted_names = {query.name for query in unstarted_queries}
+    assert "player_profile_expected_universe_nonempty" not in unstarted_names
+    assert "unstarted_season_has_no_finished_matches" in unstarted_names
+    check = _named(unstarted_queries, "unstarted_season_has_no_finished_matches")
+    assert check.expected_value == 0
+    assert "sofascore_schedule" in _sql(check)
+    assert "'finished'" in _sql(check)
+
+
+def test_unstarted_players_scope_swaps_universe_gate_for_schedule_verification(scope_runner):
+    connection, contract = object(), object()
+    unstarted_phase = {
+        "phase": "players",
+        "status": "success",
+        "errors": [],
+        "fallback": False,
+        "fallback_reason": "season_has_no_finished_matches",
+    }
+    report = dq.run_scope_bronze_dq(
+        SCOPE, [unstarted_phase], require_complete=False,
+        connection=connection, contract=contract,
+    )
+    assert scope_runner[0][4] is False
+    assert scope_runner[0][5] is True
+    assert report["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "bad_override",
+    [
+        {"fallback": True},
+        {"fallback_reason": "other_reason"},
+        {"status": "failed"},
+        {"errors": ["boom"]},
+    ],
+)
+def test_non_unstarted_players_scope_keeps_player_universe_gate(scope_runner, bad_override):
+    phase = {
+        "phase": "players",
+        "status": "success",
+        "errors": [],
+        "fallback": False,
+        "fallback_reason": "season_has_no_finished_matches",
+        **bad_override,
+    }
+    dq.run_scope_bronze_dq(
+        SCOPE, [phase], require_complete=False, connection=object(), contract=object()
+    )
+    assert scope_runner[0][4] is True
+    assert scope_runner[0][5] is False
 
 
 def test_league_table_natural_key_uses_source_id_with_legacy_fallback():
