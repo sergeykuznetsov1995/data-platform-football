@@ -509,3 +509,14 @@ class TestMatchHistoryColumnMapping:
 
         for original, expected in odds_mappings.items():
             assert MatchHistoryScraper.COLUMN_MAPPING[original] == expected
+
+
+def test_matchhistory_session_disables_ambient_env_proxy():
+    from scrapers.matchhistory import MatchHistoryScraper
+
+    with patch.object(MatchHistoryScraper, '_get_browser'):
+        scraper = MatchHistoryScraper(leagues=['ENG-Premier League'], seasons=[2024])
+        try:
+            assert scraper._get_session().trust_env is False
+        finally:
+            scraper.close()

@@ -341,7 +341,8 @@ def setup_run(tmp_path, monkeypatch, *, challenge=True, status=200, close_fail=F
             assert kwargs == dict(url=canary.SOLVERS["candidate"], default_timeout=120, default_max_timeout_ms=90000)
         def create_session(self, session_id, *, proxy_url):
             pass
-        def get(self, url, session_id):
+        def get(self, url, session_id, disable_media=False):
+            assert disable_media is True
             logger = logging.Logger("fake_solver")
             handler = observer.install(state, "candidate", logger=logger)
             try:

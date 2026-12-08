@@ -208,6 +208,7 @@ class UnderstatClient:
             import requests
 
             session = requests.Session()
+            session.trust_env = False
         try:
             self.session = session
             self.base_url = normalized_base_url

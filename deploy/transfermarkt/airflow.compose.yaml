@@ -70,7 +70,7 @@ x-tm-airflow-common: &tm-airflow-common
     # Обе полосы пишут сырой ответ до разбора: ingest/discover — через этот ключ,
     # backfill ставит его сам в коде.
     TRANSFERMARKT_REQUIRE_RAW_STORE: "true"
-    TM_REQUIRE_METERED_PROXY: ${TM_REQUIRE_METERED_PROXY:-false}
+    TM_REQUIRE_METERED_PROXY: ${TM_REQUIRE_METERED_PROXY:-true}
     TM_PROXY_LEASE_TTL_SECONDS: ${TM_PROXY_LEASE_TTL_SECONDS:-3600}
     TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}

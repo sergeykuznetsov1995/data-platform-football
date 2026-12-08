@@ -291,10 +291,12 @@ def _record_control_traffic(summary: dict, *, airflow_run_id: str) -> None:
     try:
         from utils.proxy_traffic import log_traffic_summary, record_traffic_run
 
-        total_mb = float(summary.get("bytes_used") or 0) / MIB
+        bytes_used = max(0, int(summary.get("bytes_used") or 0))
+        total_mb = bytes_used / MIB
         traffic_summary = {
             "source": "fbref",
             "total_mb": round(total_mb, 6),
+            "provider_metered_bytes": bytes_used,
             # Control stores browser-vs-HTTP and page-kind breakdowns, not a
             # host attribution. Do not mislabel Turnstile asset bytes as
             # fbref.com traffic.

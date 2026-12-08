@@ -273,7 +273,11 @@ class ClubEloTransport:
             )
             self._solver_session = "clubelo-" + uuid.uuid4().hex
             self._solver.create_session(self._solver_session, proxy_url=self._lease.proxy_url)
-            solution = self._solver.get(BASE_URL + "/Ranking", self._solver_session)
+            solution = self._solver.get(
+                BASE_URL + "/Ranking",
+                self._solver_session,
+                disable_media=True,
+            )
             if not isinstance(solution, dict):
                 raise _InvalidClearance("solution_not_dict")
             cookies, ua = solution.get("cookies"), solution.get("userAgent")

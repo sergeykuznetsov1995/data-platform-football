@@ -238,3 +238,11 @@ def test_backfill_skip_reports_zero_current_http_calls(caplog):
     assert (result["request_count"], result["retry_count"]) == (0, 0)
     assert result["scope_attempt"] == baseline.to_dict()
     assert "request_count=0 retry_count=0" in caplog.text
+
+
+def test_understat_default_session_disables_ambient_env_proxy():
+    client = UnderstatClient()
+    try:
+        assert client.session.trust_env is False
+    finally:
+        client.close()
