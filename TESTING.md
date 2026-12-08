@@ -47,15 +47,19 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -
 no:cacheprovider ...`.
 
 Между итерациями и перед PR запускай локально только затронутые тесты, детерминированно
-выбранные `scripts/select_tests_by_diff.py` по diff ветки (`tests/fixtures/<src>/**` и
+выбранные `scripts/select_tests_by_diff.py` по diff ветки (`tests/fixtures/<src>/**`,
+`configs/<src>/**` (включая `tests/unit/configs/test_tournament_source_ids.py` и связанные кросс-тесты) и
 `deploy/<src>/**/*.{py,sh,patch,sql,sql.j2}` также маппятся на тесты `<src>`, тогда
-как общие `tests/fixtures/bronze_schemas.json`, `configs/**`, `deploy/shared_writer/**`
-и `deploy/shared_dependencies/**` дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
+как общие `tests/fixtures/bronze_schemas.json`, общие `configs/**` (`configs/medallion/**`,
+`configs/seaweedfs/**` и т.п.), `deploy/shared_writer/**` и `deploy/shared_dependencies/**`
+дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
 запускай только для high-risk общего кода или проверок host-only пломб WhoScored;
 если переменные боевого окружения хоста мешают тестам, очищай среду через
 `env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root`. Обязательный CI `unit-suite`
 использует тот же selector: маленькая изолированная правка получает focused tests, а не
-полный suite. Тест изменённого поведения обязателен и не заменяется одним наличием fixture.
+полный suite, а `FULL` и крупные наборы (`>10` файлов) запускаются в CI параллельно
+через `-p xdist -n auto --dist loadscope`. Тест изменённого поведения обязателен и не
+заменяется одним наличием fixture.
 
 Ночной workflow `.github/workflows/nightly-unit-suite.yml` прогоняет полный suite на master
 и открывает issue при падении. В следующий рабочий цикл проверь его сбой или пропуск по SHA:

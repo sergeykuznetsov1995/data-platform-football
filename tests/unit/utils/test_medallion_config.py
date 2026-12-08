@@ -36,6 +36,25 @@ for p in (str(PROJECT_ROOT), str(DAGS_DIR)):
         sys.path.insert(0, p)
 
 
+@pytest.fixture(autouse=True)
+def _restore_medallion_config_state():
+    """Ensure reload(medallion_config) tests never leak CONFIG_DIR across tests."""
+    from utils import medallion_config
+
+    orig_dirs = {
+        name: sys.modules[name].CONFIG_DIR
+        for name in ("utils.medallion_config", "dags.utils.medallion_config")
+        if name in sys.modules
+    }
+    orig_dirs.setdefault("utils.medallion_config", medallion_config.CONFIG_DIR)
+    yield
+    for name, orig_dir in orig_dirs.items():
+        mod = sys.modules.get(name)
+        if mod is not None:
+            mod.CONFIG_DIR = orig_dir
+            mod.reset_cache()
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

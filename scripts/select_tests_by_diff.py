@@ -16,6 +16,7 @@ tests/unit/scrapers/test_run_sofascore_scraper.py):
     scripts/<x>.py                         -> tests/unit/scripts/test_<x>*.py
     dags/sql/**/<x>.sql[.j2]               -> tests/unit/sql/test_<x>_*.py
     tests/fixtures/<src>/**                -> tests/unit/**/*<src>*.py
+    configs/<src>/**                       -> tests/unit/**/*<src>*.py + tournament_source_ids
     deploy/<src>/**/*.{py,sh,patch,sql*}   -> tests/unit/**/*<src>*.py
 
 CLI contract:
@@ -71,6 +72,23 @@ KNOWN_SOURCES: tuple[str, ...] = (
     "whoscored",
 )
 
+# Cross-named unit tests that directly load or render source-owned configs.
+CONFIG_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
+    "fotmob": (
+        "tests/unit/scrapers/test_silver_tasks.py",
+        "tests/unit/sql/test_silver_dedup_hardening_464.py",
+        "tests/unit/sql/test_xref_manager_sql.py",
+        "tests/unit/sql/test_xref_match_sql.py",
+        "tests/unit/sql/test_xref_referee_logic.py",
+        "tests/unit/sql/test_xref_referee_sql.py",
+        "tests/unit/sql/test_xref_team_sql.py",
+        "tests/unit/utils/test_medallion_config.py",
+    ),
+    "sofascore": (
+        "tests/unit/scripts/test_filter_proxy.py",
+    ),
+}
+
 
 def _source_prefix(name: str) -> str | None:
     for src in KNOWN_SOURCES:
@@ -103,10 +121,11 @@ def classify(path: str) -> tuple[str, str]:
     """Map one changed path to a verdict component.
 
     Returns one of:
-        ("full", reason)  escalate to the full local suite
-        ("test", path)    the changed path is itself a unit test file
-        ("map", stem)     search tests by basename stem
-        ("none", "")      documentation/process change; contributes nothing
+        ("full", reason)       escalate to the full local suite
+        ("test", path)         the changed path is itself a unit test file
+        ("map", stem)          search tests by basename stem
+        ("map_config", src)    map source-owned configs/<src>/** + cross-named consumers
+        ("none", "")           documentation/process change; contributes nothing
     """
     parts = _parts(path)
     norm = "/".join(parts)
@@ -148,6 +167,11 @@ def classify(path: str) -> tuple[str, str]:
         return "full", R_FIXTURES
     if "fixtures" in parts:
         return "full", R_FIXTURES
+    if len(parts) >= 3 and parts[0] == "configs":
+        src = _source_prefix(parts[1])
+        if src is not None:
+            return "map_config", src
+        return "full", R_CONFIGS
     if parts and parts[0] == "configs":
         return "full", R_CONFIGS
     if under("dags") and "plugins" in parts[1:-1]:
@@ -221,6 +245,19 @@ def select_tests(changed: list[str], available: list[str]):
             matches = [t for t in available if pattern.search(test_body(t))]
             if matches:
                 selected.update(matches)
+            else:
+                triggers.append((path, R_NO_TEST_MAPPING))
+        elif kind == "map_config":
+            pattern = _match_pattern(value)
+            matches = [t for t in available if pattern.search(test_body(t))]
+            if matches:
+                selected.update(matches)
+                for extra in (
+                    "tests/unit/configs/test_tournament_source_ids.py",
+                    *CONFIG_EXTRA_TESTS.get(value, ()),
+                ):
+                    if extra in available:
+                        selected.add(extra)
             else:
                 triggers.append((path, R_NO_TEST_MAPPING))
     if triggers:

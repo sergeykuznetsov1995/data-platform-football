@@ -129,6 +129,14 @@ AVAILABLE = [
         ('deploy/clubelo/x.sql.j2',
          ['tests/unit/deploy/test_clubelo_watchdog_source_identity.py',
           'tests/unit/scrapers/test_clubelo_trino_load_meter.py']),
+        # source-scoped configs map to the source's tests
+        ('configs/espn/live_targets.json',
+         ['tests/unit/dags/test_dag_espn_current.py',
+          'tests/unit/sql/test_espn_match_events_silver.py',
+          'tests/unit/sql/test_espn_match_silver.py']),
+        ('configs/transfermarkt/registry_policy.json',
+         ['tests/unit/dags/test_transfermarkt_registry_publish.py',
+          'tests/unit/scrapers/test_transfermarkt_attendance.py']),
         # leading ./ path segments are normalized before classify/test lookup
         ('./tests/unit/scripts/test_audit_silver_charter.py',
          ['tests/unit/scripts/test_audit_silver_charter.py']),
@@ -138,6 +146,58 @@ def test_mapping_selects_expected_tests(changed, expected):
     verdict, payload = mod.select_tests([changed], AVAILABLE)
     assert verdict == 'list'
     assert payload == expected
+
+
+@pytest.mark.parametrize(
+    ('changed', 'expected_source_test'),
+    [
+        ('configs/espn/live_targets.json', 'tests/unit/dags/test_dag_espn_current.py'),
+        ('configs/fotmob/competitions.json', 'tests/unit/configs/test_fotmob_silver_core_schema.py'),
+        ('configs/sofascore/tournaments.json', 'tests/unit/scrapers/test_run_sofascore_scraper.py'),
+        ('configs/transfermarkt/registry_policy.json', 'tests/unit/dags/test_transfermarkt_registry_publish.py'),
+    ],
+)
+def test_source_config_includes_tournament_source_ids_when_present(
+    changed, expected_source_test
+):
+    available = [
+        *AVAILABLE,
+        'tests/unit/configs/test_fotmob_silver_core_schema.py',
+        'tests/unit/configs/test_tournament_source_ids.py',
+    ]
+    verdict, payload = mod.select_tests([changed], available)
+    assert verdict == 'list'
+    assert expected_source_test in payload
+    assert 'tests/unit/configs/test_tournament_source_ids.py' in payload
+
+
+def test_source_config_includes_cross_named_consumers_when_present():
+    available = [
+        *AVAILABLE,
+        'tests/unit/configs/test_fotmob_silver_core_schema.py',
+        'tests/unit/configs/test_tournament_source_ids.py',
+        'tests/unit/scripts/test_filter_proxy.py',
+        'tests/unit/scrapers/test_silver_tasks.py',
+        'tests/unit/sql/test_silver_dedup_hardening_464.py',
+        'tests/unit/sql/test_xref_manager_sql.py',
+        'tests/unit/sql/test_xref_match_sql.py',
+        'tests/unit/sql/test_xref_referee_logic.py',
+        'tests/unit/sql/test_xref_referee_sql.py',
+        'tests/unit/sql/test_xref_team_sql.py',
+        'tests/unit/utils/test_medallion_config.py',
+    ]
+    verdict_ss, payload_ss = mod.select_tests(
+        ['configs/sofascore/workload_policy.json'], available
+    )
+    assert verdict_ss == 'list'
+    assert 'tests/unit/scripts/test_filter_proxy.py' in payload_ss
+
+    verdict_fm, payload_fm = mod.select_tests(
+        ['configs/fotmob/competitions.json'], available
+    )
+    assert verdict_fm == 'list'
+    for expected in mod.CONFIG_EXTRA_TESTS['fotmob']:
+        assert expected in payload_fm
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +226,10 @@ def test_mapping_selects_expected_tests(changed, expected):
         ('tests/unit/dags/fixtures/mini.html', 'fixtures'),
         ('tests/fixtures/bronze_schemas.json', 'fixtures'),
         ('configs/medallion/leagues.yaml', 'configs'),
-        ('configs/transfermarkt/registry_policy.json', 'configs'),
+        ('configs/seaweedfs/s3.config.json', 'configs'),
+        ('configs/proxy_filter/blocklist.txt', 'configs'),
+        ('configs/soccerdata/league_dict.json', 'configs'),
+        ('configs/top_level.yaml', 'configs'),
         ('dags/plugins/whoscored_bootstrap_timetable.py', 'dag-plugins'),
         ('tests/integration/test_real_requests.py', 'tests-non-unit'),
         ('tests/integration/scrapers/conftest.py', 'conftest'),

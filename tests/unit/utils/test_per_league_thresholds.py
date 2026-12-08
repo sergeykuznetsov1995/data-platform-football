@@ -36,10 +36,14 @@ def real_config(monkeypatch):
 
     from utils import medallion_config
 
+    orig_config_dir = medallion_config.CONFIG_DIR
     importlib.reload(medallion_config)
     medallion_config.reset_cache()
-    yield
-    medallion_config.reset_cache()
+    try:
+        yield
+    finally:
+        medallion_config.CONFIG_DIR = orig_config_dir
+        medallion_config.reset_cache()
 
 
 # The flat per-league constants from dags/utils/config.py @ 080d308 (the last

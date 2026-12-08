@@ -5232,7 +5232,8 @@ def test_version_reparse_group_still_splits_at_the_cell_cap(
     [
         (_settings("current"), {}, "version_reparse", "sourceless_replay"),
         (
-            _replay_settings(), {"source_run_id": str(uuid.uuid4())},
+            _replay_settings(),
+            {"source_run_id": "11111111-1111-4111-8111-111111111111"},
             "version_reparse", "sourceless_replay",
         ),
         (
@@ -7893,7 +7894,7 @@ def test_strict_acceptance_passes_explicit_absence_and_ignores_global_backlog(
     [
         (None, 0, None),
         (None, 1, "replay_generated_proxy_traffic"),
-        (str(uuid.uuid4()), 0, "version_reparse_source_run_id_forbidden"),
+        ("22222222-2222-4222-8222-222222222222", 0, "version_reparse_source_run_id_forbidden"),
     ],
 )
 def test_version_reparse_validates_without_a_source_run(
