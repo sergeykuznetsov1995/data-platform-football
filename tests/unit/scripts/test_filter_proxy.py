@@ -9630,6 +9630,11 @@ def test_safe_redaction_canonical_userinfo_trailing_dot_and_zero_port(shared_mod
     )
     assert canonical == "https://www.sofascore.com:8443/api/v1?token=%5BREDACTED%5D&x=1"
     assert "SecretUser" not in canonical and "SecretPass" not in canonical
+    malformed = shared_mod._canonical_url(
+        "https://SecretUser:SecretPass@example.com:badport/api/v1#frag"
+    )
+    assert malformed == "https://example.com:badport/api/v1"
+    assert "SecretUser" not in malformed and "SecretPass" not in malformed
 
     shared_mod.BLOCKLIST = {"doubleclick.net"}
     assert shared_mod._is_blocked("doubleclick.net.") is True
@@ -9637,3 +9642,33 @@ def test_safe_redaction_canonical_userinfo_trailing_dot_and_zero_port(shared_mod
 
     assert shared_mod._proxy_target_host_port("CONNECT", "example.com:0") == ("", 0)
     assert shared_mod._proxy_target_host_port("GET", "http://example.com:0/x") == ("", 0)
+
+
+def test_non_sofascore_provider_connect_rejection_closes_client_socket(
+    shared_mod, monkeypatch
+):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_fbref_lease(shared_mod, mgr, max_bytes=4096)
+    _shrink_failover_timeouts(shared_mod, monkeypatch)
+    _relax_provider_head_timeout(shared_mod, monkeypatch)
+    upstream_writer = _FakeUpstreamWriter()
+
+    async def fake_open(host, port):
+        return _FakeUpstreamReader(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+        ), upstream_writer
+
+    _patch_upstream_opener(shared_mod, monkeypatch, fake_open)
+    client_writer = _ClientWriter()
+    asyncio.run(
+        shared_mod.handle(
+            _ClientConnectReader(_connect_header_lines(lease, host="www.fbref.com")),
+            client_writer,
+            mgr,
+            require_lease=True,
+        )
+    )
+    assert lease.accounting_uncertain is True
+    assert b"502 Bad Gateway" in bytes(client_writer.payload)
+    assert upstream_writer.closed is True
+    assert client_writer.closed is True

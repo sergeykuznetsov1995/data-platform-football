@@ -36,7 +36,7 @@ SHARED_FILTER_SHA256 = (
     # #2405: Transfermarkt source stop, its one probe and refusal counters; FBref unchanged.
     # Proxy review Phase 1B: gateway core hardening (SSRF, HTTP close, rollover,
     # turnover timeout, parent reservations, fallback validation, control-plane gate).
-    "c3734497ba88c8d0338d6bbbecc25c2f67f93355d5c790891eec002aecda7a29"
+    "be00e6213fde9c34d5760abc097c27531dd2d1ec5539820ee12882eda086c8db"
 )
 
 

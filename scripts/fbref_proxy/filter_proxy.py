@@ -52,7 +52,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -1729,14 +1729,14 @@ def _canonical_url(value: Any) -> str:
                 for key, item in parse_qsl(parts.query, keep_blank_values=True)
             )
         )
-        hostname = (parts.hostname or "").lower()
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        safe_netloc = (
-            f"{hostname}:{parts.port}"
-            if parts.port is not None
-            else hostname
-        )
+        try:
+            hostname = (parts.hostname or "").lower()
+            port = parts.port
+            if ":" in hostname and not hostname.startswith("["):
+                hostname = f"[{hostname}]"
+            safe_netloc = f"{hostname}:{port}" if port is not None else hostname
+        except ValueError:
+            safe_netloc = parts.netloc.rsplit("@", 1)[-1].lower()
         return urlunsplit(
             (
                 parts.scheme.lower(),
@@ -1897,9 +1897,12 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
         if not force and file_stat.st_size < max_bytes:
             return False
 
-        today = _utc_day()
-        grouped: dict[tuple[str, str, str, str, str, str], int] = defaultdict(int)
-        latest_occurred: dict[tuple[str, str, str, str, str, str], str] = {}
+        now_utc = datetime.now(timezone.utc)
+        today = now_utc.date().isoformat()
+        yesterday = (now_utc - timedelta(days=1)).date().isoformat()
+        retained_days = {today, yesterday}
+        grouped: dict[tuple[str, str, str, str, str, str, str], int] = defaultdict(int)
+        latest_occurred: dict[tuple[str, str, str, str, str, str, str], str] = {}
         with open(path, "rb") as stream:
             while True:
                 raw = stream.readline(MAX_LEDGER_EVENT_BYTES + 1)
@@ -1913,7 +1916,8 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
                 if event.get("event_type") != "bytes":
                     continue
                 occurred = str(event.get("occurred_at") or "")
-                if occurred[:10] != today:
+                event_day = occurred[:10]
+                if event_day not in retained_days:
                     continue
                 count = max(0, int(event.get("bytes", 0)))
                 direction = str(event.get("direction") or "")
@@ -1924,14 +1928,14 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
                 lease_id = "" if (dag_id and run_id) else str(event.get("lease_id") or "")
                 canonical = _canonical_url(event.get("canonical_url"))
                 source = str(event.get("source") or "")
-                key = (dag_id, run_id, lease_id, canonical, source, direction)
+                key = (event_day, dag_id, run_id, lease_id, canonical, source, direction)
                 grouped[key] += count
                 if occurred > latest_occurred.get(key, ""):
                     latest_occurred[key] = occurred
 
         parent_dir = os.path.dirname(path) or "."
         base_name = os.path.basename(path)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
         archive_path = os.path.join(
             parent_dir, f"{base_name}.{today}-{stamp}-{uuid_hex(8)}.gz"
         )
@@ -1957,6 +1961,11 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
                         pass
                 raise
             os.replace(tmp_gz, archive_path)
+            archive_dir_fd = os.open(parent_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(archive_dir_fd)
+            finally:
+                os.close(archive_dir_fd)
 
             compact_fd = os.open(
                 tmp_compact, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
@@ -1966,7 +1975,7 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
                 with os.fdopen(compact_fd, "wb") as compact_fh:
                     compact_wrapped = True
                     for key in sorted(grouped):
-                        dag_id, run_id, lease_id, canonical, source, direction = key
+                        _event_day, dag_id, run_id, lease_id, canonical, source, direction = key
                         summary_event = {
                             "event_version": "paid-proxy-v2",
                             "event_id": uuid_hex(24),
@@ -5045,6 +5054,7 @@ async def handle(
                     except _LeaseBudgetRefused:
                         client_w.write(b'HTTP/1.1 429 Too Many Requests\r\n\r\n')
                         await client_w.drain()
+                        client_w.close()
                         return
 
                     except (
@@ -5098,6 +5108,8 @@ async def handle(
                             # the whole remaining escrow rather than discarding
                             # those unobservable provider bytes on close.
                             _latch_lease_accounting_uncertainty(lease)
+                            srv_w.close()
+                            client_w.close()
                         return
                     client_w.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                     await client_w.drain()

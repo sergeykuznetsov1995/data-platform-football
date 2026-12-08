@@ -360,7 +360,7 @@ def _projected_bytes(path, after, archive_bytes, temporary_paths):
         if p in excluded or not p.name.endswith((".json", ".jsonl", ".bak", ".tmp", ".gz")):
             continue
         try:
-            st = os.lstat(p)
+            st = os.stat(p)
         except FileNotFoundError:
             continue
         if stat.S_ISREG(st.st_mode):

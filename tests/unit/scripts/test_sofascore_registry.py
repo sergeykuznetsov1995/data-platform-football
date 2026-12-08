@@ -841,12 +841,12 @@ def test_projected_bytes_ignores_vanishing_temp_files(tmp_path, monkeypatch):
     path.write_text("{}\n", encoding="utf-8")
     vanishing = tmp_path / "race.tmp"
     vanishing.write_bytes(b"temporary")
-    real_lstat = registry.os.lstat
+    real_stat = registry.os.stat
 
-    def lstat_with_vanishing(target):
+    def stat_with_vanishing(target):
         if os.fspath(target) == str(vanishing):
             raise FileNotFoundError(str(target))
-        return real_lstat(target)
+        return real_stat(target)
 
-    monkeypatch.setattr(registry.os, "lstat", lstat_with_vanishing)
+    monkeypatch.setattr(registry.os, "stat", stat_with_vanishing)
     assert registry._projected_bytes(str(path), 10, 5, ()) == 15

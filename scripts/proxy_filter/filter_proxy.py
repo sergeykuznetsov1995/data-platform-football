@@ -2074,14 +2074,14 @@ def _canonical_url(value: Any) -> str:
                 for key, item in parse_qsl(parts.query, keep_blank_values=True)
             )
         )
-        hostname = (parts.hostname or "").lower()
-        if ":" in hostname and not hostname.startswith("["):
-            hostname = f"[{hostname}]"
-        safe_netloc = (
-            f"{hostname}:{parts.port}"
-            if parts.port is not None
-            else hostname
-        )
+        try:
+            hostname = (parts.hostname or "").lower()
+            port = parts.port
+            if ":" in hostname and not hostname.startswith("["):
+                hostname = f"[{hostname}]"
+            safe_netloc = f"{hostname}:{port}" if port is not None else hostname
+        except ValueError:
+            safe_netloc = parts.netloc.rsplit("@", 1)[-1].lower()
         return urlunsplit(
             (
                 parts.scheme.lower(),
@@ -6199,6 +6199,7 @@ async def handle(
                     except _LeaseBudgetRefused:
                         client_w.write(b'HTTP/1.1 429 Too Many Requests\r\n\r\n')
                         await client_w.drain()
+                        client_w.close()
                         return
 
                     except _ProviderConnectRejected as exc:
@@ -6277,9 +6278,8 @@ async def handle(
                                 lease,
                                 reason=f"provider_connect_rejected_{connect_code}",
                             )
-                            if already_closed:
-                                srv_w.close()
-                                client_w.close()
+                            srv_w.close()
+                            client_w.close()
                         return
                     _write_connect_rejection(client_w, upstream_class)
                     await client_w.drain()
