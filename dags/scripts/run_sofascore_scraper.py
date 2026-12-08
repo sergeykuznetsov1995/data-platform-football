@@ -1258,6 +1258,36 @@ def _scope_capture_limits(environ=None) -> dict:
     }
 
 
+def _projected_player_batch_seconds(batch_specs, engine=None) -> float:
+    """Conservative wall-clock estimate for one player allocation batch (#1374).
+
+    Tracks the engine's live rate limiter (including HTTP 429 fallback down to
+    20 req/min) so a batch is not launched when it would overrun Airflow's
+    SIGTERM deadline and orphan its gateway lease.
+    """
+    seconds_per_request = 3.0  # conservative 20 req/min default
+    limiter = getattr(engine, "rate_limiter", None)
+    cfg = getattr(limiter, "config", None)
+    max_requests = getattr(cfg, "max_requests", None)
+    window_seconds = getattr(cfg, "window_seconds", None)
+    if (
+        isinstance(max_requests, (int, float))
+        and max_requests > 0
+        and isinstance(window_seconds, (int, float))
+        and window_seconds > 0
+    ):
+        seconds_per_request = float(window_seconds) / float(max_requests)
+    else:
+        raw_rpm = os.environ.get("SOFASCORE_RATE_LIMIT_PER_MINUTE", "").strip()
+        try:
+            rpm = float(raw_rpm)
+            if rpm > 0:
+                seconds_per_request = 60.0 / rpm
+        except ValueError:
+            pass
+    return 30.0 + len(batch_specs) * seconds_per_request
+
+
 def _capture_stop_reason(limits, spent_bytes, matches, now=None):
     """Why the next allocation of ``matches`` must not start, or ``None``."""
 
@@ -2396,7 +2426,7 @@ def _run_player_capture(
             validate_minimum_coverage,
             validate_season_alignment,
         )
-        from scrapers.sofascore.manifest import ManifestStatus
+        from scrapers.sofascore.manifest import ManifestStatus, preload_manifest_scope
         from scrapers.sofascore.pipeline import (
             PLAYER_PATHS,
             build_player_spec,
@@ -2413,6 +2443,14 @@ def _run_player_capture(
 
         source_tournament_id, source_season_id = _source_context(
             league, season, season_short
+        )
+        # #1374/#1357: one manifest SELECT for the scope before both
+        # plan_season_partition and endpoint_resume_plan (a retry reuses an
+        # immutable players-plan.json without preloading in prepare_sofascore_workload).
+        preload_manifest_scope(
+            capture_runtime.manifest_store,
+            source_tournament_id,
+            source_season_id,
         )
         canonical_url = _tournament_canonical_url(league, source_tournament_id)
         season_plan = plan_season_partition(
@@ -2663,6 +2701,7 @@ def _run_player_capture(
                     from scrapers.sofascore.workload_runtime import target_ids
 
                     traffic_parts = []
+                    player_deadline = _scope_capture_limits().get("deadline")
                     for allocation in workload_allocations:
                         batch_ids = set(target_ids(allocation))
                         batch_specs = [
@@ -2672,6 +2711,19 @@ def _run_player_capture(
                         ]
                         if not batch_specs:
                             continue
+                        projected_batch_s = _projected_player_batch_seconds(
+                            batch_specs, capture_runtime.engine
+                        )
+                        if (
+                            player_deadline is not None
+                            and time.time() + projected_batch_s
+                            >= player_deadline - SCOPE_STOP_MARGIN_SECONDS
+                        ):
+                            _flush_manifest_store(capture_runtime.manifest_store)
+                            raise RuntimeError(
+                                "player capture reached scope deadline before completion; "
+                                "saved raw and manifest for retry"
+                            )
                         _, batch_traffic = capture_live_specs(
                             capture_runtime,
                             batch_specs,

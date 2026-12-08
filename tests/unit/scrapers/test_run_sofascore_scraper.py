@@ -718,3 +718,148 @@ def test_restamp_trino_queries_writes_atomically_without_leaving_temp_files(tmp_
     updated = json.loads(report.read_text(encoding="utf-8"))
     assert updated["traffic"]["trino_queries"]["select"] == 1
     assert [p.name for p in tmp_path.iterdir()] == ["result.json"]
+
+
+@pytest.mark.unit
+def test_player_capture_preloads_manifest_and_stops_cleanly_before_deadline(
+    tmp_path, monkeypatch
+):
+    """#1374: _run_player_capture preloads the scope manifest once before
+    endpoint_resume_plan and stops cleanly before starting the next allocation
+    once within SCOPE_STOP_MARGIN_SECONDS of SOFASCORE_SCOPE_DEADLINE_EPOCH."""
+    import time
+    from contextlib import nullcontext
+    from unittest.mock import MagicMock, patch
+    from dags.scripts import run_sofascore_scraper as runner_mod
+    from scrapers.sofascore.manifest import InMemoryManifestStore
+
+    events = []
+
+    class TrackingManifestStore(InMemoryManifestStore):
+        def preload_scope(self, source_tournament_id, source_season_id):
+            events.append(("preload", str(source_tournament_id), str(source_season_id)))
+            return 0
+
+        def flush(self):
+            events.append(("flush",))
+            return 0
+
+    store = TrackingManifestStore()
+    runtime = SimpleNamespace(
+        raw_store=object(),
+        manifest_store=store,
+        engine=SimpleNamespace(
+            run_id="run-1",
+            metrics=SimpleNamespace(snapshot=lambda: {"paid_proxy_bytes": 0}),
+        ),
+    )
+
+    monkeypatch.setattr(runner_mod, "_source_context", lambda *args: (7, 96518))
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_partition",
+        lambda *args, **kwargs: (
+            events.append(("season_plan",)),
+            SimpleNamespace(player_universe_ready=True),
+        )[1],
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.squad_player_ids",
+        lambda *args, **kwargs: ["101"],
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_tournament_canonical_url",
+        lambda *args: "https://www.sofascore.com/tournament/champions-league/7",
+    )
+    monkeypatch.setattr(
+        runner_mod,
+        "_save_publication",
+        lambda *args, **kwargs: "iceberg.bronze.sofascore_player_universe",
+    )
+    monkeypatch.setattr(
+        "dags.utils.sofascore_dq.validate_season_alignment",
+        lambda *args, **kwargs: SimpleNamespace(require=lambda: None),
+    )
+    monkeypatch.setattr("scrapers.sofascore.writer_lock.bronze_writer_lock", lambda: nullcontext())
+    monkeypatch.setattr(
+        "scrapers.sofascore.pipeline.endpoint_resume_plan",
+        lambda s, specs: (events.append(("resume_plan", len(specs))), {"101": {"player_profile"}})[1],
+    )
+    monkeypatch.setenv(
+        "SOFASCORE_SCOPE_DEADLINE_EPOCH",
+        str(time.time() + runner_mod.SCOPE_STOP_MARGIN_SECONDS - 10),
+    )
+
+    live_calls = []
+    monkeypatch.setattr(
+        "scrapers.sofascore.live_capture.capture_live_specs",
+        lambda *args, **kwargs: live_calls.append(kwargs),
+    )
+
+    scraper = MagicMock()
+    scraper.__enter__.return_value = scraper
+    scraper.__exit__.return_value = False
+    scraper._add_metadata.side_effect = lambda frame, entity: frame
+    scraper._resolve_player_ids_from_bronze.return_value = []
+
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run",
+        lambda *args, **kwargs: False,
+    )
+    from scrapers.sofascore.workload_plan import qualify_work_unit
+    from scrapers.sofascore.workload_runtime import partition_key
+
+    unit = qualify_work_unit(partition_key("SS-7", "2627"), "101")
+    allocation = SimpleNamespace(
+        allocation_id="alloc-p1",
+        units=(unit,),
+    )
+    workload_plan = SimpleNamespace(
+        player_universe_ids=(unit,),
+        freshness_keys={"season": "final", "match": "final", "player": "final"},
+        freshness_key=lambda scope: "final",
+    )
+    output = tmp_path / "players.json"
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper):
+        rc = runner_mod._run_player_capture(
+            leagues=["SS-7"],
+            season=2627,
+            limit=None,
+            output_path=str(output),
+            capture_runtime=runtime,
+            workload_plan=workload_plan,
+            workload_allocations=[allocation],
+            offline_replay=False,
+        )
+
+    assert rc == 1
+    assert live_calls == []
+    assert events == [
+        ("preload", "7", "96518"),
+        ("season_plan",),
+        ("resume_plan", 2),
+        ("flush",),
+    ]
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert any("reached scope deadline" in err for err in payload["errors"])
+
+
+@pytest.mark.unit
+def test_projected_player_batch_seconds_tracks_live_rate_limiter_fallback(monkeypatch):
+    from dags.scripts import run_sofascore_scraper as runner_mod
+
+    monkeypatch.setenv("SOFASCORE_RATE_LIMIT_PER_MINUTE", "60")
+    fast_engine = SimpleNamespace(
+        rate_limiter=SimpleNamespace(
+            config=SimpleNamespace(window_seconds=60.0, max_requests=60)
+        )
+    )
+    fallback_engine = SimpleNamespace(
+        rate_limiter=SimpleNamespace(
+            config=SimpleNamespace(window_seconds=60.0, max_requests=20)
+        )
+    )
+    specs = [object()] * 100
+    assert runner_mod._projected_player_batch_seconds(specs, fast_engine) == 130.0
+    assert runner_mod._projected_player_batch_seconds(specs, fallback_engine) == 330.0
+    assert runner_mod._projected_player_batch_seconds(specs, None) == 130.0

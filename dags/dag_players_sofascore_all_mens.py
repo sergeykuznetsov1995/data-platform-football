@@ -119,7 +119,17 @@ PLAYERS_MAX_SCOPE_ATTEMPTS = state.env_int(
 # the scheduler environment: there it would freeze the daily ingest's weekly
 # profile rotation.  "final" is the campaign's key for a closed season, so a
 # retry or a resumed scope replays from raw for free instead of paying twice.
-PLAYERS_TASK_ENV: dict[str, str] = {"SOFASCORE_PLAYER_FRESHNESS_KEY": "final"}
+# #1374: pace at 60 req/min (same default as history, configurable via
+# SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE) and pass the task timeout so a giant
+# tournament stops cleanly before Airflow SIGTERM without latching a lease.
+PLAYERS_RATE_LIMIT_PER_MINUTE = state.env_int(
+    "SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE", 60, 1, 60
+)
+PLAYERS_TASK_ENV: dict[str, str] = {
+    "SOFASCORE_PLAYER_FRESHNESS_KEY": "final",
+    "SOFASCORE_RATE_LIMIT_PER_MINUTE": str(PLAYERS_RATE_LIMIT_PER_MINUTE),
+    "SOFASCORE_SCOPE_TIMEOUT_S": str(int(PLAYERS_SCOPE_TIMEOUT.total_seconds())),
+}
 _control_url = os.environ.get("SOFASCORE_PLAYERS_PROXY_CONTROL_URL", "").strip()
 if _control_url:
     PLAYERS_TASK_ENV["SOFASCORE_PROXY_CONTROL_URL"] = _control_url

@@ -23,6 +23,7 @@ PLAYERS_KNOBS = (
     "SOFASCORE_PLAYERS_POOL",
     "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS",
     "SOFASCORE_PLAYERS_MAX_SCOPE_ATTEMPTS",
+    "SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE",
     "SOFASCORE_PLAYERS_STATE",
     "SOFASCORE_PLAYERS_RESULT_DIR",
     "SOFASCORE_PLAYERS_PROXY_CONTROL_URL",
@@ -185,6 +186,7 @@ def test_the_final_freshness_key_lives_in_the_task_and_not_in_the_scheduler(
 
 @pytest.mark.unit
 def test_the_task_env_forwards_the_lanes_own_gateway(monkeypatch):
+    monkeypatch.delenv("SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE", raising=False)
     monkeypatch.setenv(
         "SOFASCORE_PLAYERS_PROXY_CONTROL_URL", "http://sofascore_gw_players:8899"
     )
@@ -192,6 +194,8 @@ def test_the_task_env_forwards_the_lanes_own_gateway(monkeypatch):
 
     assert module.PLAYERS_TASK_ENV == {
         "SOFASCORE_PLAYER_FRESHNESS_KEY": "final",
+        "SOFASCORE_RATE_LIMIT_PER_MINUTE": "60",
+        "SOFASCORE_SCOPE_TIMEOUT_S": str(int(module.PLAYERS_SCOPE_TIMEOUT.total_seconds())),
         "SOFASCORE_PROXY_CONTROL_URL": "http://sofascore_gw_players:8899",
     }
     # The lane's gateway is wired by the recipe, not by a scheduler default.
@@ -201,6 +205,16 @@ def test_the_task_env_forwards_the_lanes_own_gateway(monkeypatch):
     assert environment["SOFASCORE_PLAYERS_PROXY_CONTROL_URL"] == (
         "http://sofascore_gw_players:8899"
     )
+
+
+@pytest.mark.unit
+def test_the_task_env_honors_players_rate_limit_override(clean_env, monkeypatch):
+    monkeypatch.setenv("SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE", "30")
+    module = _load_dag_module()
+
+    assert module.PLAYERS_RATE_LIMIT_PER_MINUTE == 30
+    assert module.PLAYERS_TASK_ENV["SOFASCORE_RATE_LIMIT_PER_MINUTE"] == "30"
+    assert module.PLAYERS_TASK_ENV["SOFASCORE_SCOPE_TIMEOUT_S"] == "2400"
 
 
 @pytest.mark.unit
@@ -310,6 +324,8 @@ def test_players_state_lives_beside_the_history_queue_not_inside_it(clean_env):
         ("SOFASCORE_PLAYERS_BATCH_SIZE", "0"),
         ("SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS", "two"),
         ("SOFASCORE_PLAYERS_MAX_SCOPE_ATTEMPTS", "0"),
+        ("SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE", "0"),
+        ("SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE", "61"),
     ],
 )
 def test_invalid_players_lane_knob_fails_dag_parse(
