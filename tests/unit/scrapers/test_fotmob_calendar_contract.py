@@ -34,7 +34,14 @@ def calendar(count=30):
 
 @pytest.mark.parametrize(
     "bad",
-    [None, {}, {"hasOngoingMatch": False}, {"allMatches": {}}, {"allMatches": None}],
+    [
+        None,
+        {},
+        {"hasOngoingMatch": False},
+        {"hasOngoingMatch": False, "hasNationalTeams": False},
+        {"allMatches": {}},
+        {"allMatches": None},
+    ],
 )
 def test_malformed_calendar_is_not_an_empty_success(bad):
     payload = calendar()

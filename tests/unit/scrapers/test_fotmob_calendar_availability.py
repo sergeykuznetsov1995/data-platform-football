@@ -572,3 +572,67 @@ def test_runner_lists_all_six_unavailable_scopes_and_keeps_retry_backoff(monkeyp
     assert set(missing).isdisjoint(cooling_report["selection"]["completed_scopes"])
     work_plan = next(o for o in cooling_report["operations"] if o["entity"] == "season_work_plan")
     assert work_plan["metadata"]["obligation_scopes"] == 6 + int(healthy)
+
+
+@pytest.mark.parametrize("has_national_teams", [False, True])
+@pytest.mark.parametrize("shape", ["empty_tabs", "seasons_only", "stats_links"])
+def test_calendar_unavailable_stub_accepts_has_national_teams_bool(has_national_teams, shape):
+    if shape == "empty_tabs":
+        payload = unavailable()
+        cid, season = payload["details"]["id"], payload["details"]["selectedSeason"]
+    elif shape == "seasons_only":
+        payload = seasons_only_unavailable()
+        cid, season = payload["details"]["id"], payload["details"]["selectedSeason"]
+    else:
+        payload = stats_links_only_unavailable()
+        cid, season = payload["details"]["id"], payload["details"]["selectedSeason"]
+    payload["fixtures"]["hasNationalTeams"] = has_national_teams
+    payload["overview"]["matches"]["hasNationalTeams"] = has_national_teams
+    assert _is_calendar_unavailable_stub(payload) is True
+
+    discovery_url = canonicalize_target("leagues", {"id": cid}).canonical_url
+    season_url = canonicalize_target("leagues", {"id": cid, "season": season}).canonical_url
+    service, _, repo = _service({discovery_url: payload, season_url: payload})
+
+    comp = competition_from_league_payload(payload)
+    disc = service.discover_competition(classify_competition(comp, comp))
+    assert disc.operation.ok, disc.operation.errors
+    assert disc.selected_bundle is None
+    assert disc.operation.metadata["calendar_available"] is False
+
+    op, bundle = service.sync_season(cid, season)
+    assert bundle is None and op.status == "retryable" and op.succeeded == 0
+    assert not op.errors
+    assert op.metadata["calendar_unavailability"]["reason"] == "source_calendar_unavailable"
+    assert repo.commits[-1].status == ManifestStatus.RETRYABLE_FAILURE
+    assert not repo.tables.get("fotmob_matches")
+
+
+@pytest.mark.parametrize(
+    "bad_block",
+    [
+        {"hasOngoingMatch": False, "hasNationalTeams": 0},
+        {"hasOngoingMatch": False, "hasNationalTeams": 1},
+        {"hasOngoingMatch": False, "hasNationalTeams": None},
+        {"hasOngoingMatch": False, "hasNationalTeams": "false"},
+        {"hasOngoingMatch": False, "hasNationalTeams": []},
+        {"hasOngoingMatch": False, "hasNationalTeams": False, "extraKey": False},
+        {"hasOngoingMatch": True, "hasNationalTeams": False},
+        {"hasNationalTeams": False},
+    ],
+)
+@pytest.mark.parametrize("target_field", ["fixtures", "overview_matches"])
+def test_calendar_unavailable_stub_rejects_invalid_has_national_teams_shapes(bad_block, target_field):
+    payload = unavailable()
+    if target_field == "fixtures":
+        payload["fixtures"] = copy.deepcopy(bad_block)
+    else:
+        payload["overview"]["matches"] = copy.deepcopy(bad_block)
+    assert _is_calendar_unavailable_stub(payload) is False
+    cid, season = payload["details"]["id"], payload["details"]["selectedSeason"]
+    url = canonicalize_target("leagues", {"id": cid, "season": season}).canonical_url
+    service, _, repo = _service({url: payload})
+    op, bundle = service.sync_season(cid, season)
+    assert bundle is None and op.errors and not op.retryable
+    assert repo.commits[-1].status == ManifestStatus.SCHEMA_DRIFT
+    assert "calendar_unavailability" not in op.metadata
