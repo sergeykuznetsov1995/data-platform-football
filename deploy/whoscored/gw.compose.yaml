@@ -5,8 +5,10 @@
 # data-platform, поднят из /root/dpf-whoscored-engine29) НЕ используется — он
 # делится с fbref/sofifa и принадлежит чужому дереву.
 #
-# Образ уже локально; его расширение байт-в-байт == master scripts/flaresolverr_extended.py
-# (sha256 6a37011652dbb9e7b7b9edcbac2457b23b7ea2c0fad6d5b913ad3a5b37adc2d5).
+# Текущий pinned digest ниже собран из более раннего master scripts/flaresolverr_extended.py
+# (sha256 6a37011652dbb9e7b7b9edcbac2457b23b7ea2c0fad6d5b913ad3a5b37adc2d5);
+# переменная FLARESOLVERR_BLOCK_ADTECH="true" начнёт действовать после пересборки образа
+# из актуального scripts/flaresolverr_extended.py и обновления pinned digest.
 # direct_only использует POST /v1/xhr — ванильный flaresolverr:v3.4.6 не подходит.
 # Конфигурация (read_only + tmpfs + user 1000) зеркалит рабочий контейнер.
 #
@@ -41,6 +43,7 @@ services:
       LOG_HTML: "false"
       CAPTCHA_SOLVER: none
       TZ: UTC
+      FLARESOLVERR_BLOCK_ADTECH: "true"
     shm_size: "1g"
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8191/health || exit 1"]

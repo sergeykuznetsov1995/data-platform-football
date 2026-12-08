@@ -604,6 +604,88 @@ AUDIO_VIDEO_BLOCK_PATTERNS = tuple(
     for pattern in (f"*.{extension}", f"*.{extension.upper()}")
 )
 
+# SAFE-tier third-party ad-tech/tracker base domains mirroring
+# ``configs/proxy_filter/blocklist.txt``. Keeps whoscored.com,
+# challenges.cloudflare.com, and core Google/gstatic domains allowed so
+# Turnstile and first-party navigation continue working cleanly.
+SAFE_ADTECH_BLOCK_DOMAINS = (
+    "googletagmanager.com",
+    "google-analytics.com",
+    "analytics.google.com",
+    "googlesyndication.com",
+    "doubleclick.net",
+    "fundingchoicesmessages.google.com",
+    "static.cloudflareinsights.com",
+    "connect.facebook.net",
+    "facebook.com",
+    "facebook.net",
+    "adnxs.com",
+    "rubiconproject.com",
+    "pubmatic.com",
+    "criteo.com",
+    "openx.net",
+    "3lift.com",
+    "adsrvr.org",
+    "pbstck.com",
+    "adform.net",
+    "smartadserver.com",
+    "teads.tv",
+    "amazon-adsystem.com",
+    "adlightning.com",
+    "seedtag.com",
+    "360yield.com",
+    "gumgum.com",
+    "nexx360.io",
+    "optidigital.com",
+    "opti-digital.com",
+    "omnitagjs.com",
+    "richaudience.com",
+    "smilewanted.com",
+    "onetag-sys.com",
+    "id5-sync.com",
+    "the-ozone-project.com",
+    "a-mo.net",
+    "cootlogix.com",
+    "nextmillmedia.com",
+    "4dex.io",
+    "ingage.tech",
+    "ad-delivery.net",
+    "adsafeprotected.com",
+    "sharethrough.com",
+    "btloader.com",
+    "getadmiral.com",
+    "sentrymagic.com",
+    "webpu.sh",
+    "xtremepush.com",
+    "uidapi.com",
+    "anonymised.io",
+    "anonm.io",
+    "dns-finder.com",
+    "rapidedge.io",
+    "oddschecker.com",
+    "podname.com",
+    "intergient.com",
+    "snack-media.com",
+    "ad.gt",
+    "creativecdn.com",
+    "d2zywfiolv4f83.cloudfront.net",
+)
+ADTECH_BLOCK_PATTERNS = tuple(
+    pattern
+    for domain in SAFE_ADTECH_BLOCK_DOMAINS
+    for pattern in (f"*://{domain}/*", f"*://*.{domain}/*")
+)
+_ADTECH_ENV_FLAG = "FLARESOLVERR_BLOCK_ADTECH"
+
+
+def _adtech_blocking_enabled() -> bool:
+    return os.environ.get(_ADTECH_ENV_FLAG, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 
 class DisableMediaPatchError(RuntimeError):
     """The pinned upstream disableMedia contract cannot be extended safely."""
@@ -635,9 +717,13 @@ class _DisableMediaDriverProxy:
             )
         extended = list(urls)
         known = set(extended)
-        extended.extend(
-            pattern for pattern in AUDIO_VIDEO_BLOCK_PATTERNS if pattern not in known
-        )
+        extra_patterns: tuple[str, ...] = AUDIO_VIDEO_BLOCK_PATTERNS
+        if _adtech_blocking_enabled():
+            extra_patterns = (*AUDIO_VIDEO_BLOCK_PATTERNS, *ADTECH_BLOCK_PATTERNS)
+        for pattern in extra_patterns:
+            if pattern not in known:
+                extended.append(pattern)
+                known.add(pattern)
         forwarded = dict(params)
         forwarded["urls"] = extended
         result = self._driver.execute_cdp_cmd(command, forwarded)

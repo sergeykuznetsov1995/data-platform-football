@@ -42,6 +42,7 @@ def _fresh_global_xhr_pacer(monkeypatch):
     monkeypatch.setattr(ext, "_XHR_START_PACER", ext._XhrStartPacer())
     monkeypatch.delenv(ext.PAID_EXCLUSIVE_MODE_ENV, raising=False)
     monkeypatch.delenv(ext.PAID_GATEWAY_SECRET_ENV, raising=False)
+    monkeypatch.delenv(ext._ADTECH_ENV_FLAG, raising=False)
 
 
 def _payload(**overrides):
@@ -366,6 +367,64 @@ def test_disable_media_false_keeps_stock_navigation_semantics(monkeypatch):
     assert driver.calls == [
         ("get", "https://www.whoscored.com/Regions/252/Tournaments/2")
     ]
+
+
+def test_adtech_blocklist_sync_and_opt_in_appends_safe_domains(monkeypatch):
+    from fnmatch import fnmatch
+    from pathlib import Path
+
+    blocklist_path = Path(__file__).resolve().parents[3] / "configs/proxy_filter/blocklist.txt"
+    expected_domains = tuple(
+        line.strip()
+        for line in blocklist_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert ext.SAFE_ADTECH_BLOCK_DOMAINS == expected_domains
+
+    # Verify essential target / Cloudflare / font hosts are never blocked.
+    for allowed_url in (
+        "https://www.whoscored.com/Matches/123",
+        "https://cdn.whoscored.com/app.js",
+        "https://challenges.cloudflare.com/turnstile/v0/api.js",
+        "https://www.google.com/recaptcha/api.js",
+        "https://www.gstatic.com/recaptcha/releases/abc.js",
+        "https://fonts.googleapis.com/css2?family=Inter",
+        "https://fonts.gstatic.com/s/inter/v1.woff2",
+        "https://www.whoscored.com/Matches/123?utm=doubleclick.net",
+    ):
+        assert not any(
+            fnmatch(allowed_url, pattern) for pattern in ext.ADTECH_BLOCK_PATTERNS
+        ), allowed_url
+
+    assert any(
+        fnmatch("https://securepubads.g.doubleclick.net/tag/gpt.js", p)
+        for p in ext.ADTECH_BLOCK_PATTERNS
+    )
+    assert any(
+        fnmatch("https://doubleclick.net/pixel", p)
+        for p in ext.ADTECH_BLOCK_PATTERNS
+    )
+
+    monkeypatch.setenv("FLARESOLVERR_BLOCK_ADTECH", "true")
+    service = _fake_upstream_service(_stock_like_evil_logic)
+    _pin_function_source(monkeypatch, service._evil_logic)
+    ext._install_disable_media_extension(service, version="3.4.6")
+    driver = FakeCdpDriver()
+
+    result = service._evil_logic(_media_request(), driver, "GET")
+
+    assert result == "GET"
+    blocked = driver.calls[1][2]["urls"]
+    assert blocked[:3] == ["*.png", "*.css", "*.woff"]
+    expected_tail = [*ext.AUDIO_VIDEO_BLOCK_PATTERNS, *ext.ADTECH_BLOCK_PATTERNS]
+    assert blocked[3:] == expected_tail
+    assert len(blocked) == len(set(blocked))
+
+    for disabled_val in ("0", "false", "no"):
+        monkeypatch.setenv("FLARESOLVERR_BLOCK_ADTECH", disabled_val)
+        driver_off = FakeCdpDriver()
+        service._evil_logic(_media_request(), driver_off, "GET")
+        assert driver_off.calls[1][2]["urls"][3:] == list(ext.AUDIO_VIDEO_BLOCK_PATTERNS)
 
 
 def test_disable_media_patch_is_version_source_and_signature_pinned(monkeypatch):
