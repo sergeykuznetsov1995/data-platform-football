@@ -544,6 +544,7 @@ class _DiscoveryLeaseProvider:
                 json=dict(payload) if payload is not None else None,
                 headers=headers,
                 timeout=self.timeout_seconds,
+                allow_redirects=False,
             )
         except Exception as exc:  # noqa: BLE001 - requests is an adapter boundary
             message = redact_sensitive(exc, secrets=(token, self._control_token))
@@ -648,18 +649,38 @@ class _DiscoveryLeaseProvider:
         )
         return self._checked(lease, DiscoveryLeaseTraffic.from_mapping(body))
 
-    def close(self, lease: SofascoreProxyLease) -> DiscoveryLeaseTraffic:
-        stats = self._checked(
-            lease,
-            DiscoveryLeaseTraffic.from_mapping(
-                self._request(
-                    "DELETE",
-                    f"/v1/leases/{quote(lease.lease_id, safe='')}/close",
-                    token=lease.token,
-                    payload={"completed": True},
+    def close(
+        self,
+        lease: SofascoreProxyLease,
+        *,
+        idempotent: bool = False,
+    ) -> DiscoveryLeaseTraffic:
+        try:
+            stats = self._checked(
+                lease,
+                DiscoveryLeaseTraffic.from_mapping(
+                    self._request(
+                        "DELETE",
+                        f"/v1/leases/{quote(lease.lease_id, safe='')}/close",
+                        token=lease.token,
+                        payload={"completed": True},
+                    )
+                ),
+            )
+        except SofascoreLeaseRejected as exc:
+            if idempotent and (
+                exc.status_code == 404
+                or exc.code in {"lease_not_found", "already_closed"}
+            ):
+                return DiscoveryLeaseTraffic(
+                    lease_id=lease.lease_id,
+                    up_bytes=0,
+                    down_bytes=0,
+                    closed=True,
+                    budget_exceeded=False,
+                    source=lease.source,
                 )
-            ),
-        )
+            raise
         if not stats.closed:
             raise SofascoreLeaseProtocolError("proxy lease did not close cleanly")
         return stats
@@ -784,6 +805,7 @@ class SofascoreLeaseClient:
                     json=dict(payload) if payload is not None else None,
                     headers=dict(headers),
                     timeout=self.timeout_seconds,
+                    allow_redirects=False,
                 )
             except Exception as exc:  # noqa: BLE001 - requests is an adapter boundary
                 message = redact_sensitive(

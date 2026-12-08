@@ -2538,3 +2538,17 @@ def test_same_session_browser_calls_are_serialised():
     assert all(status == 200 for _body, status in results)
     assert len(results) == 5
     assert driver.max_active == 1
+
+
+def test_tracking_storage_destroy_evicts_session_lock_entry():
+    locks = ext._SessionLocks()
+    session_id = "ws-cap-lock-evict-1"
+    driver = FakeDriver()
+    storage = _tracking_storage(
+        LifecycleStorage(lambda _proxy: driver), execution_locks=locks
+    )
+    storage.create(session_id)
+    assert session_id in storage._session_locks
+
+    assert storage.destroy(session_id) is True
+    assert session_id not in storage._session_locks

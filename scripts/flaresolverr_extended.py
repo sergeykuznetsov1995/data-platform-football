@@ -1224,7 +1224,11 @@ class _TrackingSessionsStorage:
         if owner is None:
             with self._session_lock(session_id):
                 with self._execution_locks.acquire(session_id, self, None):
-                    return self._delegate.destroy(session_id)
+                    destroyed = self._delegate.destroy(session_id)
+            if destroyed:
+                with self._session_locks_guard:
+                    self._session_locks.pop(session_id, None)
+            return destroyed
         with self._session_lock(session_id):
             # Wait for any active launch/collection before removing the
             # session from upstream storage or calling close/quit.  Cleanup is
@@ -1239,6 +1243,8 @@ class _TrackingSessionsStorage:
                     if session is None:
                         state.active.discard(session_id)
                         state.pending_destroy.discard(session_id)
+                        with self._session_locks_guard:
+                            self._session_locks.pop(session_id, None)
                         return False
                     state.active.discard(session_id)
                     state.failed_destroy.discard(session_id)
@@ -1260,7 +1266,9 @@ class _TrackingSessionsStorage:
                     state.pending_destroy.discard(session_id)
                     state.failed_destroy.discard(session_id)
                     self._retained_destroy.pop(session_id, None)
-                return True
+        with self._session_locks_guard:
+            self._session_locks.pop(session_id, None)
+        return True
 
     def get(self, session_id: str, ttl: Any = None) -> tuple[Any, bool]:
         session, fresh = self.create(session_id)

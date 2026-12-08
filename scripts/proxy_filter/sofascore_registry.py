@@ -368,7 +368,17 @@ def _projected_bytes(path, after, archive_bytes, temporary_paths):
     return total
 
 
-def compact(path: str, lock: RLock, *, kind: str, now=None, trigger=None, before_replace=None, force=False):
+def compact(
+    path: str,
+    lock: RLock,
+    *,
+    kind: str,
+    now=None,
+    trigger=None,
+    before_replace=None,
+    force=False,
+    retired_runs: frozenset[str] = frozenset(),
+):
     """Compact under a directory-wide cross-process compaction lock.
 
     The nonblocking flock covers stale-temporary reclamation, temporary
@@ -384,11 +394,29 @@ def compact(path: str, lock: RLock, *, kind: str, now=None, trigger=None, before
         if _acquire_compaction_lock(directory, stack) is None:
             return None
         _remove_stale_temporaries(directory)
-        return _compact(path, lock, kind=kind, now=now, trigger=trigger,
-                        before_replace=before_replace, force=force)
+        return _compact(
+            path,
+            lock,
+            kind=kind,
+            now=now,
+            trigger=trigger,
+            before_replace=before_replace,
+            force=force,
+            retired_runs=retired_runs,
+        )
 
 
-def _compact(path: str, lock: RLock, *, kind: str, now=None, trigger=None, before_replace=None, force=False):
+def _compact(
+    path: str,
+    lock: RLock,
+    *,
+    kind: str,
+    now=None,
+    trigger=None,
+    before_replace=None,
+    force=False,
+    retired_runs: frozenset[str] = frozenset(),
+):
     """Compact without discarding recovery sums or seven-day evidence.
 
     Aggregate pressure can force either journal below its individual trigger.
@@ -454,6 +482,14 @@ def _compact(path: str, lock: RLock, *, kind: str, now=None, trigger=None, befor
                     if len(day) != 10:
                         raise RuntimeError("corrupt SofaScore registry: missing day")
                     datetime.strptime(day, "%Y-%m-%d")
+                    if retired_runs and day < cutoff[:10]:
+                        run_hash = hashlib.sha256(
+                            f"{event.get('dag_id') or ''}\0{event.get('run_id') or ''}".encode(
+                                "utf-8"
+                            )
+                        ).hexdigest()
+                        if run_hash in retired_runs:
+                            continue
                     key = tuple(str(event.get(k, "")) for k in RECOVERY_FIELDS) + (day,)
                     if key not in groups:
                         groups[key] = {k: event[k] for k in RECOVERY_FIELDS if event.get(k)}

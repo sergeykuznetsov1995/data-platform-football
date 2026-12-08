@@ -43,6 +43,7 @@ LEDGER_SCHEMA_VERSION = 1
 # A reservation that never saw a provider byte and outlived this is a leak of
 # a killed/failed attempt (#1349, memory 26.08); the next reserve reaps it.
 RESERVATION_TTL_SECONDS = 900
+MAX_REAPED_HISTORY = 128
 
 log = logging.getLogger(__name__)
 BUDGET_DERIVATION = WORKLOAD_BUDGET_DERIVATION
@@ -716,6 +717,7 @@ class SharedBudgetLedger:
             )
         if reaped:
             run.setdefault("reaped", []).extend(reaped)
+            run["reaped"] = run["reaped"][-MAX_REAPED_HISTORY:]
             log.warning(
                 "reaped %d stale zero-byte budget reservation(s) of run %s "
                 "(%d bytes, ttl %ds)",

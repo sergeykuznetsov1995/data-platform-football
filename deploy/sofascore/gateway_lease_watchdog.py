@@ -318,12 +318,15 @@ def evaluate(snapshot: Snapshot) -> Verdict:
     orphans = _orphaned_active_claims(snapshot.allocations, live_ids, snapshot.now)
 
     stuck: list[tuple[Mapping[str, Any], str]] = []
+    healthy_busy: list[Mapping[str, Any]] = []
     for lease in leases:
         if not _holds_the_slot(lease):
             continue
         reason = _stuck_reason(lease, snapshot.now, snapshot.wal_last_event_at)
         if reason is not None:
             stuck.append((lease, reason))
+        else:
+            healthy_busy.append(lease)
 
     if not stuck:
         if orphans:
@@ -334,6 +337,22 @@ def evaluate(snapshot: Snapshot) -> Verdict:
                 details={"orphans": orphans},
             )
         return Verdict(NONE, "no stuck lease")
+
+    if healthy_busy:
+        stuck_ids = ", ".join(str(item.get("id") or "?") for item, _ in stuck)
+        return Verdict(
+            ALERT,
+            f"stuck lease(s) [{stuck_ids}] coexist with {len(healthy_busy)} "
+            "healthy active lease(s); refusing multi-lease restart",
+            lease_id=str(stuck[0][0].get("id") or ""),
+            details={
+                "stuck_lease_ids": [str(item.get("id") or "") for item, _ in stuck],
+                "healthy_lease_ids": [
+                    str(item.get("id") or "") for item in healthy_busy
+                ],
+                "orphans": orphans,
+            },
+        )
 
     lease, reason = stuck[0]
     lease_id = str(lease.get("id") or "")
@@ -566,9 +585,46 @@ def recovered_attempt_count(log_blob: str) -> int | None:
     return best
 
 
+class WatchdogConfirmationTracker:
+    """Require consecutive matching samples before RESTART or FREEZE actions."""
+
+    def __init__(self, *, confirm_samples: int = CONFIRM_SAMPLES) -> None:
+        self._confirm_samples = max(1, int(confirm_samples))
+        self._action = ""
+        self._lease_id = ""
+        self._reason = ""
+        self._consecutive = 0
+
+    def reset(self) -> None:
+        self._action = ""
+        self._lease_id = ""
+        self._reason = ""
+        self._consecutive = 0
+
+    def step(self, verdict: Verdict) -> str:
+        if verdict.action not in (RESTART, FREEZE):
+            self.reset()
+            return verdict.action
+        key = (
+            verdict.action,
+            verdict.lease_id,
+            verdict.reason if verdict.action == FREEZE else "",
+        )
+        current = (self._action, self._lease_id, self._reason)
+        if key != current:
+            self._action, self._lease_id, self._reason = key
+            self._consecutive = 1
+        else:
+            self._consecutive += 1
+        if self._consecutive < self._confirm_samples:
+            return NONE
+        return verdict.action
+
+
 def restart_gateway(container: str, *, wait_seconds: float = 180.0) -> bool:
     """Restart and confirm the replay actually recovered the orphaned attempt."""
 
+    started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     result = _run(["docker", "restart", container], timeout=120.0)
     if result.returncode != 0:
         logger.error("docker restart failed: %s", result.stderr.strip())
@@ -579,7 +635,10 @@ def restart_gateway(container: str, *, wait_seconds: float = 180.0) -> bool:
             ["docker", "inspect", container, "--format", "{{.State.Health.Status}}"]
         )
         if health.stdout.strip() == "healthy":
-            logs = _run(["docker", "logs", container, "--since", "5m"], timeout=60.0)
+            logs = _run(
+                ["docker", "logs", container, "--since", started_at],
+                timeout=60.0,
+            )
             recovered = recovered_attempt_count(f"{logs.stdout}{logs.stderr}")
             if recovered is None:
                 logger.error("gateway is healthy but never logged a WAL replay")
@@ -629,8 +688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         }, ensure_ascii=False))
         return 0
 
-    consecutive = 0
-    pending_lease = ""
+    tracker = WatchdogConfirmationTracker(confirm_samples=CONFIRM_SAMPLES)
     last_restart = 0.0
     restarts_today = 0
     day = time.gmtime().tm_yday
@@ -646,30 +704,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
 
         verdict = evaluate(collect_snapshot(args.state_dir))
-        if verdict.action == NONE:
-            consecutive = 0
-            pending_lease = ""
+        effective_action = tracker.step(verdict)
+        if effective_action == NONE:
             continue
-        if verdict.action == ALERT:
-            consecutive = 0
+        if effective_action == ALERT:
             if throttle.should_send(verdict.reason, time.time()):
                 alert(args.alert_command, verdict.reason)
             continue
-        if verdict.action == FREEZE:
+        if effective_action == FREEZE:
             frozen = True
             alert(
                 args.alert_command,
                 f"FROZEN, needs a human: {verdict.reason}",
             )
-            continue
-
-        # RESTART: require the same lease to survive several samples.
-        if verdict.lease_id != pending_lease:
-            pending_lease = verdict.lease_id
-            consecutive = 1
-            continue
-        consecutive += 1
-        if consecutive < CONFIRM_SAMPLES:
             continue
 
         now = time.time()
@@ -686,8 +733,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.dry_run:
             logger.info("DRY RUN: would restart — %s", verdict.reason)
-            consecutive = 0
-            pending_lease = ""
+            tracker.reset()
             continue
 
         try:
@@ -701,8 +747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         recovered = restart_gateway(args.container)
         last_restart = time.time()
         restarts_today += 1
-        consecutive = 0
-        pending_lease = ""
+        tracker.reset()
         if recovered:
             alert(
                 args.alert_command,

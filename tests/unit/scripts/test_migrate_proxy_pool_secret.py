@@ -171,3 +171,64 @@ def test_compose_single_quoted_env_round_trip(tmp_path):
     )
     environment = json.loads(configured.stdout)["services"]["probe"]["environment"]
     assert json.loads(environment["PROXY_POOL_JSON"])[0]["password"] == password
+
+
+def test_parse_legacy_pool_supports_bracketed_ipv6():
+    module = _load()
+    records = module.parse_legacy_pool(b"[2001:DB8::1]:1080:user:pass\n")
+    assert records == (
+        {
+            "host": "2001:db8::1",
+            "port": 1080,
+            "username": "user",
+            "password": "pass",
+        },
+    )
+
+
+def test_atomic_no_clobber_does_not_double_close_fd_after_fdopen_wraps(
+    tmp_path, monkeypatch
+):
+    module = _load()
+    target = tmp_path / ".env.proxy-pool"
+    close_calls = []
+    real_close = module.os.close
+
+    def tracked_close(fd):
+        close_calls.append(fd)
+        return real_close(fd)
+
+    class FailingHandle:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def write(self, _content):
+            raise OSError("disk full")
+
+    real_fdopen = module.os.fdopen
+    monkeypatch.setattr(module.os, "close", tracked_close)
+    monkeypatch.setattr(
+        module.os,
+        "fdopen",
+        lambda fd, mode: FailingHandle(real_fdopen(fd, mode)),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        module._atomic_no_clobber(target, b"PROXY_POOL_JSON='[]'\n")
+
+    assert close_calls == []
+    assert not target.exists()
+
+
+def test_validate_runtime_parser_checks_both_proxy_contours():
+    module = _load()
+    records = module.parse_legacy_pool(b"pool.example:10000:user:p:a:ss\n")
+    canonical = module.canonical_pool_json(records)
+    assert module.validate_runtime_parser(canonical, records) is True

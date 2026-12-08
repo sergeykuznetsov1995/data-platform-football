@@ -6494,20 +6494,46 @@ def _flush_ledgers() -> None:
         parent.flush()
 
 
+class _WalRollbackPendingError(Exception):
+    pass
+
+
+def _require_no_wal_pending_rollback() -> None:
+    if _ALLOCATION_WAL_PENDING_ROLLBACK is not None:
+        raise _WalRollbackPendingError()
+
+
 def _compact_sofascore_registry(path: str, *, kind: str):
     if kind == "wal":
-        # This bounded control journal must not change inode/offset while a
-        # failed append rollback is pending. Paid compaction remains concurrent.
+        # Check pending rollback and pressure under lock, release during the
+        # slow scan/rewrite, then re-verify inside _REGISTRY_LOCK at commit.
         with _REGISTRY_LOCK:
             if _ALLOCATION_WAL_PENDING_ROLLBACK is not None:
                 return None
             force = _registry_force_due(path)
-            return _compact_registry(path, _REGISTRY_LOCK, kind=kind, force=force)
+        try:
+            return _compact_registry(
+                path,
+                _REGISTRY_LOCK,
+                kind=kind,
+                before_replace=_require_no_wal_pending_rollback,
+                force=force,
+            )
+        except _WalRollbackPendingError:
+            return None
     with _REGISTRY_LOCK:
         _repair_paid_ledger_append()
         force = _registry_force_due(path)
-    return _compact_registry(path, _REGISTRY_LOCK, kind=kind,
-                             before_replace=_repair_paid_ledger_append, force=force)
+        get_retired = getattr(SOFASCORE_ALLOCATION_LEDGER, "retired_run_keys", None)
+        retired_runs = get_retired() if callable(get_retired) else frozenset()
+    return _compact_registry(
+        path,
+        _REGISTRY_LOCK,
+        kind=kind,
+        before_replace=_repair_paid_ledger_append,
+        force=force,
+        retired_runs=retired_runs,
+    )
 
 
 async def _periodic_dump(out_path: str, interval: float = 2.0) -> None:

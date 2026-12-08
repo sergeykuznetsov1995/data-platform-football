@@ -183,3 +183,38 @@ def test_a_stalled_route_neither_delays_the_other_nor_overruns_the_deadline(
     assert report["stats"]["count"] >= 6, "stats is not held behind /health"
     assert report["stats"]["p95_ms"] < 250
     assert elapsed < 0.5 + 0.3 + 0.5, "no request starts after --seconds"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--base-url", "http://user:pass@127.0.0.1:8899"],
+        ["--base-url", "http://127.0.0.1:notaport"],
+        ["--base-url", "http://127.0.0.1:8899", "--rate", "nan"],
+        ["--base-url", "http://127.0.0.1:8899", "--seconds", "inf"],
+    ],
+)
+def test_parse_args_rejects_userinfo_bad_port_and_non_finite_values(argv):
+    with pytest.raises(SystemExit):
+        probe.parse_args(argv)
+
+
+def test_transport_error_counts_toward_total_without_double_counting_5xx(monkeypatch):
+    class BrokenConnection:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def request(self, *_args, **_kwargs):
+            raise OSError("connection refused")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(probe.http.client, "HTTPConnection", BrokenConnection)
+    endpoint = probe._Endpoint("health", "/health", {})
+    endpoint.hit("127.0.0.1", 8899)
+    report = endpoint.report()
+    assert report["count"] == 1
+    assert report["errors"] == 1
+    assert report["timeouts"] == 0
+    assert report["status_counts"] == {}

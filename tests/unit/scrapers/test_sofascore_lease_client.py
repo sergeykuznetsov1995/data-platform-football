@@ -941,3 +941,39 @@ def test_lease_client_redacts_control_token_and_closes_only_owned_session(monkey
     assert owned_client._http() is owned
     owned_client.close_session()
     assert owned.closed is True
+
+
+def test_discovery_provider_disables_redirects_and_supports_idempotent_close():
+    from scrapers.sofascore.lease_client import DiscoveryLeaseTraffic
+
+    session = _Session(
+        _Response(
+            201,
+            {
+                "id": "lease-idem-1",
+                "token": "secret-token",
+                "proxy_url": "http://proxy_filter:8900",
+                "max_bytes": 4096,
+                "expires_at": 2_000_000_000.0,
+            },
+        ),
+        _Response(404, {"code": "lease_not_found", "error": "gone"}),
+        _Response(409, {"code": "already_closed", "error": "already closed"}),
+    )
+    provider = _DiscoveryLeaseProvider(
+        "http://proxy_filter:8899",
+        session=session,
+        control_token=CONTROL_TOKEN,
+    )
+    lease = provider.acquire(
+        max_bytes=4096, ttl_seconds=600, run_id="run", task_id="task"
+    )
+    assert session.calls[0][2]["allow_redirects"] is False
+
+    for expected_calls in (2, 3):
+        closed = provider.close(lease, idempotent=True)
+        assert isinstance(closed, DiscoveryLeaseTraffic)
+        assert closed.closed is True
+        assert closed.lease_id == "lease-idem-1"
+        assert closed.source == lease.source
+        assert session.calls[expected_calls - 1][2]["allow_redirects"] is False

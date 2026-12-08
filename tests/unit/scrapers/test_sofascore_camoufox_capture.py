@@ -1292,3 +1292,28 @@ def test_exact_warm_captcha_has_retryable_safe_reason(delta):
     assert "secret" not in str(captured.value)
     assert cap._source_request_count == delta
     assert cap._navigation_count == 1
+
+
+def test_proxied_camoufox_applies_metered_firefox_prefs():
+    import sys
+    from unittest.mock import MagicMock, patch
+
+    from scrapers.sofascore.camoufox_capture import (
+        SOFASCORE_METERED_FIREFOX_PREFS,
+        SofascoreCamoufoxCapture,
+    )
+
+    fake_sync_api = MagicMock()
+    with patch.dict(
+        sys.modules,
+        {
+            "camoufox": MagicMock(sync_api=fake_sync_api),
+            "camoufox.sync_api": fake_sync_api,
+        },
+    ):
+        SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}).__enter__()
+
+    kwargs = fake_sync_api.Camoufox.call_args.kwargs
+    assert kwargs["firefox_user_prefs"] == SOFASCORE_METERED_FIREFOX_PREFS
+    assert kwargs["firefox_user_prefs"]["media.peerconnection.enabled"] is False
+    assert kwargs["firefox_user_prefs"]["network.proxy.failover_direct"] is False

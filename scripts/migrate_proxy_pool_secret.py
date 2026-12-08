@@ -119,11 +119,24 @@ def parse_legacy_pool(payload: bytes) -> tuple[dict[str, Any], ...]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split(":", 3)
-        if len(parts) != 4:
-            raise SecretMigrationError(
-                f"line {line_number}: expected host:port:username:password"
-            )
+        if line.startswith("["):
+            host_end = line.find("]:")
+            if host_end <= 1:
+                raise SecretMigrationError(
+                    f"line {line_number}: expected [ipv6]:port:username:password"
+                )
+            rest = line[host_end + 2 :].split(":", 2)
+            if len(rest) != 3:
+                raise SecretMigrationError(
+                    f"line {line_number}: expected [ipv6]:port:username:password"
+                )
+            parts = [line[1:host_end], *rest]
+        else:
+            parts = line.split(":", 3)
+            if len(parts) != 4:
+                raise SecretMigrationError(
+                    f"line {line_number}: expected host:port:username:password"
+                )
         host = _host(parts[0], line_number=line_number)
         try:
             port = int(parts[1])
@@ -186,31 +199,38 @@ def validate_runtime_parser(
     canonical: str,
     records: tuple[dict[str, Any], ...],
 ) -> bool:
-    """Require the exact deployed proxy parser to accept the migration."""
+    """Require the exact deployed proxy parsers to accept the migration."""
 
-    parser_path = Path(__file__).resolve().parent / "proxy_filter" / "filter_proxy.py"
-    spec = importlib.util.spec_from_file_location(
-        "_proxy_filter_migration_contract",
-        parser_path,
+    scripts_dir = Path(__file__).resolve().parent
+    parser_paths = (
+        ("proxy_filter", scripts_dir / "proxy_filter" / "filter_proxy.py"),
+        ("fbref_proxy", scripts_dir / "fbref_proxy" / "filter_proxy.py"),
     )
-    if spec is None or spec.loader is None:
-        raise SecretMigrationError("runtime proxy parser is unavailable")
-    filter_proxy = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(filter_proxy)
-    except Exception:  # noqa: BLE001 - redact import/runtime internals
-        raise SecretMigrationError("runtime proxy parser is unavailable") from None
-    parser = getattr(filter_proxy, "_parse_proxy_pool_json", None)
-    if parser is None:
-        raise SecretMigrationError("runtime proxy parser is unavailable")
-    try:
-        parsed = tuple(parser(canonical))
-    except Exception:  # noqa: BLE001 - redact runtime parser internals
-        raise SecretMigrationError(
-            "runtime proxy parser rejected canonical JSON"
-        ) from None
-    if parsed != records:
-        raise SecretMigrationError("runtime proxy parser normalisation drift")
+    for label, parser_path in parser_paths:
+        spec = importlib.util.spec_from_file_location(
+            f"_proxy_filter_migration_contract_{label}",
+            parser_path,
+        )
+        if spec is None or spec.loader is None:
+            raise SecretMigrationError("runtime proxy parser is unavailable")
+        filter_proxy = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(filter_proxy)
+        except Exception:  # noqa: BLE001 - redact import/runtime internals
+            raise SecretMigrationError("runtime proxy parser is unavailable") from None
+        parser = getattr(filter_proxy, "_parse_proxy_pool_json", None)
+        if parser is None:
+            raise SecretMigrationError("runtime proxy parser is unavailable")
+        try:
+            parsed = tuple(parser(canonical))
+        except Exception:  # noqa: BLE001 - redact runtime parser internals
+            raise SecretMigrationError(
+                f"runtime proxy parser ({label}) rejected canonical JSON"
+            ) from None
+        if parsed != records:
+            raise SecretMigrationError(
+                f"runtime proxy parser ({label}) normalisation drift"
+            )
     return True
 
 
@@ -249,9 +269,11 @@ def _atomic_no_clobber(path: Path, content: bytes) -> None:
         suffix=".tmp",
         dir=path.parent,
     )
+    wrapped = False
     try:
         os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "wb") as handle:
+            wrapped = True
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -263,10 +285,11 @@ def _atomic_no_clobber(path: Path, content: bytes) -> None:
         finally:
             os.close(directory)
     except BaseException:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
+        if not wrapped:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         try:
             os.unlink(temporary)
         except FileNotFoundError:

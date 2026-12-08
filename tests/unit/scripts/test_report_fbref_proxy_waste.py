@@ -76,3 +76,15 @@ def test_cli_reads_saved_ledger_and_boundaries(tmp_path, monkeypatch, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["contour"]["total_bytes"] == 40
     assert report["warmup"]["percent"] == 100
+
+
+def test_summarize_deduplicates_non_empty_event_ids():
+    events = [
+        _event("challenges.cloudflare.com", 40, event_id="evt-1"),
+        _event("challenges.cloudflare.com", 40, event_id="evt-1"),
+        _event("fbref.com", 60, "01", event_id=""),
+        _event("fbref.com", 20, "01", event_id=""),
+    ]
+    report = summarize(events, _boundaries())
+    assert report["contour"]["cloudflare_bytes"] == 40
+    assert report["contour"]["total_bytes"] == 120
