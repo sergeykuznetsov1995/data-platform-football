@@ -1080,6 +1080,24 @@ def _endpoint_closure(planned: int, rejected: int) -> dict:
     }
 
 
+def _is_completed_season_allocation_rejection(
+    exc: BaseException,
+    allocation_id: str,
+) -> bool:
+    """True only when the gateway rejected a retry of THIS already-completed
+    signed season allocation (HTTP 409 DuplicateAllocation)."""
+    from scrapers.sofascore.lease_client import SofascoreLeaseRejected
+
+    if not isinstance(exc, SofascoreLeaseRejected):
+        return False
+    if getattr(exc, "status_code", None) != 409:
+        return False
+    return (
+        bool(allocation_id)
+        and f"allocation {allocation_id!r} is already complete" in str(exc)
+    )
+
+
 def _season_committed_closure(
     committed,
     replayed,
@@ -3251,33 +3269,114 @@ def _run_season_capture_engine(
                     "missing season raw requires exactly one signed allocation"
                 )
             allocation_kwargs = {}
+            allocation_id = ""
             if workload_plan is not None:
                 allocation = workload_allocations[0]
+                allocation_id = allocation.allocation_id
                 allocation_kwargs = {
                     "workload_plan": workload_plan,
-                    "allocation_id": allocation.allocation_id,
+                    "allocation_id": allocation_id,
                     "attempt_id": (
                         os.environ.get("AIRFLOW_CTX_TRY_NUMBER", "1")
                         + ":"
-                        + allocation.allocation_id
+                        + allocation_id
                     ),
                 }
-            _, plan, live_traffic = capture_live_dynamic_specs(
-                capture_runtime,
-                replan,
-                canonical_url=canonical_url,
-                scope=f"{league}:{canonical_season}",
-                entity="season_capture",
-                # #1368: a fields-only renewal has no optional endpoints at
-                # all; optionality belongs to the full season's referee
-                # profiles alone.
-                optional_schema_endpoints=(
-                    frozenset()
-                    if season_fields
-                    else frozenset({"referee_profile"})
-                ),
-                **allocation_kwargs,
-            )
+            try:
+                _, plan, live_traffic = capture_live_dynamic_specs(
+                    capture_runtime,
+                    replan,
+                    canonical_url=canonical_url,
+                    scope=f"{league}:{canonical_season}",
+                    entity="season_capture",
+                    # #1368: a fields-only renewal has no optional endpoints at
+                    # all; optionality belongs to the full season's referee
+                    # profiles alone.
+                    optional_schema_endpoints=(
+                        frozenset()
+                        if season_fields
+                        else frozenset({"referee_profile"})
+                    ),
+                    **allocation_kwargs,
+                )
+            except Exception as exc:
+                if (
+                    not season_fields
+                    and not offline_replay
+                    and not force_replace
+                    and workload_plan is not None
+                    and _is_completed_season_allocation_rejection(exc, allocation_id)
+                    and plan.match_phase_ready
+                    and plan.missing_raw_keys
+                    and all(
+                        getattr(key, "endpoint", None) == "referee_profile"
+                        for key in plan.missing_raw_keys
+                    )
+                ):
+                    from types import SimpleNamespace
+
+                    deferred_keys = tuple(dict.fromkeys(plan.missing_raw_keys))
+                    deferred_set = set(deferred_keys)
+                    logger.warning(
+                        "season allocation %s already completed on earlier attempt; "
+                        "deferring %d newly discovered optional referee_profile(s) "
+                        "and continuing to match phase: %s",
+                        allocation_id,
+                        len(deferred_keys),
+                        ", ".join(key.stable_id() for key in deferred_keys),
+                    )
+                    committed_subset = SimpleNamespace(
+                        specs=tuple(
+                            spec for spec in plan.specs if spec.key not in deferred_set
+                        ),
+                        pending_keys=tuple(
+                            key for key in plan.pending_keys if key not in deferred_set
+                        ),
+                    )
+                    closure, optional_errors = _season_committed_closure(
+                        committed_subset,
+                        (),
+                        capture_runtime.manifest_store,
+                    )
+                    for key in deferred_keys:
+                        optional_errors.append(
+                            {
+                                "key": key.stable_id(),
+                                "status": "deferred_allocation_complete",
+                                "error_type": "AllocationAlreadyComplete",
+                                "error_message": str(exc),
+                            }
+                        )
+                    if getattr(plan, "finished_event_ids", None) is not None:
+                        results["schedule_inventory"] = {
+                            "verified": True,
+                            "tournament_id": source_tournament_id,
+                            "source_season_id": source_season_id,
+                            "canonical_season": canonical_season,
+                            "finished_matches": len(plan.finished_event_ids),
+                            "schedule_events": len(plan.schedule_event_ids),
+                        }
+                    results["manifest_committed"] = True
+                    results["pending_endpoints"] = len(
+                        dict.fromkeys(committed_subset.pending_keys)
+                    )
+                    results["match_phase_ready"] = True
+                    results["full_complete"] = False
+                    results.update(closure)
+                    results["optional_endpoint_errors"] = optional_errors
+                    results["traffic"] = {
+                        "paid_proxy_bytes": 0,
+                        "paid_proxy_mb": 0.0,
+                        "browser_sessions": 0,
+                        "browser_navigations": 0,
+                        "request_count": 0,
+                        "cache_hit_rate": 1.0,
+                        "endpoint_completeness": closure["endpoint_completeness"],
+                    }
+                    _record_player_universe_gaps(results, plan)
+                    _write_results(output_path, results)
+                    return 0
+                raise
             results.update(
                 {
                     "planned_endpoints": len(plan.specs),

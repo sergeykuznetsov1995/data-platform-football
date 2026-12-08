@@ -2601,6 +2601,245 @@ def test_season_committed_closure_hardens_missing_nonref_and_duplicate_pending()
 
 
 @pytest.mark.unit
+def test_season_retry_defers_newly_discovered_referee_on_completed_allocation_409(
+    tmp_path, monkeypatch
+):
+    """When Attempt 1 already completed the season allocation and Attempt 1's
+    match phase discovered a new optional referee_profile before failing
+    transiently, Attempt 2 receives HTTP 409 'allocation ... is already complete'.
+    Season capture defers that optional referee, preserves closure over already-
+    committed endpoints, and lets match capture resume."""
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.utils.sofascore_dq import _aggregate_scope_counters
+    from scrapers.sofascore.lease_client import SofascoreLeaseRejected
+    from scrapers.sofascore.workload_plan import qualify_work_unit
+    from scrapers.sofascore.workload_runtime import partition_key
+
+    sched_spec = build_schedule_page_spec(
+        direction="last", page=0, source_tournament_id="44", source_season_id="37168",
+        freshness_key="final", paid_proxy=True,
+    )
+    schema_ref_spec = build_referee_profile_spec(
+        source_tournament_id="44", source_season_id="37168", referee_id=791840,
+        freshness_key="final", paid_proxy=True,
+    )
+    new_ref_spec = build_referee_profile_spec(
+        source_tournament_id="44", source_season_id="37168", referee_id=799999,
+        freshness_key="final", paid_proxy=True,
+    )
+    manifest = InMemoryManifestStore()
+    manifest.upsert(
+        EndpointManifest(
+            key=schema_ref_spec.key,
+            status=ManifestStatus.SCHEMA_ERROR,
+            run_id="r1",
+            task_id="t1",
+            attempts=1,
+            row_count=0,
+            error_type="SchemaValidationError",
+            error_message="referee schema mismatch",
+            raw_content_hash="abc123",
+            raw_blob_key="raw/ref/791840.json.gz",
+        )
+    )
+    plan = SimpleNamespace(
+        specs=(sched_spec, schema_ref_spec, new_ref_spec),
+        pending_keys=(schema_ref_spec.key, new_ref_spec.key),
+        missing_raw_keys=(new_ref_spec.key,),
+        schedule_event_ids=("1001", "1002"),
+        finished_event_ids=("1001", "1002"),
+        team_ids=("10", "20"),
+        referee_ids=("791840", "799999"),
+        complete=False,
+        match_phase_ready=True,
+        schedule_chain_complete=True,
+        player_universe_evidence_gaps=(),
+    )
+    runtime = SimpleNamespace(
+        raw_store=object(),
+        manifest_store=manifest,
+        engine=SimpleNamespace(
+            budget=object(),
+            metrics=SimpleNamespace(snapshot=lambda: {"paid_proxy_bytes": 0}),
+        ),
+    )
+    alloc_id = "alloc-64009886e0cc2d72cc2a457344125556"
+    unit = qualify_work_unit(partition_key("SS-44", "2122"), "44:37168")
+    allocation = SimpleNamespace(allocation_id=alloc_id, scope="season", units=(unit,))
+    workload_plan = SimpleNamespace(
+        dag_id="dag_backfill_sofascore_all_mens",
+        freshness_key=lambda scope: "final",
+    )
+
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (44, 37168))
+    monkeypatch.setattr(
+        runner,
+        "_tournament_canonical_url",
+        lambda *args: "https://www.sofascore.com/tournament/test/44",
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.writer_lock.season_capture_lock",
+        lambda *args, **kwargs: contextmanager(lambda: (yield))(),
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.live_capture.capture_live_dynamic_specs",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            SofascoreLeaseRejected(
+                f"proxy lease API rejected POST /v1/leases (HTTP 409): allocation '{alloc_id}' is already complete",
+                status_code=409,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run",
+        lambda *args, **kwargs: False,
+    )
+
+    output = tmp_path / "season-retry.json"
+    rc = runner._run_season_capture_engine(
+        leagues=["SS-44"],
+        season=2122,
+        output_path=str(output),
+        force_replace=False,
+        entity="all",
+        capture_runtime=runtime,
+        workload_plan=workload_plan,
+        workload_allocations=[allocation],
+        offline_replay=False,
+    )
+
+    assert rc == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["errors"] == []
+    assert payload["manifest_committed"] is True
+    assert payload["match_phase_ready"] is True
+    assert payload["full_complete"] is False
+    assert payload["planned_endpoints"] == 2
+    assert payload["terminal_endpoints"] == 1
+    assert payload["rejected_endpoints"] == 1
+    assert payload["schedule_inventory"]["finished_matches"] == 2
+    assert payload["traffic"]["paid_proxy_bytes"] == 0
+    statuses = {item["status"] for item in payload["optional_endpoint_errors"]}
+    assert statuses == {"schema_error", "deferred_allocation_complete"}
+    counters, _rej, violations = _aggregate_scope_counters(
+        [{"phase": "season", "status": "success", **payload}],
+        require_complete=True,
+    )
+    assert violations == []
+    assert counters["terminal_endpoints"] == 1
+    assert counters["rejected_endpoints"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "case",
+    ["concurrent_409", "wrong_alloc_id", "missing_required", "season_fields"],
+)
+def test_season_retry_409_fails_closed_for_non_matching_cases(
+    tmp_path, monkeypatch, case
+):
+    from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.sofascore.lease_client import SofascoreLeaseRejected
+    from scrapers.sofascore.workload_plan import qualify_work_unit
+    from scrapers.sofascore.workload_runtime import partition_key
+
+    sched_spec = build_schedule_page_spec(
+        direction="last", page=0, source_tournament_id="44", source_season_id="37168",
+        freshness_key="final", paid_proxy=True,
+    )
+    new_ref_spec = build_referee_profile_spec(
+        source_tournament_id="44", source_season_id="37168", referee_id=799999,
+        freshness_key="final", paid_proxy=True,
+    )
+    alloc_id = "alloc-64009886e0cc2d72cc2a457344125556"
+    msg = f"proxy lease API rejected POST /v1/leases (HTTP 409): allocation '{alloc_id}' is already complete"
+    if case == "concurrent_409":
+        msg = f"proxy lease API rejected POST /v1/leases (HTTP 409): allocation '{alloc_id}' already has an active attempt"
+    elif case == "wrong_alloc_id":
+        msg = "proxy lease API rejected POST /v1/leases (HTTP 409): allocation 'alloc-other' is already complete"
+
+    missing = (sched_spec.key,) if case == "missing_required" else (new_ref_spec.key,)
+    plan = SimpleNamespace(
+        specs=(sched_spec, new_ref_spec),
+        pending_keys=missing,
+        missing_raw_keys=missing,
+        schedule_event_ids=("1001",),
+        finished_event_ids=("1001",),
+        team_ids=("10",),
+        referee_ids=("799999",),
+        complete=False,
+        match_phase_ready=(case != "missing_required"),
+        schedule_chain_complete=True,
+        player_universe_evidence_gaps=(),
+    )
+    runtime = SimpleNamespace(
+        raw_store=object(),
+        manifest_store=InMemoryManifestStore(),
+        engine=SimpleNamespace(
+            budget=object(),
+            metrics=SimpleNamespace(snapshot=lambda: {"paid_proxy_bytes": 0}),
+        ),
+    )
+    unit = qualify_work_unit(partition_key("SS-44", "2122"), "44:37168")
+    allocation = SimpleNamespace(allocation_id=alloc_id, scope="season", units=(unit,))
+    workload_plan = SimpleNamespace(
+        dag_id="dag_backfill_sofascore_all_mens",
+        freshness_key=lambda scope: "final",
+    )
+
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (44, 37168))
+    monkeypatch.setattr(
+        runner,
+        "_tournament_canonical_url",
+        lambda *args: "https://www.sofascore.com/tournament/test/44",
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.writer_lock.season_capture_lock",
+        lambda *args, **kwargs: contextmanager(lambda: (yield))(),
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.season_pipeline.plan_season_fields_partition",
+        lambda *args, **kwargs: plan,
+    )
+    monkeypatch.setattr(
+        "scrapers.sofascore.live_capture.capture_live_dynamic_specs",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            SofascoreLeaseRejected(msg, status_code=409)
+        ),
+    )
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run",
+        lambda *args, **kwargs: False,
+    )
+
+    output = tmp_path / f"season-{case}.json"
+    rc = runner._run_season_capture_engine(
+        leagues=["SS-44"],
+        season=2122,
+        output_path=str(output),
+        force_replace=False,
+        entity="all",
+        capture_runtime=runtime,
+        workload_plan=workload_plan,
+        workload_allocations=[allocation],
+        offline_replay=False,
+        season_fields=(case == "season_fields"),
+    )
+
+    assert rc == 1
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert any("HTTP 409" in err for err in payload["errors"]), payload["errors"]
+
+
+@pytest.mark.unit
 def test_runner_live_player_reports_committed_not_deferred_completeness(
     tmp_path,
     monkeypatch,
