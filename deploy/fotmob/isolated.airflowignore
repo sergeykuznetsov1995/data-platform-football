@@ -59,3 +59,7 @@
 
 # v2.10 (21.11.2026, #2288): отдельный paused DAG достижений Transfermarkt.
 ^dag_ingest_transfermarkt_achievements\.py$
+
+# v2.11 (08.12.2026, #2044): новый чужой для изолята FotMob даг — dag_transform_clubelo_silver
+# (Silver ClubElo, живёт на общем scheduler, не в изоляте). Дописано append-ом.
+^dag_transform_clubelo_silver\.py$
