@@ -63,6 +63,13 @@ jobs:
         shell: bash
         run: git diff --check "$BASE_SHA...$HEAD_SHA"
 
+      - name: Scraper static guardrails (diff ratchet)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: python scripts/audit_scraper_guardrails.py --base "$BASE_SHA" --head "$HEAD_SHA" --check
+
       - name: Affected unit tests
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
