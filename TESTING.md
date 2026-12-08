@@ -83,14 +83,18 @@ fi
 
 Полный профиль использует Python 3.12 и [requirements-ci.txt](requirements-ci.txt).
 Airflow намеренно отсутствует: unit DAG-тесты используют stubs. Минимальный smoke-venv
-не подходит для full suite. Пример отдельного полного test-venv:
+не подходит для full suite. На общем сервере используй общий test-venv через `dpf-pytest`
+(`/root/.venvs/dpf-test/bin/python`) и не создавай `.venv-test/` или `.local/` внутри
+временного worktree (иначе `worktree_janitor.py` не сможет его снять). Если нужен
+отдельный полный test-venv (например, на новом хосте или под свой lock-профиль),
+создавай его в `/tmp/...` и передавай через `DPF_TEST_PYTHON`:
 
 ```bash
-python3.12 -m venv .venv-test
-.venv-test/bin/python -m pip install -r requirements-ci.txt
-.venv-test/bin/python -m pip check
+python3.12 -m venv /tmp/dpf-venv-test
+/tmp/dpf-venv-test/bin/python -m pip install -r requirements-ci.txt
+/tmp/dpf-venv-test/bin/python -m pip check
 env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root \
-  DPF_TEST_PYTHON=.venv-test/bin/python \
+  DPF_TEST_PYTHON=/tmp/dpf-venv-test/bin/python \
   dpf-pytest -q tests/unit
 ```
 
