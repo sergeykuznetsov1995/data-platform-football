@@ -5,10 +5,10 @@
 # data-platform, поднят из /root/dpf-whoscored-engine29) НЕ используется — он
 # делится с fbref/sofifa и принадлежит чужому дереву.
 #
-# Текущий pinned digest ниже собран из более раннего master scripts/flaresolverr_extended.py
-# (sha256 6a37011652dbb9e7b7b9edcbac2457b23b7ea2c0fad6d5b913ad3a5b37adc2d5);
-# переменная FLARESOLVERR_BLOCK_ADTECH="true" начнёт действовать после пересборки образа
-# из актуального scripts/flaresolverr_extended.py и обновления pinned digest.
+# Образ локально; его расширение байт-в-байт == master scripts/flaresolverr_extended.py
+# (sha256 240f23666c7882d55d2f60f0c0163baf8370ca10dd4da8cacb307b96d35e0c05,
+# с SAFE ad-tech блоклистом при FLARESOLVERR_BLOCK_ADTECH="true").
+# Предыдущий digest для отката: sha256:95343000456a5b2cc962cb2de376bfecf5803fb6d7390637f199ccbe8a5cf70c
 # direct_only использует POST /v1/xhr — ванильный flaresolverr:v3.4.6 не подходит.
 # Конфигурация (read_only + tmpfs + user 1000) зеркалит рабочий контейнер.
 #
@@ -19,7 +19,7 @@ name: whoscored-gw
 
 services:
   whoscored_flaresolverr:
-    image: 127.0.0.1:5000/ws954/flaresolverr-whoscored@sha256:95343000456a5b2cc962cb2de376bfecf5803fb6d7390637f199ccbe8a5cf70c
+    image: 127.0.0.1:5000/ws954/flaresolverr-whoscored@sha256:6bbc000b4e8151dd44f6c8d9489a06005c06a39d6a35396bf400c3d4cb891a5d
     pull_policy: never
     container_name: whoscored_flaresolverr
     read_only: true
