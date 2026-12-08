@@ -150,9 +150,17 @@ acceptance after the active measurement/windows; offline tests use synthetic
 core responses and recorded Summary fixtures. Delivery remains the existing
 cron process and its current/history active-run guard.
 
-## Tier A history acceptance (#1511)
+## Tier A history acceptance (#1511) and full history (#1512)
 
-`history_scope.json` pins the 2016–2025 window: ten past seasons for the five
+Tier A (`80` pinned tournament-seasons across the 2016–2025 window) passed
+acceptance and legacy parity on `08.12.2026` (`23 719 / 23 777` published,
+`12/80` red `< 20%`, `0` date/score mismatches across 6 legacy leagues, `#1511`
+closed). With owner approval (`09.12.2026`), `history_scope.json` was widened
+to `{"allow": [], "excluded": []}` for `#1512` so `dag_espn_history` inventories
+and collects the 10-year past window across every `Denominator.targets()`
+competition without re-downloading already collected Tier A seasons.
+
+During `#1511`, `history_scope.json` pinned the 2016–2025 window: ten past seasons for the five
 major leagues and Champions/Europa League, Conference League 2021–2025, World
 Cup 2018/2022 and Euro 2016/2020/2024 (2020 is the edition played in 2021).
 The denominator is **80 pairs**, not 100 hypothetical editions. `allow` stays
