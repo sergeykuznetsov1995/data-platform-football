@@ -154,11 +154,28 @@ def _is_stats_links_only(payload: Mapping[str, Any], overview: Mapping[str, Any]
     )
 
 
+_CALENDAR_STUB_OPTIONAL_BOOL_KEYS = frozenset({"hasNationalTeams"})
+
+
+def _is_unavailable_fixtures_stub(block: Any) -> bool:
+    """Validate the metadata-only fixtures/overview.matches block of a stub."""
+    if not isinstance(block, Mapping):
+        return False
+    if "hasOngoingMatch" not in block or block["hasOngoingMatch"] is not False:
+        return False
+    extra = set(block) - {"hasOngoingMatch"}
+    if not extra <= _CALENDAR_STUB_OPTIONAL_BOOL_KEYS:
+        return False
+    return all(isinstance(block[key], bool) for key in extra)
+
+
 def _is_calendar_unavailable_stub(payload: Mapping[str, Any]) -> bool:
     """Recognize the retained metadata-only source page, never an empty list.
 
     This shape was observed for six included competitions before #1288 and
     with only a seasons tab (#1812) or an index of stats links (221=2020).
+    From 2026-12-08 FotMob also sends a boolean ``hasNationalTeams`` flag inside
+    ``fixtures`` and ``overview.matches`` on those metadata-only stubs.
     Extra calendar fields and malformed explicit lists remain schema drift.
     Caller must still validate all JSON paths and protect committed matches.
     """
@@ -167,14 +184,10 @@ def _is_calendar_unavailable_stub(payload: Mapping[str, Any]) -> bool:
     overview_matches = overview.get("matches") if isinstance(overview, Mapping) else None
     return (
         isinstance(overview, Mapping)
-        and isinstance(fixtures, Mapping)
-        and set(fixtures) == {"hasOngoingMatch"}
-        and fixtures["hasOngoingMatch"] is False
+        and _is_unavailable_fixtures_stub(fixtures)
         and "matches" not in payload
         and "leagueOverviewMatches" not in overview
-        and isinstance(overview_matches, Mapping)
-        and set(overview_matches) == {"hasOngoingMatch"}
-        and overview_matches["hasOngoingMatch"] is False
+        and _is_unavailable_fixtures_stub(overview_matches)
         and payload.get("table") is None
         and payload.get("playoff") is None
         and (
