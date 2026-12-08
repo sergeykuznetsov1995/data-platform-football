@@ -262,8 +262,8 @@ def test_league_with_one_type_over_four_pages_is_written_whole(conn) -> None:
     listed = _ids(*ENG_2015_PAGES)
     assert len(listed) == len(set(listed)) == 380
     assert run.reason == history.IDLE and run.matches == 380 and run.failed == 0
-    # #2142: a season is published in batches that fit the task timeout.
-    assert run.batches == 8 and history.BATCH_MATCHES == 50
+    # #2142 / #2582: a season is published in batches sized for trino_budget + task timeout.
+    assert run.batches == 19 and history.BATCH_MATCHES == 20
     rows = _matches(trino)
     assert set(rows) == set(listed)
     assert all(row["disposition"] == "captured" and row["season_year"] == 2015 for row in rows.values())
@@ -874,7 +874,7 @@ def test_real_history_parallel_workers_write_on_main_thread(conn, tmp_path):
     assert not _summaries(client)
     from scrapers.espn.pace_store import PaceStore
     timings = PaceStore(tmp_path / 'pace.sqlite3').rows('write', 0, NOW.timestamp())
-    assert [t['matches'] for t in timings] == [50] * 7 + [30]
+    assert [t['matches'] for t in timings] == [20] * 19
     timing = timings[0]
     assert timing['step'] == 2
     assert 0 <= timing['write_seconds'] <= timing['batch_seconds']
@@ -889,3 +889,69 @@ def test_history_attempt_publication_never_waits_for_the_publish_lock():
                              _worker_journalled={})
     history._Runner.flush_journal(runner)
     assert calls == [dict(blocking=False)]
+
+
+def test_flush_journal_batches_client_and_all_workers_into_one_insert(monkeypatch):
+    """#2582: client + parallel workers share a single journal INSERT (no 60 s sleep per worker)."""
+    from types import SimpleNamespace
+
+    flushed: list[list[str]] = []
+    monkeypatch.setattr(history, "journal_rows", lambda entries, **kw: list(entries))
+    monkeypatch.setattr(history, "flush_journal", lambda conn, rows: flushed.append(rows))
+
+    client = SimpleNamespace(ledger=["c1", "c2"])
+    workers = [SimpleNamespace(ledger=["w1a"]), SimpleNamespace(ledger=["w2a", "w2b"]), SimpleNamespace(ledger=[])]
+    runner = SimpleNamespace(
+        client=client, conn=object(), run_id="r", task_id="t",
+        _journalled=0, _workers=workers, _worker_journalled={},
+    )
+
+    history._Runner.flush_journal(runner)
+    assert flushed == [["c1", "c2", "w1a", "w2a", "w2b"]]
+
+    # Repeating with no new entries performs no extra INSERT; new worker entries still flush once.
+    history._Runner.flush_journal(runner)
+    assert len(flushed) == 1
+    workers[2].ledger.append("w3a")
+    history._Runner.flush_journal(runner)
+    assert flushed == [["c1", "c2", "w1a", "w2a", "w2b"], ["w3a"]]
+
+
+def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
+    """#2582: when child_trino_factory/replace_frame are set, _write uses write_ready_batches."""
+    from types import SimpleNamespace
+
+    seen = {}
+
+    def fake_ready(batches, **kwargs):
+        seen["batches"] = batches
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(history, "duplicate_owners", lambda *_a: ({}, {}))
+    monkeypatch.setattr(history, "write_ready_batches", fake_ready)
+    monkeypatch.setattr(history, "write_tournament_batch", lambda *_a, **_kw: pytest.fail("legacy writer used"))
+    monkeypatch.setattr(history, "client_state_dir", lambda _c: None)
+
+    factory = object()
+    replace_fn = object()
+    trino = object()
+    payload = SimpleNamespace(schedule=SimpleNamespace(event_id=1))
+    runner = SimpleNamespace(
+        trino=trino,
+        client=SimpleNamespace(flush=lambda: None),
+        _workers=(),
+        child_trino_factory=factory,
+        replace_frame=replace_fn,
+        _pace_store=None,
+        flush_journal=lambda: None,
+        matches=0,
+        batches=0,
+    )
+
+    history._Runner._write(runner, "uefa.europa", 2016, [payload])
+    assert seen["trino"] is trino
+    assert seen["child_trino_factory"] is factory
+    assert seen["replace_frame"] is replace_fn
+    assert len(seen["batches"]) == 1 and seen["batches"][0].matches == [payload]
+    assert (runner.matches, runner.batches) == (1, 1)
