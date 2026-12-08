@@ -2335,6 +2335,7 @@ def test_validate_records_control_budget_in_proxy_traffic_rollup(monkeypatch):
     traffic = telemetry.record_traffic_run.call_args.args[0]
     assert traffic["source"] == "fbref"
     assert traffic["total_mb"] == pytest.approx(3.0)
+    assert traffic["provider_metered_bytes"] == 3 * 1024 * 1024
     assert telemetry.record_traffic_run.call_args.kwargs["dag_run_id"] == (
         "scheduled__2026-07-11T06:00:00+00:00"
     )

@@ -117,8 +117,15 @@ def summarize_result_traffic(
     # the scraper is metered; decoded body bytes understate them several-fold.
     provider_bytes: Optional[int] = None
     try:
-        raw_provider = traffic.get("provider_metered_bytes")
-        if raw_provider is not None and int(raw_provider) >= 0:
+        raw_provider = _first_present(
+            traffic,
+            [
+                "provider_metered_bytes",
+                "paid_proxy_bytes",
+                "provider_total_bytes",
+            ],
+        )
+        if raw_provider is not None and not isinstance(raw_provider, bool) and int(raw_provider) >= 0:
             provider_bytes = int(raw_provider)
     except (TypeError, ValueError, OverflowError):
         provider_bytes = None
@@ -446,14 +453,32 @@ def record_traffic_run(
         ensure_ops_table(conn)
 
         source = str(summary.get("source") or "unknown")
-        if not summary.get("telemetry_available", summary.get("total_mb") is not None):
+        raw_provider = summary.get("provider_metered_bytes")
+        provider_bytes: Optional[int] = None
+        if raw_provider is not None and not isinstance(raw_provider, bool):
+            parsed_provider = int(raw_provider)
+            if parsed_provider >= 0:
+                provider_bytes = parsed_provider
+
+        raw_total_mb = summary.get("total_mb")
+        has_decoded = (
+            bool(summary.get("telemetry_available", raw_total_mb is not None))
+            and raw_total_mb is not None
+        )
+        if not has_decoded and provider_bytes is None:
             raise ValueError("decoded proxy traffic telemetry is unavailable")
-        total_mb = float(summary["total_mb"])
+        if has_decoded:
+            total_mb = float(raw_total_mb)
+        elif provider_bytes is not None:
+            # Metered-only run (e.g. SofaScore provider tunnel counter without
+            # decoded body counter): record MiB billed so daily rollups see it.
+            total_mb = round(provider_bytes / MIB, 4)
+        else:
+            raise ValueError("decoded proxy traffic telemetry is unavailable")
         decoded_bytes = summary.get("decoded_response_body_bytes")
         decoded_mb = summary.get("decoded_response_body_mb")
         wire_mb = summary.get("wire_mb")
         estimated_wire_mb = summary.get("estimated_wire_response_mb")
-        provider_bytes = summary.get("provider_metered_bytes")
         entity = str(summary.get("entity") or "")
         run_key = str(summary.get("run_key") or "")
         requests = int(summary.get("requests") or 0)

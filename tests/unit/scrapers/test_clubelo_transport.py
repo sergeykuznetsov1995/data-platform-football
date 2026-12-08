@@ -250,8 +250,8 @@ def bootstrap(monkeypatch):
         def create_session(self, session_id, proxy_url):
             events.append(("create", proxy_url))
 
-        def get(self, url, session_id):
-            events.append(("solve", url))
+        def get(self, url, session_id, **kwargs):
+            events.append(("solve", url, kwargs))
             return self.solution
 
         def destroy_session(self, session_id):
@@ -334,7 +334,7 @@ def test_challenge_solver_then_http_raw_same_lease(bootstrap):
     transport.close()
     assert proxies == [{}, {"https": Lease.proxy_url}, {"https": Lease.proxy_url}]
     assert events == ["acquire", ("create", Lease.proxy_url),
-                      ("solve", "https://clubelo.com/Ranking"),
+                      ("solve", "https://clubelo.com/Ranking", {"disable_media": True}),
                       "destroy", "solver-close", "release"]
     assert all(response.closed for response in session.answers.values()
                if isinstance(response, FakeResponse))
@@ -415,12 +415,12 @@ def test_dead_tunnel_retries_with_a_fresh_lease(bootstrap, caplog):
                Solver.solution]
     original_get = Solver.get
 
-    def get(self, url, session_id):
+    def get(self, url, session_id, **kwargs):
         answer = answers.pop(0)
         if isinstance(answer, Exception):
-            events.append(("solve", url))
+            events.append(("solve", url, kwargs))
             raise answer
-        return original_get(self, url, session_id)
+        return original_get(self, url, session_id, **kwargs)
 
     Solver.get = get
     clock = Clock()
@@ -428,9 +428,11 @@ def test_dead_tunnel_retries_with_a_fresh_lease(bootstrap, caplog):
     with _transport(session, clock=clock) as transport:
         assert transport.get("/Ranking").body == b"RAW"
         assert session.proxies == {"https": Lease.proxy_url}
-    assert events == ["acquire", ("create", Lease.proxy_url), ("solve", "https://clubelo.com/Ranking"),
+    assert events == ["acquire", ("create", Lease.proxy_url),
+                      ("solve", "https://clubelo.com/Ranking", {"disable_media": True}),
                       "destroy", "solver-close", "release",
-                      "acquire", ("create", Lease.proxy_url), ("solve", "https://clubelo.com/Ranking"),
+                      "acquire", ("create", Lease.proxy_url),
+                      ("solve", "https://clubelo.com/Ranking", {"disable_media": True}),
                       "destroy", "solver-close", "release"]
     assert 10.0 in clock.sleeps
     assert "attempt 1/3 failed: proxy tunnel failed" in caplog.text
@@ -464,7 +466,7 @@ def test_solver_failure_reason_is_named(bootstrap, monkeypatch, error, reason):
     events, _, Solver = bootstrap
     exc_type = getattr(flaresolverr_client, error, None) or getattr(builtins, error)
 
-    def fail(self, url, session_id):
+    def fail(self, url, session_id, **kwargs):
         raise exc_type("secret-lease password")
 
     monkeypatch.setattr(Solver, "get", fail)
@@ -501,12 +503,12 @@ def test_tunnel_then_success_records_one_record_per_attempt(identified_lease, ca
     original_get = Solver.get
     seen = []
 
-    def get(self, url, session_id):
+    def get(self, url, session_id, **kwargs):
         seen.append(url)
         if len(seen) == 1:
             raise FlareSolverrError(
                 "HTTP 500: net::ERR_TUNNEL_CONNECTION_FAILED lease:secret-lease")
-        return original_get(self, url, session_id)
+        return original_get(self, url, session_id, **kwargs)
 
     Solver.get = get
     session = _challenge_session({"/Ranking": [_challenge(), FakeResponse(200, b"RAW")]})
@@ -537,7 +539,7 @@ def test_three_solver_failures_emit_exactly_three_records(
     _events, _Lease, Solver = bootstrap
     exc_type = getattr(flaresolverr_client, error, None) or getattr(builtins, error)
 
-    def fail(self, url, session_id):
+    def fail(self, url, session_id, **kwargs):
         raise exc_type("SENTINEL-SOLVER-SECRET")
 
     monkeypatch.setattr(Solver, "get", fail)
@@ -675,9 +677,9 @@ def test_attempt_latency_uses_the_injected_monotonic_clock(identified_lease, cap
     clock = Clock()
     original_get = Solver.get
 
-    def get(self, url, session_id):
+    def get(self, url, session_id, **kwargs):
         clock.now += 0.25
-        return original_get(self, url, session_id)
+        return original_get(self, url, session_id, **kwargs)
 
     Solver.get = get
     session = _challenge_session({"/Ranking": [_challenge(), FakeResponse(200, b"RAW")]})

@@ -244,6 +244,34 @@ class TestRecordTrafficRun:
         assert "dag_run_id = 'manual__bounded-canary'" in deletes[0]
 
     @pytest.mark.unit
+    def test_persists_metered_only_sofascore_summary_without_decoded_bytes(self, fake_silver):
+        pt = importlib.import_module("utils.proxy_traffic")
+        summary = pt.summarize_result_traffic("sofascore", {
+            "paid_proxy_bytes": 2 * 1024 * 1024,
+        })
+
+        assert summary["provider_metered_bytes"] == 2 * 1024 * 1024
+        assert summary["decoded_bytes_authoritative"] is False
+        assert pt.record_traffic_run(summary, dag_run_id="scheduled__2026-12-08", conn=object()) is True
+
+        inserts = [sql for sql in fake_silver["executed"] if sql.startswith("INSERT INTO")]
+        assert len(inserts) == 1
+        assert "2.0" in inserts[0]
+        assert inserts[0].endswith(", 2097152)")
+
+    @pytest.mark.unit
+    def test_reads_provider_total_bytes_alias_and_rejects_empty_telemetry(self, fake_silver):
+        pt = importlib.import_module("utils.proxy_traffic")
+        s_alias = pt.summarize_result_traffic("sofascore", {"provider_total_bytes": 4096})
+        assert s_alias["provider_metered_bytes"] == 4096
+        assert pt.record_traffic_run(s_alias, conn=object()) is True
+
+        empty = pt.summarize_result_traffic("sofascore", {})
+        assert empty["provider_metered_bytes"] is None
+        assert empty["telemetry_available"] is False
+        assert pt.record_traffic_run(empty, conn=object()) is False
+
+    @pytest.mark.unit
     def test_never_raises_returns_false(self, fake_silver):
         import sys
 

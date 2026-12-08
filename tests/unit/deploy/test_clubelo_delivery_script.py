@@ -46,7 +46,7 @@ BASE_FILES = {
     "scrapers/base/flaresolverr_client.py": "class FlareSolverrClient:\n"
         "    def __init__(self, url, default_timeout, default_max_timeout_ms): pass\n"
         "    def create_session(self, session_id, proxy_url=None): pass\n"
-        "    def get(self, url, session_id): pass\n"
+        "    def get(self, url, session_id, max_timeout_ms=None, return_only_cookies=False, disable_media=False): pass\n"
         "    def destroy_session(self, session_id): pass\n"
         "    def close(self): pass\n",
     "scrapers/clubelo/history.py": "HISTORY = 1\n",
