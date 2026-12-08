@@ -17,7 +17,10 @@ SeaweedFS S3, каталог — Lakekeeper. Текущий фокус — Bronz
   задачу между раундами правок и ревью, после merge убирай его через
   штатный хостовый janitor (`/root/watchdog/worktree_janitor.py`), а корень
   `/root/data-platform-football` держи на чистом `origin/master`. Не переключай и не
-  очищай чужие деревья.
+  очищай чужие деревья. Не создавай `.local/`, `.venv-test/` и другие неотслеживаемые
+  файлы внутри временного worktree: доказательства и логи задачи складывай в канонический
+  `/root/data-platform-football/.local/tasks/<задача>/`, а тесты на сервере гоняй через
+  общий `dpf-pytest` (`DPF_TEST_PYTHON`), чтобы janitor мог снять worktree сразу после merge.
 - Выполняй согласованный объём. Не добавляй попутные правки Compose, Dockerfile,
   `.env`, cron или доставки. Секреты не читай без необходимости и не включай в вывод.
 - Смонтированный код и runtime-скрипты — production. Перед Compose проверь реальные
