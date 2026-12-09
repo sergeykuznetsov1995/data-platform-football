@@ -96,7 +96,7 @@ def test_default_compose_preserves_legacy_weed_mini() -> None:
     assert "seaweedfs_data:/data" in services["seaweedfs"]["volumes"]
     assert services["seaweedfs"]["stop_grace_period"] == "120s"
     assert services["seaweedfs"]["networks"] == ["seaweedfs-control"]
-    assert services["seaweedfs"]["deploy"]["resources"]["limits"]["memory"] == "4G"
+    assert services["seaweedfs"]["deploy"]["resources"]["limits"]["memory"] == "6G"
     gateway = services["seaweedfs-s3"]
     assert gateway["command"][0] == "s3"
     assert "-filer=seaweedfs:8888" in gateway["command"]

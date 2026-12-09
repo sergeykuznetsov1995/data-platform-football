@@ -316,8 +316,9 @@ services:
           # 1G caused a memcg-OOM crashloop (weed RSS ~1G under Iceberg
           # read/write + metadata load; 5 restarts in ~1h during a bronze
           # backfill). S3 store dying mid-write corrupts the edition write.
-          # 4G leaves headroom over the observed ~1G working set.
-          memory: 4G
+          # 4G leaves headroom over the observed ~1G working set; 6G covers
+          # filerldb2 + online volume.vacuum bursts safely.
+          memory: 6G
         reservations:
           memory: 256M
 
@@ -569,9 +570,8 @@ services:
       resources:
         limits:
           # One instance serves Airflow + Lakekeeper + Superset + OpenMetadata;
-          # 256M sat at ~82% during normal load — backfill bursts (Airflow
-          # heartbeats + Lakekeeper commits) need headroom (#847).
-          memory: 1G
+          # 1G suffered cgroup OOM under concurrent Airflow (24G) + Lakekeeper load.
+          memory: 4G
         reservations:
           memory: 128M
 
@@ -1008,7 +1008,7 @@ services:
   # Trino - Distributed SQL Query Engine
   # ===========================================================================
   trino:
-    image: trinodb/trino:482@sha256:90b35b7c603eaa1f889bf03981a62b75f998ee6c0f851d9f4e341b49a57022b6
+    image: trinodb/trino:484@sha256:2704eb53935af5e582d63d6033e9bf99d20c325e9b0e30b1016ef59a4773979f
     container_name: trino
     hostname: trino
     restart: unless-stopped
