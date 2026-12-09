@@ -1746,7 +1746,17 @@ def _canonical_url(value: Any) -> str:
                 "",
             )
         )
-    return raw.split("#", 1)[0]
+    stripped = raw.split("#", 1)[0]
+    stripped = re.sub(
+        r"(?i)((?:https?|socks[45])://)[^\s/@]+@",
+        r"\1[REDACTED]@",
+        stripped,
+    )
+    return re.sub(
+        r"(?i)([?&](?:token|access_token|auth|api_key|apikey|key|secret|password|sig|signature)=)[^&\s]+",
+        r"\1[REDACTED]",
+        stripped,
+    )
 
 
 def _repair_paid_ledger_append() -> None:
@@ -1882,7 +1892,7 @@ def _maybe_rotate_fbref_ledger(path: str, *, force: bool = False) -> bool:
             return False
         if any(
             not lease.closed or _lease_has_active_lifecycle(lease)
-            for lease in LEASES.values()
+            for lease in LEASES.copy().values()
         ):
             return False
         max_bytes = _fbref_ledger_max_bytes()
@@ -3163,6 +3173,48 @@ def _release_lease_reservation(lease: Lease, count: int) -> None:
         _notify_reservation_turnover()
 
 
+def _safe_accounting_exception(lease: Lease | None, error: BaseException) -> str:
+    parts = []
+    seen = set()
+    control_secrets = (
+        CONTROL_TOKEN,
+        CLUBELO_CONTROL_TOKEN,
+        TRANSFERMARKT_CONTROL_TOKEN,
+        TRANSFERMARKT_BACKFILL_CONTROL_TOKEN,
+    )
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        message = str(error)
+        message = re.sub(
+            r"(?i)(?:https?|socks[45])://[^\s/@]+@",
+            "http://[REDACTED]@",
+            message,
+        )
+        secrets_to_redact = (
+            (*control_secrets, lease.token, *lease.upstream)
+            if lease is not None
+            else control_secrets
+        )
+        for secret in secrets_to_redact:
+            if isinstance(secret, str) and len(secret) >= 4:
+                message = message.replace(secret, "[REDACTED]")
+        message = re.sub(
+            r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,;]+",
+            r"\1[REDACTED]",
+            message,
+        )
+        message = re.sub(
+            r"(?i)(token|password|authorization|secret)([=:]\s*)[^\s,;]+",
+            r"\1\2[REDACTED]",
+            message,
+        )
+        parts.append(f"{type(error).__name__}: {message}")
+        error = error.__cause__ or (
+            None if error.__suppress_context__ else error.__context__
+        )
+    return " <- ".join(parts)
+
+
 def _latch_lease_accounting_uncertainty(lease: Lease) -> None:
     """Revoke uncertain provider accounting without returning any escrow."""
 
@@ -3278,8 +3330,12 @@ def _account_lease_bytes(lease: Lease, host: str, direction: str, count: int) ->
         down_bytes[host] += count
     try:
         _append_budget_event('bytes', lease, host=host, direction=direction, bytes=count, lease_total_bytes=lease.total_bytes, dagrun_total_bytes=_run_total_bytes(lease.dagrun_key), url_total_bytes=_url_total_bytes(lease.dagrun_key, lease.canonical_url))
-    except Exception:
-        log.exception('paid byte ledger append failed; closing lease %s', lease.lease_id)
+    except Exception as exc:
+        log.error(
+            'paid byte ledger append failed; closing lease %s: %s',
+            lease.lease_id,
+            _safe_accounting_exception(lease, exc),
+        )
         lease.paid_ledger_uncertain = True
         lease.budget_exceeded = True
         raise RuntimeError('durable paid byte accounting failed')
@@ -3957,11 +4013,12 @@ def _reap_expired_leases() -> int:
                     _account_lease_bytes(
                         lease, "uncertain-read-ahead", "down", retained
                     )
-                except Exception:  # noqa: BLE001 - retain permanently, fail closed
-                    log.exception(
+                except Exception as exc:  # noqa: BLE001 - retain permanently, fail closed
+                    log.error(
                         "could not durably settle retained reservation for "
-                        "uncertain lease %s",
+                        "uncertain lease %s: %s",
                         lease.lease_id,
+                        _safe_accounting_exception(lease, exc),
                     )
                 else:
                     _release_lease_reservation(lease, retained)
@@ -4008,11 +4065,12 @@ def _reap_expired_leases() -> int:
                         meter=WORKLOAD_METER,
                         proxy_exit_hash=lease.proxy_exit_hash,
                     )
-                except Exception:  # noqa: BLE001 - retain latched, fail closed
-                    log.exception(
+                except Exception as exc:  # noqa: BLE001 - retain latched, fail closed
+                    log.error(
                         "could not finish durable claim for latched sofascore "
-                        "lease %s; slot stays held",
+                        "lease %s; slot stays held: %s",
                         lease.lease_id,
+                        _safe_accounting_exception(lease, exc),
                     )
                 else:
                     _append_allocation_wal(
@@ -4095,8 +4153,12 @@ def _reap_expired_leases() -> int:
                     expired=True,
                 )
                 lease.close_recorded = True
-            except Exception:  # noqa: BLE001 - byte deltas are already durable
-                log.exception("could not persist expiry for lease %s", lease.lease_id)
+            except Exception as exc:  # noqa: BLE001 - byte deltas are already durable
+                log.error(
+                    "could not persist expiry for lease %s: %s",
+                    lease.lease_id,
+                    _safe_accounting_exception(lease, exc),
+                )
     _prune_finalized_leases()
     return reaped
 
@@ -4214,8 +4276,12 @@ async def _close_lease(
                 ),
             )
             lease.close_recorded = True
-        except Exception:
-            log.exception("could not persist close for lease %s", lease.lease_id)
+        except Exception as exc:
+            log.error(
+                "could not persist close for lease %s: %s",
+                lease.lease_id,
+                _safe_accounting_exception(lease, exc),
+            )
     report = _control_report(lease)
     # ``closed`` stops new traffic immediately. ``close_complete`` is the
     # stronger control-plane acknowledgement: every provider tunnel and byte
@@ -5071,7 +5137,7 @@ async def handle(
                         await client_w.drain()
                         client_w.close()
                         return
-                    if lease.closed:
+                    if lease.closed or lease.expired:
                         srv_w.close()
                         client_w.close()
                         return
@@ -5115,6 +5181,11 @@ async def handle(
                     await client_w.drain()
                     client_w.close()
                     srv_w.close()
+                    return
+                if lease is not None and (lease.closed or lease.expired):
+                    lease.tunnel_writers.discard(client_w)
+                    srv_w.close()
+                    client_w.close()
                     return
                 try:
                     client_w.write(b'HTTP/1.1 200 Connection established\r\n\r\n')
@@ -5285,10 +5356,17 @@ async def _periodic_dump(out_path: str, interval: float = 2.0) -> None:
         await asyncio.sleep(interval)
         try:
             _reap_expired_leases()
-            _maybe_rotate_fbref_ledger(LEDGER_PATH)
+            if not any(
+                not lease.closed or _lease_has_active_lifecycle(lease)
+                for lease in LEASES.copy().values()
+            ):
+                await asyncio.to_thread(_maybe_rotate_fbref_ledger, LEDGER_PATH)
             _dump(out_path, quiet=True)
-        except Exception:  # noqa: BLE001
-            log.exception("periodic proxy lease cleanup/report failed")
+        except Exception as exc:  # noqa: BLE001
+            log.error(
+                "periodic proxy lease cleanup/report failed: %s",
+                _safe_accounting_exception(None, exc),
+            )
 
 
 class _SharedBudgetGuard:
@@ -5844,8 +5922,11 @@ async def main() -> None:
     try:
         if _maybe_rotate_fbref_ledger(LEDGER_PATH):
             log.info("rotated oversized FBref paid byte ledger: %s", LEDGER_PATH)
-    except Exception:  # noqa: BLE001
-        log.exception("FBref ledger startup rotation failed; retaining original")
+    except Exception as exc:  # noqa: BLE001
+        log.error(
+            "FBref ledger startup rotation failed; retaining original: %s",
+            _safe_accounting_exception(None, exc),
+        )
     restored_events = _restore_budget_ledger(LEDGER_PATH, restore_daily=True)
     if sum(report_daily) > _daily_total_bytes():
         # Conservative compatibility for bytes recorded before the WAL was

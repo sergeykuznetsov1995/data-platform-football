@@ -18,8 +18,13 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit
 
+from scrapers.base.proxy_lease import (
+    build_authenticated_proxy_url,
+    validate_control_url,
+    validate_lease_proxy_url,
+)
 from scrapers.sofascore.workload_plan import SignedDagRunPlan, WorkloadAllocation
 
 
@@ -476,15 +481,10 @@ class _DiscoveryLeaseProvider:
         session: Optional[Any] = None,
         dag_id: str = "dag_discover_sofascore_registry",
     ) -> None:
-        base = str(control_url).rstrip("/")
-        parsed = urlsplit(base)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise ValueError("proxy lease control URL must be credential-free HTTP(S)")
+        base, _, _ = validate_control_url(
+            control_url,
+            error_message="proxy lease control URL must be credential-free HTTP(S)",
+        )
         if timeout_seconds <= 0:
             raise ValueError("proxy lease timeout must be positive")
         resolved_dag_id = str(dag_id).strip()
@@ -719,15 +719,10 @@ class SofascoreLeaseClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        base = str(control_url).rstrip("/")
-        parsed = urlsplit(base)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.netloc
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise ValueError("proxy lease control URL must be credential-free HTTP(S)")
+        base, _, _ = validate_control_url(
+            control_url,
+            error_message="proxy lease control URL must be credential-free HTTP(S)",
+        )
         if timeout_seconds <= 0:
             raise ValueError("proxy lease timeout must be positive")
         resolved_token = str(
@@ -1199,27 +1194,21 @@ class SofascoreLeaseClient:
     @staticmethod
     def authenticated_proxy_url(lease: SofascoreProxyLease) -> str:
         """Build the Basic-auth URL consumed by Camoufox/Playwright."""
-        parsed = urlsplit(lease.proxy_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise SofascoreLeaseProtocolError("invalid lease proxy URL")
-        host = parsed.hostname
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        port = f":{parsed.port}" if parsed.port is not None else ""
-        netloc = f"lease:{quote(lease.token, safe='')}@{host}{port}"
-        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+        return build_authenticated_proxy_url(
+            lease.proxy_url,
+            lease.token,
+            error_cls=SofascoreLeaseProtocolError,
+            error_message="invalid lease proxy URL",
+        )
 
     @staticmethod
     def playwright_proxy(lease: SofascoreProxyLease) -> dict[str, str]:
         """Return Camoufox/Playwright proxy fields without URL credentials."""
-        parsed = urlsplit(lease.proxy_url)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise SofascoreLeaseProtocolError("invalid lease proxy URL")
+        validate_lease_proxy_url(
+            lease.proxy_url,
+            error_cls=SofascoreLeaseProtocolError,
+            error_message="invalid lease proxy URL",
+        )
         return {
             "server": lease.proxy_url,
             "username": "lease",

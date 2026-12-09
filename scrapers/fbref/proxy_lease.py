@@ -14,6 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import urlsplit
 
+from scrapers.base.proxy_lease import (
+    new_control_session,
+    validate_control_url,
+    validate_lease_proxy_url,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -118,19 +124,10 @@ class FBrefProxyLeaseClient:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
-        base = str(control_base_url).rstrip("/")
-        parsed = urlsplit(base)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError(
-                "FBref proxy control URL must be credential-free absolute HTTP(S)"
-            )
+        base, control_scheme, control_hostname = validate_control_url(
+            control_base_url,
+            error_message="FBref proxy control URL must be credential-free absolute HTTP(S)",
+        )
         token = str(
             control_token
             if control_token is not None
@@ -145,8 +142,8 @@ class FBrefProxyLeaseClient:
         if timeout <= 0 or drain_timeout <= 0:
             raise ValueError("FBref lease timeouts must be positive")
         self.control_base_url = base
-        self._control_scheme = str(parsed.scheme).lower()
-        self._control_hostname = str(parsed.hostname).lower()
+        self._control_scheme = control_scheme
+        self._control_hostname = control_hostname
         self._control_token = token
         self._session = session
         self._owns_session = session is None
@@ -178,12 +175,9 @@ class FBrefProxyLeaseClient:
 
     def _client(self):
         if self._session is None:
-            import requests
-
-            self._session = requests.Session()
             # The control token belongs only on the Docker-internal meter.
             # Never let HTTP(S)_PROXY route it through an ambient proxy.
-            self._session.trust_env = False
+            self._session = new_control_session()
         return self._session
 
     def _request(
@@ -205,6 +199,7 @@ class FBrefProxyLeaseClient:
                 json=None if payload is None else dict(payload),
                 headers=headers,
                 timeout=self.timeout_seconds,
+                allow_redirects=False,
             )
         except Exception as exc:  # noqa: BLE001 - requests adapter boundary
             raise FBrefProxyLeaseError(
@@ -272,19 +267,18 @@ class FBrefProxyLeaseClient:
             raise FBrefProxyLeaseError(
                 "FBref proxy meter lease schema mismatch"
             ) from exc
+        scheme, _, _ = validate_lease_proxy_url(
+            lease.proxy_url,
+            require_clean_path=True,
+            error_cls=FBrefProxyLeaseError,
+            error_message="FBref proxy meter returned an unsafe lease",
+        )
         proxy = urlsplit(lease.proxy_url)
         if (
             not lease.lease_id
             or not lease.token
-            or proxy.scheme not in {"http", "https"}
-            or not proxy.hostname
-            or proxy.username is not None
-            or proxy.password is not None
-            or str(proxy.scheme).lower() != self._control_scheme
-            or str(proxy.hostname).lower() != self._control_hostname
-            or proxy.path not in {"", "/"}
-            or proxy.query
-            or proxy.fragment
+            or scheme != self._control_scheme
+            or str(proxy.hostname or "").lower() != self._control_hostname
             or lease.max_bytes <= 0
             or lease.max_bytes > requested
         ):

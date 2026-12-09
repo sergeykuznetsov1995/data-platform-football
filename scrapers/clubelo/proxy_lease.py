@@ -4,9 +4,13 @@ import os
 import re
 import time
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
-import requests
+from scrapers.base.proxy_lease import (
+    build_authenticated_proxy_url,
+    close_lease_with_polling,
+    new_control_session,
+)
 
 _UPSTREAM_FINGERPRINT_RE = re.compile(r"\A[0-9a-f]{16}\Z", re.ASCII)
 
@@ -20,8 +24,7 @@ class ClubEloLease:
         _sleep=time.sleep,
         _monotonic=time.monotonic,
     ):
-        self.session = requests.Session()
-        self.session.trust_env = False
+        self.session = new_control_session()
         self.url = os.environ.get(
             "CLUBELO_PROXY_CONTROL_URL", "http://clubelo_proxy_filter:8899"
         ).rstrip("/")
@@ -72,12 +75,16 @@ class ClubEloLease:
         self.lease_id, self.token = data.get("id"), data.get("token")
         if not all(isinstance(value, str) and value for value in (self.lease_id, self.token)):
             raise ValueError("ClubElo gateway returned an invalid lease")
-        proxy = urlsplit(data.get("proxy_url", ""))
-        if (proxy.scheme != "http" or not proxy.hostname or not proxy.port
-                or proxy.username or proxy.password or proxy.path not in ("", "/")
-                or proxy.query or proxy.fragment):
-            raise ValueError("ClubElo gateway returned an invalid proxy URL")
-        self.proxy_url = f"http://lease:{quote(self.token, safe='')}@{proxy.netloc}"
+        self.proxy_url = build_authenticated_proxy_url(
+            data.get("proxy_url", ""),
+            self.token,
+            allowed_schemes=("http",),
+            require_port=True,
+            require_clean_path=True,
+            preserve_path=False,
+            error_cls=ValueError,
+            error_message="ClubElo gateway returned an invalid proxy URL",
+        )
         fingerprint = data.get("upstream_fingerprint")
         if fingerprint is not None and (
                 not isinstance(fingerprint, str)
@@ -94,21 +101,16 @@ class ClubEloLease:
                 lease_id = self.lease_id
                 target_url = self.url + "/v1/leases/" + quote(lease_id, safe="")
                 headers = {"Authorization": "Bearer " + self.token}
-                deadline = self._monotonic() + self._close_timeout_seconds
-                while True:
-                    with self.session.delete(
-                        target_url,
-                        headers=headers,
-                        timeout=15,
-                        allow_redirects=False,
-                    ) as response:
-                        if response.status_code == 409:
-                            remaining = deadline - self._monotonic()
-                            if remaining > 0:
-                                self._sleep(min(self._close_poll_interval_seconds, remaining))
-                                continue
-                        response.raise_for_status()
-                        self.lease_id = None
-                        break
+                close_lease_with_polling(
+                    self.session,
+                    target_url,
+                    headers=headers,
+                    timeout_seconds=15,
+                    close_timeout_seconds=self._close_timeout_seconds,
+                    poll_interval_seconds=self._close_poll_interval_seconds,
+                    sleep=self._sleep,
+                    monotonic=self._monotonic,
+                )
+                self.lease_id = None
         finally:
             self.session.close()
