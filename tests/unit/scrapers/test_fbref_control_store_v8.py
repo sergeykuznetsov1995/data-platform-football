@@ -4352,3 +4352,33 @@ def test_list_unprocessed_fetches_defaults_to_sla_debt_only_for_history_slices()
             stateful_parser_version="disc-v2",
             include_version_lag="false",
         )
+
+
+def test_get_run_summary_disables_parallel_workers_locally_before_aggregates():
+    run_id = str(uuid.uuid4())
+    seen_sql = []
+
+    def handler(sql, params):
+        seen_sql.append(" ".join(sql.split()))
+        if "SELECT * FROM fbref_control.crawl_run" in sql:
+            return [{"run_id": run_id, "run_type": "current"}], 1
+        if ") AS missing" in sql:
+            return [{"count": 0}], 1
+        return [], 0
+
+    store, _ = make_store(handler)
+    summary = store.get_run_summary(run_id)
+    assert summary is not None
+    set_idx = seen_sql.index("SET LOCAL max_parallel_workers_per_gather = 0")
+    gender_idx = next(
+        idx for idx, s in enumerate(seen_sql) if "fbref_control.page_scope_summary" in s
+    )
+    assert set_idx < gender_idx
+
+    # Missing run returns None without running SET LOCAL or summary aggregates.
+    missing_sql = []
+    missing_store, _ = make_store(
+        lambda sql, params: (missing_sql.append(" ".join(sql.split())), ([], 0))[1]
+    )
+    assert missing_store.get_run_summary(run_id) is None
+    assert "SET LOCAL max_parallel_workers_per_gather = 0" not in missing_sql
