@@ -12,10 +12,12 @@ from scrapers.base.sql_validator import validate_catalog_qualified_name, validat
 from scrapers.base.trino_manager import SQL_BYTE_BUDGET, TrinoError
 
 from .bronze_schema import BRONZE_DATABASE, EVENTS_TABLE, LINEAGE_FIELDS, LINEUP_TABLE, TABLES
+from .deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
 
 
 _KEY_COLUMNS = ("competition_slug", "season_year", "event_id")
 _LINEAGE_COLUMNS = tuple(field.name for field in LINEAGE_FIELDS)
+_SCHEMAS = {**TABLES, PLAYS_TABLE: PLAYS_SCHEMA}
 logger = logging.getLogger(__name__)
 
 
@@ -157,7 +159,7 @@ def _stage_writes(manager, stage, columns, types, frame):
 
 
 def _replace_large(manager, table, qualified, types, frame, match_keys, stage_id):
-    columns = TABLES[table].names
+    columns = _SCHEMAS[table].names
     if stage_id:
         validate_identifier(stage_id, "staging id")
     token = f"{stage_id}_" if stage_id else ""
@@ -211,7 +213,7 @@ def _replace_large(manager, table, qualified, types, frame, match_keys, stage_id
 
 def replace_ready_frame(manager, table, frame, *, match_keys, delete_filter, staging_id):
     """Replace all selected matches, including those with no rows in this frame."""
-    schema = TABLES[table]
+    schema = _SCHEMAS[table]
     if list(frame.columns) != schema.names:
         raise ValueError(f"{table}: expected grouped frame in declared schema order")
     types = manager.arrow_schema_to_trino(schema)
@@ -222,7 +224,7 @@ def replace_ready_frame(manager, table, frame, *, match_keys, delete_filter, sta
         manager._execute_replacement(merge)
         return len(frame)
 
-    if table in (LINEUP_TABLE, EVENTS_TABLE):
+    if table in (LINEUP_TABLE, EVENTS_TABLE, PLAYS_TABLE):
         return _replace_large(manager, table, qualified, types, frame, match_keys, staging_id)
 
     return manager.insert_dataframe_atomic(

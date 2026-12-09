@@ -121,12 +121,16 @@ def _ts(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(tzinfo=None).isoformat(sep=" ")
 
 
-def render_live_debt_sql(targets: Iterable[str], now: datetime) -> str:
-    return LIVE_DEBT_SQL.format(
+def render_live_debt_where(targets: Iterable[str], now: datetime) -> str:
+    return _LIVE_DEBT_WHERE.format(
         targets=targets_literal(targets),
         since=_ts(now - DEBT_FROM),
         until=_ts(now - DEBT_TO),
     )
+
+
+def render_live_debt_sql(targets: Iterable[str], now: datetime) -> str:
+    return f"SELECT count(*) AS debt\nFROM iceberg.bronze.espn_match\nWHERE {render_live_debt_where(targets, now)}"
 
 
 def render_live_debt_rows_sql(
@@ -224,6 +228,7 @@ __all__ = [
     "render_history_line",
     "render_journal_sql",
     "render_live_debt_sql",
+    "render_live_debt_where",
     "render_live_debt_rows_sql",
     "render_queue_sql",
 ]

@@ -606,6 +606,7 @@ def test_run_deep_cleanup_does_not_mask_primary_exception_and_sorts_mixed_retrie
     fake_denom = SimpleNamespace(
         live_targets=lambda: ["eng.1"],
         targets=lambda: ["eng.1"],
+        row=lambda _s: SimpleNamespace(current_season_year=2026),
     )
     with pytest.raises(PrimaryDeepError, match="primary trino failure"):
         deep.run_deep(
@@ -631,19 +632,22 @@ def test_run_deep_cleanup_does_not_mask_primary_exception_and_sorts_mixed_retrie
         "[]",
     )
     monkeypatch.setattr(deep, "load_depths", lambda *_a: {("eng.1", 2026): full_depth})
-    monkeypatch.setattr(deep, "load_depth", lambda *_a: full_depth)
     monkeypatch.setattr(
         deep,
-        "load_retries",
+        "load_retries_for_editions",
         lambda *_a: {
-            100: None,
-            101: datetime(2099, 1, 1, 0, 0),  # naive
-            102: datetime(2099, 1, 2, 0, 0, tzinfo=timezone.utc),  # aware
+            ("eng.1", 2026): {
+                100: None,
+                101: datetime(2099, 1, 1, 0, 0),  # naive
+                102: datetime(2099, 1, 2, 0, 0, tzinfo=timezone.utc),  # aware
+            }
         },
     )
     saved_retries: list[int] = []
     monkeypatch.setattr(
-        deep, "save_retry", lambda _c, _s, _y, eid, _ra, *_r: saved_retries.append(int(eid))
+        deep,
+        "save_retries",
+        lambda _c, updates, *_r: saved_retries.extend(int(u[2]) for u in updates),
     )
     monkeypatch.setattr(
         deep,
@@ -653,10 +657,12 @@ def test_run_deep_cleanup_does_not_mask_primary_exception_and_sorts_mixed_retrie
     monkeypatch.setattr(deep, "flush_journal", lambda *_a: 0)
 
     def query_side_effect(sql: str, params=None):
-        if "SELECT event_id, home_team_id" in sql:
-            return [(101, 1, 2, "pending"), (102, 3, 4, "pending"), (100, 5, 6, "pending")]
-        if "SELECT event_id FROM" in sql:
-            return []
+        if "AS is_debt" in sql:
+            return [
+                (0, "eng.1", 2026, 101, 1, 2, "pending", "captured"),
+                (0, "eng.1", 2026, 102, 3, 4, "pending", "captured"),
+                (0, "eng.1", 2026, 100, 5, 6, "pending", "captured"),
+            ]
         return [(0,)]
 
     clean_client = SimpleNamespace(

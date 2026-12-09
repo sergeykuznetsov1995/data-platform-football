@@ -26,10 +26,10 @@ from .deep_parser import (PARSER_VERSION, collect_plays, deep_level, mask_xg, pa
                           parse_roster, play_values, player_statistics, statistics,
                           xg_support)
 from .deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
-from .deep_store import (PLAYER_RETRY_TABLE, Depth, client_state_dir, edition_lock,
-                         load_depth, load_depths, save_depth, load_retries, save_retry)
+from .deep_store import (PLAYER_RETRY_TABLE, RETRY_TABLE, Depth, client_state_dir, edition_lock,
+                         load_depths, load_retries_for_editions, save_depths, save_retries)
 from .history import history_stopped
-from .history_report import render_live_debt_sql
+from .history_report import render_live_debt_sql, render_live_debt_where
 from .journal import flush_journal, journal_rows
 from .parallel import interruptible_sleep, protected
 from .parser_common import EspnParseError, canonical_json
@@ -38,6 +38,8 @@ from .transport_contracts import (AllOriginsBlocked, DailyCapExceeded, EndpointT
 from .wave import _fetch, _raw_ref
 
 _PLAYER_ENDPOINTS = (EndpointType.ROSTER, EndpointType.PLAYER_STATISTICS)
+# Match TrinoBudget's 60 s per-table scan interval (#2130 / #1986).
+LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
 # not_applicable is requeued once a later Summary captures the lineup.
 PLAYERS_PENDING_SQL = (
     "SELECT t.event_id FROM iceberg.bronze.espn_team_stats t "
@@ -59,19 +61,30 @@ def _manifest(result):
             "fetched_at": raw.fetched_at.isoformat()}
 
 
-def _replace(trino, table, schema, rows, scope, stamp):
+def _replace(trino, table, schema, rows, scope, stamp, *, replace_frame=None, match_keys=None):
     pa.Table.from_pylist(rows, schema=schema)
-    frame = pd.DataFrame(rows, columns=schema.names)
-    written = trino.insert_dataframe_atomic(
-        "bronze", table, frame, delete_filter=scope,
-        staging_id=f"b{stamp.batch_id}", single_statement_replace=True,
-        target_column_types=trino.arrow_schema_to_trino(schema),
-    )
+    # Keep nullable integer columns (e.g. team_id/period in espn_plays) as Python ints
+    # rather than float64 when formatting grouped JSON/literal replacements.
+    frame_dtype = object if replace_frame is not None else None
+    frame = pd.DataFrame(rows, columns=schema.names, dtype=frame_dtype)
+    if replace_frame is not None and match_keys is not None:
+        written = replace_frame(
+            trino, table, frame,
+            match_keys=match_keys, delete_filter=scope,
+            staging_id=f"b{stamp.batch_id}",
+        )
+    else:
+        written = trino.insert_dataframe_atomic(
+            "bronze", table, frame, delete_filter=scope,
+            staging_id=f"b{stamp.batch_id}", single_statement_replace=True,
+            target_column_types=trino.arrow_schema_to_trino(schema),
+        )
     if written != len(rows):
         raise BronzeBatchError(f"{table}: inserted {written}, expected {len(rows)}")
 
 
-def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg, state_dir=None):
+def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg,
+                 state_dir=None, replace_frame=None):
     """Children before marker; Summary rows are read again under the same lock.
 
     A complete existing first stage is never replaced by a partial one. A
@@ -80,6 +93,7 @@ def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg,
     if len(plays) < 1000 or len(teams) != 2 or len({play["id"] for play, _ in plays}) != len(plays):
         raise EspnParseError("deep publication is incomplete")
     scope = delete_filter(slug, year, [event_id])
+    match_keys = [(slug, int(year), int(event_id))]
     with edition_lock(slug, year, state_dir):
         matches = stored_rows(trino, MATCH_TABLE, scope)
         if len(matches) != 1:
@@ -132,9 +146,12 @@ def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg,
         pa.Table.from_pylist(rows, schema=PLAYS_SCHEMA)
         pa.Table.from_pylist(team_rows, schema=TABLES[TEAM_STATS_TABLE])
         pa.Table.from_pylist([match], schema=TABLES[MATCH_TABLE])
-        _replace(trino, PLAYS_TABLE, PLAYS_SCHEMA, rows, scope, stamp)
-        _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp)
-        _replace(trino, MATCH_TABLE, TABLES[MATCH_TABLE], [match], scope, stamp)
+        _replace(trino, PLAYS_TABLE, PLAYS_SCHEMA, rows, scope, stamp,
+                 replace_frame=replace_frame, match_keys=match_keys)
+        _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp,
+                 replace_frame=replace_frame, match_keys=match_keys)
+        _replace(trino, MATCH_TABLE, TABLES[MATCH_TABLE], [match], scope, stamp,
+                 replace_frame=replace_frame, match_keys=match_keys)
         return True
 
 
@@ -147,13 +164,16 @@ def _check_roster(rosters, lineup):
 
 
 def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, has_xg,
-                    state_dir=None):
+                    state_dir=None, replace_frame=None, skip_if_captured=False):
     """Lineup statistics before the team marker, under the edition lock.
 
     ``rosters=None`` marks a match without a captured lineup as not applicable.
+    When ``skip_if_captured=True``, a lineup captured concurrently after the
+    plan snapshot returns ``False`` instead of failing and deferring a full day.
     Lineup rows outside the roster are kept as they are; a repeat is a no-op.
     """
     scope = delete_filter(slug, year, [event_id])
+    match_keys = [(slug, int(year), int(event_id))]
     with edition_lock(slug, year, state_dir):
         matches = stored_rows(trino, MATCH_TABLE, scope)
         if len(matches) != 1 or matches[0]["deep_state"] != "completed":
@@ -172,6 +192,8 @@ def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, 
         lineup = []
         if rosters is None:
             if match["lineup_state"] == "captured":
+                if skip_if_captured:
+                    return False
                 raise EspnParseError("captured lineup needs player statistics")
             states = dict.fromkeys(expected, {"players_state": "not_applicable"})
         else:
@@ -203,13 +225,111 @@ def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, 
             row["_batch_id"], row["_ingested_at"] = stamp.batch_id, stamp.ingested_at
         pa.Table.from_pylist(team_rows, schema=TABLES[TEAM_STATS_TABLE])
         if lineup:
-            _replace(trino, LINEUP_TABLE, TABLES[LINEUP_TABLE], lineup, scope, stamp)
-        _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp)
+            _replace(trino, LINEUP_TABLE, TABLES[LINEUP_TABLE], lineup, scope, stamp,
+                     replace_frame=replace_frame, match_keys=match_keys)
+        _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp,
+                 replace_frame=replace_frame, match_keys=match_keys)
         return True
 
 
+def _build_deep_plan_query(live_targets, now, probe_editions, full_editions):
+    """Build one single-scan espn_match query for live debt and deep candidates."""
+    needed = sorted({(slug, int(year)) for slug, year in (*probe_editions, *full_editions)})
+    full_sorted = sorted({(slug, int(year)) for slug, year in full_editions})
+    debt_where = render_live_debt_where(live_targets, now)
+    if not needed:
+        return render_live_debt_sql(live_targets, now), None, False
+    needed_pred = (
+        "(competition_slug, season_year) IN (VALUES "
+        + ", ".join("(?, ?)" for _ in needed)
+        + ")"
+    )
+    if full_sorted:
+        full_pred = (
+            "(competition_slug, season_year) IN (VALUES "
+            + ", ".join("(?, ?)" for _ in full_sorted)
+            + ")"
+        )
+    else:
+        full_pred = "false"
+    sql = (
+        "SELECT COALESCE(p.is_debt, 0) AS is_debt, "
+        "p.competition_slug, p.season_year, p.event_id, "
+        "p.home_team_id, p.away_team_id, p.deep_state, p.lineup_state "
+        "FROM (VALUES (1)) AS _sentinel(flag) "
+        "LEFT JOIN ("
+        "SELECT is_debt, competition_slug, season_year, event_id, "
+        "home_team_id, away_team_id, deep_state, lineup_state "
+        "FROM ("
+        f"SELECT CASE WHEN ({debt_where}) THEN 1 ELSE 0 END AS is_debt, "
+        "competition_slug, season_year, event_id, "
+        "home_team_id, away_team_id, deep_state, lineup_state, "
+        f"CASE WHEN ({debt_where}) THEN 1 WHEN {full_pred} THEN 1 "
+        "ELSE row_number() OVER (PARTITION BY competition_slug, season_year ORDER BY event_id) "
+        "END AS rn "
+        "FROM iceberg.bronze.espn_match "
+        "WHERE duplicate_of IS NULL AND ("
+        f"({debt_where}) OR (played_final = true AND first_published_at IS NOT NULL AND {needed_pred})"
+        ")) AS filtered WHERE rn = 1"
+        ") AS p ON true "
+        "ORDER BY is_debt DESC, competition_slug, season_year, event_id"
+    )
+    params = tuple(value for edition in (*full_sorted, *needed) for value in edition)
+    return sql, params, True
+
+
+def _load_team_stats_summary(trino, editions):
+    """Single-scan espn_team_stats summary for xG upgrades and pending players."""
+    keys = sorted({(slug, int(year)) for slug, year in editions})
+    summary = {key: {} for key in keys}
+    if not keys:
+        return summary
+    values = ", ".join("(?, ?)" for _ in keys)
+    rows = trino.execute_query(
+        "SELECT competition_slug, season_year, event_id, "
+        "count(*) AS team_rows, "
+        "count_if(deep_stats_json IS NOT NULL "
+        "AND json_extract_scalar(deep_stats_json, '$.has_xg') = 'true') AS xg_true_rows, "
+        "count_if(json_extract_scalar(deep_stats_json, '$.players_state') = 'pending') AS players_pending_rows, "
+        "count_if(json_extract_scalar(deep_stats_json, '$.players_state') = 'not_applicable') AS players_na_rows "
+        "FROM iceberg.bronze.espn_team_stats "
+        f"WHERE (competition_slug, season_year) IN (VALUES {values}) "
+        "GROUP BY competition_slug, season_year, event_id",
+        tuple(value for edition in keys for value in edition),
+    )
+    for slug, year, event_id, team_rows, xg_true, players_pending, players_na in rows:
+        summary.setdefault((slug, int(year)), {})[int(event_id)] = (
+            int(team_rows), int(xg_true), int(players_pending), int(players_na),
+        )
+    return summary
+
+
+def _normalize_retry_map(raw_retries):
+    return {
+        int(k): (
+            v.astimezone(timezone.utc) if v is not None and v.tzinfo is not None
+            else v.replace(tzinfo=timezone.utc) if v is not None else None
+        )
+        for k, v in raw_retries.items()
+    }
+
+
+def _needs_probe(depth, now):
+    if depth is None or depth.checked_at is None:
+        return True
+    if depth.error is not None:
+        checked = depth.checked_at.replace(tzinfo=timezone.utc) if depth.checked_at.tzinfo is None else depth.checked_at
+        return now >= checked + timedelta(days=1)
+    return False
+
+
+def _is_full(depth):
+    return depth is not None and depth.error is None and depth.deep_level == "full"
+
+
 def run_deep(*, client, trino, conn, denominator, run_id, deadline,
-             stop_file: Path | None, now_fn=lambda: datetime.now(timezone.utc)):
+             stop_file: Path | None, now_fn=lambda: datetime.now(timezone.utc),
+             replace_frame=None, debt_refresh_interval: timedelta = LIVE_DEBT_REFRESH_INTERVAL):
     """Serial runner on the shared background pool; no extra workers."""
     if deadline.tzinfo is None:
         raise ValueError("deep deadline must be timezone-aware")
@@ -227,29 +347,47 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
     targets = sorted(denominator.live_targets())
     probe_deadline = started_at + (deadline - started_at) * 0.2
     probing = False
+    last_debt_check: datetime | None = None
+    pending_depths: dict[tuple[str, int], Depth] = {}
+    pending_retries: dict[tuple[str, int, int], datetime | None] = {}
+    pending_player_retries: dict[tuple[str, int, int], datetime | None] = {}
 
     class ProbeBudgetExhausted(LaneClosed):
         pass
 
-    def check():
+    def check_local():
         if history_stopped(stop_file):
             raise LaneClosed("stop file")
         if now_fn() >= deadline:
             raise LaneClosed("deadline")
         if protected(client.gate.snapshot(), now_fn().timestamp()):
             raise LaneClosed("gate protection")
-        debt = trino.execute_query(render_live_debt_sql(targets, now_fn()))
-        # Unknown evidence is a closed gate, including missing aggregates.
-        if len(debt) != 1 or debt[0][0] is None or int(debt[0][0]) != 0:
-            raise LaneClosed("live debt or unknown live state")
         if probing and now_fn() >= probe_deadline:
             raise ProbeBudgetExhausted("probe budget")
+
+    def check(*, force_debt: bool = False):
+        nonlocal last_debt_check
+        check_local()
+        now = now_fn()
+        if force_debt or last_debt_check is None or (now - last_debt_check) >= debt_refresh_interval:
+            debt = trino.execute_query(render_live_debt_sql(targets, now))
+            # Unknown evidence is a closed gate, including missing aggregates.
+            if len(debt) != 1 or debt[0][0] is None or int(debt[0][0]) != 0:
+                raise LaneClosed("live debt or unknown live state")
+            last_debt_check = now_fn()
+            if probing and last_debt_check >= probe_deadline:
+                raise ProbeBudgetExhausted("probe budget")
 
     previous_check, previous_sleep = client.before_attempt, client.sleep_fn
     previous_admission, previous_gate_sleep = client.gate.admission_check, client.gate.sleep_fn
     client.before_attempt = check
     client.gate.admission_check = check
     client.sleep_fn = client.gate.sleep_fn = lambda seconds: interruptible_sleep(seconds, check)
+
+    def queue_depth(depth):
+        key = (depth.competition_slug, int(depth.source_season_year))
+        registry[key] = depth
+        pending_depths[key] = depth
 
     def fetch(request, refresh=True):
         check()
@@ -281,23 +419,20 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
             manifest.append({"team_id": int(team_id), **_manifest(result)})
         return teams
 
-    def players_for(slug, year, event_id, depth):
+    def players_for(slug, year, event_id, depth, match_info):
+        home_team_id, away_team_id, lineup_state = match_info
         scope = delete_filter(slug, year, [event_id])
-        matches = stored_rows(trino, MATCH_TABLE, scope)
-        if len(matches) != 1:
-            raise EspnParseError("player stage needs one stored match")
-        match = matches[0]
         state_dir = client_state_dir(client)
-        if match["lineup_state"] != "captured":
+        if lineup_state != "captured":
             check()
             report["players_not_applicable"] += int(publish_players(
                 trino=trino, slug=slug, year=year, event_id=event_id, rosters=None,
-                players={}, manifest=[], has_xg=depth.has_xg, state_dir=state_dir))
+                players={}, manifest=[], has_xg=depth.has_xg, state_dir=state_dir,
+                replace_frame=replace_frame, skip_if_captured=True))
             return depth
         lineup = stored_rows(trino, LINEUP_TABLE, scope)
         manifest, rosters, players = [], {}, {}
-        for side in ("home", "away"):
-            team_id = int(match[f"{side}_team_id"])
+        for team_id in (int(home_team_id), int(away_team_id)):
             result, rosters[team_id] = fetch_player(urls.roster(slug, event_id, team_id), parse_roster)
             manifest.append({"team_id": team_id, **_manifest(result)})
         # Identity first: a foreign roster spends no player requests.
@@ -317,22 +452,57 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                 *({"event_id": event_id, **entry} for entry in manifest),
                 *({"event_id": event_id, **entry} for _, entry in players.values()),
             ]))
-            client.flush()
-            save_depth(conn, depth)
+            queue_depth(depth)
         client.flush()  # raw-before-Bronze for every roster and player body
         check()
         report["players_completed"] += int(publish_players(
             trino=trino, slug=slug, year=year, event_id=event_id, rosters=rosters,
-            players=players, manifest=manifest, has_xg=has_xg, state_dir=state_dir))
+            players=players, manifest=manifest, has_xg=has_xg, state_dir=state_dir,
+            replace_frame=replace_frame))
         return depth
 
+    registry = {}
     try:
-        check()
-        # Never-probed editions precede retries; an unavailable early league
-        # must not consume every run's probe budget before its neighbours.
-        years = {slug: denominator.row(slug).current_season_year
-                 for slug in sorted(denominator.targets())}
+        check_local()
+        all_targets = sorted(denominator.targets())
+        years = {slug: denominator.row(slug).current_season_year for slug in all_targets}
+        # Single scan of espn_depth_v1 for all targets; never re-read per slug.
         registry = load_depths(trino, years.items())
+
+        now = now_fn()
+        probe_editions = []
+        full_editions = []
+        for slug in all_targets:
+            year = years[slug]
+            if year is None:
+                continue
+            depth = registry.get((slug, year))
+            if _needs_probe(depth, now):
+                probe_editions.append((slug, year))
+            if _is_full(depth):
+                full_editions.append((slug, year))
+
+        # Single scan of espn_match checks live_debt AND fetches probe/full candidates.
+        plan_sql, plan_params, combined = _build_deep_plan_query(
+            targets, now, probe_editions, full_editions,
+        )
+        plan_rows = trino.execute_query(plan_sql) if plan_params is None else trino.execute_query(plan_sql, plan_params)
+        candidates_by_edition: dict[tuple[str, int], list[tuple]] = {}
+        if not combined:
+            if len(plan_rows) != 1 or plan_rows[0][0] is None or int(plan_rows[0][0]) != 0:
+                raise LaneClosed("live debt or unknown live state")
+        else:
+            if not plan_rows:
+                raise LaneClosed("live debt or unknown live state")
+            for row in plan_rows:
+                if row[0] is None or int(row[0]) != 0:
+                    raise LaneClosed("live debt or unknown live state")
+                if row[1] is not None and row[3] is not None:
+                    key = (row[1], int(row[2]))
+                    candidates_by_edition.setdefault(key, []).append(
+                        (int(row[3]), row[4], row[5], row[6], row[7])
+                    )
+        last_debt_check = now_fn()
 
         def probe_order(slug):
             depth = registry.get((slug, years[slug]))
@@ -341,167 +511,198 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                 checked = checked.replace(tzinfo=timezone.utc)
             return (checked is not None, checked.timestamp() if checked else 0, slug)
 
-        # Reserve most of the run for already classified full editions.
-        for map_only in (True, False):
-            probing = map_only
-            slugs = sorted(denominator.targets(), key=probe_order) if map_only else sorted(denominator.targets())
-            for slug in slugs:
-                if map_only and now_fn() >= probe_deadline:
-                    break
-                try:
+        # Pass 1: reserve at most 20% of the run for cheap depth probes.
+        probing = True
+        for slug in sorted(all_targets, key=probe_order):
+            if now_fn() >= probe_deadline:
+                break
+            year = years[slug]
+            if year is None:
+                report["waiting"] += 1
+                continue
+            depth = registry.get((slug, year))
+            if not _needs_probe(depth, now_fn()):
+                continue
+            candidates = candidates_by_edition.get((slug, year), [])
+            if not candidates:
+                if depth is None:
+                    queue_depth(Depth(slug, year, error="waiting for a published played match"))
+                report["waiting"] += 1
+                continue
+            try:
+                check()
+            except ProbeBudgetExhausted:
+                break
+            sample_manifest = []
+            try:
+                event_id = candidates[0][0]
+                result = fetch(urls.plays(slug, int(event_id), limit=1))
+                sample_manifest = [{"probe": True, "event_id": int(event_id), **_manifest(result)}]
+                page = parse_page(result.json_data)
+                if page.pages and page.index != 1:
+                    raise EspnParseError("depth probe did not return page 1")
+                level = deep_level(page.count)
+                depth = Depth(slug, year, page.count, level, None, int(event_id),
+                              now_fn(), canonical_json(sample_manifest))
+                queue_depth(depth)
+                report["mapped"] += 1
+            except ProbeBudgetExhausted:
+                break
+            except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
+                raise
+            except (EspnParseError, EspnTransportError) as exc:
+                report["failed"] += 1
+                errors.append(f"{slug}:{year}: {type(exc).__name__}: {exc}")
+                if depth is None or depth.deep_level is None:
+                    queue_depth(Depth(slug, year, sample_event_id=int(candidates[0][0]),
+                                      checked_at=now_fn(), manifest_json=canonical_json(sample_manifest),
+                                      error=str(exc)))
+
+        # Pass 2: collect plays/team_stats and players for classified full editions.
+        probing = False
+        full_slugs = [
+            (slug, years[slug]) for slug in all_targets
+            if years[slug] is not None and _is_full(registry.get((slug, years[slug])))
+        ]
+        editions_with_completed = [
+            key for key in full_slugs
+            if any(row[3] == "completed" for row in candidates_by_edition.get(key, ()))
+        ]
+        team_stats_summary = (
+            _load_team_stats_summary(trino, editions_with_completed)
+            if editions_with_completed else {}
+        )
+
+        # Determine which full editions actually have Stage 1 work before reading retries.
+        stage1_work: dict[tuple[str, int], list[tuple]] = {}
+        done_by_edition: dict[tuple[str, int], set[int]] = {}
+        match_info_by_edition: dict[tuple[str, int], dict[int, tuple]] = {}
+        for slug, year in full_slugs:
+            key = (slug, year)
+            candidates = candidates_by_edition.get(key, [])
+            if not candidates:
+                continue
+            depth = registry[key]
+            match_info_by_edition[key] = {
+                row[0]: (row[1], row[2], row[4]) for row in candidates
+            }
+            completed = [row[0] for row in candidates if row[3] == "completed"]
+            upgrade = set()
+            if depth.has_xg is True and completed:
+                edition_summary = team_stats_summary.get(key, {})
+                upgrade = {
+                    event_id for event_id in completed
+                    if edition_summary.get(event_id, (0, 0, 0, 0))[:2] != (2, 2)
+                }
+            work = [row for row in candidates if row[3] != "completed" or row[0] in upgrade]
+            if work:
+                stage1_work[key] = work
+            done_by_edition[key] = set(completed)
+
+        all_stage1_retries = (
+            load_retries_for_editions(trino, stage1_work.keys(), RETRY_TABLE)
+            if stage1_work else {}
+        )
+        all_player_retries = None
+
+        min_utc = datetime.min.replace(tzinfo=timezone.utc)
+        for slug, year in full_slugs:
+            key = (slug, year)
+            if key not in match_info_by_edition:
+                continue
+            check()
+            depth = registry[key]
+            done = done_by_edition[key]
+            work = stage1_work.get(key, [])
+            if work:
+                retries = _normalize_retry_map(all_stage1_retries.get(key, {}))
+                work.sort(key=lambda row: (row[0] in retries, retries.get(row[0]) or min_utc, row[0]))
+                for event_id, home, away, _, _ in work:
+                    retry_after = retries.get(event_id)
+                    if retry_after is not None and now_fn() < retry_after:
+                        continue
                     check()
-                except ProbeBudgetExhausted:
-                    break
-                year = denominator.row(slug).current_season_year
-                if year is None:
-                    report["waiting"] += int(map_only)
-                    continue
-                candidates = trino.execute_query(
-                    "SELECT event_id, home_team_id, away_team_id, deep_state FROM iceberg.bronze.espn_match "
-                    "WHERE competition_slug = ? AND season_year = ? AND played_final = true "
-                    "AND first_published_at IS NOT NULL AND duplicate_of IS NULL ORDER BY event_id",
-                    (slug, year),
-                )
-                depth = load_depth(trino, slug, year)
-                if map_only and depth is not None and depth.error and depth.checked_at is not None:
-                    checked = depth.checked_at.replace(tzinfo=timezone.utc) if depth.checked_at.tzinfo is None else depth.checked_at
-                    if now_fn() < checked + timedelta(days=1):
-                        continue
-                if not candidates:
-                    if not map_only:
-                        continue
-                    if depth is None:
-                        save_depth(conn, Depth(slug, year, error="waiting for a published played match"))
-                    report["waiting"] += 1
-                    continue
-                sample_manifest = []
-                if not map_only and (depth is None or depth.error is not None or depth.deep_level != "full"):
-                    continue
-                try:
-                    if depth is None or depth.checked_at is None or depth.error is not None:
-                        event_id, home, away, _ = candidates[0]
-                        result = fetch(urls.plays(slug, int(event_id), limit=1))
-                        sample_manifest = [{"probe": True, "event_id": int(event_id), **_manifest(result)}]
-                        page = parse_page(result.json_data)
-                        if page.pages and page.index != 1:
-                            raise EspnParseError("depth probe did not return page 1")
-                        level = deep_level(page.count)
-                        client.flush()
-                        depth = Depth(slug, year, page.count, level, None, int(event_id),
-                                      now_fn(), canonical_json(sample_manifest))
-                        save_depth(conn, depth)
-                        report["mapped"] += 1
-                    if map_only or depth.deep_level != "full":
-                        continue
-                    # Completed matches leave the queue before any per-match work;
-                    # only those still missing confirmed xG are read again, in one batch.
-                    completed = [int(row[0]) for row in candidates if row[3] == "completed"]
-                    upgrade = set()
-                    if depth.has_xg is True and completed:
-                        confirmed = {}
-                        for row in stored_rows(trino, TEAM_STATS_TABLE, delete_filter(slug, year, completed)):
-                            confirmed.setdefault(row["event_id"], []).append(
-                                row["deep_stats_json"] is not None and
-                                json.loads(row["deep_stats_json"]).get("has_xg") is True)
-                        upgrade = {event_id for event_id in completed
-                                   if confirmed.get(event_id, []) != [True, True]}
-                    candidates = [row for row in candidates
-                                  if row[3] != "completed" or int(row[0]) in upgrade]
-                    done = set(completed)
-                    retries = {
-                        k: (v.astimezone(timezone.utc) if v is not None and v.tzinfo is not None else v.replace(tzinfo=timezone.utc) if v is not None else None)
-                        for k, v in load_retries(trino, slug, year).items()
-                    }
-                    min_utc = datetime.min.replace(tzinfo=timezone.utc)
-                    # Unattempted matches precede due retries, even after a restart.
-                    candidates.sort(key=lambda row: (row[0] in retries,
-                                                     retries.get(row[0]) or min_utc, row[0]))
-                    for event_id, home, away, _ in candidates:
-                        retry_after = retries.get(event_id)
-                        if retry_after is not None and now_fn() < retry_after:
-                            continue
-                        check()
-                        try:
-                            # Persist before I/O so deadline/stop interruptions also
-                            # advance the next run instead of replaying its prefix.
-                            save_retry(conn, slug, year, event_id, now_fn() + timedelta(days=1))
-                            manifest, play_rows = [], []
+                    try:
+                        manifest, play_rows = [], []
 
-                            def page_fetch(index):
-                                result = fetch(urls.plays(slug, int(event_id), index))
-                                manifest.append({"page": index, **_manifest(result)})
-                                parsed = parse_page(result.json_data)
-                                play_rows.extend((play, _raw_ref(result)) for play in parsed.items)
-                                return result.json_data
+                        def page_fetch(index):
+                            result = fetch(urls.plays(slug, int(event_id), index))
+                            manifest.append({"page": index, **_manifest(result)})
+                            parsed = parse_page(result.json_data)
+                            play_rows.extend((play, _raw_ref(result)) for play in parsed.items)
+                            return result.json_data
 
-                            items = collect_plays(page_fetch)
-                            if len(items) < 1000:
-                                raise EspnParseError("full edition returned incomplete match depth")
-                            teams = teams_for(slug, event_id, home, away, manifest)
-                            support = xg_support([*items, *(body for body, _ in teams.values())])
-                            has_xg = True if depth.has_xg is True or support is True else support
-                            if has_xg != depth.has_xg:
-                                depth = replace(depth, has_xg=has_xg,
-                                                manifest_json=canonical_json([
+                        items = collect_plays(page_fetch)
+                        if len(items) < 1000:
+                            raise EspnParseError("full edition returned incomplete match depth")
+                        teams = teams_for(slug, event_id, home, away, manifest)
+                        support = xg_support([*items, *(body for body, _ in teams.values())])
+                        has_xg = True if depth.has_xg is True or support is True else support
+                        if has_xg != depth.has_xg:
+                            depth = replace(depth, has_xg=has_xg,
+                                            manifest_json=canonical_json([
                                                 *json.loads(depth.manifest_json or "[]"),
                                                 *({"event_id": int(event_id), **entry} for entry in manifest),
                                             ]))
-                                client.flush()
-                                save_depth(conn, depth)
-                            client.flush()  # raw-before-Bronze, including every page
-                            check()
-                            report["completed"] += int(publish_deep(
-                                trino=trino, slug=slug, year=year, event_id=int(event_id),
-                                plays=play_rows, teams=teams, manifest=manifest, has_xg=has_xg,
-                                state_dir=client_state_dir(client),
-                            ))
-                            save_retry(conn, slug, year, event_id, None)
-                            done.add(int(event_id))
-                        except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
-                            raise
-                        except (EspnParseError, EspnTransportError) as exc:
-                            report["failed"] += 1
-                            errors.append(f"{slug}:{year}:{event_id}: {type(exc).__name__}: {exc}")
-                    # Players only after every first-stage match of this edition.
-                    pending = [int(row[0]) for row in trino.execute_query(PLAYERS_PENDING_SQL, (slug, year))
-                               if int(row[0]) in done]
-                    retries = {
-                        k: (v.astimezone(timezone.utc) if v is not None and v.tzinfo is not None else v.replace(tzinfo=timezone.utc) if v is not None else None)
-                        for k, v in load_retries(trino, slug, year, PLAYER_RETRY_TABLE).items()
-                    }
-                    min_utc = datetime.min.replace(tzinfo=timezone.utc)
-                    pending.sort(key=lambda event_id: (event_id in retries,
-                                                       retries.get(event_id) or min_utc, event_id))
-                    for event_id in pending:
-                        retry_after = retries.get(event_id)
-                        if retry_after is not None and now_fn() < retry_after:
-                            continue
+                            queue_depth(depth)
+                        client.flush()  # raw-before-Bronze, including every page
                         check()
-                        # No deferral on interruption: the next run resumes from raw.
-                        try:
-                            depth = players_for(slug, year, event_id, depth)
-                            if event_id in retries:
-                                save_retry(conn, slug, year, event_id, None, PLAYER_RETRY_TABLE)
-                        except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
-                            raise
-                        except (EspnParseError, EspnTransportError) as exc:
-                            save_retry(conn, slug, year, event_id, now_fn() + timedelta(days=1),
-                                       PLAYER_RETRY_TABLE)
-                            report["players_failed"] += 1
-                            errors.append(f"{slug}:{year}:{event_id}: players: {type(exc).__name__}: {exc}")
-                except ProbeBudgetExhausted:
-                    break
+                        published = publish_deep(
+                            trino=trino, slug=slug, year=year, event_id=int(event_id),
+                            plays=play_rows, teams=teams, manifest=manifest, has_xg=has_xg,
+                            state_dir=client_state_dir(client), replace_frame=replace_frame,
+                        )
+                        report["completed"] += int(published)
+                        if event_id in retries:
+                            pending_retries[(slug, year, int(event_id))] = None
+                        done.add(int(event_id))
+                        if published:
+                            team_stats_summary.setdefault(key, {})[int(event_id)] = (
+                                2, 2 if has_xg is True else 0, 2, 0,
+                            )
+                    except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
+                        pending_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
+                        raise
+                    except (EspnParseError, EspnTransportError) as exc:
+                        pending_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
+                        report["failed"] += 1
+                        errors.append(f"{slug}:{year}:{event_id}: {type(exc).__name__}: {exc}")
+
+            # Players only after every first-stage match of this edition.
+            edition_summary = team_stats_summary.get(key, {})
+            match_info = match_info_by_edition[key]
+            pending_players = [
+                event_id for event_id in sorted(done)
+                if (stats_row := edition_summary.get(event_id)) is not None
+                and (
+                    stats_row[2] == 2
+                    or (stats_row[3] == 2 and match_info[event_id][2] == "captured")
+                )
+            ]
+            if not pending_players:
+                continue
+            if all_player_retries is None:
+                all_player_retries = load_retries_for_editions(trino, full_slugs, PLAYER_RETRY_TABLE)
+            player_retries = _normalize_retry_map(all_player_retries.get(key, {}))
+            pending_players.sort(key=lambda event_id: (
+                event_id in player_retries, player_retries.get(event_id) or min_utc, event_id,
+            ))
+            for event_id in pending_players:
+                retry_after = player_retries.get(event_id)
+                if retry_after is not None and now_fn() < retry_after:
+                    continue
+                check()
+                # No deferral on interruption: the next run resumes from raw.
+                try:
+                    depth = players_for(slug, year, event_id, depth, match_info[event_id])
+                    if event_id in player_retries:
+                        pending_player_retries[(slug, year, int(event_id))] = None
                 except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
                     raise
                 except (EspnParseError, EspnTransportError) as exc:
-                    report["failed"] += 1
-                    errors.append(f"{slug}:{year}: {type(exc).__name__}: {exc}")
-                    # An uncertain probe cannot leave a previously eligible map.
-                    if depth is None or depth.deep_level is None:
-                        client.flush()
-                        save_depth(conn, Depth(slug, year, sample_event_id=int(candidates[0][0]),
-                                               checked_at=now_fn(), manifest_json=canonical_json(sample_manifest),
-                                               error=str(exc)))
+                    pending_player_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
+                    report["players_failed"] += 1
+                    errors.append(f"{slug}:{year}:{event_id}: players: {type(exc).__name__}: {exc}")
     except (LaneClosed, AllOriginsBlocked, DailyCapExceeded) as exc:
         report["reason"] = str(exc)
     finally:
@@ -510,13 +711,47 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
         client.before_attempt, client.sleep_fn = previous_check, previous_sleep
         client.gate.admission_check, client.gate.sleep_fn = previous_admission, previous_gate_sleep
         flush_exc: Exception | None = None
+        raw_flushed = False
         try:
             client.flush()
+            raw_flushed = True
         except Exception as exc:
             if active_exc:
                 logger.warning("ESPN deep raw flush failed during unwind: %s", exc, exc_info=True)
             else:
                 flush_exc = exc
+        if raw_flushed and pending_depths:
+            try:
+                save_depths(conn, pending_depths.values())
+            except Exception as exc:
+                if active_exc or flush_exc is not None:
+                    logger.warning("ESPN deep depth flush failed: %s", exc, exc_info=True)
+                else:
+                    flush_exc = exc
+        if pending_retries:
+            try:
+                save_retries(
+                    conn,
+                    [(s, y, eid, ra) for (s, y, eid), ra in pending_retries.items()],
+                    RETRY_TABLE,
+                )
+            except Exception as exc:
+                if active_exc or flush_exc is not None:
+                    logger.warning("ESPN deep retry flush failed: %s", exc, exc_info=True)
+                else:
+                    flush_exc = exc
+        if pending_player_retries:
+            try:
+                save_retries(
+                    conn,
+                    [(s, y, eid, ra) for (s, y, eid), ra in pending_player_retries.items()],
+                    PLAYER_RETRY_TABLE,
+                )
+            except Exception as exc:
+                if active_exc or flush_exc is not None:
+                    logger.warning("ESPN deep player retry flush failed: %s", exc, exc_info=True)
+                else:
+                    flush_exc = exc
         entries = client.ledger[offset:]
         if hasattr(client, "flush_attempts"):
             # A busy lock means a long background MERGE: never spend the deep
