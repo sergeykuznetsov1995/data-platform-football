@@ -830,21 +830,55 @@ def test_match_child_season_sql_uses_schedule_spine_without_hiding_mismatch(
     )
 
     assert f"FROM iceberg.bronze.{table_name} c" in query.sql
-    assert "LEFT JOIN iceberg.bronze.sofascore_schedule s" in query.sql
     assert (
-        "CAST(s.game_id AS varchar) = CAST(c.match_id AS varchar)"
+        "LEFT JOIN (SELECT DISTINCT CAST(game_id AS varchar) AS game_id "
+        "FROM iceberg.bronze.sofascore_schedule "
+        "WHERE league = 'ENG-Premier League' AND season = '2526') s "
+        "ON s.game_id = CAST(c.match_id AS varchar)"
     ) in query.sql
-    assert "c.league = 'ENG-Premier League' AND c.season = '2526'" in query.sql
+    assert "WHERE c.league = 'ENG-Premier League' AND c.season = '2526'" in query.sql
     assert "s.game_id IS NULL" in query.sql
-    assert "CAST(s.season AS varchar) IS DISTINCT FROM CAST(c.season AS varchar)" in query.sql
-    assert "s.league IS DISTINCT FROM c.league" in query.sql
-    # Joining on the partition fields would hide the very mismatch this query
-    # exists to detect.
-    join_clause = query.sql.split(" WHERE ", 1)[0]
-    assert "s.league = c.league" not in join_clause
-    assert "s.season = c.season" not in join_clause
+    assert "s.league = c.league" not in query.sql
+    assert "s.season = c.season" not in query.sql
     assert "c.source_season_id" not in query.sql
     assert "c.season_id" not in query.sql
+
+
+def test_match_child_season_sql_pruned_schedule_detects_all_mismatches():
+    import sqlite3
+
+    query = next(
+        q
+        for q in build_partition_dq_queries("L1", "2526", 1, 100)
+        if q.name == "match_stats_season_mismatches"
+    )
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE sched (game_id INT, league TEXT, season TEXT)")
+    con.execute("CREATE TABLE child (match_id TEXT, league TEXT, season TEXT)")
+    con.executemany(
+        "INSERT INTO sched VALUES (?, ?, ?)",
+        [
+            (10, "L1", "2526"),  # valid
+            (20, "L1", "2425"),  # wrong season
+            (30, "L2", "2526"),  # wrong league
+            (10, "L1", "2526"),  # duplicate schedule row
+        ],
+    )
+    con.executemany(
+        "INSERT INTO child VALUES (?, ?, ?)",
+        [
+            ("10", "L1", "2526"),  # valid -> 0
+            ("20", "L1", "2526"),  # wrong season -> mismatch
+            ("30", "L1", "2526"),  # wrong league -> mismatch
+            ("99", "L1", "2526"),  # missing from schedule -> mismatch
+        ],
+    )
+    sql = (
+        query.sql.replace("iceberg.bronze.sofascore_match_stats", "child")
+        .replace("iceberg.bronze.sofascore_schedule", "sched")
+        .replace("AS varchar", "AS TEXT")
+    )
+    assert con.execute(sql).fetchone()[0] == 3
 
 
 def test_partition_sql_references_only_materialized_contract_tables():

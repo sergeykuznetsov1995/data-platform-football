@@ -141,18 +141,15 @@ def test_child_schedule_join_uses_match_identity_across_seasons(table):
     ]
     assert candidates, f"Missing orphan/season gate for {table}"
     sql = " ".join(_sql(candidates[0]).lower().split())
-    assert re.search(r"cast\s*\(\s*s\.game_id\s+as\s+varchar\s*\)", sql)
-    assert (
-        "cast(s.game_id as varchar) = cast(c.match_id as varchar)" in sql
-        or "cast(s.game_id as varchar) = c.match_id" in sql
-    )
-    join = sql.split(" join ", 1)[1].split(" where ", 1)[0]
-    assert not re.search(r"\b\w+\.season\s*=\s*\w+\.season\b", join)
-    assert not re.search(r"\b\w+\.season\s*=\s*'2526'", join)
-    where = sql.split(" where ", 1)[1]
+    # Prune sofascore_schedule to the checked (league, season) partition so DQ
+    # avoids full-table scans; cross-season duplicate game_id in schedule is
+    # guarded independently by test_schedule_gate_detects_game_ids_shared_by_distinct_seasons.
+    assert "from iceberg.bronze.sofascore_schedule where league = 'ss-17' and season = '2526'" in sql
+    assert "distinct cast(game_id as varchar) as game_id" in sql
+    assert "on s.game_id = cast(c.match_id as varchar)" in sql
+    where = sql.rsplit(" where ", 1)[1]
+    assert "c.league = 'ss-17' and c.season = '2526'" in where
     assert "s.game_id is null" in where
-    assert "s.league is distinct from c.league" in where
-    assert "cast(s.season as varchar) is distinct from cast(c.season as varchar)" in where
 
 
 def test_schedule_gate_detects_game_ids_shared_by_distinct_seasons():
