@@ -8163,6 +8163,10 @@ class ControlStore:
             summary = _fetchone(cursor)
             if summary is None:
                 return None
+            # Keep summary aggregates off Postgres dynamic shared memory
+            # (/dev/shm is 64 MiB by default in Docker containers; Parallel Hash
+            # over page_frontier x page_scope_summary overflows it with DiskFull).
+            cursor.execute("SET LOCAL max_parallel_workers_per_gather = 0")
             summary_run_type = str(summary.get("run_type") or "").casefold()
             if summary_run_type in _RECOVERY_RUN_TYPES:
                 recovery_lane_run_type: Optional[str] = summary_run_type
