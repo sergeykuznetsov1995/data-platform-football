@@ -24,6 +24,7 @@ RUNTIME_FINGERPRINT_ALGORITHM = "sha256-relative-path-content-v1"
 # artifacts or fixtures and make evidence non-reproducible.  Directories are
 # expanded deterministically to tracked runtime source suffixes below.
 RUNTIME_FILE_ENTRIES = (
+    "scrapers/base/proxy_lease.py",
     "scrapers/sofascore",
     "scripts/proxy_filter",
     "dags/dag_ingest_sofascore.py",
