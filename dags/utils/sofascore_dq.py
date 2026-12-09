@@ -1783,13 +1783,13 @@ def build_partition_dq_queries(
                     name=f"{check_name}_season_mismatches",
                     sql=(
                         f"SELECT COUNT(*) FROM iceberg.bronze.{table_name} c "
-                        "LEFT JOIN iceberg.bronze.sofascore_schedule s ON "
-                        "CAST(s.game_id AS varchar) = CAST(c.match_id AS varchar) "
+                        "LEFT JOIN ("
+                        "SELECT DISTINCT CAST(game_id AS varchar) AS game_id "
+                        "FROM iceberg.bronze.sofascore_schedule "
+                        f"WHERE league = {league_sql} AND season = {season_sql}"
+                        ") s ON s.game_id = CAST(c.match_id AS varchar) "
                         f"WHERE c.league = {league_sql} AND "
-                        f"c.season = {season_sql} AND (s.game_id IS NULL OR "
-                        "CAST(s.season AS varchar) IS DISTINCT FROM "
-                        "CAST(c.season AS varchar) OR "
-                        "s.league IS DISTINCT FROM c.league)"
+                        f"c.season = {season_sql} AND s.game_id IS NULL"
                     ),
                     expected_value=0,
                 )
