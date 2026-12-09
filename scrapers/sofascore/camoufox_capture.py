@@ -14,7 +14,7 @@ import logging
 import os
 import re
 from collections import Counter
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
 from scrapers.fbref.browser_runtime import (
@@ -433,6 +433,22 @@ def normalize_standing(row: dict) -> dict:
     }
 
 
+SOFASCORE_METERED_FIREFOX_PREFS: Dict[str, Any] = {
+    # Disable background/out-of-band sockets below Playwright routing.
+    "media.peerconnection.enabled": False,
+    "network.webtransport.enabled": False,
+    "network.http.http3.enable": False,
+    "network.proxy.failover_direct": False,
+    "network.http.speculative-parallel-limit": 0,
+    "network.preconnect": False,
+    "network.early-hints.enabled": False,
+    "network.early-hints.preconnect.enabled": False,
+    "network.prefetch-next": False,
+    "network.dns.disablePrefetch": True,
+    "network.predictor.enabled": False,
+}
+
+
 # --------------------------------------------------------------------------- #
 #  Camoufox capture session                                                   #
 # --------------------------------------------------------------------------- #
@@ -493,7 +509,14 @@ class SofascoreCamoufoxCapture:
         }
         if self._proxy:
             kwargs["proxy"] = self._proxy
-            kwargs["geoip"] = self._geoip  # match locale/timezone to proxy exit
+            kwargs["geoip"] = self._geoip  # match locale/timezone to exit IP
+            kwargs["firefox_user_prefs"] = SOFASCORE_METERED_FIREFOX_PREFS.copy()
+            try:
+                from camoufox.addons import DefaultAddons
+
+                kwargs["exclude_addons"] = list(DefaultAddons)
+            except ImportError:
+                pass
         else:
             logger.warning(
                 "SofascoreCamoufoxCapture started WITHOUT a proxy — Turnstile 403s "

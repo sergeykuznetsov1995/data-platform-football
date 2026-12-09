@@ -57,11 +57,17 @@ def summarize(events, boundaries):
             raise ValueError("overlapping warmup intervals")
         intervals.append((low, high))
     total = cf = warm_total = warm_cf = 0
+    seen_event_ids: set[str] = set()
     for event in events:
         if (event.get("event_type") != "bytes"
                 or event.get("source") != "fbref"
                 or event.get("lease_id") not in leases):
             continue
+        event_id = str(event.get("event_id") or "").strip()
+        if event_id:
+            if event_id in seen_event_ids:
+                continue
+            seen_event_ids.add(event_id)
         timestamp = _time(event["occurred_at"])
         if not start <= timestamp < end:
             continue

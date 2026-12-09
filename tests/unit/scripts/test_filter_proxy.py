@@ -9672,3 +9672,54 @@ def test_non_sofascore_provider_connect_rejection_closes_client_socket(
     assert b"502 Bad Gateway" in bytes(client_writer.payload)
     assert upstream_writer.closed is True
     assert client_writer.closed is True
+
+
+def test_wal_compaction_releases_registry_lock_during_scan_and_passes_retired_runs(
+    shared_mod, monkeypatch, tmp_path
+):
+    observed = {}
+
+    def fake_compact(path, lock, *, kind, **kwargs):
+        if kind == "wal":
+            # Simulate checking whether _REGISTRY_LOCK was held while invoking _compact_registry.
+            acquired = shared_mod._REGISTRY_LOCK.acquire(blocking=False)
+            if acquired:
+                shared_mod._REGISTRY_LOCK.release()
+            observed["wal_lock_free"] = acquired
+            kwargs["before_replace"]()
+            return {"kind": "wal"}
+        observed["paid_retired"] = kwargs.get("retired_runs")
+        return {"kind": "paid"}
+
+    monkeypatch.setattr(shared_mod, "_compact_registry", fake_compact)
+    monkeypatch.setattr(shared_mod, "_registry_force_due", lambda _p: False)
+    monkeypatch.setattr(shared_mod, "_repair_paid_ledger_append", lambda: None)
+    shared_mod.SOFASCORE_ALLOCATION_LEDGER = SimpleNamespace(
+        retired_run_keys=lambda: frozenset({"a" * 64})
+    )
+
+    assert shared_mod._compact_sofascore_registry(str(tmp_path / "wal.jsonl"), kind="wal") == {"kind": "wal"}
+    assert observed["wal_lock_free"] is True
+
+    # If a WAL rollback became pending mid-scan, before_replace aborts cleanly.
+    shared_mod._ALLOCATION_WAL_PENDING_ROLLBACK = (0, b"x")
+    try:
+        def aborting_compact(path, lock, *, kind, **kwargs):
+            kwargs["before_replace"]()
+            return {"kind": "wal"}
+
+        monkeypatch.setattr(shared_mod, "_compact_registry", aborting_compact)
+        shared_mod._ALLOCATION_WAL_PENDING_ROLLBACK = None
+        def race_compact(path, lock, *, kind, **kwargs):
+            shared_mod._ALLOCATION_WAL_PENDING_ROLLBACK = (0, b"pending")
+            kwargs["before_replace"]()
+            return {"kind": "wal"}
+
+        monkeypatch.setattr(shared_mod, "_compact_registry", race_compact)
+        assert shared_mod._compact_sofascore_registry(str(tmp_path / "wal.jsonl"), kind="wal") is None
+    finally:
+        shared_mod._ALLOCATION_WAL_PENDING_ROLLBACK = None
+
+    monkeypatch.setattr(shared_mod, "_compact_registry", fake_compact)
+    assert shared_mod._compact_sofascore_registry(str(tmp_path / "paid.jsonl"), kind="paid") == {"kind": "paid"}
+    assert observed["paid_retired"] == frozenset({"a" * 64})

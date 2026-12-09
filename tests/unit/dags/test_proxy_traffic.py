@@ -358,3 +358,35 @@ class TestDailyRollup:
         assert "оплаченных байт нет" in out["report"]
         assert out["by_source"] == []
         assert "—" in out["report"]
+
+
+class TestUtcGatewayAndRollupSeparation:
+    @pytest.mark.unit
+    def test_record_traffic_run_persists_gateway_id_and_utc_timestamp(
+        self, fake_silver
+    ):
+        pt = importlib.import_module("utils.proxy_traffic")
+        summary = pt.summarize_result_traffic(
+            "sofascore",
+            {
+                "paid_proxy_bytes": 1024,
+                "gateway_id": "sofascore_gw_history",
+            },
+        )
+        assert summary["gateway_id"] == "sofascore_gw_history"
+        assert pt.record_traffic_run(summary, dag_run_id="run-1", conn=object()) is True
+        executed = fake_silver["executed"]
+        assert any("ADD COLUMN IF NOT EXISTS gateway_id varchar" in sql for sql in executed)
+        inserts = [sql for sql in executed if sql.startswith("INSERT INTO")]
+        assert len(inserts) == 1
+        assert "gateway_id" in inserts[0]
+        assert "'sofascore_gw_history'" in inserts[0]
+
+    @pytest.mark.unit
+    def test_daily_rollup_sql_separates_metered_only_rows_from_decoded_mb(
+        self, fake_silver
+    ):
+        pt = importlib.import_module("utils.proxy_traffic")
+        pt.daily_rollup(object())
+        select_sql = [s for s in fake_silver["executed"] if s.startswith("SELECT source")][0]
+        assert "CASE WHEN provider_metered_bytes IS NOT NULL AND decoded_response_body_mb IS NULL THEN 0.0 ELSE total_mb END" in select_sql

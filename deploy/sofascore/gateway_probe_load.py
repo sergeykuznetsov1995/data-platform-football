@@ -58,12 +58,13 @@ def summarize(
     errors: int,
     timeouts: int,
     status_counts: Mapping[str, int],
+    transport_errors: int = 0,
 ) -> dict[str, object]:
     def rounded(value: Optional[float]) -> Optional[float]:
         return None if value is None else round(value, 1)
 
     return {
-        "count": len(latencies_ms) + timeouts,
+        "count": len(latencies_ms) + timeouts + transport_errors,
         "p50_ms": rounded(percentile(latencies_ms, 0.50)),
         "p95_ms": rounded(percentile(latencies_ms, 0.95)),
         "max_ms": rounded(max(latencies_ms) if latencies_ms else None),
@@ -80,11 +81,25 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--rate", type=float, default=5.0)
     parser.add_argument("--stats-lease-id", default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
-    split = urlsplit(args.base_url)
-    if split.scheme != "http" or not split.hostname:
-        parser.error("--base-url must be http://host[:port]")
-    if args.seconds <= 0 or args.rate <= 0:
-        parser.error("--seconds and --rate must be positive")
+    try:
+        split = urlsplit(args.base_url)
+        _ = split.port
+    except ValueError:
+        parser.error("--base-url is not a valid URL")
+    if (
+        split.scheme != "http"
+        or not split.hostname
+        or split.username is not None
+        or split.password is not None
+    ):
+        parser.error("--base-url must be http://host[:port] without credentials")
+    if (
+        not math.isfinite(args.seconds)
+        or not math.isfinite(args.rate)
+        or args.seconds <= 0
+        or args.rate <= 0
+    ):
+        parser.error("--seconds and --rate must be finite and positive")
     return args
 
 
@@ -95,6 +110,7 @@ class _Endpoint:
         self.headers = dict(headers)
         self.latencies_ms: list[float] = []
         self.errors = 0
+        self.transport_errors = 0
         self.timeouts = 0
         self.status_counts: dict[str, int] = {}
 
@@ -113,6 +129,7 @@ class _Endpoint:
             return
         except (OSError, http.client.HTTPException):
             self.errors += 1
+            self.transport_errors += 1
             return
         finally:
             connection.close()
@@ -127,6 +144,7 @@ class _Endpoint:
             errors=self.errors,
             timeouts=self.timeouts,
             status_counts=self.status_counts,
+            transport_errors=self.transport_errors,
         )
 
 

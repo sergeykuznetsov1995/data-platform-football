@@ -143,3 +143,23 @@ def test_atomic_writes_do_not_double_close_wrapped_fd(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="injected stream write failure"):
         budget_mod._write_artifact_atomic(tmp_path / "artifact.json", {"ok": True})
     assert closed_fds == []
+
+
+def test_reaped_history_is_bounded_by_max_reaped_history(tmp_path):
+    from scripts.proxy_filter import budget as budget_mod
+
+    ledger = _ledger(tmp_path, limit=10_000, measured_max=100)
+    payload = ledger._read()
+    run = ledger._run(payload, RUN)
+    now = datetime.now(timezone.utc)
+    stale_iso = (now - timedelta(seconds=RESERVATION_TTL_SECONDS + 10)).isoformat()
+    for i in range(budget_mod.MAX_REAPED_HISTORY + 15):
+        run["reservations"][f"tok-{i}"] = {
+            "endpoint": f"ep-{i}",
+            "reserved_bytes": 100,
+            "consumed_bytes": 0,
+            "created_at": stale_iso,
+        }
+    ledger._reap_stale_reservations(run, RUN)
+    assert len(run["reaped"]) == budget_mod.MAX_REAPED_HISTORY
+    assert run["reaped"][-1]["endpoint"] == f"ep-{budget_mod.MAX_REAPED_HISTORY + 14}"

@@ -2538,3 +2538,30 @@ def test_same_session_browser_calls_are_serialised():
     assert all(status == 200 for _body, status in results)
     assert len(results) == 5
     assert driver.max_active == 1
+
+
+def test_tracking_storage_destroy_evicts_session_lock_entry():
+    locks = ext._SessionLocks()
+    session_id = "ws-cap-lock-evict-1"
+    driver = FakeDriver()
+    storage = _tracking_storage(
+        LifecycleStorage(lambda _proxy: driver), execution_locks=locks
+    )
+    storage.create(session_id)
+    initial_lock = storage._session_locks[session_id]
+    observed_during_recreate = []
+    real_delegate_create = storage._delegate.create
+
+    def spy_delegate_create(sid, proxy=None, force_new=False):
+        observed_during_recreate.append(storage._session_locks.get(sid))
+        return real_delegate_create(sid, proxy, force_new)
+
+    storage._delegate.create = spy_delegate_create
+    storage.create(session_id, force_new=True)
+    assert observed_during_recreate == [initial_lock]
+    assert storage._session_locks[session_id] is initial_lock
+    assert storage._session_lock_refs == {}
+
+    assert storage.destroy(session_id) is True
+    assert session_id not in storage._session_locks
+    assert storage._session_lock_refs == {}

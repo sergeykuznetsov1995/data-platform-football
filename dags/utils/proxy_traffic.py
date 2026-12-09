@@ -140,6 +140,7 @@ def summarize_result_traffic(
         "source": source,
         "entity": entity or str(traffic.get("entity") or ""),
         "run_key": run_key or str(traffic.get("run_key") or ""),
+        "gateway_id": str(traffic.get("gateway_id") or ""),
         "total_mb": round(total_mb, 4) if total_mb is not None else None,
         "decoded_response_body_bytes": (
             decoded_bytes if telemetry_available else None
@@ -386,6 +387,7 @@ def ensure_ops_table(conn) -> None:
         "top_domains varchar, "
         "entity varchar, "
         "run_key varchar, "
+        "gateway_id varchar, "
         "request_count bigint, "
         "retry_count bigint, "
         "failure_count bigint, "
@@ -403,6 +405,7 @@ def ensure_ops_table(conn) -> None:
     for column, sql_type in (
         ("entity", "varchar"),
         ("run_key", "varchar"),
+        ("gateway_id", "varchar"),
         ("request_count", "bigint"),
         ("retry_count", "bigint"),
         ("failure_count", "bigint"),
@@ -438,7 +441,7 @@ def record_traffic_run(
     ``(source, dag_run_id)`` row before inserting it. It is opt-in because
     some legacy DAGs intentionally emit several source rows per DAG run.
     """
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     own_conn = False
     try:
@@ -481,6 +484,7 @@ def record_traffic_run(
         estimated_wire_mb = summary.get("estimated_wire_response_mb")
         entity = str(summary.get("entity") or "")
         run_key = str(summary.get("run_key") or "")
+        gateway_id = str(summary.get("gateway_id") or "")
         requests = int(summary.get("requests") or 0)
         retries = int(summary.get("retries") or 0)
         failures = int(summary.get("failures") or 0)
@@ -489,7 +493,7 @@ def record_traffic_run(
         top_str = ", ".join(
             f"{d.get('host')}={d.get('mb')}" for d in top if d.get("host")
         )
-        now = datetime.now()
+        now = datetime.now(timezone.utc)
         run_ts = now.strftime("%Y-%m-%d %H:%M:%S")
         run_date = now.strftime("%Y-%m-%d")
 
@@ -508,14 +512,15 @@ def record_traffic_run(
             conn,
             f"INSERT INTO {OPS_TABLE} "
             "(run_ts, run_date, source, dag_run_id, total_mb, top_domains, "
-            "entity, run_key, request_count, retry_count, failure_count, "
+            "entity, run_key, gateway_id, request_count, retry_count, failure_count, "
             "failed_attempt_count, decoded_response_body_bytes, "
             "decoded_response_body_mb, wire_mb, "
             "estimated_wire_response_mb, provider_metered_bytes) VALUES ("
             f"TIMESTAMP '{run_ts}', DATE '{run_date}', "
             f"{_sql_str(source)}, {_sql_str(dag_run_id)}, "
             f"{total_mb}, {_sql_str(top_str)}, {_sql_str(entity)}, "
-            f"{_sql_str(run_key)}, {requests}, {retries}, {failures}, "
+            f"{_sql_str(run_key)}, {_sql_str(gateway_id)}, "
+            f"{requests}, {retries}, {failures}, "
             f"{failed_attempts}, "
             f"{int(decoded_bytes) if decoded_bytes is not None else 'NULL'}, "
             f"{float(decoded_mb) if decoded_mb is not None else 'NULL'}, "
@@ -560,7 +565,9 @@ def daily_rollup(conn) -> Dict[str, Any]:
             conn,
             "SELECT source, sum(COALESCE("
             f"CAST(decoded_response_body_bytes AS double) / {MIB}.0, "
-            "total_mb)) AS mb, count(*) AS runs, "
+            "CASE WHEN provider_metered_bytes IS NOT NULL "
+            "AND decoded_response_body_mb IS NULL THEN 0.0 ELSE total_mb END"
+            ")) AS mb, count(*) AS runs, "
             f"sum(CAST(provider_metered_bytes AS double) / {MIB}.0) AS paid_mb, "
             "count_if(provider_metered_bytes IS NULL) AS unbilled_runs "
             f"FROM {OPS_TABLE} "

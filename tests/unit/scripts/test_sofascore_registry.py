@@ -1,5 +1,6 @@
+import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import RLock
 
 import pytest
@@ -850,3 +851,49 @@ def test_projected_bytes_ignores_vanishing_temp_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(registry.os, "stat", stat_with_vanishing)
     assert registry._projected_bytes(str(path), 10, 5, ()) == 15
+
+
+def test_compact_drops_retired_runs_older_than_forensic_window(tmp_path):
+    path = tmp_path / "paid.jsonl"
+    old_day = (NOW - timedelta(days=registry.FORENSIC_DAYS + 2)).isoformat()
+    recent_day = (NOW - timedelta(days=1)).isoformat()
+    retired_old = event(
+        occurred_at=old_day,
+        dag_id="dag_ingest_sofascore",
+        run_id="run-retired-old",
+        lease_id="l-ret-old",
+        direction="down",
+    )
+    active_old = event(
+        occurred_at=old_day,
+        dag_id="dag_ingest_sofascore",
+        run_id="run-active-old",
+        lease_id="l-act-old",
+        direction="down",
+    )
+    retired_recent = event(
+        occurred_at=recent_day,
+        dag_id="dag_ingest_sofascore",
+        run_id="run-retired-recent",
+        lease_id="l-ret-rec",
+        direction="down",
+    )
+    write(path, [retired_old, active_old, retired_recent])
+
+    retired_hash = lambda r: hashlib.sha256(
+        f"{r['dag_id']}\0{r['run_id']}".encode("utf-8")
+    ).hexdigest()
+    retired_set = frozenset({retired_hash(retired_old), retired_hash(retired_recent)})
+
+    result = registry.compact(
+        str(path),
+        RLock(),
+        kind="paid",
+        now=NOW,
+        force=True,
+        retired_runs=retired_set,
+    )
+    assert result is not None
+    kept_runs = {item["run_id"] for item in registry.iter_events(path)}
+    assert "run-retired-old" not in kept_runs
+    assert {"run-active-old", "run-retired-recent"} <= kept_runs
