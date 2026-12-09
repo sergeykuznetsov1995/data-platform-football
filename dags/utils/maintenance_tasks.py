@@ -1618,6 +1618,7 @@ def maintain_iceberg_tables(
     compaction_rewritten_data_files = 0
     compaction_added_data_files = 0
     compaction_removed_delete_files = 0
+    skipped_staging_tables = 0
 
     def add_failure(target: str, stage: str, error: object) -> None:
         detail = f"{stage}: {error}"
@@ -1649,6 +1650,9 @@ def maintain_iceberg_tables(
 
             for table in tables:
                 if filter_set is not None and table not in filter_set:
+                    continue
+                if filter_set is None and "__stg_" in table:
+                    skipped_staging_tables += 1
                     continue
                 display_name = f"iceberg.{schema}.{table}"
                 sql_name = (
@@ -1786,11 +1790,12 @@ def maintain_iceberg_tables(
             compaction_delete_partitions_skipped,
         )
     logger.info(
-        "Iceberg maintenance done: tables=%d retained=%d scanned=%d "
+        "Iceberg maintenance done: tables=%d retained=%d skipped_stg=%d scanned=%d "
         "deleted=%d compacted=%d/%d selected_files=%d selected_bytes=%d "
         "delete_partitions_skipped=%d failures=%d",
         total_tables,
         retention_successes,
+        skipped_staging_tables,
         total_scanned,
         total_deleted,
         compaction_tables_succeeded,

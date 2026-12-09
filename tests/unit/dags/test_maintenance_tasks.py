@@ -766,6 +766,48 @@ class TestBoundedLiveFileCompaction:
 
         assert len(retention_calls) == 2
 
+    def test_skips_ephemeral_staging_tables_when_unfiltered(self, monkeypatch):
+        import utils.maintenance_tasks as maintenance
+
+        monkeypatch.setattr(maintenance, "_connect", lambda: _MetadataConnection())
+        monkeypatch.setattr(
+            maintenance,
+            "_list_tables",
+            lambda _conn, _schema: [
+                "espn_match",
+                "espn_match__stg_abc123",
+                "fbref_table_cells__stg_batch_1_c",
+                "whoscored_player_stage_stats",
+            ],
+        )
+        probed: list[str] = []
+        retained: list[str] = []
+
+        def _probe(_conn, *, table, **_kwargs):
+            probed.append(table)
+            return maintenance._CompactionProbeResult((), 0)
+
+        def _retain(_conn, fq, _retention):
+            retained.append(fq)
+            return {}
+
+        monkeypatch.setattr(maintenance, "_compaction_candidates", _probe)
+        monkeypatch.setattr(maintenance, "_maintain_one", _retain)
+
+        result = maintenance.maintain_iceberg_tables(
+            schemas=("bronze",),
+            compact_live_files=True,
+            compaction_rotation=0,
+        )
+
+        assert probed == ["espn_match", "whoscored_player_stage_stats"]
+        assert retained == [
+            'iceberg."bronze"."espn_match"',
+            'iceberg."bronze"."whoscored_player_stage_stats"',
+        ]
+        assert result["tables_processed"] == 2
+        assert result["failures"] == []
+
 
 @pytest.mark.unit
 class TestFBrefGenericStageJanitor:
