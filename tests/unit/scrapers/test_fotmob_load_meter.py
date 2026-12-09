@@ -1396,6 +1396,10 @@ def test_raw_compression_and_gzip_readback_and_rotation(tmp_path):
     assert gz_file.is_file()
     assert recent.is_file()
 
+    # After 1 full day (COMPRESS_AFTER_DAYS = 1), 2026-11-04 compresses at 2026-11-05T00:05Z -> 2026-11-06T00:05Z.
+    assert meter._compress_old_raw(tmp_path, meter.utc_datetime("2026-11-06T00:05:00Z")) == 1
+    assert (raw_dir / "20261104-000100-poll2.jsonl.gz").is_file()
+
     # Streaming readback from .jsonl.gz matches original records identically.
     paths = meter._raw_paths_for_day(raw_dir, DAY)
     assert paths == [gz_file]

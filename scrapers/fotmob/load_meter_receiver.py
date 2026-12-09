@@ -823,7 +823,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = json.loads(args.discovered.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("expected a JSON object")
-        beat = build_heartbeat(root_tables=[], window_start=meter.utc_text(end - timedelta(seconds=60)),
+        beat = build_heartbeat(root_tables=[], window_start=meter.utc_text(end - timedelta(seconds=120)),
                                window_end=meter.utc_text(end), status=args.status,
                                discovered_tables=payload.get("discovered_tables", []))
         path = append_records(args.root, [beat], now=end, tag="hb")
