@@ -348,3 +348,78 @@ def test_invalid_late_scalar_is_rejected_before_writing(manager):
         _publish_child(manager, EVENTS_TABLE, frame)
     manager._execute.assert_not_called()
     manager._execute_replacement.assert_not_called()
+
+
+def test_ready_replace_supports_espn_plays_inline_and_staged(manager, db):
+    from scrapers.espn.deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
+
+    types = manager.arrow_schema_to_trino(PLAYS_SCHEMA)
+    fields = ", ".join(f'"{name}" {types[name]}' for name in PLAYS_SCHEMA.names)
+    db.execute(f"CREATE TABLE iceberg.{BRONZE_DATABASE}.{PLAYS_TABLE} ({fields})")
+
+    stamp = datetime(2026, 12, 9, 0, 0, 0)
+    play_row = {
+        "competition_slug": "eng.1",
+        "season_year": 2026,
+        "event_id": 700,
+        "play_id": "1",
+        "type_id": "1",
+        "type_text": "Shot",
+        "text": "Pelé's ⚽ shot",
+        "period": 1,
+        "clock_value": 12.5,
+        "clock_display": "13'",
+        "team_id": 359,
+        "participants_json": "[]",
+        "x": 0.85,
+        "y": 0.45,
+        "x2": None,
+        "y2": None,
+        "goal_y": None,
+        "goal_z": None,
+        "xg": 0.25,
+        "xgot": None,
+        "flags_json": "{}",
+        "_source": "espn",
+        "_ingested_at": stamp,
+        "_batch_id": "b1",
+        "_source_fetched_at": stamp,
+        "raw_uri": "s3://raw/play1.json.gz",
+        "raw_sha256": "aa",
+        "parser_version": "espn-deep-v2",
+    }
+    frame = pd.DataFrame([play_row], columns=PLAYS_SCHEMA.names, dtype=object)
+    written = replace_ready_frame(
+        manager, PLAYS_TABLE, frame,
+        match_keys=[("eng.1", 2026, 700)],
+        delete_filter=delete_filter("eng.1", 2026, [700]),
+        staging_id="bplay1",
+    )
+    assert written == 1
+    assert db.execute(
+        f"SELECT play_id, text, xg, xgot FROM iceberg.{BRONZE_DATABASE}.{PLAYS_TABLE}"
+    ).fetchall() == [("1", "Pelé's ⚽ shot", 0.25, None)]
+    manager.insert_dataframe_atomic.assert_not_called()
+
+    # Large espn_plays batch (> SQL_BYTE_BUDGET) uses compact JSON-array CTAS, not insert_dataframe_atomic,
+    # and preserves nullable integer columns (team_id=359 alongside team_id=None) as JSON integers, not floats.
+    big_rows = [
+        {**play_row, "play_id": str(i), "text": "x" * 200, "team_id": None if i == 1 else 359}
+        for i in range(1, 1600)
+    ]
+    big_frame = pd.DataFrame(big_rows, columns=PLAYS_SCHEMA.names, dtype=object)
+    manager._execute = Mock(return_value=[(len(big_rows),)])
+    manager._execute_committing = Mock()
+    manager._execute_replacement.reset_mock()
+    manager._execute_replacement.side_effect = None
+    assert replace_ready_frame(
+        manager, PLAYS_TABLE, big_frame,
+        match_keys=[("eng.1", 2026, 700)],
+        delete_filter=delete_filter("eng.1", 2026, [700]),
+        staging_id="bplay2",
+    ) == len(big_rows)
+    ctas_sql = manager._execute_committing.call_args_list[0].args[0]
+    assert ctas_sql.startswith("CREATE TABLE ")
+    assert ",359," in ctas_sql and ",359.0," not in ctas_sql
+    assert manager._execute_replacement.call_count == 1
+    manager.insert_dataframe_atomic.assert_not_called()

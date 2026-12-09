@@ -207,9 +207,71 @@ def runner(tmp_path, monkeypatch):
     base, payload = fixture_bronze()
 
     class Bronze(FakeTrino):
+        strict_editions = False
+
         def execute_query(self, sql, params=None):
             if "AS debt" in sql:
                 return self.debt
+            if "AS is_debt" in sql:
+                if self.debt != [(0,)]:
+                    if not self.debt:
+                        return []
+                    val = self.debt[0][0]
+                    return [(None if val is None else int(val), None, None, None, None, None, None, None)]
+                full_set = set()
+                pairs = []
+                if params:
+                    # Params contain full_editions followed by needed_editions (each as slug, year).
+                    all_pairs = [(params[i], int(params[i + 1])) for i in range(0, len(params), 2)]
+                    if "WHEN false THEN 1" in sql:
+                        full_count = 0
+                    else:
+                        full_part = sql.split("ELSE row_number()", 1)[0]
+                        full_count = full_part.count("(?, ?)")
+                    full_set = set(all_pairs[:full_count])
+                    pairs = all_pairs[full_count:]
+                rows = []
+                for slug, year in pairs:
+                    matched = [
+                        r for r in self.tables["espn_match"]
+                        if r["competition_slug"] == slug and r["season_year"] == year
+                        and r["played_final"] and r["first_published_at"] is not None
+                        and r["duplicate_of"] is None
+                    ]
+                    if not matched and not self.strict_editions:
+                        matched = [
+                            r for r in self.tables["espn_match"]
+                            if r["played_final"] and r["first_published_at"] is not None
+                            and r["duplicate_of"] is None
+                        ]
+                    matched = sorted(matched, key=lambda item: item["event_id"])
+                    if (slug, year) not in full_set:
+                        matched = matched[:1]
+                    for r in matched:
+                        rows.append((
+                            0, slug, year, r["event_id"],
+                            r["home_team_id"], r["away_team_id"], r["deep_state"], r["lineup_state"],
+                        ))
+                return rows if rows else [(0, None, None, None, None, None, None, None)]
+            if "AS xg_true_rows" in sql:
+                editions = {(params[i], int(params[i + 1])) for i in range(0, len(params or ()), 2)}
+                grouped = {}
+                for row in self.tables["espn_team_stats"]:
+                    key = (row["competition_slug"], row["season_year"])
+                    if key not in editions:
+                        continue
+                    rec = grouped.setdefault((key[0], key[1], row["event_id"]), [0, 0, 0, 0])
+                    rec[0] += 1
+                    value = row["deep_stats_json"]
+                    if isinstance(value, str):
+                        parsed = json.loads(value)
+                        if parsed.get("has_xg") is True:
+                            rec[1] += 1
+                        if parsed.get("players_state") == "pending":
+                            rec[2] += 1
+                        elif parsed.get("players_state") == "not_applicable":
+                            rec[3] += 1
+                return [(s, y, eid, *counts) for (s, y, eid), counts in sorted(grouped.items())]
             if "espn_depth_v1" in sql or "_retry_v1" in sql:
                 return conn.execute(sql, params).fetchall()
             if sql == deep.PLAYERS_PENDING_SQL:
@@ -368,6 +430,8 @@ def test_confirmed_xg_upgrades_previous_nulls():
 
 
 def test_bad_first_match_does_not_block_remaining_matches(runner):
+    from scrapers.espn.deep_store import Depth, save_depth
+    save_depth(runner.conn, Depth("eng.1", 2020, 1000, "full", checked_at=runner.args["now_fn"]()))
     write_tournament_batch(_batch(_match(2, "bb")), trino=runner.bronze)
     original = runner.client.fetch_json
 
@@ -391,14 +455,24 @@ def test_runner_upgrades_completed_match_after_later_xg_confirmation(runner):
         result = original(url, endpoint, params, **kwargs)
         if "/events/1/" in url and url.endswith("statistics"):
             result.json_data = stats(0.0)
+        elif "/events/1/" in url and "/roster/" in url:
+            body = deepcopy(result.json_data)
+            for cat in body["splits"]["categories"]:
+                for stat in cat["stats"]:
+                    if stat["name"].startswith("expected"):
+                        stat["value"] = 0.0
+            result.json_data = body
         return result
 
     runner.client.fetch_json = content
-    assert deep.run_deep(**runner.args)["completed"] == 2
+    # Mapping run probes eng.1 (rn=1) and completes event 1 with unconfirmed xG.
+    assert deep.run_deep(**runner.args)["completed"] == 1
+    # Next run sees eng.1 as classified full, completes event 2, and proves season xG support.
+    assert deep.run_deep(**runner.args)["completed"] == 1
     evidence = json.loads(runner.conn.execute("SELECT manifest_json FROM iceberg.ops.espn_depth_v1").fetchone()[0])
     assert any(entry.get("probe") is True and entry["event_id"] == 1 for entry in evidence)
     assert any("team_id" in entry and entry["event_id"] == 2 for entry in evidence)
-    # The second match proves season support. On resumption the first one is upgraded.
+    # On resumption the first match is upgraded to real 0.0 xG.
     assert deep.run_deep(**runner.args)["completed"] == 1
     assert all(row["xg"] == 0.0 for row in runner.bronze.tables[PLAYS_TABLE])
 
@@ -575,14 +649,10 @@ def test_probe_budget_expiring_during_debt_query_still_collects_full(runner):
     runner.args.update(now_fn=lambda: clock[0], deadline=now + timedelta(minutes=2))
     save_depth(runner.conn, Depth("eng.1", 2020, 1000, "full", checked_at=now))
     original = runner.bronze.execute_query
-    debt_checks = 0
 
     def query(sql, params=None):
-        nonlocal debt_checks
-        if "AS debt" in sql:
-            debt_checks += 1
-            if debt_checks == 2:
-                clock[0] += timedelta(seconds=25)
+        if "AS is_debt" in sql or "AS debt" in sql:
+            clock[0] += timedelta(seconds=25)
         return original(sql, params)
 
     runner.bronze.execute_query = query
@@ -690,9 +760,11 @@ def test_interrupted_match_is_deferred_on_next_run(runner):
 
 def test_completed_prefix_never_starves_new_matches_across_bounded_runs(runner):
     # #1986: SQL time is the budget; completed matches must not be re-read each run.
+    from scrapers.espn.deep_store import Depth, save_depth
     now = runner.args["now_fn"]()
     clock = [now]
     runner.args.update(now_fn=lambda: clock[0])
+    save_depth(runner.conn, Depth("eng.1", 2020, 1000, "full", checked_at=now))
     for event_id in range(2, 4):
         write_tournament_batch(_batch(_match(event_id, str(event_id))), trino=runner.bronze)
     assert deep.run_deep(**runner.args)["completed"] == 3
@@ -711,7 +783,7 @@ def test_completed_prefix_never_starves_new_matches_across_bounded_runs(runner):
     runner.bronze.execute_query = timed
     completed = []
     for _ in range(4):
-        runner.args["deadline"] = clock[0] + timedelta(seconds=40)
+        runner.args["deadline"] = clock[0] + timedelta(seconds=25)
         completed.append(deep.run_deep(**runner.args)["completed"])
     assert completed == [1, 1, 1, 1]
     stored = {row["event_id"]: row["deep_state"] for row in runner.bronze.tables["espn_match"]}
@@ -957,6 +1029,8 @@ def test_players_respect_check(runner, stop):
         if url.endswith("/roster"):
             if stop == "debt":
                 runner.bronze.debt = [(1,)]
+                # Advance past the 60 s live-debt refresh interval so check() re-queries.
+                runner.args["now_fn"] = lambda: now + deep.LIVE_DEBT_REFRESH_INTERVAL
             elif stop == "stop_file":
                 runner.args["stop_file"].touch()
             else:
@@ -1063,3 +1137,292 @@ def test_deep_attempt_publication_never_waits_for_the_publish_lock(runner):
     runner.client.flush_attempts = lambda conn, **kwargs: calls.append(kwargs) or 0
     deep.run_deep(**runner.args)
     assert calls == [dict(blocking=False)]
+
+
+def test_deep_plan_sql_executes_in_duckdb_and_classifies_single_scan():
+    import duckdb
+    from scrapers.espn.bronze_schema import BRONZE_DATABASE, MATCH_TABLE, TABLES, TEAM_STATS_TABLE
+    from scrapers.espn.trino_budget import statement_keys
+    from scrapers.espn.trino_manager import EspnTrinoTableManager
+
+    mgr = object.__new__(EspnTrinoTableManager)
+    now = datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc)
+    plan_sql, plan_params, combined = deep._build_deep_plan_query(
+        ["eng.1", "esp.1", "bra.1"], now,
+        probe_editions=[("esp.1", 2026), ("bra.1", 2026)],
+        full_editions=[("eng.1", 2026)],
+    )
+    assert combined is True
+    assert statement_keys(plan_sql) == {"scan:iceberg.bronze.espn_match"}
+
+    conn = duckdb.connect(":memory:")
+    try:
+        conn.execute("ATTACH ':memory:' AS iceberg")
+        conn.execute(f"CREATE SCHEMA iceberg.{BRONZE_DATABASE}")
+        for table in (MATCH_TABLE, TEAM_STATS_TABLE):
+            schema = TABLES[table]
+            types = mgr.arrow_schema_to_trino(schema)
+            cols = ", ".join(f'"{name}" {types[name]}' for name in schema.names)
+            conn.execute(f"CREATE TABLE iceberg.{BRONZE_DATABASE}.{table} ({cols})")
+
+        # Empty table -> single sentinel row with is_debt=0 and NULL event_id.
+        rows = conn.execute(plan_sql, plan_params).fetchall()
+        assert rows == [(0, None, None, None, None, None, None, None)]
+
+        # Populate: eng.1 (full) gets 2 matches; esp.1 (probe) gets 2 matches -> only lowest id returned;
+        # bra.1 (probe) has 0 matches; ger.1 (unrequested) is excluded.
+        pub = datetime(2026, 12, 7, 12, 0)
+        kickoff_old = datetime(2026, 12, 1, 15, 0)
+        conn.execute(
+            "INSERT INTO iceberg.bronze.espn_match "
+            "(competition_slug, season_year, event_id, home_team_id, away_team_id, "
+            "played_final, first_published_at, duplicate_of, deep_state, lineup_state, kickoff) VALUES "
+            "('eng.1', 2026, 10, 1, 2, true, ?, NULL, 'completed', 'captured', ?), "
+            "('eng.1', 2026, 11, 3, 4, true, ?, NULL, 'pending', 'captured', ?), "
+            "('esp.1', 2026, 20, 5, 6, true, ?, NULL, 'pending', 'captured', ?), "
+            "('esp.1', 2026, 21, 7, 8, true, ?, NULL, 'pending', 'captured', ?), "
+            "('ger.1', 2026, 30, 9, 10, true, ?, NULL, 'pending', 'captured', ?)",
+            [pub, kickoff_old] * 5,
+        )
+        rows = conn.execute(plan_sql, plan_params).fetchall()
+        assert [(r[0], r[1], r[2], r[3], r[6]) for r in rows] == [
+            (0, "eng.1", 2026, 10, "completed"),
+            (0, "eng.1", 2026, 11, "pending"),
+            (0, "esp.1", 2026, 20, "pending"),
+        ]
+
+        # Insert a live debt match (unpublished 24h ago) -> is_debt=1 returned first.
+        debt_kickoff = (now - timedelta(hours=24)).replace(tzinfo=None)
+        conn.execute(
+            "INSERT INTO iceberg.bronze.espn_match "
+            "(competition_slug, season_year, event_id, played_final, first_published_at, "
+            "duplicate_of, terminal_nonplayed, status, kickoff) VALUES "
+            "('esp.1', 2026, 99, false, NULL, NULL, false, 'STATUS_SCHEDULED', ?)",
+            [debt_kickoff],
+        )
+        debt_rows = conn.execute(plan_sql, plan_params).fetchall()
+        assert debt_rows[0][0] == 1
+
+        # Verify _load_team_stats_summary SQL classification.
+        summary_sql = (
+            "SELECT competition_slug, season_year, event_id, count(*) AS team_rows, "
+            "count_if(deep_stats_json IS NOT NULL "
+            "AND json_extract_scalar(deep_stats_json, '$.has_xg') = 'true') AS xg_true_rows, "
+            "count_if(json_extract_scalar(deep_stats_json, '$.players_state') = 'pending') AS players_pending_rows, "
+            "count_if(json_extract_scalar(deep_stats_json, '$.players_state') = 'not_applicable') AS players_na_rows "
+            "FROM iceberg.bronze.espn_team_stats "
+            "WHERE (competition_slug, season_year) IN (VALUES (?, ?)) "
+            "GROUP BY competition_slug, season_year, event_id"
+        )
+        assert statement_keys(summary_sql) == {"scan:iceberg.bronze.espn_team_stats"}
+    finally:
+        conn.close()
+
+
+def test_deep_queue_advances_under_real_60s_trino_budget(runner, tmp_path):
+    """#1986 / #2130: under real 60 s per-table TrinoBudget, bounded 2-min runs
+    map unprobed/waiting leagues and advance new full matches instead of stalling at 0."""
+    from types import SimpleNamespace
+    from scrapers.espn.deep_store import Depth, save_depth
+    from scrapers.espn.trino_budget import statement_keys
+    from scrapers.whoscored.trino_budget import TrinoBudget
+
+    now = datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc)
+    mono = [1000.0]
+
+    def current_utc():
+        return now + timedelta(seconds=mono[0] - 1000.0)
+
+    def advance(seconds):
+        mono[0] += seconds
+
+    budget = TrinoBudget(tmp_path / "trino-budget", clock=lambda: mono[0], sleep=advance)
+
+    # 12 targets: 4 already classified (light/medium), 3 waiting (0 matches),
+    # 4 unprobed (have matches -> mapped in probe pass), 1 full (eng.1 with 2 completed + 2 pending).
+    light_slugs = [f"aaa.light{i}" for i in range(4)]
+    waiting_slugs = [f"aab.wait{i}" for i in range(3)]
+    probe_slugs = [f"aac.probe{i}" for i in range(4)]
+    all_slugs = sorted([*light_slugs, *waiting_slugs, *probe_slugs, "zzz.eng.1"])
+
+    for slug in light_slugs:
+        save_depth(runner.conn, Depth(slug, 2020, 14, "light", checked_at=now - timedelta(days=2)))
+    save_depth(runner.conn, Depth("zzz.eng.1", 2020, 1450, "full", True, 1, now - timedelta(days=2)))
+
+    # Replace initial eng.1 match with zzz.eng.1 (2 completed + 2 pending) and 1 match per probe_slug.
+    runner.bronze.tables["espn_match"].clear()
+    runner.bronze.tables["espn_team_stats"].clear()
+    runner.bronze.tables["espn_match_lineup"].clear()
+    runner.bronze.tables["espn_match_events"].clear()
+    runner.bronze.strict_editions = True
+
+    from dataclasses import replace as dc_replace
+
+    def add_match(slug, event_id, deep_state="pending"):
+        payload = _match(event_id, f"h{event_id}")
+        payload = dc_replace(
+            payload,
+            schedule=dc_replace(payload.schedule, competition_slug=slug),
+        )
+        batch = _batch(payload)
+        batch = type(batch)(competition_slug=slug, season_year=2020, matches=batch.matches)
+        write_tournament_batch(batch, trino=runner.bronze)
+        if deep_state == "completed":
+            for row in runner.bronze.tables["espn_match"]:
+                if row["competition_slug"] == slug and row["event_id"] == event_id:
+                    row["deep_state"] = "completed"
+            for row in runner.bronze.tables["espn_team_stats"]:
+                if row["competition_slug"] == slug and row["event_id"] == event_id:
+                    row["deep_stats_json"] = json.dumps({"has_xg": True, "players_state": "completed"})
+
+    add_match("zzz.eng.1", 1, deep_state="completed")
+    add_match("zzz.eng.1", 2, deep_state="completed")
+    add_match("zzz.eng.1", 3, deep_state="pending")
+    add_match("zzz.eng.1", 4, deep_state="pending")
+    for idx, slug in enumerate(probe_slugs, start=100):
+        add_match(slug, idx, deep_state="pending")
+
+    # Wrap Bronze Trino reads/writes and DuckDB conn writes with real 60 s TrinoBudget!
+    orig_exec = runner.bronze.execute_query
+    orig_insert = runner.bronze.insert_dataframe_atomic
+
+    def budgeted_query(sql, params=None):
+        keys = statement_keys(sql)
+        with budget.statement(keys):
+            mono[0] += 0.2
+            return orig_exec(sql, params)
+
+    def budgeted_insert(schema, table, frame, **kwargs):
+        keys = {f"commit:iceberg.{schema}.{table}", f"scan:iceberg.{schema}.{table}"}
+        with budget.statement(keys):
+            mono[0] += 0.5
+            return orig_insert(schema, table, frame, **kwargs)
+
+    runner.bronze.execute_query = budgeted_query
+    runner.bronze.insert_dataframe_atomic = budgeted_insert
+
+    class BudgetConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def cursor(self):
+            inner_cur = self._inner.cursor()
+
+            class Cur:
+                def execute(self, sql, *a, **k):
+                    keys = statement_keys(sql)
+                    with budget.statement(keys):
+                        mono[0] += 0.2
+                        return inner_cur.execute(sql, *a, **k)
+
+                def fetchall(self):
+                    return inner_cur.fetchall()
+
+                def close(self):
+                    return inner_cur.close()
+
+            return Cur()
+
+    orig_fetch = runner.client.fetch_json
+
+    def fast_fetch(url, endpoint, params, **kwargs):
+        mono[0] += 1.0
+        result = orig_fetch(url, endpoint, params, **kwargs)
+        if any(f"/leagues/{slug}/" in url for slug in probe_slugs) and params.get("limit") == "1":
+            result.json_data = page(1, count=14, size=1)
+        return result
+
+    runner.client.fetch_json = fast_fetch
+    runner.args["denominator"] = SimpleNamespace(
+        targets=lambda: set(all_slugs),
+        live_targets=lambda: set(all_slugs),
+        row=lambda slug: SimpleNamespace(current_season_year=2020),
+    )
+    runner.args["conn"] = BudgetConn(runner.conn)
+    runner.args["now_fn"] = current_utc
+
+    # Simulate 3 scheduled runs spaced 30 min apart, each with the exact 2-min deep budget.
+    reports = []
+    for run_idx in range(3):
+        mono[0] = 1000.0 + run_idx * 1800.0
+        runner.args["deadline"] = current_utc() + timedelta(minutes=2)
+        reports.append(deep.run_deep(**runner.args))
+
+    # Run 1 maps all 4 unprobed leagues, records all 3 waiting leagues, and completes match 3!
+    assert reports[0]["mapped"] == 4
+    assert reports[0]["waiting"] == 3
+    assert reports[0]["completed"] >= 1
+    assert sum(r["completed"] for r in reports) == 2
+    eng_states = {
+        row["event_id"]: row["deep_state"]
+        for row in runner.bronze.tables["espn_match"]
+        if row["competition_slug"] == "zzz.eng.1"
+    }
+    assert eng_states == {1: "completed", 2: "completed", 3: "completed", 4: "completed"}
+    # Already-completed matches 1 and 2 were never requested.
+    assert not any("/events/1/" in url or "/events/2/" in url for url, _ in runner.client.calls)
+    # Waiting and probed leagues were persisted in espn_depth_v1.
+    stored_depths = dict(runner.conn.execute(
+        "SELECT competition_slug, coalesce(deep_level, error) FROM iceberg.ops.espn_depth_v1"
+    ).fetchall())
+    for slug in probe_slugs:
+        assert stored_depths[slug] == "light"
+    for slug in waiting_slugs:
+        assert stored_depths[slug] == "waiting for a published played match"
+
+
+def test_mid_run_lineup_capture_skips_without_day_deferral(runner):
+    """If Summary captures a lineup between plan snapshot and publish_players,
+    run_deep skips marking not_applicable without failing or deferring 24 h."""
+    runner.bronze.tables["espn_match"][0]["lineup_state"] = "valid_empty"
+    orig_publish = deep.publish_players
+
+    def race_publish(*, trino, slug, year, event_id, rosters, **kwargs):
+        if rosters is None:
+            # Concurrent Summary captured the lineup before edition_lock was taken.
+            write_tournament_batch(_batch(_match(1, "aa")), trino=trino)
+        return orig_publish(trino=trino, slug=slug, year=year, event_id=event_id, rosters=rosters, **kwargs)
+
+    # First run: Stage 1 completes, players_for sees stale valid_empty, skips without error/retry.
+    monkey_orig = deep.publish_players
+    deep.publish_players = race_publish
+    try:
+        report1 = deep.run_deep(**runner.args)
+    finally:
+        deep.publish_players = monkey_orig
+    assert report1["completed"] == 1
+    assert report1["players_not_applicable"] == 0
+    assert report1["players_failed"] == 0
+    assert runner.conn.execute("SELECT * FROM iceberg.ops.espn_deep_player_retry_v1").fetchall() == []
+    assert all(json.loads(row["deep_stats_json"])["players_state"] == "pending"
+               for row in runner.bronze.tables["espn_team_stats"])
+    # Very next run (no 24 h delay) sees lineup_state='captured' and completes player stats.
+    report2 = deep.run_deep(**runner.args)
+    assert report2["players_completed"] == 1
+    assert report2["players_failed"] == 0
+
+
+def test_replace_passes_object_dtype_for_replace_frame():
+    seen = {}
+
+    def fake_replace_frame(trino, table, frame, **kwargs):
+        if table == PLAYS_TABLE:
+            seen["dtypes"] = dict(frame.dtypes)
+            seen["team_ids"] = list(frame["team_id"])
+        return len(frame)
+
+    trino, payload = fixture_bronze()
+    raw = payload.raw
+    teams = {row.team_id: (stats(0.2), raw) for row in payload.summary.matchsheet}
+    plays = [
+        ({"id": str(index + 1), "team": {"id": "359"} if index else None, "expectedGoals": 0.0}, raw)
+        for index in range(1000)
+    ]
+    assert deep.publish_deep(
+        trino=trino, slug="eng.1", year=2020, event_id=1,
+        plays=plays, teams=teams, manifest=[{"raw_uri": raw.raw_uri}], has_xg=True,
+        replace_frame=fake_replace_frame,
+    )
+    # Without dtype=object, nullable int team_id (None + 359) would coerce to float64 (359.0).
+    assert seen["dtypes"]["team_id"] == object
+    assert seen["team_ids"][0] is None and type(seen["team_ids"][1]) is int and seen["team_ids"][1] == 359

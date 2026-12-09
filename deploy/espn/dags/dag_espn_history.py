@@ -156,6 +156,7 @@ def _run_deep(trino, context):
     Keeping this inside the existing task also keeps delivery's active-DAG
     guard and the background pool effective. No additional DAG or workers.
     """
+    from scrapers.espn import ready_replace
     from scrapers.espn.deep import run_deep
     from scrapers.espn.denominator import load_denominator
     from scrapers.espn.gate import TransportGate
@@ -169,7 +170,8 @@ def _run_deep(trino, context):
     try:
         return run_deep(client=client, trino=trino, conn=trino.connection,
                         denominator=load_denominator(), run_id=str(context.get("run_id") or "manual"),
-                        deadline=deadline, stop_file=default_stop_file())
+                        deadline=deadline, stop_file=default_stop_file(),
+                        replace_frame=ready_replace.replace_ready_frame)
     finally:
         client.close()
 

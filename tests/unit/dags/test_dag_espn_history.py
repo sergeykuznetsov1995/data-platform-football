@@ -189,5 +189,7 @@ def test_deep_stage_keeps_shared_history_deadline(dag_module, monkeypatch, tmp_p
     monkeypatch.setenv("ESPN_GATE_STATE_PATH", str(tmp_path / "gate.json"))
     trino = SimpleNamespace(connection="conn")
     dag_module._real_run_deep(trino, {"dag_run": SimpleNamespace(start_date=start), "run_id": "r"})
+    from scrapers.espn import ready_replace
     assert seen["deadline"] == start + timedelta(minutes=2)
     assert seen["run_id"] == "r" and closed == [True]
+    assert seen["replace_frame"] is ready_replace.replace_ready_frame
