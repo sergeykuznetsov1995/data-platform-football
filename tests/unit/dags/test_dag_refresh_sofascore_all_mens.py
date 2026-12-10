@@ -131,7 +131,7 @@ def test_refresh_dag_runs_three_times_a_day_with_one_bounded_batch(
     operators = _operators()
 
     assert dag.dag_id == "dag_refresh_sofascore_all_mens"
-    assert dag.schedule == "30 0,8,15 * * *"
+    assert dag.schedule == "30 1,9,18 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
     assert dag._dag_kwargs["catchup"] is False
     assert dag._dag_kwargs["dagrun_timeout"] == timedelta(hours=7)

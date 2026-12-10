@@ -1594,8 +1594,8 @@ with DAG(
     dag_id=DAG_ID,
     default_args=DEFAULT_ARGS,
     description="Current season of every adult-men SofaScore tournament, 3x/day",
-    # After the European evening, in the morning, after the daily ingest.
-    schedule="30 0,8,15 * * *",
+    # Staggered away from 00:00 FBref, 08:10 backup, and 16:00/21:00 players runs.
+    schedule="30 1,9,18 * * *",
     start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,

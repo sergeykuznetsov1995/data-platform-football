@@ -63,7 +63,7 @@ def test_players_dag_runs_four_times_a_day_with_one_bounded_serial_batch(clean_e
     operators = _operators()
 
     assert dag.dag_id == "dag_players_sofascore_all_mens"
-    assert dag.schedule == "0 7,12,17,22 * * *"
+    assert dag.schedule == "0 5,11,16,21 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
     assert dag._dag_kwargs["max_active_tasks"] == 1
     assert dag._dag_kwargs["catchup"] is False
