@@ -63,11 +63,12 @@ WORKLOAD_ARTIFACT = os.environ.get(
     "/opt/airflow/runtime/sofascore/proxy_budget_canary.json",
 )
 
-# The lane's own timings.  Runs start at 07:00, 12:00, 17:00 and 22:00 UTC and
-# may last 4.5 h; the old fixed 03:30-06:00 delivery-window avoidance is gone
+# The lane's own timings.  Runs start at 05:00, 11:00, 16:00 and 21:00 UTC
+# (deconflicted from 06:00/12:00 FBref, 18:30 refresh, and 22:00 WhoScored)
+# and may last 4.5 h; the old fixed 03:30-06:00 delivery-window avoidance is gone
 # (delivery is dynamic now), so the cadence only has to keep consecutive runs
 # from overlapping each other.
-PLAYERS_SCHEDULE = "0 7,12,17,22 * * *"
+PLAYERS_SCHEDULE = "0 5,11,16,21 * * *"
 PLAYERS_DAGRUN_TIMEOUT = timedelta(hours=4, minutes=30)
 # The batch runs SERIALLY on one pool slot, and a scope may be attempted twice
 # (``retries=1``), so the window has to hold BOTH attempts (lesson of Sol
