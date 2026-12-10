@@ -219,3 +219,17 @@ def test_parallel_children_finish_before_match_or_error(fail):
     assert len(closed) == 3 and closed == set(managers.values())
     assert sorted(call["table"] for call in trino.calls) == sorted(children if fail else WRITE_ORDER)
     assert all(call["delete_filter"] == delete_filter("eng.1", 2020, [1]) for call in trino.calls)
+
+
+def test_brand_new_matches_skip_prior_child_table_scans():
+    """History batches with no previously published played matches skip lineup/team_stats reads."""
+    trino = GroupTrino()
+    batch = _edition(2020, _match(101, "aa"), _match(102, "aa"))
+    scope = delete_filter("eng.1", 2020, [101, 102])
+
+    write_ready_batches([batch], trino=trino)
+
+    assert trino.reads == [(MATCH_TABLE, scope)]
+    assert len(trino.tables[MATCH_TABLE]) == 2
+    assert len(trino.tables[LINEUP_TABLE]) == 80
+    assert len(trino.tables[TEAM_STATS_TABLE]) == 4

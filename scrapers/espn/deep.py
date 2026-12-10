@@ -40,6 +40,9 @@ from .wave import _fetch, _raw_ref
 _PLAYER_ENDPOINTS = (EndpointType.ROSTER, EndpointType.PLAYER_STATISTICS)
 # Match TrinoBudget's 60 s per-table scan interval (#2130 / #1986).
 LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
+# Same-edition Stage 2 (players) matches published together under one edition
+# lock so TrinoBudget pays one cooldown per batch instead of per match.
+DEEP_PLAYERS_BATCH = 5
 # not_applicable is requeued once a later Summary captures the lineup.
 PLAYERS_PENDING_SQL = (
     "SELECT t.event_id FROM iceberg.bronze.espn_team_stats t "
@@ -232,6 +235,130 @@ def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, 
         return True
 
 
+def publish_players_batch(*, trino, slug, year, items, state_dir=None, replace_frame=None):
+    """Publish a batch of same-edition matches' player statistics under one lock.
+
+    Each entry of ``items`` is ``(event_id, rosters, players, manifest, has_xg,
+    skip_if_captured)``.  Returns ``(completed_count, not_applicable_count)``.
+    """
+    if not items:
+        return 0, 0
+    event_ids = [int(item[0]) for item in items]
+    if len(set(event_ids)) != len(event_ids):
+        raise EspnParseError("duplicate event_id in player batch")
+    scope = delete_filter(slug, year, event_ids)
+    with edition_lock(slug, year, state_dir):
+        matches_by_id: dict[int, dict] = {}
+        for row in stored_rows(trino, MATCH_TABLE, scope):
+            eid = int(row["event_id"])
+            if eid in matches_by_id:
+                raise EspnParseError("player publication found duplicate match rows")
+            matches_by_id[eid] = row
+        teams_by_id: dict[int, list[dict]] = {}
+        for row in stored_rows(trino, TEAM_STATS_TABLE, scope):
+            teams_by_id.setdefault(int(row["event_id"]), []).append(row)
+
+        active = []
+        captured_ids = []
+        for event_id, rosters, players, manifest, has_xg, skip_if_captured in items:
+            eid = int(event_id)
+            match = matches_by_id.get(eid)
+            if match is None or match["deep_state"] != "completed":
+                raise EspnParseError("player publication needs a completed first stage")
+            team_rows = teams_by_id.get(eid, [])
+            expected = {match["home_team_id"], match["away_team_id"]}
+            if len(team_rows) != 2 or {row["team_id"] for row in team_rows} != expected:
+                raise EspnParseError("player publication needs both team rows")
+            envelopes = {row["team_id"]: json.loads(row["deep_stats_json"] or "{}") for row in team_rows}
+            states = {envelope.get("players_state") for envelope in envelopes.values()}
+            if states != {"pending"} and not (
+                states == {"not_applicable"} and rosters is not None
+                and match["lineup_state"] == "captured"
+            ):
+                continue
+            if rosters is None:
+                if match["lineup_state"] == "captured":
+                    if skip_if_captured:
+                        continue
+                    raise EspnParseError("captured lineup needs player statistics")
+            else:
+                if match["lineup_state"] != "captured" or set(rosters) != expected:
+                    raise EspnParseError("rosters differ from the Summary match")
+                captured_ids.append(eid)
+            active.append((eid, rosters, players, manifest, has_xg, team_rows, envelopes, expected))
+
+        if not active:
+            return 0, 0
+
+        lineup_by_id: dict[int, list[dict]] = {}
+        if captured_ids:
+            lineup_scope = delete_filter(slug, year, captured_ids)
+            for row in stored_rows(trino, LINEUP_TABLE, lineup_scope):
+                lineup_by_id.setdefault(int(row["event_id"]), []).append(row)
+
+        stamp = BatchStamp(uuid.uuid4().hex, datetime.now(timezone.utc).replace(tzinfo=None))
+        combined_lineup: list[dict] = []
+        lineup_keys: list[tuple[str, int, int]] = []
+        combined_teams: list[dict] = []
+        team_keys: list[tuple[str, int, int]] = []
+        completed_count = 0
+        not_applicable_count = 0
+
+        for eid, rosters, players, manifest, has_xg, team_rows, envelopes, expected in active:
+            if rosters is None:
+                states = dict.fromkeys(expected, {"players_state": "not_applicable"})
+                not_applicable_count += 1
+            else:
+                lineup = lineup_by_id.get(eid, [])
+                _check_roster(rosters, lineup)
+                played = {(team_id, athlete) for team_id, roster in rosters.items()
+                          for athlete, flag in roster.items() if flag}
+                if set(players) != played:
+                    raise EspnParseError("player statistics are incomplete")
+                for row in lineup:
+                    player = players.get((row["team_id"], row["athlete_id"]))
+                    if player is not None:
+                        body, entry = player
+                        row["deep_stats_json"] = canonical_json({
+                            "parser_version": PARSER_VERSION, "has_xg": has_xg,
+                            "statistics": mask_xg(body, has_xg), "manifest": entry,
+                        })
+                        row["_batch_id"], row["_ingested_at"] = stamp.batch_id, stamp.ingested_at
+                states = {
+                    team_id: {
+                        "players_state": "completed",
+                        "unused": sorted(athlete for athlete, flag in roster.items() if not flag),
+                        "roster_manifest": [entry for entry in manifest if entry["team_id"] == team_id],
+                    }
+                    for team_id, roster in rosters.items()
+                }
+                if lineup:
+                    combined_lineup.extend(lineup)
+                    lineup_keys.append((slug, int(year), eid))
+                completed_count += 1
+            for row in team_rows:
+                row["deep_stats_json"] = canonical_json({**envelopes[row["team_id"]], **states[row["team_id"]]})
+                row["_batch_id"], row["_ingested_at"] = stamp.batch_id, stamp.ingested_at
+            combined_teams.extend(team_rows)
+            team_keys.append((slug, int(year), eid))
+
+        if combined_lineup:
+            pa.Table.from_pylist(combined_lineup, schema=TABLES[LINEUP_TABLE])
+        pa.Table.from_pylist(combined_teams, schema=TABLES[TEAM_STATS_TABLE])
+        if combined_lineup:
+            _replace(
+                trino, LINEUP_TABLE, TABLES[LINEUP_TABLE], combined_lineup,
+                delete_filter(slug, year, [key[2] for key in lineup_keys]),
+                stamp, replace_frame=replace_frame, match_keys=lineup_keys,
+            )
+        _replace(
+            trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], combined_teams,
+            delete_filter(slug, year, [key[2] for key in team_keys]),
+            stamp, replace_frame=replace_frame, match_keys=team_keys,
+        )
+        return completed_count, not_applicable_count
+
+
 def _build_deep_plan_query(live_targets, now, probe_editions, full_editions):
     """Build one single-scan espn_match query for live debt and deep candidates."""
     needed = sorted({(slug, int(year)) for slug, year in (*probe_editions, *full_editions)})
@@ -419,24 +546,16 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
             manifest.append({"team_id": int(team_id), **_manifest(result)})
         return teams
 
-    def players_for(slug, year, event_id, depth, match_info):
+    def fetch_players_item(slug, event_id, depth, match_info, preloaded_lineup):
         home_team_id, away_team_id, lineup_state = match_info
-        scope = delete_filter(slug, year, [event_id])
-        state_dir = client_state_dir(client)
         if lineup_state != "captured":
-            check()
-            report["players_not_applicable"] += int(publish_players(
-                trino=trino, slug=slug, year=year, event_id=event_id, rosters=None,
-                players={}, manifest=[], has_xg=depth.has_xg, state_dir=state_dir,
-                replace_frame=replace_frame, skip_if_captured=True))
-            return depth
-        lineup = stored_rows(trino, LINEUP_TABLE, scope)
+            return depth, (event_id, None, {}, [], depth.has_xg, True)
         manifest, rosters, players = [], {}, {}
         for team_id in (int(home_team_id), int(away_team_id)):
             result, rosters[team_id] = fetch_player(urls.roster(slug, event_id, team_id), parse_roster)
             manifest.append({"team_id": team_id, **_manifest(result)})
         # Identity first: a foreign roster spends no player requests.
-        _check_roster(rosters, lineup)
+        _check_roster(rosters, preloaded_lineup)
         for team_id, roster in rosters.items():
             for athlete, played in roster.items():
                 if played:
@@ -453,13 +572,46 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                 *({"event_id": event_id, **entry} for _, entry in players.values()),
             ]))
             queue_depth(depth)
-        client.flush()  # raw-before-Bronze for every roster and player body
-        check()
-        report["players_completed"] += int(publish_players(
-            trino=trino, slug=slug, year=year, event_id=event_id, rosters=rosters,
-            players=players, manifest=manifest, has_xg=has_xg, state_dir=state_dir,
-            replace_frame=replace_frame))
-        return depth
+        return depth, (event_id, rosters, players, manifest, has_xg, False)
+
+    def publish_prepared_players(slug, year, prepared, player_retries):
+        if not prepared:
+            return
+        state_dir = client_state_dir(client)
+        if len(prepared) > 1:
+            try:
+                completed_cnt, na_cnt = publish_players_batch(
+                    trino=trino, slug=slug, year=year, items=prepared,
+                    state_dir=state_dir, replace_frame=replace_frame,
+                )
+                report["players_completed"] += completed_cnt
+                report["players_not_applicable"] += na_cnt
+                for item in prepared:
+                    eid = int(item[0])
+                    if eid in player_retries:
+                        pending_player_retries[(slug, year, eid)] = None
+                return
+            except (EspnParseError, EspnTransportError):
+                pass
+        # Single match (or fault-isolating fallback after a batch validation error).
+        for event_id, rosters, players, manifest, has_xg, skip_if_captured in prepared:
+            try:
+                published = publish_players(
+                    trino=trino, slug=slug, year=year, event_id=event_id,
+                    rosters=rosters, players=players, manifest=manifest,
+                    has_xg=has_xg, state_dir=state_dir,
+                    replace_frame=replace_frame, skip_if_captured=skip_if_captured,
+                )
+                if rosters is None:
+                    report["players_not_applicable"] += int(published)
+                else:
+                    report["players_completed"] += int(published)
+                if event_id in player_retries:
+                    pending_player_retries[(slug, year, int(event_id))] = None
+            except (EspnParseError, EspnTransportError) as exc:
+                pending_player_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
+                report["players_failed"] += 1
+                errors.append(f"{slug}:{year}:{event_id}: players: {type(exc).__name__}: {exc}")
 
     registry = {}
     try:
@@ -687,22 +839,55 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
             pending_players.sort(key=lambda event_id: (
                 event_id in player_retries, player_retries.get(event_id) or min_utc, event_id,
             ))
-            for event_id in pending_players:
-                retry_after = player_retries.get(event_id)
-                if retry_after is not None and now_fn() < retry_after:
-                    continue
+            ready_players = [
+                event_id for event_id in pending_players
+                if (retry_after := player_retries.get(event_id)) is None or now_fn() >= retry_after
+            ]
+            for start in range(0, len(ready_players), DEEP_PLAYERS_BATCH):
+                chunk = ready_players[start : start + DEEP_PLAYERS_BATCH]
                 check()
-                # No deferral on interruption: the next run resumes from raw.
-                try:
-                    depth = players_for(slug, year, event_id, depth, match_info[event_id])
-                    if event_id in player_retries:
-                        pending_player_retries[(slug, year, int(event_id))] = None
-                except (LaneClosed, AllOriginsBlocked, DailyCapExceeded):
-                    raise
-                except (EspnParseError, EspnTransportError) as exc:
-                    pending_player_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
-                    report["players_failed"] += 1
-                    errors.append(f"{slug}:{year}:{event_id}: players: {type(exc).__name__}: {exc}")
+                captured_ids = [eid for eid in chunk if match_info[eid][2] == "captured"]
+                lineup_by_event: dict[int, list[dict]] = {}
+                if captured_ids:
+                    for row in stored_rows(trino, LINEUP_TABLE, delete_filter(slug, year, captured_ids)):
+                        lineup_by_event.setdefault(int(row["event_id"]), []).append(row)
+                prepared = []
+                interrupted: BaseException | None = None
+                for event_id in chunk:
+                    try:
+                        check()
+                        depth, item = fetch_players_item(
+                            slug, event_id, depth, match_info[event_id],
+                            lineup_by_event.get(event_id, []),
+                        )
+                        prepared.append(item)
+                    except (LaneClosed, AllOriginsBlocked, DailyCapExceeded) as exc:
+                        interrupted = exc
+                        break
+                    except (EspnParseError, EspnTransportError) as exc:
+                        pending_player_retries[(slug, year, int(event_id))] = now_fn() + timedelta(days=1)
+                        report["players_failed"] += 1
+                        errors.append(f"{slug}:{year}:{event_id}: players: {type(exc).__name__}: {exc}")
+                if prepared:
+                    if depth.has_xg is True:
+                        prepared = [
+                            (eid, r, p, m, True, skip) for eid, r, p, m, _, skip in prepared
+                        ]
+                    should_publish = (
+                        interrupted is None
+                        or (
+                            isinstance(interrupted, LaneClosed)
+                            and str(interrupted) == "deadline"
+                            and not history_stopped(stop_file)
+                        )
+                    )
+                    if should_publish:
+                        client.flush()  # raw-before-Bronze for every roster and player body
+                        if interrupted is None:
+                            check()
+                        publish_prepared_players(slug, year, prepared, player_retries)
+                if interrupted is not None:
+                    raise interrupted
     except (LaneClosed, AllOriginsBlocked, DailyCapExceeded) as exc:
         report["reason"] = str(exc)
     finally:

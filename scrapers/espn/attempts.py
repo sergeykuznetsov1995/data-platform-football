@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .journal import _execute, _literal
+from .journal import _execute, _literal, ops_table_exists
 from .pace import utc
 
 logger = logging.getLogger(__name__)
@@ -200,7 +200,7 @@ class AttemptJournal:
         return created <= start < end and bool(rows) and all(attempt_covered(r) for r in rows)
 
     def flush(self, conn, *, max_batches=None, blocking=True, before=None, lane=None,
-              measured=None, batch_size=200):
+              measured=None, batch_size=500):
         """Recover dirty starts/results, idempotently, in batches.
 
         ``lane``/``measured`` select one owner's rows (None = every worker's rows); an
@@ -216,9 +216,10 @@ class AttemptJournal:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
                 return 0
-            _execute(conn, 'CREATE SCHEMA IF NOT EXISTS iceberg.ops')
-            columns = ', '.join(f'{name} {kind}' for name, kind in ATTEMPT_COLUMNS)
-            _execute(conn, f'CREATE TABLE IF NOT EXISTS {ATTEMPT_TABLE} ({columns})')
+            if not ops_table_exists(conn, 'espn_http_attempt_v1'):
+                _execute(conn, 'CREATE SCHEMA IF NOT EXISTS iceberg.ops')
+                columns = ', '.join(f'{name} {kind}' for name, kind in ATTEMPT_COLUMNS)
+                _execute(conn, f'CREATE TABLE IF NOT EXISTS {ATTEMPT_TABLE} ({columns})')
             count = self._flush_locked(conn, max_batches=max_batches, before=before, lane=lane,
                                        measured=measured, batch_size=batch_size)
             logger.info('ESPN attempts published: %d rows, lane=%s, %.1fs',

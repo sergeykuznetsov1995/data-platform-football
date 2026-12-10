@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from threading import RLock
-from .journal import _execute, _literal
+from .journal import _execute, _literal, ops_table_exists
 
 DEPTH_TABLE = "iceberg.ops.espn_depth_v1"
 RETRY_TABLE = "iceberg.ops.espn_deep_retry_v1"
@@ -35,10 +35,21 @@ class Depth:
 
 
 def ensure_depth_table(conn):
+    missing_depth = not ops_table_exists(conn, "espn_depth_v1")
+    missing_retries = [
+        table for table, name in (
+            (RETRY_TABLE, "espn_deep_retry_v1"),
+            (PLAYER_RETRY_TABLE, "espn_deep_player_retry_v1"),
+        )
+        if not ops_table_exists(conn, name)
+    ]
+    if not missing_depth and not missing_retries:
+        return
     _execute(conn, "CREATE SCHEMA IF NOT EXISTS iceberg.ops")
-    columns = ", ".join(f"{name} {kind}" for name, kind in DEPTH_COLUMNS)
-    _execute(conn, f"CREATE TABLE IF NOT EXISTS {DEPTH_TABLE} ({columns})")
-    for table in (RETRY_TABLE, PLAYER_RETRY_TABLE):
+    if missing_depth:
+        columns = ", ".join(f"{name} {kind}" for name, kind in DEPTH_COLUMNS)
+        _execute(conn, f"CREATE TABLE IF NOT EXISTS {DEPTH_TABLE} ({columns})")
+    for table in missing_retries:
         _execute(conn, f"CREATE TABLE IF NOT EXISTS {table} (competition_slug varchar, "
                  "source_season_year integer, event_id bigint, retry_after timestamp(6))")
 
