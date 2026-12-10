@@ -1510,7 +1510,7 @@ def _load_maintenance_registry(path: Path) -> Any:
 
 
 ROTATE_INTERVAL = timedelta(hours=1)
-COMPRESS_AFTER_DAYS = 2
+COMPRESS_AFTER_DAYS = 1
 _rotated_at: dict[str, datetime] = {}
 
 

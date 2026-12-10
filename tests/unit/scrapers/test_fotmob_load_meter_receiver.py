@@ -363,8 +363,26 @@ def test_cli_heartbeat_writes_one_record(tmp_path, capsys):
     files = list((tmp_path / "root" / "raw").glob("*-hb.jsonl"))
     assert [path.name for path in files] == ["20261102-000000-hb.jsonl"]
     assert meter.read_raw(files) == [receiver.build_heartbeat(
-        root_tables=[], window_start="2026-11-01T23:59:00Z", window_end="2026-11-02T00:00:00Z", discovered_tables=TABLES)]
+        root_tables=[], window_start="2026-11-01T23:58:00Z", window_end="2026-11-02T00:00:00Z", discovered_tables=TABLES)]
     assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+
+def test_cli_heartbeat_overlap_prevents_jitter_no_sample_gaps(tmp_path):
+    discovered = tmp_path / "discovered.json"
+    discovered.write_text(json.dumps({"discovered_tables": TABLES}), encoding="utf-8")
+    root = tmp_path / "root"
+    start = meter.utc_datetime("2026-11-01T00:00:00Z")
+    for minute in range(1, 1441):
+        jitter = 2 if minute % 7 == 0 else 1
+        end = start + timedelta(minutes=minute, seconds=jitter)
+        assert receiver.main([
+            "heartbeat", "--root", str(root), "--discovered", str(discovered),
+            "--status", "ok", "--window-end", meter.utc_text(end),
+        ]) == 0
+    records = meter.read_raw(sorted((root / "raw").glob("*-hb.jsonl")))
+    _minutes, day = meter.aggregate_day(records, "2026-11-01")
+    assert day["coverage_minutes_total"] == 1440
+    assert day["gap_intervals_total"] == []
 
 
 def test_cli_heartbeat_error_prints_type_only(tmp_path, capsys):

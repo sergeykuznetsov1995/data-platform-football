@@ -854,10 +854,21 @@ def main(argv=None):
     for cmd in (daily, morning):
         cmd.add_argument("--root", required=True, type=Path)
         cmd.add_argument("--date")
+    beat = commands.add_parser("heartbeat")
+    beat.add_argument("--root", required=True, type=Path)
+    beat.add_argument("--health-url", required=True)
+    beat.add_argument("--status", choices=("ok", "down"), default="ok")
     args = parser.parse_args(argv)
     if args.command == "render":
         print(render(args.root, args.date))
         return 0
+    if args.command == "heartbeat":
+        try:
+            heartbeat(args.root, now_utc().replace(microsecond=0), args.status, args.health_url)
+            return 0
+        except (ValueError, OSError, sqlite3.Error, OverflowError) as exc:
+            print(f"clubelo_meter: {type(exc).__name__}", file=sys.stderr)
+            return 1
     try:
         day = day_value(args.date) if args.date is not None else now_utc().date() - DAY
         report = aggregate(args.root, day, args.monitor)

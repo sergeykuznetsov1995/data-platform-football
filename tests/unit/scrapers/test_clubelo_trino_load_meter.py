@@ -1182,3 +1182,25 @@ def test_clubelo_silver_ctas_reads_ddl_pass_and_enforce_boundaries(tmp_path):
     failed_ctas["metadata"]["queryState"] = "FAILED"
     failed_ctas["failureInfo"] = {"errorCode": 1}
     assert club.classify(failed_ctas, None)["uncertain"] is True
+
+
+def test_cli_heartbeat_command(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "club"
+    sink = club.Sink(root)
+    minute_ts = int((NOW - club.MINUTE).timestamp())
+    monkeypatch.setattr(club, "now_utc", lambda: NOW)
+    monkeypatch.setattr(club, "receipt", lambda url: {
+        "enabled": True,
+        "ready": True,
+        "store": sink.token,
+        "started": (NOW - timedelta(hours=1)).isoformat(),
+        "checked": NOW.isoformat(),
+        "uptime": 3600.0,
+        "event_minutes": [minute_ts],
+    })
+    assert club.main(["heartbeat", "--root", str(root), "--health-url", "http://127.0.0.1:18084/clubelo-healthz"]) == 0
+    assert query(root, "SELECT start, ok FROM minutes") == [(minute_ts, 1)]
+
+    monkeypatch.setattr(club, "receipt", lambda url: (_ for _ in ()).throw(OSError("down")))
+    assert club.main(["heartbeat", "--root", str(root), "--health-url", "http://127.0.0.1:18084/clubelo-healthz"]) == 1
+    assert "clubelo_meter:" in capsys.readouterr().err
