@@ -150,6 +150,23 @@ busy_reason() {
   fi
 }
 set_accepted() { echo "$1" > "$ACCEPTED_F.tmp" && mv "$ACCEPTED_F.tmp" "$ACCEPTED_F"; }
+# Отпечаток общих модулей в бою: пока ни master ($SHA), ни $SHARED_PATHS в $TREE не менялись,
+# повторный ночной тик не гоняет pytest и не шлёт дублирующий Telegram-спам каждый час,
+# но автоматически разблокируется сразу после ручной доставки недостающего общего модуля в $TREE.
+shared_sig() {
+  (
+    cd "$TREE" 2>/dev/null || { printf 'NO_TREE\n'; exit 0; }
+    for p in $SHARED_PATHS; do
+      if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'M %s\n' "$p"; fi
+    done
+    LC_ALL=C find $SHARED_PATHS \( -path '*/__pycache__' -o -name '*.pyc' \) -prune \
+      -o -type l -print -o -type f -print 2>/dev/null | LC_ALL=C sort | while IFS= read -r f; do
+      if [ -L "$f" ]; then printf 'L %s %s\n' "$f" "$(readlink "$f")"
+      else sha256sum "$f" 2>/dev/null || printf 'E %s\n' "$f"
+      fi
+    done
+  ) | sha256sum | cut -c1-12
+}
 
 exec 9>"$STATE/clubelo-auto-deliver.lock"
 flock -n 9 || { log "другой запуск держит замок — выход"; exit 0; }
@@ -200,6 +217,11 @@ ACC=$(cat "$ACCEPTED_F" 2>/dev/null)
 [ "$(md5sum < "$SELF" | cut -c1-32)" = "$(g show "$SHA:deploy/clubelo/auto_deliver.sh" 2>/dev/null | md5sum | cut -c1-32)" ] \
   || stop "копия автомата отстала от master ${SHA:0:7}, переустанови: cp из master (README)"
 # Кандидат фиксирован SHA; shared целиком заменяются снимком боя, включая удаления.
+COMPAT_BLOCKED="$STATE/clubelo-compat-blocked-${SHA:0:12}-$(shared_sig)"
+if [ "$MODE" = night ] && [ -f "$COMPAT_BLOCKED" ]; then
+  log "СТОП: ОТМЕНА: совместимость ClubElo с общими модулями не подтверждена (повтор ${SHA:0:12}, алерт уже отправлен)"
+  exit 1
+fi
 COMPAT=$(mktemp -d) || stop "ОТМЕНА: временная копия"
 trap 'rm -rf "${COMPAT:?}"; [ -z "${CHECK_WORK:-}" ] || rm -rf "${CHECK_WORK:?}"' EXIT
 g archive "$SHA" | tar -x -C "$COMPAT" || stop "ОТМЕНА: git archive кандидата"
@@ -207,8 +229,11 @@ CHECKER="$COMPAT/deploy/clubelo/check_compatibility.py"
 CHECK_PY="${CHECK_PY:-/root/.venvs/dpf-test/bin/python}"
 # Внешний timeout покрывает также чтение/копирование и ошибки тестового окружения.
 # 990 с: внутренний бюджет чекера поднят до 900 с — набор ClubElo вырос до ~442 с (21.11).
-timeout 990 "$CHECK_PY" -I "$CHECKER" prepare "$COMPAT" "$TREE" $SHARED_PATHS \
-  || stop "ОТМЕНА: совместимость ClubElo с общими модулями не подтверждена"
+if ! timeout 990 "$CHECK_PY" -I "$CHECKER" prepare "$COMPAT" "$TREE" $SHARED_PATHS; then
+  [ "$MODE" = night ] && touch "$COMPAT_BLOCKED"
+  stop "ОТМЕНА: совместимость ClubElo с общими модулями не подтверждена"
+fi
+rm -f "$STATE"/clubelo-compat-blocked-*
 log "база ${ACC:0:7} → master ${SHA:0:7}; совместимость общих модулей проверена"
 
 # --- бой = база ИЛИ target: ранее вручную доставленные файлы допустимы.

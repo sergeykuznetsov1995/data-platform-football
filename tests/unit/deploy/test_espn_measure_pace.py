@@ -28,11 +28,25 @@ class Clock:
         return self.now
 
 
+class _StubCursor:
+    def execute(self, _sql):
+        return None
+    def fetchall(self):
+        return []
+    def close(self):
+        return None
+
+
+class _StubConnection:
+    def cursor(self):
+        return _StubCursor()
+
+
 class Trino:
     def __init__(self):
         self.debt = 0
         self.owner = threading.get_ident()
-        self.connection = object()
+        self.connection = _StubConnection()
         self.unknown = False
     def execute_query(self, sql, *args):
         assert threading.get_ident() == self.owner
@@ -677,6 +691,9 @@ class AsyncSQL:
     def execute_query(self, sql):
         assert threading.get_ident() == self.owner
         return [[0]] if 'AS debt' in sql else [['eng.1', 100, 100, 0, 0, 0, None, 0]]
+    def cursor(self):
+        assert threading.get_ident() == self.owner
+        return _StubCursor()
     def close(self):
         assert threading.get_ident() == self.owner
         self.closed = True
@@ -992,13 +1009,14 @@ def test_bounded_outbox_retries_exact_versions_and_final_cutoff(tmp_path, monkey
                 fail[0] = False
                 raise RuntimeError('commit acknowledgement lost')
     monkeypatch.setattr(attempts, '_execute', execute)
+    conn = _StubConnection()
     with pytest.raises(RuntimeError):
-        journal.flush(object(), max_batches=1)
+        journal.flush(conn, max_batches=1, batch_size=200)
     assert journal.pending() == 202
-    assert journal.flush(object(), max_batches=1) == 200
+    assert journal.flush(conn, max_batches=1, batch_size=200) == 200
     assert queries[0] == queries[1]  # same attempt IDs and values on replay
     assert journal.pending() == 2
-    result = drain_publication(journal, SimpleNamespace(connection=object()),
+    result = drain_publication(journal, SimpleNamespace(connection=conn),
                                PaceStore(tmp_path / 'pace.sqlite3'), lambda: START + timedelta(seconds=10),
                                START + timedelta(seconds=10))
     assert result['pending'] == 0 and result['published'] == 1 and result['error'] is None
@@ -1732,7 +1750,7 @@ def test_background_publication_sweeps_large_tail_in_bounded_batches(tmp_path, m
         if sql.startswith('MERGE'):
             merges.append(sql)
     monkeypatch.setattr(attempts, '_execute', execute)
-    assert _publisher(journal)._publish(SimpleNamespace(connection=object())) == 4503
+    assert _publisher(journal)._publish(SimpleNamespace(connection=_StubConnection())) == 4503
     assert [sql.count("'summary'") for sql in merges] == [2000, 2000, 503]
     assert max(len(sql) for sql in merges) < 1_000_000  # Trino default query.max-length
     assert journal.pending() == 0
@@ -1743,7 +1761,7 @@ def test_background_publication_stops_when_interval_is_spent(tmp_path, monkeypat
     journal = AttemptJournal(tmp_path / 'outbox.sqlite3', utcnow_fn=lambda: START)
     _seed_tail(journal, 4500)
     monkeypatch.setattr(attempts, '_execute', lambda conn, sql: None)
-    assert _publisher(journal, publish_seconds=0)._publish(SimpleNamespace(connection=object())) == 2000
+    assert _publisher(journal, publish_seconds=0)._publish(SimpleNamespace(connection=_StubConnection())) == 2000
     assert journal.pending() == 2500
 
 
@@ -1755,7 +1773,7 @@ def test_final_drain_uses_large_batches(tmp_path, monkeypatch):
     merges = []
     monkeypatch.setattr(attempts, '_execute',
                         lambda conn, sql: merges.append(sql) if sql.startswith('MERGE') else None)
-    result = drain_publication(journal, SimpleNamespace(connection=object()),
+    result = drain_publication(journal, SimpleNamespace(connection=_StubConnection()),
                                PaceStore(tmp_path / 'pace.sqlite3'), lambda: START + timedelta(seconds=10),
                                START + timedelta(seconds=10))
     assert result['published'] == 2500 and result['pending'] == 0 and len(merges) == 2

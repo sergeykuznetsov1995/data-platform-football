@@ -234,6 +234,31 @@ def test_incompatible_shared_cancels_before_writes(stand: Stand, kind: str) -> N
     assert not (stand.state / "clubelo-inflight").exists()
 
 
+def test_incompatible_shared_alerts_once_until_shared_or_master_changes(stand: Stand) -> None:
+    sha = stand.master({
+        "scrapers/base/only_master.py": "VALUE = 1\n",
+        MAIN: "from scrapers.base.only_master import VALUE\n",
+    })
+    first = stand.run()
+    assert first.returncode == 1
+    assert "ОТМЕНА: совместимость" in first.stdout
+    assert stand.tg().count("sendMessage") == 1
+    assert len(list(stand.state.glob("clubelo-compat-blocked-*"))) == 1
+
+    # Повторный часовой тик при тех же master и $TREE не шлёт второй Telegram-алерт.
+    second = stand.run()
+    assert second.returncode == 1
+    assert "алерт уже отправлен" in second.stdout
+    assert stand.tg().count("sendMessage") == 1
+
+    # После ручной доставки нового общего модуля в $TREE тот же коммит master доставляется без блока.
+    (stand.tree / "scrapers/base/only_master.py").write_text("VALUE = 1\n", encoding="utf-8")
+    third = stand.run()
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert stand.accepted() == sha
+    assert not list(stand.state.glob("clubelo-compat-blocked-*"))
+
+
 @pytest.mark.parametrize("method", [None, "__init__", "create_session", "get", "destroy_session", "close"])
 def test_solver_api_checked_before_writes(stand: Stand, method: str | None) -> None:
     path = "scrapers/base/flaresolverr_client.py"
