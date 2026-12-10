@@ -1,4 +1,4 @@
-"""ESPN current-data waves: 00/06/12/18 UTC, bounded Bronze publications.
+"""ESPN current-data waves: 01:20/07:20/13:20/19:20 UTC, bounded Bronze publications.
 
 Lives in ``deploy/espn/dags/`` — the DAG folder of the ``espn-airflow``
 project (mounted by #1507), not ``dags/``: a new file there changes the
@@ -27,7 +27,7 @@ from airflow.operators.python import PythonOperator
 logger = logging.getLogger(__name__)
 
 DAG_ID = "dag_espn_current"
-SCHEDULE = "0 0,6,12,18 * * *"
+SCHEDULE = "20 1,7,13,19 * * *"
 # Pool of the live lane; created by the espn-airflow delivery (#1507).
 LIVE_POOL = "espn_live"
 RUN_TASK_ID = "run_tournament"

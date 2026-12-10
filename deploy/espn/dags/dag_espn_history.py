@@ -29,7 +29,7 @@ from airflow.operators.python import PythonOperator
 logger = logging.getLogger(__name__)
 
 DAG_ID = "dag_espn_history"
-SCHEDULE = "*/30 * * * *"
+SCHEDULE = "7,37 * * * *"
 # Pool of the history lane; created by the espn-live delivery from pools.json.
 HISTORY_POOL = "espn_history"
 RUN_TASK_ID = "run_history"
