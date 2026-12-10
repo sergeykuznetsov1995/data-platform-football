@@ -29,7 +29,7 @@ def dag_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module._real_run_deep = module._run_deep
-    module._run_deep = lambda trino, context: {"reason": "offline stub"}
+    module._run_deep = lambda trino, context, *, deadline=None: {"reason": "offline stub"}
     return module
 
 
@@ -223,9 +223,7 @@ def test_deep_runs_on_first_half_of_hour_and_skips_odd_ticks_unless_history_idle
 
     # Second half of hour (:37) when history finishes IDLE with time remaining: deep runs as fallback.
     deep_calls.clear()
-    future_odd = datetime.now(timezone.utc).replace(minute=37, second=0, microsecond=0)
-    if datetime.now(timezone.utc) >= future_odd + dag_module.BUDGET:
-        future_odd = future_odd + timedelta(hours=1)
+    future_odd = datetime.now(timezone.utc).replace(minute=37, second=0, microsecond=0) + timedelta(hours=1)
     monkeypatch.setattr(history, "run_history", lambda **kw: history.HistoryRun(history.IDLE, 0, 0, 0))
     res_idle = dag_module.run_history(run_id="idle", dag_run=SimpleNamespace(start_date=future_odd))
     assert res_idle["deep"] == {"reason": "ok"}

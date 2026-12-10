@@ -3,7 +3,7 @@
 Lives in ``deploy/espn/dags/`` next to ``dag_espn_current`` (the espn-live DAG
 folder, #1507), never in ``dags/``.  Paused on creation; the owner unpauses it.
 
-prepare -> run_history (up to 2 min deep, then history within the same 12 min).  The logic is ``scrapers.espn.history``: one run walks
+prepare -> run_history (up to 3 min deep on even ticks, then history within the same 12 min).  The logic is ``scrapers.espn.history``: one run walks
 the queue ``iceberg.ops.espn_history_queue_v1`` until it is empty, the time
 budget (12 min from the DAG run start) ends, the live lane has a debt, the gate closes the
 ``history`` lane or the stop file appears; each of those is a clean end.
