@@ -23,9 +23,9 @@ rollback на time-window E1-E7 этапов medallion-redesign'а (см.
 WhoScored сохраняет 14d для оперативного rollback, остальные источники — 3d.
 Это ограничивает metadata churn между weekly run'ами.
 
-Schedule: Sundays 05:00 UTC — chosen to avoid `dag_master_pipeline` (14:00 UTC)
-and Silver/Gold trigger chains. 9 hours of slack before the master pipeline
-starts.
+Schedule: Sundays 19:30 UTC (22:30 MSK) — quiet evening window before the
+22:00 UTC WhoScored run and well clear of the Sunday 06:00 UTC FBref large
+window and `dag_fbref_stage_janitor`.
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ with DAG(
     dag_id="dag_iceberg_maintenance",
     default_args=SILVER_ARGS,
     description="Weekly generic Iceberg cleanup for bronze/silver/gold",
-    schedule="0 5 * * 0",  # Sunday 05:00 UTC — outside serve_predictions window
+    schedule="30 19 * * 0",  # Sunday 19:30 UTC (22:30 MSK) — quiet evening window, off Sunday FBref morning peak
     start_date=datetime(2026, 5, 1),
     catchup=False,
     max_active_runs=1,

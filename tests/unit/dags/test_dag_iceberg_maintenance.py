@@ -35,7 +35,7 @@ def test_weekly_has_single_sweep_task_with_long_timeout() -> None:
     from datetime import timedelta
 
     mod = _load_module()
-    assert mod.dag.schedule == "0 5 * * 0"
+    assert mod.dag.schedule == "30 19 * * 0"
     tasks = {task.task_id: task for task in PythonOperator._instances}
     # The ops manifest moved to the daily maintain_ops task (no duplicate).
     assert set(tasks) == {"maintain_iceberg_tables"}
