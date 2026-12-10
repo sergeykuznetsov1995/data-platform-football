@@ -49,10 +49,11 @@ logger = logging.getLogger(__name__)
 # SofaScore moved to its own daily orchestrator ``dag_sofascore_pipeline``
 # (#951, master paused); re-adding it here without pausing that DAG would
 # double the ingest run and the xref/e3/e4 publication triggers.
+# Legacy soccerdata ESPN (``dag_ingest_espn``) was retired (#1515); native ESPN
+# runs in its own isolated contour.
 TRIGGERED_INGESTION_DAGS = [
     'dag_ingest_fotmob',
     'dag_ingest_matchhistory',
-    'dag_ingest_espn',
     'dag_ingest_clubelo',
 ]
 

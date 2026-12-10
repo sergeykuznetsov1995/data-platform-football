@@ -180,22 +180,6 @@ def minimal_versions():
 # =============================================================================
 
 @pytest.fixture
-def espn_scraper(soccerdata_available, minimal_leagues, minimal_seasons):
-    """ESPN scraper - no Tor required."""
-    if not soccerdata_available:
-        pytest.skip("soccerdata library not installed")
-
-    from scrapers.espn import ESPNScraper
-
-    scraper = ESPNScraper(
-        leagues=minimal_leagues,
-        seasons=minimal_seasons,
-    )
-    yield scraper
-    scraper.close()
-
-
-@pytest.fixture
 def matchhistory_scraper(soccerdata_available, minimal_leagues, minimal_seasons):
     """MatchHistory scraper - no Tor required."""
     if not soccerdata_available:

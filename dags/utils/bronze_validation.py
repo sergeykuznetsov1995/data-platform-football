@@ -2,8 +2,8 @@
 Fail-closed Bronze row-count validation shared by ingest DAGs.
 
 Extracted from ``dag_ingest_whoscored.py`` (issues #106/#110) so that
-``dag_ingest_espn`` / ``dag_ingest_understat`` / ``dag_ingest_sofifa`` reuse
-the same guard (issue #466). Semantics:
+``dag_ingest_understat`` / ``dag_ingest_sofifa`` (and previously
+``dag_ingest_espn``) reuse the same guard (issue #466). Semantics:
 
 * missing ``MIN_ROW_THRESHOLDS`` key -> ``AirflowException`` (no silent-pass)
 * Trino unreachable                  -> ``AirflowException`` (infra, not data)

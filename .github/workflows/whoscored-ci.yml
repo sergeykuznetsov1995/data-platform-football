@@ -397,7 +397,6 @@ jobs:
               /opt/legacy-scraper-venv/bin/python -c "import importlib.metadata as m; import pathlib; import camoufox,playwright,scrapers,selenium,soccerdata; import scrapers.matchhistory.scraper as matchhistory_scraper; assert pathlib.Path(scrapers.__file__).resolve() == pathlib.Path(\"/opt/airflow/scrapers/__init__.py\"); assert pathlib.Path(matchhistory_scraper.__file__).resolve() == pathlib.Path(\"/opt/airflow/scrapers/matchhistory/scraper.py\"); assert m.version(\"wrapper-tls-requests\") == \"1.2.5\""
               for runner in \
                 run_clubelo_scraper.py \
-                run_espn_scraper.py \
                 run_understat_scraper.py \
                 run_sofifa_scraper.py \
                 prepare_sofascore_workload.py \
@@ -971,7 +970,6 @@ jobs:
             tests/unit/dags/test_dag_ingest_sofifa.py \
             tests/unit/dags/test_dag_ingest_understat.py \
             tests/unit/scrapers/test_run_clubelo_scraper.py \
-            tests/unit/scrapers/test_run_espn_scraper.py \
             tests/unit/scrapers/test_run_sofascore_scraper.py \
             tests/unit/scrapers/test_run_sofifa_scraper.py \
             tests/unit/scrapers/test_run_understat_scraper.py \

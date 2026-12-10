@@ -22,25 +22,6 @@ import pytest
 
 
 # =============================================================================
-# ESPN Tests (No Tor Required)
-# =============================================================================
-
-@pytest.mark.integration
-class TestESPNIntegration:
-    """Integration tests for ESPN scraper."""
-
-    def test_read_schedule(self, espn_scraper, skip_if_no_network, integration_delay):
-        """Test reading ESPN schedule with real request."""
-        df = espn_scraper.read_schedule()
-
-        assert df is not None, "DataFrame should not be None"
-        assert isinstance(df, pd.DataFrame), "Result should be a DataFrame"
-        assert len(df) > 0, "DataFrame should not be empty"
-        assert '_source' in df.columns, "Should have metadata column"
-        assert df['_source'].iloc[0] == 'espn', "Source should be 'espn'"
-
-
-# =============================================================================
 # MatchHistory Tests (No Tor Required)
 # =============================================================================
 
@@ -220,13 +201,3 @@ class TestDataQuality:
             # Note: standardized column names start with 'odds_'
             # Original columns start with 'B365', 'BW', etc.
             assert len(odds_cols) >= 0  # May or may not have odds depending on source
-
-    def test_espn_schedule_has_teams(self, espn_scraper, skip_if_no_network, integration_delay):
-        """Verify ESPN schedule has home and away teams."""
-        df = espn_scraper.read_schedule()
-
-        if df is not None and len(df) > 0:
-            # Should have team information
-            has_home = 'home_team' in df.columns or 'home' in str(df.columns).lower()
-            has_away = 'away_team' in df.columns or 'away' in str(df.columns).lower()
-            assert has_home or has_away, "Should have team columns"

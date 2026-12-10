@@ -219,10 +219,10 @@ def test_required_source_gate_waits_for_all_ingestion_and_blocks_transforms():
     # must not appear among the master-triggered ingestion tasks.
     # #951: SofaScore moved to dag_sofascore_pipeline — re-triggering it here
     # would double the ingest run and the publication slot.
+    # #1515: legacy soccerdata ESPN (dag_ingest_espn) was retired.
     expected_ingestion = {
         "ingestion_triggers.trigger_fotmob",
         "ingestion_triggers.trigger_matchhistory",
-        "ingestion_triggers.trigger_espn",
         "ingestion_triggers.trigger_clubelo",
     }
     assert expected_ingestion <= gate.upstream_task_ids
@@ -230,6 +230,7 @@ def test_required_source_gate_waits_for_all_ingestion_and_blocks_transforms():
     assert "wait_for_scheduled_whoscored" in gate.upstream_task_ids
     assert "ingestion_triggers.trigger_whoscored" not in gate.upstream_task_ids
     assert "ingestion_triggers.trigger_fbref" not in gate.upstream_task_ids
+    assert "ingestion_triggers.trigger_espn" not in gate.upstream_task_ids
     assert (
         "ingestion_triggers.trigger_sofascore" not in gate.upstream_task_ids
     )
