@@ -233,3 +233,29 @@ def test_brand_new_matches_skip_prior_child_table_scans():
     assert len(trino.tables[MATCH_TABLE]) == 2
     assert len(trino.tables[LINEUP_TABLE]) == 80
     assert len(trino.tables[TEAM_STATS_TABLE]) == 4
+
+
+def test_deep_children_survive_repeated_rewrites_after_non_final_schedule():
+    """Deep stats survive: played+deep -> non-final rewrite (clears played_final) -> second rewrite."""
+    trino = GroupTrino()
+    published_at = datetime(2020, 5, 1)
+    initial = replace(_match(7, "aa"), first_published_at=published_at)
+    write_ready_batches([_edition(2020, initial)], trino=trino)
+    trino.tables[MATCH_TABLE][0]["deep_state"] = "completed"
+    for table in (LINEUP_TABLE, TEAM_STATS_TABLE):
+        trino.tables[table][0]["deep_stats_json"] = '{"kept":true}'
+
+    # First rewrite turns the match non-final (e.g. absent/unfinalized schedule) without a Summary.
+    non_final = _match(7, "bb", summary=False)
+    non_final = replace(non_final, schedule=replace(non_final.schedule, played_final=False))
+    write_ready_batches([_edition(2020, non_final)], trino=trino)
+    assert trino.tables[MATCH_TABLE][0]["played_final"] is False
+    assert trino.tables[MATCH_TABLE][0]["first_published_at"] == published_at
+
+    # Second rewrite MUST still scan children because first_published_at is set, keeping deep_stats_json.
+    trino.reads.clear()
+    write_ready_batches([_edition(2020, _match(7, "cc"))], trino=trino)
+    assert [tbl for tbl, _ in trino.reads] == [MATCH_TABLE, LINEUP_TABLE, TEAM_STATS_TABLE]
+    for table in (LINEUP_TABLE, TEAM_STATS_TABLE):
+        kept = [row["deep_stats_json"] for row in trino.tables[table] if pd.notna(row["deep_stats_json"])]
+        assert kept == ['{"kept":true}']
