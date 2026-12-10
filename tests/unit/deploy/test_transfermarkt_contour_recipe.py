@@ -312,7 +312,7 @@ def test_compose_config_renders_with_a_fake_env(tmp_path: Path, configured: bool
     platform = tmp_path / "platform.env"
     platform.write_text(
         "AIRFLOW__CORE__FERNET_KEY=f\nAIRFLOW__WEBSERVER__SECRET_KEY=s\nTRINO_PORT=8443\n"
-        "TRINO_PASSWORD=p\nS3_ACCESS_KEY=a\nS3_SECRET_KEY=b\n_AIRFLOW_WWW_USER_USERNAME=u\n"
+        "TRINO_PASSWORD=p\nTRINO_SRC_TRANSFERMARKT_PASSWORD=tm-trino\nS3_ACCESS_KEY=a\nS3_SECRET_KEY=b\n_AIRFLOW_WWW_USER_USERNAME=u\n"
         "_AIRFLOW_WWW_USER_PASSWORD=p\nPROXY_FILTER_CONTROL_TOKEN=shared\n"
         "PROXY_POOL_JSON=shared-pool\nTM_PROXY_CONTROL_URL=http://proxy_filter:8899\n",
         encoding="utf-8",
