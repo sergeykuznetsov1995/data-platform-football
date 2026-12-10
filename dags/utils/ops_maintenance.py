@@ -194,7 +194,10 @@ def maintain_ops_tables(
         conn = connection_factory()
         _execute(conn, "SET SESSION iceberg.expire_snapshots_min_retention = "
                        f"'{maintenance.SESSION_MIN_RETENTION}'")
-        tables = [t for t in maintenance._list_tables(conn, schema) if t not in set(exclude)]
+        tables = [
+            t for t in maintenance._list_tables(conn, schema)
+            if t not in set(exclude) and "__stg_" not in t
+        ]
         if only is not None:
             missing = set(only) - set(tables)
             if missing:

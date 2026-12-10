@@ -888,3 +888,138 @@ def test_mixed_queue_keeps_budget_result_after_fbref_busy(runner, monkeypatch):
     assert not result["failures"]
     assert "fbref_schedule" in result["queue"]
     assert result["targets"]["fbref_schedule"] == "pending"
+
+
+def test_run_compaction_prioritizes_delete_partition_even_with_clean_candidates(runner, monkeypatch):
+    monkeypatch.setattr(
+        maintenance, "_list_tables",
+        lambda *_a, **_kw: ["fotmob_c1_inputs"],
+    )
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((("s3://clean/a.parquet", 10),), 3, None),
+    )
+    monkeypatch.setattr(
+        maintenance, "_probe_delete_partition_candidates",
+        lambda *_a, **_kw: maintenance._DeletePartitionCandidate(
+            partition_key='{"deadline_day":"2026-12-01"}',
+            file_count=40,
+            total_bytes=4096,
+            column_types={"deadline_day": "date"},
+            next_partition_cursor='{"deadline_day":"2026-12-01"}',
+            partitioned=True,
+            delete_paths=("s3://bucket/del-1.parquet",),
+        ),
+    )
+    compacted_deletes = []
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda _conn, *, schema, table, candidate, **_kw: (
+            compacted_deletes.append((schema, table, candidate.partition_key))
+            or {"rewritten_data_files_count": 20, "removed_delete_files_count": 20}
+        ),
+    )
+    # Whole-table count grew from 100 -> 120 from concurrent writes, yet remaining_deletes == 0 proves progress.
+    counts = iter([100, 0, 120])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    assert "fotmob_c1_inputs" in compaction.BRONZE_COMPACTION_TABLES
+    result = compaction.run_compaction(
+        tables=("fotmob_c1_inputs",),
+        deadline=runner,
+        max_portions=1,
+    )
+    assert compacted_deletes == [("bronze", "fotmob_c1_inputs", '{"deadline_day":"2026-12-01"}')]
+    assert result["portions"] == 1
+    assert result["input_bytes"] == 4096
+    assert result["selected_files"] == 40
+    assert result["partition_cursors"]["fotmob_c1_inputs"] == '{"deadline_day":"2026-12-01"}'
+    assert not result["failures"]
+
+
+def test_run_compaction_falls_back_to_clean_when_delete_probe_skips_and_fails_if_delete_remains(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["whoscored_player_profile_versions"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((("s3://clean/a.parquet", 10), ("s3://clean/b.parquet", 20)), 2, "p1"),
+    )
+    monkeypatch.setattr(maintenance, "_probe_delete_partition_candidates", lambda *_a, **_kw: None)
+    clean_compacted = []
+    monkeypatch.setattr(maintenance, "_compact_exact_files", lambda *_a, **kw: clean_compacted.append(kw["table"]) or {})
+    counts = iter([10, 0, 8])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(tables=("whoscored_player_profile_versions",), deadline=runner, max_portions=1)
+    assert clean_compacted == ["whoscored_player_profile_versions"]
+    assert not res["failures"]
+
+    # When targeted delete files remain after optimize, fail closed.
+    monkeypatch.setattr(
+        maintenance, "_probe_delete_partition_candidates",
+        lambda *_a, **_kw: maintenance._DeletePartitionCandidate(
+            partition_key='{"season":2526}',
+            file_count=5,
+            total_bytes=100,
+            column_types={"season": "bigint"},
+            next_partition_cursor='{"season":2526}',
+            partitioned=True,
+            delete_paths=("s3://bucket/still-here.parquet",),
+        ),
+    )
+    monkeypatch.setattr(maintenance, "_compact_partition_with_deletes", lambda *_a, **_kw: {})
+    bad_counts = iter([10, 1, 9])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(bad_counts))
+    fail_res = compaction.run_compaction(tables=("whoscored_player_profile_versions",), deadline=runner, max_portions=1)
+    assert fail_res["failures"] == [("whoscored_player_profile_versions", "Compaction made no proven progress")]
+
+
+def test_run_compaction_honors_tm_maintenance_skipped_on_both_paths(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["transfermarkt_market_value_points"])
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+    skip_stats = {"maintenance_skipped": True, "reason": "shared_tm_writer_lock_required"}
+
+    # Clean path skip.
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((("s3://a", 10), ("s3://b", 20)), 0, None),
+    )
+    monkeypatch.setattr(maintenance, "_compact_exact_files", lambda *_a, **_kw: skip_stats)
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: 50)
+    res_clean = compaction.run_compaction(tables=("transfermarkt_market_value_points",), deadline=runner, max_portions=2)
+    assert res_clean["targets"]["transfermarkt_market_value_points"] == "skipped"
+    assert res_clean["failures"] == []
+    assert res_clean["portions"] == 1
+
+    # Delete-partition path skip.
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 1, None),
+    )
+    monkeypatch.setattr(
+        maintenance, "_probe_delete_partition_candidates",
+        lambda *_a, **_kw: maintenance._DeletePartitionCandidate(
+            partition_key=None,
+            file_count=5,
+            total_bytes=100,
+            column_types={},
+            next_partition_cursor=None,
+            partitioned=False,
+            delete_paths=("s3://del.parquet",),
+        ),
+    )
+    monkeypatch.setattr(maintenance, "_compact_partition_with_deletes", lambda *_a, **_kw: skip_stats)
+    res_del = compaction.run_compaction(tables=("transfermarkt_market_value_points",), deadline=runner, max_portions=2)
+    assert res_del["targets"]["transfermarkt_market_value_points"] == "skipped"
+    assert res_del["failures"] == []
+    assert res_del["portions"] == 1

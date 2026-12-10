@@ -84,6 +84,14 @@ def _run(conn, tmp_path, **kw):
     return result, events, sleeps
 
 
+def test_skips_ephemeral_staging_tables(tmp_path):
+    conn = FakeTrino({"ok_tbl": 5, "sofascore_capture_manifest__stg_dead1234": 99})
+    result, _events, _ = _run(conn, tmp_path, dry_run=False)
+    assert result["exit_code"] == 0
+    assert result["tables"] == {"ok_tbl": "ok"}
+    assert not any("__stg_" in s for s in conn.statements)
+
+
 def test_fattest_first_full_optimize_then_expire_without_orphans(tmp_path):
     conn = FakeTrino({"small": 10, "espn_http_attempt_v1": 44837, "mid": 900})
     result, events, _ = _run(conn, tmp_path, dry_run=False)
