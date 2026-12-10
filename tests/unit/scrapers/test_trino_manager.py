@@ -13,8 +13,9 @@ import pyarrow as pa
 class TestTrinoTableManagerInit:
     """Tests for TrinoTableManager initialization."""
 
-    def test_init_default_values(self):
+    def test_init_default_values(self, monkeypatch):
         """Test default initialization values."""
+        monkeypatch.delenv('TRINO_USER', raising=False)
         with patch.dict('sys.modules', {'trino': MagicMock(), 'trino.dbapi': MagicMock()}):
             with patch.dict('os.environ', {}, clear=False):
                 from scrapers.base.trino_manager import TrinoTableManager
@@ -36,6 +37,48 @@ class TestTrinoTableManagerInit:
             )
             assert manager.host == 'test-trino'
             assert manager.user == 'test-user'
+
+    def test_init_uses_trino_user_env_and_explicit_override(self, monkeypatch):
+        """TrinoTableManager honours TRINO_USER when user is omitted or blank (#2609)."""
+        from scrapers.base import trino_manager as tm
+
+        monkeypatch.setenv('TRINO_USER', '  src_sofascore  ')
+        monkeypatch.setenv('TRINO_PASSWORD', 'secret-pw')
+        manager = tm.TrinoTableManager()
+        assert manager.user == 'src_sofascore'
+
+        # Blank explicit user falls through to TRINO_USER instead of hardcoding airflow.
+        blank_explicit = tm.TrinoTableManager(user='   ')
+        assert blank_explicit.user == 'src_sofascore'
+
+        # Explicit non-blank user always wins over TRINO_USER (e.g. FotMob/ClubElo/ESPN).
+        explicit = tm.TrinoTableManager(user='src_fotmob')
+        assert explicit.user == 'src_fotmob'
+
+        # Blank/whitespace TRINO_USER falls back to 'airflow'.
+        monkeypatch.setenv('TRINO_USER', '   ')
+        fallback = tm.TrinoTableManager()
+        assert fallback.user == 'airflow'
+
+    def test_create_connection_passes_trino_user_to_basic_auth(self, monkeypatch):
+        """HTTPS BasicAuthentication uses TRINO_USER, not hardcoded airflow."""
+        from scrapers.base import trino_manager as tm
+
+        monkeypatch.setenv('TRINO_USER', 'src_sofascore')
+        monkeypatch.setenv('TRINO_PASSWORD', 'secret-pw')
+        fake_trino = MagicMock()
+        fake_auth = MagicMock(name='basic_auth_token')
+        fake_trino.auth.BasicAuthentication.return_value = fake_auth
+        monkeypatch.setattr(tm, 'trino', fake_trino)
+
+        manager = tm.TrinoTableManager()
+        manager._create_connection()
+
+        fake_trino.auth.BasicAuthentication.assert_called_once_with('src_sofascore', 'secret-pw')
+        fake_trino.dbapi.connect.assert_called_once()
+        kwargs = fake_trino.dbapi.connect.call_args.kwargs
+        assert kwargs['user'] == 'src_sofascore'
+        assert kwargs['auth'] is fake_auth
 
 
 class TestTrinoTableManagerCreateSchema:

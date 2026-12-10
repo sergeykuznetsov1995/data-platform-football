@@ -131,14 +131,16 @@ class TrinoTableManager:
         self,
         host: str = 'trino',
         port: int = None,
-        user: str = 'airflow',
+        user: Optional[str] = None,
         catalog: str = 'iceberg',
     ):
         if not TRINO_AVAILABLE:
             raise RuntimeError("trino package not installed. Run: pip install trino")
 
         self.host = host
-        self.user = user
+        explicit_user = user.strip() if isinstance(user, str) else ''
+        env_user = (os.environ.get('TRINO_USER') or '').strip()
+        self.user = explicit_user or env_user or 'airflow'
         self.catalog = catalog
         self._password = os.environ.get('TRINO_PASSWORD')
         if self._password:
