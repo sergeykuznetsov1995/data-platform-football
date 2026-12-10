@@ -72,17 +72,46 @@ def assert_natural_keys(rows: list[dict[str, Any]], key_fields: tuple[str, ...])
     return None
 
 
+def _round_marker(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def _round_identity_parts(item: Mapping[str, Any], where: str) -> tuple[str, str, str]:
+    round_num = _required_id(item, "round", where)
+    prefix = _round_marker(item.get("prefix"))
+    slug = _round_marker(item.get("slug"))
+    return (prefix, round_num, slug)
+
+
 def _round_id(item: Mapping[str, Any], where: str) -> str:
-    round_id = _required_id(item, "round", where)
+    prefix, round_id, slug = _round_identity_parts(item, where)
     # A season split into stages restarts the round numbering in every stage,
     # so a stage prefix the source provides is part of the identity (#2470).
-    prefix = item.get("prefix")
-    if prefix is not None and str(prefix).strip():
-        round_id = f"{str(prefix).strip()}:{round_id}"
-    slug = item.get("slug")
-    if slug is None or not str(slug).strip():
+    if prefix:
+        round_id = f"{prefix}:{round_id}"
+    if not slug:
         return round_id
-    return f"{round_id}:{str(slug).strip()}"
+    return f"{round_id}:{slug}"
+
+
+def _is_blank_round_name(value: Any) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def _round_alias_label(item: Mapping[str, Any]) -> str | None:
+    value = item.get("name")
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _round_item_without_blank_name(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value
+        for key, value in item.items()
+        if not (key == "name" and (value is None or _is_blank_round_name(value)))
+    }
 
 
 def _round_is_current(item: Mapping[str, Any], current_round: Mapping[str, Any]) -> bool:
@@ -90,14 +119,14 @@ def _round_is_current(item: Mapping[str, Any], current_round: Mapping[str, Any])
         return False
     if current_round.get("round") != item.get("round"):
         return False
-    current_name = current_round.get("name")
-    if current_name is not None and current_name != item.get("name"):
+    if current_round.get("name") is not None:
+        if _round_marker(current_round.get("name")) != _round_marker(item.get("name")):
+            return False
+    # The same round number exists once per stage/slug, so both stage prefix
+    # and slug are compared symmetrically with _round_identity_parts (#2470).
+    if _round_marker(current_round.get("prefix")) != _round_marker(item.get("prefix")):
         return False
-    # The same round number exists once per stage, so the stage is compared
-    # exactly like in the id: an absent or blank prefix is its own marker.
-    current_prefix = str(current_round.get("prefix") or "").strip()
-    item_prefix = str(item.get("prefix") or "").strip()
-    if current_prefix != item_prefix:
+    if _round_marker(current_round.get("slug")) != _round_marker(item.get("slug")):
         return False
     return True
 
@@ -119,10 +148,12 @@ def parse_rounds(
         raise ValueError(
             f"{endpoint}: field 'currentRound' must be an object, got {type(current_round).__name__}"
         )
-    rows: list[dict[str, Any]] = []
+    parsed: list[tuple[Mapping[str, Any], tuple[str, str, str], dict[str, Any]]] = []
+    by_structural_key: dict[tuple[str, str, str], list[int]] = {}
     for index, item in enumerate(items):
         where = f"{endpoint}[{index}]"
         _required_mapping(item, where)
+        structural_key = _round_identity_parts(item, where)
         row = {
             "round_id": _round_id(item, where),
             "source_tournament_id": str(source_tournament_id),
@@ -130,7 +161,42 @@ def parse_rounds(
         }
         _auto_flatten(item, row)
         row["is_current"] = _round_is_current(item, current_round)
-        rows.append(row)
+        by_structural_key.setdefault(structural_key, []).append(len(parsed))
+        parsed.append((item, structural_key, row))
+
+    dropped: set[int] = set()
+    for indices in by_structural_key.values():
+        if len(indices) <= 1:
+            continue
+        # SofaScore's /rounds endpoint is built from distinct event roundInfo
+        # rows, so a single unnamed round can appear once without "name" and
+        # once with blank "name": "" (e.g. SS-841/39334, SS-937/38546). Collapse
+        # only that exact absent-vs-blank twin when all other fields match.
+        absent_idxs = [i for i in indices if parsed[i][0].get("name") is None]
+        blank_idxs = [i for i in indices if _is_blank_round_name(parsed[i][0].get("name"))]
+        if len(absent_idxs) == 1 and len(blank_idxs) == 1:
+            absent_i, blank_i = absent_idxs[0], blank_idxs[0]
+            if _round_item_without_blank_name(parsed[absent_i][0]) == _round_item_without_blank_name(parsed[blank_i][0]):
+                keep_i, drop_i = (absent_i, blank_i) if absent_i < blank_i else (blank_i, absent_i)
+                keep_row = parsed[keep_i][2]
+                drop_row = parsed[drop_i][2]
+                keep_row.pop("name", None)
+                keep_row["is_current"] = bool(keep_row["is_current"] or drop_row["is_current"])
+                dropped.add(drop_i)
+
+        remaining = [i for i in indices if i not in dropped]
+        if len(remaining) <= 1:
+            continue
+        # Cup seasons can also emit alias labels for the same (prefix, round,
+        # slug), e.g. "1/16" and "Round of 32" for 6:round-of-32 (SS-20785/98919,
+        # SS-26947/92699). Require every colliding entry to carry a distinct
+        # non-blank string name so mixed blank/named or non-string payloads fail closed.
+        labels = [_round_alias_label(parsed[i][0]) for i in remaining]
+        if all(label is not None for label in labels) and len(set(labels)) == len(remaining):
+            for i, label in zip(remaining, labels):
+                parsed[i][2]["round_id"] = f"{parsed[i][2]['round_id']}:{label}"
+
+    rows = [row for idx, (_, _, row) in enumerate(parsed) if idx not in dropped]
     assert_natural_keys(rows, ("round_id",))
     return rows
 
