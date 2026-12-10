@@ -76,7 +76,7 @@ from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, p
 from .denominator import Denominator
 from .editions import EditionState
 from .history_report import render_live_debt_sql
-from .journal import JOURNAL_SCHEMA, _execute, _literal, flush_journal, journal_rows
+from .journal import JOURNAL_SCHEMA, _execute, _literal, flush_journal, journal_rows, ops_table_exists
 from .models import Competition, Edition, SeasonType
 from .parser_common import EspnParseError
 from .raw_store import RawStoreError
@@ -126,10 +126,17 @@ LIST_LIMIT = 100
 # #2142 / #2582: a batch is written after the fetch, even past the budget, so
 # its write must fit the 6-min gap between BUDGET (12 min) and TASK_TIMEOUT
 # (18 min) while honoring #2130's 60 s per-table trino_budget.  With
-# ready_replace and parallel child writes, 20 matches keep match/team_stats in
-# inline MERGE and lineup/events within 1-2 compact CTAS/INSERT statements
-# (~1-2 min per batch instead of 25+ min with 50 matches and verbose VALUES).
-BATCH_MATCHES = 20
+# ready_replace, parallel child writes, and single-statement queue/prior reads,
+# 40 matches keep match/team_stats in inline MERGE and lineup/events within
+# 1-3 compact CTAS/INSERT statements (~1-3 min per batch, safely under 6 min).
+BATCH_MATCHES = 40
+# Match TrinoBudget's 60 s per-table scan interval (#2130) when checking live_debt
+# back-to-back across run start / season expand / type start; between batches we
+# still force a fresh check.
+LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
+# Flush journal/attempts mid-run only once this many entries accumulate;
+# _finish() always flushes everything remaining once at run end.
+_MID_RUN_JOURNAL_THRESHOLD = 500
 MAX_ATTEMPTS = 2
 CLOSED_AFTER = timedelta(days=7)
 DEFAULT_SCOPE_PATH = (
@@ -230,6 +237,8 @@ def _query(conn, sql: str) -> list:
 
 
 def ensure_queue_table(conn) -> None:
+    if ops_table_exists(conn, "espn_history_queue_v1"):
+        return
     _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
     columns = ", ".join(f"{name} {sql_type}" for name, sql_type in QUEUE_COLUMNS)
     _execute(conn, f"CREATE TABLE IF NOT EXISTS {QUEUE_TABLE} ({columns})")
@@ -273,15 +282,81 @@ def _where(keys: Iterable[tuple[str, int, int]]) -> str:
     )
 
 
-def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int]] = ()) -> None:
-    """Replace the rows by key (DELETE + INSERT); ``drop`` keys are deleted too."""
+def _merge_literal(value: Any, sql_type: str) -> str:
+    if value is None:
+        return f"CAST(NULL AS {sql_type})"
+    return _literal(value, sql_type)
 
-    keys = list(dict.fromkeys([*drop, *(row.key for row in rows)]))
-    if keys:
-        _execute(conn, f"DELETE FROM {QUEUE_TABLE} WHERE {_where(keys)}")
-    if rows:
-        names = ", ".join(name for name, _ in QUEUE_COLUMNS)
-        _execute(conn, f"INSERT INTO {QUEUE_TABLE} ({names}) VALUES {_values(rows)}")
+
+def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int]] = ()) -> None:
+    """Atomically upsert ``rows`` and delete ``drop`` keys in a single statement.
+
+    Using one ``MERGE INTO`` instead of ``DELETE`` + ``INSERT`` halves commits on
+    ``espn_history_queue_v1`` and avoids a 60 s TrinoBudget sleep on every save.
+    """
+    row_by_key: dict[tuple[str, int, int], QueueRow] = {}
+    for row in rows:
+        row_by_key[row.key] = row
+    drop_only = [key for key in dict.fromkeys(drop) if key not in row_by_key]
+    if not row_by_key and not drop_only:
+        return
+    if not row_by_key:
+        _execute(conn, f"DELETE FROM {QUEUE_TABLE} WHERE {_where(drop_only)}")
+        return
+
+    col_names = [name for name, _ in QUEUE_COLUMNS]
+    names = ", ".join(col_names)
+    non_key = col_names[3:]
+    updates = ", ".join(f"{name} = s.{name}" for name in non_key)
+    inserts = ", ".join(f"s.{name}" for name in col_names)
+    on_clause = (
+        "t.slug = s.slug AND t.season_year = s.season_year "
+        "AND t.season_type = s.season_type"
+    )
+    if not drop_only:
+        values = ", ".join(
+            "("
+            + ", ".join(
+                _merge_literal(getattr(row, name), sql_type)
+                for name, sql_type in QUEUE_COLUMNS
+            )
+            + ")"
+            for row in row_by_key.values()
+        )
+        sql = (
+            f"MERGE INTO {QUEUE_TABLE} AS t USING (VALUES {values}) AS s ({names}) "
+            f"ON {on_clause} "
+            f"WHEN MATCHED THEN UPDATE SET {updates} "
+            f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({inserts})"
+        )
+    else:
+        tuples = []
+        for slug, year, kind in drop_only:
+            vals = [
+                "TRUE",
+                _merge_literal(slug, "varchar"),
+                _merge_literal(int(year), "integer"),
+                _merge_literal(int(kind), "integer"),
+                *(f"CAST(NULL AS {sql_type})" for _, sql_type in QUEUE_COLUMNS[3:]),
+            ]
+            tuples.append("(" + ", ".join(vals) + ")")
+        for row in row_by_key.values():
+            vals = [
+                "FALSE",
+                *(
+                    _merge_literal(getattr(row, name), sql_type)
+                    for name, sql_type in QUEUE_COLUMNS
+                ),
+            ]
+            tuples.append("(" + ", ".join(vals) + ")")
+        sql = (
+            f"MERGE INTO {QUEUE_TABLE} AS t USING (VALUES {', '.join(tuples)}) "
+            f"AS s (_delete_marker, {names}) ON {on_clause} "
+            "WHEN MATCHED AND s._delete_marker THEN DELETE "
+            f"WHEN MATCHED THEN UPDATE SET {updates} "
+            f"WHEN NOT MATCHED AND NOT s._delete_marker THEN INSERT ({names}) VALUES ({inserts})"
+        )
+    _execute(conn, sql)
 
 
 def append_run_row(conn, row: QueueRow) -> None:
@@ -397,6 +472,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _pending_journal_count(runner) -> int:
+    ledger = getattr(runner.client, "ledger", ())
+    count = len(ledger) - getattr(runner, "_journalled", 0)
+    worker_journalled = getattr(runner, "_worker_journalled", {})
+    for worker in getattr(runner, "_workers", ()):
+        count += len(getattr(worker, "ledger", ())) - worker_journalled.get(id(worker), 0)
+    return count
+
+
 class _Runner:
     def __init__(
         self,
@@ -443,6 +527,7 @@ class _Runner:
         # Event ids of a season handled by an earlier type in this run.
         self._seen: dict[tuple[str, int], set[int]] = {}
         self._touched: set[tuple[str, int, int]] = set()
+        self._last_debt_check: datetime | None = None
         if hasattr(client, 'before_attempt'):
             client.before_attempt = self._worker_check
             client.sleep_fn = lambda seconds: interruptible_sleep(seconds, self._worker_check)
@@ -487,11 +572,18 @@ class _Runner:
         self._worker_slots[slot] = client
         return client
 
-    def _before_batch(self) -> None:
+    def _before_batch(self, *, force_debt: bool = False) -> None:
         self._between()
-        debt = live_debt(self.trino, self.live_targets, self.now_fn())
-        if debt:
-            raise _Stop(LIVE_DEBT, f"{debt} live match(es) 14-72 h after kickoff unpublished")
+        now = self.now_fn()
+        if (
+            force_debt
+            or self._last_debt_check is None
+            or (now - self._last_debt_check) >= LIVE_DEBT_REFRESH_INTERVAL
+        ):
+            debt = live_debt(self.trino, self.live_targets, now)
+            if debt:
+                raise _Stop(LIVE_DEBT, f"{debt} live match(es) 14-72 h after kickoff unpublished")
+            self._last_debt_check = self.now_fn()
 
     # -------------------------------------------------------------- helpers
 
@@ -594,10 +686,26 @@ class _Runner:
         )
         return MatchPayload(schedule, parsed, raw, status_checked_at=raw.fetched_at)
 
-    def _write(self, slug: str, year: int, payloads: list[MatchPayload]) -> None:
-        owners, retake = duplicate_owners(
-            self.trino, slug, year, [payload.schedule.event_id for payload in payloads]
-        )
+    def _write(
+        self,
+        slug: str,
+        year: int,
+        payloads: list[MatchPayload],
+        *,
+        dup_info: tuple[dict[int, str], dict[tuple[str, int], list[int]]] | None = None,
+    ) -> None:
+        batch_ids = [payload.schedule.event_id for payload in payloads]
+        batch_id_set = set(batch_ids)
+        if dup_info is None:
+            owners, retake = duplicate_owners(self.trino, slug, year, batch_ids)
+        else:
+            all_owners, all_retake = dup_info
+            owners = {eid: owner for eid, owner in all_owners.items() if eid in batch_id_set}
+            retake = {
+                key: filtered
+                for key, ids in all_retake.items()
+                if (filtered := [eid for eid in ids if eid in batch_id_set])
+            }
         # Before the write: a failed write leaves the _qual rows pointing at an
         # owner the next run writes (its matches stay uncollected until then).
         for (other_slug, other_year), ids in sorted(retake.items()):
@@ -638,7 +746,8 @@ class _Runner:
                     batch_seconds=time.monotonic() - self._batch_started,
                     success=succeeded, isolated=False,
                 )
-        self.flush_journal()
+        if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
+            self.flush_journal()
         self.matches += len(payloads)
         self.batches += 1
 
@@ -854,10 +963,18 @@ class _Runner:
                 row, matches=len(ids), done=done, failed=failed, last_error=first_error, **changes
             )
 
-        self._save(queue, [progress(state=LISTED)])
+        if (
+            row.state != LISTED
+            or row.matches != len(ids)
+            or row.done != done
+            or row.failed != failed
+            or row.last_error != first_error
+        ):
+            self._save(queue, [progress(state=LISTED)])
+        type_dup_info: tuple[dict[int, str], dict[tuple[str, int], list[int]]] | None = None
         for start in range(0, len(todo), BATCH_MATCHES):
             if start:
-                self._before_batch()
+                self._before_batch(force_debt=True)
             payloads: list[MatchPayload] = []
             interrupted: BaseException | None = None
             self._batch_started = time.monotonic()
@@ -896,11 +1013,15 @@ class _Runner:
             finally:
                 fetched.close()
             if payloads:
-                self._write(slug, year, payloads)
+                if type_dup_info is None:
+                    type_dup_info = duplicate_owners(self.trino, slug, year, todo[start:])
+                self._write(slug, year, payloads, dup_info=type_dup_info)
                 done += sum(payload.schedule.terminal for payload in payloads)
-            self._save(queue, [progress(state=LISTED)])
             if interrupted is not None:
+                self._save(queue, [progress(state=LISTED)])
                 raise interrupted
+            if start + BATCH_MATCHES < len(todo):
+                self._save(queue, [progress(state=LISTED)])
         self._save(queue, [progress(state=DONE if failed == 0 else RED, attempts=attempts)])
 
     def run(self) -> HistoryRun:

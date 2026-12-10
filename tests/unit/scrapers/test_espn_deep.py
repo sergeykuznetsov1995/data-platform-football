@@ -1426,3 +1426,77 @@ def test_replace_passes_object_dtype_for_replace_frame():
     # Without dtype=object, nullable int team_id (None + 359) would coerce to float64 (359.0).
     assert seen["dtypes"]["team_id"] == object
     assert seen["team_ids"][0] is None and type(seen["team_ids"][1]) is int and seen["team_ids"][1] == 359
+
+
+def _publish_stage1(trino, payload, support=True):
+    raw = payload.raw
+    teams = {row.team_id: (stats(0 if row.home_away == "home" else 0.2), raw)
+             for row in payload.summary.matchsheet}
+    plays = [({"id": str(index + 1), "expectedGoals": 0.0}, raw) for index in range(1000)]
+    return deep.publish_deep(
+        trino=trino, slug="eng.1", year=2020, event_id=payload.schedule.event_id,
+        plays=plays, teams=teams, manifest=[{"raw_uri": raw.raw_uri}], has_xg=support,
+    )
+
+
+def test_run_deep_batches_multiple_stage2_players_matches_into_one_write(runner):
+    """Stage 2 publishes up to DEEP_PLAYERS_BATCH same-edition matches in one lineup + team_stats write."""
+    from scrapers.espn.deep_store import Depth, save_depth
+
+    trino = runner.bronze
+    trino.tables = {name: [] for name in trino.tables}
+    save_depth(runner.conn, Depth("eng.1", 2020, 1000, "full", has_xg=True, checked_at=runner.args["now_fn"]()))
+    payloads = [_match(eid, "aa") for eid in (1, 2, 3)]
+    write_tournament_batch(_batch(*payloads), trino=trino)
+    for payload in payloads:
+        _publish_stage1(trino, payload, support=True)
+    trino.calls.clear()
+
+    report = deep.run_deep(**runner.args)
+
+    assert report["players_completed"] == 3 and report["players_failed"] == 0
+    lineup_writes = [c for c in trino.calls if c["table"] == "espn_match_lineup"]
+    team_writes = [c for c in trino.calls if c["table"] == "espn_team_stats"]
+    # All 3 matches committed in ONE lineup write + ONE team_stats write (instead of 3 each).
+    assert len(lineup_writes) == 1
+    assert len(team_writes) == 1
+    assert team_writes[0]["rows"] == 6
+    assert all(
+        json.loads(row["deep_stats_json"])["players_state"] == "completed"
+        for row in trino.tables["espn_team_stats"]
+    )
+
+
+def test_publish_players_batch_isolates_single_match_validation_error(runner):
+    """If one match in a player batch fails validation, healthy siblings still publish."""
+    from scrapers.espn.deep_store import Depth, save_depth
+
+    trino = runner.bronze
+    trino.tables = {name: [] for name in trino.tables}
+    save_depth(runner.conn, Depth("eng.1", 2020, 1000, "full", has_xg=True, checked_at=runner.args["now_fn"]()))
+    payloads = [_match(1, "aa"), _match(2, "aa")]
+    write_tournament_batch(_batch(*payloads), trino=trino)
+    for payload in payloads:
+        _publish_stage1(trino, payload, support=True)
+    # Corrupt match 1's deep_state right before publish_players_batch runs to force batch fallback.
+    orig_batch = deep.publish_players_batch
+
+    def corrupt_and_batch(**kwargs):
+        for row in trino.tables["espn_match"]:
+            if row["event_id"] == 1:
+                row["deep_state"] = "pending"
+        return orig_batch(**kwargs)
+
+    deep.publish_players_batch = corrupt_and_batch
+    try:
+        report = deep.run_deep(**runner.args)
+    finally:
+        deep.publish_players_batch = orig_batch
+
+    assert report["players_completed"] == 1
+    assert report["players_failed"] == 1
+    by_eid = {
+        row["event_id"]: json.loads(row["deep_stats_json"])["players_state"]
+        for row in trino.tables["espn_team_stats"]
+    }
+    assert by_eid == {1: "pending", 2: "completed"}

@@ -122,7 +122,19 @@ def _ready_scopes(batches):
 
 def _prior_by_edition(trino, scope, editions):
     prior = {key: {table: [] for table in _PRIOR_TABLES} for key in editions}
-    for table in _PRIOR_TABLES:
+    for row in stored_rows(trino, MATCH_TABLE, scope):
+        prior[row["competition_slug"], row["season_year"]][MATCH_TABLE].append(row)
+    # Only a previously published match can hold deep child statistics
+    # (publish_deep requires first_published_at IS NOT NULL, and carry_deep_rows
+    # never clears first_published_at even if a later schedule turns non-final).
+    has_prior_published = any(
+        row.get("first_published_at") is not None
+        for before in prior.values()
+        for row in before[MATCH_TABLE]
+    )
+    if not has_prior_published:
+        return prior
+    for table in (LINEUP_TABLE, TEAM_STATS_TABLE):
         for row in stored_rows(trino, table, scope):
             prior[row["competition_slug"], row["season_year"]][table].append(row)
     return prior

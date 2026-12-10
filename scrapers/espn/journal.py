@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
 from .transport_contracts import RequestLedgerEntry
+
+_OPS_TABLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 JOURNAL_SCHEMA = "iceberg.ops"
@@ -54,7 +57,32 @@ def _execute(conn, sql: str) -> None:
         cursor.close()
 
 
+def ops_table_exists(conn, table_name: str) -> bool:
+    """Metadata check via information_schema (0 TrinoBudget commits/scans).
+
+    Falls back to ``False`` when the connection/cursor does not expose
+    ``iceberg.information_schema.tables`` (e.g. minimal unit-test stubs),
+    so callers still execute idempotent ``CREATE TABLE IF NOT EXISTS``.
+    """
+    if not _OPS_TABLE_NAME_RE.fullmatch(table_name):
+        raise ValueError(f"invalid ops table name: {table_name!r}")
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT table_name FROM iceberg.information_schema.tables "
+            f"WHERE table_schema = 'ops' AND table_name = '{table_name}'"
+        )
+        rows = cursor.fetchall()
+        return any(row and row[0] == table_name for row in rows)
+    except Exception:
+        return False
+    finally:
+        cursor.close()
+
+
 def ensure_journal_table(conn) -> None:
+    if ops_table_exists(conn, "espn_request_journal_v1"):
+        return
     _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
     columns = ", ".join(f"{name} {sql_type}" for name, sql_type in JOURNAL_COLUMNS)
     _execute(
@@ -153,4 +181,5 @@ __all__ = [
     "ensure_journal_table",
     "flush_journal",
     "journal_rows",
+    "ops_table_exists",
 ]

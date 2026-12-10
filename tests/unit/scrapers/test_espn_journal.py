@@ -111,3 +111,73 @@ def test_flush_inserts_rows_in_one_batch_with_quoting():
     assert "TIMESTAMP '2026-09-25 12:00:01.250000'" in sql
     assert "'it''s 403'" in sql
     assert sql.count("), (") == 1
+
+
+@pytest.mark.unit
+def test_ops_table_exists_skips_ddl_and_avoids_trino_budget_sleep(tmp_path):
+    from datetime import timezone
+    from scrapers.espn import attempts, deep_store, history
+    from scrapers.espn.trino_budget import BudgetConnection, statement_keys
+    from scrapers.whoscored.trino_budget import TrinoBudget
+
+    existing = {
+        "espn_request_journal_v1",
+        "espn_http_attempt_v1",
+        "espn_history_queue_v1",
+        "espn_depth_v1",
+        "espn_deep_retry_v1",
+        "espn_deep_player_retry_v1",
+    }
+    executed: list[str] = []
+
+    class MetadataCursor:
+        def __init__(self):
+            self._rows = []
+
+        def execute(self, sql):
+            executed.append(sql)
+            if "information_schema.tables" in sql:
+                for name in existing:
+                    if f"table_name = '{name}'" in sql:
+                        self._rows = [(name,)]
+                        return
+                self._rows = []
+            else:
+                self._rows = []
+
+        def fetchall(self):
+            return list(self._rows)
+
+        def close(self):
+            pass
+
+    class MetadataConn:
+        def cursor(self):
+            return MetadataCursor()
+
+    now = [1000.0]
+    sleeps: list[float] = []
+    budget = TrinoBudget(tmp_path / "budget", clock=lambda: now[0], sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)))
+    conn = BudgetConnection(MetadataConn(), budget, "iceberg")
+
+    journal.ensure_journal_table(conn)
+    history.ensure_queue_table(conn)
+    deep_store.ensure_depth_table(conn)
+
+    # All existing ops tables skip CREATE TABLE IF NOT EXISTS (0 commits, 0 sleeps).
+    assert all("CREATE TABLE" not in sql for sql in executed)
+    assert all(statement_keys(sql) == set() for sql in executed)
+    assert sleeps == []
+
+    # AttemptJournal.flush on an existing table emits MERGE directly without DDL -> 0s sleep.
+    aj = attempts.AttemptJournal(tmp_path / "attempts.sqlite3")
+    aid = aj.begin(
+        run_id="r1", task_id="t1", requested_at=datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc),
+        origin="https://site.web.api.espn.com", endpoint="summary", lane="history", step=1,
+    )
+    aj.finish(aid, status=200, timeout=False, http_ms=42.0, direct_bytes=1234)
+    executed.clear()
+    assert aj.flush(conn) == 1
+    assert all("CREATE TABLE" not in sql for sql in executed)
+    assert any(sql.startswith("MERGE INTO iceberg.ops.espn_http_attempt_v1") for sql in executed)
+    assert sleeps == []

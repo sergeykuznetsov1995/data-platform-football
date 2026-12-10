@@ -255,7 +255,7 @@ def test_league_with_one_type_over_four_pages_is_written_whole(conn) -> None:
     assert len(listed) == len(set(listed)) == 380
     assert run.reason == history.IDLE and run.matches == 380 and run.failed == 0
     # #2142 / #2582: a season is published in batches sized for trino_budget + task timeout.
-    assert run.batches == 19 and history.BATCH_MATCHES == 20
+    assert run.batches == 10 and history.BATCH_MATCHES == 40
     rows = _matches(trino)
     assert set(rows) == set(listed)
     assert all(row["disposition"] == "captured" and row["season_year"] == 2015 for row in rows.values())
@@ -866,7 +866,7 @@ def test_real_history_parallel_workers_write_on_main_thread(conn, tmp_path):
     assert not _summaries(client)
     from scrapers.espn.pace_store import PaceStore
     timings = PaceStore(tmp_path / 'pace.sqlite3').rows('write', 0, NOW.timestamp())
-    assert [t['matches'] for t in timings] == [20] * 19
+    assert [t['matches'] for t in timings] == [40] * 9 + [20]
     timing = timings[0]
     assert timing['step'] == 2
     assert 0 <= timing['write_seconds'] <= timing['batch_seconds']
@@ -947,3 +947,84 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
     assert seen["replace_frame"] is replace_fn
     assert len(seen["batches"]) == 1 and seen["batches"][0].matches == [payload]
     assert (runner.matches, runner.batches) == (1, 1)
+
+
+def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
+    """save_rows executes one MERGE INTO (upsert and drop+upsert) with 0s TrinoBudget sleep."""
+    from scrapers.espn.trino_budget import BudgetConnection, statement_keys
+    from scrapers.whoscored.trino_budget import TrinoBudget
+
+    recorded: list[str] = []
+
+    class LoggingCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql):
+            recorded.append(sql)
+            return self._inner.execute(sql)
+
+        def fetchall(self):
+            return self._inner.fetchall()
+
+        def close(self):
+            self._inner.close()
+
+    class LoggingConn:
+        def cursor(self):
+            return LoggingCursor(conn.cursor())
+
+    now = [1000.0]
+    sleeps: list[float] = []
+    budget = TrinoBudget(
+        tmp_path / "budget",
+        clock=lambda: now[0],
+        sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)),
+    )
+    bconn = BudgetConnection(LoggingConn(), budget, "iceberg")
+
+    # Upsert-only: single MERGE, 0s sleep.
+    history.save_rows(bconn, [history.QueueRow("eng.1", 2020, 0, history.PENDING, updated_at=NOW, run_id="r1")])
+    assert len(recorded) == 1
+    assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
+    assert statement_keys(recorded[0]) == {
+        "commit:iceberg.ops.espn_history_queue_v1",
+        "scan:iceberg.ops.espn_history_queue_v1",
+    }
+    assert sleeps == []
+
+    # Advance past 60s window; expand (drop season row + insert type rows) is also 1 MERGE, 0s sleep.
+    now[0] += 61.0
+    recorded.clear()
+    history.save_rows(
+        bconn,
+        [history.QueueRow("eng.1", 2020, 1, history.PENDING, updated_at=NOW, run_id="r1")],
+        drop=[("eng.1", 2020, 0)],
+    )
+    assert len(recorded) == 1
+    assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
+    assert sleeps == []
+    q = history.load_queue(conn)
+    assert ("eng.1", 2020, 0) not in q and ("eng.1", 2020, 1) in q
+
+
+def test_history_caches_duplicate_owners_and_startup_debt_across_batches(conn):
+    """Startup debt check is not repeated immediately; duplicate_owners runs once per season type."""
+    client, trino = HistoryClient(_eng_2015()), HistoryTrino()
+    dup_queries = []
+    orig_exec = trino.execute_query
+
+    def tracked(sql, params=None):
+        if "duplicate_of IS NULL AND event_id IN" in sql:
+            dup_queries.append(sql)
+        return orig_exec(sql, params)
+
+    trino.execute_query = tracked
+    run = _run(client, trino, conn)
+
+    assert run.reason == history.IDLE and run.matches == 380 and run.batches == 10
+    # One duplicate_owners lookup for the entire 10-batch type instead of 10 separate scans.
+    assert len(dup_queries) == 1
+    # live_debt: 1 startup check + 9 inter-batch checks (not 1 startup + expand + type_start + 9).
+    debt_queries = [q for q in trino.queries if "AS debt" in q]
+    assert len(debt_queries) == 10
