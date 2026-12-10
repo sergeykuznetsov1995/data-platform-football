@@ -66,8 +66,9 @@ def ops_table_exists(conn, table_name: str) -> bool:
     """
     if not _OPS_TABLE_NAME_RE.fullmatch(table_name):
         raise ValueError(f"invalid ops table name: {table_name!r}")
-    cursor = conn.cursor()
+    cursor = None
     try:
+        cursor = conn.cursor()
         cursor.execute(
             "SELECT table_name FROM iceberg.information_schema.tables "
             f"WHERE table_schema = 'ops' AND table_name = '{table_name}'"
@@ -77,7 +78,8 @@ def ops_table_exists(conn, table_name: str) -> bool:
     except Exception:
         return False
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
 
 
 def ensure_journal_table(conn) -> None:

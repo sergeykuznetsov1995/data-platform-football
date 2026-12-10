@@ -200,7 +200,7 @@ class AttemptJournal:
         return created <= start < end and bool(rows) and all(attempt_covered(r) for r in rows)
 
     def flush(self, conn, *, max_batches=None, blocking=True, before=None, lane=None,
-              measured=None, batch_size=500):
+              measured=None, batch_size=200):
         """Recover dirty starts/results, idempotently, in batches.
 
         ``lane``/``measured`` select one owner's rows (None = every worker's rows); an
