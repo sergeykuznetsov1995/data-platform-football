@@ -1488,6 +1488,70 @@ class FotMobRepository:
         finally:
             self._discovery_inventory = previous
 
+    @contextmanager
+    def scope_inventory(
+        self,
+        scopes: Iterable[tuple[int, str]],
+        target_types: Iterable[str],
+    ) -> Iterator[None]:
+        """Share committed inventory keys across a chunk of wave scopes."""
+        types = tuple(
+            dict.fromkeys(
+                str(target_type)
+                for target_type in target_types
+                if target_type and str(target_type) not in INVENTORY_PRELOAD_SKIP
+            )
+        )
+        group = tuple(
+            dict.fromkeys(
+                (int(competition_id), str(season_key))
+                for competition_id, season_key in islice(
+                    scopes, DISCOVERY_INVENTORY_SCOPES
+                )
+            )
+        )
+        getter = getattr(self.writer, "_get_trino_manager", None)
+        if not types or len(group) < 2 or getter is None:
+            yield
+            return
+        safe_types = ", ".join(
+            "'" + target_type.replace("'", "''") + "'" for target_type in types
+        )
+        pairs = {
+            f"({cid}, {season})"
+            for competition_id, season_key in group
+            for cid in _inventory_sql_values(str(competition_id))
+            for season in _inventory_sql_values(_dedup_key_value(season_key) or "")
+        }
+        safe_version = PARSER_VERSION.replace("'", "''")
+        previous = self._discovery_inventory
+        self._discovery_inventory = set()
+        try:
+            trino = getter()
+            if trino.table_exists(self.schema, "fotmob_field_inventory"):
+                records = trino.execute_query(f"""
+                    SELECT DISTINCT i.target_type, i.competition_id, i.source_season_key, i.json_path, i.disposition
+                    FROM {self.catalog}.{self.schema}.fotmob_field_inventory i
+                    JOIN {self.catalog}.{self.schema}.{MANIFEST_TABLE} m ON m.batch_id = i._target_batch_id
+                    WHERE i.target_type IN ({safe_types}) AND m.parser_version = '{safe_version}'
+                      AND m.status IN ('success', 'not_modified')
+                      AND (i.competition_id, i.source_season_key) IN ({", ".join(sorted(pairs))})
+                    LIMIT 16384
+                """)
+                self._discovery_inventory = {
+                    tuple(_dedup_key_value(v) for v in record)
+                    for record in records
+                }
+        except Exception:
+            logger.warning(
+                "FotMob scope inventory preload failed; using scoped reads",
+                exc_info=True,
+            )
+        try:
+            yield
+        finally:
+            self._discovery_inventory = previous
+
     def _seed_scope_keys(
         self,
         table: str,

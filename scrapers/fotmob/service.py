@@ -3605,6 +3605,7 @@ class FotMobIngestService:
         refresh_after: timedelta = TEAM_REFRESH_AFTER,
         limit: Optional[int] = None,
         allow_advertised_absence: bool = False,
+        include_skipped_player_ids: bool = True,
     ) -> tuple[OperationResult, set[int]]:
         teams = list(bundle.teams)
         result = OperationResult(
@@ -3634,7 +3635,7 @@ class FotMobIngestService:
                 skipped_team_ids.append(team_id)
             else:
                 due.append(team)
-        if skipped_team_ids:
+        if skipped_team_ids and include_skipped_player_ids:
             player_ids.update(
                 self.repository.current_squad_player_ids_for_teams(skipped_team_ids)
             )

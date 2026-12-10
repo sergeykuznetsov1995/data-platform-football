@@ -3004,6 +3004,76 @@ def test_partial_or_failed_discovery_inventory_uses_authoritative_scoped_read(pr
     trino.db.close()
 
 
+def test_scope_inventory_preloads_multiple_target_types_and_falls_back_on_error(monkeypatch):
+    from scrapers.fotmob.load_meter import parse_sql
+
+    trino = SqliteInventory()
+    db = trino.db
+    scopes = [(1, "2026"), (2, "Cup '26")]
+    db.executemany(
+        "INSERT INTO fotmob_field_inventory VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("league_season", "1.0", "2026.0", "path", "typed", "good"),
+            ("leaderboard", "2", "Cup '26", "path", "typed", "good"),
+            ("match", "1", "2026", "content.stats", "typed", "good"),
+            ("match", "2", "Cup '26", "content.stats", "typed", "good"),
+            ("match", "1", "2026", "content.stale", "typed", "legacy"),
+        ],
+    )
+    db.executemany(
+        "INSERT INTO fotmob_ingest_manifest VALUES (?, ?, ?)",
+        [("good", PARSER_VERSION, "success"), ("legacy", LEGACY_PARSER_VERSION, "success")],
+    )
+
+    repo = FotMobRepository(writer=SeedWriter(trino), batch_size=100)
+    with repo.scope_inventory(scopes, ("league_season", "leaderboard", "match", "player")):
+        for target_type, cid, season, path in [
+            ("league_season", 1, "2026", "path"),
+            ("leaderboard", 2, "Cup '26", "path"),
+            ("match", 1, "2026", "content.stats"),
+            ("match", 2, "Cup '26", "content.stats"),
+        ]:
+            row = {
+                **_inventory_row(path),
+                "target_type": target_type,
+                "competition_id": cid,
+                "source_season_key": season,
+            }
+            _inventory_commit(repo, cid * 10 + len(target_type), [row])
+        assert len(trino.queries) == 1
+        assert "player" not in trino.queries[0]
+        tables = ["iceberg.bronze.fotmob_field_inventory", "iceberg.bronze.fotmob_ingest_manifest"]
+        parsed = parse_sql(trino.queries[0], tables)
+        assert not parsed.unparsed_fotmob
+        assert set(parsed.operations) == {(table, "scan_read") for table in tables}
+        assert repo._pending_rows == 0
+
+        # Cache miss under an active scope_inventory falls back safely to _seed_scope_keys.
+        miss_row = {
+            **_inventory_row("content.stale"),
+            "target_type": "match",
+            "competition_id": 1,
+            "source_season_key": "2026",
+        }
+        _inventory_commit(repo, 99, [miss_row])
+    assert not repo._discovery_inventory
+    assert len(trino.queries) == 2
+    assert any(
+        r["json_path"] == "content.stale"
+        for rows in repo._pending.values()
+        for r in rows
+    )
+
+    # Preload error leaves _discovery_inventory empty and falls back to scoped reads.
+    def boom(sql):
+        raise RuntimeError("trino down")
+
+    monkeypatch.setattr(trino, "execute_query", boom)
+    with repo.scope_inventory(scopes, ("match",)):
+        assert repo._discovery_inventory == set()
+    db.close()
+
+
 def test_inventory_preload_skips_player_scope():
     trino = SeedTrino([])
     writer = SeedWriter(trino)

@@ -1981,6 +1981,13 @@ def test_team_snapshots_are_global_observations_not_historical_season_rows(monke
     assert second.ok and second.skipped == 2
     assert cached_player_ids == {10}
 
+    no_players, skipped_ids = service.sync_team_snapshots(
+        bundle, include_skipped_player_ids=False
+    )
+    assert batch_calls == [[1, 2]]
+    assert no_players.ok and no_players.skipped == 2
+    assert skipped_ids == set()
+
 
 def test_player_next_snapshot_is_global_and_fresh_entity_is_skipped():
     player_url = "https://www.fotmob.com/_next/data/build-1/players/10.json"

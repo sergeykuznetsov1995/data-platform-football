@@ -5975,3 +5975,128 @@ def test_transfers_releases_unused_reservation_on_unhandled_error(transfer_runne
     assert status["daily_budget"]["reserved"] is False
     assert status["daily_budget"]["requests"] == 0
     assert TransferState().reserve(instant) is not None
+
+
+def test_wave_teams_without_players_skips_skipped_team_squad_query(monkeypatch):
+    from dags.scripts import run_fotmob_scraper as mod
+    from scrapers.fotmob.domain import ScopeRef, SeasonBundle
+    from scrapers.fotmob.service import OperationResult
+    from scrapers.fotmob.transport import canonicalize_target
+    from tests.unit.scrapers.test_fotmob_service import _league_payload, _service
+
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [{"leagues": [{"id": 47, "name": "Premier League"}]}]
+        },
+        canonicalize_target("leagues", {"id": 47}).canonical_url: _league_payload(),
+        canonicalize_target(
+            "leagues", {"id": 47, "season": "2025/2026"}
+        ).canonical_url: _league_payload(),
+        canonicalize_target("teams", {"id": 1}).canonical_url: {
+            "details": {"id": 1, "name": "Alpha"},
+            "overview": {},
+            "squad": {"squad": [{"title": "Players", "members": [{"id": 10, "name": "Player"}]}]},
+        },
+    }
+    service, _, repository = _service(responses)
+    calls = []
+    squad_calls = []
+    bundle = SeasonBundle(
+        scope=ScopeRef(competition_id=47, source_season_key="2025/2026"),
+        details={},
+        capabilities={},
+        teams=({"team_id": 1, "team_name": "Alpha"},),
+    )
+    first_res, _ = service.sync_team_snapshots(bundle)
+    assert first_res.ok and first_res.succeeded == 1
+    original_sync_team = service.sync_team_snapshots
+
+    def wrapped_sync_team(b, **kwargs):
+        calls.append(kwargs)
+        return original_sync_team(b, **kwargs)
+
+    monkeypatch.setattr(service, "sync_season", lambda cid, season, **kw: (
+        OperationResult("season", attempted=1, succeeded=1),
+        bundle,
+    ))
+    monkeypatch.setattr(service, "sync_team_snapshots", wrapped_sync_team)
+    monkeypatch.setattr(
+        repository,
+        "current_squad_player_ids_for_teams",
+        lambda team_ids: squad_calls.append(list(team_ids)) or {10},
+    )
+    monkeypatch.setattr(service, "record_scope_completion", lambda *a, **kw: [])
+
+    args = mod._argument_parser().parse_args(
+        ["--mode", "backfill", "--scope", "47=2025/2026", "--entities", "teams"]
+    )
+    rc, report = _run_native_admitted(mod, args, service=service)
+    assert rc == 0, report["errors"]
+    assert calls and calls[0]["include_skipped_player_ids"] is False
+    assert squad_calls == []
+
+
+def test_wave_chunks_scope_inventory_and_stops_on_deferral(monkeypatch):
+    from contextlib import contextmanager
+    from dags.scripts import run_fotmob_scraper as mod
+    from scrapers.fotmob.domain import ScopeRef, SeasonBundle
+    from scrapers.fotmob.planner import BudgetLedger, TransportBudget
+    from scrapers.fotmob.service import OperationResult
+    from scrapers.fotmob.transport import canonicalize_target
+    from tests.unit.scrapers.test_fotmob_service import _league_payload, _service
+
+    def _league_for(cid):
+        payload = _league_payload()
+        payload["details"]["id"] = cid
+        payload["details"]["name"] = f"L{cid}"
+        return payload
+
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [{"leagues": [{"id": cid, "name": f"L{cid}"} for cid in range(1, 9)]}]
+        },
+        **{
+            canonicalize_target("leagues", {"id": cid}).canonical_url: _league_for(cid)
+            for cid in range(1, 9)
+        },
+        **{
+            canonicalize_target("leagues", {"id": cid, "season": "2025/2026"}).canonical_url: _league_for(cid)
+            for cid in range(1, 9)
+        },
+    }
+    service, _, repository = _service(responses)
+    service.ledger = BudgetLedger(TransportBudget(max_requests=100, max_direct_bytes=10_000_000))
+    preload_chunks = []
+
+    @contextmanager
+    def record_scope_inventory(scopes, target_types):
+        preload_chunks.append((list(scopes), tuple(target_types)))
+        yield
+
+    monkeypatch.setattr(repository, "scope_inventory", record_scope_inventory, raising=False)
+
+    def fake_sync_season(cid, season, **kwargs):
+        if cid == 2:
+            service.ledger = BudgetLedger(TransportBudget(max_requests=0, max_direct_bytes=10_000_000))
+            return OperationResult("season", attempted=1, errors=["budget"]), None
+        return (
+            OperationResult("season", attempted=1, succeeded=1),
+            SeasonBundle(scope=ScopeRef(competition_id=cid, source_season_key=season), details={}, capabilities={}),
+        )
+
+    monkeypatch.setattr(service, "sync_season", fake_sync_season)
+    monkeypatch.setattr(service, "sync_leaderboards", lambda b: OperationResult("leaderboards", attempted=1, succeeded=1))
+    monkeypatch.setattr(service, "record_scope_completion", lambda *a, **kw: [])
+
+    scopes = [f"{cid}=2025/2026" for cid in range(1, 9)]
+    args = mod._argument_parser().parse_args(
+        [
+            "--mode", "backfill",
+            *[arg for s in scopes for arg in ("--scope", s)],
+            "--entities", "season,leaderboards",
+        ]
+    )
+    _run_native_admitted(mod, args, service=service)
+    assert preload_chunks == [
+        ([(cid, "2025/2026") for cid in range(1, 7)], ("league_season", "leaderboard")),
+    ]
