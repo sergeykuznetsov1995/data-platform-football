@@ -82,7 +82,7 @@ from .parser_common import EspnParseError
 from .raw_store import RawStoreError
 from .schedule_parser import STATUS_MAP, schedule_row_from_header
 from .summary_parser import parse_summary
-from .transport_contracts import AllOriginsBlocked, LaneClosed
+from .transport_contracts import AllOriginsBlocked, InvalidJsonError, LaneClosed
 from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
 from .pace_store import PaceStore
 from .wave import _MATCH_COLUMNS, _STATUS_ERRORS, BronzeMatch, _fetch, _raw_ref, build_competition
@@ -735,7 +735,7 @@ class _Runner:
             try:
                 result = self.client.replay_json(request.url, request.endpoint, request.params)
                 core, types = parse_season(result.json_data)
-            except (RawStoreError, EspnParseError):
+            except (RawStoreError, InvalidJsonError, EspnParseError):
                 return None
             today = self.now_fn().astimezone(timezone.utc).date()
             if not (core.end < today - CLOSED_AFTER) or core.year != year:
@@ -756,7 +756,7 @@ class _Runner:
                 f"{slug} {year} type {type_id} events",
             )
             listed = core_event_ids(refs)
-        except (RawStoreError, EspnParseError):
+        except (RawStoreError, InvalidJsonError, EspnParseError):
             return None
         return season, listed
 
