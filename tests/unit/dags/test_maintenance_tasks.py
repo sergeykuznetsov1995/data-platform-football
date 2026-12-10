@@ -1630,3 +1630,223 @@ class TestUnpartitionedCompactionProbe:
                 table="whoscored_seasons",
                 max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
             )
+
+
+@pytest.mark.unit
+class TestDeletePartitionCompaction:
+    def test_high_churn_allowlist_covers_new_high_churn_tables_without_dups(self):
+        from utils.maintenance_tasks import HIGH_CHURN_BRONZE
+
+        assert len(HIGH_CHURN_BRONZE) == len(set(HIGH_CHURN_BRONZE))
+        for table in (
+            "fotmob_c1_inputs",
+            "fbref_schedule",
+            "fbref_table_cells",
+            "sofascore_schedule",
+            "espn_match",
+            "transfermarkt_market_value_points",
+        ):
+            assert table in HIGH_CHURN_BRONZE
+
+    def test_partition_predicate_renders_typed_literals_and_rejects_bad_types(self):
+        import utils.maintenance_tasks as maintenance
+
+        pred = maintenance._partition_predicate(
+            '{"league":"ENG-PL","season":2526,"day":"2026-12-01","flag":true,"extra":null}',
+            {
+                "league": "varchar",
+                "season": "bigint",
+                "day": "date",
+                "flag": "boolean",
+                "extra": "varchar",
+            },
+        )
+        assert pred == (
+            '"league" = \'ENG-PL\' AND "season" = 2526 '
+            "AND \"day\" = DATE '2026-12-01' AND \"flag\" = TRUE AND \"extra\" IS NULL"
+        )
+        assert maintenance._partition_predicate(None, {}, partitioned=False) == ""
+        with pytest.raises(RuntimeError, match="missing"):
+            maintenance._partition_predicate(None, {}, partitioned=True)
+
+        with pytest.raises(RuntimeError, match="unknown"):
+            maintenance._partition_predicate('{"evil":1}', {"league": "varchar"})
+        with pytest.raises(RuntimeError, match="integer value"):
+            maintenance._partition_predicate('{"season":"2526"}', {"season": "bigint"})
+        with pytest.raises(RuntimeError, match="date value"):
+            maintenance._partition_predicate('{"day":"bad"}', {"day": "date"})
+
+    def test_probe_delete_partition_candidates_and_unpartitioned_fallback(self):
+        import utils.maintenance_tasks as maintenance
+
+        class _DeleteProbeConn:
+            def __init__(self, unpartitioned=False, bucketed=False):
+                self.unpartitioned = unpartitioned
+                self.bucketed = bucketed
+                self.statements = []
+
+            def cursor(self):
+                owner = self
+
+                class _Cur:
+                    def __init__(self):
+                        self.rows = []
+
+                    def execute(self, sql):
+                        owner.statements.append(sql)
+                        if "information_schema.columns" in sql:
+                            self.rows = (
+                                [("player_id", "bigint")]
+                                if owner.bucketed
+                                else [("deadline_day", "date")]
+                            )
+                        elif "SELECT file_path" in sql:
+                            self.rows = [("s3://bucket/del1.parquet",), ("s3://bucket/del2.parquet",)]
+                        elif owner.unpartitioned and "GROUP BY partition" in sql:
+                            raise RuntimeError("COLUMN_NOT_FOUND: 'partition' cannot be resolved")
+                        elif owner.unpartitioned:
+                            self.rows = [(None, 4, 2048)]
+                        elif owner.bucketed:
+                            self.rows = [('{"player_id_bucket":7}', 5, 1024)]
+                        else:
+                            self.rows = [('{"deadline_day":"2026-12-01"}', 12, 4096)]
+
+                    def fetchall(self):
+                        return self.rows
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+        c1 = _DeleteProbeConn(unpartitioned=False)
+        cand = maintenance._probe_delete_partition_candidates(
+            c1,
+            schema="bronze",
+            table="fotmob_c1_inputs",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+        )
+        assert cand is not None
+        assert cand.partition_key == '{"deadline_day":"2026-12-01"}'
+        assert cand.file_count == 12
+        assert cand.total_bytes == 4096
+        assert cand.column_types == {"deadline_day": "date"}
+        assert cand.next_partition_cursor == '{"deadline_day":"2026-12-01"}'
+        assert cand.partitioned is True
+        assert cand.delete_paths == ("s3://bucket/del1.parquet", "s3://bucket/del2.parquet")
+
+        c2 = _DeleteProbeConn(unpartitioned=True)
+        cand2 = maintenance._probe_delete_partition_candidates(
+            c2,
+            schema="bronze",
+            table="whoscored_seasons",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+        )
+        assert cand2 is not None
+        assert cand2.partition_key is None
+        assert cand2.next_partition_cursor is None
+        assert cand2.partitioned is False
+        assert cand2.delete_paths == ("s3://bucket/del1.parquet", "s3://bucket/del2.parquet")
+
+        # Non-identity transform (e.g. bucket(player_id, 32)) returns None instead of crashing.
+        c3 = _DeleteProbeConn(bucketed=True)
+        assert maintenance._probe_delete_partition_candidates(
+            c3,
+            schema="bronze",
+            table="whoscored_player_profile_versions",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+        ) is None
+
+    def test_compact_partition_with_deletes_rechecks_live_bounds(self, monkeypatch):
+        import utils.maintenance_tasks as maintenance
+
+        class _BoundsConn:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def cursor(self):
+                rows = self.rows
+
+                class _Cur:
+                    def execute(self, sql):
+                        self.sql = sql
+
+                    def fetchall(self):
+                        return rows
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+        executed = []
+        monkeypatch.setattr(maintenance, "_exec_alter", lambda _c, sql: executed.append(sql) or {"ok": True})
+        candidate = maintenance._DeletePartitionCandidate(
+            partition_key='{"deadline_day":"2026-12-01"}',
+            file_count=5,
+            total_bytes=1024,
+            column_types={"deadline_day": "date"},
+            next_partition_cursor='{"deadline_day":"2026-12-01"}',
+            partitioned=True,
+            delete_paths=("s3://bucket/del1.parquet",),
+        )
+
+        # Concurrent writes grew partition above candidate.total_bytes (even under 8 GiB run budget) -> skip without ALTER.
+        skipped = maintenance._compact_partition_with_deletes(
+            _BoundsConn([(5, 1025)]),
+            schema="bronze",
+            table="fotmob_c1_inputs",
+            candidate=candidate,
+            max_input_bytes=8 * 1024**3,
+            max_files=50,
+        )
+        assert skipped == {"maintenance_skipped": True, "reason": "delete_partition_exceeded_budget"}
+        assert executed == []
+
+        # Concurrent writes pushed partition above COMPACTION_MAX_FILES_PER_PORTION / candidate.file_count -> skip without ALTER.
+        skipped_files = maintenance._compact_partition_with_deletes(
+            _BoundsConn([(6, 1024)]),
+            schema="bronze",
+            table="fotmob_c1_inputs",
+            candidate=candidate,
+            max_input_bytes=8 * 1024**3,
+            max_files=50,
+        )
+        assert skipped_files == {"maintenance_skipped": True, "reason": "delete_partition_exceeded_budget"}
+        assert executed == []
+
+        # Within live bounds (even under 8 GiB run budget) -> runs ALTER optimize WHERE <partition>.
+        res = maintenance._compact_partition_with_deletes(
+            _BoundsConn([(5, 1024)]),
+            schema="bronze",
+            table="fotmob_c1_inputs",
+            candidate=candidate,
+            max_input_bytes=8 * 1024**3,
+            max_files=50,
+        )
+        assert res == {"ok": True}
+        assert len(executed) == 1 and '"deadline_day" = DATE \'2026-12-01\'' in executed[0]
+
+    def test_maintain_iceberg_tables_ignores_vanished_staging_table(self, monkeypatch):
+        import utils.maintenance_tasks as maintenance
+
+        monkeypatch.setattr(maintenance, "_connect", lambda: _MetadataConnection())
+        monkeypatch.setattr(
+            maintenance,
+            "_list_tables",
+            lambda _conn, _schema: ["espn_match", "espn_match__stg_vanished"],
+        )
+
+        def _retain(_conn, fq, _retention):
+            if "__stg_" in fq:
+                raise RuntimeError("TABLE_NOT_FOUND: does not exist")
+            return {}
+
+        monkeypatch.setattr(maintenance, "_maintain_one", _retain)
+        result = maintenance.maintain_iceberg_tables(
+            schemas=("bronze",),
+            table_filter=("espn_match", "espn_match__stg_vanished"),
+            compact_live_files=False,
+        )
+        assert result["failures"] == []
+        assert result["retention_tables_succeeded"] == 1

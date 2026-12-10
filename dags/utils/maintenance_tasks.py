@@ -30,6 +30,7 @@ avoids heavy `scrapers/__init__.py`).
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 import os
@@ -171,9 +172,17 @@ FOTMOB_NATIVE_HIGH_CHURN: Tuple[str, ...] = (
 
 HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     *WHOSCORED_HIGH_CHURN,
+    "fbref_schedule",
+    "fbref_page_manifest",
+    "fbref_table_inventory",
+    "fbref_table_cells",
+    "fbref_dataset_availability",
     "fbref_match_events",
     "fbref_match_player_stats",
     "fbref_match_team_stats",
+    "fbref_match_managers",
+    "fbref_match_officials",
+    "fbref_match_keeper_stats",
     "fbref_lineups",
     "understat_shots",
     "understat_player_match_stats",
@@ -182,14 +191,34 @@ HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     "understat_team_match_stats",
     "matchhistory_results",  # #307: was matchhistory_games (legacy table dropped)
     *FOTMOB_NATIVE_HIGH_CHURN,
+    "fotmob_c1_inputs",
+    "sofascore_schedule",
+    "sofascore_events",
+    "sofascore_incidents",
+    "sofascore_event_participants",
+    "sofascore_match_capture_status",
+    "sofascore_league_table",
+    "sofascore_lineups",
+    "sofascore_venue",
     "sofascore_player_ratings",
     "sofascore_player_universe",
     "sofascore_player_profile",
     "sofascore_player_season_stats",
     "sofascore_event_player_stats",
     "sofascore_match_stats",
+    "espn_match",
+    "espn_match_events",
+    "espn_match_lineup",
+    "espn_team_stats",
     "espn_lineup",
     "espn_matchsheet",
+    "transfermarkt_market_value_points",
+    "transfermarkt_transfer_events",
+    "transfermarkt_player_injury_history_observations",
+    "transfermarkt_achievement_observations",
+    "transfermarkt_player_absence_history_observations",
+    "transfermarkt_national_career_aggregate_observations",
+    "transfermarkt_player_representation_observations",
 )
 
 NON_WHOSCORED_HIGH_CHURN: Tuple[str, ...] = tuple(
@@ -1082,6 +1111,274 @@ class _CompactionProbeResult:
     next_partition_cursor: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class _DeletePartitionCandidate:
+    """One partition (or unpartitioned table) carrying live delete files."""
+
+    partition_key: Optional[str]
+    file_count: int
+    total_bytes: int
+    column_types: dict[str, str]
+    next_partition_cursor: Optional[str]
+    partitioned: bool = True
+    delete_paths: tuple[str, ...] = ()
+
+
+_PARTITION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_table_not_found_error(exc: BaseException) -> bool:
+    text = str(exc)
+    return "TABLE_NOT_FOUND" in text or "does not exist" in text
+
+
+def _fetch_column_types(conn, *, schema: str, table: str) -> dict[str, str]:
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT column_name, data_type FROM iceberg.information_schema.columns "
+            f"WHERE table_schema = {_path_sql_literal(schema)} "
+            f"AND table_name = {_path_sql_literal(table)}"
+        )
+        return {str(name): str(dtype).lower() for name, dtype in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _partition_predicate(
+    partition_key: Optional[str],
+    column_types: Mapping[str, str],
+    *,
+    partitioned: bool = True,
+) -> str:
+    """Render an injection-safe WHERE predicate for one Iceberg partition tuple."""
+    if not partitioned:
+        return ""
+    if partition_key is None:
+        raise RuntimeError("Iceberg delete-partition key is missing")
+    parsed = json.loads(partition_key)
+    if not isinstance(parsed, dict) or not parsed:
+        raise RuntimeError("Iceberg delete-partition key is invalid")
+    clauses: list[str] = []
+    for col, val in parsed.items():
+        if not isinstance(col, str) or col not in column_types:
+            raise RuntimeError("Iceberg delete-partition column is unknown")
+        col_sql = _quote_identifier(col)
+        dtype = column_types[col].split("(")[0].strip().lower()
+        if val is None:
+            clauses.append(f"{col_sql} IS NULL")
+        elif dtype in {"varchar", "char"}:
+            clauses.append(f"{col_sql} = {_path_sql_literal(str(val))}")
+        elif dtype in {"integer", "bigint", "smallint", "tinyint"}:
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise RuntimeError("Iceberg delete-partition integer value is invalid")
+            clauses.append(f"{col_sql} = {val}")
+        elif dtype == "boolean":
+            if not isinstance(val, bool):
+                raise RuntimeError("Iceberg delete-partition boolean value is invalid")
+            clauses.append(f"{col_sql} = {'TRUE' if val else 'FALSE'}")
+        elif dtype == "date":
+            text = str(val)
+            if not _PARTITION_DATE_RE.fullmatch(text):
+                raise RuntimeError("Iceberg delete-partition date value is invalid")
+            clauses.append(f"{col_sql} = DATE '{text}'")
+        else:
+            raise RuntimeError(f"Unsupported partition column type: {dtype}")
+    return " AND ".join(clauses)
+
+
+def _probe_delete_partition_candidates(
+    conn,
+    *,
+    schema: str,
+    table: str,
+    max_input_bytes: int,
+    max_files: int = COMPACTION_MAX_FILES_PER_PORTION,
+    partition_cursor: Optional[str] = None,
+) -> Optional[_DeletePartitionCandidate]:
+    """Select one bounded partition with live delete files using a cyclic cursor."""
+    if type(max_files) is not int or not 2 <= max_files <= COMPACTION_MAX_FILES_PER_PORTION:
+        raise ValueError("max_files exceeds the portion bound")
+    if type(max_input_bytes) is not int or max_input_bytes <= 0:
+        raise ValueError("max_input_bytes must be a positive integer")
+    budget = min(max_input_bytes, COMPACTION_MAX_INPUT_BYTES_PER_TABLE)
+    if budget <= 0:
+        return None
+    schema_sql = _quote_identifier(schema)
+    files_sql = _quote_identifier(f"{table}$files")
+    cursor_sql = _path_sql_literal(partition_cursor) if partition_cursor is not None else "''"
+    partitioned = True
+    cur = conn.cursor()
+    try:
+        try:
+            cur.execute(
+                f"""
+                WITH partition_inventory AS (
+                    SELECT
+                        json_format(CAST(partition AS JSON)) AS partition_key,
+                        count(*) AS file_count,
+                        count_if(content IS DISTINCT FROM 0) AS delete_count,
+                        coalesce(sum(file_size_in_bytes), 0) AS total_bytes
+                    FROM iceberg.{schema_sql}.{files_sql}
+                    GROUP BY partition
+                )
+                SELECT partition_key, file_count, total_bytes
+                FROM partition_inventory
+                WHERE delete_count > 0
+                  AND file_count >= 2
+                  AND file_count <= {max_files}
+                  AND total_bytes > 0
+                  AND total_bytes <= {budget}
+                ORDER BY CASE WHEN partition_key > {cursor_sql} THEN 0 ELSE 1 END,
+                         partition_key
+                LIMIT 1
+                """
+            )
+            rows = cur.fetchall()
+        except Exception as exc:
+            if not _is_missing_partition_column_error(exc):
+                raise
+            partitioned = False
+            cur.execute(
+                f"""
+                SELECT
+                    CAST(NULL AS varchar) AS partition_key,
+                    count(*) AS file_count,
+                    coalesce(sum(file_size_in_bytes), 0) AS total_bytes
+                FROM iceberg.{schema_sql}.{files_sql}
+                HAVING count_if(content IS DISTINCT FROM 0) > 0
+                   AND count(*) >= 2
+                   AND count(*) <= {max_files}
+                   AND coalesce(sum(file_size_in_bytes), 0) > 0
+                   AND coalesce(sum(file_size_in_bytes), 0) <= {budget}
+                """
+            )
+            rows = cur.fetchall()
+    finally:
+        cur.close()
+    if not rows:
+        return None
+    pkey, fcnt, tbytes = rows[0]
+    if type(fcnt) is not int or type(tbytes) is not int or not (2 <= fcnt <= max_files) or not (0 < tbytes <= budget):
+        raise RuntimeError("Iceberg delete-partition metadata exceeds its bounds")
+    if partitioned:
+        if pkey is None:
+            return None
+        col_types = _fetch_column_types(conn, schema=schema, table=table)
+        try:
+            _partition_predicate(pkey, col_types, partitioned=True)
+        except RuntimeError as exc:
+            logger.info(
+                "Skipping delete-partition compaction for %s.%s: %s",
+                schema,
+                table,
+                exc,
+            )
+            return None
+        path_query = (
+            f"SELECT file_path FROM iceberg.{schema_sql}.{files_sql} "
+            "WHERE content IS DISTINCT FROM 0 "
+            f"AND json_format(CAST(partition AS JSON)) = {_path_sql_literal(pkey)} "
+            f"ORDER BY file_path LIMIT {max_files + 1}"
+        )
+    else:
+        col_types = {}
+        path_query = (
+            f"SELECT file_path FROM iceberg.{schema_sql}.{files_sql} "
+            "WHERE content IS DISTINCT FROM 0 "
+            f"ORDER BY file_path LIMIT {max_files + 1}"
+        )
+    path_cur = conn.cursor()
+    try:
+        path_cur.execute(path_query)
+        delete_rows = path_cur.fetchall()
+    finally:
+        path_cur.close()
+    delete_paths = tuple(row[0] for row in delete_rows)
+    if (
+        not delete_paths
+        or len(delete_paths) > max_files
+        or any(not isinstance(path, str) or not path for path in delete_paths)
+    ):
+        return None
+    return _DeletePartitionCandidate(
+        partition_key=pkey,
+        file_count=fcnt,
+        total_bytes=tbytes,
+        column_types=col_types,
+        next_partition_cursor=pkey if partitioned else None,
+        partitioned=partitioned,
+        delete_paths=delete_paths,
+    )
+
+
+def _compact_partition_with_deletes(
+    conn,
+    *,
+    schema: str,
+    table: str,
+    candidate: _DeletePartitionCandidate,
+    max_input_bytes: int = COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+    max_files: int = COMPACTION_MAX_FILES_PER_PORTION,
+) -> dict:
+    """Compact one bounded partition carrying live delete files.
+
+    Trino Iceberg requires a partition WHERE predicate (rather than
+    ``"$path" IN (...)``) to rewrite and drop live position/equality delete
+    files. Re-check live partition file count and bytes immediately before
+    ``optimize`` so concurrent writes cannot breach the bounded envelope.
+    """
+    predicate = _partition_predicate(
+        candidate.partition_key,
+        candidate.column_types,
+        partitioned=candidate.partitioned,
+    )
+    if candidate.partitioned and not predicate:
+        raise RuntimeError("Iceberg delete-partition predicate is empty")
+    schema_sql = _quote_identifier(schema)
+    files_sql = _quote_identifier(f"{table}$files")
+    where_files = (
+        f" WHERE json_format(CAST(partition AS JSON)) = {_path_sql_literal(candidate.partition_key)}"
+        if candidate.partitioned
+        else ""
+    )
+    check_cur = conn.cursor()
+    try:
+        check_cur.execute(
+            f"SELECT count(*), coalesce(sum(file_size_in_bytes), 0) "
+            f"FROM iceberg.{schema_sql}.{files_sql}{where_files}"
+        )
+        rows = check_cur.fetchall()
+    finally:
+        check_cur.close()
+    if rows:
+        live_files, live_bytes = rows[0]
+        file_bound = min(max_files, COMPACTION_MAX_FILES_PER_PORTION, candidate.file_count)
+        byte_bound = min(max_input_bytes, COMPACTION_MAX_INPUT_BYTES_PER_TABLE, candidate.total_bytes)
+        if (
+            type(live_files) is int
+            and type(live_bytes) is int
+            and (live_files > file_bound or live_bytes > byte_bound)
+        ):
+            logger.warning(
+                "Skipping delete-partition compaction for %s.%s: live bounds (%s files, %s bytes) exceed (%s, %s)",
+                schema,
+                table,
+                live_files,
+                live_bytes,
+                file_bound,
+                byte_bound,
+            )
+            return {"maintenance_skipped": True, "reason": "delete_partition_exceeded_budget"}
+    fq = f"iceberg.{schema_sql}.{_quote_identifier(table)}"
+    where_sql = f" WHERE {predicate}" if predicate else ""
+    return _exec_alter(
+        conn,
+        f"ALTER TABLE {fq} EXECUTE optimize("
+        f"file_size_threshold => '{COMPACTION_FILE_SIZE_THRESHOLD}'){where_sql}",
+    )
+
+
 def _is_missing_partition_column_error(exc: BaseException) -> bool:
     """True for Trino COLUMN_NOT_FOUND on the ``partition`` metadata column."""
 
@@ -1685,6 +1982,9 @@ def maintain_iceberg_tables(
                     reconnect()
                     continue
                 except Exception as e:
+                    if "__stg_" in table and _is_table_not_found_error(e):
+                        logger.info("Skipping vanished staging table during probe: %s", display_name)
+                        continue
                     logger.error("Compaction probe failed on %s: %s", display_name, e)
                     add_failure(display_name, "compaction_probe", e)
                     continue
@@ -1773,6 +2073,9 @@ def maintain_iceberg_tables(
                 retention_errors.append(str(e))
                 reconnect()
             except Exception as e:
+                if "__stg_" in _table and _is_table_not_found_error(e):
+                    logger.info("Skipping vanished staging table during retention: %s", display_name)
+                    continue
                 logger.error("Maintenance failed on %s: %s", display_name, e)
                 add_failure(display_name, "retention", e)
                 retention_errors.append(str(e))

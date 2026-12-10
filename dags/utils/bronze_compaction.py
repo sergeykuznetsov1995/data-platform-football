@@ -81,12 +81,23 @@ SOFASCORE_TABLES = (
     "sofascore_player_universe",
     "sofascore_player_season_stats",
 )
+TRANSFERMARKT_TABLES = (
+    "transfermarkt_market_value_points",
+    "transfermarkt_transfer_events",
+    "transfermarkt_player_injury_history_observations",
+    "transfermarkt_achievement_observations",
+    "transfermarkt_player_absence_history_observations",
+    "transfermarkt_national_career_aggregate_observations",
+    "transfermarkt_player_representation_observations",
+)
 BRONZE_COMPACTION_TABLES = (
     *maintenance.WHOSCORED_HIGH_CHURN,
     *maintenance.FOTMOB_NATIVE_HIGH_CHURN,
+    "fotmob_c1_inputs",
     *FBREF_TABLES,
     *ESPN_TABLES,
     *SOFASCORE_TABLES,
+    *TRANSFERMARKT_TABLES,
     "understat_shots",
     "understat_player_match_stats",
     "understat_players",
@@ -462,21 +473,39 @@ def run_compaction(
                         max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
                     )
                     result["delete_partitions"][table] = probe.skipped_delete_partitions
-                    if not probe.candidates:
+                    delete_candidate = None
+                    if probe.skipped_delete_partitions:
+                        delete_candidate = maintenance._probe_delete_partition_candidates(
+                            conn,
+                            schema="bronze",
+                            table=table,
+                            max_input_bytes=input_budget,
+                            max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
+                            partition_cursor=partition_cursors.get(table),
+                        )
+                    if delete_candidate is None and not probe.candidates:
                         result["targets"][table] = (
                             "live_delete_files"
                             if probe.skipped_delete_partitions
                             else "no_candidates"
                         )
                         continue
-                    paths = probe.candidates
+                    if delete_candidate is not None:
+                        portion_bytes = delete_candidate.total_bytes
+                        portion_files = delete_candidate.file_count
+                        next_cursor = delete_candidate.next_partition_cursor
+                    else:
+                        paths = probe.candidates
+                        portion_bytes = sum(size for _, size in paths)
+                        portion_files = len(paths)
+                        next_cursor = probe.next_partition_cursor
                     if not dry_run and reserve is not None and not reserve(
-                        table, sum(size for _, size in paths), probe.next_partition_cursor
+                        table, portion_bytes, next_cursor
                     ):
                         queue.appendleft(table)
                         result["stop_reason"] = "budget"
                         break
-                    partition_cursors[table] = probe.next_partition_cursor
+                    partition_cursors[table] = next_cursor
                     if dry_run:
                         result["targets"][table] = "dry_run"
                         stats = {}
@@ -485,49 +514,92 @@ def run_compaction(
                         result["targets"][table] = "pending"
                         stats = None
                     result["portions"] += 1
-                    result["input_bytes"] += sum(size for _, size in paths)
-                    result["selected_files"] += len(paths)
+                    result["input_bytes"] += portion_bytes
+                    result["selected_files"] += portion_files
                     before = after = None
                     if not dry_run:
-                        before = maintenance._fetch_scalar(
-                            conn,
-                            f'SELECT count(*) FROM iceberg.bronze."{table}$files" WHERE content = 0',
-                        )
-                        stats = maintenance._compact_exact_files(
-                            conn,
-                            schema="bronze",
-                            table=table,
-                            candidates=paths,
-                            max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
-                        )
-                        # Validate actual disappearance of selected paths rather
-                        # than interpreting an empty procedure result as success.
-                        literals = ",".join(
-                            maintenance._path_sql_literal(p) for p, _ in paths
-                        )
-                        remaining = maintenance._fetch_scalar(
-                            conn,
-                            f'SELECT count(*) FROM iceberg.bronze."{table}$files" '
-                            f"WHERE file_path IN ({literals})",
-                        )
-                        after = maintenance._fetch_scalar(
-                            conn,
-                            f'SELECT count(*) FROM iceberg.bronze."{table}$files" WHERE content = 0',
-                        )
-                        if (
-                            type(remaining) is not int
-                            or remaining
-                            or type(before) is not int
-                            or type(after) is not int
-                            or after >= before
-                        ):
-                            raise RuntimeError("Compaction made no proven progress")
-                        result["targets"][table] = "compacted"
-                        queue.append(table)
+                        skipped = False
+                        if delete_candidate is not None:
+                            before = maintenance._fetch_scalar(
+                                conn,
+                                f'SELECT count(*) FROM iceberg.bronze."{table}$files"',
+                            )
+                            stats = maintenance._compact_partition_with_deletes(
+                                conn,
+                                schema="bronze",
+                                table=table,
+                                candidate=delete_candidate,
+                                max_input_bytes=input_budget,
+                                max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
+                            )
+                            if isinstance(stats, dict) and stats.get("maintenance_skipped"):
+                                skipped = True
+                            else:
+                                delete_literals = ",".join(
+                                    maintenance._path_sql_literal(p)
+                                    for p in delete_candidate.delete_paths
+                                )
+                                remaining_deletes = maintenance._fetch_scalar(
+                                    conn,
+                                    f'SELECT count(*) FROM iceberg.bronze."{table}$files" '
+                                    f"WHERE file_path IN ({delete_literals})",
+                                )
+                                after = maintenance._fetch_scalar(
+                                    conn,
+                                    f'SELECT count(*) FROM iceberg.bronze."{table}$files"',
+                                )
+                                if (
+                                    type(remaining_deletes) is not int
+                                    or remaining_deletes != 0
+                                ):
+                                    raise RuntimeError("Compaction made no proven progress")
+                        else:
+                            before = maintenance._fetch_scalar(
+                                conn,
+                                f'SELECT count(*) FROM iceberg.bronze."{table}$files" WHERE content = 0',
+                            )
+                            stats = maintenance._compact_exact_files(
+                                conn,
+                                schema="bronze",
+                                table=table,
+                                candidates=paths,
+                                max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
+                            )
+                            if isinstance(stats, dict) and stats.get("maintenance_skipped"):
+                                skipped = True
+                            else:
+                                # Validate actual disappearance of selected paths rather
+                                # than interpreting an empty procedure result as success.
+                                literals = ",".join(
+                                    maintenance._path_sql_literal(p) for p, _ in paths
+                                )
+                                remaining = maintenance._fetch_scalar(
+                                    conn,
+                                    f'SELECT count(*) FROM iceberg.bronze."{table}$files" '
+                                    f"WHERE file_path IN ({literals})",
+                                )
+                                after = maintenance._fetch_scalar(
+                                    conn,
+                                    f'SELECT count(*) FROM iceberg.bronze."{table}$files" WHERE content = 0',
+                                )
+                                if (
+                                    type(remaining) is not int
+                                    or remaining
+                                    or type(before) is not int
+                                    or type(after) is not int
+                                    or after >= before
+                                ):
+                                    raise RuntimeError("Compaction made no proven progress")
+                        if skipped:
+                            result["targets"][table] = "skipped"
+                            after = before
+                        else:
+                            result["targets"][table] = "compacted"
+                            queue.append(table)
                     event = {
                         "table": table,
-                        "files": len(paths),
-                        "bytes": sum(size for _, size in paths),
+                        "files": portion_files,
+                        "bytes": portion_bytes,
                         "stats": stats,
                         "files_before": before,
                         "files_after": after,
