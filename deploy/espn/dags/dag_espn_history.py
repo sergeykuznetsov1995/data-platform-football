@@ -39,6 +39,7 @@ RUN_TASK_ID = "run_history"
 # queueing included) and leaves room for the write after it; the timeouts are
 # the backstop.
 BUDGET = timedelta(minutes=12)
+DEEP_BUDGET = timedelta(minutes=3)
 TASK_TIMEOUT = timedelta(minutes=18)
 DAGRUN_TIMEOUT = timedelta(minutes=20)
 
@@ -111,6 +112,11 @@ def _run_start(context: dict[str, Any]) -> datetime:
     return start.astimezone(timezone.utc)
 
 
+def _should_run_deep(context: dict[str, Any]) -> bool:
+    """Run deep on the first half of each hour (:00/:07); odd ticks give history the full budget."""
+    return _run_start(context).minute < 30
+
+
 def run_history(**context: Any) -> dict[str, Any]:
     from scrapers.espn import history, ready_replace
     from scrapers.espn.denominator import load_denominator
@@ -122,11 +128,15 @@ def run_history(**context: Any) -> dict[str, Any]:
     trino = _trino()
     client = None
     try:
-        try:
-            deep_report = _run_deep(trino, context)
-        except Exception as exc:
-            logger.exception("ESPN deep stage failed; history continues within its original deadline")
-            deep_report = {"reason": "error", "error_type": type(exc).__name__}
+        run_deadline = _run_start(context) + BUDGET
+        if _should_run_deep(context):
+            try:
+                deep_report = _run_deep(trino, context)
+            except Exception as exc:
+                logger.exception("ESPN deep stage failed; history continues within its original deadline")
+                deep_report = {"reason": "error", "error_type": type(exc).__name__}
+        else:
+            deep_report = {"reason": "alternating_tick"}
         client = _client()
         run = history.run_history(
             client=client,
@@ -135,12 +145,22 @@ def run_history(**context: Any) -> dict[str, Any]:
             denominator=load_denominator(),
             scope=history.load_scope(),
             run_id=str(context.get("run_id") or "manual"),
-            deadline=_run_start(context) + BUDGET,
+            deadline=run_deadline,
             stop_file=stop_file,
             task_id=RUN_TASK_ID,
             child_trino_factory=_trino,
             replace_frame=ready_replace.replace_ready_frame,
         )
+        if (
+            deep_report.get("reason") == "alternating_tick"
+            and run.reason == history.IDLE
+            and datetime.now(timezone.utc) < run_deadline
+        ):
+            try:
+                deep_report = _run_deep(trino, context, deadline=run_deadline)
+            except Exception as exc:
+                logger.exception("ESPN idle-fallback deep stage failed")
+                deep_report = {"reason": "error", "error_type": type(exc).__name__}
     finally:
         try:
             _close_resource(client)
@@ -150,8 +170,8 @@ def run_history(**context: Any) -> dict[str, Any]:
     return {**run.as_dict(), "deep": deep_report}
 
 
-def _run_deep(trino, context):
-    """At most 2 of the shared 12 minutes; history retains the remaining time.
+def _run_deep(trino, context, *, deadline: datetime | None = None):
+    """At most 3 of the shared 12 minutes on even ticks (or remaining time when history is idle).
 
     Keeping this inside the existing task also keeps delivery's active-DAG
     guard and the background pool effective. No additional DAG or workers.
@@ -163,7 +183,7 @@ def _run_deep(trino, context):
     from scrapers.espn.history import default_stop_file
     from scrapers.espn.transport import EspnHttpClient
 
-    deadline = _run_start(context) + timedelta(minutes=2)
+    deadline = deadline if deadline is not None else _run_start(context) + DEEP_BUDGET
     if datetime.now(timezone.utc) >= deadline:
         return {"reason": "deadline"}
     client = EspnHttpClient(gate=TransportGate(lane="history", purpose="deep"))

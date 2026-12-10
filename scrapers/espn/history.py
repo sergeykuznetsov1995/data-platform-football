@@ -75,7 +75,7 @@ from .deep_store import client_state_dir
 from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, parse_season
 from .denominator import Denominator
 from .editions import EditionState
-from .history_report import render_live_debt_sql
+from .history_report import render_live_debt_sql, render_live_debt_where
 from .journal import JOURNAL_SCHEMA, _execute, _literal, flush_journal, journal_rows, ops_table_exists
 from .models import Competition, Edition, SeasonType
 from .parser_common import EspnParseError
@@ -85,7 +85,7 @@ from .summary_parser import parse_summary
 from .transport_contracts import AllOriginsBlocked, LaneClosed
 from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
 from .pace_store import PaceStore
-from .wave import _STATUS_ERRORS, BronzeMatch, _fetch, _raw_ref, bronze_matches, build_competition
+from .wave import _MATCH_COLUMNS, _STATUS_ERRORS, BronzeMatch, _fetch, _raw_ref, build_competition
 
 logger = logging.getLogger(__name__)
 
@@ -422,6 +422,77 @@ def mark_duplicates(trino, owner: str, slug: str, year: int, event_ids: Sequence
     )
 
 
+def _build_type_match_state_query(
+    live_targets: Iterable[str],
+    now: datetime,
+    slug: str,
+    year: int,
+    event_ids: Sequence[int],
+) -> tuple[str, tuple[Any, ...]]:
+    """Build one single-scan ``espn_match`` query for live debt, stored rows, and duplicates."""
+    ids = sorted({int(event_id) for event_id in event_ids})
+    id_list = ", ".join(str(event_id) for event_id in ids)
+    cols = ", ".join(_MATCH_COLUMNS)
+    prefixed = ", ".join(f"relevant.{name}" for name in _MATCH_COLUMNS)
+    debt_where = render_live_debt_where(live_targets, now)
+    rel_pred = (
+        f"event_id IN ({id_list}) "
+        "AND ((competition_slug = ? AND season_year = ?) OR duplicate_of IS NULL)"
+    )
+    sql = (
+        f"WITH scanned AS ("
+        f"SELECT {cols}, "
+        f"CASE WHEN ({debt_where}) THEN 1 ELSE 0 END AS is_debt, "
+        f"CASE WHEN {rel_pred} THEN 1 ELSE 0 END AS is_relevant "
+        f"FROM {_MATCH} "
+        f"WHERE ({debt_where}) OR ({rel_pred})"
+        f"), "
+        "debt AS (SELECT coalesce(sum(is_debt), 0) AS debt FROM scanned), "
+        f"relevant AS (SELECT {cols} FROM scanned WHERE is_relevant = 1) "
+        f"SELECT debt.debt, {prefixed} FROM debt LEFT JOIN relevant ON true"
+    )
+    return sql, (slug, int(year), slug, int(year))
+
+
+def _load_type_match_state(
+    trino,
+    live_targets: Iterable[str],
+    now: datetime,
+    slug: str,
+    year: int,
+    event_ids: Sequence[int],
+) -> tuple[int, dict[int, BronzeMatch], dict[int, str], dict[tuple[str, int], list[int]]]:
+    """Read live debt, stored matches of ``(slug, year)``, and cross-edition duplicates in 1 scan."""
+    ids = sorted({int(event_id) for event_id in event_ids})
+    if not ids:
+        return live_debt(trino, live_targets, now), {}, {}, {}
+    sql, params = _build_type_match_state_query(live_targets, now, slug, year, ids)
+    rows = trino.execute_query(sql, params)
+    if not rows or rows[0][0] is None:
+        raise _Stop(LIVE_DEBT, "unknown live state")
+    debt = int(rows[0][0])
+    stored: dict[int, BronzeMatch] = {}
+    owners: dict[int, str] = {}
+    retake: dict[tuple[str, int], list[int]] = {}
+    target_key = (slug, int(year))
+    for row in rows:
+        if row[1] is None:
+            continue
+        other_slug, other_year, event_id = row[1], int(row[2]), int(row[3])
+        if (other_slug, other_year) == target_key:
+            match = BronzeMatch.from_row(row[1:])
+            stored[match.event_id] = match
+        elif not _is_qual(slug) and _is_qual(other_slug):
+            retake.setdefault((other_slug, other_year), []).append(event_id)
+        else:
+            owners.setdefault(event_id, f"{other_slug}:{other_year}")
+    for event_id in owners:
+        for ids_of in retake.values():
+            if event_id in ids_of:
+                ids_of.remove(event_id)
+    return debt, stored, owners, {key: value for key, value in retake.items() if value}
+
+
 def _collected(known: BronzeMatch | None) -> bool:
     return known is not None and (known.summary_captured or known.terminal_nonplayed)
 
@@ -651,6 +722,44 @@ class _Runner:
             )
         )
 
+    def _try_cached_season_and_ids(
+        self, slug: str, year: int, type_id: int
+    ) -> tuple[_Season, tuple[int, ...]] | None:
+        """Load a closed season and its type event ids purely from raw cache (0 HTTP)."""
+        if not hasattr(self.client, "replay_json"):
+            return None
+        key = (slug, year)
+        season = self._seasons.get(key)
+        if season is None:
+            request = urls.season(slug, year)
+            try:
+                result = self.client.replay_json(request.url, request.endpoint, request.params)
+                core, types = parse_season(result.json_data)
+            except (RawStoreError, EspnParseError):
+                return None
+            today = self.now_fn().astimezone(timezone.utc).date()
+            if not (core.end < today - CLOSED_AFTER) or core.year != year:
+                return None
+            season = _Season(core, types, closed=True)
+            self._seasons[key] = season
+        elif not season.closed:
+            return None
+        try:
+            refs = collect_refs(
+                lambda page: self.client.replay_json(
+                    *(
+                        (req := urls.type_events(slug, year, type_id, page, limit=LIST_LIMIT)).url,
+                        req.endpoint,
+                        req.params,
+                    )
+                ).body,
+                f"{slug} {year} type {type_id} events",
+            )
+            listed = core_event_ids(refs)
+        except (RawStoreError, EspnParseError):
+            return None
+        return season, listed
+
     def _summary(self, slug: str, event_id: int, closed: bool, client=None):
         """A closed season replays a stored Summary with a terminal status (a
         pre-match body of the live lane is read again); an open season always
@@ -788,7 +897,7 @@ class _Runner:
             ):
                 continue
             self._touched.add(key)
-            self._between()
+            self._before_batch()
             attempts = (row.attempts if row is not None else 0) + 1
             registry = self.denominator.row(slug)
             base = row or QueueRow(*key, PENDING)
@@ -924,19 +1033,25 @@ class _Runner:
         def red(error: str) -> None:
             self._save(queue, [self._row(row, state=RED, attempts=attempts, last_error=error)])
 
-        self._before_batch()
-        try:
-            season = self._season(slug, year)
-            listed = self._type_ids(slug, year, row.season_type, season.closed)
-        except _STATUS_ERRORS as exc:
-            if isinstance(exc, AllOriginsBlocked):
-                raise
-            red(f"list: {type(exc).__name__}: {exc}")
-            return
+        self._between()
+        cached = self._try_cached_season_and_ids(slug, year, row.season_type)
+        if cached is not None:
+            season, listed = cached
+        else:
+            self._before_batch()
+            try:
+                season = self._season(slug, year)
+                listed = self._type_ids(slug, year, row.season_type, season.closed)
+            except _STATUS_ERRORS as exc:
+                if isinstance(exc, AllOriginsBlocked):
+                    raise
+                red(f"list: {type(exc).__name__}: {exc}")
+                return
         seen = self._seen.setdefault((slug, year), set())
         ids = [event_id for event_id in listed if event_id not in seen]
         seen.update(ids)
         if not ids:
+            self._before_batch()
             self._save(queue, [self._row(row, state=EMPTY, matches=0, done=0,
                                          failed=0, attempts=attempts, last_error=None)])
             return
@@ -952,7 +1067,12 @@ class _Runner:
                 types=season.types,
             ),
         )
-        stored = bronze_matches(self.trino, slug, year, ids)
+        debt, stored, dup_owners, dup_retake = _load_type_match_state(
+            self.trino, self.live_targets, self.now_fn(), slug, year, ids
+        )
+        if debt:
+            raise _Stop(LIVE_DEBT, f"{debt} live match(es) 14-72 h after kickoff unpublished")
+        self._last_debt_check = self.now_fn()
         todo = [event_id for event_id in ids if not _collected(stored.get(event_id))]
         done = len(ids) - len(todo)
         failed = 0
@@ -971,7 +1091,7 @@ class _Runner:
             or row.last_error != first_error
         ):
             self._save(queue, [progress(state=LISTED)])
-        type_dup_info: tuple[dict[int, str], dict[tuple[str, int], list[int]]] | None = None
+        type_dup_info = (dup_owners, dup_retake)
         for start in range(0, len(todo), BATCH_MATCHES):
             if start:
                 self._before_batch(force_debt=True)
@@ -1013,8 +1133,6 @@ class _Runner:
             finally:
                 fetched.close()
             if payloads:
-                if type_dup_info is None:
-                    type_dup_info = duplicate_owners(self.trino, slug, year, todo[start:])
                 self._write(slug, year, payloads, dup_info=type_dup_info)
                 done += sum(payload.schedule.terminal for payload in payloads)
             if interrupted is not None:
@@ -1027,7 +1145,7 @@ class _Runner:
     def run(self) -> HistoryRun:
         reason, detail = IDLE, None
         try:
-            self._before_batch()
+            self._between()
             queue = load_queue(self.conn)
             self._inventory(queue)
             while (row := self._next(queue)) is not None:

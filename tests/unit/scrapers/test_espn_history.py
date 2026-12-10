@@ -115,6 +115,24 @@ class HistoryTrino(WaveTrino):
                 if (row["competition_slug"], row["season_year"]) == (slug, year) and row["event_id"] in ids:
                     row["duplicate_of"] = owner
             return [[len(ids)]]
+        if sql.startswith("WITH scanned AS (") and "LEFT JOIN relevant ON true" in sql:
+            from scrapers.espn.wave import _MATCH_COLUMNS
+
+            self.queries.append(sql)
+            slug, year = params[0], int(params[1])
+            ids = {int(item) for item in re.search(r"event_id IN \(([\d, ]+)\)", sql)[1].split(", ")}
+            matched = [
+                row
+                for row in self._rows()
+                if row["event_id"] in ids
+                and (
+                    (row["competition_slug"], row["season_year"]) == (slug, year)
+                    or row["duplicate_of"] is None
+                )
+            ]
+            if not matched:
+                return [[self.debt, *[None for _ in _MATCH_COLUMNS]]]
+            return [[self.debt, *[row[col] for col in _MATCH_COLUMNS]] for row in matched]
         if "AS debt" in sql:
             self.queries.append(sql)
             return [[self.debt]]
@@ -1009,22 +1027,117 @@ def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
 
 
 def test_history_caches_duplicate_owners_and_startup_debt_across_batches(conn):
-    """Startup debt check is not repeated immediately; duplicate_owners runs once per season type."""
+    """Combined single-scan loads stored+duplicates+debt once per type; no per-batch duplicate scans."""
     client, trino = HistoryClient(_eng_2015()), HistoryTrino()
     dup_queries = []
+    combined_queries = []
     orig_exec = trino.execute_query
 
     def tracked(sql, params=None):
         if "duplicate_of IS NULL AND event_id IN" in sql:
             dup_queries.append(sql)
+        if sql.startswith("WITH scanned AS (") and "LEFT JOIN relevant ON true" in sql:
+            combined_queries.append(sql)
         return orig_exec(sql, params)
 
     trino.execute_query = tracked
     run = _run(client, trino, conn)
 
     assert run.reason == history.IDLE and run.matches == 380 and run.batches == 10
-    # One duplicate_owners lookup for the entire 10-batch type instead of 10 separate scans.
-    assert len(dup_queries) == 1
-    # live_debt: 1 startup check + 9 inter-batch checks (not 1 startup + expand + type_start + 9).
+    # Zero separate duplicate_owners scans; one combined scan for the whole 10-batch type.
+    assert dup_queries == []
+    assert len(combined_queries) == 1
+    # live_debt: 1 inventory/expand check + 1 combined scan + 9 inter-batch checks.
     debt_queries = [q for q in trino.queries if "AS debt" in q]
-    assert len(debt_queries) == 10
+    assert len(debt_queries) == 11
+
+
+def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
+    """Combined _build_type_match_state_query executes in DuckDB and uses 1 scan of espn_match."""
+    import duckdb
+    from scrapers.espn.bronze_schema import BRONZE_DATABASE, MATCH_TABLE, TABLES
+    from scrapers.espn.trino_budget import statement_keys
+    from scrapers.espn.trino_manager import EspnTrinoTableManager
+
+    mgr = object.__new__(EspnTrinoTableManager)
+    sql, params = history._build_type_match_state_query(
+        ["eng.1"], NOW, "esp.1", 2020, [10, 20, 30]
+    )
+    assert statement_keys(sql) == {"scan:iceberg.bronze.espn_match"}
+
+    db = duckdb.connect(":memory:")
+    try:
+        db.execute("ATTACH ':memory:' AS iceberg")
+        db.execute(f"CREATE SCHEMA iceberg.{BRONZE_DATABASE}")
+        schema = TABLES[MATCH_TABLE]
+        types = mgr.arrow_schema_to_trino(schema)
+        cols = ", ".join(f'"{name}" {types[name]}' for name in schema.names)
+        db.execute(f"CREATE TABLE iceberg.{BRONZE_DATABASE}.{MATCH_TABLE} ({cols})")
+        ts = datetime(2026, 9, 27, 12, 0)
+        # 1) Stored match of target edition (esp.1, 2020, 10)
+        # 2) Cross-edition owner in another competition (uefa.champions, 2020, 20)
+        # 3) Cross-edition _qual row to retake (esp.1_qual, 2020, 30)
+        for slug, yr, eid, kickoff, dup, pub in (
+            ("esp.1", 2020, 10, ts, None, ts),
+            ("uefa.champions", 2020, 20, ts, None, ts),
+            ("esp.1_qual", 2020, 30, ts, None, ts),
+        ):
+            db.execute(
+                f"INSERT INTO iceberg.{BRONZE_DATABASE}.{MATCH_TABLE} "
+                "(competition_slug, season_year, event_id, kickoff, kickoff_confirmed, status, "
+                "status_map_version, terminal, played_final, terminal_nonplayed, home_team_id, "
+                "home_team, away_team_id, away_team, duplicate_of, parse_state, parser_version, "
+                "lineup_state, raw_uri, raw_sha256, _source_fetched_at, first_published_at, status_checked_at) "
+                "VALUES (?, ?, ?, ?, true, 'STATUS_FULL_TIME', 'v4', true, true, false, 1, 'A', 2, 'B', ?, "
+                "'captured', 'v7', 'captured', 's3://x', 'aa', ?, ?, ?)",
+                [slug, yr, eid, kickoff, dup, ts, pub, ts],
+            )
+        trino = type("DuckTrino", (), {"execute_query": lambda self, q, p=None: db.execute(q, list(p or ())).fetchall()})()
+        debt, stored, owners, retake = history._load_type_match_state(
+            trino, ["eng.1"], NOW, "esp.1", 2020, [10, 20, 30]
+        )
+        assert debt == 0
+        assert set(stored) == {10}
+        assert owners == {20: "uefa.champions:2020"}
+        assert retake == {("esp.1_qual", 2020): [30]}
+    finally:
+        db.close()
+
+
+def test_resumed_closed_season_does_single_espn_match_scan_before_batch_1(conn):
+    """On a resumed tick with cached closed-season metadata, only 1 espn_match scan runs before batch 1."""
+    client, trino = HistoryClient(_eng_2015()), HistoryTrino()
+    # Warm raw cache + queue by running 1 batch (stopped after 40 summaries).
+    def stop_after_one(key: str) -> None:
+        if len(_summaries(client)) >= 40:
+            raise LaneClosed("pause after batch 1")
+
+    client.hook = stop_after_one
+    first = _run(client, trino, conn)
+    assert first.matches == 40 and first.batches == 1
+
+    # Second run resumes the LISTED closed season: raw cache hits season+type_events (0 HTTP),
+    # so only ONE combined espn_match scan runs before fetching batch 2 (zero pre-scan live_debt!).
+    trino.queries.clear()
+    client.hook = lambda key: (_ for _ in ()).throw(LaneClosed("pause after batch 2")) if len(_summaries(client)) >= 80 else None
+    pre_fetch_scans = []
+    orig_exec = trino.execute_query
+    fetch_started = [False]
+
+    def spy_exec(sql, params=None):
+        if not fetch_started[0] and "espn_match" in sql:
+            pre_fetch_scans.append(sql)
+        return orig_exec(sql, params)
+
+    orig_fetch = client.fetch_json
+    def spy_fetch(url, *args, **kwargs):
+        if "/summary" in url:
+            fetch_started[0] = True
+        return orig_fetch(url, *args, **kwargs)
+
+    trino.execute_query = spy_exec
+    client.fetch_json = spy_fetch
+    second = _run(client, trino, conn)
+    assert second.matches == 40
+    assert len(pre_fetch_scans) == 1
+    assert pre_fetch_scans[0].startswith("WITH scanned AS (")

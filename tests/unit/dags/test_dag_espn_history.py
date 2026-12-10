@@ -190,6 +190,43 @@ def test_deep_stage_keeps_shared_history_deadline(dag_module, monkeypatch, tmp_p
     trino = SimpleNamespace(connection="conn")
     dag_module._real_run_deep(trino, {"dag_run": SimpleNamespace(start_date=start), "run_id": "r"})
     from scrapers.espn import ready_replace
-    assert seen["deadline"] == start + timedelta(minutes=2)
+    assert seen["deadline"] == start + timedelta(minutes=3)
     assert seen["run_id"] == "r" and closed == [True]
     assert seen["replace_frame"] is ready_replace.replace_ready_frame
+
+
+def test_deep_runs_on_first_half_of_hour_and_skips_odd_ticks_unless_history_idle(dag_module, monkeypatch, tmp_path):
+    stop = tmp_path / "history.off"
+    monkeypatch.setattr(history, "default_stop_file", lambda: stop)
+    monkeypatch.setattr(dag_module, "_client", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(dag_module, "_trino", lambda: SimpleNamespace(connection="conn"))
+
+    deep_calls = []
+    monkeypatch.setattr(
+        dag_module, "_run_deep",
+        lambda trino, ctx, deadline=None: deep_calls.append(deadline) or {"reason": "ok"},
+    )
+
+    # First half of hour (:07): deep runs first, history runs after.
+    monkeypatch.setattr(history, "run_history", lambda **kw: history.HistoryRun(history.BUDGET, 80, 0, 2))
+    even_start = datetime(2026, 12, 10, 4, 7, tzinfo=timezone.utc)
+    res_even = dag_module.run_history(run_id="even", dag_run=SimpleNamespace(start_date=even_start))
+    assert res_even["deep"] == {"reason": "ok"}
+    assert deep_calls == [None]
+
+    # Second half of hour (:37) while history is busy: deep is skipped so history keeps all 12 min.
+    deep_calls.clear()
+    odd_start = datetime(2026, 12, 10, 4, 37, tzinfo=timezone.utc)
+    res_odd = dag_module.run_history(run_id="odd", dag_run=SimpleNamespace(start_date=odd_start))
+    assert res_odd["deep"] == {"reason": "alternating_tick"}
+    assert deep_calls == []
+
+    # Second half of hour (:37) when history finishes IDLE with time remaining: deep runs as fallback.
+    deep_calls.clear()
+    future_odd = datetime.now(timezone.utc).replace(minute=37, second=0, microsecond=0)
+    if datetime.now(timezone.utc) >= future_odd + dag_module.BUDGET:
+        future_odd = future_odd + timedelta(hours=1)
+    monkeypatch.setattr(history, "run_history", lambda **kw: history.HistoryRun(history.IDLE, 0, 0, 0))
+    res_idle = dag_module.run_history(run_id="idle", dag_run=SimpleNamespace(start_date=future_odd))
+    assert res_idle["deep"] == {"reason": "ok"}
+    assert deep_calls == [future_odd + dag_module.BUDGET]
