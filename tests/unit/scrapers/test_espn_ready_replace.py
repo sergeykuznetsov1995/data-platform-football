@@ -12,7 +12,7 @@ from scrapers.espn.bronze_schema import (
     BRONZE_DATABASE, EVENTS_TABLE, LINEAGE_FIELDS, LINEUP_TABLE, TABLES, TEAM_STATS_TABLE,
 )
 from scrapers.espn.bronze_writer import WRITE_ORDER, delete_filter, write_ready_batches
-from scrapers.espn.ready_replace import replace_ready_frame
+from scrapers.espn.ready_replace import STAGE_SQL_BYTE_BUDGET, replace_ready_frame
 from scrapers.espn.trino_manager import EspnTrinoTableManager
 from tests.unit.scrapers.test_espn_bronze_writer import _match
 from tests.unit.scrapers.test_espn_grouped_writer import _edition
@@ -178,7 +178,7 @@ def _execute_stage_in_duckdb(db, manager, table):
     staged_counts = []
 
     def execute(sql, fetch=False, *, replay_safe=True):
-        assert len(sql.encode("utf-8")) <= SQL_BYTE_BUDGET
+        assert len(sql.encode("utf-8")) <= STAGE_SQL_BYTE_BUDGET
         if sql.startswith(("CREATE TABLE", "INSERT INTO")):
             assert not replay_safe
             assert sql.endswith(expansion)
@@ -217,7 +217,7 @@ def test_large_child_stage_packs_actual_rows_and_replaces_full_scope(manager, db
     base = dict.fromkeys(TABLES[table].names)
     base.update(zip(key_cols, selected[0]))
     base.update(lineage)
-    wide = "⚽'" * 4200
+    wide = "⚽'" * 12000
     if table == EVENTS_TABLE:
         wide_field = "text"
         base.update(event_key="tied", sequence=2**53 + 1, scoring_play=False,
@@ -264,7 +264,7 @@ def test_large_child_stage_packs_actual_rows_and_replaces_full_scope(manager, db
 
 
 def _two_stage_writes():
-    row = {"competition_slug": _SLUG, "season_year": 2020, "event_id": 7, "text": "x" * 155_000}
+    row = {"competition_slug": _SLUG, "season_year": 2020, "event_id": 7, "text": "x" * 430_000}
     return _child_frame(EVENTS_TABLE, [row, row])
 
 
@@ -317,7 +317,7 @@ def test_stage_count_and_committed_outcome_survive_cleanup_failure(manager):
 
 def test_unbeatable_late_child_row_fails_before_ctas_or_target(manager):
     frame = _two_stage_writes()
-    frame.loc[1, "text"] = "⚽'" * (SQL_BYTE_BUDGET // 5)
+    frame.loc[1, "text"] = "⚽'" * (STAGE_SQL_BYTE_BUDGET // 5)
     manager._execute = Mock()
     with pytest.raises(ValueError, match="single child row exceeds"):
         _publish_child(manager, EVENTS_TABLE, frame)
@@ -331,12 +331,12 @@ def test_first_ctas_can_use_the_entire_sql_budget(manager):
     frame = _two_stage_writes()
     assert _publish_child(manager, EVENTS_TABLE, frame) == 2
     first = manager._execute.call_args_list[0].args[0]
-    frame.loc[0, "text"] += "x" * (SQL_BYTE_BUDGET - len(first.encode("utf-8")))
+    frame.loc[0, "text"] += "x" * (STAGE_SQL_BYTE_BUDGET - len(first.encode("utf-8")))
     manager._execute.reset_mock()
     assert _publish_child(manager, EVENTS_TABLE, frame) == 2
     first = manager._execute.call_args_list[0].args[0]
     assert first.startswith("CREATE TABLE ")
-    assert len(first.encode("utf-8")) == SQL_BYTE_BUDGET
+    assert len(first.encode("utf-8")) == STAGE_SQL_BYTE_BUDGET
 
 
 def test_invalid_late_scalar_is_rejected_before_writing(manager):
@@ -423,3 +423,19 @@ def test_ready_replace_supports_espn_plays_inline_and_staged(manager, db):
     assert ",359," in ctas_sql and ",359.0," not in ctas_sql
     assert manager._execute_replacement.call_count == 1
     manager.insert_dataframe_atomic.assert_not_called()
+
+
+def test_40_full_matches_stage_in_single_ctas(manager):
+    """With STAGE_SQL_BYTE_BUDGET=850KB, 40 full EPL matches fit in 1 CTAS (0 INSERT sleeps)."""
+    from scrapers.espn.bronze_rows import BatchStamp, batch_rows
+    from scrapers.espn.ready_replace import _stage_writes
+
+    matches = [_match(eid, "aa") for eid in range(1, 41)]
+    rows = batch_rows(matches, stamp=BatchStamp("b40", datetime(2026, 12, 10, 0, 0)))
+    for table in (LINEUP_TABLE, EVENTS_TABLE):
+        schema = TABLES[table]
+        types = manager.arrow_schema_to_trino(schema)
+        frame = pd.DataFrame(rows[table], columns=schema.names, dtype=object)
+        writes = list(_stage_writes(manager, f"iceberg.bronze.{table}__stg_t", schema.names, types, frame))
+        assert len(writes) == 1
+        assert len(writes[0].encode("utf-8")) <= STAGE_SQL_BYTE_BUDGET

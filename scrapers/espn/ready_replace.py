@@ -18,6 +18,11 @@ from .deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
 _KEY_COLUMNS = ("competition_slug", "season_year", "event_id")
 _LINEAGE_COLUMNS = tuple(field.name for field in LINEAGE_FIELDS)
 _SCHEMAS = {**TABLES, PLAYS_TABLE: PLAYS_SCHEMA}
+# Compact UNNEST(CAST(json_parse(...))) stage writes emit one JSON string per
+# match (tiny Trino AST), safely fitting 40-50 matches in a single CTAS below
+# Trino's 1,000,000-byte query.max-length while eliminating extra 60 s
+# TrinoBudget waits on INSERT INTO {stage} chunks.
+STAGE_SQL_BYTE_BUDGET = 850_000
 logger = logging.getLogger(__name__)
 
 
@@ -119,7 +124,7 @@ def _stage_writes(manager, stage, columns, types, frame):
         f'CAST(json_parse(g."_payload") AS ARRAY(ROW({child_types})))) AS c({child_names})'
     )
     prefix = f"CREATE TABLE {stage} AS {select}"
-    remaining = SQL_BYTE_BUDGET - len((prefix + suffix).encode("utf-8"))
+    remaining = STAGE_SQL_BYTE_BUDGET - len((prefix + suffix).encode("utf-8"))
     values = []
     for key, rows in groups.items():
         fields = []
@@ -146,12 +151,12 @@ def _stage_writes(manager, stage, columns, types, frame):
             if end < len(rows):
                 if not values:
                     raise ValueError(
-                        f"{stage}: single child row exceeds {SQL_BYTE_BUDGET} SQL bytes "
+                        f"{stage}: single child row exceeds {STAGE_SQL_BYTE_BUDGET} SQL bytes "
                         f"for match {key[:len(_KEY_COLUMNS)]!r}"
                     )
                 yield prefix + ", ".join(values) + suffix
                 prefix = f"INSERT INTO {stage} {select}"
-                remaining = SQL_BYTE_BUDGET - len((prefix + suffix).encode("utf-8"))
+                remaining = STAGE_SQL_BYTE_BUDGET - len((prefix + suffix).encode("utf-8"))
                 values = []
             start = end
     if values:
@@ -175,8 +180,8 @@ def _replace_large(manager, table, qualified, types, frame, match_keys, stage_id
     writes = list(_stage_writes(manager, stage, columns, types, frame))
     count = f"SELECT count(*) FROM {stage}"
     drop = f"DROP TABLE IF EXISTS {stage}"
-    if any(len(sql.encode("utf-8")) > SQL_BYTE_BUDGET for sql in (*writes, count, drop)):
-        raise ValueError(f"{table}: stage SQL exceeds {SQL_BYTE_BUDGET} bytes")
+    if any(len(sql.encode("utf-8")) > STAGE_SQL_BYTE_BUDGET for sql in (*writes, count, drop)):
+        raise ValueError(f"{table}: stage SQL exceeds {STAGE_SQL_BYTE_BUDGET} bytes")
 
     def discard_stage():
         try:
