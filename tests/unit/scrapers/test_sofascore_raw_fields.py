@@ -241,6 +241,190 @@ class TestParseRounds:
         rows = parse_rounds(payload, source_tournament_id=1, source_season_id=2)
         assert [row["is_current"] for row in rows] == [False, False]
 
+    def test_blank_name_twin_collapses_in_either_order(self):
+        # Real SofaScore payloads: SS-937/38546 (absent then "") and SS-841/39334 ("" then absent).
+        absent_first = parse_rounds(
+            {
+                "currentRound": {"round": 12, "name": ""},
+                "rounds": [{"round": 11}, {"round": 12}, {"round": 12, "name": ""}, {"round": 13}],
+            },
+            source_tournament_id=937,
+            source_season_id=38546,
+        )
+        assert [row["round_id"] for row in absent_first] == ["11", "12", "13"]
+        assert "name" not in absent_first[1]
+        assert [row["is_current"] for row in absent_first] == [False, True, False]
+
+        blank_first = parse_rounds(
+            {
+                "currentRound": {"round": 5},
+                "rounds": [{"round": 4}, {"round": 5, "name": ""}, {"round": 5}, {"round": 6}],
+            },
+            source_tournament_id=841,
+            source_season_id=39334,
+        )
+        assert [row["round_id"] for row in blank_first] == ["4", "5", "6"]
+        assert "name" not in blank_first[1]
+        assert [row["is_current"] for row in blank_first] == [False, True, False]
+
+    def test_blank_name_twin_guard_stays_fail_closed(self):
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {"rounds": [{"round": 5}, {"round": 5}]},
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {"rounds": [{"round": 5, "name": ""}, {"round": 5, "name": "   "}]},
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {"rounds": [{"round": 5}, {"round": 5, "name": ""}, {"round": 5}]},
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {"rounds": [{"round": 5}, {"round": 5, "name": "", "extra": 1}]},
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+
+    def test_alias_named_knockout_rounds_disambiguate_colliding_entries_only(self):
+        # Real SofaScore cup payloads: SS-20785/98919 and SS-26947/92699 emit
+        # both "1/16" and "Round of 32" under round=6, slug="round-of-32".
+        payload = {
+            "currentRound": {"round": 6, "name": "Round of 32", "slug": "round-of-32"},
+            "rounds": [
+                {"round": 1},
+                {"round": 6, "name": "1/16", "slug": "round-of-32"},
+                {"round": 6, "name": "Round of 32", "slug": "round-of-32"},
+                {"round": 5, "name": "Round of 16", "slug": "round-of-16"},
+                {"round": 5, "name": "1/8", "slug": "round-of-16"},
+                {"round": 29, "name": "Final", "slug": "final"},
+            ],
+        }
+        rows = parse_rounds(payload, source_tournament_id=26947, source_season_id=92699)
+        assert [row["round_id"] for row in rows] == [
+            "1",
+            "6:round-of-32:1/16",
+            "6:round-of-32:Round of 32",
+            "5:round-of-16:Round of 16",
+            "5:round-of-16:1/8",
+            "29:final",
+        ]
+        assert [row["is_current"] for row in rows] == [False, False, True, False, False, False]
+
+    def test_alias_named_round_collisions_still_fail_closed(self):
+        # Whitespace-identical names still collide.
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "rounds": [
+                        {"round": 6, "name": "1/16", "slug": "round-of-32"},
+                        {"round": 6, "name": " 1/16 ", "slug": "round-of-32"},
+                    ]
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        # Bare-id collision with a slug-bearing entry fails closed even if named.
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "rounds": [
+                        {"round": "5:round-of-16"},
+                        {"round": 5, "name": "Round of 16", "slug": "round-of-16"},
+                    ]
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        # Cross-group collision after name qualification still fails closed.
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "rounds": [
+                        {"round": 6, "name": "1/16", "slug": "round-of-32"},
+                        {"round": 6, "name": "Round of 32", "slug": "round-of-32"},
+                        {"round": "6:round-of-32:1/16"},
+                    ]
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        # Non-string name values never leak Python repr() into round_id and stay fail-closed.
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "rounds": [
+                        {"round": 6, "slug": "round-of-32", "name": {"a": 1, "b": 2}},
+                        {"round": 6, "slug": "round-of-32", "name": {"b": 2, "a": 1}},
+                    ]
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        # Mixed unnamed/blank + named collisions fail closed instead of minting mixed IDs.
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "rounds": [
+                        {"round": 6, "slug": "round-of-32", "name": ""},
+                        {"round": 6, "slug": "round-of-32", "name": "Round of 32"},
+                    ]
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+        with pytest.raises(ValueError, match="duplicate natural key"):
+            parse_rounds(
+                {
+                    "currentRound": {"round": 5},
+                    "rounds": [{"round": 5}, {"round": 5, "name": "Playoff"}],
+                },
+                source_tournament_id=1,
+                source_season_id=2,
+            )
+
+    def test_current_round_compares_slug_and_falsy_name_symmetrically(self):
+        unslugged = parse_rounds(
+            {
+                "currentRound": {"round": 5},
+                "rounds": [{"round": 5}, {"round": 5, "name": "Round of 16", "slug": "round-of-16"}],
+            },
+            source_tournament_id=1,
+            source_season_id=2,
+        )
+        assert [row["is_current"] for row in unslugged] == [True, False]
+
+        slugged = parse_rounds(
+            {
+                "currentRound": {"round": 5, "slug": "round-of-16"},
+                "rounds": [{"round": 5}, {"round": 5, "name": "Round of 16", "slug": "round-of-16"}],
+            },
+            source_tournament_id=1,
+            source_season_id=2,
+        )
+        assert [row["is_current"] for row in slugged] == [False, True]
+
+        zero_match = parse_rounds(
+            {"currentRound": {"round": 1, "name": 0}, "rounds": [{"round": 1, "name": 0}]},
+            source_tournament_id=1,
+            source_season_id=2,
+        )
+        assert zero_match[0]["is_current"] is True
+
+        blank_vs_zero = parse_rounds(
+            {"currentRound": {"round": 1, "name": ""}, "rounds": [{"round": 1, "name": 0}]},
+            source_tournament_id=1,
+            source_season_id=2,
+        )
+        assert blank_vs_zero[0]["is_current"] is False
+
 
 
 class TestParseCupTrees:
