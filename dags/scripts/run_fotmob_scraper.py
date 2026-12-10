@@ -21,11 +21,13 @@ import signal
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
+
+from scrapers.fotmob.repository import DISCOVERY_INVENTORY_SCOPES
 
 from scrapers.fotmob.match_refresh import MATCH_SETTLE_MARGIN, match_refresh, match_time, source_observed_at
 from scrapers.fotmob.domain import ScopeRef, SeasonBundle
@@ -2920,203 +2922,244 @@ def _run_native_wave(
     # Keep primary entities of each scope together so season discovery cannot
     # consume the whole request budget before child entities. Scope completion
     # waits until the late pass after primary collection across the wave.
-    for work_index, item in enumerate(work):
-        scope_key = format_scope_token(item.competition_id, item.source_season_key)
-        campaign_scope_complete = item.identity in campaign_completed_scopes
-        observed_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        report_wave_memory()
+    inventory_preload = getattr(service.repository, "scope_inventory", None)
+    inventory_target_types = tuple(
+        target_type
+        for entity, target_type in (
+            ("season", "league_season"),
+            ("leaderboards", "leaderboard"),
+            ("matches", "match"),
+        )
+        if entity in entities
+    )
+    chunk_size = max(1, int(DISCOVERY_INVENTORY_SCOPES))
+    stop_work = False
+    work_index = 0
+    for chunk_start in range(0, len(work), chunk_size):
+        if stop_work:
+            break
+        chunk = work[chunk_start : chunk_start + chunk_size]
         deadline_at = getattr(args, "deadline_at", None)
-        deferred_reason = None
-        if deadline_at is not None and observed_at >= deadline_at:
-            deferred_reason = "run deadline deferred scope"
-        elif automatic_catalog and service.ledger.remaining_requests < max_attempts:
-            deferred_reason = "request budget deferred scope"
-        if deferred_reason is not None:
-            deferred = work[work_index:]
-            work_plan.skipped += len(deferred)
-            work_plan.metadata.setdefault("runtime_deferred_scopes", []).extend(
-                format_scope_token(value.competition_id, value.source_season_key)
-                for value in deferred
-            )
-            add_automatic_deferral(
-                kind=("deadline" if "deadline" in deferred_reason else "budget"),
-                target_type="scope",
-                targets=[
-                    format_scope_token(value.competition_id, value.source_season_key)
-                    for value in deferred
-                ],
-                reason=deferred_reason,
-            )
-            for deferred_item in deferred:
-                record_automatic_attempt(
-                    deferred_item,
-                    outcome="deferred",
-                    reason=deferred_reason,
-                    next_retry_at=observed_at + timedelta(minutes=1),
-                )
-            break
-        scope_operations = []
-        player_ids: set[int] = set()
-        season_method = (
-            service.read_season_dependency
-            if campaign_scope_complete
-            else service.sync_season
+        pre_observed = datetime.now(timezone.utc).replace(tzinfo=None)
+        chunk_deferred = (
+            (deadline_at is not None and pre_observed >= deadline_at)
+            or (automatic_catalog and service.ledger.remaining_requests < max_attempts)
         )
-        previous_attempt = attempt_states.get(item.identity)
-        revalidate_unavailable = (
-            automatic_catalog and mode == RunMode.BACKFILL
-            and previous_attempt is not None and previous_attempt.awaiting_source_calendar
-        )
-        operation, bundle = season_method(
-            item.competition_id,
-            item.source_season_key,
-            prefetched=selected_fetches.get(item.identity),
-            **({"revalidate_unavailable": True} if revalidate_unavailable else {}),
-        )
-        if campaign_scope_complete and operation.metadata.get("calendar_recovered_from"):
-            # The old campaign marker predates this recovered calendar. Its
-            # match family must complete under the normal history rules.
-            campaign_scope_complete = False
-            bridge = work_plan.metadata["campaign_completion_bridge"]
-            bridge["replanned_family_scopes"]["matches"] += 1
-            bridge["replanned_family_scope_tokens"]["matches"].append(scope_key)
-            bridge["credited_family_scopes"]["matches"] -= 1
-            if operation.metadata.get("persisted"):
-                bridge["replanned_family_scopes"]["season"] += 1
-                bridge["replanned_family_scope_tokens"]["season"].append(scope_key)
-                bridge["credited_family_scopes"]["season"] -= 1
-                bridge["season_dependency_scopes"] -= 1
-        operations.append(operation)
-        scope_operations.append(operation)
-        calendar_unavailable = (
-            bundle is None
-            and operation.metadata.get("calendar_unavailability", {}).get("reason")
-            == "source_calendar_unavailable"
-        )
-        if calendar_unavailable:
-            calendar_unavailable_scopes.append(scope_key)
-        if bundle is None:
-            work_plan.retryable.append(f"scope {scope_key} has no season bundle")
-        else:
-            if "leaderboards" in entities:
-                leaderboard_operation = service.sync_leaderboards(bundle)
-                operations.append(leaderboard_operation)
-                scope_operations.append(leaderboard_operation)
-
-            if "matches" in entities and not campaign_scope_complete:
-                capacity = service.ledger.remaining_requests // max_attempts
-                per_run_limit = args.match_limit or len(bundle.matches)
-                match_operation = service.sync_match_payloads(
-                    bundle,
-                    limit=min(per_run_limit, capacity),
-                    phase=("primary" if mode != RunMode.REPLAY else None),
-                    # A stale scope marker starts a genuine review; partial
-                    # retries alone may reuse previously committed absences.
-                    reuse_history_source_gaps=(
-                        explicit_history and item.identity not in explicit_gap_records
-                    ),
-                )
-                operations.append(match_operation)
-                scope_operations.append(match_operation)
-
-            if "teams" in entities:
-                capacity = service.ledger.remaining_requests // max_attempts
-                per_run_limit = args.team_limit or len(bundle.teams)
-                team_operation, player_ids = service.sync_team_snapshots(
-                    bundle,
-                    limit=min(per_run_limit, capacity),
-                    # An advertised team without a global /teams payload is a
-                    # fact about the source in ANY season: besides removed
-                    # deep-history clubs, current small-cup entrants and
-                    # bracket placeholders (e.g. team id -1) never get a page
-                    # (#1070: 96 proven null-body teams in latest seasons).
-                    # The absence path commits EXCLUDED without tombstoning a
-                    # last-good snapshot, so latest seasons are safe too.
-                    allow_advertised_absence=True,
-                )
-                operations.append(team_operation)
-                scope_operations.append(team_operation)
-
-            if "players" in entities:
-                if mode == RunMode.REPLAY:
-                    # Raw replay performs no HTTP attempts and resolves each
-                    # rotating Next.js target from its durable manifest.  A
-                    # network request budget must not truncate a large squad.
-                    capacity = len(player_ids)
-                    build_reserve = 0
-                else:
-                    capacity = service.ledger.remaining_requests // max_attempts
-                    build_reserve = 0 if args.next_build_id else max_attempts
-                per_run_limit = args.player_limit or len(player_ids)
-                player_operation = service.sync_player_snapshots(
-                    player_ids,
-                    build_id=(args.next_build_id or None),
-                    limit=min(
-                        per_run_limit,
-                        max(0, capacity - build_reserve),
-                    ),
-                )
-                operations.append(player_operation)
-                scope_operations.append(player_operation)
-
-        context = (item, bundle, scope_operations, player_ids, calendar_unavailable, observed_at)
-        if bundle is not None and "matches" in entities and mode != RunMode.REPLAY:
-            if bounded_wave:
-                offset = wave_store.dump(compact_late_bundle(bundle))
-                late_bundles.append(
-                    (item, offset, scope_operations, player_ids,
-                     calendar_unavailable, observed_at)
-                )
-            else:
-                late_bundles.append(context)
-            # Decide whether to continue primary collection from its own result.
-            # Completion and the attempt journal wait for the late pass.
-            scope_ok = all(op.ok and not _outstanding_targets(op) for op in scope_operations)
-            budget_failure = any(
-                _is_budget_deferral_error(error)
-                for op in scope_operations for error in op.errors
+        inventory_ctx = (
+            inventory_preload(
+                [(chunk_item.competition_id, chunk_item.source_season_key) for chunk_item in chunk],
+                inventory_target_types,
             )
-        else:
-            scope_ok, budget_failure = finalize_scope(*context)
-
-        if (
-            not scope_ok
-            and (
-                service.ledger.remaining_requests < max_attempts
-                or budget_failure
+            if (
+                inventory_preload is not None
+                and len(chunk) >= 2
+                and inventory_target_types
+                and not chunk_deferred
             )
-            and work_index + 1 < len(work)
-        ):
-            deferred = work[work_index + 1 :]
-            work_plan.skipped += len(deferred)
-            work_plan.metadata["budget_deferred_scopes"] = [
-                f"{deferred_item.competition_id}={deferred_item.source_season_key}"
-                for deferred_item in deferred
-            ]
-            work_plan.retryable.append(
-                f"request budget deferred {len(deferred)} remaining scopes"
-            )
-            deferred_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            for deferred_item in deferred:
-                record_automatic_attempt(
-                    deferred_item,
-                    outcome="deferred",
-                    reason="request budget deferred scope",
-                    next_retry_at=deferred_at + timedelta(minutes=1),
-                )
-            add_automatic_deferral(
-                kind="budget",
-                target_type="scope",
-                targets=[
-                    format_scope_token(
-                        deferred_item.competition_id,
-                        deferred_item.source_season_key,
+            else nullcontext()
+        )
+        with inventory_ctx:
+            for item in chunk:
+                scope_key = format_scope_token(item.competition_id, item.source_season_key)
+                campaign_scope_complete = item.identity in campaign_completed_scopes
+                observed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                report_wave_memory()
+                deadline_at = getattr(args, "deadline_at", None)
+                deferred_reason = None
+                if deadline_at is not None and observed_at >= deadline_at:
+                    deferred_reason = "run deadline deferred scope"
+                elif automatic_catalog and service.ledger.remaining_requests < max_attempts:
+                    deferred_reason = "request budget deferred scope"
+                if deferred_reason is not None:
+                    deferred = work[work_index:]
+                    work_plan.skipped += len(deferred)
+                    work_plan.metadata.setdefault("runtime_deferred_scopes", []).extend(
+                        format_scope_token(value.competition_id, value.source_season_key)
+                        for value in deferred
                     )
-                    for deferred_item in deferred
-                ],
-                reason="request budget deferred scope",
-            )
-            break
+                    add_automatic_deferral(
+                        kind=("deadline" if "deadline" in deferred_reason else "budget"),
+                        target_type="scope",
+                        targets=[
+                            format_scope_token(value.competition_id, value.source_season_key)
+                            for value in deferred
+                        ],
+                        reason=deferred_reason,
+                    )
+                    for deferred_item in deferred:
+                        record_automatic_attempt(
+                            deferred_item,
+                            outcome="deferred",
+                            reason=deferred_reason,
+                            next_retry_at=observed_at + timedelta(minutes=1),
+                        )
+                    stop_work = True
+                    break
+                scope_operations = []
+                player_ids: set[int] = set()
+                season_method = (
+                    service.read_season_dependency
+                    if campaign_scope_complete
+                    else service.sync_season
+                )
+                previous_attempt = attempt_states.get(item.identity)
+                revalidate_unavailable = (
+                    automatic_catalog and mode == RunMode.BACKFILL
+                    and previous_attempt is not None and previous_attempt.awaiting_source_calendar
+                )
+                operation, bundle = season_method(
+                    item.competition_id,
+                    item.source_season_key,
+                    prefetched=selected_fetches.get(item.identity),
+                    **({"revalidate_unavailable": True} if revalidate_unavailable else {}),
+                )
+                if campaign_scope_complete and operation.metadata.get("calendar_recovered_from"):
+                    # The old campaign marker predates this recovered calendar. Its
+                    # match family must complete under the normal history rules.
+                    campaign_scope_complete = False
+                    bridge = work_plan.metadata["campaign_completion_bridge"]
+                    bridge["replanned_family_scopes"]["matches"] += 1
+                    bridge["replanned_family_scope_tokens"]["matches"].append(scope_key)
+                    bridge["credited_family_scopes"]["matches"] -= 1
+                    if operation.metadata.get("persisted"):
+                        bridge["replanned_family_scopes"]["season"] += 1
+                        bridge["replanned_family_scope_tokens"]["season"].append(scope_key)
+                        bridge["credited_family_scopes"]["season"] -= 1
+                        bridge["season_dependency_scopes"] -= 1
+                operations.append(operation)
+                scope_operations.append(operation)
+                calendar_unavailable = (
+                    bundle is None
+                    and operation.metadata.get("calendar_unavailability", {}).get("reason")
+                    == "source_calendar_unavailable"
+                )
+                if calendar_unavailable:
+                    calendar_unavailable_scopes.append(scope_key)
+                if bundle is None:
+                    work_plan.retryable.append(f"scope {scope_key} has no season bundle")
+                else:
+                    if "leaderboards" in entities:
+                        leaderboard_operation = service.sync_leaderboards(bundle)
+                        operations.append(leaderboard_operation)
+                        scope_operations.append(leaderboard_operation)
+
+                    if "matches" in entities and not campaign_scope_complete:
+                        capacity = service.ledger.remaining_requests // max_attempts
+                        per_run_limit = args.match_limit or len(bundle.matches)
+                        match_operation = service.sync_match_payloads(
+                            bundle,
+                            limit=min(per_run_limit, capacity),
+                            phase=("primary" if mode != RunMode.REPLAY else None),
+                            # A stale scope marker starts a genuine review; partial
+                            # retries alone may reuse previously committed absences.
+                            reuse_history_source_gaps=(
+                                explicit_history and item.identity not in explicit_gap_records
+                            ),
+                        )
+                        operations.append(match_operation)
+                        scope_operations.append(match_operation)
+
+                    if "teams" in entities:
+                        capacity = service.ledger.remaining_requests // max_attempts
+                        per_run_limit = args.team_limit or len(bundle.teams)
+                        team_operation, player_ids = service.sync_team_snapshots(
+                            bundle,
+                            limit=min(per_run_limit, capacity),
+                            # An advertised team without a global /teams payload is a
+                            # fact about the source in ANY season: besides removed
+                            # deep-history clubs, current small-cup entrants and
+                            # bracket placeholders (e.g. team id -1) never get a page
+                            # (#1070: 96 proven null-body teams in latest seasons).
+                            # The absence path commits EXCLUDED without tombstoning a
+                            # last-good snapshot, so latest seasons are safe too.
+                            allow_advertised_absence=True,
+                            include_skipped_player_ids=("players" in entities),
+                        )
+                        operations.append(team_operation)
+                        scope_operations.append(team_operation)
+
+                    if "players" in entities:
+                        if mode == RunMode.REPLAY:
+                            # Raw replay performs no HTTP attempts and resolves each
+                            # rotating Next.js target from its durable manifest.  A
+                            # network request budget must not truncate a large squad.
+                            capacity = len(player_ids)
+                            build_reserve = 0
+                        else:
+                            capacity = service.ledger.remaining_requests // max_attempts
+                            build_reserve = 0 if args.next_build_id else max_attempts
+                        per_run_limit = args.player_limit or len(player_ids)
+                        player_operation = service.sync_player_snapshots(
+                            player_ids,
+                            build_id=(args.next_build_id or None),
+                            limit=min(
+                                per_run_limit,
+                                max(0, capacity - build_reserve),
+                            ),
+                        )
+                        operations.append(player_operation)
+                        scope_operations.append(player_operation)
+
+                context = (item, bundle, scope_operations, player_ids, calendar_unavailable, observed_at)
+                if bundle is not None and "matches" in entities and mode != RunMode.REPLAY:
+                    if bounded_wave:
+                        offset = wave_store.dump(compact_late_bundle(bundle))
+                        late_bundles.append(
+                            (item, offset, scope_operations, player_ids,
+                             calendar_unavailable, observed_at)
+                        )
+                    else:
+                        late_bundles.append(context)
+                    # Decide whether to continue primary collection from its own result.
+                    # Completion and the attempt journal wait for the late pass.
+                    scope_ok = all(op.ok and not _outstanding_targets(op) for op in scope_operations)
+                    budget_failure = any(
+                        _is_budget_deferral_error(error)
+                        for op in scope_operations for error in op.errors
+                    )
+                else:
+                    scope_ok, budget_failure = finalize_scope(*context)
+
+                if (
+                    not scope_ok
+                    and (
+                        service.ledger.remaining_requests < max_attempts
+                        or budget_failure
+                    )
+                    and work_index + 1 < len(work)
+                ):
+                    deferred = work[work_index + 1 :]
+                    work_plan.skipped += len(deferred)
+                    work_plan.metadata["budget_deferred_scopes"] = [
+                        f"{deferred_item.competition_id}={deferred_item.source_season_key}"
+                        for deferred_item in deferred
+                    ]
+                    work_plan.retryable.append(
+                        f"request budget deferred {len(deferred)} remaining scopes"
+                    )
+                    deferred_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    for deferred_item in deferred:
+                        record_automatic_attempt(
+                            deferred_item,
+                            outcome="deferred",
+                            reason="request budget deferred scope",
+                            next_retry_at=deferred_at + timedelta(minutes=1),
+                        )
+                    add_automatic_deferral(
+                        kind="budget",
+                        target_type="scope",
+                        targets=[
+                            format_scope_token(
+                                deferred_item.competition_id,
+                                deferred_item.source_season_key,
+                            )
+                            for deferred_item in deferred
+                        ],
+                        reason="request budget deferred scope",
+                    )
+                    stop_work = True
+                    break
+                work_index += 1
 
     if "transfers" in entities:
         if automatic_contract is not None:
