@@ -37,7 +37,7 @@ def _task(task_id: str):
 def test_four_waves_a_day_paused_on_creation(dag_module) -> None:
     kwargs = dag_module.dag._dag_kwargs
     assert kwargs["dag_id"] == "dag_espn_current"
-    assert kwargs["schedule"] == "0 0,6,12,18 * * *"
+    assert kwargs["schedule"] == "20 1,7,13,19 * * *"
     assert kwargs["max_active_runs"] == 1
     assert kwargs["max_active_tasks"] == 3
     assert kwargs["catchup"] is False
