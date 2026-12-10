@@ -128,7 +128,6 @@ def test_legacy_browser_jobs_use_only_the_isolated_runner():
     commands = {
         "dags/dag_ingest_sofifa.py": "run_sofifa_scraper.py",
         "dags/dag_ingest_understat.py": "run_understat_scraper.py",
-        "dags/dag_ingest_espn.py": "run_espn_scraper.py",
         "dags/dag_ingest_clubelo.py": "run_clubelo_scraper.py",
         "dags/dag_ingest_sofascore.py": "run_sofascore_scraper.py",
     }

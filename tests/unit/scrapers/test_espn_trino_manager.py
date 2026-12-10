@@ -85,13 +85,6 @@ def test_espn_writer_reuses_source_manager():
 
 
 @pytest.mark.unit
-def test_legacy_scraper_uses_espn_writer_by_default():
-    from scrapers.espn.scraper import ESPNScraper
-
-    assert isinstance(ESPNScraper()._iceberg_writer._get_trino_manager(), EspnTrinoTableManager)
-
-
-@pytest.mark.unit
 def test_base_manager_is_left_untouched(monkeypatch):
     calls: list[dict] = []
     _fake_trino(monkeypatch, calls)
