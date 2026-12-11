@@ -8,6 +8,7 @@ from airflow.operators.python import PythonOperator
 from airflow.sensors.python import PythonSensor
 
 from utils.config import SCHEDULES
+from utils.default_args import SCRAPER_ARGS
 
 
 DAG_ID = 'dag_ingest_transfermarkt'
@@ -52,12 +53,14 @@ def run_bronze_cycle(**context):
 def build_core_dag():
     with DAG(
         dag_id=DAG_ID,
+        default_args=SCRAPER_ARGS,
         description='Transfermarkt Bronze core and sections',
         schedule=SCHEDULES[DAG_ID],
         start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
         catchup=False,
         is_paused_upon_creation=True,
         max_active_runs=1,
+        dagrun_timeout=timedelta(hours=3),
         tags=['transfermarkt', 'bronze'],
         params={
             'package': Param('', type='string', description='Saved input package for a manual rehearsal'),
@@ -71,6 +74,7 @@ def build_core_dag():
             mode='reschedule',
             poke_interval=60,
             timeout=3600,
+            execution_timeout=timedelta(minutes=5),
             pool='transfermarkt_control',
             retries=0,
         )

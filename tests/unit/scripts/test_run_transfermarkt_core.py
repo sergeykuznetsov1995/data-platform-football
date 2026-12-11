@@ -60,3 +60,40 @@ def test_build_live_client_wires_proxy_filter_lease_provider(monkeypatch):
         assert backfill_client._lease_metadata["dag_id"] == "dag_backfill_transfermarkt"
     finally:
         backfill_client.close()
+
+
+def test_write_options_connection_factory_disables_tls_verify_for_self_signed_https(monkeypatch):
+    import trino.dbapi
+
+    calls = []
+
+    def fake_connect(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(close=lambda: None, cursor=lambda: None)
+
+    monkeypatch.setattr(trino.dbapi, "connect", fake_connect)
+    monkeypatch.setenv("TRINO_HOST", "trino")
+    monkeypatch.setenv("TRINO_PORT", "8443")
+    monkeypatch.setenv("TRINO_USER", "src_transfermarkt")
+    monkeypatch.setenv("TRINO_PASSWORD", "secret-pw")
+
+    args = SimpleNamespace(write_bronze=True, trino_host=None, trino_port=None, trino_user=None)
+    opts = cli._write_options(args)
+    conn = opts["connection_factory"]()
+    assert conn is not None
+    assert len(calls) == 1
+    assert calls[0]["http_scheme"] == "https"
+    assert calls[0]["verify"] is False
+    assert calls[0]["request_timeout"] == 300.0
+    assert calls[0]["session_properties"] == {"enable_dynamic_filtering": "false"}
+    assert calls[0]["max_attempts"] == 1
+
+    calls.clear()
+    monkeypatch.delenv("TRINO_PASSWORD", raising=False)
+    monkeypatch.setenv("TRINO_PORT", "8080")
+    opts_http = cli._write_options(args)
+    opts_http["connection_factory"]()
+    assert len(calls) == 1
+    assert calls[0]["http_scheme"] == "http"
+    assert "verify" not in calls[0]
+    assert calls[0]["request_timeout"] == 300.0
