@@ -246,3 +246,41 @@ def test_understat_default_session_disables_ambient_env_proxy():
         assert client.session.trust_env is False
     finally:
         client.close()
+
+
+def test_understat_get_with_retry_does_not_retry_fatal_errors():
+    from requests.exceptions import SSLError, Timeout
+
+    sleeps: list[float] = []
+    fatal_session = MagicMock()
+    fatal_session.get.side_effect = SSLError("certificate verify failed")
+    client = UnderstatClient(
+        session=fatal_session,
+        max_attempts=4,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(SSLError, match="certificate verify failed"):
+        client._get_with_retry(
+            "https://understat.com/league/EPL/2025", headers={}
+        )
+    assert fatal_session.get.call_count == 1
+    assert client.retry_count == 0
+    assert sleeps == []
+
+    transient_session = MagicMock()
+    ok_resp = MagicMock(status_code=200, headers={})
+    ok_resp.iter_content.return_value = [b"<html>ok</html>"]
+    ok_resp.encoding = "utf-8"
+    transient_session.get.side_effect = [Timeout("read timed out"), ok_resp]
+    client2 = UnderstatClient(
+        session=transient_session,
+        max_attempts=3,
+        sleep=sleeps.append,
+    )
+    resp = client2._get_with_retry(
+        "https://understat.com/league/EPL/2025", headers={}
+    )
+    assert resp is ok_resp
+    assert transient_session.get.call_count == 2
+    assert client2.retry_count == 1
+    assert len(sleeps) >= 1

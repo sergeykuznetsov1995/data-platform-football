@@ -45,7 +45,6 @@ alert with dedup is the host watchdog ``clubelo_stall_watch.py``.
 
 from __future__ import annotations
 
-import gzip
 import logging
 import math
 import time
@@ -72,6 +71,7 @@ from scrapers.clubelo.transport import (
     ClubEloTransport,
     Page,
     get_source,
+    safe_gzip_decompress,
 )
 
 logger = logging.getLogger(__name__)
@@ -323,7 +323,7 @@ def check_completeness(
 
 
 def _html(raw: Dict[str, Any]) -> str:
-    return gzip.decompress(raw["body"]).decode("utf-8")
+    return safe_gzip_decompress(raw["body"]).decode("utf-8")
 
 
 class _Daily:
