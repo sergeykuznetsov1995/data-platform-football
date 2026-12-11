@@ -752,6 +752,19 @@ class FotMobIngestService:
         if cancel_transport is not None:
             cancel_transport()
 
+    def close(self) -> None:
+        """Release HTTP transport and repository resources."""
+        close_transport = getattr(self.transport, "close", None)
+        if callable(close_transport):
+            close_transport()
+
+    def __enter__(self) -> "FotMobIngestService":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close()
+        return False
+
     def _raise_if_cancelled(self) -> None:
         if self._cancelled.is_set():
             raise RuntimeError("FotMob ingestion cancelled")

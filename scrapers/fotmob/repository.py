@@ -262,15 +262,30 @@ class JsonText(str):
     """
 
 
+def _sanitize_json_floats(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_json_floats(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_floats(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_json_floats(item) for item in value]
+    if is_dataclass(value):
+        return _sanitize_json_floats(asdict(value))
+    return value
+
+
 def stable_json(value: Any) -> JsonText:
-    """Serialize nested source values without lossy coercion."""
+    """Serialize nested source values without lossy coercion or NaN/Infinity tokens."""
 
     return JsonText(json.dumps(
-        value,
+        _sanitize_json_floats(value),
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
         default=_json_default,
+        allow_nan=False,
     ))
 
 

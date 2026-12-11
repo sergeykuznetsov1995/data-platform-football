@@ -23,9 +23,16 @@ from urllib.parse import urlparse
 
 from pyarrow import fs
 
+from scrapers.base.safe_raw import (
+    DEFAULT_MAX_GZIP_BYTES,
+    safe_gzip_decompress,
+    validate_path_segment,
+)
+
 
 RAW_MANIFEST_VERSION = "fotmob-raw-v1"
 RAW_STORE_ENV = "FOTMOB_RAW_STORE_URI"
+MAX_DECOMPRESSED_BLOB_BYTES = DEFAULT_MAX_GZIP_BYTES
 
 
 class RawStoreError(RuntimeError):
@@ -137,8 +144,23 @@ class FotMobRawStore:
             raise RawStoreError(f"{RAW_STORE_ENV} is required")
         return cls.from_uri(uri)
 
+    @staticmethod
+    def _validate_relative_parts(relative: str) -> tuple[str, ...]:
+        if (
+            not isinstance(relative, str)
+            or not relative
+            or relative.startswith("/")
+            or relative.endswith("/")
+        ):
+            raise ValueError(f"Invalid raw-store relative key: {relative!r}")
+        return tuple(
+            validate_path_segment(part, name="relative_segment")
+            for part in relative.split("/")
+        )
+
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        parts = self._validate_relative_parts(relative)
+        return str(PurePosixPath(self.root).joinpath(*parts))
 
     def _uri(self, relative: str) -> str:
         return f"{self.uri_prefix}/{relative.lstrip('/')}"
@@ -194,6 +216,10 @@ class FotMobRawStore:
 
     @staticmethod
     def _blob_key(content_hash: str) -> str:
+        if len(content_hash) != 64 or any(
+            char not in "0123456789abcdef" for char in content_hash
+        ):
+            raise ValueError("content_hash must be a lowercase SHA-256 hex digest")
         return f"blobs/sha256/{content_hash[:2]}/{content_hash}.json.gz"
 
     def has_target(self, target: CanonicalTargetLike) -> bool:
@@ -254,9 +280,19 @@ class FotMobRawStore:
                     existing = self._read_bytes(blob_key)
                     needs_write = (
                         len(existing) != len(compressed)
-                        or gzip.decompress(existing) != body
+                        or safe_gzip_decompress(
+                            existing, max_bytes=MAX_DECOMPRESSED_BLOB_BYTES
+                        )
+                        != body
                     )
-                except (RawStoreError, OSError, gzip.BadGzipFile, EOFError, zlib.error):
+                except (
+                    RawStoreError,
+                    OSError,
+                    gzip.BadGzipFile,
+                    EOFError,
+                    zlib.error,
+                    ValueError,
+                ):
                     needs_write = True
             if needs_write:
                 self._write_bytes(blob_key, compressed)
@@ -339,12 +375,20 @@ class FotMobRawStore:
             raise RawTargetCorrupt("Selected raw observation URI differs from hash")
         try:
             compressed = self._read_bytes(blob_key)
-            body = gzip.decompress(compressed)
+            body = safe_gzip_decompress(
+                compressed, max_bytes=MAX_DECOMPRESSED_BLOB_BYTES
+            )
             if hashlib.sha256(body).hexdigest() != content_hash:
                 raise RawTargetCorrupt("Selected raw observation hash differs")
             json.loads(body)
-        except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError,
-                json.JSONDecodeError) as exc:
+        except (
+            gzip.BadGzipFile,
+            EOFError,
+            zlib.error,
+            ValueError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
             raise RawTargetCorrupt("Invalid selected raw JSON blob") from exc
         fetched = observation.get("fetched_at")
         fetched = fetched.isoformat() if isinstance(fetched, datetime) else fetched
@@ -403,8 +447,10 @@ class FotMobRawStore:
             )
         try:
             compressed = self._read_bytes(record.blob_key)
-            body = gzip.decompress(compressed)
-        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            body = safe_gzip_decompress(
+                compressed, max_bytes=MAX_DECOMPRESSED_BLOB_BYTES
+            )
+        except (gzip.BadGzipFile, EOFError, zlib.error, ValueError) as exc:
             with self._write_lock:
                 self._verified_blobs.discard(record.blob_key)
             raise RawTargetCorrupt(f"Invalid gzip blob: {record.blob_key}") from exc

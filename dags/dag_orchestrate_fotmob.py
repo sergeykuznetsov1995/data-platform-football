@@ -52,6 +52,7 @@ LEGACY_PAUSED_DAGS = frozenset(
     }
 )
 ORCHESTRATED_RUN_ID_PREFIX = "fotmob_orchestrated__"
+STALE_QUEUED_ALERT_THRESHOLD = timedelta(minutes=45)
 DECISION_TASK_ID = "choose_fotmob_lane"
 TRANSFER_STATUS_TASK_ID = "report_fotmob_transfer_freshness"
 INITIALIZER_TASK_ID = "initialize_fotmob_publication"
@@ -144,11 +145,54 @@ def _delivery_barrier_active(context: Mapping[str, Any] | None = None) -> bool:
     return str(raw).strip().casefold() not in {"", "0", "false", "no", "off"}
 
 
-def _ingest_child_active() -> bool:
+def _alert_if_stale_queued_runs(
+    queued_runs: Any,
+    *,
+    now: datetime | None = None,
+) -> None:
+    if not isinstance(queued_runs, (list, tuple)) or not queued_runs:
+        return
+    observed_at = _utc_now(now)
+    for run in queued_runs:
+        queued_since = (
+            getattr(run, "queued_at", None)
+            or getattr(run, "logical_date", None)
+            or getattr(run, "execution_date", None)
+        )
+        if not isinstance(queued_since, datetime):
+            continue
+        if queued_since.tzinfo is None or queued_since.utcoffset() is None:
+            queued_since = queued_since.replace(tzinfo=UTC)
+        else:
+            queued_since = queued_since.astimezone(UTC)
+        age = observed_at - queued_since
+        if age < STALE_QUEUED_ALERT_THRESHOLD:
+            continue
+        run_id = getattr(run, "run_id", "<unknown>")
+        message = (
+            f"FotMob child run {run_id} of {INGEST_DAG_ID} has been stuck in "
+            f"queued state for {age} (threshold {STALE_QUEUED_ALERT_THRESHOLD})"
+        )
+        LOGGER.error(message)
+        try:
+            from utils.alerts import send_telegram_message
+
+            send_telegram_message(f"⚠️ {message}")
+        except Exception:
+            LOGGER.warning(
+                "Best-effort Telegram alert failed for stale queued FotMob run %s",
+                run_id,
+                exc_info=True,
+            )
+
+
+def _ingest_child_active(now: datetime | None = None) -> bool:
     # Lazy import keeps host DAG unit tests independent of a full Airflow DB.
     from airflow.models import DagRun
 
-    if DagRun.find(dag_id=INGEST_DAG_ID, state="queued"):
+    queued_runs = DagRun.find(dag_id=INGEST_DAG_ID, state="queued")
+    if queued_runs:
+        _alert_if_stale_queued_runs(queued_runs, now=now)
         return True
     return bool(DagRun.find(dag_id=INGEST_DAG_ID, state="running"))
 

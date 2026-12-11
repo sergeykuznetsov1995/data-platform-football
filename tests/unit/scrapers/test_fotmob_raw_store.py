@@ -177,3 +177,24 @@ def test_store_repairs_corrupted_gzip_raising_zlib_error(tmp_path, monkeypatch):
 
     assert repaired.content_hash == record.content_hash
     assert fresh.load(target)[0] == body
+
+
+def test_raw_store_rejects_path_traversal_and_oversized_gzip_blobs(
+    tmp_path, monkeypatch
+):
+    import scrapers.fotmob.raw_store as raw_store_mod
+
+    store = _store(tmp_path)
+    for bad_rel in ("", "/etc/passwd", "../outside", "a/../b", "a\\b", "a\x00b"):
+        with pytest.raises(ValueError):
+            store._path(bad_rel)
+    for bad_hash in ("short", "G" * 64, "../" + "a" * 61):
+        with pytest.raises(ValueError):
+            store._blob_key(bad_hash)
+
+    target = canonicalize_target("allLeagues")
+    body = b'{"leagues": ["' + (b"a" * 128) + b'"]}'
+    store.store(target, body)
+    monkeypatch.setattr(raw_store_mod, "MAX_DECOMPRESSED_BLOB_BYTES", 32)
+    with pytest.raises(RawTargetCorrupt, match="Invalid gzip blob"):
+        store.load_target_key(target.target_key)

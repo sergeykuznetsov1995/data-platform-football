@@ -131,3 +131,51 @@ def test_batch_completions_and_stale_budget_pruning(tmp_path):
     assert old_day.date().isoformat() not in raw["budgets"]
     assert NOW.date().isoformat() in raw["budgets"]
     assert set(raw["completions"]) == {"47", "55", "87"}
+
+
+def test_sqlite_handles_close_on_exit_and_stable_json_sanitizes_nonfinite(
+    tmp_path, monkeypatch
+):
+    import json
+    import scrapers.fotmob.transfers as transfers_mod
+    from scrapers.fotmob.repository import stable_json
+
+    real_connect = sqlite3.connect
+    close_count = 0
+
+    class TrackingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def close(self):
+            nonlocal close_count
+            close_count += 1
+            return self._inner.close()
+
+    monkeypatch.setattr(
+        transfers_mod.sqlite3,
+        "connect",
+        lambda *a, **kw: TrackingConn(real_connect(*a, **kw)),
+    )
+    path = tmp_path / "transfers.sqlite3"
+    state = TransferState(path)
+    state.reserve(NOW)
+    read_transfer_status(NOW, path=path)
+    assert close_count == 3
+
+    encoded = stable_json({"xg": float("nan"), "inf": float("inf"), "ok": 1.25})
+    parsed = json.loads(
+        encoded,
+        parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)),
+    )
+    assert parsed == {"inf": None, "ok": 1.25, "xg": None}

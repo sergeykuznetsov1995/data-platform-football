@@ -8,6 +8,7 @@ the remaining day, so retrying cannot silently reset the source allowance.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -162,9 +163,9 @@ def read_transfer_status(
     target = Path(path or transfer_state_path())
     if not target.exists():
         return _status(_empty(), now)
-    with sqlite3.connect(
-        target.resolve().as_uri() + "?mode=ro", uri=True
-    ) as connection:
+    with contextlib.closing(
+        sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as connection, connection:
         return _status(_load(connection), now)
 
 
@@ -172,13 +173,15 @@ class TransferState:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or transfer_state_path())
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.path) as connection:
+        with contextlib.closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS transfer_state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
             )
 
     def _update(self, mutate):
-        with sqlite3.connect(self.path, timeout=30) as connection:
+        with contextlib.closing(
+            sqlite3.connect(self.path, timeout=30)
+        ) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             state = _load(connection)
             result = mutate(state)

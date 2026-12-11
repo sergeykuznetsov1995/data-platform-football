@@ -992,3 +992,52 @@ def test_shared_pause_publishes_outside_guard_lock():
     transport._pause(30, "retry_after")
     assert locked_during_publish == [False]
     assert transport._pause_pending is False
+    transport.close()
+
+
+def test_decode_wire_body_bounds_gzip_and_deflate_bombs_and_pools_thread_sessions(
+    monkeypatch,
+):
+    import zlib
+    import scrapers.fotmob.transport as transport_mod
+
+    monkeypatch.setattr(transport_mod, "MAX_DECOMPRESSED_WIRE_BYTES", 64)
+    gz_bomb = gzip.compress(b"X" * 256)
+    zlib_bomb = zlib.compress(b"Y" * 256)
+    raw_deflate_bomb = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw_deflate_bytes = raw_deflate_bomb.compress(b"Z" * 256) + raw_deflate_bomb.flush()
+
+    for encoding, payload in (
+        ("gzip", gz_bomb),
+        ("deflate", zlib_bomb),
+        ("deflate", raw_deflate_bytes),
+    ):
+        with pytest.raises(ValueError, match="exceeds limit"):
+            transport_mod._decode_wire_body(payload, encoding)
+
+    # Owned transport allocates distinct thread-local requests.Session instances
+    # per worker thread and closes every owned session on transport.close().
+    closed_ids: list[int] = []
+    real_close = requests.Session.close
+    monkeypatch.setattr(
+        requests.Session,
+        "close",
+        lambda self: (closed_ids.append(id(self)), real_close(self))[1],
+    )
+    t = FotMobTransport()
+    barrier = threading.Barrier(3)
+
+    def grab_session_id() -> int:
+        s = t._get_thread_session()
+        barrier.wait(timeout=5.0)
+        return id(s)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        worker_ids = list(pool.map(lambda _: grab_session_id(), range(3)))
+
+    assert len(set(worker_ids)) == 3
+    all_owned_ids = {id(s) for s in t._owned_sessions}
+    assert set(worker_ids).issubset(all_owned_ids)
+    t.close()
+    assert all_owned_ids.issubset(set(closed_ids))
+    assert t._owned_sessions == []
