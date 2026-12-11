@@ -235,6 +235,19 @@ class TransfermarktIcebergWriter(IcebergWriter):
             kwargs['add_metadata'] = False
             return super().write_dataframe(**kwargs)
 
+    def close(self) -> None:
+        manager = self._trino_manager
+        self._trino_manager = None
+        if manager is not None:
+            manager.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
 
 def guard_frames(scraper, outputs, frames):
     """Compare original capture clocks before the first bundle mutation.

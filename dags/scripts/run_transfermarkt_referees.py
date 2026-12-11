@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 from typing import Any, Mapping
 
+from scrapers.base.atomic_state import atomic_write_text
 from scrapers.transfermarkt.referee_capture import (
     RefereeCaptureError,
     capture_referee_directory,
@@ -78,11 +79,36 @@ def run_referee_sweep(
             break
         processed += 1
         runtime = scraper_factory(scope)
-        if directory_due:
+        try:
+            if directory_due:
+                try:
+                    bundle = capture_referee_directory(
+                        runtime._http_client, scope, run_id=run_id,
+                        universe_version=universe_version, extracted_at=now,
+                    )
+                    proof = writer(runtime, bundle, preflight)
+                    _verify_proof(bundle, proof)
+                except Exception as exc:
+                    saved['deferred'] = _error(exc)
+                    _save_state(state_path, state)
+                    continue
+                saved['directory_completed_at'] = now.isoformat()
+                saved['referee_ids'] = sorted(
+                    {row.referee_id for row in bundle.directory_referees}, key=int,
+                )
+                saved.pop('deferred', None)
+                worked += 1
+                _save_state(state_path, state)
+            profile_due = (
+                mode == 'current' and bool(saved.get('referee_ids'))
+                and _due(saved.get('profiles_completed_at'), now, MONTHLY)
+            )
+            if not profile_due:
+                continue
             try:
-                bundle = capture_referee_directory(
-                    runtime._http_client, scope, run_id=run_id,
-                    universe_version=universe_version, extracted_at=now,
+                bundle = capture_referee_profiles(
+                    runtime._http_client, saved['referee_ids'], scope=scope,
+                    run_id=run_id, universe_version=universe_version, extracted_at=now,
                 )
                 proof = writer(runtime, bundle, preflight)
                 _verify_proof(bundle, proof)
@@ -90,34 +116,12 @@ def run_referee_sweep(
                 saved['deferred'] = _error(exc)
                 _save_state(state_path, state)
                 continue
-            saved['directory_completed_at'] = now.isoformat()
-            saved['referee_ids'] = sorted(
-                {row.referee_id for row in bundle.directory_referees}, key=int,
-            )
+            saved['profiles_completed_at'] = now.isoformat()
             saved.pop('deferred', None)
             worked += 1
             _save_state(state_path, state)
-        profile_due = (
-            mode == 'current' and bool(saved.get('referee_ids'))
-            and _due(saved.get('profiles_completed_at'), now, MONTHLY)
-        )
-        if not profile_due:
-            continue
-        try:
-            bundle = capture_referee_profiles(
-                runtime._http_client, saved['referee_ids'], scope=scope,
-                run_id=run_id, universe_version=universe_version, extracted_at=now,
-            )
-            proof = writer(runtime, bundle, preflight)
-            _verify_proof(bundle, proof)
-        except Exception as exc:
-            saved['deferred'] = _error(exc)
-            _save_state(state_path, state)
-            continue
-        saved['profiles_completed_at'] = now.isoformat()
-        saved.pop('deferred', None)
-        worked += 1
-        _save_state(state_path, state)
+        finally:
+            _close_runtime(runtime)
 
     report = _coverage_report(
         state, scopes, len(available), now, mode, bool(selected), continuation, run_id,
@@ -292,18 +296,25 @@ def _verify_proof(bundle, proof):
         raise RefereeCaptureError('writer_receipt_mismatch')
 
 
+def _close_runtime(runtime: Any) -> None:
+    closer = getattr(runtime, 'close', None)
+    if callable(closer):
+        closer()
+        return
+    http_closer = getattr(getattr(runtime, '_http_client', None), 'close', None)
+    if callable(http_closer):
+        http_closer()
+
+
 def _save_state(path, state):
     _atomic_json(path, state)
 
 
 def _atomic_json(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + '.tmp')
-    temporary.write_text(json.dumps(
+    serialized = json.dumps(
         value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False,
-    ))
-    temporary.replace(path)
+    )
+    atomic_write_text(path, serialized)
 
 
 def _utc(value):
