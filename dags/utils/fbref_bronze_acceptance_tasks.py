@@ -18,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
+from scrapers.base.resource_guards import managed_resource
 from scrapers.fbref.policy import MATCH_TYPED_MANIFESTS, is_squad_non_roster_url
 from scrapers.fbref.settings import DEFAULT_REQUEST_RESERVATION_BYTES, MIB
 
@@ -514,11 +515,12 @@ def initialize_fbref_acceptance_run(
     """Create a durable run that is physically ineligible for publication."""
 
     normalized_scope = _normalized_scope(scope)
-    return _pipeline().initialize_acceptance_run(
-        airflow_run_id=airflow_run_id,
-        dag_id=dag_id,
-        settings=_acceptance_settings(normalized_scope),
-    )
+    with managed_resource(_pipeline()) as pipeline:
+        return pipeline.initialize_acceptance_run(
+            airflow_run_id=airflow_run_id,
+            dag_id=dag_id,
+            settings=_acceptance_settings(normalized_scope),
+        )
 
 
 def initialize_fbref_acceptance_replay_run(
@@ -540,18 +542,19 @@ def initialize_fbref_acceptance_replay_run(
         trino_schema=trino_schema,
         persistence_mode=persistence_mode,
     )
-    return _pipeline().initialize_acceptance_replay_run(
-        airflow_run_id=airflow_run_id,
-        dag_id=dag_id,
-        source_control_run_id=source,
-        settings=PipelineSettings.acceptance_replay(
-            shard_size=ACCEPTANCE_SHARD_SIZE
-        ),
-        execution_metadata={
-            "acceptance_trino_schema": schema,
-            "acceptance_persistence_mode": mode,
-        },
-    )
+    with managed_resource(_pipeline()) as pipeline:
+        return pipeline.initialize_acceptance_replay_run(
+            airflow_run_id=airflow_run_id,
+            dag_id=dag_id,
+            source_control_run_id=source,
+            settings=PipelineSettings.acceptance_replay(
+                shard_size=ACCEPTANCE_SHARD_SIZE
+            ),
+            execution_metadata={
+                "acceptance_trino_schema": schema,
+                "acceptance_persistence_mode": mode,
+            },
+        )
 
 
 def prepare_fbref_acceptance_cohort(
@@ -566,30 +569,31 @@ def prepare_fbref_acceptance_cohort(
     )
     cohort = select_acceptance_cohort(candidates, scope=normalized_scope)
     run_id = _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)
-    persisted = _pipeline().seed_acceptance_cohort(
-        run_id=run_id,
-        target_ids=cohort["target_ids"],
-        settings=_acceptance_settings(normalized_scope),
-        required_page_kinds=tuple(
-            kind
-            for kind in ACCEPTANCE_PAGE_KINDS
-            # 'standings' stays in the candidate universe (ACCEPTANCE_PAGE_KINDS)
-            # but is never a required coverage kind: FBref serves no standalone
-            # standings page, so discovery mints 0 standings targets under any
-            # code and no run can ever cover it.  Requiring it would make the
-            # acceptance page-kind coverage gate unsatisfiable (#949), the same
-            # phantom already dropped from _CURRENT_SIMPLE_SLOTS.
-            if kind != "standings"
-            and (
-                normalized_scope == "current"
-                or kind not in {"competition_index", "competition"}
-            )
-        ),
-        required_routes=SEASON_STAT_ROUTES,
-        coverage_slots={
-            item["slot"]: item["target_id"] for item in cohort["members"]
-        },
-    )
+    with managed_resource(_pipeline()) as pipeline:
+        persisted = pipeline.seed_acceptance_cohort(
+            run_id=run_id,
+            target_ids=cohort["target_ids"],
+            settings=_acceptance_settings(normalized_scope),
+            required_page_kinds=tuple(
+                kind
+                for kind in ACCEPTANCE_PAGE_KINDS
+                # 'standings' stays in the candidate universe (ACCEPTANCE_PAGE_KINDS)
+                # but is never a required coverage kind: FBref serves no standalone
+                # standings page, so discovery mints 0 standings targets under any
+                # code and no run can ever cover it.  Requiring it would make the
+                # acceptance page-kind coverage gate unsatisfiable (#949), the same
+                # phantom already dropped from _CURRENT_SIMPLE_SLOTS.
+                if kind != "standings"
+                and (
+                    normalized_scope == "current"
+                    or kind not in {"competition_index", "competition"}
+                )
+            ),
+            required_routes=SEASON_STAT_ROUTES,
+            coverage_slots={
+                item["slot"]: item["target_id"] for item in cohort["members"]
+            },
+        )
     if (
         list(persisted.get("target_ids") or ()) != cohort["target_ids"]
         or int(persisted.get("cohort_size") or 0) != cohort["cohort_size"]
@@ -1001,17 +1005,18 @@ def validate_fbref_acceptance_run(
     if not replay:
         _validate_fresh_coverage(evidence, expected_cohort)
 
-    summary = _pipeline().validate_and_finish(
-        run_id,
-        replay_source_run_id=(
-            str(source_control_run_id).strip()
-            if replay and source_control_run_id is not None
-            else None
-        ),
-        publication_eligible=False,
-        acceptance=True,
-        acceptance_replay=replay,
-    )
+    with managed_resource(_pipeline()) as pipeline:
+        summary = pipeline.validate_and_finish(
+            run_id,
+            replay_source_run_id=(
+                str(source_control_run_id).strip()
+                if replay and source_control_run_id is not None
+                else None
+            ),
+            publication_eligible=False,
+            acceptance=True,
+            acceptance_replay=replay,
+        )
     return {
         "control_run_id": run_id,
         "source_control_run_id": (

@@ -11,8 +11,8 @@ from airflow.sensors.python import PythonSensor
 
 from utils.default_args import DEFAULT_ARGS
 from utils.fbref_bronze_acceptance_tasks import (
+    ACCEPTANCE_PUBLICATION_LOCK_TTL_SECONDS,
     ACCEPTANCE_REPLAY_DEFAULT_SCHEMA,
-
     initialize_fbref_acceptance_replay_run,
     parse_fbref_acceptance_replay,
     validate_fbref_acceptance_replay_readiness,
@@ -116,7 +116,11 @@ with DAG(
     acquire_publication_lock = PythonSensor(
         task_id="acquire_publication_lock",
         python_callable=wait_fbref_publication_lock,
-        op_kwargs={"airflow_run_id": AIRFLOW_RUN_ID, "dag_id": DAG_ID, "ttl_seconds": 3 * 60 * 60},
+        op_kwargs={
+            "airflow_run_id": AIRFLOW_RUN_ID,
+            "dag_id": DAG_ID,
+            "ttl_seconds": ACCEPTANCE_PUBLICATION_LOCK_TTL_SECONDS,
+        },
         retries=0,
         trigger_rule="all_success",
         mode="reschedule",

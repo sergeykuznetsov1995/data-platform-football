@@ -2824,6 +2824,29 @@ class FBrefPipeline:
             ),
         )
 
+    def close(self) -> None:
+        """Close underlying Trino managers held by generic/typed writers."""
+        seen: set[int] = set()
+        typed_writer = getattr(self.typed_adapter, "writer", None)
+        for owner in (self.generic_writer, typed_writer):
+            manager = getattr(owner, "manager", None)
+            if manager is None or id(manager) in seen:
+                continue
+            seen.add(id(manager))
+            closer = getattr(manager, "close", None)
+            if callable(closer):
+                closer()
+
+    def __enter__(self) -> "FBrefPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc is None:
+                raise
+
     def _assert_persistent_profile(
         self, run_id: str, settings: PipelineSettings
     ) -> None:

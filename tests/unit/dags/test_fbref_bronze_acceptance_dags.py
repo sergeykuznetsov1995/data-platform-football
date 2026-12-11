@@ -84,9 +84,12 @@ def test_acceptance_dag_is_one_strictly_sequential_live_batch(acceptance_dag):
     )
     assert tasks["run_live_wave"]._init_kwargs[
         "execution_timeout"
-    ].total_seconds() == 6 * 60 * 60 + 5 * 60
+    ].total_seconds() == 2 * 60 * 60 + 30 * 60
     assert tasks["acquire_publication_lock"].python_callable.__name__ == (
         "wait_fbref_publication_lock"
+    )
+    assert tasks["acquire_publication_lock"].op_kwargs["ttl_seconds"] == (
+        acceptance.ACCEPTANCE_PUBLICATION_LOCK_TTL_SECONDS
     )
     assert tasks["release_publication_lock"]._init_kwargs[
         "trigger_rule"
@@ -161,6 +164,9 @@ def test_replay_budget_is_physically_zero_and_topology_is_sequential(replay_dag)
         assert tasks[task_id].op_kwargs["persistence_mode"]
     assert tasks["acquire_publication_lock"].python_callable.__name__ == (
         "wait_fbref_publication_lock"
+    )
+    assert tasks["acquire_publication_lock"].op_kwargs["ttl_seconds"] == (
+        acceptance.ACCEPTANCE_PUBLICATION_LOCK_TTL_SECONDS
     )
     assert tasks["validate_acceptance_run"].op_kwargs["replay"] is True
 

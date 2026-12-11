@@ -4186,7 +4186,7 @@ def test_backfill_seed_runs_schedule_recovery_outside_exact_campaign(monkeypatch
         assert pipeline.seed_historical_seasons.call_args.kwargs['seasons'] == []
     else:
         assert [call[0] for call in pipeline.mock_calls] == [
-            'recover_all_schedule_discovery', 'seed_historical_seasons',
+            'recover_all_schedule_discovery', 'seed_historical_seasons', 'close',
         ]
         assert result['schedule_recovery']['results'][0]['reason'] == 'schedule_queued'
 
@@ -4825,3 +4825,46 @@ def test_current_waiter_query_reads_only_running_current_runs():
     assert "queued_run.status = 'running'" in captured["sql"]
     assert "queued_run.run_type = 'current'" in captured["sql"]
     assert captured["params"] == ("fbref",)
+
+
+@pytest.mark.unit
+def test_fbref_pipeline_close_and_task_wrappers_close_trino_managers(monkeypatch):
+    from types import SimpleNamespace
+    from scrapers.fbref.pipeline import FBrefPipeline
+
+    shared_mgr = SimpleNamespace(close=MagicMock())
+    other_mgr = SimpleNamespace(close=MagicMock())
+    pipe = FBrefPipeline(
+        control=MagicMock(),
+        raw_store=MagicMock(),
+        generic_writer=SimpleNamespace(manager=shared_mgr),
+        typed_adapter=SimpleNamespace(writer=SimpleNamespace(manager=shared_mgr)),
+    )
+    pipe.close()
+    shared_mgr.close.assert_called_once()
+
+    pipe2 = FBrefPipeline(
+        control=MagicMock(),
+        raw_store=MagicMock(),
+        generic_writer=SimpleNamespace(manager=shared_mgr),
+        typed_adapter=SimpleNamespace(writer=SimpleNamespace(manager=other_mgr)),
+    )
+    with pipe2:
+        pass
+    assert shared_mgr.close.call_count == 2
+    other_mgr.close.assert_called_once()
+
+    closed = {"count": 0}
+    fake_pipe = SimpleNamespace(
+        parse_wave=MagicMock(side_effect=RuntimeError("boom")),
+        close=lambda: closed.__setitem__("count", closed["count"] + 1),
+    )
+    monkeypatch.setattr(fbref_pipeline_tasks, "_pipeline", lambda: fake_pipe)
+    with pytest.raises(RuntimeError, match="boom"):
+        fbref_pipeline_tasks.parse_fbref_wave(
+            airflow_run_id="manual__1",
+            dag_id="dag_ingest_fbref",
+            page_kinds=["match"],
+            run_type="current",
+        )
+    assert closed["count"] == 1
