@@ -253,3 +253,38 @@ def test_build_capture_runtime_wraps_trino_backend_in_batching(monkeypatch):
     assert runtime.manifest_store.max_pending == 37
     assert isinstance(runtime.manifest_store.inner, TrinoManifestStore)
     assert runtime.engine.manifest_store is runtime.manifest_store
+
+
+def test_trino_and_batching_manifest_stores_delegate_close():
+    closed = {"count": 0}
+
+    class _ClosableManager(_RecordingManager):
+        def close(self):
+            closed["count"] += 1
+
+    mgr = _ClosableManager()
+    trino_store = TrinoManifestStore(mgr, ensure_table=False)
+    batching = BatchingManifestStore(trino_store, max_pending=5)
+    with batching:
+        pass
+    assert closed["count"] == 1
+
+
+def test_canonical_bronze_json_normalizes_nonfinite_floats_to_rfc8259_null():
+    import json
+    from decimal import Decimal
+    from scrapers.sofascore._flatten import _canonical_bronze_json
+    from scrapers.sofascore.camoufox_capture import normalize_standing
+    from scrapers.sofascore.season_fields import _canonical_json
+
+    encoded = _canonical_bronze_json(
+        {"a": float("nan"), "b": [float("inf"), Decimal("-Infinity"), 1.5]}
+    )
+    assert "NaN" not in encoded and "Infinity" not in encoded
+    assert json.loads(encoded) == {"a": None, "b": [None, None, 1.5]}
+
+    standing = normalize_standing(
+        {"team": {"name": "A"}, "promotion": {"score": float("nan")}}
+    )
+    assert json.loads(standing["promotion_json"]) == {"score": None}
+    assert json.loads(_canonical_json([{"x": float("inf")}])) == [{"x": None}]
