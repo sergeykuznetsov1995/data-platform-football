@@ -23,10 +23,6 @@ CONTROL_SQL = (
     / "sql"
     / "fbref_control_dataset_acceptance.sql"
 ).read_text(encoding="utf-8")
-READINESS = (
-    Path(__file__).parents[3]
-    / "FBREF_PRODUCTION_READINESS_2026-07-11.md"
-).read_text(encoding="utf-8")
 
 
 def _without_comments(sql: str) -> str:
@@ -386,9 +382,11 @@ def test_production_acceptance_does_not_require_retired_silver():
 
 def test_profile_specific_acceptance_scripts_are_routed_explicitly():
     header = "\n".join(SQL.splitlines()[:10])
+    canary_header = "\n".join(CANARY_SQL.splitlines()[:10])
+    control_header = "\n".join(CONTROL_SQL.splitlines()[:10])
     assert "only for the publishing 4096-request / 2048-MiB" in header
     assert "use fbref_canary_acceptance.sql" in header
-    assert "`fbref_canary_acceptance.sql`" in READINESS
-    assert "`fbref_production_acceptance.sql`" in READINESS
-    assert "`fbref_control_dataset_acceptance.sql`" in READINESS
-    assert "bindings `replay`, `0`, and `0`" in READINESS
+    assert "Run fbref_control_dataset_acceptance.sql against PostgreSQL" in canary_header
+    assert "current/100/50 for canary" in control_header
+    assert "current/4096/2048 for production" in control_header
+    assert "replay/0/0 for offline" in control_header
