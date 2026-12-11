@@ -53,6 +53,8 @@ LEGACY_PAUSED_DAGS = frozenset(
 )
 ORCHESTRATED_RUN_ID_PREFIX = "fotmob_orchestrated__"
 STALE_QUEUED_ALERT_THRESHOLD = timedelta(minutes=45)
+STALE_QUEUED_TELEGRAM_REPEAT = timedelta(hours=1)
+STALE_QUEUED_TICK_WINDOW = timedelta(minutes=5)
 DECISION_TASK_ID = "choose_fotmob_lane"
 TRANSFER_STATUS_TASK_ID = "report_fotmob_transfer_freshness"
 INITIALIZER_TASK_ID = "initialize_fotmob_publication"
@@ -154,11 +156,7 @@ def _alert_if_stale_queued_runs(
         return
     observed_at = _utc_now(now)
     for run in queued_runs:
-        queued_since = (
-            getattr(run, "queued_at", None)
-            or getattr(run, "logical_date", None)
-            or getattr(run, "execution_date", None)
-        )
+        queued_since = getattr(run, "queued_at", None)
         if not isinstance(queued_since, datetime):
             continue
         if queued_since.tzinfo is None or queued_since.utcoffset() is None:
@@ -174,6 +172,9 @@ def _alert_if_stale_queued_runs(
             f"queued state for {age} (threshold {STALE_QUEUED_ALERT_THRESHOLD})"
         )
         LOGGER.error(message)
+        overdue = age - STALE_QUEUED_ALERT_THRESHOLD
+        if (overdue % STALE_QUEUED_TELEGRAM_REPEAT) >= STALE_QUEUED_TICK_WINDOW:
+            continue
         try:
             from utils.alerts import send_telegram_message
 

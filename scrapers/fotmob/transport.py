@@ -230,6 +230,8 @@ def _safe_zlib_decompress(
         raise ValueError(
             f"Decompressed deflate payload exceeds limit of {limit} bytes"
         )
+    if not decompressor.eof:
+        raise zlib.error("Incomplete or truncated deflate stream")
     return out + tail
 
 
@@ -320,10 +322,13 @@ class FotMobTransport:
         self.raw_store = raw_store
         self._owns_session = session is None
         self._session_pool_lock = threading.Lock()
-        self._thread_sessions = threading.local()
+        self._pool_generation = 0
+        self._idle_sessions: list[requests.Session] = []
         self._owned_sessions: list[requests.Session] = []
         if self._owns_session:
-            self._primary_session = self._get_thread_session()
+            self._primary_session = self._build_owned_session()
+            with self._session_pool_lock:
+                self._idle_sessions.append(self._primary_session)
             self.session = self._primary_session
         else:
             assert session is not None
@@ -383,24 +388,53 @@ class FotMobTransport:
             self._owned_sessions.append(new_session)
         return new_session
 
-    def _get_thread_session(self) -> requests.Session:
+    def _acquire_session(self) -> tuple[requests.Session, Optional[int]]:
         if not self._owns_session:
-            return self.session
+            return self.session, None
         primary = getattr(self, "_primary_session", None)
         if primary is not None and getattr(self, "session", primary) is not primary:
-            return self.session
-        current = getattr(self._thread_sessions, "session", None)
-        if current is None:
-            current = self._build_owned_session()
-            self._thread_sessions.session = current
-        return current
+            return self.session, None
+        with self._session_pool_lock:
+            gen = self._pool_generation
+            if self._idle_sessions:
+                return self._idle_sessions.pop(), gen
+        created = self._build_owned_session()
+        with self._session_pool_lock:
+            if gen != self._pool_generation:
+                if created in self._owned_sessions:
+                    self._owned_sessions.remove(created)
+                closer = getattr(created, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+                raise RuntimeError("FotMob transport closed during session checkout")
+        return created, gen
+
+    def _release_session(
+        self, session: Optional[requests.Session], gen: Optional[int]
+    ) -> None:
+        if session is None or gen is None:
+            return
+        with self._session_pool_lock:
+            if gen == self._pool_generation:
+                self._idle_sessions.append(session)
+                return
+        closer = getattr(session, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
     def close(self) -> None:
-        """Close all owned per-thread HTTP sessions."""
+        """Close all owned pooled HTTP sessions."""
         with self._session_pool_lock:
+            self._pool_generation += 1
+            self._idle_sessions.clear()
             sessions = list(self._owned_sessions)
             self._owned_sessions.clear()
-        self._thread_sessions = threading.local()
         for owned in sessions:
             closer = getattr(owned, "close", None)
             if callable(closer):
@@ -1108,9 +1142,12 @@ class FotMobTransport:
             self._raise_if_cancelled()
             attempts += 1
             response: Optional[requests.Response] = None
+            checked_session: Optional[requests.Session] = None
+            checked_gen: Optional[int] = None
             recorded = False
             try:
-                response = self._get_thread_session().get(
+                checked_session, checked_gen = self._acquire_session()
+                response = checked_session.get(
                     target.canonical_url,
                     headers={},
                     timeout=self.timeout,
@@ -1242,6 +1279,7 @@ class FotMobTransport:
             finally:
                 if response is not None:
                     response.close()
+                self._release_session(checked_session, checked_gen)
         raise AssertionError("unreachable fetch_document state")  # pragma: no cover
 
     def fetch_json(
@@ -1290,6 +1328,8 @@ class FotMobTransport:
                 before_attempt()
             attempts += 1
             response: Optional[requests.Response] = None
+            checked_session: Optional[requests.Session] = None
+            checked_gen: Optional[int] = None
             recorded = False
             mas_rejection: Optional[str] = None
             request_headers: Mapping[str, str] = headers
@@ -1299,7 +1339,8 @@ class FotMobTransport:
                     request_headers, mas_signed = self._sign_request(
                         signer, target, headers, mas_params
                     )
-                response = self._get_thread_session().get(
+                checked_session, checked_gen = self._acquire_session()
+                response = checked_session.get(
                     target.canonical_url,
                     headers=request_headers,
                     timeout=self.timeout,
@@ -1587,6 +1628,7 @@ class FotMobTransport:
             finally:
                 if response is not None:
                     response.close()
+                self._release_session(checked_session, checked_gen)
 
         # Defensive: every loop branch above returns or retries.
         return self._stale_or_failure(  # pragma: no cover

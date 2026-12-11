@@ -196,5 +196,7 @@ def test_raw_store_rejects_path_traversal_and_oversized_gzip_blobs(
     body = b'{"leagues": ["' + (b"a" * 128) + b'"]}'
     store.store(target, body)
     monkeypatch.setattr(raw_store_mod, "MAX_DECOMPRESSED_BLOB_BYTES", 32)
+    with pytest.raises(ValueError, match="exceeds limit"):
+        store.store(target, body)
     with pytest.raises(RawTargetCorrupt, match="Invalid gzip blob"):
         store.load_target_key(target.target_key)

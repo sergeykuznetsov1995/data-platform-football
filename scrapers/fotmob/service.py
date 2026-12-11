@@ -753,10 +753,25 @@ class FotMobIngestService:
             cancel_transport()
 
     def close(self) -> None:
-        """Release HTTP transport and repository resources."""
+        """Release HTTP transport and repository Trino resources."""
         close_transport = getattr(self.transport, "close", None)
         if callable(close_transport):
             close_transport()
+        close_repository = getattr(self.repository, "close", None)
+        if callable(close_repository):
+            close_repository()
+            return
+        writer = getattr(self.repository, "writer", None)
+        close_writer = getattr(writer, "close", None)
+        if callable(close_writer):
+            close_writer()
+            return
+        manager = getattr(writer, "_trino_manager", None)
+        if manager is not None:
+            writer._trino_manager = None
+            close_manager = getattr(manager, "close", None)
+            if callable(close_manager):
+                close_manager()
 
     def __enter__(self) -> "FotMobIngestService":
         return self

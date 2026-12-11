@@ -1470,7 +1470,7 @@ def test_ingest_dag_sets_bounded_dagrun_timeout_and_alerts_stale_queued(
     stale_run = SimpleNamespace(
         run_id="fotmob_orchestrated__stale",
         state="queued",
-        queued_at=now - timedelta(minutes=60),
+        queued_at=now - timedelta(minutes=46),
     )
 
     class _FreshDagRun:
@@ -1493,3 +1493,10 @@ def test_ingest_dag_sets_bounded_dagrun_timeout_and_alerts_stale_queued(
     assert len(alerts) == 1
     assert "fotmob_orchestrated__stale" in alerts[0]
     assert "stuck in queued state" in caplog.text
+
+    # Next 5-minute tick logs error but throttles duplicate Telegram spam;
+    # hourly cadence sends a reminder 60 minutes later.
+    assert module._ingest_child_active(now=now + timedelta(minutes=5)) is True
+    assert len(alerts) == 1
+    assert module._ingest_child_active(now=now + timedelta(hours=1)) is True
+    assert len(alerts) == 2

@@ -1015,8 +1015,14 @@ def test_decode_wire_body_bounds_gzip_and_deflate_bombs_and_pools_thread_session
         with pytest.raises(ValueError, match="exceeds limit"):
             transport_mod._decode_wire_body(payload, encoding)
 
-    # Owned transport allocates distinct thread-local requests.Session instances
-    # per worker thread and closes every owned session on transport.close().
+    # Truncated deflate stream fails closed with zlib.error instead of returning partial bytes.
+    truncated_zlib = zlib.compress(b'{"ok":true}')[:-3]
+    with pytest.raises(zlib.error):
+        transport_mod._decode_wire_body(truncated_zlib, "deflate")
+
+    # Owned transport checks out up to N concurrent requests.Session instances,
+    # reuses them across repeated ThreadPoolExecutors without unbounded growth,
+    # and closes every owned session on transport.close().
     closed_ids: list[int] = []
     real_close = requests.Session.close
     monkeypatch.setattr(
@@ -1025,19 +1031,25 @@ def test_decode_wire_body_bounds_gzip_and_deflate_bombs_and_pools_thread_session
         lambda self: (closed_ids.append(id(self)), real_close(self))[1],
     )
     t = FotMobTransport()
-    barrier = threading.Barrier(3)
 
-    def grab_session_id() -> int:
-        s = t._get_thread_session()
-        barrier.wait(timeout=5.0)
-        return id(s)
+    for _round in range(3):
+        barrier = threading.Barrier(3)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        worker_ids = list(pool.map(lambda _: grab_session_id(), range(3)))
+        def checkout_session_id() -> int:
+            s, gen = t._acquire_session()
+            try:
+                barrier.wait(timeout=5.0)
+                return id(s)
+            finally:
+                t._release_session(s, gen)
 
-    assert len(set(worker_ids)) == 3
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            worker_ids = list(pool.map(lambda _: checkout_session_id(), range(3)))
+        assert len(set(worker_ids)) == 3
+
+    assert len(t._owned_sessions) == 3
     all_owned_ids = {id(s) for s in t._owned_sessions}
-    assert set(worker_ids).issubset(all_owned_ids)
     t.close()
     assert all_owned_ids.issubset(set(closed_ids))
     assert t._owned_sessions == []
+    assert t._idle_sessions == []

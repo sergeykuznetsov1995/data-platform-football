@@ -239,6 +239,11 @@ class FotMobRawStore:
         """Write the immutable body first and publish its manifest last."""
         if not isinstance(body, bytes):
             raise TypeError("FotMob raw body must be bytes")
+        if len(body) > MAX_DECOMPRESSED_BLOB_BYTES:
+            raise ValueError(
+                f"FotMob raw body size {len(body)} exceeds limit of "
+                f"{MAX_DECOMPRESSED_BLOB_BYTES} bytes"
+            )
         content_hash = hashlib.sha256(body).hexdigest()
         blob_key = self._blob_key(content_hash)
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
