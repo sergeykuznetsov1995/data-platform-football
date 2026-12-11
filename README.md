@@ -90,7 +90,7 @@ scrapers/            One package per source plus the shared base scraper
 configs/             Service configs and medallion mappings (team aliases, competitions)
 docker/              Custom images (Airflow, Superset, JupyterHub, ...)
 scripts/             Operational scripts and the Silver charter audit
-transform/           Historical dbt pilot project (inactive; Trino SQL runner is canonical)
+transform/           Empty placeholder kept for legacy Compose bind-mount compatibility
 tests/               Unit and integration tests
 compose.yaml         The full service stack
 ```
