@@ -3392,3 +3392,29 @@ def test_incomplete_match_refetch_rearms_a_lost_refetch_of_the_same_raw():
         "WHERE armed.target_id = retry.target_id "
         "AND armed.state IN ('queued', 'retry')))"
     ) in captured["upsert"]
+
+
+def test_control_store_default_connect_injects_bounded_connect_timeout(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    calls = []
+
+    def fake_connect(dsn, **kwargs):
+        calls.append((dsn, kwargs))
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "psycopg2", SimpleNamespace(connect=fake_connect))
+
+    store = ControlStore("postgresql://airflow:pw@postgres/airflow")
+    store._connect()
+    assert calls == [("postgresql://airflow:pw@postgres/airflow", {"connect_timeout": 10})]
+
+    calls.clear()
+    store_explicit = ControlStore(
+        "postgresql://airflow:pw@postgres/airflow?connect_timeout=25"
+    )
+    store_explicit._connect()
+    assert calls == [
+        ("postgresql://airflow:pw@postgres/airflow?connect_timeout=25", {})
+    ]

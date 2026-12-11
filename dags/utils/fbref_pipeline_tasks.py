@@ -17,9 +17,10 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from scrapers.fbref.policy import (
     PUBLICATION_FRESHNESS_PAGE_KINDS,
@@ -51,6 +52,47 @@ from utils.fbref_current_windows import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def close_fbref_pipeline(pipeline: Any) -> None:
+    """Close Trino managers held by FBrefPipeline writers without mutating pipeline.py."""
+    p_dict = getattr(pipeline, "__dict__", None)
+    if isinstance(p_dict, dict) and (
+        "generic_writer" in p_dict or "typed_adapter" in p_dict
+    ):
+        seen: set[int] = set()
+        generic_writer = p_dict.get("generic_writer")
+        typed_adapter = p_dict.get("typed_adapter")
+        typed_writer = getattr(typed_adapter, "writer", None)
+        for owner in (generic_writer, typed_writer):
+            manager = getattr(owner, "manager", None)
+            if manager is None or id(manager) in seen:
+                continue
+            seen.add(id(manager))
+            mgr_close = getattr(manager, "close", None)
+            if callable(mgr_close):
+                mgr_close()
+        return
+    closer = getattr(pipeline, "close", None)
+    if callable(closer):
+        closer()
+
+
+@contextmanager
+def managed_fbref_pipeline(pipeline: Any) -> Iterator[Any]:
+    """Yield *pipeline* and close its Trino managers on exit without masking errors."""
+    body_failed = False
+    try:
+        yield pipeline
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        try:
+            close_fbref_pipeline(pipeline)
+        except Exception:
+            if not body_failed:
+                raise
 
 LEGACY_SCRAPER_PYTHON_ENV = "LEGACY_SCRAPER_PYTHON"
 DEFAULT_LEGACY_SCRAPER_PYTHON = "/opt/legacy-scraper-venv/bin/python"
@@ -1752,12 +1794,13 @@ def initialize_fbref_run(
         "publication_eligible": execution["publication_eligible"],
         "runtime_profile": execution["profile"],
     }
-    run_id = _pipeline().initialize_run(
-        airflow_run_id=airflow_run_id,
-        dag_id=dag_id,
-        settings=settings,
-        execution_metadata=control_execution,
-    )
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        run_id = pipeline.initialize_run(
+            airflow_run_id=airflow_run_id,
+            dag_id=dag_id,
+            settings=settings,
+            execution_metadata=control_execution,
+        )
     logger.info(
         "FBref control run initialized: %s (%s, mode=%s)",
         run_id,
@@ -1969,7 +2012,8 @@ def seed_fbref_competition_index(
     run_id = _control_run_id(
         airflow_run_id=airflow_run_id, dag_id=dag_id
     )
-    target_id = _pipeline().seed_competition_index()
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        target_id = pipeline.seed_competition_index()
     logger.info("FBref run %s seeded %s", run_id, target_id)
     return target_id
 
@@ -1994,17 +2038,17 @@ def seed_fbref_historical_seasons(
         reservation_mb=reservation_mb,
     )
     metadata = (_control_store().get_run(run_id) or {}).get("metadata", {})
-    pipeline = _pipeline()
-    # Campaign slices keep their exact cohort; ordinary backfill repairs the
-    # full durable denominator before selecting unfinished historical roots.
-    recovery = (
-        pipeline.recover_all_schedule_discovery()
-        if "history_campaign" not in metadata else None
-    )
-    result = pipeline.seed_historical_seasons(
-        run_id=run_id, settings=settings, limit=int(shard_size),
-        **({"seasons": metadata["history_seasons"]} if "history_campaign" in metadata else {}),
-    )
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        # Campaign slices keep their exact cohort; ordinary backfill repairs the
+        # full durable denominator before selecting unfinished historical roots.
+        recovery = (
+            pipeline.recover_all_schedule_discovery()
+            if "history_campaign" not in metadata else None
+        )
+        result = pipeline.seed_historical_seasons(
+            run_id=run_id, settings=settings, limit=int(shard_size),
+            **({"seasons": metadata["history_seasons"]} if "history_campaign" in metadata else {}),
+        )
     if recovery is not None:
         result["schedule_recovery"] = recovery
     logger.info("FBref backfill seed for %s: %s", run_id, result)
@@ -2034,94 +2078,94 @@ def run_recovery_wave(
         shard_size=shard_size,
         reservation_mb=reservation_mb,
     )
-    pipeline = _pipeline()
     control_run_id = _control_run_id(
         airflow_run_id=airflow_run_id, dag_id=dag_id
     )
     aggregate: dict[str, object] = {"batches": 0}
     history_slice = dag_id == "dag_fbref_history_controller"
     started = time.monotonic()
-    while True:
-        # Checked before the call so no batch starts past the budget; the
-        # first batch always runs.  Остаток когорты — следующему рану (#2001).
-        elapsed = time.monotonic() - started if aggregate["batches"] else 0.0
-        if elapsed >= deadline_seconds:
-            aggregate["recovery_budget_exhausted"] = True
-            aggregate["recovery_budget_seconds"] = deadline_seconds
-            logger.warning(
-                "FBref raw recovery budget exhausted after %s batch(es) in "
-                "%.0fs (budget %ss) — оставляю остаток когорты следующему "
-                "рану и перехожу к живым волнам",
-                aggregate["batches"],
-                elapsed,
-                deadline_seconds,
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        while True:
+            # Checked before the call so no batch starts past the budget; the
+            # first batch always runs.  Остаток когорты — следующему рану (#2001).
+            elapsed = time.monotonic() - started if aggregate["batches"] else 0.0
+            if elapsed >= deadline_seconds:
+                aggregate["recovery_budget_exhausted"] = True
+                aggregate["recovery_budget_seconds"] = deadline_seconds
+                logger.warning(
+                    "FBref raw recovery budget exhausted after %s batch(es) in "
+                    "%.0fs (budget %ss) — оставляю остаток когорты следующему "
+                    "рану и перехожу к живым волнам",
+                    aggregate["batches"],
+                    elapsed,
+                    deadline_seconds,
+                )
+                break
+            result = pipeline.recover_unprocessed_wave(
+                control_run_id,
+                page_kinds=list(page_kinds),
+                settings=settings,
+                # Inside the batch too: one batch of 25 heavy pages ran 88 min
+                # past a 30-min budget (#2071).
+                deadline=started + deadline_seconds,
+            ).as_dict()
+            cohort_size = int(result.get("cohort_size") or 0)
+            if cohort_size == 0:
+                break
+            parsed = int(result.get("parsed") or 0)
+            # Retiring a target the parser can never accept shrinks the cohort for
+            # good, so it is progress even though nothing was parsed.  A
+            # dead-lettered record retires the same way (#1317), so the drain must
+            # count it too or a cohort that only dead-letters looks stalled.
+            retired = (
+                int(result.get("contract_quarantined") or 0)
+                + int(result.get("dead_lettered") or 0)
+                + int(result.get("incomplete_match_exhausted") or 0)
             )
-            break
-        result = pipeline.recover_unprocessed_wave(
-            control_run_id,
-            page_kinds=list(page_kinds),
-            settings=settings,
-            # Inside the batch too: one batch of 25 heavy pages ran 88 min
-            # past a 30-min budget (#2071).
-            deadline=started + deadline_seconds,
-        ).as_dict()
-        cohort_size = int(result.get("cohort_size") or 0)
-        if cohort_size == 0:
-            break
-        parsed = int(result.get("parsed") or 0)
-        # Retiring a target the parser can never accept shrinks the cohort for
-        # good, so it is progress even though nothing was parsed.  A
-        # dead-lettered record retires the same way (#1317), so the drain must
-        # count it too or a cohort that only dead-letters looks stalled.
-        retired = (
-            int(result.get("contract_quarantined") or 0)
-            + int(result.get("dead_lettered") or 0)
-            + int(result.get("incomplete_match_exhausted") or 0)
-        )
-        aggregate["batches"] = int(aggregate["batches"]) + 1
-        for key, value in result.items():
-            if key == "failures":
-                aggregate.setdefault(key, [])
-                aggregate[key].extend(value)
-            elif isinstance(value, bool):
-                aggregate[key] = bool(aggregate.get(key, False)) or value
-            elif isinstance(value, int):
-                aggregate[key] = int(aggregate.get(key, 0)) + value
-        budget_returned = int(result.get("budget_returned") or 0)
-        if budget_returned:
-            # The batch stopped at the deadline, so its untried pages say
-            # nothing about a stall; they go back to the next run (#2071).
-            aggregate["recovery_budget_exhausted"] = True
-            aggregate["recovery_budget_seconds"] = deadline_seconds
-            logger.warning(
-                "FBref raw recovery budget (%ss) ran out inside batch %s — "
-                "%s непочатых страниц(ы) возвращено следующему рану",
-                deadline_seconds,
-                aggregate["batches"],
-                budget_returned,
+            aggregate["batches"] = int(aggregate["batches"]) + 1
+            for key, value in result.items():
+                if key == "failures":
+                    aggregate.setdefault(key, [])
+                    aggregate[key].extend(value)
+                elif isinstance(value, bool):
+                    aggregate[key] = bool(aggregate.get(key, False)) or value
+                elif isinstance(value, int):
+                    aggregate[key] = int(aggregate.get(key, 0)) + value
+            budget_returned = int(result.get("budget_returned") or 0)
+            if budget_returned:
+                # The batch stopped at the deadline, so its untried pages say
+                # nothing about a stall; they go back to the next run (#2071).
+                aggregate["recovery_budget_exhausted"] = True
+                aggregate["recovery_budget_seconds"] = deadline_seconds
+                logger.warning(
+                    "FBref raw recovery budget (%ss) ran out inside batch %s — "
+                    "%s непочатых страниц(ы) возвращено следующему рану",
+                    deadline_seconds,
+                    aggregate["batches"],
+                    budget_returned,
+                )
+                break
+            if history_slice:
+                break
+            # A failed incomplete match leaves raw recovery for a fresh fetch.
+            refetches = int(result.get("incomplete_match_refetches") or 0) + int(
+                result.get("incomplete_match_settled") or 0
             )
-            break
-        if history_slice:
-            break
-        # A failed incomplete match leaves raw recovery for a fresh fetch.
-        refetches = int(result.get("incomplete_match_refetches") or 0) + int(
-            result.get("incomplete_match_settled") or 0
-        )
-        if parsed == 0 and retired == 0 and refetches == 0:
-            # Расчистка сырья идёт ПЕРЕД живыми волнами, поэтому её тупик
-            # раньше убивал весь ран: 31.07 три мёртвые season-страницы
-            # зациклили recovery и роняли и кампанию, и daily при нулевом
-            # расходе. Застрявшая когорта — повод не трогать её этим раном,
-            # а не повод не собирать ничего (#1145 Э1).
-            aggregate["recovery_stalled"] = True
-            aggregate["recovery_stalled_cohort_size"] = cohort_size
-            logger.warning(
-                "FBref raw recovery made no progress with %s observation(s) "
-                "still selected — оставляю когорту следующему рану и перехожу "
-                "к живым волнам",
-                cohort_size,
-            )
-            break
+            if parsed == 0 and retired == 0 and refetches == 0:
+                # Расчистка сырья идёт ПЕРЕД живыми волнами, поэтому её тупик
+                # раньше убивал весь ран: 31.07 три мёртвые season-страницы
+                # зациклили recovery и роняли и кампанию, и daily при нулевом
+                # расходе. Застрявшая когорта — повод не трогать её этим раном,
+                # а не повод не собирать ничего (#1145 Э1).
+                aggregate["recovery_stalled"] = True
+                aggregate["recovery_stalled_cohort_size"] = cohort_size
+                logger.warning(
+                    "FBref raw recovery made no progress with %s observation(s) "
+                    "still selected — оставляю когорту следующему рану и перехожу "
+                    "к живым волнам",
+                    cohort_size,
+                )
+                break
     aggregate.setdefault("cohort_size", 0)
     aggregate.setdefault("parsed", 0)
     aggregate.setdefault("recovery_stalled", False)
@@ -2611,13 +2655,14 @@ def parse_fbref_wave(
     normalized_acceptance_replay = _boolean_parameter(
         acceptance_replay, name="acceptance_replay"
     )
-    result = _pipeline().parse_wave(
-        _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
-        page_kinds=list(page_kinds),
-        settings=settings,
-        source_run_id=normalized_source_run_id,
-        acceptance_replay=normalized_acceptance_replay,
-    ).as_dict()
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        result = pipeline.parse_wave(
+            _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
+            page_kinds=list(page_kinds),
+            settings=settings,
+            source_run_id=normalized_source_run_id,
+            acceptance_replay=normalized_acceptance_replay,
+        ).as_dict()
     logger.info("FBref offline parse wave: %s", json.dumps(result, sort_keys=True))
     return result
 
@@ -2666,7 +2711,6 @@ def drain_fbref_replay(
             f"{FBREF_PRODUCTION_SAFETY_REQUEST_LIMIT + 1}"
         )
 
-    pipeline = _pipeline()
     processing_run_id = _control_run_id(
         airflow_run_id=airflow_run_id, dag_id=dag_id
     )
@@ -2680,59 +2724,60 @@ def drain_fbref_replay(
         "dead_lettered": 0,
     }
     completed_waves = 0
-    for _wave_number in range(1, wave_limit + 1):
-        wave = pipeline.parse_wave(
-            processing_run_id,
-            page_kinds=list(page_kinds),
-            settings=settings,
-            source_run_id=normalized_source_run_id,
-        ).as_dict()
-        try:
-            cohort_size = int(wave["cohort_size"])
-            claimed = int(wave["claimed"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "FBref replay drain returned invalid progress evidence"
-            ) from exc
-        if (
-            cohort_size < 0
-            or cohort_size > settings.shard_size
-            or claimed < 0
-            or claimed > cohort_size
-        ):
-            raise RuntimeError(
-                "FBref replay drain returned invalid progress evidence"
-            )
-        if cohort_size == 0:
-            result = {
-                "status": "drained",
-                "waves": completed_waves,
-                "max_waves": wave_limit,
-                **totals,
-            }
-            logger.info(
-                "FBref replay drain: %s",
-                json.dumps(result, sort_keys=True),
-            )
-            return result
-        if claimed == 0:
-            raise RuntimeError(
-                "FBref replay drain made no progress with "
-                f"{cohort_size} candidates still visible"
-            )
-        completed_waves += 1
-        for field in totals:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        for _wave_number in range(1, wave_limit + 1):
+            wave = pipeline.parse_wave(
+                processing_run_id,
+                page_kinds=list(page_kinds),
+                settings=settings,
+                source_run_id=normalized_source_run_id,
+            ).as_dict()
             try:
-                value = int(wave.get(field) or 0)
-            except (TypeError, ValueError) as exc:
+                cohort_size = int(wave["cohort_size"])
+                claimed = int(wave["claimed"])
+            except (KeyError, TypeError, ValueError) as exc:
                 raise RuntimeError(
                     "FBref replay drain returned invalid progress evidence"
                 ) from exc
-            if value < 0:
+            if (
+                cohort_size < 0
+                or cohort_size > settings.shard_size
+                or claimed < 0
+                or claimed > cohort_size
+            ):
                 raise RuntimeError(
                     "FBref replay drain returned invalid progress evidence"
                 )
-            totals[field] += value
+            if cohort_size == 0:
+                result = {
+                    "status": "drained",
+                    "waves": completed_waves,
+                    "max_waves": wave_limit,
+                    **totals,
+                }
+                logger.info(
+                    "FBref replay drain: %s",
+                    json.dumps(result, sort_keys=True),
+                )
+                return result
+            if claimed == 0:
+                raise RuntimeError(
+                    "FBref replay drain made no progress with "
+                    f"{cohort_size} candidates still visible"
+                )
+            completed_waves += 1
+            for field in totals:
+                try:
+                    value = int(wave.get(field) or 0)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        "FBref replay drain returned invalid progress evidence"
+                    ) from exc
+                if value < 0:
+                    raise RuntimeError(
+                        "FBref replay drain returned invalid progress evidence"
+                    )
+                totals[field] += value
 
     raise RuntimeError(
         "FBref replay did not drain within "
@@ -2938,7 +2983,6 @@ def drain_fbref_reparse(
         shard_size=shard_size,
         reservation_mb=reservation_mb,
     )
-    pipeline = _pipeline()
     processing_run_id = _control_run_id(
         airflow_run_id=airflow_run_id, dag_id=dag_id
     )
@@ -2951,43 +2995,44 @@ def drain_fbref_reparse(
     # The slowest group so far, never below the first-group bound: one fast
     # generic group says nothing about the 100 matches that may follow.
     group_seconds = FBREF_REPARSE_FIRST_GROUP_SECONDS
-    while time.monotonic() + group_seconds < deadline:
-        if totals["waves"] and _fbref_reparse_must_yield(night_slot):
-            status = "yielded"
-            break
-        group_started = time.monotonic()
-        wave = pipeline.reparse_version_lag_wave(
-            processing_run_id,
-            page_kinds=list(page_kinds),
-            settings=settings,
-            deadline=deadline,
-        ).as_dict()
-        group_seconds = max(group_seconds, time.monotonic() - group_started)
-        if int(wave.get("cohort_size") or 0) == 0:
-            status = "drained"
-            break
-        totals["waves"] = int(totals["waves"]) + 1
-        for key, value in wave.items():
-            if isinstance(value, int) and not isinstance(value, bool):
-                totals[key] = int(totals.get(key, 0)) + value
-        if int(wave.get("budget_returned") or 0):
-            status = "window_closed"
-            break
-        progress = sum(
-            int(wave.get(key) or 0)
-            for key in (
-                "parsed",
-                "contract_quarantined",
-                "dead_lettered",
-                "incomplete_match_exhausted",
-                "incomplete_match_refetches",
-                "incomplete_match_settled",
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        while time.monotonic() + group_seconds < deadline:
+            if totals["waves"] and _fbref_reparse_must_yield(night_slot):
+                status = "yielded"
+                break
+            group_started = time.monotonic()
+            wave = pipeline.reparse_version_lag_wave(
+                processing_run_id,
+                page_kinds=list(page_kinds),
+                settings=settings,
+                deadline=deadline,
+            ).as_dict()
+            group_seconds = max(group_seconds, time.monotonic() - group_started)
+            if int(wave.get("cohort_size") or 0) == 0:
+                status = "drained"
+                break
+            totals["waves"] = int(totals["waves"]) + 1
+            for key, value in wave.items():
+                if isinstance(value, int) and not isinstance(value, bool):
+                    totals[key] = int(totals.get(key, 0)) + value
+            if int(wave.get("budget_returned") or 0):
+                status = "window_closed"
+                break
+            progress = sum(
+                int(wave.get(key) or 0)
+                for key in (
+                    "parsed",
+                    "contract_quarantined",
+                    "dead_lettered",
+                    "incomplete_match_exhausted",
+                    "incomplete_match_refetches",
+                    "incomplete_match_settled",
+                )
             )
-        )
-        if progress == 0:
-            # Leased elsewhere or deferred: leave it to the next run.
-            status = "stalled"
-            break
+            if progress == 0:
+                # Leased elsewhere or deferred: leave it to the next run.
+                status = "stalled"
+                break
     result = {**totals, "status": status, "stop_at": stop_at.isoformat()}
     logger.info("FBref version re-parse: %s", json.dumps(result, sort_keys=True))
     return result
@@ -3045,16 +3090,17 @@ def validate_fbref_run(
     source_control_run_id: Optional[str] = None,
     publication_eligible: bool = True,
 ) -> dict:
-    summary = _pipeline().validate_and_finish(
-        _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
-        replay_source_run_id=(
-            None
-            if source_control_run_id is None
-            or not str(source_control_run_id).strip()
-            else str(source_control_run_id).strip()
-        ),
-        publication_eligible=publication_eligible,
-    )
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        summary = pipeline.validate_and_finish(
+            _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
+            replay_source_run_id=(
+                None
+                if source_control_run_id is None
+                or not str(source_control_run_id).strip()
+                else str(source_control_run_id).strip()
+            ),
+            publication_eligible=publication_eligible,
+        )
     logger.info(
         "FBref validated run: requests=%s bytes=%s targets=%s datasets=%s",
         summary.get("requests_used"),
@@ -3362,7 +3408,8 @@ def prepare_fbref_history_campaign(*, airflow_run_id, dag_id):
     from scrapers.fbref.history import HistoryCampaign
     # Repair descendants before completion can close a season with only its root.
     # Selection below still pins the exact campaign cohort for live waves.
-    recovery = _pipeline().recover_all_schedule_discovery()
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        recovery = pipeline.recover_all_schedule_discovery()
     campaign = HistoryCampaign(_control_store())
     campaign.reconcile()
     run_id = _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)

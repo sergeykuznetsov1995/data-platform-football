@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Mapping
 
+from scrapers.base.resource_guards import managed_resource
 from scrapers.fbref.control import ControlStore
 from scrapers.fbref.fetcher import FBrefFetcher
 from scrapers.fbref.pipeline import FBrefPipeline, PipelineSettings
@@ -470,29 +471,29 @@ def _run(args: argparse.Namespace) -> int:
         LEASE_EXTENSION_RACE_HEADROOM_BYTES, shared_remaining // 4
     )
     provider_byte_budget = shared_remaining - race_headroom
-    pipeline = FBrefPipeline.from_env()
-    pipeline.finalization_guard = _defer_sigterm_during_finalization
-    pipeline.fetcher_factory = (
-        lambda _proxy_file, max_browser_requests, max_browser_bytes: FBrefFetcher(
-            max_browser_requests=max_browser_requests,
-            max_browser_bytes=max_browser_bytes,
-            provider_context=provider_context,
-            provider_max_bytes=provider_byte_budget,
-            proxy_control_url=proxy_control_url,
-            persistent_http_session=persistent_http_session,
+    with managed_resource(FBrefPipeline.from_env()) as pipeline:
+        pipeline.finalization_guard = _defer_sigterm_during_finalization
+        pipeline.fetcher_factory = (
+            lambda _proxy_file, max_browser_requests, max_browser_bytes: FBrefFetcher(
+                max_browser_requests=max_browser_requests,
+                max_browser_bytes=max_browser_bytes,
+                provider_context=provider_context,
+                provider_max_bytes=provider_byte_budget,
+                proxy_control_url=proxy_control_url,
+                persistent_http_session=persistent_http_session,
+            )
         )
-    )
-    result = pipeline.run_live_waves(
-        args.control_run_id,
-        worker_id=args.worker_id,
-        page_kinds=page_kinds,
-        settings=settings,
-        max_batches=args.max_batches,
-        deadline_monotonic=(
-            started + args.deadline_seconds if args.deadline_seconds else None
-        ),
-        on_batch=_print_progress,
-    ).as_dict()
+        result = pipeline.run_live_waves(
+            args.control_run_id,
+            worker_id=args.worker_id,
+            page_kinds=page_kinds,
+            settings=settings,
+            max_batches=args.max_batches,
+            deadline_monotonic=(
+                started + args.deadline_seconds if args.deadline_seconds else None
+            ),
+            on_batch=_print_progress,
+        ).as_dict()
     print(f"{RESULT_PREFIX}{json.dumps(result, sort_keys=True)}", flush=True)
     return 0
 

@@ -9,6 +9,7 @@ lease epoch.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -1099,7 +1100,19 @@ class ControlStore:
             raise ControlStoreConfigError(
                 "psycopg2 is required to use the FBref control store"
             ) from exc
-        return psycopg2.connect(self.db_uri)
+        connect_kwargs: dict[str, Any] = {}
+        if "connect_timeout" not in self.db_uri:
+            try:
+                params = inspect.signature(psycopg2.connect).parameters
+                accepts_timeout = "connect_timeout" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_timeout = True
+            if accepts_timeout:
+                connect_kwargs["connect_timeout"] = 10
+        return psycopg2.connect(self.db_uri, **connect_kwargs)
 
     @staticmethod
     def _cursor(connection: Any):
