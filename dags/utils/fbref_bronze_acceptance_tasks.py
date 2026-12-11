@@ -14,11 +14,11 @@ import json
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
 
-from scrapers.base.resource_guards import managed_resource
 from scrapers.fbref.policy import MATCH_TYPED_MANIFESTS, is_squad_non_roster_url
 from scrapers.fbref.settings import DEFAULT_REQUEST_RESERVATION_BYTES, MIB
 
@@ -509,13 +509,21 @@ def acquire_fbref_acceptance_publication_lock(
     )
 
 
+@contextmanager
+def _managed_pipeline() -> Iterator[Any]:
+    from utils.fbref_pipeline_tasks import managed_fbref_pipeline
+
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
+        yield pipeline
+
+
 def initialize_fbref_acceptance_run(
     *, airflow_run_id: str, dag_id: str, scope: object
 ) -> str:
     """Create a durable run that is physically ineligible for publication."""
 
     normalized_scope = _normalized_scope(scope)
-    with managed_resource(_pipeline()) as pipeline:
+    with _managed_pipeline() as pipeline:
         return pipeline.initialize_acceptance_run(
             airflow_run_id=airflow_run_id,
             dag_id=dag_id,
@@ -542,7 +550,7 @@ def initialize_fbref_acceptance_replay_run(
         trino_schema=trino_schema,
         persistence_mode=persistence_mode,
     )
-    with managed_resource(_pipeline()) as pipeline:
+    with _managed_pipeline() as pipeline:
         return pipeline.initialize_acceptance_replay_run(
             airflow_run_id=airflow_run_id,
             dag_id=dag_id,
@@ -569,7 +577,7 @@ def prepare_fbref_acceptance_cohort(
     )
     cohort = select_acceptance_cohort(candidates, scope=normalized_scope)
     run_id = _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id)
-    with managed_resource(_pipeline()) as pipeline:
+    with _managed_pipeline() as pipeline:
         persisted = pipeline.seed_acceptance_cohort(
             run_id=run_id,
             target_ids=cohort["target_ids"],
@@ -1005,7 +1013,7 @@ def validate_fbref_acceptance_run(
     if not replay:
         _validate_fresh_coverage(evidence, expected_cohort)
 
-    with managed_resource(_pipeline()) as pipeline:
+    with _managed_pipeline() as pipeline:
         summary = pipeline.validate_and_finish(
             run_id,
             replay_source_run_id=(

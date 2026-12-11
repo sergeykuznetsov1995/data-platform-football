@@ -4840,7 +4840,7 @@ def test_fbref_pipeline_close_and_task_wrappers_close_trino_managers(monkeypatch
         generic_writer=SimpleNamespace(manager=shared_mgr),
         typed_adapter=SimpleNamespace(writer=SimpleNamespace(manager=shared_mgr)),
     )
-    pipe.close()
+    fbref_pipeline_tasks.close_fbref_pipeline(pipe)
     shared_mgr.close.assert_called_once()
 
     pipe2 = FBrefPipeline(
@@ -4849,7 +4849,7 @@ def test_fbref_pipeline_close_and_task_wrappers_close_trino_managers(monkeypatch
         generic_writer=SimpleNamespace(manager=shared_mgr),
         typed_adapter=SimpleNamespace(writer=SimpleNamespace(manager=other_mgr)),
     )
-    with pipe2:
+    with fbref_pipeline_tasks.managed_fbref_pipeline(pipe2):
         pass
     assert shared_mgr.close.call_count == 2
     other_mgr.close.assert_called_once()

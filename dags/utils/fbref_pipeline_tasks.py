@@ -17,11 +17,51 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
-from scrapers.base.resource_guards import managed_resource
+
+def close_fbref_pipeline(pipeline: Any) -> None:
+    """Close Trino managers held by FBrefPipeline writers without mutating pipeline.py."""
+    p_dict = getattr(pipeline, "__dict__", None)
+    if isinstance(p_dict, dict) and (
+        "generic_writer" in p_dict or "typed_adapter" in p_dict
+    ):
+        seen: set[int] = set()
+        generic_writer = p_dict.get("generic_writer")
+        typed_adapter = p_dict.get("typed_adapter")
+        typed_writer = getattr(typed_adapter, "writer", None)
+        for owner in (generic_writer, typed_writer):
+            manager = getattr(owner, "manager", None)
+            if manager is None or id(manager) in seen:
+                continue
+            seen.add(id(manager))
+            mgr_close = getattr(manager, "close", None)
+            if callable(mgr_close):
+                mgr_close()
+        return
+    closer = getattr(pipeline, "close", None)
+    if callable(closer):
+        closer()
+
+
+@contextmanager
+def managed_fbref_pipeline(pipeline: Any) -> Iterator[Any]:
+    """Yield *pipeline* and close its Trino managers on exit without masking errors."""
+    body_failed = False
+    try:
+        yield pipeline
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        try:
+            close_fbref_pipeline(pipeline)
+        except Exception:
+            if not body_failed:
+                raise
 
 from scrapers.fbref.policy import (
     PUBLICATION_FRESHNESS_PAGE_KINDS,
@@ -1754,7 +1794,7 @@ def initialize_fbref_run(
         "publication_eligible": execution["publication_eligible"],
         "runtime_profile": execution["profile"],
     }
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         run_id = pipeline.initialize_run(
             airflow_run_id=airflow_run_id,
             dag_id=dag_id,
@@ -1972,7 +2012,7 @@ def seed_fbref_competition_index(
     run_id = _control_run_id(
         airflow_run_id=airflow_run_id, dag_id=dag_id
     )
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         target_id = pipeline.seed_competition_index()
     logger.info("FBref run %s seeded %s", run_id, target_id)
     return target_id
@@ -1998,7 +2038,7 @@ def seed_fbref_historical_seasons(
         reservation_mb=reservation_mb,
     )
     metadata = (_control_store().get_run(run_id) or {}).get("metadata", {})
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         # Campaign slices keep their exact cohort; ordinary backfill repairs the
         # full durable denominator before selecting unfinished historical roots.
         recovery = (
@@ -2044,7 +2084,7 @@ def run_recovery_wave(
     aggregate: dict[str, object] = {"batches": 0}
     history_slice = dag_id == "dag_fbref_history_controller"
     started = time.monotonic()
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         while True:
             # Checked before the call so no batch starts past the budget; the
             # first batch always runs.  Остаток когорты — следующему рану (#2001).
@@ -2615,7 +2655,7 @@ def parse_fbref_wave(
     normalized_acceptance_replay = _boolean_parameter(
         acceptance_replay, name="acceptance_replay"
     )
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         result = pipeline.parse_wave(
             _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
             page_kinds=list(page_kinds),
@@ -2684,7 +2724,7 @@ def drain_fbref_replay(
         "dead_lettered": 0,
     }
     completed_waves = 0
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         for _wave_number in range(1, wave_limit + 1):
             wave = pipeline.parse_wave(
                 processing_run_id,
@@ -2955,7 +2995,7 @@ def drain_fbref_reparse(
     # The slowest group so far, never below the first-group bound: one fast
     # generic group says nothing about the 100 matches that may follow.
     group_seconds = FBREF_REPARSE_FIRST_GROUP_SECONDS
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         while time.monotonic() + group_seconds < deadline:
             if totals["waves"] and _fbref_reparse_must_yield(night_slot):
                 status = "yielded"
@@ -3050,7 +3090,7 @@ def validate_fbref_run(
     source_control_run_id: Optional[str] = None,
     publication_eligible: bool = True,
 ) -> dict:
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         summary = pipeline.validate_and_finish(
             _control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
             replay_source_run_id=(
@@ -3368,7 +3408,7 @@ def prepare_fbref_history_campaign(*, airflow_run_id, dag_id):
     from scrapers.fbref.history import HistoryCampaign
     # Repair descendants before completion can close a season with only its root.
     # Selection below still pins the exact campaign cohort for live waves.
-    with managed_resource(_pipeline()) as pipeline:
+    with managed_fbref_pipeline(_pipeline()) as pipeline:
         recovery = pipeline.recover_all_schedule_discovery()
     campaign = HistoryCampaign(_control_store())
     campaign.reconcile()
