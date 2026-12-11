@@ -80,6 +80,9 @@ class TestMultiLeagueScope:
             "dags/scripts/run_matchhistory_scraper.py"
         ) in task.bash_command
         assert "\npython dags/scripts/run_matchhistory_scraper.py" not in task.bash_command
+        assert "{{" not in task.bash_command
+        assert '--season "$MATCHHISTORY_SEASON"' in task.bash_command
+        assert task._init_kwargs["env"]["MATCHHISTORY_SEASON"] == "{{ params.season }}"
 
     @pytest.mark.unit
     def test_scope_covers_top5(self):

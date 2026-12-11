@@ -295,3 +295,144 @@ class TestGitDiffRatchet:
             ]
         )
         assert rc_zero == 0
+
+    def test_wave4_blind_spots_caught_and_false_positives_cleared(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # 1. str.replace() must NOT disable NON_ATOMIC_STATE_WRITE, and Path.open('w') must be caught.
+        bad_state = _write(
+            tmp_path / "scrapers" / "demo" / "state_bad.py",
+            (
+                "from pathlib import Path\n"
+                "def save_state(state_path: Path, text: str) -> None:\n"
+                "    cleaned = text.replace('a', 'b')\n"
+                "    with state_path.open('w', encoding='utf-8') as fh:\n"
+                "        fh.write(cleaned)\n"
+            ),
+        )
+        state_findings = guardrails.analyze_source(bad_state, bad_state.read_text(encoding="utf-8"))
+        assert [f.rule for f in state_findings] == [guardrails.RULE_NON_ATOMIC_STATE_WRITE]
+
+        # Real Path.replace / os.replace and fcntl.flock .lock opens must pass cleanly.
+        good_state = _write(
+            tmp_path / "deploy" / "demo" / "state_lock_good.py",
+            (
+                "import fcntl\n"
+                "import os\n"
+                "from pathlib import Path\n"
+                "def save_with_path_replace(state_path: Path) -> None:\n"
+                "    tmp_path = state_path.with_suffix('.tmp')\n"
+                "    tmp_path.write_text('ok', encoding='utf-8')\n"
+                "    tmp_path.replace(state_path)\n"
+                "def acquire_flock(state_dir: Path) -> None:\n"
+                "    with open(state_dir / 'lock', 'w') as lock:\n"
+                "        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            ),
+        )
+        assert guardrails.analyze_source(good_state, good_state.read_text(encoding="utf-8")) == []
+
+        # 2. BashOperator .format(...) and intermediate variable assignments must be caught.
+        bad_dag = _write(
+            tmp_path / "dags" / "dag_format_bad.py",
+            (
+                "from airflow.operators.bash import BashOperator\n"
+                "CMD = 'python run.py --ds {{ ds }}'\n"
+                "t1 = BashOperator(\n"
+                "    task_id='via_format',\n"
+                "    bash_command='python run.py --lanes {lanes}'.format(lanes='{{ params.lanes }}'),\n"
+                ")\n"
+                "t2 = BashOperator.partial(\n"
+                "    task_id='via_var',\n"
+                "    bash_command=CMD,\n"
+                ")\n"
+            ),
+        )
+        dag_findings = guardrails.analyze_source(bad_dag, bad_dag.read_text(encoding="utf-8"))
+        assert [f.rule for f in dag_findings] == [
+            guardrails.RULE_UNSAFE_BASH_TEMPLATE,
+            guardrails.RULE_UNSAFE_BASH_TEMPLATE,
+        ]
+
+        # 3. Two-step self._session assignment, getattr(..., 'close') in finally, and wrapper ownership pass.
+        good_res = _write(
+            tmp_path / "scrapers" / "demo" / "resource_good.py",
+            (
+                "import requests\n"
+                "class LazyClient:\n"
+                "    def session(self):\n"
+                "        s = requests.Session()\n"
+                "        s.trust_env = False\n"
+                "        self._session = s\n"
+                "        return self._session\n"
+                "    def recycle(self):\n"
+                "        replacement = self._configure(requests.Session())\n"
+                "        self._session = replacement\n"
+                "def probe_with_getattr_close() -> None:\n"
+                "    client = requests.Session()\n"
+                "    try:\n"
+                "        pass\n"
+                "    finally:\n"
+                "        closer = getattr(client, 'close', None)\n"
+                "        if callable(closer):\n"
+                "            closer()\n"
+                "def wrapped_transport(Wrapper) -> None:\n"
+                "    try:\n"
+                "        t = Wrapper(requests.Session())\n"
+                "    finally:\n"
+                "        t.close()\n"
+            ),
+        )
+        assert guardrails.analyze_source(good_res, good_res.read_text(encoding="utf-8")) == []
+
+        # 4. Raw-store sha256().hexdigest() and explicit '..' + '/' guard pass while unvalidated f-string fails.
+        good_raw = _write(
+            tmp_path / "scrapers" / "demo" / "raw_store.py",
+            (
+                "import hashlib\n"
+                "from pathlib import Path, PurePosixPath\n"
+                "def lock_file(root: Path, key: str) -> Path:\n"
+                "    digest = hashlib.sha256(key.encode('utf-8')).hexdigest()\n"
+                "    return root / f'snapshot-{digest}.lock'\n"
+                "def checked_rel(root_str: str, relative: str) -> str:\n"
+                "    if relative.startswith('/') or any(p in ('.', '..') for p in relative.split('/')):\n"
+                "        raise ValueError('unsafe')\n"
+                "    pure = PurePosixPath(relative)\n"
+                "    return str(PurePosixPath(root_str) / pure)\n"
+            ),
+        )
+        assert guardrails.analyze_source(good_raw, good_raw.read_text(encoding="utf-8")) == []
+
+        # 5. audit_diff scans deploy/ and scripts/ in addition to scrapers/ and dags/.
+        repo = tmp_path / "repo_roots"
+        repo.mkdir()
+        _git(repo, "init")
+        _git(repo, "config", "user.email", "ci@example.com")
+        _git(repo, "config", "user.name", "CI")
+        _write(repo / "README.md", "init\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        base = _git(repo, "rev-parse", "HEAD")
+
+        _write(
+            repo / "deploy" / "espn" / "dags" / "dag_espn.py",
+            (
+                "from airflow.operators.bash import BashOperator\n"
+                "t = BashOperator(task_id='x', bash_command='echo {{ ds }}')\n"
+            ),
+        )
+        _write(
+            repo / "scripts" / "helper.py",
+            "import gzip\ndef load(b: bytes) -> bytes:\n    return gzip.decompress(b)\n",
+        )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "add deploy and scripts violations")
+        capsys.readouterr()
+        rc = guardrails.main(
+            ["--repo-root", str(repo), "--base", base, "--head", "HEAD", "--check", "--json"]
+        )
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert {(item["path"], item["rule"]) for item in payload["findings"]} == {
+            ("deploy/espn/dags/dag_espn.py", guardrails.RULE_UNSAFE_BASH_TEMPLATE),
+            ("scripts/helper.py", guardrails.RULE_UNBOUNDED_GZIP),
+        }
