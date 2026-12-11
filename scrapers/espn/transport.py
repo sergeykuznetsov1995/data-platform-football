@@ -224,15 +224,20 @@ class EspnHttpClient:
                 raise ValueError(f"{name} cannot exceed {hard_maximum}")
         self._owns_session = session is None
         self.session = self._configure_session(requests.Session() if session is None else session)
-        self._session_lock = threading.RLock() if self._owns_session and self.lane == 'history' else None
-        self._session_last_finished = None
-        self._session_sequence = 0
-        self.sleep_fn = sleep_fn
-        self.monotonic_fn = monotonic_fn
-        self.utcnow_fn = utcnow_fn
-        self.attempt_journal = attempt_journal or AttemptJournal(
-            gate.state_path.with_name("http-attempts.sqlite3"), utcnow_fn=utcnow_fn
-        )
+        try:
+            self._session_lock = threading.RLock() if self._owns_session and self.lane == 'history' else None
+            self._session_last_finished = None
+            self._session_sequence = 0
+            self.sleep_fn = sleep_fn
+            self.monotonic_fn = monotonic_fn
+            self.utcnow_fn = utcnow_fn
+            self.attempt_journal = attempt_journal or AttemptJournal(
+                gate.state_path.with_name("http-attempts.sqlite3"), utcnow_fn=utcnow_fn
+            )
+        except BaseException:
+            if self._owns_session:
+                self.session.close()
+            raise
         self.run_id = run_id or environment.get("AIRFLOW_CTX_DAG_RUN_ID") or uuid.uuid4().hex
         self.task_id = task_id or environment.get("AIRFLOW_CTX_TASK_ID") or "unknown"
         self.measurement_id = measurement_id

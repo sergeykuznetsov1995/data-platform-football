@@ -202,6 +202,7 @@ def _open_trino_connection(catalog: str = "iceberg"):
         auth=trino.auth.BasicAuthentication(CLUBELO_TRINO_USER, password),
         verify=False,
         source=CLUBELO_TRINO_SOURCE,
+        request_timeout=300.0,
         session_properties={"enable_dynamic_filtering": "false"},
     )
 

@@ -496,6 +496,7 @@ class UnderstatManifestQuery:
             "port": int(os.environ.get("TRINO_PORT", 8443 if password else 8080)),
             "user": "airflow",
             "catalog": self.catalog,
+            "request_timeout": 120.0,
         }
         if password:
             options.update(

@@ -474,3 +474,22 @@ def test_wave_row_of_a_catch_up_run_shows_its_window(dag_module, log_conn) -> No
 
     (insert,) = [sql for sql in log_conn.sql if sql.startswith("INSERT")]
     assert "'(wave)', NULL, 'green', 1, 'window 2026-08-13..2026-08-15'" in insert
+
+
+@pytest.mark.unit
+def test_plan_wave_closes_trino_when_client_init_raises(
+    dag_module, monkeypatch
+) -> None:
+    closed = {"trino": 0}
+    fake_trino = SimpleNamespace(
+        close=lambda: closed.__setitem__("trino", closed["trino"] + 1)
+    )
+    monkeypatch.setattr(dag_module, "_trino", lambda: fake_trino)
+    monkeypatch.setattr(
+        dag_module,
+        "_client",
+        lambda: (_ for _ in ()).throw(RuntimeError("client init failed")),
+    )
+    with pytest.raises(RuntimeError, match="client init failed"):
+        dag_module.plan_wave(**_plan_context())
+    assert closed["trino"] == 1

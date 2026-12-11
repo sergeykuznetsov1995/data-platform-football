@@ -46,8 +46,17 @@ def dbapi(monkeypatch):
 
 
 def session_call(host="source.test", port=8443, catalog="iceberg"):
-    return call(host=host, port=port, catalog=catalog, user="src_clubelo",
-                http_scheme="https", verify=False, auth=sentinel.auth)
+    return call(
+        host=host,
+        port=port,
+        catalog=catalog,
+        user="src_clubelo",
+        http_scheme="https",
+        verify=False,
+        auth=sentinel.auth,
+        request_timeout=300.0,
+        session_properties={"enable_dynamic_filtering": "false"},
+    )
 
 
 @pytest.mark.parametrize("store", STORES)
