@@ -22,6 +22,37 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
+from scrapers.fbref.policy import (
+    PUBLICATION_FRESHNESS_PAGE_KINDS,
+    PUBLICATION_REQUIRED_PAGE_KINDS,
+)
+from scrapers.fbref.settings import (
+    DEFAULT_BYTE_LIMIT,
+    DEFAULT_DOMAIN_INTERVAL_SECONDS,
+    DEFAULT_REQUEST_LIMIT,
+    DEFAULT_REQUEST_RESERVATION_BYTES,
+    DEFAULT_SHARD_SIZE,
+    FBREF_PRODUCTION_SAFETY_BYTE_LIMIT_MIB,
+    FBREF_PRODUCTION_SAFETY_REQUEST_LIMIT,
+    MIB,
+    strict_binary_flag,
+)
+
+from utils.fbref_current_windows import (
+    HISTORY_MAX_BATCHES,
+    HISTORY_SLICE_ADMISSION_MINUTES,
+    HISTORY_SLICE_HOURS_UTC,
+    HISTORY_SLICE_START_MINUTE,
+    HISTORY_SLICE_WAVE_ADMISSION_MINUTES,
+    HISTORY_WAVE_DEADLINE_SECONDS,
+    RECOVERY_WAVE_DEADLINE_SECONDS,
+    current_window_reservations,
+    history_slice_window,
+)
+
+
+logger = logging.getLogger(__name__)
+
 
 def close_fbref_pipeline(pipeline: Any) -> None:
     """Close Trino managers held by FBrefPipeline writers without mutating pipeline.py."""
@@ -62,37 +93,6 @@ def managed_fbref_pipeline(pipeline: Any) -> Iterator[Any]:
         except Exception:
             if not body_failed:
                 raise
-
-from scrapers.fbref.policy import (
-    PUBLICATION_FRESHNESS_PAGE_KINDS,
-    PUBLICATION_REQUIRED_PAGE_KINDS,
-)
-from scrapers.fbref.settings import (
-    DEFAULT_BYTE_LIMIT,
-    DEFAULT_DOMAIN_INTERVAL_SECONDS,
-    DEFAULT_REQUEST_LIMIT,
-    DEFAULT_REQUEST_RESERVATION_BYTES,
-    DEFAULT_SHARD_SIZE,
-    FBREF_PRODUCTION_SAFETY_BYTE_LIMIT_MIB,
-    FBREF_PRODUCTION_SAFETY_REQUEST_LIMIT,
-    MIB,
-    strict_binary_flag,
-)
-
-from utils.fbref_current_windows import (
-    HISTORY_MAX_BATCHES,
-    HISTORY_SLICE_ADMISSION_MINUTES,
-    HISTORY_SLICE_HOURS_UTC,
-    HISTORY_SLICE_START_MINUTE,
-    HISTORY_SLICE_WAVE_ADMISSION_MINUTES,
-    HISTORY_WAVE_DEADLINE_SECONDS,
-    RECOVERY_WAVE_DEADLINE_SECONDS,
-    current_window_reservations,
-    history_slice_window,
-)
-
-
-logger = logging.getLogger(__name__)
 
 LEGACY_SCRAPER_PYTHON_ENV = "LEGACY_SCRAPER_PYTHON"
 DEFAULT_LEGACY_SCRAPER_PYTHON = "/opt/legacy-scraper-venv/bin/python"
