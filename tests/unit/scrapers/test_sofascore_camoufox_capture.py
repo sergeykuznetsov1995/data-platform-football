@@ -1073,9 +1073,20 @@ def test_proxy_connectivity_classifier_matches_connectivity_shapes():
         assert _as_proxy_connectivity_error(contextual) is not None
 
     # NS_ERROR codes matched as a substring of the message.
-    for code in ("NS_ERROR_PROXY_CONNECTION_REFUSED", "NS_ERROR_NET_TIMEOUT"):
-        translated = _as_proxy_connectivity_error(RuntimeError(f"goto: {code} at exit"))
+    for code in (
+        "NS_ERROR_PROXY_CONNECTION_REFUSED",
+        "NS_ERROR_PROXY_BAD_GATEWAY",
+        "NS_ERROR_NET_TIMEOUT",
+        "NS_ERROR_NET_RESET",
+        "NS_ERROR_NET_INTERRUPT",
+        "NS_ERROR_NET_PARTIAL_TRANSFER",
+        "NS_ERROR_CONNECTION_REFUSED",
+    ):
+        translated = _as_proxy_connectivity_error(
+            RuntimeError(f'Page.goto: {code}\nCall log:\n  - navigating to "https://www.sofascore.com/"')
+        )
         assert isinstance(translated, ProxyConnectivityError)
+        assert code in str(translated)
 
     # Idempotent: an already-translated error stays a ProxyConnectivityError.
     already = ProxyConnectivityError("exit down")
