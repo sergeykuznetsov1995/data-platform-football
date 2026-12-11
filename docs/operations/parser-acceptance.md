@@ -1,8 +1,8 @@
 # Приёмки задач: журнал и handoff
 
-Применяется только к Football. Решения владельца от 09.10.2026 сохранены в `docs/decisions/PARSER-ACCEPTANCE-GRILL-2026-10-09.md` и комментарии https://github.com/sergeykuznetsov1995/data-platform-football/issues/1142#issuecomment-6080753113.
+Применяется только к Football. Исходная схема от 09.10.2026 зафиксирована в комментарии https://github.com/sergeykuznetsov1995/data-platform-football/issues/1142#issuecomment-6080753113; с 19.10.2026 внешняя доска Miro отменена решением владельца (см. также отмену роли `acceptance-duty` с 12.11.2026: приёмку ведёт ведущий задачи и штатный журнал `acceptance.py`).
 
-Решение владельца от19.10.2026: Miro исключён из процесса. Не выполнять prepare/dispatch/ack и внешнюю публикацию, не создавать pending и таймеры Miro. Сохранять handoff и журнал приёмок; прежние pending-файлы не удалять. Исторический порядок от09.10 заменён этим решением.
+Не выполнять `prepare`/`dispatch`/`ack` и внешнюю публикацию, не создавать pending и таймеры Miro. Сохранять handoff и журнал приёмок; исторические pending-файлы на диске не удалять.
 
 У задачи одна запись приёмки. Следующая разработка не заменяет эту запись. День зелёный только по доказанному результату. Новая выкладка сохраняет незатронутые приёмки и начинает новую серию затронутых. Новая ошибка вне уже порученного исправления означает разбор и уведомление, а не автоматическую правку кода.
 
@@ -11,10 +11,8 @@
 - Код: `/root/data-platform-football/.local/acceptance/runtime/` — проверенная копия выпуска; `manifest.json` фиксирует ревизию и хеши. Наличие этого пути само по себе не доказывает установленную/принятую версию.
 - Журнал: `/root/data-platform-football/.local/acceptance/state/acceptance.sqlite3`.
 - Копии доказательств: `/root/data-platform-football/.local/acceptance/state/evidence/`.
-- Исторические pending Miro (не изменять): `/root/data-platform-football/.local/acceptance/miro-acceptances.json` и `miro-sources.json`.
+- Исторические pending отменённого Miro (архив на диске, не изменять): `/root/data-platform-football/.local/acceptance/miro-acceptances.json` и `miro-sources.json`.
 - Обменные файлы и протокол проверок: `/root/data-platform-football/.local/tasks/parser-acceptance-process/`.
-- Существующий обзор: https://miro.com/app/board/uXjVEfZMz1U=/?moveToWidget=3458764685876111831.
-- URL таблицы отдельных приёмок хранится в `/root/data-platform-football/.local/acceptance/installation.json` после фактического создания и readback.
 
 Область `.local/` не хранится в Git. Перед обновлением выпуска сохранить резервную копию SQLite штатным `sqlite3.Connection.backup()` и evidence вместе с manifest; копирование открытого файла БД не заменяет backup. Не удалять журнал при уборке worktree.
 
@@ -96,6 +94,6 @@ python3 /root/data-platform-football/.local/acceptance/runtime/scripts/acceptanc
 
 ## Проверка и восстановление
 
-Затронутые тесты: `pytest tests/unit/scripts/test_acceptance.py tests/unit/scripts/test_acceptance_miro.py -q`. Перед PR действует риск-based маршрут из `AGENTS.md`: полный `tests/unit` при вердикте FULL selector или high-risk общего кода, независимое ревью только для high-risk. Изменение только инструкций проверяется содержанием, ссылками и поведением в свежем контексте. Реальный тест владельца: завершить задачу в существующей сессии FotMob без просьбы обновить Miro и без `$handoff`; до итогового ответа должны быть сохранены результат, handoff и проверенная запись журнала без обращения к Miro. Наличие инструкции не считается прохождением этого теста.
+Затронутые тесты (из изолированного worktree через общий runner хоста): `dpf-pytest -q tests/unit/scripts/test_acceptance.py`. Перед PR действует риск-based маршрут из `AGENTS.md`: `scripts/select_tests_by_diff.py`, полный `tests/unit` при вердикте `FULL` или high-risk общего кода, независимое ревью только для high-risk. Изменение только инструкций проверяется содержанием, ссылками и поведением в свежем контексте.
 
 Журнал можно прочитать командами `snapshot`, `show --id` и `history --id`. Не редактировать SQLite/pending вручную, не удалять старую серию и не снимать чужие блокировки ради зелёного результата. Если установленный runtime/manifest не совпадает, остановить запись журнала этим механизмом и подготовить проверенный выпуск; source-процессы продолжают существовать независимо.

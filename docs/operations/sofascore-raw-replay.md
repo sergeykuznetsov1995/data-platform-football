@@ -109,11 +109,13 @@ Idempotent MERGE и raw lineage позволяют повторить выбра
 
 ## Offline validation
 
-Только в изолированном worktree, без production Trino/S3/source:
+Только в изолированном worktree через `dpf-pytest` ([TESTING.md](../../TESTING.md)), без production Trino/S3/source:
 
 ```bash
-/root/.venvs/dpf-test/bin/pytest tests/unit/scripts/test_replay_sofascore_raw.py tests/unit/scrapers/test_sofascore_raw_fields.py tests/unit/scrapers/test_sofascore_raw_replay.py tests/unit/dags/test_dag_replay_sofascore_raw.py -q
-/root/.venvs/dpf-test/bin/pytest tests/unit -q
+dpf-pytest -q tests/unit/scripts/test_replay_sofascore_raw.py \
+  tests/unit/scrapers/test_sofascore_raw_fields.py \
+  tests/unit/scrapers/test_sofascore_raw_replay.py \
+  tests/unit/dags/test_dag_replay_sofascore_raw.py
 ```
 
 Сохранить результаты существующей CI matrix `real-airflow-dag-import`

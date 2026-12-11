@@ -69,22 +69,6 @@ Airflow ожидает `captures.json` до часа. Затем он сверя
    `install -m 0644 deploy/transfermarkt/env.sh /usr/local/libexec/transfermarkt/`.
 5. Первое дерево: `bash deploy/transfermarkt/freeze_release.sh <master sha>`.
 
-## Переезд (шаг 2, только по слову владельца, окно 11:00–03:00 UTC)
-
-1. Проверка: в общей метабазе нет `running` рана TM; env-файл заполнен.
-2. Пауза ingest и discover на общем планировщике; подтвердить SELECT `dag.is_paused`.
-3. `mv` из `/root/data-platform-football/logs/` в `/root/transfermarkt-runtime/logs/`:
-   `transfermarkt-approvals`, `transfermarkt-registry`, `transfermarkt-native-v2/cycles`;
-   кэш страниц и леджер шлюза начинаются чистыми; `chown -R 50000 logs`.
-4. Подъём:
-   `docker compose -p transfermarkt-airflow -f <RELEASE>/deploy/transfermarkt/airflow.compose.yaml --env-file /root/data-platform-football/.env --env-file /etc/data-platform/transfermarkt.env up -d airflow-metadb airflow-init`,
-   затем `bash <RELEASE>/deploy/transfermarkt/deploy.sh <RELEASE>` и
-   `bash <RELEASE>/deploy/transfermarkt/postdeploy_checks.sh`.
-5. Cron (копия `crontab -l` в `.prev-<дата>` до правки):
-   `*/5 * * * * /usr/local/libexec/transfermarkt/auto_deliver.sh >> /root/watchdog/transfermarkt_auto_deliver_cron.log 2>&1`
-   и `20 10 * * * /usr/local/libexec/transfermarkt/rotate_state.sh`;
-   записать `<sha>` в `/root/transfermarkt-runtime/auto-deliver/transfermarkt-accepted`.
-
 ## Эксплуатация
 
 - `deploy.sh <NEW> [<OLD>]`: коды 2 предпосылки, 4 контур занят (running-ран TM) или
@@ -123,22 +107,3 @@ Airflow ожидает `captures.json` до часа. Затем он сверя
   `X` — чтение не удалось или ответ некорректен. Эти записи не доказывают
   прохождение предметной приёмки источника.
 - `rotate_state.sh --dry-run` — что удалила бы ротация.
-
-## Current по сигналам (#1393)
-
-Контракты сбора, квалификация tmapi, warm baseline и интерфейс измерителя
-описаны в [TRANSFERMARKT-CURRENT-1393.md](../../docs/operations/TRANSFERMARKT-CURRENT-1393.md).
-Без валидного файла квалификации остаётся прежний daily ingest. Включённый
-current использует изолированный TM timetable plugin из
-`/opt/airflow/dags/utils/transfermarkt_plugins`; новые порции не стартуют
-00:15–03:00 UTC, чтобы сохранить окно штатной автодоставки 04–06 МСК.
-Наличие файла или merge не подтверждает runtime-приёмку: нужны физические
-Bronze receipts, метабаза scheduler и три дня измеренного покрытия.
-
-## Подготовка потоков (#1398)
-
-[Контракт потоков и канарейки](../../docs/operations/TRANSFERMARKT-STREAMS-1398.md)
-описывает постоянные rate slots, резерв актуалки, замедление и миграцию permit
-checkpoint. По умолчанию `TM_HISTORY_STREAMS=0`, `TM_REQUESTS_PER_MINUTE=12`:
-доставка кода не включает историю. Канарейка и изменение живых ресурсов требуют
-отдельно согласованного запуска; короткие и unit-прогоны не являются приёмкой.

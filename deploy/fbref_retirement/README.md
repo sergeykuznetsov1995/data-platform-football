@@ -1,5 +1,7 @@
 # Bounded FBref legacy Silver containment (#1465 / #1634)
 
+> **Historical package:** FBref Silver retirement (`#1634`) is completed; see [`docs/operations/fbref-silver-retirement-1634.md`](../../docs/operations/fbref-silver-retirement-1634.md) and `/root/handoffs/fbref-latest.md`. Kept alongside `deploy/fbref_retirement/*.py` until package retirement.
+
 Preparation only. No production pause, database update, file delivery, service
 restart, source request or archive change is performed by these tools.
 
@@ -49,7 +51,7 @@ that defaults, budgets, existing tasks and unrelated edges stay unchanged.
 
 `snapshot.sql` is a repeatable-read READ ONLY transaction ending in ROLLBACK.
 It captures complete queued Silver DagRun/task rows and their exact parents.
-Keep raw evidence private; do not unpickle `conf` or send raw records to Miro.
+Keep raw evidence private; do not unpickle `conf` or publish raw records externally.
 A snapshot on an active host is preparation evidence, not admission to execute.
 
 ```bash

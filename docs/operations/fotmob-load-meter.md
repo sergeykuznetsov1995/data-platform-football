@@ -511,11 +511,10 @@ discovered-таблицы увеличивает счётчик, но сам п�
 непройденная квалификация — 2. Ошибка S7 создаёт полный отчёт NOT_PASS,
 а не обрывает публикацию. Уже сохранённый verdict не подменяет обновлённый day.
 
-Тесты собираются штатным `pytest tests/unit`. Команды для ведущего:
+Тесты запускаются из изолированного worktree через штатный `dpf-pytest` ([TESTING.md](../../TESTING.md)):
 
 ```bash
-/root/.venvs/dpf-test/bin/pytest tests/unit/scrapers/test_fotmob_load_meter.py -q
-/root/.venvs/dpf-test/bin/pytest tests/unit -q
+dpf-pytest -q tests/unit/scrapers/test_fotmob_load_meter.py
 ```
 
 Тесты не подключаются к Trino: сеть заменена синтетическим DBAPI, полный

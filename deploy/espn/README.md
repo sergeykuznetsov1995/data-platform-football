@@ -109,33 +109,10 @@ PY
   для выбранных сочетаний `competition_slug`, `season_year` и `event_id`.
   Маленькая пачка помещается в один запрос с новыми строками, для большой writer использует
   промежуточную таблицу. Уже захваченный матч передаётся с выбранным Summary и ссылкой на его raw.
-- Имя `espn_lineup` в bronze занято легаси-таблицей soccerdata (её читает
-  `dags/sql/silver/espn_lineup.sql`), поэтому состав — `espn_match_lineup`. `espn_match` и
-  `espn_match_events` — тёзки таблиц silver (другая схема; мина #1156: в запросах всегда писать
-  схему).
-
-### Разморозка витрин ESPN — что переписать
-
-Сейчас заморожено как есть: `*_generation_v2`, легаси `bronze.espn_lineup` / `espn_matchsheet` /
-`espn_schedule`, SQL silver и их тесты. Переключение на новые таблицы — не одной правкой CTE
-(C6-F9): silver выковыривает поля из JSON формы scoreboard, которых в новом bronze нет как JSON —
-они колонки или отсутствуют.
-
-| SQL silver | Читает сейчас | JSON-пути, которые придётся заменить |
-|---|---|---|
-| `espn_match.sql` | `espn_schedule_generation_v2`, `espn_matchsheet_generation_v2` | `$.sides.*.competitor.{advance,aggregateScore,shootoutScore,winner}`, `$.sides.*.team.venue.id`, `$.competition.{altGameNote,leg.value,series.completed}`, `$.season.{slug,type}`, `$.source.league.{name,season.displayName,season.startDate,season.endDate}`, `$.summaryGameInfo.officials[0].fullName`, `$.venue.address.{city,country}` |
-| `espn_match_events.sql` | `espn_schedule_generation_v2` | `$.competition.details` (`athletesInvolved`, `clock`, `type`, флаги карточек/пенальти/автогола) → `espn_match_events` |
-| `espn_team_match.sql` | `espn_schedule_generation_v2`, `espn_matchsheet_generation_v2` | `$.sides.*.competitor.statistics` (`name`/`displayValue`) → колонки `espn_team_stats` |
-| `espn_player_match_aggregate.sql` | `espn_lineup_generation_v2`, `espn_schedule_generation_v2` | `$.plays` (`didScore`/`didAssist`), `$.subbedInFor/subbedOutFor.athlete.id`, `$.jersey` |
-| `espn_substitutions.sql` | `espn_lineup_generation_v2`, `espn_schedule_generation_v2` | `$.subbedInFor.{athlete.id,athlete.displayName,jersey}`, `$.jersey` |
-| `espn_venue.sql` | `espn_schedule_generation_v2` | `$.venue.address.{city,country}` (в новом bronze нет) |
-| `espn_lineup.sql` | легаси `bronze.espn_lineup` | → `espn_match_lineup` |
-| `espn_matchsheet.sql` | легаси `bronze.espn_matchsheet` | → `espn_team_stats` + поля матча из `espn_match` |
-
-Ещё `xref_match.sql` читает легаси `bronze.espn_schedule` — его ключи тоже переводить на
-`competition_slug`/`season_year`/`event_id`. Дедуп `ROW_NUMBER() … ORDER BY _ingested_at DESC`
-в новых таблицах не нужен (одна строка на ключ); фикстура `tests/fixtures/bronze_schemas.json` и
-`SILVER_MIN_ROWS` откалиброваны по старым таблицам.
+- Состав пишется в `espn_match_lineup` (легаси-таблицы soccerdata и `*_generation_v2`, а также
+  прежний `dag_transform_espn_silver.py` выведены в `#1515`; перестройка Silver/xref под новый
+  Bronze — отдельная будущая задача вне Bronze-конвейера). `espn_match` и `espn_match_events` —
+  тёзки таблиц `silver` (другая схема; мина #1156: в запросах всегда явно указывать схему).
 
 ## Волны актуалки — `dag_espn_current` (#1504)
 
@@ -385,17 +362,17 @@ FROM iceberg.ops.espn_history_queue_v1 ORDER BY updated_at DESC LIMIT 20;
 ```
 
 Строка утренней сводки — `history_report.render_history_line` (сезонов готово за сутки / всего,
-красных, матчей, запросов и КБ на матч по журналу `lane='history'`, пауз из-за актуалки); в
-живой `morning_report.py` её ставит Fable пакетом после мержа.
+красных, матчей, запросов и КБ на матч по журналу `lane='history'`, пауз из-за актуалки);
+обновление живого `morning_report.py` на хосте выполняется отдельно по регламенту хоста.
 
 ## Доставка (#1507)
 
-Новый контур живёт в своём compose-проекте **`espn-live`** (`deploy/espn/airflow.compose.yaml`):
+Контур живёт в своём compose-проекте **`espn-live`** (`deploy/espn/airflow.compose.yaml`):
 своя metadb (`espn-live-airflow-metadb-1`, том `espn_live_pgdata`, пароль — свежий, не из
 сожжённых 10.08), scheduler + webserver (UI `127.0.0.1:8089`), тома `espn_live_logs` и
 `espn_live_state` (→ `/opt/airflow/state`: заслонка `gate.json`, издания `editions.json`), сети
-`dp-storage`/`dp-backend`. Старый проект `espn-airflow` (7 DAG на паузе, 8086) не трогается до
-задачи 21 — тот же `-p` пересоздал бы его контейнеры. Общий стек и общий `compose.yaml` — не
+`dp-storage`/`dp-backend` (паспорт контура — `docs/operations/espn-bronze-passport.md`; старый
+проект `espn-airflow` выведен в `#1516`). Общий стек и общий `compose.yaml` — не
 трогаются.
 
 - **Образ** — digest `data-platform-airflow-scheduler@sha256:5286d9cf…` прямо в compose

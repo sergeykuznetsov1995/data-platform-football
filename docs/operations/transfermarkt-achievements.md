@@ -130,7 +130,7 @@ capture. Preserve the failed capture for diagnosis in the future capture lane.
 Run the focused synthetic suite from the repository worktree root.
 
 ```bash
-/root/.venvs/dpf-test/bin/pytest tests/unit/scrapers/test_transfermarkt_achievements.py -q
+dpf-pytest -q tests/unit/scrapers/test_transfermarkt_achievements.py
 ```
 
 The future capture lane owns the source URL, owner/universe membership,
