@@ -210,8 +210,9 @@ def test_ingest_stages_is_a_separate_weekly_task(ingest):
     assert "--transport-policy direct_only" in cmd
     # No report gate downstream: a failed stage scope must turn the task red.
     assert "|| [ -s" not in cmd
-    assert ingest.STAGES_RESULT_PATH in cmd
-    assert ingest.RESULT_PATH not in cmd
+    assert stages._init_kwargs["env"]["WHOSCORED_OUTPUT_PATH"] == ingest.STAGES_RESULT_PATH
+    assert stages._init_kwargs["env"]["WHOSCORED_OUTPUT_PATH"] != ingest.RESULT_PATH
+    assert '"$WHOSCORED_OUTPUT_PATH"' in cmd
     assert stages._init_kwargs["trigger_rule"] == "all_done"
     assert stages._init_kwargs["execution_timeout"] == timedelta(hours=8)
     assert "WHOSCORED_PROXY_FILE" in stages._init_kwargs["env"]
@@ -613,9 +614,13 @@ def test_history_and_current_share_activation_flag():
     for module, task in (("dag_ingest_whoscored", "ingest_matches"),
                          ("dag_backfill_whoscored", "run_backfill_chunk")):
         _reload(module)
-        command = _bash(task)._init_kwargs["bash_command"]
-        assert "--split-lanes" in command
-        assert "var.value.get('whoscored_history_enabled', 'false')" in command
+        bash_task = _bash(task)
+        command = bash_task._init_kwargs["bash_command"]
+        assert '--split-lanes "$WHOSCORED_SPLIT_LANES"' in command
+        assert "{{" not in command
+        assert "var.value.get('whoscored_history_enabled', 'false')" in (
+            bash_task._init_kwargs["env"]["WHOSCORED_SPLIT_LANES"]
+        )
     assert _bash("run_backfill_chunk")._init_kwargs["execution_timeout"] == timedelta(minutes=45)
     assert _bash("run_backfill_chunk")._init_kwargs["retries"] == 0
 
@@ -646,8 +651,11 @@ def test_history_workers_come_from_a_variable_in_one_unmapped_task(backfill):
     # One task instance keeps the host auto-deliver busy query (task_id, no
     # map_index) and the single ingest pool slot unchanged.
     chunk = _bash("run_backfill_chunk")
-    assert "--workers {{ var.value.get('whoscored_history_workers', '3') | int }}" in (
-        chunk._init_kwargs["bash_command"])
+    assert '--workers "$WHOSCORED_WORKERS"' in chunk._init_kwargs["bash_command"]
+    assert "{{" not in chunk._init_kwargs["bash_command"]
+    assert chunk._init_kwargs["env"]["WHOSCORED_WORKERS"] == (
+        "{{ var.value.get('whoscored_history_workers', '3') | int }}"
+    )
     assert chunk.is_mapped is False
 
 
@@ -722,7 +730,8 @@ def test_replay_command_is_bounded_direct_and_pool_native(backfill):
     assert "--game-id 1951316" in cmd
     assert "--game-id 1951142" in cmd
     assert "--transport-policy direct_only" in cmd
-    assert backfill.REPLAY_RESULT_PATH in cmd
+    assert replay._init_kwargs["env"]["WHOSCORED_OUTPUT_PATH"] == backfill.REPLAY_RESULT_PATH
+    assert '"$WHOSCORED_OUTPUT_PATH"' in cmd
     for banned in ("--proxy-approval", "direct_then_paid", "gateway"):
         assert banned not in cmd
     assert replay._init_kwargs["retries"] == 0
