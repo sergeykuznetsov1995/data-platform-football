@@ -29,13 +29,17 @@ Exit codes:
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
 import time
 import warnings
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from decimal import Decimal
+from numbers import Integral, Real
 from pathlib import Path
 from typing import List, Optional
 
@@ -1255,6 +1259,51 @@ _REJECTED_ROWS_TABLE = "sofascore_rejected_rows"
 _REJECTED_ROWS_NATURAL_KEY = ["table_name", "natural_key", "run_id"]
 
 
+def _sanitize_rejected_json_value(value):
+    """Recursively replace non-finite floats and pandas/numpy NA with ``None``.
+
+    ``bronze.sofascore_rejected_rows.row_json`` is parsed by Trino's strict
+    RFC-8259 ``json_extract_scalar`` in Bronze DQ. Python's default
+    ``json.dumps(..., allow_nan=True)`` emits bare ``NaN``/``Infinity`` tokens
+    from pandas rows, which causes Trino to abort parsing and return ``NULL``
+    for keys sorted alphabetically after the first missing field.
+    """
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return None if not math.isfinite(value) else value
+    if isinstance(value, Decimal):
+        return None if not value.is_finite() else value
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_rejected_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_rejected_json_value(item) for item in value]
+
+    import pandas as pd
+
+    if pd.api.types.is_scalar(value):
+        try:
+            if bool(pd.isna(value)):
+                return None
+        except (TypeError, ValueError, ArithmeticError):
+            pass
+        if isinstance(value, Real) and not isinstance(value, bool):
+            if isinstance(value, Integral):
+                return int(value)
+            numeric = float(value)
+            return None if not math.isfinite(numeric) else numeric
+        if hasattr(value, "item") and callable(value.item):
+            scalar = value.item()
+            if scalar is not value:
+                return _sanitize_rejected_json_value(scalar)
+        return value
+    if hasattr(value, "tolist") and callable(value.tolist):
+        converted = value.tolist()
+        if converted is not value:
+            return _sanitize_rejected_json_value(converted)
+    return value
+
+
 def _rejected_rows_frame(
     rejected_rows,
     *,
@@ -1276,7 +1325,10 @@ def _rejected_rows_frame(
                 "reason_code": str(rejected.code),
                 "reason": str(rejected.message)[:2000],
                 "row_json": json.dumps(
-                    dict(rejected.row), default=str, sort_keys=True
+                    _sanitize_rejected_json_value(dict(rejected.row)),
+                    default=str,
+                    sort_keys=True,
+                    allow_nan=False,
                 ),
                 "league": str(league),
                 "season": str(season),

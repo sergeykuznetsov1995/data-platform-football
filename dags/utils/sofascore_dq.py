@@ -1919,6 +1919,18 @@ def build_partition_dq_queries(
     return queries
 
 
+# Legacy ``bronze.sofascore_rejected_rows`` entries written before
+# ``allow_nan=False`` can carry bare Python ``NaN``/``Infinity`` tokens.
+# Normalising them with ANSI ``replace`` keeps ``json_extract_scalar`` working
+# in both Trino and the SQLite test model without masking missing rows.
+_REJECTED_ROW_JSON_SQL = (
+    "replace(replace(replace(replace(replace(replace("
+    "r.row_json, ': NaN,', ': null,'), ': NaN}', ': null}'), "
+    "': Infinity,', ': null,'), ': Infinity}', ': null}'), "
+    "': -Infinity,', ': null,'), ': -Infinity}', ': null}')"
+)
+
+
 def _bronze_required_endpoint_completeness_sql(parts: Mapping[str, str]) -> str:
     """Quarantine-aware twin of the generic required-endpoint completeness SQL."""
 
@@ -1930,7 +1942,8 @@ def _bronze_required_endpoint_completeness_sql(parts: Mapping[str, str]) -> str:
         f"WHERE {parts['schedule_scope']} AND s.status_type = 'finished' "
         f"AND {parts['own_schedule_rows']}), "
         "rejected_matches AS (SELECT DISTINCT r.league, r.season, "
-        "json_extract_scalar(r.row_json, '$.match_id') AS match_id FROM "
+        f"json_extract_scalar({_REJECTED_ROW_JSON_SQL}, '$.match_id') "
+        "AS match_id FROM "
         "iceberg.bronze.sofascore_rejected_rows r WHERE r.league = "
         f"{parts['league_sql']} AND r.season = {parts['season_sql']}), "
         "ranked_manifest AS (SELECT target_id, endpoint, status, "

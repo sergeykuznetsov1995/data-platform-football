@@ -863,3 +863,72 @@ def test_projected_player_batch_seconds_tracks_live_rate_limiter_fallback(monkey
     assert runner_mod._projected_player_batch_seconds(specs, fast_engine) == 130.0
     assert runner_mod._projected_player_batch_seconds(specs, fallback_engine) == 330.0
     assert runner_mod._projected_player_batch_seconds(specs, None) == 130.0
+
+
+@pytest.mark.unit
+def test_rejected_rows_frame_emits_strict_rfc8259_json_for_nan_and_na():
+    from decimal import Decimal
+
+    import numpy as np
+    import pandas as pd
+    from dags.scripts import run_sofascore_scraper as runner_mod
+
+    rejected = SimpleNamespace(
+        table="bronze.sofascore_event_participants",
+        natural_key="SS-13546|2025|14059584|533709",
+        code="invalid_enum_value",
+        message="gender must be M",
+        row={
+            "country_alpha2": float("nan"),
+            "foundation_date_timestamp": np.float64("nan"),
+            "positive_inf": float("inf"),
+            "negative_inf": np.float64("-inf"),
+            "decimal_nan": Decimal("NaN"),
+            "decimal_snan": Decimal("sNaN"),
+            "decimal_inf": Decimal("Infinity"),
+            "decimal_ok": Decimal("1.25"),
+            "missing_pd": pd.NA,
+            "missing_ts": pd.NaT,
+            "nested": {"a": float("nan"), "b": [1, np.float64("inf"), None]},
+            "array_val": np.array([1.5, np.nan]),
+            "np_int": np.int64(7),
+            "np_bool": np.bool_(True),
+            "gender": "F",
+            "match_id": "14059584",
+        },
+    )
+
+    frame = runner_mod._rejected_rows_frame(
+        [rejected],
+        league="SS-13546",
+        season="2025",
+        run_id="run-1",
+        phase="matches",
+        parser_stage="match_capture",
+    )
+
+    assert len(frame) == 1
+    raw_json = frame.iloc[0]["row_json"]
+    assert "NaN" not in raw_json
+    assert "Infinity" not in raw_json
+
+    def _reject_constant(token: str):
+        raise AssertionError(f"non-RFC-8259 JSON token emitted: {token}")
+
+    parsed = json.loads(raw_json, parse_constant=_reject_constant)
+    assert parsed["match_id"] == "14059584"
+    assert parsed["gender"] == "F"
+    assert parsed["country_alpha2"] is None
+    assert parsed["foundation_date_timestamp"] is None
+    assert parsed["positive_inf"] is None
+    assert parsed["negative_inf"] is None
+    assert parsed["decimal_nan"] is None
+    assert parsed["decimal_snan"] is None
+    assert parsed["decimal_inf"] is None
+    assert parsed["decimal_ok"] == "1.25"
+    assert parsed["missing_pd"] is None
+    assert parsed["missing_ts"] is None
+    assert parsed["nested"] == {"a": None, "b": [1, None, None]}
+    assert parsed["array_val"] == [1.5, None]
+    assert parsed["np_int"] == 7
+    assert parsed["np_bool"] is True

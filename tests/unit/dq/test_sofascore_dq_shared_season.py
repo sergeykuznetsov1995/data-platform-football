@@ -88,11 +88,46 @@ def _bronze(table: str) -> str:
     return f"iceberg_bronze_{table}"
 
 
+def _strict_trino_json_extract_scalar(raw_json, path):
+    """Emulate Trino's strict RFC-8259 ``json_extract_scalar`` in SQLite.
+
+    SQLite >= 3.45 accepts JSON5 ``NaN``/``Infinity`` tokens in ``->>`` while
+    Trino aborts on them and returns ``NULL``.
+    """
+    if raw_json is None or path is None:
+        return None
+    text = str(raw_json)
+    selector = str(path)
+    if not selector.startswith("$."):
+        return None
+
+    def _reject_non_rfc8259(_token: str):
+        raise ValueError("non-RFC-8259 JSON constant")
+
+    try:
+        parsed = json.loads(text, parse_constant=_reject_non_rfc8259)
+    except (TypeError, ValueError):
+        return None
+    current = parsed
+    for segment in selector[2:].split("."):
+        if not isinstance(current, dict) or segment not in current:
+            return None
+        current = current[segment]
+    if current is None or isinstance(current, (dict, list)):
+        return None
+    if isinstance(current, bool):
+        return "true" if current else "false"
+    return str(current)
+
+
 class Partition:
     """An in-memory model of the Bronze, ops, Silver and Gold tables the gates read."""
 
     def __init__(self):
         self.sqlite = sqlite3.connect(":memory:")
+        self.sqlite.create_function(
+            "trino_json_extract_scalar", 2, _strict_trino_json_extract_scalar
+        )
         self.columns: dict[str, set[str]] = {}
         self.populated: set[str] = set()
 
@@ -147,6 +182,13 @@ class Partition:
             table.set("catalog", None)
             table.set("db", None)
             table.set("this", exp.to_identifier(name))
+        for node in list(tree.find_all(exp.JSONExtractScalar)):
+            node.replace(
+                exp.Anonymous(
+                    this="trino_json_extract_scalar",
+                    expressions=[node.this.copy(), node.expression.copy()],
+                )
+            )
         return tree.sql(dialect="sqlite")
 
     def observe(self, query):
@@ -505,6 +547,45 @@ def test_a_held_match_of_the_own_season_stays_captured_through_the_journal():
         {"league": LEAGUE, "season": SEASON, "row_json": json.dumps({"match_id": str(moved)})}
     ])
 
+    assert _run_scope(model, FIRST, (SECOND,), 51)["status"] == "success"
+
+
+def test_held_match_with_legacy_nan_in_row_json_stays_captured():
+    """Legacy rejected_rows serialized bare NaN/Infinity before match_id;
+    the completeness gate must still extract match_id and fail closed when it
+    does not match."""
+    model = _shared_partition()
+    moved = _matches(FIRST, 1)[0]
+    model.sqlite.execute(
+        "DELETE FROM iceberg_ops_sofascore_capture_manifest WHERE target_id = ?",
+        (str(moved),),
+    )
+    model.add(
+        "iceberg_ops_sofascore_capture_manifest",
+        _manifest_rows(FIRST, [moved], status="schema_error"),
+    )
+    # Wrong match_id with legacy NaN must still fail closed.
+    model.add(_bronze("sofascore_rejected_rows"), [{
+        "league": LEAGUE,
+        "season": SEASON,
+        "row_json": (
+            '{"country_alpha2": NaN, "foundation_date_timestamp": Infinity, '
+            '"gender": "F", "match_id": "99999999", "z_tail": -Infinity}'
+        ),
+    }])
+    assert _observed(_run_scope(model, FIRST, (SECOND,), 51)) == {
+        "required_endpoint_completeness": len(ENDPOINTS),
+    }
+
+    # Matching match_id with legacy NaN before and after match_id passes.
+    model.add(_bronze("sofascore_rejected_rows"), [{
+        "league": LEAGUE,
+        "season": SEASON,
+        "row_json": (
+            '{"country_alpha2": NaN, "foundation_date_timestamp": Infinity, '
+            f'"gender": "F", "match_id": "{moved}", "z_tail": -Infinity}}'
+        ),
+    }])
     assert _run_scope(model, FIRST, (SECOND,), 51)["status"] == "success"
 
 
