@@ -73,7 +73,8 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import trino as trino_lib
 
@@ -864,6 +865,7 @@ def _get_trino_connection(
     host = os.environ.get('TRINO_HOST', 'trino')
     user = os.environ.get('TRINO_USER', 'airflow')
     password = os.environ.get('TRINO_PASSWORD')
+    session_properties = {'enable_dynamic_filtering': 'false'}
 
     if password:
         port = int(os.environ.get('TRINO_PORT', 8443))
@@ -875,6 +877,8 @@ def _get_trino_connection(
             http_scheme='https',
             auth=trino_lib.auth.BasicAuthentication(user, password),
             verify=False,  # nosec B501 — self-signed Trino cert; см. configs/trino/config.properties
+            request_timeout=300.0,
+            session_properties=session_properties,
         )
 
     port = int(os.environ.get('TRINO_PORT', 8080))
@@ -884,28 +888,35 @@ def _get_trino_connection(
         port=port,
         user=user,
         catalog=catalog,
+        request_timeout=300.0,
+        session_properties=session_properties,
     )
 
 
 def _execute(conn, sql: str, fetch: bool = False):
-    """Execute a single SQL statement and consume results.
+    """Execute a single SQL statement and consume results fail-closed.
 
     Critical: *every* DDL/DML must call ``fetchall()``, otherwise Trino
     treats the missing fetch as a client-side cancellation and the next
-    query returns USER_CANCELED. See CLAUDE.md / data-platform memory.
+    query returns USER_CANCELED. Do NOT swallow ``fetchall()`` exceptions:
+    Trino streams DDL/DML execution failures during result consumption, so
+    swallowing them silently drops chunks or leaves partial tables (#265).
     """
     cur = conn.cursor()
+    body_failed = False
     try:
         cur.execute(sql)
-        if fetch:
-            return cur.fetchall()
-        try:
-            cur.fetchall()
-        except Exception:
-            pass
-        return None
+        rows = cur.fetchall()
+        return rows if fetch else None
+    except BaseException:
+        body_failed = True
+        raise
     finally:
-        cur.close()
+        try:
+            cur.close()
+        except Exception:
+            if not body_failed:
+                raise
 
 
 # ---------------------------------------------------------------------------
@@ -1675,6 +1686,49 @@ def _create_review_table(conn, review_table: str) -> None:
     _execute(conn, f"SELECT COUNT(*) FROM {review_table}", fetch=True)
 
 
+_TARGET_COLUMNS = (
+    'canonical_id, source, source_id, display_name, league, season, '
+    'confidence, match_score, raw_team_name, canonical_team, '
+    '_silver_created_at'
+)
+
+_REVIEW_COLUMNS = (
+    'source, source_id, display_name, raw_team_name, canonical_team, '
+    'league, season, candidates, candidate_names, rule, score, detected_at'
+)
+
+_TABLE_IDENT_PART_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+
+def _validate_table_reference(table: str) -> str:
+    """Validate a 1-to-3-part SQL table reference before building stage DDL."""
+    if not isinstance(table, str) or not table:
+        raise ValueError(f"table name must be a non-empty string, got {table!r}")
+    parts = table.split('.')
+    if not (1 <= len(parts) <= 3):
+        raise ValueError(
+            f"table name must have 1 to 3 dot-separated identifiers, got {table!r}"
+        )
+    for part in parts:
+        if not part or len(part) > 100 or not _TABLE_IDENT_PART_RE.fullmatch(part):
+            raise ValueError(f"unsafe SQL table identifier segment in {table!r}")
+    return table
+
+
+def _is_positional_schema_drift(exc: Exception) -> bool:
+    """True only for Trino's positional CREATE OR REPLACE schema mismatch (#741)."""
+    msg = str(exc)
+    return "ICEBERG_COMMIT_ERROR" in msg and "respective positions" in msg
+
+
+def _query_count(conn, sql: str) -> int:
+    """Run a scalar COUNT(*) query and fail closed if no row is returned."""
+    res = _execute(conn, sql, fetch=True)
+    if not res or not res[0] or res[0][0] is None:
+        raise ResolverError(f"Count query returned no scalar result: {sql!r}")
+    return int(res[0][0])
+
+
 def _insert_rows(
     conn,
     target_table: str,
@@ -1686,17 +1740,12 @@ def _insert_rows(
     Returns rows actually inserted.
     """
     written = 0
-    cols = (
-        'canonical_id, source, source_id, display_name, league, season, '
-        'confidence, match_score, raw_team_name, canonical_team, '
-        '_silver_created_at'
-    )
     for i in range(0, len(rows), chunk_size):
         chunk = rows[i : i + chunk_size]
         values_sql = ',\n'.join(_value_tuple(r) for r in chunk)
         _execute(
             conn,
-            f"INSERT INTO {target_table} ({cols}) VALUES {values_sql}",
+            f"INSERT INTO {target_table} ({_TARGET_COLUMNS}) VALUES {values_sql}",
         )
         written += len(chunk)
         logger.info(
@@ -1763,16 +1812,12 @@ def _insert_review_rows(
     if not rows:
         return 0
     written = 0
-    cols = (
-        'source, source_id, display_name, raw_team_name, canonical_team, '
-        'league, season, candidates, candidate_names, rule, score, detected_at'
-    )
     for i in range(0, len(rows), chunk_size):
         chunk = rows[i : i + chunk_size]
         values_sql = ',\n'.join(_value_tuple_review(r) for r in chunk)
         _execute(
             conn,
-            f"INSERT INTO {review_table} ({cols}) VALUES {values_sql}",
+            f"INSERT INTO {review_table} ({_REVIEW_COLUMNS}) VALUES {values_sql}",
         )
         written += len(chunk)
         logger.info(
@@ -1781,6 +1826,110 @@ def _insert_review_rows(
             len(rows),
         )
     return written
+
+
+def _materialize_table_via_stage(
+    conn,
+    *,
+    table: str,
+    rows: List[Dict[str, Any]],
+    chunk_size: int,
+    write_mode: str,
+    league: str,
+    columns_sql: str,
+    create_fn: Callable[[Any, str], None],
+    insert_fn: Callable[[Any, str, List[Dict[str, Any]], int], int],
+) -> int:
+    """Stage batched rows into an isolated Iceberg table, verify count, then promote.
+
+    Guarantees that a mid-chunk ``INSERT`` failure or row-count discrepancy
+    leaves the live ``table`` completely untouched instead of dropping or
+    partially deleting it upfront.
+    """
+    _validate_table_reference(table)
+    if write_mode == 'replace_league':
+        foreign = [r.get('league') for r in rows if r.get('league') != league]
+        if foreign:
+            raise ResolverError(
+                f"Refusing replace_league write into {table} for league={league!r}: "
+                f"found {len(foreign)} row(s) belonging to other league(s) "
+                f"(sample={foreign[0]!r})"
+            )
+
+    stage_table = f"{table}__stage_{uuid.uuid4().hex[:12]}"
+    expected = len(rows)
+    try:
+        create_fn(conn, stage_table)
+        written = insert_fn(conn, stage_table, rows, chunk_size) if rows else 0
+        stage_count = _query_count(conn, f"SELECT COUNT(*) FROM {stage_table}")
+        if stage_count != expected:
+            raise ResolverError(
+                f"Staging row-count mismatch on {stage_table}: "
+                f"expected {expected}, found {stage_count}"
+            )
+
+        if write_mode == 'rebuild':
+            ctas_sql = (
+                f"CREATE OR REPLACE TABLE {table}\n"
+                f"WITH (\n"
+                f"    format = 'PARQUET',\n"
+                f"    partitioning = ARRAY['league', 'season']\n"
+                f")\n"
+                f"AS\n"
+                f"SELECT {columns_sql}\n"
+                f"FROM {stage_table}"
+            )
+            try:
+                _execute(conn, ctas_sql)
+            except Exception as exc:
+                if not _is_positional_schema_drift(exc):
+                    raise
+                logger.warning(
+                    "Schema drift on %s (positional ICEBERG_COMMIT_ERROR) — "
+                    "auto-healing via DROP TABLE + CTAS from verified stage %s: %s",
+                    table,
+                    stage_table,
+                    exc,
+                )
+                _execute(conn, f"DROP TABLE IF EXISTS {table}")
+                _execute(conn, ctas_sql)
+            live_count = _query_count(conn, f"SELECT COUNT(*) FROM {table}")
+            if live_count != expected:
+                raise ResolverError(
+                    f"Post-swap row-count mismatch on {table}: "
+                    f"expected {expected}, found {live_count}"
+                )
+        else:
+            escaped_league = _sql_escape(league)
+            _execute(
+                conn,
+                f"DELETE FROM {table} WHERE league = '{escaped_league}'",
+            )
+            if rows:
+                _execute(
+                    conn,
+                    f"INSERT INTO {table} ({columns_sql}) "
+                    f"SELECT {columns_sql} FROM {stage_table}",
+                )
+            live_count = _query_count(
+                conn,
+                f"SELECT COUNT(*) FROM {table} WHERE league = '{escaped_league}'",
+            )
+            if live_count != expected:
+                raise ResolverError(
+                    f"Post-replace row-count mismatch on {table} "
+                    f"(league={league!r}): expected {expected}, found {live_count}"
+                )
+        return written
+    finally:
+        try:
+            _execute(conn, f"DROP TABLE IF EXISTS {stage_table}")
+        except Exception as cleanup_exc:
+            logger.warning(
+                "Failed to drop staging table %s during cleanup: %s",
+                stage_table,
+                cleanup_exc,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2647,44 +2796,45 @@ def run_resolver(
         rows_inserted = 0
         review_inserted = 0
         if drop_before_insert:
-            if write_mode == 'replace_league':
-                # Multi-league loop: erase only THIS league's partition so
-                # previously-materialised leagues survive the INSERT below.
-                logger.info(
-                    "Replacing league partition %r in %s ...",
-                    league, target_table,
-                )
-                _execute(
-                    conn,
-                    f"DELETE FROM {target_table} "
-                    f"WHERE league = '{_sql_escape(league)}'",
-                )
-            else:
-                logger.info("Rewriting Iceberg target %s ...", target_table)
-                _create_target_table(conn, target_table)
-            rows_inserted = _insert_rows(conn, target_table, rows, chunk_size)
-            logger.info("  inserted %d rows into %s", rows_inserted, target_table)
+            logger.info(
+                "Materialising Iceberg target %s via staging (mode=%s, league=%r) ...",
+                target_table,
+                write_mode,
+                league,
+            )
+            rows_inserted = _materialize_table_via_stage(
+                conn,
+                table=target_table,
+                rows=rows,
+                chunk_size=chunk_size,
+                write_mode=write_mode,
+                league=league,
+                columns_sql=_TARGET_COLUMNS,
+                create_fn=_create_target_table,
+                insert_fn=_insert_rows,
+            )
+            logger.info("  promoted %d rows into %s", rows_inserted, target_table)
 
             if materialize_review:
-                if write_mode == 'replace_league':
-                    logger.info(
-                        "Replacing league partition %r in %s ...",
-                        league, review_table,
-                    )
-                    _execute(
-                        conn,
-                        f"DELETE FROM {review_table} "
-                        f"WHERE league = '{_sql_escape(league)}'",
-                    )
-                else:
-                    logger.info("Rewriting Iceberg review %s ...", review_table)
-                    _create_review_table(conn, review_table)
-                if review_rows:
-                    review_inserted = _insert_review_rows(
-                        conn, review_table, review_rows, chunk_size
-                    )
                 logger.info(
-                    "  inserted %d review rows into %s",
+                    "Materialising Iceberg review %s via staging (mode=%s, league=%r) ...",
+                    review_table,
+                    write_mode,
+                    league,
+                )
+                review_inserted = _materialize_table_via_stage(
+                    conn,
+                    table=review_table,
+                    rows=review_rows,
+                    chunk_size=chunk_size,
+                    write_mode=write_mode,
+                    league=league,
+                    columns_sql=_REVIEW_COLUMNS,
+                    create_fn=_create_review_table,
+                    insert_fn=_insert_review_rows,
+                )
+                logger.info(
+                    "  promoted %d review rows into %s",
                     review_inserted,
                     review_table,
                 )
@@ -2697,8 +2847,8 @@ def run_resolver(
     finally:
         try:
             conn.close()
-        except Exception:
-            pass
+        except Exception as close_exc:
+            logger.warning("Failed to close Trino connection: %s", close_exc)
 
     # Build summary
     per_source: Dict[str, Dict[str, Any]] = {}

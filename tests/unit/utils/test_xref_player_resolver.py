@@ -1306,3 +1306,291 @@ class TestSilverLineageColumn:
                          [_xrow('fb_p', 'understat', '5')], chunk_size=500)
         insert = next(s for s in conn.sql if s.startswith('INSERT INTO'))
         assert '_silver_created_at' in insert.split('VALUES')[0]
+
+
+class TestFailClosedTrinoAndStagedMaterialization:
+    def test_get_trino_connection_sets_timeout_and_disables_dynamic_filtering(
+        self, monkeypatch
+    ):
+        calls = []
+
+        def fake_connect(**kwargs):
+            calls.append(kwargs)
+            return object()
+
+        monkeypatch.setattr(xpr.trino_lib.dbapi, "connect", fake_connect)
+        monkeypatch.delenv("TRINO_PASSWORD", raising=False)
+        monkeypatch.setenv("TRINO_HOST", "trino.local")
+        monkeypatch.setenv("TRINO_PORT", "8080")
+        monkeypatch.setenv("TRINO_USER", "airflow")
+        xpr._get_trino_connection()
+
+        monkeypatch.setenv("TRINO_PASSWORD", "secret")
+        monkeypatch.setenv("TRINO_PORT", "8443")
+        xpr._get_trino_connection()
+
+        assert len(calls) == 2
+        http_call, https_call = calls
+        assert http_call["request_timeout"] == 300.0
+        assert http_call["session_properties"] == {
+            "enable_dynamic_filtering": "false"
+        }
+        assert https_call["http_scheme"] == "https"
+        assert https_call["verify"] is False
+        assert https_call["request_timeout"] == 300.0
+        assert https_call["session_properties"] == {
+            "enable_dynamic_filtering": "false"
+        }
+
+    def test_execute_propagates_fetchall_error_and_guards_cursor_close(self):
+        class FailingFetchCursor:
+            closed = False
+
+            def execute(self, _sql):
+                pass
+
+            def fetchall(self):
+                raise RuntimeError("ICEBERG_COMMIT_ERROR: batch write failed")
+
+            def close(self):
+                self.closed = True
+                raise RuntimeError("secondary close failure")
+
+        cur = FailingFetchCursor()
+
+        class Conn:
+            def cursor(self):
+                return cur
+
+        with pytest.raises(RuntimeError, match="ICEBERG_COMMIT_ERROR"):
+            xpr._execute(Conn(), "INSERT INTO t VALUES (1)", fetch=False)
+        assert cur.closed is True
+
+    def test_execute_surfaces_close_error_when_body_succeeded(self):
+        class FailingCloseCursor:
+            def execute(self, _sql):
+                pass
+
+            def fetchall(self):
+                return [[1]]
+
+            def close(self):
+                raise RuntimeError("cursor close failed")
+
+        class Conn:
+            def cursor(self):
+                return FailingCloseCursor()
+
+        with pytest.raises(RuntimeError, match="cursor close failed"):
+            xpr._execute(Conn(), "SELECT 1", fetch=True)
+
+    def test_mid_chunk_failure_never_touches_live_table_and_drops_stage(
+        self, monkeypatch
+    ):
+        executed = []
+        insert_calls = 0
+
+        def fake_execute(_conn, sql, fetch=False):
+            nonlocal insert_calls
+            executed.append(sql.strip())
+            if sql.lstrip().startswith("INSERT INTO"):
+                insert_calls += 1
+                if insert_calls == 2:
+                    raise RuntimeError("Trino worker lost on chunk 2")
+                return None
+            if fetch and "SELECT COUNT(*)" in sql:
+                return [[0]]
+            return None
+
+        monkeypatch.setattr(xpr, "_execute", fake_execute)
+        rows = [
+            _xrow("fb_1", "fbref", "1"),
+            _xrow("fb_2", "understat", "2"),
+            _xrow("fb_3", "whoscored", "3"),
+        ]
+
+        with pytest.raises(RuntimeError, match="chunk 2"):
+            xpr._materialize_table_via_stage(
+                object(),
+                table="iceberg.silver.xref_player",
+                rows=rows,
+                chunk_size=1,
+                write_mode="rebuild",
+                league="ENG-Premier League",
+                columns_sql=xpr._TARGET_COLUMNS,
+                create_fn=xpr._create_target_table,
+                insert_fn=xpr._insert_rows,
+            )
+
+        # Live table was never dropped, replaced, or deleted from.
+        assert not any(
+            "CREATE OR REPLACE TABLE iceberg.silver.xref_player\n" in s
+            or s == "DROP TABLE IF EXISTS iceberg.silver.xref_player"
+            or s.startswith("DELETE FROM iceberg.silver.xref_player ")
+            for s in executed
+        )
+        # Stage table was cleaned up in finally.
+        assert executed[-1].startswith(
+            "DROP TABLE IF EXISTS iceberg.silver.xref_player__stage_"
+        )
+
+    def test_rebuild_promotes_stage_verifies_counts_and_heals_positional_drift(
+        self, monkeypatch
+    ):
+        executed = []
+        ctas_attempts = 0
+        rows = [
+            _xrow("fb_1", "fbref", "1"),
+            _xrow("fb_2", "understat", "2"),
+        ]
+
+        def fake_execute(_conn, sql, fetch=False):
+            nonlocal ctas_attempts
+            s = sql.strip()
+            executed.append(s)
+            if s.startswith("CREATE OR REPLACE TABLE iceberg.silver.xref_player"):
+                ctas_attempts += 1
+                if ctas_attempts == 1:
+                    raise RuntimeError(
+                        "ICEBERG_COMMIT_ERROR: incompatible with the existing "
+                        "columns in their respective positions"
+                    )
+                return None
+            if fetch and "SELECT COUNT(*)" in s:
+                # Initial stage CREATE refresh count returns 0; post-insert and
+                # post-swap counts return len(rows).
+                if sum(1 for q in executed if q.startswith("INSERT INTO")) == 0:
+                    return [[0]]
+                return [[len(rows)]]
+            return None
+
+        monkeypatch.setattr(xpr, "_execute", fake_execute)
+        written = xpr._materialize_table_via_stage(
+            object(),
+            table="iceberg.silver.xref_player",
+            rows=rows,
+            chunk_size=1,
+            write_mode="rebuild",
+            league="ENG-Premier League",
+            columns_sql=xpr._TARGET_COLUMNS,
+            create_fn=xpr._create_target_table,
+            insert_fn=xpr._insert_rows,
+        )
+
+        assert written == 2
+        assert ctas_attempts == 2
+        assert "DROP TABLE IF EXISTS iceberg.silver.xref_player" in executed
+        assert executed[-1].startswith(
+            "DROP TABLE IF EXISTS iceberg.silver.xref_player__stage_"
+        )
+
+    def test_replace_league_stages_before_delete_and_verifies_partition_count(
+        self, monkeypatch
+    ):
+        executed = []
+        rows = [
+            _xrow("fb_1", "fbref", "1", league="ESP-La Liga"),
+            _xrow("fb_2", "understat", "2", league="ESP-La Liga"),
+        ]
+
+        def fake_execute(_conn, sql, fetch=False):
+            s = sql.strip()
+            executed.append(s)
+            if fetch and "SELECT COUNT(*)" in s:
+                if sum(1 for q in executed if q.startswith("INSERT INTO")) == 0:
+                    return [[0]]
+                return [[len(rows)]]
+            return None
+
+        monkeypatch.setattr(xpr, "_execute", fake_execute)
+        written = xpr._materialize_table_via_stage(
+            object(),
+            table="iceberg.silver.xref_player",
+            rows=rows,
+            chunk_size=50,
+            write_mode="replace_league",
+            league="ESP-La Liga",
+            columns_sql=xpr._TARGET_COLUMNS,
+            create_fn=xpr._create_target_table,
+            insert_fn=xpr._insert_rows,
+        )
+
+        assert written == 2
+        stage_insert_idx = next(
+            idx
+            for idx, q in enumerate(executed)
+            if q.startswith("INSERT INTO iceberg.silver.xref_player__stage_")
+        )
+        delete_idx = next(
+            idx
+            for idx, q in enumerate(executed)
+            if q == "DELETE FROM iceberg.silver.xref_player WHERE league = 'ESP-La Liga'"
+        )
+        promote_idx = next(
+            idx
+            for idx, q in enumerate(executed)
+            if q.startswith("INSERT INTO iceberg.silver.xref_player (")
+        )
+        assert stage_insert_idx < delete_idx < promote_idx
+        assert executed[-1].startswith(
+            "DROP TABLE IF EXISTS iceberg.silver.xref_player__stage_"
+        )
+
+    def test_stage_count_mismatch_aborts_before_promoting_to_live_table(
+        self, monkeypatch
+    ):
+        executed = []
+        rows = [_xrow("fb_1", "fbref", "1")]
+
+        def fake_execute(_conn, sql, fetch=False):
+            s = sql.strip()
+            executed.append(s)
+            if fetch and "SELECT COUNT(*)" in s:
+                return [[0]]  # Simulate lost row in stage
+            return None
+
+        monkeypatch.setattr(xpr, "_execute", fake_execute)
+        with pytest.raises(xpr.ResolverError, match="Staging row-count mismatch"):
+            xpr._materialize_table_via_stage(
+                object(),
+                table="iceberg.silver.xref_player",
+                rows=rows,
+                chunk_size=50,
+                write_mode="rebuild",
+                league="ENG-Premier League",
+                columns_sql=xpr._TARGET_COLUMNS,
+                create_fn=xpr._create_target_table,
+                insert_fn=xpr._insert_rows,
+            )
+
+        assert not any(
+            q.startswith("CREATE OR REPLACE TABLE iceberg.silver.xref_player")
+            for q in executed
+        )
+
+    def test_rejects_unsafe_table_identifier_and_cross_league_rows(self):
+        with pytest.raises(ValueError, match="unsafe SQL table identifier"):
+            xpr._materialize_table_via_stage(
+                object(),
+                table="iceberg.silver.xref_player; DROP TABLE x",
+                rows=[],
+                chunk_size=50,
+                write_mode="rebuild",
+                league="ENG-Premier League",
+                columns_sql=xpr._TARGET_COLUMNS,
+                create_fn=xpr._create_target_table,
+                insert_fn=xpr._insert_rows,
+            )
+
+        with pytest.raises(xpr.ResolverError, match="other league"):
+            xpr._materialize_table_via_stage(
+                object(),
+                table="iceberg.silver.xref_player",
+                rows=[_xrow("fb_1", "fbref", "1", league="ITA-Serie A")],
+                chunk_size=50,
+                write_mode="replace_league",
+                league="ESP-La Liga",
+                columns_sql=xpr._TARGET_COLUMNS,
+                create_fn=xpr._create_target_table,
+                insert_fn=xpr._insert_rows,
+            )
