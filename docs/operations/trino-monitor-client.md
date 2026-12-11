@@ -69,5 +69,5 @@ trino. Пароли не читаются на хосте и не выводят
 Изолированные проверки (без Docker и production):
 
 ```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 /root/.venvs/dpf-test/bin/python -B -m pytest tests/unit/scripts/test_trino_monitor_ro.py -q
+dpf-pytest -q tests/unit/scripts/test_trino_monitor_ro.py
 ```

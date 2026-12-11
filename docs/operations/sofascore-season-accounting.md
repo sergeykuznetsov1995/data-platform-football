@@ -180,9 +180,7 @@ campaign/snapshot/group/release и PASS каждого из семи дней. �
 ## Проверки
 
 ```bash
-env -u PYTEST_ADDOPTS -u PYTEST_PLUGINS \
-  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 \
-  /root/.venvs/dpf-test/bin/python -m pytest -q -p no:cacheprovider \
+dpf-pytest -q \
   tests/unit/scrapers/test_sofascore_season_accounting.py \
   tests/unit/scripts/test_sofascore_season_accounting.py
 ```

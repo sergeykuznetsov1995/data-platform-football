@@ -15,10 +15,10 @@ Current work focuses on Bronze; Silver/Gold work needs an explicit task.
 
 FBref, SofaScore, WhoScored, Transfermarkt, FotMob, Understat, ClubElo, ESPN, Capology,
 SoFIFA and Football-Data (MatchHistory). Each source has its own scraper package under
-`scrapers/<source>/`. Launch paths differ: current ESPN uses
-[`deploy/espn/dags/dag_espn_current.py`](deploy/espn/dags/dag_espn_current.py), not the
-legacy `dags/dag_ingest_espn.py`. Use the [source map](docs/operations/README.md)
-to find each entrypoint, contract and runbook.
+`scrapers/<source>/`. Active sources run either in dedicated isolated Airflow contours
+(such as ESPN `espn-live` in [`deploy/espn/dags/`](deploy/espn/dags/)) or in the shared
+scheduler. Use the [source map](docs/operations/README.md) to find each entrypoint,
+contract and runbook.
 
 ## Architecture: Bronze → Silver → Gold
 
@@ -90,7 +90,7 @@ scrapers/            One package per source plus the shared base scraper
 configs/             Service configs and medallion mappings (team aliases, competitions)
 docker/              Custom images (Airflow, Superset, JupyterHub, ...)
 scripts/             Operational scripts and the Silver charter audit
-transform/           dbt pilot project
+transform/           Historical dbt pilot project (inactive; Trino SQL runner is canonical)
 tests/               Unit and integration tests
 compose.yaml         The full service stack
 ```

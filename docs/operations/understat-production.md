@@ -238,7 +238,7 @@ per commit, and supports `--check`, `--rollback` and the
 ## Operator checks
 
 ```bash
-/root/.venvs/dpf-test/bin/pytest -q tests/unit -k understat
+dpf-pytest -q tests/unit -k understat
 ```
 
 The suite covers the native client, parsers, manifest, increment, closed

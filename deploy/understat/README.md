@@ -48,16 +48,13 @@
 раньше. Состав общих модулей (лишний/удалённый файл) не ослабляется. Общие файлы автомат не пишет.
 Тот же приём — у ClubElo (#1465).
 
-Сейчас три записи, все — версии принятой базы `8b61969`:
+Актуальный список пинов `ALLOWED_LAG` хранится непосредственно в [`deploy/understat/auto_deliver.sh`](auto_deliver.sh)
+(`dags/utils/{alerts,config,medallion_config}.py`, `scrapers/utils/proxy_manager.py`,
+`scrapers/base/trino_manager.py`); актуальное состояние доставки и общего стека сверять по
+`/root/handoffs/understat-latest.md`.
 
-| Файл | Blob | Чем master новее | Что берёт Understat |
-|---|---|---|---|
-| `dags/utils/alerts.py` | `30c4988a` | #1477 — экранирование HTML в `telegram_dq_summary`; доставка отложена до #1489 | `telegram_on_failure` (через `utils.default_args`) |
-| `dags/utils/config.py` | `221a1271` | #1590 — убран ключ `dag_transform_fotmob_silver` из `SCHEDULES` | `DAG_TAGS["understat"]`, ключи `*understat*` из `SCHEDULES`, `UNDERSTAT_LEAGUES` |
-| `dags/utils/medallion_config.py` | `697fe43d` | #1590 — `COALESCE` из одного источника | ничего |
-
-Тест `tests/unit/deploy/test_understat_shared_lag.py` сверяет то, что Understat берёт, в master с
-разрешёнными версиями и падает, если master в этом разойдётся.
+Тест `tests/unit/deploy/test_understat_shared_lag.py` сверяет то, что Understat берёт в `master`, с
+разрешёнными версиями из `ALLOWED_LAG` и падает, если `master` в этом разойдётся.
 
 **Когда удалить запись:** как только файл в бою станет равен master — убрать его пару из
 `ALLOWED_LAG` (все доехали — `ALLOWED_LAG=""` и удалить тест) одним PR. Упал тест — пересмотреть
