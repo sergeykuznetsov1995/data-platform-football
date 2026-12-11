@@ -791,7 +791,8 @@ def test_offline_native_connection_submits_once(tmp_path, monkeypatch):
     cli._write_options(args)['connection_factory']()
     writer_mock.assert_called_once_with(trino_host='offline.invalid', trino_port=8080, trino_user='replay')
     expected = dict(host='offline.invalid', port=8080, user='replay', catalog='iceberg', schema='bronze',
-                    http_scheme='http', auth=None, max_attempts=1)
+                    http_scheme='http', auth=None, request_timeout=300.0,
+                    session_properties={'enable_dynamic_filtering': 'false'}, max_attempts=1)
     if 'legacy_prepared_statements' in signature(trino.dbapi.Connection).parameters:
         expected['legacy_prepared_statements'] = False
     connect.assert_called_once_with(**expected)
