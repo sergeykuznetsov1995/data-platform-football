@@ -436,3 +436,64 @@ class TestGitDiffRatchet:
             ("deploy/espn/dags/dag_espn.py", guardrails.RULE_UNSAFE_BASH_TEMPLATE),
             ("scripts/helper.py", guardrails.RULE_UNBOUNDED_GZIP),
         }
+
+    def test_wave4_diamond_chains_cycles_augassign_and_flock_var(self, tmp_path: Path) -> None:
+        # 1. 30-step diamond chain (2^30 paths without graph visited_nodes) + mutual cycle + += AugAssign.
+        diamond_lines = [
+            "from airflow.operators.bash import BashOperator",
+            "s0 = 'echo ok'",
+        ]
+        for idx in range(1, 31):
+            diamond_lines.append(f"s{idx} = s{idx - 1} + s{idx - 1}")
+        diamond_lines.extend(
+            [
+                "t_safe = BashOperator(task_id='safe_diamond', bash_command=s30)",
+                "a = b",
+                "b = a + '{{ ds }}'",
+                "t_cycle = BashOperator(task_id='cycle_jinja', bash_command=a)",
+                "cmd = 'python run.py'",
+                "cmd += ' --season {{ params.season }}'",
+                "t_aug = BashOperator(task_id='aug_jinja', bash_command=cmd)",
+            ]
+        )
+        dag_edge = _write(tmp_path / "dags" / "dag_diamond.py", "\n".join(diamond_lines) + "\n")
+        edge_findings = guardrails.analyze_source(dag_edge, dag_edge.read_text(encoding="utf-8"))
+        assert [(f.rule, f.line) for f in edge_findings] == [
+            (guardrails.RULE_UNSAFE_BASH_TEMPLATE, 36),
+            (guardrails.RULE_UNSAFE_BASH_TEMPLATE, 39),
+        ]
+
+        # 2. flock lock variable exempted while non-atomic state write in the same flock function is still caught.
+        mixed_flock = _write(
+            tmp_path / "deploy" / "demo" / "state_flock_mixed.py",
+            (
+                "import fcntl\n"
+                "from pathlib import Path\n"
+                "def update_with_lock(lock_dir: Path) -> None:\n"
+                "    lock_path = lock_dir / 'lock'\n"
+                "    with lock_path.open('w') as lock_fh:\n"
+                "        fcntl.flock(lock_fh, fcntl.LOCK_EX)\n"
+                "        with open(lock_dir / 'state.json', 'w', encoding='utf-8') as st:\n"
+                "            st.write('{}')\n"
+            ),
+        )
+        flock_findings = guardrails.analyze_source(mixed_flock, mixed_flock.read_text(encoding="utf-8"))
+        assert [(f.rule, f.line) for f in flock_findings] == [
+            (guardrails.RULE_NON_ATOMIC_STATE_WRITE, 7),
+        ]
+
+        # 3. Non-raising if branch with raising else branch must NOT qualify as a raw_store path guard.
+        bad_raw_else = _write(
+            tmp_path / "scrapers" / "demo" / "raw_store.py",
+            (
+                "from pathlib import Path\n"
+                "def unsafe_guard(root: Path, rel: str, ok: bool) -> Path:\n"
+                "    if rel.startswith('/') or '..' in rel.split('/'):\n"
+                "        pass\n"
+                "    elif not ok:\n"
+                "        raise ValueError('other')\n"
+                "    return root / rel\n"
+            ),
+        )
+        raw_findings = guardrails.analyze_source(bad_raw_else, bad_raw_else.read_text(encoding="utf-8"))
+        assert [f.rule for f in raw_findings] == [guardrails.RULE_RAW_PATH_TRAVERSAL]

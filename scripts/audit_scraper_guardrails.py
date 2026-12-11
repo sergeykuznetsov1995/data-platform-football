@@ -269,52 +269,52 @@ def _collect_var_map(stmts: Sequence[ast.AST]) -> dict[str, list[ast.AST]]:
                     mapping.setdefault(tgt.id, []).append(node.value)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             mapping.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            mapping.setdefault(node.target.id, []).append(node.value)
     return mapping
 
 
 def _extract_string_literals(
     expr: ast.AST,
     var_map: dict[str, list[ast.AST]] | None = None,
-    _seen: frozenset[str] = frozenset(),
-    _memo: dict[int, list[str]] | None = None,
 ) -> list[str]:
-    memo = _memo if _memo is not None else {}
-    node_id = id(expr)
-    if node_id in memo:
-        return memo[node_id]
-
     literals: list[str] = []
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        literals.append(expr.value)
-    elif isinstance(expr, ast.JoinedStr):
-        for part in expr.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                literals.append(part.value)
-            elif isinstance(part, ast.FormattedValue):
-                literals.extend(_extract_string_literals(part.value, var_map, _seen, memo))
-    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
-        literals.extend(_extract_string_literals(expr.left, var_map, _seen, memo))
-        literals.extend(_extract_string_literals(expr.right, var_map, _seen, memo))
-    elif isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
-        for elt in expr.elts:
-            literals.extend(_extract_string_literals(elt, var_map, _seen, memo))
-    elif isinstance(expr, ast.Dict):
-        for val in expr.values:
-            if val is not None:
-                literals.extend(_extract_string_literals(val, var_map, _seen, memo))
-    elif isinstance(expr, ast.Call):
-        if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"format", "join"}:
-            literals.extend(_extract_string_literals(expr.func.value, var_map, _seen, memo))
-            for arg in expr.args:
-                literals.extend(_extract_string_literals(arg, var_map, _seen, memo))
-            for kw in expr.keywords:
-                literals.extend(_extract_string_literals(kw.value, var_map, _seen, memo))
-    elif isinstance(expr, ast.Name) and var_map is not None and expr.id in var_map and expr.id not in _seen:
-        next_seen = _seen | {expr.id}
-        for assigned in var_map[expr.id]:
-            literals.extend(_extract_string_literals(assigned, var_map, next_seen, memo))
+    visited_nodes: set[int] = set()
+    visited_vars: set[str] = set()
+    stack: list[ast.AST] = [expr]
+    while stack:
+        cur = stack.pop()
+        nid = id(cur)
+        if nid in visited_nodes:
+            continue
+        visited_nodes.add(nid)
 
-    memo[node_id] = literals
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            literals.append(cur.value)
+        elif isinstance(cur, ast.JoinedStr):
+            stack.extend(reversed(cur.values))
+        elif isinstance(cur, ast.FormattedValue):
+            stack.append(cur.value)
+        elif isinstance(cur, ast.BinOp) and isinstance(cur.op, (ast.Add, ast.Mod)):
+            stack.append(cur.right)
+            stack.append(cur.left)
+        elif isinstance(cur, (ast.Tuple, ast.List, ast.Set)):
+            stack.extend(reversed(cur.elts))
+        elif isinstance(cur, ast.Dict):
+            for val in reversed(cur.values):
+                if val is not None:
+                    stack.append(val)
+        elif isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute) and cur.func.attr in {"format", "join"}:
+                for kw in reversed(cur.keywords):
+                    stack.append(kw.value)
+                stack.extend(reversed(cur.args))
+                stack.append(cur.func.value)
+        elif isinstance(cur, ast.Name) and var_map is not None and cur.id in var_map:
+            if cur.id not in visited_vars:
+                visited_vars.add(cur.id)
+                stack.extend(reversed(var_map[cur.id]))
+
     return literals
 
 
@@ -537,7 +537,7 @@ def _is_hexdigest_call(expr: ast.AST) -> bool:
 
 def _if_guards_traversal_on_vars(node: ast.If) -> set[str]:
     """Detect ``if ... '..' ... startswith('/') ...: raise ...`` path validation guards."""
-    if not any(isinstance(stmt, ast.Raise) for stmt in ast.walk(node) if stmt is not node):
+    if not any(isinstance(sub, ast.Raise) for stmt in node.body for sub in ast.walk(stmt)):
         return set()
     constants = {
         sub.value
@@ -679,14 +679,32 @@ def _expr_hints_state(expr: ast.AST) -> bool:
     return False
 
 
-def _is_flock_lock_target(expr: ast.AST, scope_uses_flock: bool) -> bool:
+def _is_flock_lock_target(
+    expr: ast.AST,
+    scope_uses_flock: bool,
+    var_map: dict[str, list[ast.AST]] | None = None,
+) -> bool:
     if not scope_uses_flock:
         return False
-    for sub in ast.walk(expr):
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            low = sub.value.lower()
-            if low == "lock" or low.endswith(".lock") or low.endswith("/lock"):
-                return True
+    leaf_name: str | None = None
+    if isinstance(expr, ast.Name):
+        leaf_name = expr.id.lower()
+    elif isinstance(expr, ast.Attribute):
+        leaf_name = expr.attr.lower()
+    if leaf_name is not None and (
+        leaf_name == "lock" or leaf_name.endswith(("_lock", "lock_path", "lock_file"))
+    ):
+        return True
+
+    roots: list[ast.AST] = [expr]
+    if isinstance(expr, ast.Name) and var_map is not None and expr.id in var_map:
+        roots.extend(var_map[expr.id])
+    for root in roots:
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                low = sub.value.lower()
+                if low == "lock" or low.endswith((".lock", "/lock")):
+                    return True
     return False
 
 
@@ -765,8 +783,13 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
     # Scope-aware checks for UNSAFE_BASH_TEMPLATE, UNCLOSED_RESOURCE, NON_ATOMIC_STATE_WRITE, RAW_PATH_TRAVERSAL
     for scope_node, stmts in _scope_blocks(tree):
         in_function = isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        local_var_map = _collect_var_map(stmts)
-        combined_var_map = {**module_var_map, **local_var_map}
+        if scope_node is tree:
+            combined_var_map = module_var_map
+        else:
+            local_var_map = _collect_var_map(stmts)
+            combined_var_map = {k: list(v) for k, v in module_var_map.items()}
+            for k, vals in local_var_map.items():
+                combined_var_map.setdefault(k, []).extend(vals)
 
         safe_wrapped = _collect_safe_wrapped_calls(stmts)
         temp_vars = _temp_path_vars(stmts)
@@ -800,7 +823,7 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                 write_open_target = _extract_write_open_target(node)
                 if write_open_target is not None:
                     is_tmp = isinstance(write_open_target, ast.Name) and write_open_target.id in temp_vars
-                    is_lock = _is_flock_lock_target(write_open_target, scope_uses_flock)
+                    is_lock = _is_flock_lock_target(write_open_target, scope_uses_flock, combined_var_map)
                     if not is_tmp and not is_lock and (is_state_file or _expr_hints_state(write_open_target)):
                         add_finding(
                             RULE_NON_ATOMIC_STATE_WRITE,
@@ -810,7 +833,7 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in {"write_text", "write_bytes"}:
                     target_obj = node.func.value
                     is_tmp = isinstance(target_obj, ast.Name) and target_obj.id in temp_vars
-                    is_lock = _is_flock_lock_target(target_obj, scope_uses_flock)
+                    is_lock = _is_flock_lock_target(target_obj, scope_uses_flock, combined_var_map)
                     if not is_tmp and not is_lock and (is_state_file or _expr_hints_state(target_obj)):
                         add_finding(
                             RULE_NON_ATOMIC_STATE_WRITE,
