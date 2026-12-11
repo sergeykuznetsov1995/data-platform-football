@@ -282,6 +282,22 @@ class BatchingManifestStore:
         with self._lock:
             self._flush_locked()
 
+    def close(self) -> None:
+        """Close the wrapped inner manifest store, if it holds external handles."""
+        closer = getattr(self.inner, "close", None)
+        if callable(closer):
+            closer()
+
+    def __enter__(self) -> "BatchingManifestStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc is None:
+                raise
+
     @property
     def pending_count(self) -> int:
         with self._lock:

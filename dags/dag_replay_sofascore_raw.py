@@ -141,9 +141,9 @@ def plan_replay_scopes(**context: Any) -> list[dict[str, str]]:
     manager = _replay_manager(
         getattr(capture_runtime, "manifest_store", None)
     )
-    catalog = SofaScoreCatalog.load()
-    snapshot_document, campaign_id = _campaign_snapshot_for_planning()
     try:
+        catalog = SofaScoreCatalog.load()
+        snapshot_document, campaign_id = _campaign_snapshot_for_planning()
         keys = list_replay_scope_keys(
             manager,
             mode=mode,

@@ -21,7 +21,7 @@ from scrapers.fbref.browser_runtime import (
     CAMOUFOX_FIREFOX_MAJOR,
     EXECUTABLE_PATH as CAMOUFOX_EXECUTABLE_PATH,
 )
-from scrapers.sofascore._flatten import _auto_flatten
+from scrapers.sofascore._flatten import _auto_flatten, _canonical_bronze_json
 
 logger = logging.getLogger(__name__)
 
@@ -401,12 +401,7 @@ def normalize_standing(row: dict) -> dict:
     ga = row.get("scoresAgainst")
     promotion = row.get("promotion")
     if isinstance(promotion, (dict, list, tuple)):
-        promotion_json = json.dumps(
-            promotion,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        promotion_json = _canonical_bronze_json(promotion)
         promotion_value = None
     else:
         promotion_json = None
