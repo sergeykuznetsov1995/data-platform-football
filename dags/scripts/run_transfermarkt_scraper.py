@@ -23,8 +23,10 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import numbers
 import os
+import stat
 from contextlib import nullcontext
 from functools import wraps
 import re
@@ -595,28 +597,62 @@ def _normalise_traffic(scraper) -> Dict[str, Any]:
     return traffic
 
 
+def _sanitize_nonfinite_json(value: Any) -> Any:
+    if isinstance(value, (float, np.floating)):
+        as_float = float(value)
+        return as_float if math.isfinite(as_float) else None
+    if isinstance(value, Mapping):
+        return {k: _sanitize_nonfinite_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_nonfinite_json(item) for item in value]
+    if isinstance(value, tuple):
+        return [_sanitize_nonfinite_json(item) for item in value]
+    return value
+
+
+def _is_special_output_sink(path: str) -> bool:
+    if os.path.abspath(path) == os.path.abspath(os.devnull):
+        return True
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return stat.S_ISCHR(mode) or stat.S_ISFIFO(mode)
+
+
 def _write_results(
     path: str,
     payload: Dict[str, Any],
     *,
     persist_traffic: bool = True,
+    strict_output: bool = True,
 ) -> None:
     """Write/print/persist exactly once for one entity subprocess."""
-    safe_payload = _redact_value(payload)
+    from scrapers.base.atomic_state import atomic_write_text
+
+    safe_payload = _sanitize_nonfinite_json(_redact_value(payload))
+    serialized = json.dumps(safe_payload, default=str, allow_nan=False)
+    write_error: Optional[Exception] = None
     try:
-        with open(path, 'w') as fh:
-            json.dump(safe_payload, fh, default=str)
+        if _is_special_output_sink(path):
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write(serialized)
+        else:
+            atomic_write_text(path, serialized)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(
+        write_error = exc
+        logger.error(
             'Could not write results to %s: %s', path, _redact_sensitive(exc),
         )
     try:
-        print(json.dumps(safe_payload, default=str))
+        print(serialized)
     except Exception:  # noqa: BLE001
         pass
 
     if not persist_traffic:
         logger.info('Skipping proxy-traffic persistence for read-only run')
+        if strict_output and write_error is not None:
+            raise write_error
         return
 
     traffic = safe_payload.get('traffic')
@@ -625,6 +661,8 @@ def _write_results(
             'PROXY_TRAFFIC telemetry unavailable for %s',
             safe_payload.get('entity'),
         )
+        if strict_output and write_error is not None:
+            raise write_error
         return
     try:
         proxy_traffic = _proxy_traffic_module()
@@ -642,6 +680,8 @@ def _write_results(
         logger.warning(
             'proxy-traffic persistence failed: %s', _redact_sensitive(exc),
         )
+    if strict_output and write_error is not None:
+        raise write_error
 
 
 def _classify_fallback(scraper) -> str:
@@ -5080,7 +5120,7 @@ def main() -> int:
         _write_results(output, {
             'entity': None, 'rows': 0, 'tables': [], 'errors': [safe_error],
             'fallback': False, 'traffic': {'telemetry_available': False},
-        })
+        }, strict_output=False)
         return 1
 
     entity_budget = _entity_budget(entity)
@@ -5110,7 +5150,7 @@ def main() -> int:
             'errors': [safe_error],
             'fallback': False,
             'traffic': {'telemetry_available': False},
-        })
+        }, strict_output=False)
         return 1
     from scrapers.transfermarkt.registry import deterministic_scope_id
     scope_id = deterministic_scope_id(record.competition_id, str(edition_id))

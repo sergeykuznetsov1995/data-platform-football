@@ -2436,6 +2436,10 @@ class TestEmptyShellListing:
             scraper, '_fetch_html',
             lambda *args, **kwargs: self._shell('GB1'),
         )
+        monkeypatch.setattr(
+            scraper, '_bronze_scope_has_roster',
+            lambda league, season_short: False,
+        )
 
         bundle = scraper.read_squad_data('ENG-Premier League', 2025)
 
@@ -2465,6 +2469,10 @@ class TestEmptyShellListing:
         monkeypatch.setattr(
             scraper, '_fetch_html',
             lambda *args, **kwargs: self._shell('GB1'),
+        )
+        monkeypatch.setattr(
+            scraper, '_bronze_scope_has_roster',
+            lambda league, season_short: False,
         )
 
         bundle = scraper.read_coach_data('ENG-Premier League', 2025)
@@ -2510,3 +2518,72 @@ class TestEmptyShellListing:
             lambda *args, **kwargs: ['7'],
         )
         assert scraper._bronze_scope_has_roster('ENG-Premier League', '2526') is True
+
+    def test_bronze_roster_guards_fail_closed_on_trino_errors_and_close_handles(
+        self, monkeypatch,
+    ):
+        import sys
+        from unittest.mock import patch
+        from scrapers.transfermarkt.models import TransfermarktError
+        from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
+
+        scraper = TransfermarktScraper()
+        monkeypatch.setattr(
+            scraper, '_resolve_player_ids_from_bronze',
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError('Trino 503 connection lost'),
+            ),
+        )
+        with pytest.raises(RuntimeError, match='Trino 503 connection lost'):
+            scraper._bronze_scope_has_roster('ENG-Premier League', '2526')
+
+        monkeypatch.setattr(
+            scraper, '_resolve_player_ids_from_bronze',
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                TransfermarktError(
+                    'native Transfermarkt roster lookup failed; refusing legacy fallback: TLS error'
+                ),
+            ),
+        )
+        with pytest.raises(TransfermarktError, match='refusing legacy fallback'):
+            scraper._bronze_scope_has_roster('ENG-Premier League', '2526')
+
+        # Per-club guard closes cursor + connection on success, missing table, and hard error.
+        conn_missing = MagicMock()
+        cur_missing = MagicMock()
+        cur_missing.execute.side_effect = RuntimeError('TABLE_NOT_FOUND: transfermarkt_squad_memberships')
+        conn_missing.cursor.return_value = cur_missing
+        monkeypatch.setattr(scraper, '_bronze_connection', lambda: conn_missing)
+        assert scraper._bronze_club_has_roster('ENG-Premier League', '2526', '11') is False
+        cur_missing.close.assert_called_once()
+        conn_missing.close.assert_called_once()
+
+        conn_fail = MagicMock()
+        cur_fail = MagicMock()
+        cur_fail.execute.side_effect = RuntimeError('Trino coordinator unreachable')
+        conn_fail.cursor.return_value = cur_fail
+        monkeypatch.setattr(scraper, '_bronze_connection', lambda: conn_fail)
+        with pytest.raises(RuntimeError, match='Trino coordinator unreachable'):
+            scraper._bronze_club_has_roster('ENG-Premier League', '2526', '11')
+        cur_fail.close.assert_called_once()
+        conn_fail.close.assert_called_once()
+
+        # Real _bronze_connection sets request_timeout=300.0 & disables dynamic filtering,
+        # and scraper.close() closes tracked connections plus TransfermarktIcebergWriter.
+        scraper2 = TransfermarktScraper()
+        stub_modules = _stub_trino_modules(_StubCursor([(1,)]))
+        monkeypatch.delenv('TRINO_PASSWORD', raising=False)
+        with patch.dict(sys.modules, stub_modules):
+            leaked_conn = scraper2._bronze_connection()
+        connect_kwargs = stub_modules['trino'].dbapi.connect.call_args.kwargs
+        assert connect_kwargs['request_timeout'] == 300.0
+        assert connect_kwargs['session_properties'] == {'enable_dynamic_filtering': 'false'}
+
+        fake_manager = MagicMock()
+        writer = TransfermarktIcebergWriter()
+        writer._trino_manager = fake_manager
+        scraper2._iceberg_writer = writer
+        scraper2.close()
+        leaked_conn._connection.close.assert_called_once()
+        fake_manager.close.assert_called_once()
+        assert writer._trino_manager is None

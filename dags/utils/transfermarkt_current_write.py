@@ -37,6 +37,17 @@ def bind_current_connection_deadline(connection, deadline_monotonic, clock=time.
 
 
 @contextmanager
+def _managed_bronze_connection(scraper):
+    conn = scraper._bronze_connection()
+    try:
+        yield conn
+    finally:
+        closer = getattr(conn, 'close', None)
+        if callable(closer):
+            closer()
+
+
+@contextmanager
 def _current_writer_deadline(scraper):
     deadline = getattr(scraper, '_current_deadline_monotonic', None)
     if deadline is None:
@@ -133,8 +144,10 @@ def _read_back(scraper, output, frame, cycle_id, *, empty_ids=(), empty_key='pla
             predicate += ' AND league = ? AND season = ?'
             params += [scope['compatibility_league'], scope['canonical_season']]
         try:
-            rows = run._execute_cursor(scraper._bronze_connection(),
-                f'SELECT {empty_key} FROM {relation} WHERE {predicate}', params, fetch=True)
+            with _managed_bronze_connection(scraper) as conn:
+                rows = run._execute_cursor(
+                    conn, f'SELECT {empty_key} FROM {relation} WHERE {predicate}', params, fetch=True,
+                )
         except Exception as exc:
             if not frame.empty or not _missing_table(exc):
                 raise CurrentWriteError('authoritative empty physical read-back failed') from exc
@@ -151,8 +164,10 @@ def _read_back(scraper, output, frame, cycle_id, *, empty_ids=(), empty_key='pla
             predicate += ' AND competition_id = ? AND edition_id = ?'
             params += [scope['competition_id'], scope['edition_id']]
         try:
-            persisted = run._query_dataframe(scraper._bronze_connection(),
-                f'SELECT {", ".join(frame.columns)} FROM {relation} WHERE {predicate}', params)
+            with _managed_bronze_connection(scraper) as conn:
+                persisted = run._query_dataframe(
+                    conn, f'SELECT {", ".join(frame.columns)} FROM {relation} WHERE {predicate}', params,
+                )
         except Exception as exc:
             if not any(marker in str(exc).lower() for marker in ('table_not_found', 'table not found', 'does not exist')):
                 raise CurrentWriteError('empty output physical read-back failed') from exc
@@ -190,16 +205,20 @@ def _read_back(scraper, output, frame, cycle_id, *, empty_ids=(), empty_key='pla
             placeholders for _ in key_rows) + ')'
         params.extend(value for row in key_rows for value in row)
     try:
-        persisted = run._query_dataframe(scraper._bronze_connection(),
-            f'SELECT {", ".join(frame.columns)} FROM {relation} WHERE {predicate}', params)
+        with _managed_bronze_connection(scraper) as conn:
+            persisted = run._query_dataframe(
+                conn, f'SELECT {", ".join(frame.columns)} FROM {relation} WHERE {predicate}', params,
+            )
     except Exception as exc:
         raise CurrentWriteError(f'physical read-back failed for {table}') from exc
     if list(persisted.columns) != list(frame.columns) or _rows(persisted) != _rows(frame):
         raise CurrentWriteError(f'physical business/lineage mismatch in {table}')
     if natural_keys:
         try:
-            batch_count = run._execute_cursor(scraper._bronze_connection(),
-                f'SELECT COUNT(*) FROM {relation} WHERE {batch_predicate}', batch_params, fetch=True)
+            with _managed_bronze_connection(scraper) as conn:
+                batch_count = run._execute_cursor(
+                    conn, f'SELECT COUNT(*) FROM {relation} WHERE {batch_predicate}', batch_params, fetch=True,
+                )
             persisted_count = batch_count[0][0]
         except Exception as exc:
             raise CurrentWriteError(f'physical read-back failed for {table}') from exc
@@ -426,10 +445,11 @@ def _retained_roster_stamps(scraper, snapshot, scope):
         ('memberships', 'transfermarkt_squad_memberships', 'club_id'),
         ('contract_observations', 'transfermarkt_player_contract_observations', 'team_id')):
         try:
-            frame = run._query_dataframe(scraper._bronze_connection(),
-                f'SELECT {club_column}, player_id, source_body_hash, fetched_at, observed_at '
-                f'FROM iceberg.bronze.{table} WHERE competition_id = ? AND edition_id = ? '
-                f'AND {club_column} IN ({placeholders})', [scope['competition_id'], scope['edition_id'], *retained])
+            with _managed_bronze_connection(scraper) as conn:
+                frame = run._query_dataframe(conn,
+                    f'SELECT {club_column}, player_id, source_body_hash, fetched_at, observed_at '
+                    f'FROM iceberg.bronze.{table} WHERE competition_id = ? AND edition_id = ? '
+                    f'AND {club_column} IN ({placeholders})', [scope['competition_id'], scope['edition_id'], *retained])
         except Exception as exc:
             if any(marker in str(exc).lower() for marker in ('table_not_found', 'table not found', 'does not exist')):
                 continue
@@ -681,10 +701,11 @@ def _global_career_captures(scraper, spec, selected, scope):
             or (changes.get(player) is not None and changes[player] > stamp)):
             continue
         # JSON paths are bound parameters, including numeric source IDs.
-        candidates = run._execute_cursor(scraper._bronze_connection(),
-            f'SELECT cycle_id, entity, native_batch_id FROM {TABLE} '
-            'WHERE native_table = ? AND json_extract_scalar(capture_times_json, ?) IS NOT NULL '
-            'ORDER BY committed_at DESC', (native.table_name, '$["' + player + '"]'), fetch=True) or []
+        with _managed_bronze_connection(scraper) as conn:
+            candidates = run._execute_cursor(conn,
+                f'SELECT cycle_id, entity, native_batch_id FROM {TABLE} '
+                'WHERE native_table = ? AND json_extract_scalar(capture_times_json, ?) IS NOT NULL '
+                'ORDER BY committed_at DESC', (native.table_name, '$["' + player + '"]'), fetch=True) or []
         for cycle, entity, batch in candidates:
             archived = completed_capture(cycle, entity, batch)
             if archived is None:
@@ -854,55 +875,55 @@ def _cached_coach_receipts(scraper, clubs, scope, mode, ttl):
     state.update(derived)
     receipts = []
     cutoff = datetime.now(timezone.utc) - pd.Timedelta(days=ttl)
-    conn = scraper._bronze_connection()
-    for club in clubs:
-        prior = state.get(club, {})
-        stamp = run._as_utc(prior.get('last_success_at'))
-        if prior.get('status') not in {'success', 'authoritative_empty', 'valid_empty'} or stamp is None or stamp <= cutoff:
-            raise CurrentWriteError('cached coach history lacks an eligible committed TTL receipt')
-        try:
-            stints = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.COACH_STINT_COLUMNS + tm._METADATA_COLUMNS)
-                + ' FROM iceberg.bronze.transfermarkt_coach_stints WHERE club_id = ?', [club])
-        except Exception as exc:
-            if not _missing_table(exc) or prior.get('status') not in {'authoritative_empty', 'valid_empty'}:
-                raise CurrentWriteError('cached coach history is unavailable') from exc
-            stints = pd.DataFrame(columns=tm.COACH_STINT_COLUMNS + tm._METADATA_COLUMNS)
-        if stints.empty:
-            if prior.get('status') not in {'authoritative_empty', 'valid_empty'}:
-                raise CurrentWriteError('cached nonempty coach history lost its physical rows')
-            profiles = pd.DataFrame(columns=tm.COACH_PROFILE_COLUMNS + tm._METADATA_COLUMNS)
-        else:
-            ids = sorted(set(stints['coach_id'].astype(str)))
-            window = tm._season_window(scope['season_year'], scope['season_format'])
-            required = {str(row['coach_id']) for row in stints.to_dict('records') if tm._stint_overlaps_season(row, *window)}
+    with _managed_bronze_connection(scraper) as conn:
+        for club in clubs:
+            prior = state.get(club, {})
+            stamp = run._as_utc(prior.get('last_success_at'))
+            if prior.get('status') not in {'success', 'authoritative_empty', 'valid_empty'} or stamp is None or stamp <= cutoff:
+                raise CurrentWriteError('cached coach history lacks an eligible committed TTL receipt')
             try:
-                profiles = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.COACH_PROFILE_COLUMNS + tm._METADATA_COLUMNS)
-                    + ' FROM iceberg.bronze.transfermarkt_coach_profiles WHERE coach_id IN (' + ', '.join('?' for _ in ids) + ')', ids)
+                stints = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.COACH_STINT_COLUMNS + tm._METADATA_COLUMNS)
+                    + ' FROM iceberg.bronze.transfermarkt_coach_stints WHERE club_id = ?', [club])
             except Exception as exc:
-                if not _missing_table(exc) or required:
-                    raise CurrentWriteError('cached season coach profiles are unavailable') from exc
+                if not _missing_table(exc) or prior.get('status') not in {'authoritative_empty', 'valid_empty'}:
+                    raise CurrentWriteError('cached coach history is unavailable') from exc
+                stints = pd.DataFrame(columns=tm.COACH_STINT_COLUMNS + tm._METADATA_COLUMNS)
+            if stints.empty:
+                if prior.get('status') not in {'authoritative_empty', 'valid_empty'}:
+                    raise CurrentWriteError('cached nonempty coach history lost its physical rows')
                 profiles = pd.DataFrame(columns=tm.COACH_PROFILE_COLUMNS + tm._METADATA_COLUMNS)
-            if not required <= set(profiles['coach_id'].astype(str)):
-                raise CurrentWriteError('cached season coach profile identities are incomplete')
-        legacy = scraper.materialize_legacy_coaches(profiles, stints, scope['compatibility_league'],
-                                                   scope['season_year'], scope['season_format'])
-        if mode == 'dual':
-            try:
-                actual = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.LEGACY_COACH_COLUMNS + tm._METADATA_COLUMNS)
-                    + ' FROM iceberg.bronze.transfermarkt_coaches WHERE league = ? AND season = ? AND current_club_id = ?',
-                    [scope['compatibility_league'], scope['canonical_season'], club])
-            except Exception as exc:
-                if not _missing_table(exc) or not legacy.empty:
-                    raise CurrentWriteError('cached legacy coach business is unavailable') from exc
-                actual = legacy
-            contract = run._MANIFEST_COMPATIBILITY['stints']['legacy']
-            if run._compatibility_fingerprint(actual, contract) != run._compatibility_fingerprint(legacy, contract):
-                raise CurrentWriteError('cached coach legacy business parity changed')
-        proof = {key: {'rows': len(frame), 'physical_hash': hashlib.sha256(json.dumps(_rows(frame)).encode()).hexdigest()}
-                 for key, frame in {'profiles': profiles, 'stints': stints}.items()}
-        receipts.append({'verified': True, 'cached': True, 'club_id': club, 'committed_at': stamp.isoformat(),
-                         'retained_baseline_inputs': {'run_key': prior.get('run_key'), 'status': prior['status']},
-                         'outputs': proof, 'bronze_manifest': hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()})
+            else:
+                ids = sorted(set(stints['coach_id'].astype(str)))
+                window = tm._season_window(scope['season_year'], scope['season_format'])
+                required = {str(row['coach_id']) for row in stints.to_dict('records') if tm._stint_overlaps_season(row, *window)}
+                try:
+                    profiles = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.COACH_PROFILE_COLUMNS + tm._METADATA_COLUMNS)
+                        + ' FROM iceberg.bronze.transfermarkt_coach_profiles WHERE coach_id IN (' + ', '.join('?' for _ in ids) + ')', ids)
+                except Exception as exc:
+                    if not _missing_table(exc) or required:
+                        raise CurrentWriteError('cached season coach profiles are unavailable') from exc
+                    profiles = pd.DataFrame(columns=tm.COACH_PROFILE_COLUMNS + tm._METADATA_COLUMNS)
+                if not required <= set(profiles['coach_id'].astype(str)):
+                    raise CurrentWriteError('cached season coach profile identities are incomplete')
+            legacy = scraper.materialize_legacy_coaches(profiles, stints, scope['compatibility_league'],
+                                                       scope['season_year'], scope['season_format'])
+            if mode == 'dual':
+                try:
+                    actual = run._query_dataframe(conn, 'SELECT ' + ', '.join(tm.LEGACY_COACH_COLUMNS + tm._METADATA_COLUMNS)
+                        + ' FROM iceberg.bronze.transfermarkt_coaches WHERE league = ? AND season = ? AND current_club_id = ?',
+                        [scope['compatibility_league'], scope['canonical_season'], club])
+                except Exception as exc:
+                    if not _missing_table(exc) or not legacy.empty:
+                        raise CurrentWriteError('cached legacy coach business is unavailable') from exc
+                    actual = legacy
+                contract = run._MANIFEST_COMPATIBILITY['stints']['legacy']
+                if run._compatibility_fingerprint(actual, contract) != run._compatibility_fingerprint(legacy, contract):
+                    raise CurrentWriteError('cached coach legacy business parity changed')
+            proof = {key: {'rows': len(frame), 'physical_hash': hashlib.sha256(json.dumps(_rows(frame)).encode()).hexdigest()}
+                     for key, frame in {'profiles': profiles, 'stints': stints}.items()}
+            receipts.append({'verified': True, 'cached': True, 'club_id': club, 'committed_at': stamp.isoformat(),
+                             'retained_baseline_inputs': {'run_key': prior.get('run_key'), 'status': prior['status']},
+                             'outputs': proof, 'bronze_manifest': hashlib.sha256(json.dumps(proof, sort_keys=True).encode()).hexdigest()})
     return receipts
 
 
@@ -928,9 +949,10 @@ def _verify_manifest_receipt(scraper, receipt):
             columns += (['writer_revision', 'write_mode'] if receipt['write_mode'] == 'native-only'
                         else ['legacy_table', 'legacy_batch_id', 'legacy_rows', 'legacy_hash'])
             expected = [row.get(column, receipt.get(column)) for column in columns]
-            actual = run._execute_cursor(scraper._bronze_connection(),
-                f'SELECT {", ".join(columns)} FROM {table} WHERE cycle_id = ? AND league = ? AND season = ? AND entity = ?',
-                [manifest['cycle_id'], manifest['league'], manifest['season'], row['entity']], fetch=True)
+            with _managed_bronze_connection(scraper) as conn:
+                actual = run._execute_cursor(conn,
+                    f'SELECT {", ".join(columns)} FROM {table} WHERE cycle_id = ? AND league = ? AND season = ? AND entity = ?',
+                    [manifest['cycle_id'], manifest['league'], manifest['season'], row['entity']], fetch=True)
             if len(actual or []) != 1 or tuple(_cell(column, value) for column, value in zip(columns, actual[0])) != tuple(
                     _cell(column, value) for column, value in zip(columns, expected)):
                 raise CurrentWriteError('retained native/dual manifest identity differs from ops')
@@ -957,86 +979,86 @@ def verify_current_roster_baseline(scraper, snapshot: FullRosterSnapshot, receip
     _verify_manifest_receipt(scraper, latest)
     expected = _roster_frames(scraper, replace(snapshot, changed_club_ids=snapshot.expected_team_ids), scope, latest['cycle_id'])
     spec = run._spec_for_write_mode(run.ENTITY_SPECS[run.ENTITY_PLAYERS], mode)
-    conn = scraper._bronze_connection()
-    verified = {}
-    for output in spec.outputs:
-        if output.key == 'attribute_observations':
-            continue
-        frame = expected[output.key]
-        proof = latest['outputs'].get(output.key)
-        if not isinstance(proof, Mapping) or not proof.get('physical_hash'):
-            raise CurrentWriteError('retained full-roster output lacks physical receipt')
-        if proof.get('table') != 'iceberg.bronze.' + output.table_name:
-            raise CurrentWriteError('retained physical receipt table is outside the roster contract')
-        if output.is_legacy:
-            predicate, params = 'league = ? AND season = ?', [scope['compatibility_league'], scope['canonical_season']]
-        else:
-            predicate, params = 'competition_id = ? AND edition_id = ?', [scope['competition_id'], scope['edition_id']]
-        newer = None
-        if proof.get('batch_id'):
-            # #2068: a scope replace must delete older rows, but in production it sometimes
-            # does not (separate bug). Until fixed, verify the receipt's own batch and refuse
-            # any other batch of the scope ingested after the receipt.
-            newer = (f'SELECT MAX(_ingested_at) FROM {proof["table"]} WHERE {predicate} AND _batch_id <> ?',
-                     params + [str(proof['batch_id'])])
-            predicate, params = predicate + ' AND _batch_id = ?', params + [str(proof['batch_id'])]
-        try:
-            proof_columns = proof.get('columns', [column for column in frame.columns if column not in _LATE_ROSTER_COLUMNS])
-            if (not isinstance(proof_columns, list) or len(proof_columns) != len(set(proof_columns))
-                    or set(proof_columns) - set(frame.columns) - {'first_seen_at'}):
-                raise CurrentWriteError('retained output physical columns differ from contract')
-            physical = run._query_dataframe(conn, f'SELECT {", ".join(proof_columns)} FROM {proof["table"]} WHERE {predicate}', params)
-            newest = run._query_dataframe(conn, *newer).iloc[0, 0] if newer else None
-        except Exception as exc:
-            if frame.empty and any(marker in str(exc).lower() for marker in ('table_not_found', 'table not found', 'does not exist')):
-                physical, newest = frame, None
+    with _managed_bronze_connection(scraper) as conn:
+        verified = {}
+        for output in spec.outputs:
+            if output.key == 'attribute_observations':
+                continue
+            frame = expected[output.key]
+            proof = latest['outputs'].get(output.key)
+            if not isinstance(proof, Mapping) or not proof.get('physical_hash'):
+                raise CurrentWriteError('retained full-roster output lacks physical receipt')
+            if proof.get('table') != 'iceberg.bronze.' + output.table_name:
+                raise CurrentWriteError('retained physical receipt table is outside the roster contract')
+            if output.is_legacy:
+                predicate, params = 'league = ? AND season = ?', [scope['compatibility_league'], scope['canonical_season']]
             else:
-                raise CurrentWriteError('retained full-roster output is unavailable') from exc
-        if (newest is not None and not pd.isna(newest)
-                and pd.Timestamp(_cell('_ingested_at', newest)) > pd.Timestamp(_cell('_ingested_at', latest['committed_at']))):
-            raise CurrentWriteError('retained full-roster superseded by a newer scope batch')
-        covered = _receipt_columns(proof_columns, frame)
-        digest = hashlib.sha256(json.dumps(_rows(physical), sort_keys=True).encode()).hexdigest()
-        if len(physical) != proof['rows'] or digest != proof['physical_hash']:
-            raise CurrentWriteError('retained full-roster physical checksum differs')
-        columns = [column for column in covered if column not in {'observed_at', '_ingested_at', '_batch_id', 'first_seen_at'}]
-        if _rows(physical[columns]) != _rows(frame[columns]):
-            raise CurrentWriteError('recovery roster business/lineage differs from committed physical rows')
-        verified[output.key] = dict(proof)
-    attribute_columns = tm.PLAYER_ATTRIBUTE_OBSERVATION_COLUMNS + tm._METADATA_COLUMNS
-    for club_id, club in snapshot.clubs.items():
-        matches = [receipt for receipt in eligible if receipt.get('bronze_manifest') == club.bronze_manifest]
-        if len(matches) != 1:
-            raise CurrentWriteError('retained club does not identify exactly one committed receipt')
-        receipt = matches[0]
-        _verify_manifest_receipt(scraper, receipt)
-        if not club.rows:
-            if club.applicability_status != 'authoritative_empty':
-                raise CurrentWriteError('empty retained club lacks typed authority')
-            continue
-        proof = receipt['outputs'].get('attribute_observations')
-        club_proof = proof.get('club_hashes', {}).get(club_id) if isinstance(proof, Mapping) else None
-        if not isinstance(club_proof, Mapping):
-            raise CurrentWriteError('retained club lacks physical attribute slice receipt')
-        if proof.get('table') != 'iceberg.bronze.transfermarkt_player_attribute_observations':
-            raise CurrentWriteError('retained attribute receipt table is outside the roster contract')
-        players = [str(row['player_id']) for row in club.rows]
-        placeholders = ', '.join('?' for _ in players)
-        physical = run._query_dataframe(conn,
-            f'SELECT {", ".join(attribute_columns)} FROM (SELECT {", ".join(attribute_columns)}, '
-            'ROW_NUMBER() OVER (PARTITION BY competition_id, edition_id, club_id, player_id '
-            'ORDER BY observed_at DESC, _ingested_at DESC, _batch_id DESC) AS rn '
-            f'FROM {proof["table"]} WHERE competition_id = ? AND edition_id = ? AND club_id = ? '
-            f'AND player_id IN ({placeholders})) WHERE rn = 1',
-            [scope['competition_id'], scope['edition_id'], club_id, *players])
-        digest = hashlib.sha256(json.dumps(_rows(physical), sort_keys=True).encode()).hexdigest()
-        if len(physical) != club_proof['rows'] or digest != club_proof['physical_hash']:
-            raise CurrentWriteError('retained club attributes physical checksum differs')
-        club_expected = expected['attribute_observations'][expected['attribute_observations']['club_id'].astype(str) == club_id].copy()
-        club_expected['cycle_id'] = receipt['cycle_id']
-        columns = [column for column in attribute_columns if column not in {'observed_at', '_ingested_at', '_batch_id'}]
-        if _rows(physical[columns]) != _rows(club_expected[columns]):
-            raise CurrentWriteError('retained club attributes business/lineage differs')
+                predicate, params = 'competition_id = ? AND edition_id = ?', [scope['competition_id'], scope['edition_id']]
+            newer = None
+            if proof.get('batch_id'):
+                # #2068: a scope replace must delete older rows, but in production it sometimes
+                # does not (separate bug). Until fixed, verify the receipt's own batch and refuse
+                # any other batch of the scope ingested after the receipt.
+                newer = (f'SELECT MAX(_ingested_at) FROM {proof["table"]} WHERE {predicate} AND _batch_id <> ?',
+                         params + [str(proof['batch_id'])])
+                predicate, params = predicate + ' AND _batch_id = ?', params + [str(proof['batch_id'])]
+            try:
+                proof_columns = proof.get('columns', [column for column in frame.columns if column not in _LATE_ROSTER_COLUMNS])
+                if (not isinstance(proof_columns, list) or len(proof_columns) != len(set(proof_columns))
+                        or set(proof_columns) - set(frame.columns) - {'first_seen_at'}):
+                    raise CurrentWriteError('retained output physical columns differ from contract')
+                physical = run._query_dataframe(conn, f'SELECT {", ".join(proof_columns)} FROM {proof["table"]} WHERE {predicate}', params)
+                newest = run._query_dataframe(conn, *newer).iloc[0, 0] if newer else None
+            except Exception as exc:
+                if frame.empty and any(marker in str(exc).lower() for marker in ('table_not_found', 'table not found', 'does not exist')):
+                    physical, newest = frame, None
+                else:
+                    raise CurrentWriteError('retained full-roster output is unavailable') from exc
+            if (newest is not None and not pd.isna(newest)
+                    and pd.Timestamp(_cell('_ingested_at', newest)) > pd.Timestamp(_cell('_ingested_at', latest['committed_at']))):
+                raise CurrentWriteError('retained full-roster superseded by a newer scope batch')
+            covered = _receipt_columns(proof_columns, frame)
+            digest = hashlib.sha256(json.dumps(_rows(physical), sort_keys=True).encode()).hexdigest()
+            if len(physical) != proof['rows'] or digest != proof['physical_hash']:
+                raise CurrentWriteError('retained full-roster physical checksum differs')
+            columns = [column for column in covered if column not in {'observed_at', '_ingested_at', '_batch_id', 'first_seen_at'}]
+            if _rows(physical[columns]) != _rows(frame[columns]):
+                raise CurrentWriteError('recovery roster business/lineage differs from committed physical rows')
+            verified[output.key] = dict(proof)
+        attribute_columns = tm.PLAYER_ATTRIBUTE_OBSERVATION_COLUMNS + tm._METADATA_COLUMNS
+        for club_id, club in snapshot.clubs.items():
+            matches = [receipt for receipt in eligible if receipt.get('bronze_manifest') == club.bronze_manifest]
+            if len(matches) != 1:
+                raise CurrentWriteError('retained club does not identify exactly one committed receipt')
+            receipt = matches[0]
+            _verify_manifest_receipt(scraper, receipt)
+            if not club.rows:
+                if club.applicability_status != 'authoritative_empty':
+                    raise CurrentWriteError('empty retained club lacks typed authority')
+                continue
+            proof = receipt['outputs'].get('attribute_observations')
+            club_proof = proof.get('club_hashes', {}).get(club_id) if isinstance(proof, Mapping) else None
+            if not isinstance(club_proof, Mapping):
+                raise CurrentWriteError('retained club lacks physical attribute slice receipt')
+            if proof.get('table') != 'iceberg.bronze.transfermarkt_player_attribute_observations':
+                raise CurrentWriteError('retained attribute receipt table is outside the roster contract')
+            players = [str(row['player_id']) for row in club.rows]
+            placeholders = ', '.join('?' for _ in players)
+            physical = run._query_dataframe(conn,
+                f'SELECT {", ".join(attribute_columns)} FROM (SELECT {", ".join(attribute_columns)}, '
+                'ROW_NUMBER() OVER (PARTITION BY competition_id, edition_id, club_id, player_id '
+                'ORDER BY observed_at DESC, _ingested_at DESC, _batch_id DESC) AS rn '
+                f'FROM {proof["table"]} WHERE competition_id = ? AND edition_id = ? AND club_id = ? '
+                f'AND player_id IN ({placeholders})) WHERE rn = 1',
+                [scope['competition_id'], scope['edition_id'], club_id, *players])
+            digest = hashlib.sha256(json.dumps(_rows(physical), sort_keys=True).encode()).hexdigest()
+            if len(physical) != club_proof['rows'] or digest != club_proof['physical_hash']:
+                raise CurrentWriteError('retained club attributes physical checksum differs')
+            club_expected = expected['attribute_observations'][expected['attribute_observations']['club_id'].astype(str) == club_id].copy()
+            club_expected['cycle_id'] = receipt['cycle_id']
+            columns = [column for column in attribute_columns if column not in {'observed_at', '_ingested_at', '_batch_id'}]
+            if _rows(physical[columns]) != _rows(club_expected[columns]):
+                raise CurrentWriteError('retained club attributes business/lineage differs')
     return {'verified': True, 'business_entity': 'retained_roster', 'scope_id': snapshot.scope_id,
             'bronze_manifest': latest['bronze_manifest'], 'committed_at': latest['committed_at'],
             'outputs': verified, 'retained_club_ids': list(snapshot.expected_team_ids)}
@@ -1110,27 +1132,27 @@ def verify_current_complete_scope(scraper, scope_manifest, entry, preflight):
         'canonical_competition_id', 'canonical_season', 'registry_snapshot_id', 'capture_revision',
         'parser_revision', 'schema_revision', 'reader_revision', 'entity_manifest_json',
         'manifest_digest', 'status', 'committed_at']
-    connection = scraper._bronze_connection()
-    rows = run._execute_cursor(connection, f'SELECT {", ".join(columns)} FROM {SCOPE_MANIFEST_TABLE} '
-        'WHERE parent_cycle_id = ? AND child_cycle_id = ? AND scope_id = ? AND manifest_digest = ?',
-        [manifest.parent_cycle_id, manifest.child_cycle_id, manifest.scope_id, manifest.digest], fetch=True)
-    if len(rows or []) != 1:
-        raise CurrentWriteError('baseline_required: exact complete scope ops row is absent or ambiguous')
-    stored = dict(zip(columns, rows[0]))
-    payload = json.loads(stored.pop('entity_manifest_json'))
-    committed_at = run._as_utc(stored.pop('committed_at'))
-    if stored.pop('status') != 'complete' or stored.pop('manifest_digest') != manifest.digest or committed_at is None:
-        raise CurrentWriteError('baseline_required: complete scope ops receipt is invalid')
-    actual = ScopeManifest.from_mapping({**stored, **payload})
-    actual.validate(cycle.EXPECTED_ENTITIES)
-    if actual.digest != manifest.digest:
-        raise CurrentWriteError('baseline_required: complete scope ops payload differs')
-    cursor = connection.cursor()
-    try:
-        report = control._scope_write_manifest_report(cursor, manifests=(manifest,), expected_revision=revision,
-            write_mode=mode, require_fresh=False)
-    finally:
-        cursor.close()
+    with _managed_bronze_connection(scraper) as connection:
+        rows = run._execute_cursor(connection, f'SELECT {", ".join(columns)} FROM {SCOPE_MANIFEST_TABLE} '
+            'WHERE parent_cycle_id = ? AND child_cycle_id = ? AND scope_id = ? AND manifest_digest = ?',
+            [manifest.parent_cycle_id, manifest.child_cycle_id, manifest.scope_id, manifest.digest], fetch=True)
+        if len(rows or []) != 1:
+            raise CurrentWriteError('baseline_required: exact complete scope ops row is absent or ambiguous')
+        stored = dict(zip(columns, rows[0]))
+        payload = json.loads(stored.pop('entity_manifest_json'))
+        committed_at = run._as_utc(stored.pop('committed_at'))
+        if stored.pop('status') != 'complete' or stored.pop('manifest_digest') != manifest.digest or committed_at is None:
+            raise CurrentWriteError('baseline_required: complete scope ops receipt is invalid')
+        actual = ScopeManifest.from_mapping({**stored, **payload})
+        actual.validate(cycle.EXPECTED_ENTITIES)
+        if actual.digest != manifest.digest:
+            raise CurrentWriteError('baseline_required: complete scope ops payload differs')
+        cursor = connection.cursor()
+        try:
+            report = control._scope_write_manifest_report(cursor, manifests=(manifest,), expected_revision=revision,
+                write_mode=mode, require_fresh=False)
+        finally:
+            cursor.close()
     if report.get('passed') is not True or report.get('expected_rows') != len(cycle.EXPECTED_ENTITIES):
         raise CurrentWriteError('baseline_required: complete scope physical Bronze qualification failed')
     outputs = {name: report['rows'][manifest.child_cycle_id + ':' + name] for name in cycle.EXPECTED_ENTITIES}
