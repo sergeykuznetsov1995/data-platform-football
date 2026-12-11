@@ -553,12 +553,21 @@ def _write_options(args):
         transport["legacy_prepared_statements"] = False
 
     def connection_factory():
-        connection = connect(
-            host=host, port=port, user=user, catalog="iceberg", schema="bronze",
-            http_scheme="https" if password else "http",
-            auth=BasicAuthentication(user, password) if password else None,
+        kwargs = {
+            "host": host,
+            "port": port,
+            "user": user,
+            "catalog": "iceberg",
+            "schema": "bronze",
+            "http_scheme": "https" if password else "http",
+            "auth": BasicAuthentication(user, password) if password else None,
+            "request_timeout": 300.0,
+            "session_properties": {"enable_dynamic_filtering": "false"},
             **transport,
-        )
+        }
+        if password:
+            kwargs["verify"] = False
+        connection = connect(**kwargs)
         return CommittingConnection(connection)
 
     return {"connection_factory": connection_factory,

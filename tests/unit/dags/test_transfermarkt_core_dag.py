@@ -40,6 +40,8 @@ def test_core_engine_waits_for_the_planned_cycle_before_its_bronze_task(monkeypa
     assert dag._dag_kwargs["catchup"] is False
     assert dag._dag_kwargs["is_paused_upon_creation"] is True
     assert dag._dag_kwargs["max_active_runs"] == 1
+    assert dag._dag_kwargs["dagrun_timeout"] == timedelta(hours=3)
+    assert callable(dag._dag_kwargs["default_args"].get("on_failure_callback"))
     assert commands == []
     sensor, task = tasks
     assert isinstance(sensor, PythonSensor)
@@ -49,6 +51,7 @@ def test_core_engine_waits_for_the_planned_cycle_before_its_bronze_task(monkeypa
     assert sensor._init_kwargs["mode"] == "reschedule"
     assert sensor._init_kwargs["poke_interval"] == 60
     assert sensor._init_kwargs["timeout"] == 3600
+    assert sensor._init_kwargs["execution_timeout"] == timedelta(minutes=5)
     assert sensor._init_kwargs["pool"] == "transfermarkt_control"
     assert sensor._init_kwargs["retries"] == 0
     assert task._init_kwargs["pool"] == "transfermarkt_control"
