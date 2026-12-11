@@ -986,11 +986,19 @@ _TERM_REQUESTED = False
 
 
 def _deactivate_native_service(service=None) -> None:
-    """Clear the signal/salvage handle without clobbering a newer run."""
+    """Clear the signal/salvage handle and release transport resources."""
 
     global _ACTIVE_NATIVE_SERVICE
+    target = service if service is not None else _ACTIVE_NATIVE_SERVICE
     if service is None or _ACTIVE_NATIVE_SERVICE is service:
         _ACTIVE_NATIVE_SERVICE = None
+    if target is not None:
+        closer = getattr(target, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
 
 
 def _salvage_flush() -> None:

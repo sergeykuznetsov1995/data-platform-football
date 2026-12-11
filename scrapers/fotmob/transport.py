@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import math
@@ -20,6 +19,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import requests
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
+from scrapers.base.safe_raw import DEFAULT_MAX_GZIP_BYTES, safe_gzip_decompress
 from scrapers.fotmob.raw_store import (
     FotMobRawStore,
     RawJsonRecord,
@@ -47,6 +47,7 @@ FOTMOB_ALLOWED_HOSTS = frozenset({"www.fotmob.com", "data.fotmob.com"})
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 BAN_TARGET_THRESHOLD = 3
 BAN_PAUSE_SECONDS = 15 * 60
+MAX_DECOMPRESSED_WIRE_BYTES = DEFAULT_MAX_GZIP_BYTES
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -209,6 +210,31 @@ def canonicalize_target(
     return CanonicalTarget(canonical_url=canonical_url, target_key=target_key)
 
 
+def _safe_zlib_decompress(
+    data: bytes,
+    *,
+    max_bytes: Optional[int] = None,
+    wbits: int = zlib.MAX_WBITS,
+) -> bytes:
+    limit = MAX_DECOMPRESSED_WIRE_BYTES if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {limit!r}")
+    decompressor = zlib.decompressobj(wbits)
+    out = decompressor.decompress(data, limit + 1)
+    if decompressor.unconsumed_tail or len(out) > limit:
+        raise ValueError(
+            f"Decompressed deflate payload exceeds limit of {limit} bytes"
+        )
+    tail = decompressor.flush(limit - len(out) + 1)
+    if len(out) + len(tail) > limit:
+        raise ValueError(
+            f"Decompressed deflate payload exceeds limit of {limit} bytes"
+        )
+    if not decompressor.eof:
+        raise zlib.error("Incomplete or truncated deflate stream")
+    return out + tail
+
+
 def _decode_wire_body(encoded: bytes, content_encoding: Optional[str]) -> bytes:
     body = encoded
     encodings = [
@@ -220,13 +246,21 @@ def _decode_wire_body(encoded: bytes, content_encoding: Optional[str]) -> bytes:
         if encoding in {"identity", ""}:
             continue
         if encoding in {"gzip", "x-gzip"}:
-            body = gzip.decompress(body)
+            body = safe_gzip_decompress(
+                body, max_bytes=MAX_DECOMPRESSED_WIRE_BYTES
+            )
             continue
         if encoding == "deflate":
             try:
-                body = zlib.decompress(body)
+                body = _safe_zlib_decompress(
+                    body, max_bytes=MAX_DECOMPRESSED_WIRE_BYTES
+                )
             except zlib.error:
-                body = zlib.decompress(body, -zlib.MAX_WBITS)
+                body = _safe_zlib_decompress(
+                    body,
+                    max_bytes=MAX_DECOMPRESSED_WIRE_BYTES,
+                    wbits=-zlib.MAX_WBITS,
+                )
             continue
         raise ValueError(f"Unsupported Content-Encoding: {encoding}")
     return body
@@ -286,27 +320,20 @@ class FotMobTransport:
         if max_stale_seconds is not None and max_stale_seconds < 0:
             raise ValueError("max_stale_seconds must be non-negative")
         self.raw_store = raw_store
-        self.session = session or requests.Session()
-        # ``trust_env=False`` is the important direct-only invariant: requests
-        # must never inherit HTTP(S)_PROXY, ALL_PROXY or .netrc credentials.
-        self.session.trust_env = False
-        self.session.proxies.clear()
-        # Query parameters merged by the session would change the request line
-        # after it was signed.
-        session_params = getattr(self.session, "params", None)
-        if isinstance(session_params, dict):
-            session_params.clear()
-        self.session.headers.update(
-            {
-                "User-Agent": DEFAULT_USER_AGENT,
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Language": "en-US,en;q=0.9",
-                # Restrict encodings to formats decoded and measured below.
-                "Accept-Encoding": "gzip, deflate",
-                "Referer": "https://www.fotmob.com/",
-                "Origin": "https://www.fotmob.com",
-            }
-        )
+        self._owns_session = session is None
+        self._session_pool_lock = threading.Lock()
+        self._pool_generation = 0
+        self._idle_sessions: list[requests.Session] = []
+        self._owned_sessions: list[requests.Session] = []
+        if self._owns_session:
+            self._primary_session = self._build_owned_session()
+            with self._session_pool_lock:
+                self._idle_sessions.append(self._primary_session)
+            self.session = self._primary_session
+        else:
+            assert session is not None
+            self._primary_session = self._configure_session(session)
+            self.session = self._primary_session
         self.max_attempts = max_attempts
         self.timeout = timeout
         self.max_stale_seconds = max_stale_seconds
@@ -330,6 +357,99 @@ class FotMobTransport:
         self._stats: dict[str, Any] = {}
         self.reset_stats()
 
+    @staticmethod
+    def _configure_session(session: requests.Session) -> requests.Session:
+        # ``trust_env=False`` is the important direct-only invariant: requests
+        # must never inherit HTTP(S)_PROXY, ALL_PROXY or .netrc credentials.
+        session.trust_env = False
+        session.proxies.clear()
+        # Query parameters merged by the session would change the request line
+        # after it was signed.
+        session_params = getattr(session, "params", None)
+        if isinstance(session_params, dict):
+            session_params.clear()
+        session.headers.update(
+            {
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "en-US,en;q=0.9",
+                # Restrict encodings to formats decoded and measured below.
+                "Accept-Encoding": "gzip, deflate",
+                "Referer": "https://www.fotmob.com/",
+                "Origin": "https://www.fotmob.com",
+            }
+        )
+        return session
+
+    def _build_owned_session(self) -> requests.Session:
+        new_session = requests.Session()
+        self._configure_session(new_session)
+        with self._session_pool_lock:
+            self._owned_sessions.append(new_session)
+        return new_session
+
+    def _acquire_session(self) -> tuple[requests.Session, Optional[int]]:
+        if not self._owns_session:
+            return self.session, None
+        primary = getattr(self, "_primary_session", None)
+        if primary is not None and getattr(self, "session", primary) is not primary:
+            return self.session, None
+        with self._session_pool_lock:
+            gen = self._pool_generation
+            if self._idle_sessions:
+                return self._idle_sessions.pop(), gen
+        created = self._build_owned_session()
+        with self._session_pool_lock:
+            if gen != self._pool_generation:
+                if created in self._owned_sessions:
+                    self._owned_sessions.remove(created)
+                closer = getattr(created, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+                raise RuntimeError("FotMob transport closed during session checkout")
+        return created, gen
+
+    def _release_session(
+        self, session: Optional[requests.Session], gen: Optional[int]
+    ) -> None:
+        if session is None or gen is None:
+            return
+        with self._session_pool_lock:
+            if gen == self._pool_generation:
+                self._idle_sessions.append(session)
+                return
+        closer = getattr(session, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close all owned pooled HTTP sessions."""
+        with self._session_pool_lock:
+            self._pool_generation += 1
+            self._idle_sessions.clear()
+            sessions = list(self._owned_sessions)
+            self._owned_sessions.clear()
+        for owned in sessions:
+            closer = getattr(owned, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "FotMobTransport":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        self.close()
+        return False
+
     def enable_request_signature(self) -> None:
         """Attach the ``x-mas`` web client signature (#2514) to ``/api/*`` requests."""
         self.request_signer = MasRequestSigner(load_params=self._discover_mas_params)
@@ -338,9 +458,12 @@ class FotMobTransport:
         """Interrupt retry/rate-limit waits and close pooled connections."""
 
         self._cancelled.set()
-        close = getattr(self.session, "close", None)
-        if close is not None:
-            close()
+        if self._owns_session:
+            self.close()
+        else:
+            close = getattr(self.session, "close", None)
+            if close is not None:
+                close()
 
     def _raise_if_cancelled(self) -> None:
         if self._cancelled.is_set():
@@ -1019,9 +1142,12 @@ class FotMobTransport:
             self._raise_if_cancelled()
             attempts += 1
             response: Optional[requests.Response] = None
+            checked_session: Optional[requests.Session] = None
+            checked_gen: Optional[int] = None
             recorded = False
             try:
-                response = self.session.get(
+                checked_session, checked_gen = self._acquire_session()
+                response = checked_session.get(
                     target.canonical_url,
                     headers={},
                     timeout=self.timeout,
@@ -1153,6 +1279,7 @@ class FotMobTransport:
             finally:
                 if response is not None:
                     response.close()
+                self._release_session(checked_session, checked_gen)
         raise AssertionError("unreachable fetch_document state")  # pragma: no cover
 
     def fetch_json(
@@ -1201,6 +1328,8 @@ class FotMobTransport:
                 before_attempt()
             attempts += 1
             response: Optional[requests.Response] = None
+            checked_session: Optional[requests.Session] = None
+            checked_gen: Optional[int] = None
             recorded = False
             mas_rejection: Optional[str] = None
             request_headers: Mapping[str, str] = headers
@@ -1210,7 +1339,8 @@ class FotMobTransport:
                     request_headers, mas_signed = self._sign_request(
                         signer, target, headers, mas_params
                     )
-                response = self.session.get(
+                checked_session, checked_gen = self._acquire_session()
+                response = checked_session.get(
                     target.canonical_url,
                     headers=request_headers,
                     timeout=self.timeout,
@@ -1498,6 +1628,7 @@ class FotMobTransport:
             finally:
                 if response is not None:
                     response.close()
+                self._release_session(checked_session, checked_gen)
 
         # Defensive: every loop branch above returns or retries.
         return self._stale_or_failure(  # pragma: no cover
