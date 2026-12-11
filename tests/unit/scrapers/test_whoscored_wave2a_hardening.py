@@ -581,3 +581,32 @@ def test_history_workers_timeout_and_reap_orphans_on_interrupt(
     assert sigterm_reaped == [0, 1]
     assert killpg_calls == []
     assert signal.getsignal(signal.SIGTERM) == prev_handler
+
+
+@pytest.mark.unit
+def test_whoscored_trino_manager_sets_request_timeout_and_disables_dynamic_filtering(
+    tmp_path, monkeypatch
+) -> None:
+    import trino as trino_pkg
+    from scrapers.whoscored import trino as ws_trino
+
+    monkeypatch.setenv("TRINO_SRC_WHOSCORED_PASSWORD", "test-secret")
+    captured: dict[str, object] = {}
+
+    def fake_connect(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(trino_pkg.dbapi, "connect", fake_connect)
+    mgr = ws_trino.WhoScoredTrinoManager(
+        budget=ws_trino.TrinoBudget(tmp_path)
+    )
+    mgr._create_connection()
+
+    assert captured["request_timeout"] == 300.0
+    assert captured["max_attempts"] == 1
+    assert captured["verify"] is False
+    props = captured["session_properties"]
+    assert isinstance(props, dict)
+    assert props["enable_dynamic_filtering"] == "false"
+    assert props["query_max_run_time"] == f"{ws_trino.WRITE_TIMEOUT}s"

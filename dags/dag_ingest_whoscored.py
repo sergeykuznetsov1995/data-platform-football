@@ -22,6 +22,7 @@ keeps the current window fresh.
 import json
 import logging
 import os
+import re
 import shlex
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -58,6 +59,23 @@ _TASK_ENV = {
     "HOME": "/home/airflow",
     "WHOSCORED_PROXY_FILE": os.environ.get("WHOSCORED_PROXY_FILE", ""),
 }
+
+_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z")
+
+
+def _safe_task_env(
+    extra: Mapping[str, str], *, allow_newlines: bool = False
+) -> dict[str, str]:
+    merged = dict(_TASK_ENV)
+    for key, val in extra.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        if not isinstance(val, str) or "\x00" in val:
+            raise ValueError(f"Invalid environment value for {key}")
+        if not allow_newlines and ("\n" in val or "\r" in val):
+            raise ValueError(f"Newline not allowed in environment value for {key}")
+        merged[key] = val
+    return merged
 
 
 def _preview_first_scopes(previous: Any, run_id: str) -> str:
@@ -364,18 +382,23 @@ with DAG(
         task_id="discover_catalog",
         **CURRENT_FIRST,
         bash_command=(
-            "cd {root} && rm -f {discovery} && "
+            'cd {root} && rm -f "$WHOSCORED_OUTPUT_PATH" && '
             "python {runner} discover "
-            "--as-of-date {{{{ ds }}}} "
-            "--weekly-gate {{{{ data_interval_end.isoformat() }}}} "
+            '--as-of-date "$WHOSCORED_AS_OF_DATE" '
+            '--weekly-gate "$WHOSCORED_WEEKLY_GATE" '
             "--transport-policy direct_only "
-            "--output {discovery}"
+            '--output "$WHOSCORED_OUTPUT_PATH"'
         ).format(
             root=shlex.quote(RUNTIME_ROOT),
             runner=shlex.quote(RUNNER),
-            discovery=DISCOVERY_PATH,
         ),
-        env=_TASK_ENV,
+        env=_safe_task_env(
+            {
+                "WHOSCORED_AS_OF_DATE": "{{ ds }}",
+                "WHOSCORED_WEEKLY_GATE": "{{ data_interval_end.isoformat() }}",
+                "WHOSCORED_OUTPUT_PATH": DISCOVERY_PATH,
+            }
+        ),
         append_env=True,
         # SCRAPER_ARGS gives 2h; the weekly Monday full catalog on a cold
         # Trino/SeaweedFS cache needs more headroom.
@@ -390,25 +413,29 @@ with DAG(
         # validate_data downstream is the judge; the task itself only fails
         # when the runner died without a report.
         bash_command=(
-            "cd {root} && rm -f {result} && "
+            'cd {root} && rm -f "$WHOSCORED_OUTPUT_PATH" && '
             "python {runner} daily "
             "--skip-profiles "
-            "--split-lanes {{{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}}} "
+            '--split-lanes "$WHOSCORED_SPLIT_LANES" '
             "--transport-policy direct_only "
-            "--output {result} "
-            "|| [ -s {result} ]"
+            '--output "$WHOSCORED_OUTPUT_PATH" '
+            '|| [ -s "$WHOSCORED_OUTPUT_PATH" ]'
         ).format(
             root=shlex.quote(RUNTIME_ROOT),
             runner=shlex.quote(RUNNER),
-            result=RESULT_PATH,
         ),
-        env={
-            **_TASK_ENV,
-            "WHOSCORED_PREVIEW_FIRST_SCOPES": (
-                "{{ whoscored_preview_first_scopes("
-                "ti.xcom_pull(task_ids='ingest_matches', include_prior_dates=True), run_id) }}"
-            ),
-        },
+        env=_safe_task_env(
+            {
+                "WHOSCORED_SPLIT_LANES": (
+                    "{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}"
+                ),
+                "WHOSCORED_OUTPUT_PATH": RESULT_PATH,
+                "WHOSCORED_PREVIEW_FIRST_SCOPES": (
+                    "{{ whoscored_preview_first_scopes("
+                    "ti.xcom_pull(task_ids='ingest_matches', include_prior_dates=True), run_id) }}"
+                ),
+            }
+        ),
         append_env=True,
         # SCRAPER_ARGS gives 2h; one daily over the denominator needs more.
         execution_timeout=timedelta(hours=8),
@@ -423,19 +450,23 @@ with DAG(
         # has no report gate, so any failed stage scope turns it red; that
         # red never reaches ingest_matches or validate_data.
         bash_command=(
-            "cd {root} && rm -f {result} && "
+            'cd {root} && rm -f "$WHOSCORED_OUTPUT_PATH" && '
             "python {runner} daily "
             "--daily-part stages "
             "--skip-profiles "
-            "--weekly-gate {{{{ data_interval_end.isoformat() }}}} "
+            '--weekly-gate "$WHOSCORED_WEEKLY_GATE" '
             "--transport-policy direct_only "
-            "--output {result}"
+            '--output "$WHOSCORED_OUTPUT_PATH"'
         ).format(
             root=shlex.quote(RUNTIME_ROOT),
             runner=shlex.quote(RUNNER),
-            result=STAGES_RESULT_PATH,
         ),
-        env=_TASK_ENV,
+        env=_safe_task_env(
+            {
+                "WHOSCORED_WEEKLY_GATE": "{{ data_interval_end.isoformat() }}",
+                "WHOSCORED_OUTPUT_PATH": STAGES_RESULT_PATH,
+            }
+        ),
         append_env=True,
         execution_timeout=timedelta(hours=8),
         trigger_rule="all_done",

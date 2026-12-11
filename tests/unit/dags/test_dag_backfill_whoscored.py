@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import json
-import shlex
 import sys
 from types import SimpleNamespace
 
@@ -55,11 +54,15 @@ def test_split_lanes_jinja_renders_strict_boolean_for_ingest_and_backfill(
         ("dag_backfill_whoscored", "run_backfill_chunk"),
     ):
         _reload(module_name)
-        template = Environment().from_string(_bash(task_id)._init_kwargs["bash_command"])
+        task = _bash(task_id)
+        cmd = task._init_kwargs["bash_command"]
+        assert "{{" not in cmd and "{%" not in cmd
+        assert '--split-lanes "$WHOSCORED_SPLIT_LANES"' in cmd
+        template = Environment().from_string(
+            task._init_kwargs["env"]["WHOSCORED_SPLIT_LANES"]
+        )
         rendered = template.render(var=var_ctx, ts_nodash="20261206T000000")
-        tokens = shlex.split(rendered)
-        idx = tokens.index("--split-lanes")
-        assert tokens[idx + 1] == expected
+        assert rendered == expected
 
 
 @pytest.mark.unit

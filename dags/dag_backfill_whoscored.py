@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+import re
 import shlex
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,19 @@ _TASK_ENV = {
     # No default: an unset pool fails the chunk instead of using the host IP.
     "WHOSCORED_PROXY_FILE": os.environ.get("WHOSCORED_PROXY_FILE", ""),
 }
+
+_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*\Z")
+
+
+def _safe_task_env(extra: Mapping[str, str]) -> dict[str, str]:
+    merged = dict(_TASK_ENV)
+    for key, val in extra.items():
+        if not isinstance(key, str) or not _ENV_NAME_RE.fullmatch(key):
+            raise ValueError(f"Invalid environment variable name: {key!r}")
+        if not isinstance(val, str) or "\x00" in val or "\n" in val or "\r" in val:
+            raise ValueError(f"Invalid environment value for {key}")
+        merged[key] = val
+    return merged
 
 
 def finalize_chunk(**context: Any) -> None:
@@ -183,18 +198,27 @@ with DAG(
     run_chunk = BashOperator(
         task_id="run_backfill_chunk",
         bash_command=(
-            "cd {root} && rm -f {result} && "
+            'cd {root} && rm -f "$WHOSCORED_OUTPUT_PATH" && '
             "python {runner} history "
-            "--split-lanes {{{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}}} "
-            "--workers {{{{ var.value.get('whoscored_history_workers', '3') | int }}}} "
+            '--split-lanes "$WHOSCORED_SPLIT_LANES" '
+            '--workers "$WHOSCORED_WORKERS" '
             "--transport-policy direct_only "
-            "--output {result}"
+            '--output "$WHOSCORED_OUTPUT_PATH"'
         ).format(
             root=shlex.quote(RUNTIME_ROOT),
             runner=shlex.quote(RUNNER),
-            result=RESULT_PATH,
         ),
-        env=_TASK_ENV,
+        env=_safe_task_env(
+            {
+                "WHOSCORED_SPLIT_LANES": (
+                    "{{ 'true' if (var.value.get('whoscored_history_enabled', 'false') | lower) == 'true' else 'false' }}"
+                ),
+                "WHOSCORED_WORKERS": (
+                    "{{ var.value.get('whoscored_history_workers', '3') | int }}"
+                ),
+                "WHOSCORED_OUTPUT_PATH": RESULT_PATH,
+            }
+        ),
         append_env=True,
         # The chunk holds the single ingest pool slot that current collection
         # waits for (#1481): 45 min bounds that wait. Live chunks before
@@ -221,20 +245,23 @@ with DAG(
     run_replay = BashOperator(
         task_id="run_replay_matches",
         bash_command=(
-            "cd {root} && rm -f {result} && "
+            'cd {root} && rm -f "$WHOSCORED_OUTPUT_PATH" && '
             "python {runner} replay "
             "--scope {scope} "
             "{game_ids} "
             "--transport-policy direct_only "
-            "--output {result}"
+            '--output "$WHOSCORED_OUTPUT_PATH"'
         ).format(
             root=shlex.quote(RUNTIME_ROOT),
             runner=shlex.quote(RUNNER),
             scope=shlex.quote(REPLAY_SCOPE),
             game_ids=" ".join(f"--game-id {match_id}" for match_id in REPLAY_MATCH_IDS),
-            result=REPLAY_RESULT_PATH,
         ),
-        env=_TASK_ENV,
+        env=_safe_task_env(
+            {
+                "WHOSCORED_OUTPUT_PATH": REPLAY_RESULT_PATH,
+            }
+        ),
         append_env=True,
         execution_timeout=CHUNK_TIMEOUT,
         retries=0,
