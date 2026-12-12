@@ -857,21 +857,10 @@ ensure_automat_matches_release(){  # ensure_automat_matches_release <дерев�
     win_write "$WIN" "LAST_REASON=экземпляр автомата старше копии на диске — доставка следующим тиком" || true
     exit 0
   fi
-  marker=$STATE/sofascore-automat-installed-$sha8
-  if [ -n "$r_run" ] && [ -n "$r_env" ] && ! is_plain "$marker" && ! odd_path "$marker"; then
-    [ "$d_env" = "$r_env" ] || install_copy "$new/deploy/sofascore/env.sh" "$HERE/env.sh" || ok=0
-    [ "$ok" = 1 ] && { [ "$d_run" = "$r_run" ] || install_copy "$new/deploy/sofascore/auto_deliver.sh" "$SELF" || ok=0; }
-    if [ "$ok" = 1 ]; then
-      mk_marker "$marker" || log "не смог поставить отметку $marker"
-      log "автомат обновлён из релиза $sha8: auto_deliver.sh ${m_run:-?}→$r_run, env.sh ${m_env:-?}→$r_env"
-      win_write "$WIN" "AUTOMAT=installed" "LAST_REASON=автомат обновлён из релиза $sha8 — доставка следующим тиком" || true
-      exit 0
-    fi
-    why="установка копии из релиза не удалась ($(dirname "$SELF") недоступен на запись или md5 после замены не тот)"
-  elif [ -z "$r_run" ] || [ -z "$r_env" ]; then
+  if [ -z "$r_run" ] || [ -z "$r_env" ]; then
     why="в релизе нет deploy/sofascore/auto_deliver.sh или env.sh"
   else
-    why="копия уже ставилась из этого релиза (отметка $marker), а md5 снова не тот"
+    why="самообновление автомата из master отключено по контракту Safe Auto-Deliver; обновите установленную копию вручную"
   fi
   log "АВТОМАТ ≠ РЕЛИЗ $sha8: auto_deliver.sh ${m_run:-?} против ${r_run:-нет}, env.sh ${m_env:-?} против ${r_env:-нет} — $why; доставки ${sha8} не будет"
   mk_marker "$STATE/sofascore-automat-mismatch-$TODAY" || log "не смог поставить красный маркер sofascore-automat-mismatch-$TODAY"
@@ -1209,6 +1198,7 @@ if is_plain "$ATTEMPTED"; then
     exit 0
   fi
 fi
+
 if ! set_deadline; then
   log "метабаза не ответила про ближайший запуск сбора (или он не вычислен: DAG пропал, идёт прогон) — тик пропущен"
   window_note "метабаза не ответила про ближайший запуск сбора"
@@ -1225,6 +1215,79 @@ busy=$(contour_busy)
 if [ "$busy" != 0 ]; then
   log "контур занят (dag_run в работе: '$busy'; X = метабаза недоступна) — тик пропущен"
   window_note "контур занят (dag_run в работе: '$busy')"
+  exit 0
+fi
+
+# ---- 4а. Единый гейт Safe Auto-Deliver + GitHub CI (deploy/shared/auto_deliver_contract.md) -----
+SAFE_GUARD=""
+for cand in "${SAFE_AUTO_DELIVER_GUARD:-}" \
+            "$HERE/../shared/safe_auto_deliver_guard.py" \
+            "$HERE/dpf_safe_auto_deliver_guard.py" \
+            "/usr/local/libexec/dpf-safe-auto-deliver-guard"; do
+  if [ -n "$cand" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then
+    SAFE_GUARD="$cand"
+    break
+  fi
+done
+if [ -z "$SAFE_GUARD" ]; then
+  log "НЕ НАЙДЕН safe_auto_deliver_guard.py — fail-closed удержание ${WANT:0:8}"
+  window_touch - "не найден safe_auto_deliver_guard.py"
+  if ! said_today "$STATE/sofascore-guard-missing-$TODAY"; then
+    tg_durable "⛔ SofaScore: не найден safe_auto_deliver_guard.py рядом с $SELF — автодоставка ${WANT:0:8} удержана fail-closed. Лог: $LOG"
+    mark_said "$STATE/sofascore-guard-missing-$TODAY"
+  fi
+  exit 0
+fi
+GUARD_OUT=""
+grc=2
+if [ -d "$SOURCE_REPO" ] && git -C "$SOURCE_REPO" --no-optional-locks cat-file -e "$LIVE^{commit}" 2>/dev/null; then
+  GUARD_OUT=$(python3 "$SAFE_GUARD" --source sofascore --repo "$SOURCE_REPO" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --check-ci 2>&1)
+  grc=$?
+else
+  GH_SLUG_ARGS=()
+  [ ! -d "$SOURCE_REPO" ] && GH_SLUG_ARGS=(--github-repo "$SOURCE_REPO")
+  GUARD_OUT=$(python3 "$SAFE_GUARD" --source sofascore "${GH_SLUG_ARGS[@]}" --repo "$LIVE_ROOT" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --only-ci 2>&1)
+  grc=$?
+  if [ "$grc" = 0 ]; then
+    tmp_guard=$(mktemp -d "${TMPDIR:-/tmp}/sofascore-guard.XXXXXX" 2>/dev/null) || tmp_guard=""
+    if [ -n "$tmp_guard" ] \
+       && git init --bare -q "$tmp_guard" 2>/dev/null \
+       && { [ ! -d "$LIVE_ROOT/.git/objects" ] || printf '%s\n' "$LIVE_ROOT/.git/objects" > "$tmp_guard/objects/info/alternates"; } \
+       && printf '%s\n' "$LIVE" > "$tmp_guard/refs/heads/live" \
+       && timeout -k 5 60 git -C "$tmp_guard" fetch -q --no-tags "$SOURCE_REPO" "$WANT" 2>/dev/null; then
+      GUARD_OUT=$(python3 "$SAFE_GUARD" --source sofascore --repo "$tmp_guard" "${GH_SLUG_ARGS[@]}" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --check-ci 2>&1)
+      grc=$?
+    else
+      GUARD_OUT="не удалось получить diff $LIVE..$WANT из $SOURCE_REPO"
+      grc=2
+    fi
+    [ -n "$tmp_guard" ] && rm -rf "$tmp_guard"
+  fi
+fi
+if [ "$grc" != 0 ]; then
+  guard_flat=$(printf '%s' "$GUARD_OUT" | tr '\n' ' ')
+  if [ "$grc" = 10 ]; then
+    log "Safe Auto-Deliver удержал ${WANT:0:8} (NEEDS_OWNER): $guard_flat"
+    window_touch - "NEEDS_OWNER (${WANT:0:8})"
+    said_guard="$STATE/sofascore-needs-owner-said-${WANT:0:12}"
+    if ! odd_path "$said_guard" && ! is_plain "$said_guard"; then
+      tg_durable "⏸ SofaScore: коммит ${WANT:0:8} требует решения владельца (NEEDS_OWNER): $guard_flat. Автодоставка на паузе (для явного допуска создайте $STATE/sofascore-owner-approved-$WANT). Лог: $LOG"
+      mk_marker "$said_guard" || true
+    fi
+    exit 0
+  fi
+  if [ "$grc" = 11 ]; then
+    log "GitHub CI для ${WANT:0:8} ещё выполняется (CI_PENDING): $guard_flat — повтор следующим тиком"
+    window_touch - "ожидание GitHub CI (${WANT:0:8})"
+    exit 0
+  fi
+  log "GitHub CI / Safe Auto-Deliver не пропустил ${WANT:0:8} (код $grc): $guard_flat"
+  window_touch - "GitHub CI/guard не пройден (${WANT:0:8}, код $grc)"
+  said_guard="$STATE/sofascore-ci-blocked-said-${WANT:0:12}-$grc"
+  if ! odd_path "$said_guard" && ! is_plain "$said_guard"; then
+    tg_durable "⛔ SofaScore: коммит ${WANT:0:8} не прошёл проверку GitHub CI / Safe Auto-Deliver (код $grc): $guard_flat. Доставки не будет. Лог: $LOG"
+    mk_marker "$said_guard" || true
+  fi
   exit 0
 fi
 log "контур свободен, до ближайшего запуска сбора $(( (deadline - now) / 60 )) мин, запас на осушение ${IDLE_WAIT}s — начинаю попытку ${WANT:0:8}"

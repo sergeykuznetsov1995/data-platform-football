@@ -10,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 AUTO = ROOT / "deploy/whoscored/auto_deliver.sh"
+SHARED_GUARD = ROOT / "deploy/shared/safe_auto_deliver_guard.py"
 DAY = "20261029"
 NOW = 1793241000  # 2026-10-29T02:30:00Z
 
@@ -47,6 +48,7 @@ class Stand:
         assert text.count(path_line) == 1
         text = text.replace(path_line, f"export PATH={self.bin}:/usr/bin:/bin")
         executable(self.installed, text)
+        executable(self.tmp / "dpf_safe_auto_deliver_guard.py", SHARED_GUARD.read_text(encoding="utf-8"))
         git(self.source, "init", "-q", "-b", "master")
         files = {
             "deploy/whoscored/auto_deliver.sh": text,
@@ -122,6 +124,21 @@ case "${{@: -1}}" in
 esac
 ''')
         executable(self.bin / "pgrep", f"#!/bin/bash\ntest -f {self.tmp}/driver\n")
+        executable(self.bin / "gh", f'''#!/bin/bash
+mode=$(cat {self.tmp}/gh_ci_mode 2>/dev/null || echo green)
+endpoint="${{2:-}}"
+case "$mode" in
+  error) echo "gh api error" >&2; exit 1 ;;
+  pending) st="in_progress"; concl="null" ;;
+  failed) st="completed"; concl='"failure"' ;;
+  *) st="completed"; concl='"success"' ;;
+esac
+if [[ "$endpoint" == *"/check-runs"* ]]; then
+  printf '{{"total_count":1,"check_runs":[{{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}}]}}\\n' "$st" "$concl"
+else
+  printf '{{"state":"pending","statuses":[]}}\\n'
+fi
+''')
         executable(self.bin / "curl", "#!/bin/bash\necho 'network forbidden' >&2; exit 99\n")
         executable(self.bin / "sleep", f'''#!{sys.executable}
 from pathlib import Path
@@ -149,6 +166,7 @@ if (root / 'transition').exists():
             ["bash", str(self.installed), *args], capture_output=True, text=True, timeout=20,
             env={"HOME": str(self.tmp), "WHOSCORED_RUNTIME_DIR": str(self.runtime),
                  "STATE": str(self.state), "OUT": str(self.out),
+                 "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
                  "TG_ENV": str(self.tmp / "no-telegram")},
         )
 
@@ -266,3 +284,31 @@ def test_check_does_not_wait_or_write(stand):
     assert not stand.out.exists()
     assert git(stand.tree, "rev-parse", "HEAD") == stand.base
     assert {p.relative_to(stand.state): p.read_bytes() for p in stand.state.iterdir()} == before
+
+
+def test_needs_owner_and_ci_failed_hold_whoscored_without_burning_latch(stand):
+    # 1. Красный CI не сжигает защёлку attempted-* и не переключает дерево.
+    (stand.tmp / "gh_ci_mode").write_text("failed\n", encoding="utf-8")
+    res_ci = stand.run()
+    assert res_ci.returncode == 0
+    assert git(stand.tree, "rev-parse", "HEAD") == stand.base
+    assert not list(stand.state.glob("whoscored-auto-deliver-attempted-*"))
+
+    # 2. Правка общего модуля scrapers/base/* удерживается с NEEDS_OWNER, а после допуска едет.
+    (stand.tmp / "gh_ci_mode").write_text("green\n", encoding="utf-8")
+    shared_file = stand.source / "scrapers/base/raw_store.py"
+    shared_file.parent.mkdir(parents=True, exist_ok=True)
+    shared_file.write_text("X = 1\n", encoding="utf-8")
+    git(stand.source, "add", ".")
+    git(stand.source, "commit", "-qm", "shared change")
+    gated_sha = git(stand.source, "rev-parse", "HEAD")
+
+    res_hold = stand.run()
+    assert res_hold.returncode == 0
+    assert git(stand.tree, "rev-parse", "HEAD") == stand.base
+    assert not (stand.state / f"whoscored-auto-deliver-attempted-{gated_sha[:12]}").exists()
+    assert (stand.state / "whoscored-needs-owner.json").is_file()
+
+    (stand.state / f"whoscored-owner-approved-{gated_sha}").touch()
+    stand.target = gated_sha
+    stand.assert_delivered(stand.run())

@@ -596,16 +596,79 @@ def pick_cron_target(h: Host, master: str, accepted: str) -> str | None:
     return master
 
 
+def resolve_safe_guard(h: Host) -> Path:
+    env_override = (os.environ.get("SAFE_AUTO_DELIVER_GUARD") or "").strip()
+    self_resolved = h.paths.self_file.resolve()
+    candidates = [
+        Path(env_override) if env_override else None,
+        self_resolved.parents[1] / "shared" / "safe_auto_deliver_guard.py"
+        if len(self_resolved.parents) >= 2
+        else None,
+        self_resolved.parent / "dpf_safe_auto_deliver_guard.py",
+        Path("/usr/local/libexec/dpf-safe-auto-deliver-guard"),
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file() and not cand.is_symlink():
+            return cand
+    raise Stop(
+        f"не найден safe_auto_deliver_guard.py рядом с {h.paths.self_file} — доставка удержана fail-closed",
+        "safe-guard-missing",
+    )
+
+
+def check_safe_guard(h: Host, accepted: str, target: str, *, only_ci: bool) -> int:
+    """0 — допуск разрешён, >0 — удержание в cron (или Stop для ручного --target)."""
+    guard = resolve_safe_guard(h)
+    cmd = [
+        sys.executable,
+        str(guard),
+        "--source",
+        "espn",
+        "--repo",
+        str(h.paths.repo),
+        "--target-sha",
+        target,
+    ]
+    if only_ci:
+        cmd.append("--only-ci")
+    else:
+        cmd.extend(["--prod-sha", accepted, "--state-dir", str(h.paths.state), "--check-ci"])
+    rc, out, err = h.run(cmd, timeout=60)
+    detail = " ".join((out + "\n" + err).split())[:300]
+    if rc == 0:
+        return 0
+    if only_ci:
+        raise Stop(f"--target {target[:12]} не прошёл проверку GitHub CI (rc={rc}): {detail}")
+    if rc == 10:
+        h.log(f"master {target[:12]}: удержано Safe Auto-Deliver (NEEDS_OWNER) — {detail}")
+        notify_once(
+            h,
+            f"needs-owner-{target[:12]}",
+            f"⏸ ESPN автодоставка: {target[:12]} требует решения владельца (NEEDS_OWNER) — {detail}",
+        )
+        return 10
+    if rc == 11:
+        h.log(f"master {target[:12]}: ожидание GitHub CI (CI_PENDING) — {detail}")
+        return 11
+    h.log(f"master {target[:12]}: GitHub CI/guard не пройден (rc={rc}) — {detail}")
+    notify_once(
+        h,
+        f"ci-blocked-{target[:12]}-{rc}",
+        f"⛔ ESPN автодоставка: {target[:12]} не прошёл GitHub CI / Safe Auto-Deliver (rc={rc}) — {detail}",
+    )
+    return rc
+
+
 def run(h: Host, args) -> int:
     state = h.paths.state
+    if (state / "off").exists():
+        h.log(f"выключатель {state / 'off'} — выход")
+        return 0
     if args.seed:
         git(h, "fetch", "-q", "origin")
         self_check(h)
         check_env_file(h)
         return seed(h, git(h, "rev-parse", "--verify", f"{args.seed}^{{commit}}").strip())
-    if (state / "off").exists():
-        h.log(f"выключатель {state / 'off'} — выход")
-        return 0
     if (state / "inflight").exists():
         text = (state / "inflight").read_text().strip()
         h.log(f"висит inflight ({text}) — выход")
@@ -615,13 +678,13 @@ def run(h: Host, args) -> int:
     if accepted is None:
         raise Stop("нет state/accepted — контур не посеян (README «Доставка»)", "accepted")
     git(h, "fetch", "-q", "origin")
-    master = self_check(h)
     if args.rollback:
         prev = read_sha(state / "accepted-prev")
         if prev is None:
             raise Stop("--rollback: нет state/accepted-prev")
         target, label = prev, "откат --rollback"
     elif args.target:
+        self_check(h)
         target = git(h, "rev-parse", "--verify", f"{args.target}^{{commit}}").strip()
         label = "--target"
         if target in read_rejected(state):
@@ -631,9 +694,13 @@ def run(h: Host, args) -> int:
         if target == accepted:
             h.log("--target = живой SHA — нечего делать")
             return 0
+        check_safe_guard(h, accepted, target, only_ci=True)
     else:
+        master = self_check(h)
         target, label = pick_cron_target(h, master, accepted), "master"
         if target is None:
+            return 0
+        if check_safe_guard(h, accepted, target, only_ci=False) != 0:
             return 0
     busy = busy_reason(h)
     if busy:
