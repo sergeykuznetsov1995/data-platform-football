@@ -482,4 +482,3 @@ def test_backfill_cli_queue_loading_and_match_id_filtering(tmp_path):
 
     with pytest.raises(ValueError, match="positive"):
         parse_match_ids("0")
-
