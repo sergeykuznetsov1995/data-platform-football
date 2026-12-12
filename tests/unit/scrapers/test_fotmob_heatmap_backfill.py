@@ -444,3 +444,42 @@ def test_missing_parent_raw_is_unknown_and_budget_stops_cleanly(tmp_path):
     assert result.metadata["heatmap_report"]["outcomes"]["success"] == 1
     assert result.metadata["deferred_reason"] == "budget_exhausted"
     assert [url for url, _ in session.calls] == [WRAPPER_100.canonical_url]
+
+
+def test_backfill_cli_queue_loading_and_match_id_filtering(tmp_path):
+    from scripts.fotmob_heatmap_backfill import load_queue_matches, parse_match_ids
+
+    queue_path = tmp_path / "queues.json"
+    queue_path.write_text(
+        json.dumps(
+            {
+                "pending_backfill": [
+                    {"competition_id": 47, "source_season_key": "2025/2026", "match_id": 100, "utc_time": "2026-02-10T15:00:00Z"},
+                    {"competition_id": 47, "source_season_key": "2025/2026", "match_id": 100, "utc_time": "2026-02-10T15:00:00Z"},
+                    {"competition_id": 87, "source_season_key": "2025/2026", "match_id": 101, "utc_time": "2026-02-11T15:00:00Z"},
+                ],
+                "identity_repair": [
+                    {"competition_id": 47, "source_season_key": "2026/2027", "match_id": 200, "utc_time": "2026-11-22T15:00:00Z"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    all_pending = load_queue_matches(queue_path, queue_key="pending_backfill")
+    assert [m["match_id"] for m in all_pending] == [100, 101]
+
+    filtered = load_queue_matches(
+        queue_path, queue_key="pending_backfill", match_ids=parse_match_ids("101")
+    )
+    assert [m["match_id"] for m in filtered] == [101]
+
+    limited = load_queue_matches(queue_path, queue_key="pending_backfill", limit=1)
+    assert [m["match_id"] for m in limited] == [100]
+
+    repair = load_queue_matches(queue_path, queue_key="identity_repair")
+    assert [m["match_id"] for m in repair] == [200]
+
+    with pytest.raises(ValueError, match="positive"):
+        parse_match_ids("0")
+
