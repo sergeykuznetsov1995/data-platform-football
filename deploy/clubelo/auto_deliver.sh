@@ -266,7 +266,7 @@ if ! timeout 990 "$CHECK_PY" -I "$CHECKER" prepare "$COMPAT" "$TREE" $SHARED_PAT
   [ "$MODE" = night ] && touch "$COMPAT_BLOCKED"
   stop "ОТМЕНА: совместимость ClubElo с общими модулями не подтверждена"
 fi
-rm -f "$STATE"/clubelo-compat-blocked-*
+[ "$MODE" = night ] && rm -f "$STATE"/clubelo-compat-blocked-*
 log "база ${ACC:0:7} → master ${SHA:0:7}; совместимость общих модулей проверена"
 
 # --- бой = база ИЛИ target: ранее вручную доставленные файлы допустимы.

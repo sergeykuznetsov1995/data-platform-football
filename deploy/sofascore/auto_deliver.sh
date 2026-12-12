@@ -187,6 +187,15 @@ read_drain_accounted(){
 said_today(){ is_plain "$1"; }
 mark_said(){ mk_marker "$1" || log "не смог поставить отметку $1 — сообщение повторится следующим заходом"; }
 set_off(){ mk_marker "$OFF" || log "ВЫКЛЮЧАТЕЛЬ $OFF НЕ ЗАПИСАН — следующий тик не остановится"; }
+write_accepted(){
+  if odd_path "$ACCEPTED" || ! mk_marker "$ACCEPTED.tmp" \
+     || ! { printf '%s\n' "$1" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+     || ! is_plain "$ACCEPTED"; then
+    rm -f "$ACCEPTED.tmp" 2>/dev/null
+    log "маркер приёмки $ACCEPTED не записан"
+    return 1
+  fi
+}
 # Отправляем сами и проверяем ответ API: штатный хук tg-send выходит нулём и при
 # отсутствии настроек, и при упавшем curl, поэтому подтверждением доставки быть не может.
 tg(){
@@ -937,7 +946,7 @@ if [ "$frc" != 0 ]; then
   lock_alert "flock отказал кодом $frc (не конкуренция)"
   exit 1
 fi
-for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$LASTDRAIN" "$BEHIND" \
+for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$ACCEPTED.tmp" "$SNAPSHOT" "$LASTDRAIN" "$BEHIND" \
          "$STATE"/sofascore-auto-deliver-attempted-* "$STATE"/sofascore-window-*.env; do
   if odd_path "$p"; then
     log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
@@ -1464,8 +1473,7 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   if [ "$restored" != 1 ]; then
     log "ДОСТАВЛЕНО, НО КОНТУР НЕ ВЕРНУЛСЯ В РАБОТУ:$RESTORE_NOTE — глушу автомат"
     rm -f "$INFLIGHT"
-    { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
-      || log "маркер приёмки $ACCEPTED не записан"
+    write_accepted "$WANT" || true
     set_off
     window_close "$WIN" failed "доставлено и принято, но контур не вернулся:$RESTORE_NOTE" f
     tg_durable "🆘 SofaScore: код ${WANT:0:8} доставлен и приёмка сошлась, НО контур не вернулся в рабочее состояние —$RESTORE_NOTE Кампания будет стоять, пока это не поправят. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
@@ -1488,8 +1496,7 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   # delivered пишется ПОСЛЕДНИМ (план 1245 §3.3): фаза finishing → снятие INFLIGHT → $ACCEPTED → исход.
   win_write "$WIN" "DELIVERY_PHASE=finishing" || true
   rm -f "$INFLIGHT"
-  { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
-    || log "маркер приёмки $ACCEPTED не записан"
+  write_accepted "$WANT" || true
   window_close "$WIN" delivered "приёмка подтверждена" t
   exit 0
 fi

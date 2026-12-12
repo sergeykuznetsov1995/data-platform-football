@@ -18,7 +18,7 @@ transfermarkt_load_env() {
   [ -r "$file" ] || { echo "нет env-файла контура: $file" >&2; return 2; }
   for stale in $(compgen -e TM_) $(compgen -e TRANSFERMARKT_); do
     case "$stale" in
-      TRANSFERMARKT_ENV_FILE|TRANSFERMARKT_DEPLOY_LOCK|TRANSFERMARKT_DEPLOY_LOCK_FD|TRANSFERMARKT_DEPLOY_METADB_TIMEOUT|TRANSFERMARKT_LEDGER_MAX_AGE_DAYS) ;;
+      TRANSFERMARKT_ENV_FILE|TRANSFERMARKT_DEPLOY_LOCK|TRANSFERMARKT_DEPLOY_LOCK_FD|TRANSFERMARKT_DEPLOY_METADB_TIMEOUT|TRANSFERMARKT_LEDGER_MAX_AGE_DAYS|TRANSFERMARKT_ROTATE_*) ;;
       *) unset -v "$stale" ;;
     esac
   done

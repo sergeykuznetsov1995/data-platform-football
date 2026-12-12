@@ -120,6 +120,15 @@ mk_marker(){
 said_today(){ is_plain "$1"; }
 mark_said(){ mk_marker "$1" || log "не смог поставить отметку $1 — сообщение повторится следующим заходом"; }
 set_off(){ mk_marker "$OFF" || log "ВЫКЛЮЧАТЕЛЬ $OFF НЕ ЗАПИСАН — следующий тик не остановится"; }
+write_accepted(){
+  if odd_path "$ACCEPTED" || ! mk_marker "$ACCEPTED.tmp" \
+     || ! { printf '%s\n' "$1" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+     || ! is_plain "$ACCEPTED"; then
+    rm -f "$ACCEPTED.tmp" 2>/dev/null
+    log "маркер приёмки $ACCEPTED не записан"
+    return 1
+  fi
+}
 tg(){
   local text="$*" resp tok_esc
   if [ ! -f "$TG_ENV" ]; then log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $TG_ENV): $text"; return 1; fi
@@ -297,6 +306,25 @@ mounts_all_in(){  # mounts_all_in <дерево>: scheduler ≥ 5 монтов �
   a=$(transfermarkt_mounts_in "$SCHED" "$RELEASES_DIR" "$1" 5)
   b=$(transfermarkt_mounts_in "$GW" "$RELEASES_DIR" "$1" 1)
   case "$a$b" in *X*) echo X ;; 11) echo 1 ;; *) echo 0 ;; esac
+}
+# Если откат не подтверждён и монты остались не на $OLD (включая случай, когда прямой deploy.sh
+# или restore_state new уже снял паузу с DAG на $NEW), гасим RESTORE_PENDING (чтобы EXIT-trap не
+# распаузил DAG обратно) и принудительно ставим все активные DAG контура на паузу.
+quarantine_unrolled_new(){
+  local old="$1" d cur
+  [ "$(mounts_all_in "$old")" = 1 ] && return 0
+  RESTORE_PENDING=""
+  for d in $CORE_DAGS; do
+    cur=$(metadb "SELECT coalesce((SELECT CASE WHEN is_paused THEN 't' ELSE 'f' END FROM dag WHERE dag_id='$d'),'-');")
+    case "$cur" in
+      f) restore_pause "$d" t || true ;;
+      X|'')
+        if ! sched airflow dags pause "$d"; then
+          metadb "UPDATE dag SET is_paused=true WHERE dag_id='$d';" >/dev/null || true
+        fi ;;
+    esac
+  done
+  RESTORE_NOTE="$RESTORE_NOTE монты не вернулись на $old — активные DAG принудительно поставлены на паузу, чтобы не запустить сбор на непринятом дереве;"
 }
 gateway_health_ok(){  # 1 / 0 / X по пробе transfermarkt_gateway_health_ok из env.sh
   local rc=0
@@ -567,6 +595,7 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
   [ "$rrc" = 0 ] || ROLLBACK_NOTE="$ROLLBACK_NOTE deploy.sh старого дерева вернул $rrc."
   transfermarkt_load_env "$ENV_FILE"
   [ "$(env_file_value TRANSFERMARKT_RELEASE_ROOT)" = "$old" ] || { log "ENV-ФАЙЛ НЕ ВЕРНУЛСЯ К $old"; return 1; }
+  [ "$(mounts_all_in "$old")" = 1 ] || { log "МОНТЫ КОНТЕЙНЕРОВ НЕ ВЕРНУЛИСЬ К $old — паузы из снимка не восстанавливаю"; return 1; }
   RESTORE_PENDING=1
   restore_state
   deadline=$(( $(date -u +%s) + ACCEPT_WAIT ))
@@ -865,7 +894,7 @@ if [ "$frc" != 0 ]; then
   lock_alert "flock отказал кодом $frc (не конкуренция)"
   exit 1
 fi
-for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$BEHIND" "$DRAIN" "$DRAIN.tmp" \
+for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$ACCEPTED.tmp" "$SNAPSHOT" "$SNAPSHOT.tmp" "$BEHIND" "$DRAIN" "$DRAIN.tmp" \
          "$STATE"/transfermarkt-auto-deliver-attempted-* "$STATE"/transfermarkt-window-*.env; do
   if odd_path "$p"; then
     log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
@@ -995,6 +1024,7 @@ if is_plain "$INFLIGHT"; then
     why=$(streak_tail)
     tg_durable "Transfermarkt: прошлая доставка оборвалась на середине. Откат на $OLD подтверждён.${ROLLBACK_NOTE}$why Лог: $LOG"
   else
+    quarantine_unrolled_new "$OLD"
     infl_close needs-hands "обрыв доставки, откат на $OLD не подтверждён" f
     tg_durable "Transfermarkt: прошлая доставка оборвалась И откат на $OLD не подтверждён.${ROLLBACK_NOTE}${RESTORE_NOTE:+ Не вернулось:$RESTORE_NOTE} НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     set_off
@@ -1414,8 +1444,8 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
     started_before=$(inspect -f '{{.State.StartedAt}}' "$SCHED")
     if rollback_to_old "$OLD" "$started_before"; then
       rm -f "$INFLIGHT"
-    elif [ "$(mounts_all_in "$OLD")" != 1 ]; then
-      RESTORE_PENDING=""
+    else
+      quarantine_unrolled_new "$OLD"
     fi
     flag_clear
     set_off
@@ -1425,8 +1455,7 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   flag_clear
   if [ "$restored" != 1 ]; then
     rm -f "$INFLIGHT"
-    { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
-      || log "маркер приёмки $ACCEPTED не записан"
+    write_accepted "$WANT" || true
     set_off
     window_close "$WIN" failed "доставлено и принято, но контур не вернулся:$RESTORE_NOTE" f
     tg_durable "Transfermarkt: код ${WANT:0:8} доставлен и приёмка сошлась, НО паузы/пулы не вернулись к снимку —$RESTORE_NOTE НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
@@ -1440,8 +1469,7 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   tg_durable "Transfermarkt: доставлено ${WANT:0:8} → $NEW, приёмка подтверждена (4 DAG перечитаны после старта нового scheduler'а, ошибок импорта нет, шлюз healthy в transfermarkt-gw, монты в новом дереве, /health transfermarkt-only, TM-пулы по streams, исходные паузы). Деревьев release-*: $n.${extra}"
   win_write "$WIN" "DELIVERY_PHASE=finishing" || true
   rm -f "$INFLIGHT"
-  { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
-    || log "маркер приёмки $ACCEPTED не записан"
+  write_accepted "$WANT" || true
   window_close "$WIN" delivered "приёмка подтверждена" t
   exit 0
 fi
@@ -1480,11 +1508,8 @@ if rollback_to_old "$OLD" "$started_before"; then
     tg_durable "$msg"
   fi
 else
+  quarantine_unrolled_new "$OLD"
   flag_clear
-  if [ "$(mounts_all_in "$OLD")" != 1 ]; then
-    RESTORE_PENDING=""
-    RESTORE_NOTE="$RESTORE_NOTE монты не вернулись на $OLD — паузы DAG сохранены, чтобы не запустить сбор на непринятом дереве;"
-  fi
   log "ОТКАТ НЕ ПОДТВЕРЖДЁН — глушу автомат, маркер доставки оставляю"
   tg_durable "Transfermarkt: доставка ${WANT:0:8} провалилась (rc=$rc) И откат на $OLD не подтверждён.${ROLLBACK_NOTE}${RESTORE_NOTE:+ Не вернулось:$RESTORE_NOTE} НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
   set_off

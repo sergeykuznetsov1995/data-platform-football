@@ -610,3 +610,101 @@ def test_watchdogs_flock_contention_returns_zero_without_masking_oserror(
     (tmp_path / "broken.json.lock").mkdir()
     with pytest.raises(OSError):
         espn_stall_watch.main(["--dry-run", "--state", str(broken_state)])
+
+
+@pytest.mark.unit
+def test_round2_transfermarkt_quarantine_rotate_vars_clubelo_check_and_write_accepted(
+    tmp_path: Path,
+) -> None:
+    from tests.unit.deploy.test_transfermarkt_delivery_scripts import DAGS, Stand as TmStand
+    from tests.unit.deploy.test_clubelo_delivery_script import Stand as CeStand
+
+    # 1. Transfermarkt: failed rollback when mounts remain on $NEW never unpauses DAGs on $NEW,
+    #    clears RESTORE_PENDING (preventing EXIT trap unpause), and actively force-pauses DAGs.
+    tm_root = tmp_path / "tm"
+    tm_root.mkdir()
+    tm_stand = TmStand(tm_root)
+    # Simulate deploy.sh on $OLD repinning env to $OLD (rc=6 at scheduler-up), leaving mounts on $NEW!
+    bad_old_deploy = tm_stand.old / "deploy" / "transfermarkt" / "deploy.sh"
+    _write_file_atomic(
+        bad_old_deploy,
+        "#!/usr/bin/env bash\n"
+        'sed -i "s#^TRANSFERMARKT_RELEASE_ROOT=.*#TRANSFERMARKT_RELEASE_ROOT=$1#" "$TRANSFERMARKT_ENV_FILE"\n'
+        "exit 6\n",
+        mode=0o755,
+    )
+    for d in DAGS:
+        tm_stand.put(f"paused_{d}", "f")
+    res = tm_stand.probe(
+        f'RESTORE_PENDING=1\n'
+        f'if ! rollback_to_old "{tm_stand.old}" "2026-09-24T01:00:00Z"; then\n'
+        f'  quarantine_unrolled_new "{tm_stand.old}"\n'
+        f'  exit 1\n'
+        f'fi\n'
+    )
+    assert res.returncode == 1
+    for d in DAGS:
+        assert (tm_stand.state / f"paused_{d}").read_text().strip() == "t", (
+            f"{d} remained unpaused on unrolled $NEW!"
+        )
+
+    # 2. Transfermarkt env.sh preserves TRANSFERMARKT_ROTATE_* for rotate_state.sh
+    env_file = tmp_path / "rot.env"
+    _write_file_atomic(env_file, "TRANSFERMARKT_RELEASE_ROOT=/opt/tm/release-1\n")
+    rot_res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'. "{ROOT / "deploy" / "transfermarkt" / "env.sh"}"; '
+            'transfermarkt_load_env "$1" && printf "%s" "${TRANSFERMARKT_ROTATE_KEEP_TREES:-}"',
+            "x",
+            str(env_file),
+        ],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "TRANSFERMARKT_ROTATE_KEEP_TREES": "9",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert rot_res.returncode == 0 and rot_res.stdout == "9"
+
+    # 3. ClubElo --check does NOT delete $STATE/clubelo-compat-blocked-*
+    ce_root = tmp_path / "ce"
+    ce_root.mkdir()
+    ce_stand = CeStand(ce_root)
+    marker = ce_stand.state / "clubelo-compat-blocked-deadbeef1234-cafebabe1234"
+    marker.touch()
+    ce_stand.master({"scrapers/clubelo/daily.py": "VERSION = 2\n"})
+    ce_chk = ce_stand.run("--check")
+    assert ce_chk.returncode == 0, ce_chk.stdout + ce_chk.stderr
+    assert marker.exists(), "ClubElo --check must not delete compat-blocked markers in $STATE"
+
+    # 4. write_accepted rejects symlink $ACCEPTED.tmp without following it
+    for rel_script in ("deploy/sofascore/auto_deliver.sh", "deploy/transfermarkt/auto_deliver.sh"):
+        fn_body = _extract_shell_fn(ROOT / rel_script, "write_accepted")
+        victim = tmp_path / f"victim_{Path(rel_script).parent.name}"
+        _write_file_atomic(victim, "DO_NOT_OVERWRITE\n")
+        acc = tmp_path / f"acc_{Path(rel_script).parent.name}"
+        acc_tmp = Path(f"{acc}.tmp")
+        if acc_tmp.exists() or acc_tmp.is_symlink():
+            acc_tmp.unlink()
+        acc_tmp.symlink_to(victim)
+        w_res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "is_plain(){ [ -f \"$1\" ] && [ ! -L \"$1\" ]; }\n"
+                "odd_path(){ { [ -e \"$1\" ] || [ -L \"$1\" ]; } && ! is_plain \"$1\"; }\n"
+                "mk_marker(){ odd_path \"$1\" && return 1; { : > \"$1\"; } 2>/dev/null && is_plain \"$1\"; }\n"
+                "log(){ :; }\n"
+                f"ACCEPTED={str(acc)!r}\n"
+                f"{fn_body}\n"
+                "write_accepted deadbeef\n",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert w_res.returncode == 1
+        assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE\n"
+        assert not acc.exists()
