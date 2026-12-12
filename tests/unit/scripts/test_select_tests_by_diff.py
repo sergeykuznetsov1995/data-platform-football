@@ -683,3 +683,151 @@ def test_real_git_bad_ref_exit_three(tmp_path, monkeypatch, capsys):
     assert code == 3
     assert captured.out == ''
     assert captured.err.strip() != ''
+
+
+# ---------------------------------------------------------------------------
+# Group 11: blind-spot regressions (cross-source stems, shared proxy/schemas,
+#           docs SQL/CSV, .gitignore, README contracts, AST direct importers)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_source_stem_collision_does_not_mask_missing_own_tests():
+    """scrapers/understat/parsers.py must NOT be satisfied by foreign parsers tests."""
+    foreign_only = [
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'tests/unit/scrapers/test_fotmob_parsers.py',
+        'tests/unit/scrapers/test_whoscored_discovery_parsers.py',
+    ]
+    verdict, payload = mod.select_tests(
+        ['scrapers/understat/parsers.py'], foreign_only
+    )
+    assert verdict == 'full'
+    assert payload == [('scrapers/understat/parsers.py', 'no-test-mapping')]
+
+
+def test_cross_source_stem_filters_foreign_noise_when_own_test_exists():
+    pool = [
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'tests/unit/scrapers/test_fotmob_parsers.py',
+        'tests/unit/scrapers/test_understat_parsers.py',
+    ]
+    verdict, payload = mod.select_tests(['scrapers/understat/parsers.py'], pool)
+    assert verdict == 'list'
+    assert payload == ['tests/unit/scrapers/test_understat_parsers.py']
+
+
+@pytest.mark.parametrize(
+    ('changed', 'reason'),
+    [
+        ('scrapers/schemas/fbref.py', 'scraper-schemas'),
+        ('scrapers/schemas/whoscored.py', 'scraper-schemas'),
+        ('scrapers/schemas/common.py', 'scraper-schemas'),
+        ('scripts/proxy_filter/filter_proxy.py', 'shared-proxy'),
+        ('scripts/fbref_proxy/filter_proxy.py', 'shared-proxy'),
+        ('scripts/flaresolverr_extended.py', 'shared-proxy'),
+    ],
+)
+def test_shared_schemas_and_proxy_gateways_escalate_to_full(changed, reason):
+    verdict, payload = mod.select_tests([changed], AVAILABLE)
+    assert verdict == 'full'
+    assert payload == [(changed, reason)]
+
+
+@pytest.mark.parametrize('src', ['capology', 'matchhistory', 'sofifa'])
+def test_all_eleven_known_sources_recognized_for_configs(src):
+    own_test = f'tests/unit/scrapers/test_{src}_scraper.py'
+    verdict, payload = mod.select_tests(
+        [f'configs/{src}/targets.json'], [own_test]
+    )
+    assert verdict == 'list'
+    assert payload == [own_test]
+
+
+def test_docs_sql_maps_by_stem_and_unreferenced_csv_or_gitignore_escalates():
+    sql_test = 'tests/unit/sql/test_fbref_male_completeness_control_sql.py'
+    verdict, payload = mod.select_tests(
+        ['docs/operations/sql/fbref_male_completeness_control.sql'],
+        [*AVAILABLE, sql_test],
+    )
+    assert verdict == 'list'
+    assert payload == [sql_test]
+
+    for unref in (
+        'docs/research/fotmob-scope/untested.csv',
+        '.gitignore',
+    ):
+        v_unref, p_unref = mod.select_tests([unref], AVAILABLE)
+        assert v_unref == 'full'
+        assert p_unref == [(unref, 'no-test-mapping')]
+
+
+def test_disk_ast_imports_and_literal_path_references_selected(tmp_path):
+    """Real on-disk tests/unit resolves AST imports, Path segments, and README contracts."""
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_understat_anomalies.py',
+        'from scrapers.understat.parsers import parse_shot\n'
+        'def test_x():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'def test_foreign():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/sql/test_clubelo_sql.py',
+        'from pathlib import Path\n'
+        'AUDIT = Path("scripts") / "audit_silver_charter.py"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_gate.py',
+        'def test_g(repo_root):\n    assert (repo_root / ".gitignore").is_file()\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_espn_doc_contract.py',
+        'DOC = "deploy/espn/README.md"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_fotmob_csv.py',
+        'CSV = "docs/research/fotmob-scope/scope-registry.csv"\n',
+    )
+    avail = mod.scan_available_tests(tmp_path)
+
+    # 1. Understat module selects its AST importer and drops foreign espn_parsers
+    v1, p1 = mod.select_tests(
+        ['scrapers/understat/parsers.py'], avail, repo_root=tmp_path
+    )
+    assert v1 == 'list'
+    assert p1 == ['tests/unit/scrapers/test_understat_anomalies.py']
+
+    # 2. Path segment resolution for scripts/audit_silver_charter.py
+    v2, p2 = mod.select_tests(
+        ['scripts/audit_silver_charter.py'], avail, repo_root=tmp_path
+    )
+    assert v2 == 'list'
+    assert p2 == ['tests/unit/sql/test_clubelo_sql.py']
+
+    # 3. .gitignore, CSV under docs/, and contract-tested deploy/espn/README.md
+    v3, p3 = mod.select_tests(['.gitignore'], avail, repo_root=tmp_path)
+    assert v3 == 'list'
+    assert p3 == ['tests/unit/scripts/test_gate.py']
+
+    v4, p4 = mod.select_tests(
+        ['docs/research/fotmob-scope/scope-registry.csv'],
+        avail,
+        repo_root=tmp_path,
+    )
+    assert v4 == 'list'
+    assert p4 == ['tests/unit/scripts/test_fotmob_csv.py']
+
+    v5, p5 = mod.select_tests(
+        ['deploy/espn/README.md', 'docs/operations/unreferenced.md'],
+        avail,
+        repo_root=tmp_path,
+    )
+    assert v5 == 'list'
+    assert p5 == ['tests/unit/deploy/test_espn_doc_contract.py']
