@@ -1,26 +1,27 @@
 # Изолированный sofascore-стек (#951/#999): монтируется поверх dags/.airflowignore
-# дерева релиза (deploy/sofascore/airflow.compose.yaml). Активны в контуре ровно семь
-# DAG: dag_ingest_sofascore, dag_backfill_sofascore_all_mens,
-# dag_refresh_sofascore_all_mens, dag_players_sofascore_all_mens (#1374),
-# два мини-DAG контура — dag_sofascore_manifest_maintenance,
-# dag_sofascore_schedule_maintenance — и dag_replay_sofascore_raw (ручной оффлайн-реплей,
-# создаётся paused-on-create; лежат в dags/ репозитория; на общем scheduler'е
-# их прячет dags/.airflowignore). Триггеры дейли и её хвоста ушли с #1370.
-# ВНИМАНИЕ: движок regexp здесь RE2 (не Python re) — negative lookahead (?!...)
-# НЕ поддерживается и молча игнорируется. Поэтому — явный блок-лист.
-# dag_backup_whoscored_storage.py содержит WhoScored-якорь на уровне модуля и
-# УРОНИТ импорт DagBag, dag_accept_/dag_trigger_fotmob — чужие.
-# Реплеи чужих источников блокируем явно по источнику; dag_replay_sofascore_raw —
-# наш контурный replay (#1367) и контуром допускается.
-^configs/
-^scripts/
-^sql/
-^utils/
-^dag_(accept|backup|bootstrap|canary|discover|e3|iceberg|master|proxy|superset|transform)_
-^dag_replay_(fbref|fotmob|transfermarkt|understat|whoscored)[a-z0-9_]*\.py$
-^dag_backfill_(fbref|fotmob|transfermarkt|transfermarkt_referees|understat|whoscored)\.py$
-^dag_sofascore_pipeline\.py$
-^dag_trigger_fotmob_daily\.py$
-^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofifa|transfermarkt|transfermarkt_referees|understat|whoscored)\.py$
-^dag_dq_transfermarkt_referees\.py$
-^dag_fbref_history_controller\.py$
+# дерева релиза (deploy/sofascore/airflow.compose.yaml). В DagBag допускаются ТОЛЬКО
+# ровно семь DAG-файлов контура:
+#   - dag_ingest_sofascore.py
+#   - dag_backfill_sofascore_all_mens.py
+#   - dag_refresh_sofascore_all_mens.py
+#   - dag_players_sofascore_all_mens.py
+#   - dag_sofascore_manifest_maintenance.py
+#   - dag_sofascore_schedule_maintenance.py
+#   - dag_replay_sofascore_raw.py
+#
+# Движок regexp в Airflow — RE2 (negative lookahead (?!...) не поддерживается и молча
+# игнорируется; символ '#' срезается как комментарий). Поэтому белый список записан
+# математическим дополнением префиксного дерева (как в deploy/whoscored/.airflowignore):
+# отсекаются любые подкаталоги (configs, plugins, scripts, sql, utils, __pycache__) и
+# любые существующие или будущие чужие файлы в dags/.
+^(?:configs|plugins|scripts|sql|utils|__pycache__)(?:$|/)
+^(?:$|[^d])
+^d(?:$|[^a])
+^da(?:$|[^g])
+^dag(?:$|[^_])
+^dag_(?:$|[^biprs])
+^(?:dag_b(?:$|[^a])|dag_ba(?:$|[^c])|dag_bac(?:$|[^k])|dag_back(?:$|[^f])|dag_backf(?:$|[^i])|dag_backfi(?:$|[^l])|dag_backfil(?:$|[^l])|dag_backfill(?:$|[^_])|dag_backfill_(?:$|[^s])|dag_backfill_s(?:$|[^o])|dag_backfill_so(?:$|[^f])|dag_backfill_sof(?:$|[^a])|dag_backfill_sofa(?:$|[^s])|dag_backfill_sofas(?:$|[^c])|dag_backfill_sofasc(?:$|[^o])|dag_backfill_sofasco(?:$|[^r])|dag_backfill_sofascor(?:$|[^e])|dag_backfill_sofascore(?:$|[^_])|dag_backfill_sofascore_(?:$|[^a])|dag_backfill_sofascore_a(?:$|[^l])|dag_backfill_sofascore_al(?:$|[^l])|dag_backfill_sofascore_all(?:$|[^_])|dag_backfill_sofascore_all_(?:$|[^m])|dag_backfill_sofascore_all_m(?:$|[^e])|dag_backfill_sofascore_all_me(?:$|[^n])|dag_backfill_sofascore_all_men(?:$|[^s])|dag_backfill_sofascore_all_mens(?:$|[^.])|dag_backfill_sofascore_all_mens\.(?:$|[^p])|dag_backfill_sofascore_all_mens\.p(?:$|[^y])|dag_backfill_sofascore_all_mens\.py(?:.|\n))
+^(?:dag_i(?:$|[^n])|dag_in(?:$|[^g])|dag_ing(?:$|[^e])|dag_inge(?:$|[^s])|dag_inges(?:$|[^t])|dag_ingest(?:$|[^_])|dag_ingest_(?:$|[^s])|dag_ingest_s(?:$|[^o])|dag_ingest_so(?:$|[^f])|dag_ingest_sof(?:$|[^a])|dag_ingest_sofa(?:$|[^s])|dag_ingest_sofas(?:$|[^c])|dag_ingest_sofasc(?:$|[^o])|dag_ingest_sofasco(?:$|[^r])|dag_ingest_sofascor(?:$|[^e])|dag_ingest_sofascore(?:$|[^.])|dag_ingest_sofascore\.(?:$|[^p])|dag_ingest_sofascore\.p(?:$|[^y])|dag_ingest_sofascore\.py(?:.|\n))
+^(?:dag_p(?:$|[^l])|dag_pl(?:$|[^a])|dag_pla(?:$|[^y])|dag_play(?:$|[^e])|dag_playe(?:$|[^r])|dag_player(?:$|[^s])|dag_players(?:$|[^_])|dag_players_(?:$|[^s])|dag_players_s(?:$|[^o])|dag_players_so(?:$|[^f])|dag_players_sof(?:$|[^a])|dag_players_sofa(?:$|[^s])|dag_players_sofas(?:$|[^c])|dag_players_sofasc(?:$|[^o])|dag_players_sofasco(?:$|[^r])|dag_players_sofascor(?:$|[^e])|dag_players_sofascore(?:$|[^_])|dag_players_sofascore_(?:$|[^a])|dag_players_sofascore_a(?:$|[^l])|dag_players_sofascore_al(?:$|[^l])|dag_players_sofascore_all(?:$|[^_])|dag_players_sofascore_all_(?:$|[^m])|dag_players_sofascore_all_m(?:$|[^e])|dag_players_sofascore_all_me(?:$|[^n])|dag_players_sofascore_all_men(?:$|[^s])|dag_players_sofascore_all_mens(?:$|[^.])|dag_players_sofascore_all_mens\.(?:$|[^p])|dag_players_sofascore_all_mens\.p(?:$|[^y])|dag_players_sofascore_all_mens\.py(?:.|\n))
+^(?:dag_r(?:$|[^e])|dag_re(?:$|[^fp])|dag_ref(?:$|[^r])|dag_rep(?:$|[^l])|dag_refr(?:$|[^e])|dag_repl(?:$|[^a])|dag_refre(?:$|[^s])|dag_repla(?:$|[^y])|dag_refres(?:$|[^h])|dag_replay(?:$|[^_])|dag_refresh(?:$|[^_])|dag_replay_(?:$|[^s])|dag_refresh_(?:$|[^s])|dag_replay_s(?:$|[^o])|dag_refresh_s(?:$|[^o])|dag_replay_so(?:$|[^f])|dag_refresh_so(?:$|[^f])|dag_replay_sof(?:$|[^a])|dag_refresh_sof(?:$|[^a])|dag_replay_sofa(?:$|[^s])|dag_refresh_sofa(?:$|[^s])|dag_replay_sofas(?:$|[^c])|dag_refresh_sofas(?:$|[^c])|dag_replay_sofasc(?:$|[^o])|dag_refresh_sofasc(?:$|[^o])|dag_replay_sofasco(?:$|[^r])|dag_refresh_sofasco(?:$|[^r])|dag_replay_sofascor(?:$|[^e])|dag_refresh_sofascor(?:$|[^e])|dag_replay_sofascore(?:$|[^_])|dag_refresh_sofascore(?:$|[^_])|dag_replay_sofascore_(?:$|[^r])|dag_refresh_sofascore_(?:$|[^a])|dag_replay_sofascore_r(?:$|[^a])|dag_refresh_sofascore_a(?:$|[^l])|dag_replay_sofascore_ra(?:$|[^w])|dag_refresh_sofascore_al(?:$|[^l])|dag_replay_sofascore_raw(?:$|[^.])|dag_refresh_sofascore_all(?:$|[^_])|dag_replay_sofascore_raw\.(?:$|[^p])|dag_refresh_sofascore_all_(?:$|[^m])|dag_replay_sofascore_raw\.p(?:$|[^y])|dag_refresh_sofascore_all_m(?:$|[^e])|dag_replay_sofascore_raw\.py(?:.|\n)|dag_refresh_sofascore_all_me(?:$|[^n])|dag_refresh_sofascore_all_men(?:$|[^s])|dag_refresh_sofascore_all_mens(?:$|[^.])|dag_refresh_sofascore_all_mens\.(?:$|[^p])|dag_refresh_sofascore_all_mens\.p(?:$|[^y])|dag_refresh_sofascore_all_mens\.py(?:.|\n))
+^(?:dag_s(?:$|[^o])|dag_so(?:$|[^f])|dag_sof(?:$|[^a])|dag_sofa(?:$|[^s])|dag_sofas(?:$|[^c])|dag_sofasc(?:$|[^o])|dag_sofasco(?:$|[^r])|dag_sofascor(?:$|[^e])|dag_sofascore(?:$|[^_])|dag_sofascore_(?:$|[^ms])|dag_sofascore_m(?:$|[^a])|dag_sofascore_s(?:$|[^c])|dag_sofascore_ma(?:$|[^n])|dag_sofascore_sc(?:$|[^h])|dag_sofascore_man(?:$|[^i])|dag_sofascore_sch(?:$|[^e])|dag_sofascore_mani(?:$|[^f])|dag_sofascore_sche(?:$|[^d])|dag_sofascore_manif(?:$|[^e])|dag_sofascore_sched(?:$|[^u])|dag_sofascore_manife(?:$|[^s])|dag_sofascore_schedu(?:$|[^l])|dag_sofascore_manifes(?:$|[^t])|dag_sofascore_schedul(?:$|[^e])|dag_sofascore_manifest(?:$|[^_])|dag_sofascore_schedule(?:$|[^_])|dag_sofascore_manifest_(?:$|[^m])|dag_sofascore_schedule_(?:$|[^m])|dag_sofascore_manifest_m(?:$|[^a])|dag_sofascore_schedule_m(?:$|[^a])|dag_sofascore_manifest_ma(?:$|[^i])|dag_sofascore_schedule_ma(?:$|[^i])|dag_sofascore_manifest_mai(?:$|[^n])|dag_sofascore_schedule_mai(?:$|[^n])|dag_sofascore_manifest_main(?:$|[^t])|dag_sofascore_schedule_main(?:$|[^t])|dag_sofascore_manifest_maint(?:$|[^e])|dag_sofascore_schedule_maint(?:$|[^e])|dag_sofascore_manifest_mainte(?:$|[^n])|dag_sofascore_schedule_mainte(?:$|[^n])|dag_sofascore_manifest_mainten(?:$|[^a])|dag_sofascore_schedule_mainten(?:$|[^a])|dag_sofascore_manifest_maintena(?:$|[^n])|dag_sofascore_schedule_maintena(?:$|[^n])|dag_sofascore_manifest_maintenan(?:$|[^c])|dag_sofascore_schedule_maintenan(?:$|[^c])|dag_sofascore_manifest_maintenanc(?:$|[^e])|dag_sofascore_schedule_maintenanc(?:$|[^e])|dag_sofascore_manifest_maintenance(?:$|[^.])|dag_sofascore_schedule_maintenance(?:$|[^.])|dag_sofascore_manifest_maintenance\.(?:$|[^p])|dag_sofascore_schedule_maintenance\.(?:$|[^p])|dag_sofascore_manifest_maintenance\.p(?:$|[^y])|dag_sofascore_schedule_maintenance\.p(?:$|[^y])|dag_sofascore_manifest_maintenance\.py(?:.|\n)|dag_sofascore_schedule_maintenance\.py(?:.|\n))

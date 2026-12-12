@@ -109,6 +109,13 @@ echo "import_error=$errs"
 $PSQL "SELECT dag_id, is_paused, is_active FROM dag WHERE dag_id LIKE '%sofascore%' ORDER BY 1;"
 active=$($PSQL "SELECT count(*) FROM dag WHERE dag_id IN ($CONTOUR_DAGS_SQL) AND is_active=true;")
 [ "$active" = "$CONTOUR_DAGS_N" ] && ok "$CONTOUR_DAGS_N DAG контура активны" || fail "активных DAG контура: $active из $CONTOUR_DAGS_N"
+foreign=$($PSQL "SELECT count(*) FROM dag WHERE is_active=true AND dag_id NOT IN ($CONTOUR_DAGS_SQL);")
+if [ "$foreign" = "0" ]; then
+  ok "чужих активных DAG нет (0)"
+else
+  $PSQL "SELECT dag_id, is_paused FROM dag WHERE is_active=true AND dag_id NOT IN ($CONTOUR_DAGS_SQL) ORDER BY 1;"
+  fail "чужих активных DAG в метабазе: '${foreign:-?}'"
+fi
 
 echo
 echo "== 5. Состояние кампании =="
