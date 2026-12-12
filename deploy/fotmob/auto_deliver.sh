@@ -359,6 +359,15 @@ check_airflowignore(){
       note="не проверено: некорректный ответ SHA256"
     elif [ "$host_sum" != "$container_sum" ]; then
       note="РАСХОЖДЕНИЕ: контейнерный /opt/airflow/dags/.airflowignore отличается от bind Source $source; нужен рестарт scheduler в паузе между волнами"
+    elif [ -f "$TREE/deploy/fotmob/isolated.airflowignore" ]; then
+      repo_sum=$(sha256sum -- "$TREE/deploy/fotmob/isolated.airflowignore" 2>/dev/null || true)
+      repo_sum=${repo_sum%% *}
+      if [[ "$repo_sum" =~ ^[[:xdigit:]]{64}$ ]] && [ "$host_sum" != "$repo_sum" ]; then
+        note="РАСХОЖДЕНИЕ: хостовый bind Source $source отличается от эталона релиза deploy/fotmob/isolated.airflowignore; синхронизируйте хостовый блок-лист in-place (append/cat >)"
+      else
+        log "AIRFLOWIGNORE: SHA256 контейнера, bind Source и эталона релиза совпадают"
+        return 0
+      fi
     else
       log "AIRFLOWIGNORE: SHA256 контейнера и bind Source совпадают"
       return 0

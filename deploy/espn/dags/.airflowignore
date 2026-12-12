@@ -1,0 +1,10 @@
+# Изолированный контур ESPN (#1507): монтируется с каталогом deploy/espn/dags в /opt/airflow/dags.
+# Белый список DagBag (RE2 complement-whitelist, без negative lookahead и без '#'):
+#   - dag_espn_current.py
+#   - dag_espn_history.py
+^(?:$|[^d])
+^d(?:$|[^a])
+^da(?:$|[^g])
+^dag(?:$|[^_])
+^dag_(?:$|[^e])
+^(?:dag_e(?:$|[^s])|dag_es(?:$|[^p])|dag_esp(?:$|[^n])|dag_espn(?:$|[^_])|dag_espn_(?:$|[^ch])|dag_espn_c(?:$|[^u])|dag_espn_h(?:$|[^i])|dag_espn_cu(?:$|[^r])|dag_espn_hi(?:$|[^s])|dag_espn_cur(?:$|[^r])|dag_espn_his(?:$|[^t])|dag_espn_curr(?:$|[^e])|dag_espn_hist(?:$|[^o])|dag_espn_curre(?:$|[^n])|dag_espn_histo(?:$|[^r])|dag_espn_curren(?:$|[^t])|dag_espn_histor(?:$|[^y])|dag_espn_current(?:$|[^.])|dag_espn_history(?:$|[^.])|dag_espn_current\.(?:$|[^p])|dag_espn_history\.(?:$|[^p])|dag_espn_current\.p(?:$|[^y])|dag_espn_history\.p(?:$|[^y])|dag_espn_current\.py(?:.|\n)|dag_espn_history\.py(?:.|\n))

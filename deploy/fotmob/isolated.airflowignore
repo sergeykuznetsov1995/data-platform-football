@@ -63,3 +63,19 @@
 # v2.11 (08.12.2026, #2044): новый чужой для изолята FotMob даг — dag_transform_clubelo_silver
 # (Silver ClubElo, живёт на общем scheduler, не в изоляте). Дописано append-ом.
 ^dag_transform_clubelo_silver\.py$
+
+# v2.12 (12.12.2026, ADL-P0-04): фильтрация plugins/__pycache__ и RE2 complement-whitelist
+# ровно на 7 DAG изолята FotMob. Дописано append-ом для сохранения инода file-bind на хосте;
+# любые новые чужие DAG в dags/ блокируются автоматически без ручного дописывания.
+^(?:configs|plugins|scripts|sql|utils|__pycache__)(?:$|/)
+^(?:$|[^d])
+^d(?:$|[^a])
+^da(?:$|[^g])
+^dag(?:$|[^_])
+^dag_(?:$|[^bciort])
+^(?:dag_b(?:$|[^a])|dag_ba(?:$|[^c])|dag_bac(?:$|[^k])|dag_back(?:$|[^f])|dag_backf(?:$|[^i])|dag_backfi(?:$|[^l])|dag_backfil(?:$|[^l])|dag_backfill(?:$|[^_])|dag_backfill_(?:$|[^f])|dag_backfill_f(?:$|[^o])|dag_backfill_fo(?:$|[^t])|dag_backfill_fot(?:$|[^m])|dag_backfill_fotm(?:$|[^o])|dag_backfill_fotmo(?:$|[^b])|dag_backfill_fotmob(?:$|[^.])|dag_backfill_fotmob\.(?:$|[^p])|dag_backfill_fotmob\.p(?:$|[^y])|dag_backfill_fotmob\.py(?:.|\n))
+^(?:dag_c(?:$|[^o])|dag_co(?:$|[^l])|dag_col(?:$|[^l])|dag_coll(?:$|[^e])|dag_colle(?:$|[^c])|dag_collec(?:$|[^t])|dag_collect(?:$|[^_])|dag_collect_(?:$|[^f])|dag_collect_f(?:$|[^o])|dag_collect_fo(?:$|[^t])|dag_collect_fot(?:$|[^m])|dag_collect_fotm(?:$|[^o])|dag_collect_fotmo(?:$|[^b])|dag_collect_fotmob(?:$|[^_])|dag_collect_fotmob_(?:$|[^p])|dag_collect_fotmob_p(?:$|[^l])|dag_collect_fotmob_pl(?:$|[^a])|dag_collect_fotmob_pla(?:$|[^y])|dag_collect_fotmob_play(?:$|[^e])|dag_collect_fotmob_playe(?:$|[^r])|dag_collect_fotmob_player(?:$|[^s])|dag_collect_fotmob_players(?:$|[^.])|dag_collect_fotmob_players\.(?:$|[^p])|dag_collect_fotmob_players\.p(?:$|[^y])|dag_collect_fotmob_players\.py(?:.|\n))
+^(?:dag_i(?:$|[^n])|dag_in(?:$|[^g])|dag_ing(?:$|[^e])|dag_inge(?:$|[^s])|dag_inges(?:$|[^t])|dag_ingest(?:$|[^_])|dag_ingest_(?:$|[^f])|dag_ingest_f(?:$|[^o])|dag_ingest_fo(?:$|[^t])|dag_ingest_fot(?:$|[^m])|dag_ingest_fotm(?:$|[^o])|dag_ingest_fotmo(?:$|[^b])|dag_ingest_fotmob(?:$|[^.])|dag_ingest_fotmob\.(?:$|[^p])|dag_ingest_fotmob\.p(?:$|[^y])|dag_ingest_fotmob\.py(?:.|\n))
+^(?:dag_o(?:$|[^r])|dag_or(?:$|[^c])|dag_orc(?:$|[^h])|dag_orch(?:$|[^e])|dag_orche(?:$|[^s])|dag_orches(?:$|[^t])|dag_orchest(?:$|[^r])|dag_orchestr(?:$|[^a])|dag_orchestra(?:$|[^t])|dag_orchestrat(?:$|[^e])|dag_orchestrate(?:$|[^_])|dag_orchestrate_(?:$|[^f])|dag_orchestrate_f(?:$|[^o])|dag_orchestrate_fo(?:$|[^t])|dag_orchestrate_fot(?:$|[^m])|dag_orchestrate_fotm(?:$|[^o])|dag_orchestrate_fotmo(?:$|[^b])|dag_orchestrate_fotmob(?:$|[^.])|dag_orchestrate_fotmob\.(?:$|[^p])|dag_orchestrate_fotmob\.p(?:$|[^y])|dag_orchestrate_fotmob\.py(?:.|\n))
+^(?:dag_r(?:$|[^e])|dag_re(?:$|[^f])|dag_ref(?:$|[^r])|dag_refr(?:$|[^e])|dag_refre(?:$|[^s])|dag_refres(?:$|[^h])|dag_refresh(?:$|[^_])|dag_refresh_(?:$|[^f])|dag_refresh_f(?:$|[^o])|dag_refresh_fo(?:$|[^t])|dag_refresh_fot(?:$|[^m])|dag_refresh_fotm(?:$|[^o])|dag_refresh_fotmo(?:$|[^b])|dag_refresh_fotmob(?:$|[^._])|dag_refresh_fotmob\.(?:$|[^p])|dag_refresh_fotmob_(?:$|[^c])|dag_refresh_fotmob\.p(?:$|[^y])|dag_refresh_fotmob_c(?:$|[^1])|dag_refresh_fotmob\.py(?:.|\n)|dag_refresh_fotmob_c1(?:$|[^.])|dag_refresh_fotmob_c1\.(?:$|[^p])|dag_refresh_fotmob_c1\.p(?:$|[^y])|dag_refresh_fotmob_c1\.py(?:.|\n))
+^(?:dag_t(?:$|[^r])|dag_tr(?:$|[^i])|dag_tri(?:$|[^g])|dag_trig(?:$|[^g])|dag_trigg(?:$|[^e])|dag_trigge(?:$|[^r])|dag_trigger(?:$|[^_])|dag_trigger_(?:$|[^f])|dag_trigger_f(?:$|[^o])|dag_trigger_fo(?:$|[^t])|dag_trigger_fot(?:$|[^m])|dag_trigger_fotm(?:$|[^o])|dag_trigger_fotmo(?:$|[^b])|dag_trigger_fotmob(?:$|[^_])|dag_trigger_fotmob_(?:$|[^d])|dag_trigger_fotmob_d(?:$|[^a])|dag_trigger_fotmob_da(?:$|[^i])|dag_trigger_fotmob_dai(?:$|[^l])|dag_trigger_fotmob_dail(?:$|[^y])|dag_trigger_fotmob_daily(?:$|[^.])|dag_trigger_fotmob_daily\.(?:$|[^p])|dag_trigger_fotmob_daily\.p(?:$|[^y])|dag_trigger_fotmob_daily\.py(?:.|\n))
