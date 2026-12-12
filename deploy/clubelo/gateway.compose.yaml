@@ -14,6 +14,12 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+    memswap_limit: 1G
     environment:
       PYTHONPATH: /opt/clubelo-repo
       CONNECTION_CHECK_MAX_COUNT: "0"
@@ -58,6 +64,7 @@ services:
       resources:
         limits:
           memory: 1G
+          pids: 4096
         reservations:
           memory: 256M
     volumes:

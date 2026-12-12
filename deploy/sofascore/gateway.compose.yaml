@@ -49,6 +49,12 @@ x-sofascore-gw-common: &sofascore-gw-common
     - no-new-privileges:true
   cap_drop:
     - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+  memswap_limit: 1G
   environment:
     PYTHONPATH: /opt/sofascore-repo
     PROXY_FILTER_CONTROL_TOKEN: ${SOFASCORE_PROXY_CONTROL_TOKEN:-}
@@ -87,6 +93,7 @@ x-sofascore-gw-common: &sofascore-gw-common
       # `docker update`.
       limits:
         memory: 1G
+        pids: 4096
       reservations:
         memory: 256M
   networks:
