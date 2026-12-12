@@ -1068,6 +1068,36 @@ competitions:
 """)
         assert mod.get_season_team_count("INT-World Cup", "2026") == 48
 
+    def test_leading_zero_split_year_season_matches_int_id(
+            self, tmp_path, monkeypatch):
+        """Historical split-year seasons 00/01..09/10 have positive int ids
+        (1..910) in competitions.yaml but zero-padded 4-digit Bronze slugs."""
+        mod = _write_competitions(tmp_path, monkeypatch, """\
+competitions:
+  - id: "SS-20862"
+    name: "Gamma Ethniki"
+    country: "Greece"
+    tier: 1
+    seasons:
+      - id: 809
+        season_format: "split_year"
+        format: "league_round_robin"
+        team_count: 36
+      - id: 1
+        season_format: "split_year"
+        format: "league_round_robin"
+        team_count: 16
+    sources: {primary: ["sofascore"], fallback: []}
+    in_scope: false
+""")
+        assert mod.get_season_team_count("SS-20862", "0809") == 36
+        assert mod.get_season_team_count("SS-20862", 809) == 36
+        assert mod.get_season_team_count("SS-20862", "0001") == 16
+        with pytest.raises(mod.MedallionConfigError, match="has no season"):
+            mod.get_season_team_count("SS-20862", "00809")
+        with pytest.raises(mod.MedallionConfigError, match="has no season"):
+            mod.get_season_team_count("SS-20862", "0910")
+
     def test_unconfigured_season_raises(self, mock_config_dir):
         # A league enabled in the SofaScore registry whose competitions.yaml
         # entry is still a stub (seasons: []) has no band -> the workload phase
