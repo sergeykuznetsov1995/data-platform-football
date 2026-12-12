@@ -7,7 +7,11 @@ name: FotMob contour recipe
 on:
   pull_request:
     paths:
+      - "configs/fotmob/**"
+      - "dags/*fotmob*"
+      - "dags/utils/*fotmob*"
       - "deploy/fotmob/**"
+      - "scrapers/fotmob/**"
       - "tests/unit/deploy/test_fotmob_*.py"
       - "tests/integration/test_compose_validity.py"
       - ".env.example"
@@ -18,7 +22,11 @@ on:
   push:
     branches: [master]
     paths:
+      - "configs/fotmob/**"
+      - "dags/*fotmob*"
+      - "dags/utils/*fotmob*"
       - "deploy/fotmob/**"
+      - "scrapers/fotmob/**"
       - "tests/unit/deploy/test_fotmob_*.py"
       - "tests/integration/test_compose_validity.py"
       - ".env.example"

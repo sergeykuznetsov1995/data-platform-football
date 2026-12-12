@@ -9,7 +9,7 @@ on:
       - "configs/fbref/**"
       - "dags/**/*fbref*"
       - "dags/dag_iceberg_maintenance_daily.py"
-      - "dags/utils/maintenance_tasks.py"
+      - "dags/utils/**"
       - "deploy/fbref/**"
       - "docker/images/airflow/Dockerfile"
       - "docker/images/airflow/Dockerfile.fbref-acceptance"
@@ -17,6 +17,7 @@ on:
       - "docs/operations/fbref-paid-transport.md"
       - "docs/operations/sql/fbref_production_acceptance.sql"
       - "docs/operations/sql/fbref_control_dataset_acceptance.sql"
+      - "scrapers/base/**"
       - "scrapers/fbref/**"
       - "scrapers/__init__.py"
       - "scrapers/utils/proxy_manager.py"
@@ -133,6 +134,10 @@ jobs:
               "dag_replay_fbref_bronze": (
                   root / "dags/dag_replay_fbref_bronze.py",
                   8,
+              ),
+              "dag_fbref_stage_janitor": (
+                  root / "dags/dag_fbref_stage_janitor.py",
+                  1,
               ),
           }
           errors = {}

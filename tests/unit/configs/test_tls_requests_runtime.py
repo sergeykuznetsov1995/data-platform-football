@@ -330,3 +330,26 @@ def test_hosted_ci_preflights_the_same_pinned_tls_library():
 
     assert "import tls_requests" in preflight
     assert "tls_requests.Client()" in preflight
+
+
+@pytest.mark.unit
+def test_nightly_unit_suite_preflights_the_same_pinned_tls_library():
+    nightly = (REPO_ROOT / ".github/workflows/nightly-unit-suite.yml").read_text(
+        encoding="utf-8"
+    )
+    install_step = "- name: Install test runtime"
+    preflight_step = "- name: Preflight pinned TLS library"
+    tests_step = "- name: Full unit suite"
+    assert install_step in nightly
+    assert preflight_step in nightly
+    assert tests_step in nightly
+    assert (
+        nightly.index(install_step)
+        < nightly.index(preflight_step)
+        < nightly.index(tests_step)
+    )
+    preflight = nightly.split(preflight_step, 1)[1].split(tests_step, 1)[0]
+    assert EXPECTED_SHA256 in preflight
+    assert 'test "$(stat -c %s "$tls_lib")" -eq 15236872' in preflight
+    assert "TLS_LIBRARY_PATH=$tls_lib" in preflight
+    assert "tls_requests.Client()" in preflight
