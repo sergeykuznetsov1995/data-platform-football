@@ -84,22 +84,59 @@ def test_foreign_source_and_foreign_dag_utils_return_no_source_changes():
     assert res.source_paths == []
 
 
-@pytest.mark.parametrize("source", ["sofascore", "transfermarkt", "fotmob", "espn", "whoscored"])
+@pytest.mark.parametrize("source", ["sofascore", "transfermarkt", "fotmob"])
 @pytest.mark.parametrize(
     "shared_path",
     [
         "scrapers/base/trino_manager.py",
         "scrapers/utils/proxy_manager.py",
+        "scrapers/schemas/common.py",
         "dags/utils/proxy_traffic.py",
         "deploy/shared/safe_auto_deliver_guard.py",
         "configs/medallion/competitions.yaml",
         "scripts/proxy_filter/filter_proxy.py",
+        "scripts/proxy_filter/budget.py",
+        "scripts/flaresolverr_extended.py",
     ],
 )
 def test_whole_tree_contours_hold_on_shared_core_changes(source: str, shared_path: str):
     res = mod.classify_diff([shared_path], "", source=source)
     assert res.verdict == "NEEDS_OWNER"
     assert f"shared_core_change: {shared_path}" in res.owner_reasons
+
+
+def test_espn_and_whoscored_ignore_undeployed_platform_paths_but_hold_deployed_shared_core():
+    # Unrelated platform commits skipped by ESPN / WhoScored must not poison accepted..master
+    res_espn_skip = mod.classify_diff(
+        [
+            "deploy/shared/safe_auto_deliver_guard.py",
+            "dags/utils/proxy_traffic.py",
+            "configs/medallion/team_aliases.yaml",
+            "compose.yaml",
+            "scrapers/espn/helper.py",
+        ],
+        "",
+        source="espn",
+    )
+    assert res_espn_skip.verdict == "AUTO_SAFE"
+
+    res_espn_shared = mod.classify_diff(["scrapers/base/trino_manager.py"], "", source="espn")
+    assert res_espn_shared.verdict == "NEEDS_OWNER"
+
+    res_ws_skip = mod.classify_diff(
+        [
+            "deploy/shared/safe_auto_deliver_guard.py",
+            "compose.yaml",
+            "requirements-ci.txt",
+            "scrapers/whoscored/service.py",
+        ],
+        "",
+        source="whoscored",
+    )
+    assert res_ws_skip.verdict == "AUTO_SAFE"
+
+    res_ws_shared = mod.classify_diff(["dags/utils/proxy_traffic.py"], "", source="whoscored")
+    assert res_ws_shared.verdict == "NEEDS_OWNER"
 
 
 @pytest.mark.parametrize("source", ["clubelo", "understat"])
@@ -471,3 +508,150 @@ def test_cli_state_persistence_owner_approval_and_ci_enforcement(tmp_path: Path,
     assert out_ok["verdict"] == "OWNER_APPROVED"
     assert out_ok["ci_verdict"] == "CI_GREEN"
     assert not queue_path.exists()
+
+
+def test_review_regressions_policies_schemas_spaces_pagination_and_symlinks(tmp_path: Path):
+    # 1. Transfermarkt dags/configs/transfermarkt/*_policy.json & Bronze schemas across sources
+    res_tm_pol = mod.classify_diff(
+        ["dags/configs/transfermarkt/standing_approval_policy.json"],
+        "",
+        source="transfermarkt",
+    )
+    assert res_tm_pol.verdict == "NEEDS_OWNER"
+    assert "budget_or_rate_policy_change: dags/configs/transfermarkt/standing_approval_policy.json" in res_tm_pol.owner_reasons
+
+    res_clubelo_schema = mod.classify_diff(
+        ["scrapers/clubelo/daily.py"],
+        (
+            "diff --git a/scrapers/clubelo/daily.py b/scrapers/clubelo/daily.py\n"
+            "+++ b/scrapers/clubelo/daily.py\n"
+            "@@ -10,0 +11,1 @@\n"
+            "+SNAPSHOT_SCHEMA = []\n"
+        ),
+        source="clubelo",
+    )
+    assert res_clubelo_schema.verdict == "NEEDS_OWNER"
+    assert "manifest_schema_change: scrapers/clubelo/daily.py" in res_clubelo_schema.owner_reasons
+
+    res_understat_enrichment = mod.classify_diff(
+        ["scrapers/understat/enrichment.py"],
+        (
+            "diff --git a/scrapers/understat/enrichment.py b/scrapers/understat/enrichment.py\n"
+            "+++ b/scrapers/understat/enrichment.py\n"
+            "@@ -5,0 +6,1 @@\n"
+            "+CONTRACT = EnrichmentTableContract()\n"
+        ),
+        source="understat",
+    )
+    assert res_understat_enrichment.verdict == "NEEDS_OWNER"
+    assert "manifest_schema_change: scrapers/understat/enrichment.py" in res_understat_enrichment.owner_reasons
+
+    res_espn_schema = mod.classify_diff(["scrapers/espn/bronze_schema.py"], "", source="espn")
+    assert res_espn_schema.verdict == "NEEDS_OWNER"
+    assert "schema_or_contract_change: scrapers/espn/bronze_schema.py" in res_espn_schema.owner_reasons
+
+    # 2. Paths with spaces and C-quoted UTF-8 paths do not skip dangerous-diff scanning
+    spaced = "scrapers/sofascore/my helper.py"
+    res_spaced = mod.classify_diff(
+        [spaced],
+        (
+            f"diff --git a/{spaced} b/{spaced}\n"
+            f"--- a/{spaced}\n"
+            f"+++ b/{spaced}\n"
+            "@@ -1 +1 @@\n"
+            '+PARSER_VERSION = "v99"\n'
+        ),
+        source="sofascore",
+    )
+    assert res_spaced.verdict == "NEEDS_OWNER"
+    assert f"version_or_schema_bump: {spaced}" in res_spaced.owner_reasons
+
+    c_quoted = '"scrapers/sofascore/\\321\\202\\320\\265\\321\\201\\321\\202.py"'
+    res_c_quoted = mod.classify_diff([c_quoted], "", source="sofascore")
+    assert res_c_quoted.verdict == "AUTO_SAFE"
+    assert "scrapers/sofascore/тест.py" in res_c_quoted.source_paths
+
+    # 3. Multi-page check-runs pagination & strict /status validation
+    sha = "e" * 40
+    bin_dir = tmp_path / "paginated_bin"
+    bin_dir.mkdir()
+    gh_paged = bin_dir / "gh"
+    gh_paged.write_text(
+        "#!/usr/bin/env bash\n"
+        'endpoint="${2:-}"\n'
+        'if [[ "$endpoint" == *"check-runs?per_page=100&page=2"* ]]; then\n'
+        '  echo \'{"total_count":2,"check_runs":[{"id":2,"name":"fotmob-ci","status":"completed","conclusion":"failure"}]}\'\n'
+        'elif [[ "$endpoint" == *"check-runs?per_page=100"* ]]; then\n'
+        '  echo \'{"total_count":2,"check_runs":[{"id":1,"name":"unit-suite","status":"completed","conclusion":"success"}]}\'\n'
+        'elif [[ "$endpoint" == *"/status"* ]]; then\n'
+        '  echo \'{"state":"pending","total_count":0,"statuses":[]}\'\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    os.chmod(gh_paged, 0o755)
+    ci_paged = mod.verify_commit_ci("sergeykuznetsov1995/data-platform-football", sha, gh_bin=str(gh_paged))
+    assert ci_paged.verdict == "CI_FAILED"
+    assert any("fotmob-ci" in r for r in ci_paged.reasons)
+
+    gh_bad_status = _write_gh_stub(
+        tmp_path,
+        json.dumps(
+            {
+                "total_count": 1,
+                "check_runs": [{"id": 1, "name": "unit-suite", "status": "completed", "conclusion": "success"}],
+            }
+        ),
+        status_json=json.dumps({"state": "pending", "statuses": None}),
+    )
+    assert (
+        mod.verify_commit_ci("sergeykuznetsov1995/data-platform-football", sha, gh_bin=str(gh_bad_status)).verdict
+        == "CI_ERROR"
+    )
+
+    gh_unknown_status_state = _write_gh_stub(
+        tmp_path,
+        json.dumps(
+            {
+                "total_count": 1,
+                "check_runs": [{"id": 1, "name": "unit-suite", "status": "completed", "conclusion": "success"}],
+            }
+        ),
+        status_json=json.dumps({"state": "weird", "statuses": [{"context": "custom-gate", "state": "weird"}]}),
+    )
+    assert (
+        mod.verify_commit_ci(
+            "sergeykuznetsov1995/data-platform-football", sha, gh_bin=str(gh_unknown_status_state)
+        ).verdict
+        == "CI_FAILED"
+    )
+
+    # 4. Symlink defenses on state_dir, <source>-needs-owner.json, and <source>-owner-approved-<sha>
+    real_dir = tmp_path / "real_state"
+    real_dir.mkdir()
+    victim = real_dir / "accepted"
+    victim.touch()
+
+    link_dir = tmp_path / "link_state"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(RuntimeError, match="symlink"):
+        mod._validate_state_dir(link_dir)
+
+    forged_approval = real_dir / f"espn-owner-approved-{sha}"
+    forged_approval.symlink_to(victim)
+    with pytest.raises(RuntimeError, match="symlink"):
+        mod._has_owner_approval(real_dir, "espn", sha)
+    forged_approval.unlink()
+
+    redirected_queue = real_dir / "espn-needs-owner.json"
+    redirected_queue.symlink_to(victim)
+    dummy_decision = mod.GuardDecision(
+        verdict="AUTO_SAFE",
+        source="espn",
+        prod_sha=sha,
+        target_sha=sha,
+        source_paths=[],
+        owner_reasons=[],
+    )
+    with pytest.raises(RuntimeError, match="symlink"):
+        mod._persist_owner_queue_state(real_dir, dummy_decision)
+    assert victim.exists(), "victim file inside state_dir must never be unlinked or overwritten via symlink"

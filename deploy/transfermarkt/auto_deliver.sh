@@ -1178,8 +1178,8 @@ else
     grc=$?
   else
     GH_SLUG_ARGS=()
-    [ ! -d "$SOURCE_REPO" ] && GH_SLUG_ARGS=(--github-repo "$SOURCE_REPO")
-    GUARD_OUT=$(python3 "$SAFE_GUARD" --source transfermarkt "${GH_SLUG_ARGS[@]}" --repo "$LIVE_ROOT" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --only-ci 2>&1)
+    case "$SOURCE_REPO" in *github.com*) GH_SLUG_ARGS=(--github-repo "$SOURCE_REPO") ;; esac
+    GUARD_OUT=$(python3 "$SAFE_GUARD" --source transfermarkt "${GH_SLUG_ARGS[@]}" --repo "$LIVE_ROOT" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --read-only-state --only-ci 2>&1)
     grc=$?
     if [ "$grc" = 0 ]; then
       tmp_guard=$(mktemp -d "${TMPDIR:-/tmp}/transfermarkt-guard.XXXXXX" 2>/dev/null) || tmp_guard=""
@@ -1188,7 +1188,7 @@ else
          && { [ ! -d "$LIVE_ROOT/.git/objects" ] || printf '%s\n' "$LIVE_ROOT/.git/objects" > "$tmp_guard/objects/info/alternates"; } \
          && printf '%s\n' "$LIVE" > "$tmp_guard/refs/heads/live" \
          && timeout -k 5 60 git -C "$tmp_guard" fetch -q --no-tags "$SOURCE_REPO" "$WANT" 2>/dev/null; then
-        GUARD_OUT=$(python3 "$SAFE_GUARD" --source transfermarkt --repo "$tmp_guard" "${GH_SLUG_ARGS[@]}" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" --check-ci 2>&1)
+        GUARD_OUT=$(python3 "$SAFE_GUARD" --source transfermarkt --repo "$tmp_guard" "${GH_SLUG_ARGS[@]}" --prod-sha "$LIVE" --target-sha "$WANT" --state-dir "$STATE" 2>&1)
         grc=$?
       else
         GUARD_OUT="не удалось получить diff $LIVE..$WANT из $SOURCE_REPO"

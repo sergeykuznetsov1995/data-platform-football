@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _GITHUB_SLUG_RE = re.compile(
     r"github\.com[:/](?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
 )
+_MAX_CI_PAGES = 10
 
 ALL_SOURCE_TOKENS: tuple[str, ...] = (
     "sofascore",
@@ -54,17 +56,20 @@ class SourceProfile:
     source_id: str
     whole_tree_contour: bool
     strict_contract_files: tuple[str, ...] = ()
-    manifest_schema_files: tuple[str, ...] = ()
     extra_source_files: tuple[str, ...] = ()
+    extra_source_prefixes: tuple[str, ...] = ()
     policy_files: tuple[str, ...] = ()
     allowed_deploy_code_prefixes: tuple[str, ...] = ()
+    # When set, scopes `shared_core_change` to only the shared paths actually deployed
+    # by a contour that does not advance `accepted` on unrelated platform commits.
+    deployed_shared_prefixes: tuple[str, ...] | None = None
+    deployed_shared_files: tuple[str, ...] | None = None
 
 
 SOURCE_PROFILES: dict[str, SourceProfile] = {
     "sofascore": SourceProfile(
         source_id="sofascore",
         whole_tree_contour=True,
-        manifest_schema_files=("scrapers/sofascore/manifest.py",),
         extra_source_files=("scripts/proxy_filter/sofascore_registry.py",),
         policy_files=(
             "configs/sofascore/workload_policy.json",
@@ -75,52 +80,93 @@ SOURCE_PROFILES: dict[str, SourceProfile] = {
         source_id="transfermarkt",
         whole_tree_contour=True,
         strict_contract_files=("scrapers/transfermarkt/section_contracts.py",),
-        policy_files=("configs/transfermarkt/workload_policy.json",),
+        policy_files=(
+            "configs/transfermarkt/workload_policy.json",
+            "dags/configs/transfermarkt/standing_approval_policy.json",
+            "dags/configs/transfermarkt/standing_backfill_policy.json",
+            "dags/configs/transfermarkt/standing_registry_policy.json",
+            "dags/configs/transfermarkt/achievements_standing_approval_policy.json",
+        ),
     ),
     "fotmob": SourceProfile(
         source_id="fotmob",
         whole_tree_contour=True,
-        strict_contract_files=("scrapers/fotmob/catalog_contract.py",),
+        strict_contract_files=(
+            "scrapers/fotmob/catalog_contract.py",
+            "scrapers/fotmob/transfer_contract.py",
+        ),
         policy_files=("configs/fotmob/workload_policy.json",),
     ),
+    # ESPN archives only `ARCHIVE_PATHS = ("deploy/espn", "scrapers", "configs/espn")`
+    # and skips unrelated commits without advancing `state/accepted`.
     "espn": SourceProfile(
         source_id="espn",
         whole_tree_contour=True,
-        strict_contract_files=("scrapers/espn/parser_contracts.py",),
+        strict_contract_files=(
+            "scrapers/espn/parser_contracts.py",
+            "scrapers/espn/transport_contracts.py",
+            "scrapers/espn/bronze_schema.py",
+            "scrapers/espn/deep_schema.py",
+        ),
         policy_files=(
             "configs/espn/workload_policy.json",
             "configs/espn/transport_policy.json",
         ),
         allowed_deploy_code_prefixes=("deploy/espn/dags/", "deploy/espn/systemd/"),
+        deployed_shared_prefixes=(
+            "scrapers/base/",
+            "scrapers/schemas/",
+            "scrapers/sources/",
+            "scrapers/utils/",
+        ),
+        deployed_shared_files=("scrapers/__init__.py",),
     ),
+    # WhoScored filters on `WS_PATHS` and skips unrelated commits without advancing `whoscored-accepted`.
     "whoscored": SourceProfile(
         source_id="whoscored",
         whole_tree_contour=True,
         strict_contract_files=(
             "scrapers/whoscored/runtime_contract.py",
             "scrapers/whoscored/runtime_contract.lock",
+            "scrapers/schemas/whoscored.py",
         ),
-        policy_files=("configs/whoscored/workload_policy.json",),
+        policy_files=(
+            "configs/whoscored/workload_policy.json",
+            "scrapers/whoscored/profile_policy.py",
+        ),
+        deployed_shared_prefixes=(
+            "scrapers/base/",
+            "scrapers/schemas/",
+            "scrapers/utils/",
+            "configs/medallion/",
+            "dags/utils/",
+        ),
+        deployed_shared_files=("scrapers/__init__.py",),
     ),
     "fbref": SourceProfile(
         source_id="fbref",
         whole_tree_contour=True,
-        strict_contract_files=("scrapers/fbref/typed_bronze.py",),
-        policy_files=("configs/fbref/workload_policy.json",),
+        strict_contract_files=(
+            "scrapers/fbref/typed_bronze.py",
+            "scrapers/schemas/fbref.py",
+        ),
+        extra_source_prefixes=("scripts/fbref_proxy/",),
+        policy_files=(
+            "configs/fbref/workload_policy.json",
+            "scrapers/fbref/policy.py",
+        ),
     ),
     # ClubElo and Understat perform source-only file overlays into the shared tree
     # without writing shared core files (compatibility is checked separately against live tree).
     "clubelo": SourceProfile(
         source_id="clubelo",
         whole_tree_contour=False,
-        manifest_schema_files=("scrapers/clubelo/parse.py",),
         policy_files=("configs/clubelo/workload_policy.json",),
     ),
     "understat": SourceProfile(
         source_id="understat",
         whole_tree_contour=False,
         strict_contract_files=("scrapers/understat/contracts.py",),
-        manifest_schema_files=("scrapers/understat/manifest.py",),
         policy_files=("configs/understat/workload_policy.json",),
     ),
 }
@@ -152,14 +198,15 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _MANIFEST_SCHEMA_RE = re.compile(
     r"\b(?:CREATE\s+TABLE|ALTER\s+TABLE)\b"
-    r"|\b(?:COLUMNS|SCHEMA|TABLE_SCHEMAS|BRONZE_TABLES)\s*="
+    r"|\b(?:COLUMNS|SCHEMA|TABLE_SCHEMAS|GENERIC_TABLE_SCHEMAS|BRONZE_TABLES|"
+    r"[A-Z][A-Z0-9_]*(?:_SCHEMA|_COLUMNS|_TABLES))\s*="
+    r"|\b(?:RAW_TABLE|POINT_TABLE|MATCH_TABLE|MANIFEST_TABLE)\s*="
     r"|\bpa\.(?:field|schema|int\d+|uint\d+|float\d+|string|large_string|bool_|timestamp|date\d+|list_|struct|decimal\d*)\s*\("
-    r"|\b(?:TableContract|ColumnSpec)\s*\(",
-    re.IGNORECASE,
+    r"|\b(?:\w*TableContract|ColumnSpec)\s*\(",
 )
 
 _POLICY_FILENAME_RE = re.compile(
-    r"(?:workload_policy|transport_policy|policy|budget|rate_limit|campaign).*\.json$",
+    r"(?:workload_policy|transport_policy|policy|budget|rate_limit|campaign).*\.(?:json|ya?ml|py)$",
     re.IGNORECASE,
 )
 
@@ -198,9 +245,22 @@ def _is_source_path(profile: SourceProfile, path: str) -> bool:
     if not norm:
         return False
     src = profile.source_id
-    if norm in profile.extra_source_files or norm in profile.strict_contract_files:
+    if (
+        norm in profile.extra_source_files
+        or norm in profile.strict_contract_files
+        or norm in profile.policy_files
+    ):
         return True
-    if norm.startswith((f"scrapers/{src}/", f"configs/{src}/", f"deploy/{src}/")):
+    if profile.extra_source_prefixes and norm.startswith(profile.extra_source_prefixes):
+        return True
+    if norm.startswith(
+        (
+            f"scrapers/{src}/",
+            f"configs/{src}/",
+            f"dags/configs/{src}/",
+            f"deploy/{src}/",
+        )
+    ):
         return True
     if norm.startswith(("dags/", "dags/scripts/", "dags/utils/", "scripts/", "transform/")) and (
         src in Path(norm).name.lower() or f"/{src}/" in f"/{norm.lower()}"
@@ -211,13 +271,15 @@ def _is_source_path(profile: SourceProfile, path: str) -> bool:
     return False
 
 
-def _is_shared_code_path(path: str) -> bool:
+def _is_shared_code_path(path: str, profile: SourceProfile | None = None) -> bool:
     norm = _norm_path(path)
     if not norm:
         return False
+    is_shared = False
     if norm.startswith(
         (
             "scrapers/base/",
+            "scrapers/schemas/",
             "scrapers/sources/",
             "scrapers/utils/",
             "deploy/shared/",
@@ -229,10 +291,18 @@ def _is_shared_code_path(path: str) -> bool:
             "docker/",
         )
     ):
-        return True
-    if norm in {
+        # Source-specific schema files (e.g. scrapers/schemas/fbref.py) only affect their source or whole-tree shared builds.
+        if norm.startswith("scrapers/schemas/"):
+            stem = Path(norm).stem.lower()
+            if profile is not None and any(tok == stem for tok in ALL_SOURCE_TOKENS if tok != profile.source_id):
+                is_shared = False
+            else:
+                is_shared = True
+        else:
+            is_shared = True
+    elif norm in {
         "scrapers/__init__.py",
-        "scripts/proxy_filter/filter_proxy.py",
+        "scripts/flaresolverr_extended.py",
         "dags/.airflowignore",
         "compose.yaml",
         ".env.example",
@@ -240,12 +310,22 @@ def _is_shared_code_path(path: str) -> bool:
         "requirements.txt",
         "requirements-ci.txt",
     }:
-        return True
-    if norm.startswith("dags/utils/") and norm.endswith(".py"):
+        is_shared = True
+    elif norm.startswith(("dags/utils/", "scripts/proxy_filter/")) and norm.endswith(".py"):
         fname = Path(norm).name.lower()
         if not any(tok in fname for tok in ALL_SOURCE_TOKENS):
-            return True
-    return False
+            is_shared = True
+
+    if not is_shared:
+        return False
+    if profile is not None and (
+        profile.deployed_shared_prefixes is not None or profile.deployed_shared_files is not None
+    ):
+        allowed_prefixes = profile.deployed_shared_prefixes or ()
+        allowed_files = set(profile.deployed_shared_files or ())
+        if norm not in allowed_files and not norm.startswith(allowed_prefixes):
+            return False
+    return True
 
 
 def _is_silver_or_gold_transform_path(path: str) -> bool:
@@ -273,31 +353,84 @@ def _is_policy_change(profile: SourceProfile, path: str) -> bool:
     norm = _norm_path(path)
     if norm in profile.policy_files:
         return True
-    if norm.startswith(f"configs/{profile.source_id}/") and _POLICY_FILENAME_RE.search(Path(norm).name):
+    src = profile.source_id
+    if norm.startswith((f"configs/{src}/", f"dags/configs/{src}/")) and _POLICY_FILENAME_RE.search(
+        Path(norm).name
+    ):
+        return True
+    if norm.startswith("scripts/fbref_proxy/"):
         return True
     return False
 
 
-def _unquote_git_diff_path(token: str) -> str:
+def _unquote_git_c_path(token: str) -> str:
+    """Decode a Git C-quoted path token if surrounded by double quotes."""
     tok = token.strip()
-    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-        tok = tok[1:-1].replace('\\"', '"').replace("\\\\", "\\")
-    return tok
+    if len(tok) < 2 or tok[0] != '"' or tok[-1] != '"':
+        return tok
+    inner = tok[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    escapes = {"a": 0x07, "b": 0x08, "t": 0x09, "n": 0x0A, "v": 0x0B, "f": 0x0C, "r": 0x0D, '"': 0x22, "\\": 0x5C}
+    while i < n:
+        ch = inner[i]
+        if ch != "\\" or i + 1 >= n:
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        nxt = inner[i + 1]
+        if nxt in escapes:
+            out.append(escapes[nxt])
+            i += 2
+        elif nxt in "01234567":
+            oct_digits = nxt
+            j = i + 2
+            while j < n and len(oct_digits) < 3 and inner[j] in "01234567":
+                oct_digits += inner[j]
+                j += 1
+            out.append(int(oct_digits, 8) & 0xFF)
+            i = j
+        else:
+            out.extend(nxt.encode("utf-8"))
+            i += 2
+    return out.decode("utf-8", errors="replace")
 
 
 def _parse_diff_header_target(header_line: str) -> str | None:
-    # Format: diff --git a/<path> b/<path> (or quoted paths)
+    """Extract target repo-relative path from `diff --git a/<p> b/<p>` (supporting spaces & C-quoting)."""
     body = header_line[len("diff --git ") :].strip()
-    match = re.match(r'^(?:"a/((?:[^"\\]|\\.)+)"|a/(\S+))\s+(?:"b/((?:[^"\\]|\\.)+)"|b/(\S+))$', body)
-    if not match:
-        parts = body.split()
-        if len(parts) >= 2:
-            raw_b = _unquote_git_diff_path(parts[-1])
-            return raw_b[2:] if raw_b.startswith("b/") else raw_b
+    # 1. Exact `--no-renames` unquoted symmetry: `a/<p> b/<p>` has identical left and right `<p>`,
+    #    even when `<p>` itself contains arbitrary spaces (or even `" b/"` inside `<p>`!).
+    if body.startswith("a/") and len(body) >= 5 and (len(body) - 5) % 2 == 0:
+        path_len = (len(body) - 5) // 2
+        left_p = body[2 : 2 + path_len]
+        sep = body[2 + path_len : 5 + path_len]
+        right_p = body[5 + path_len :]
+        if sep == " b/" and left_p == right_p:
+            return right_p
+
+    # 2. Quoted or mixed `diff --git "a/..." "b/..."` header
+    match = re.match(r'^(?:"((?:[^"\\]|\\.)+)"|a/(.+?))\s+(?:"((?:[^"\\]|\\.)+)"|b/(.+))$', body)
+    if match:
+        b_quoted, b_plain = match.group(3), match.group(4)
+        if b_quoted is not None:
+            unq = _unquote_git_c_path(f'"{b_quoted}"')
+            return unq[2:] if unq.startswith("b/") else unq
+        if b_plain is not None:
+            return b_plain
+    return None
+
+
+def _parse_plus_minus_file_header(line: str) -> str | None:
+    """Extract repo-relative path from `+++ b/<p>` or `--- a/<p>` metadata lines."""
+    raw = line[4:].strip()
+    if raw == "/dev/null":
         return None
-    b_quoted, b_plain = match.group(3), match.group(4)
-    raw = b_quoted if b_quoted is not None else (b_plain or "")
-    return raw.replace('\\"', '"').replace("\\\\", "\\")
+    unq = _unquote_git_c_path(raw)
+    if unq.startswith(("a/", "b/")):
+        return unq[2:]
+    return unq
 
 
 def _split_diff_by_file(diff_text: str) -> dict[str, list[str]]:
@@ -312,15 +445,24 @@ def _split_diff_by_file(diff_text: str) -> dict[str, list[str]]:
             if current_file is not None:
                 per_file.setdefault(current_file, [])
             continue
-        if current_file is None:
-            continue
         if line.startswith("@@"):
             in_hunk = True
+            if current_file is not None:
+                per_file.setdefault(current_file, [])
             continue
         if not in_hunk:
-            # Skip git file metadata headers (`index`, `--- a/...`, `+++ b/...`, `new file mode`, etc.)
+            if line.startswith("+++ "):
+                parsed = _parse_plus_minus_file_header(line)
+                if parsed is not None:
+                    current_file = parsed
+                    per_file.setdefault(current_file, [])
+            elif line.startswith("--- ") and current_file is None:
+                parsed = _parse_plus_minus_file_header(line)
+                if parsed is not None:
+                    current_file = parsed
+                    per_file.setdefault(current_file, [])
             continue
-        if line.startswith("\\ No newline at end of file"):
+        if current_file is None or line.startswith("\\ No newline at end of file"):
             continue
         if line.startswith(("+", "-")):
             per_file[current_file].append(line[1:])
@@ -340,9 +482,19 @@ def classify_diff(
         raise ValueError(f"Unsupported source {source!r}; expected one of {KNOWN_SOURCES}")
     profile = SOURCE_PROFILES[source]
 
-    norm_paths = sorted({_norm_path(p) for p in changed_paths if _norm_path(p)})
+    norm_paths = sorted(
+        {
+            _norm_path(_unquote_git_c_path(p))
+            for p in changed_paths
+            if _norm_path(_unquote_git_c_path(p))
+        }
+    )
     source_paths = [p for p in norm_paths if _is_source_path(profile, p)]
-    shared_paths = [p for p in norm_paths if _is_shared_code_path(p)] if profile.whole_tree_contour else []
+    shared_paths = (
+        [p for p in norm_paths if _is_shared_code_path(p, profile) and p not in source_paths]
+        if profile.whole_tree_contour
+        else []
+    )
 
     if not source_paths and not shared_paths:
         return GuardDecision(
@@ -382,7 +534,7 @@ def classify_diff(
         for label, pattern in _DANGEROUS_DIFF_PATTERNS:
             if pattern.search(joined):
                 reasons.append(f"{label}: {fpath}")
-        if fpath in profile.manifest_schema_files and _MANIFEST_SCHEMA_RE.search(joined):
+        if fpath.endswith(".py") and _MANIFEST_SCHEMA_RE.search(joined):
             reasons.append(f"manifest_schema_change: {fpath}")
 
     dedup_reasons = sorted(set(reasons))
@@ -398,9 +550,17 @@ def classify_diff(
 
 
 def _git(repo_root: Path, *args: str, timeout: float = 30.0) -> str:
+    safe_dirs: list[str] = []
+    for candidate in (str(repo_root), str(repo_root.resolve())):
+        if candidate not in safe_dirs:
+            safe_dirs.append(candidate)
+    cmd = ["git", "-c", "core.quotepath=false"]
+    for sd in safe_dirs:
+        cmd.extend(["-c", f"safe.directory={sd}"])
+    cmd.extend(["-C", str(repo_root), "--no-optional-locks", *args])
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "--no-optional-locks", *args],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -429,10 +589,11 @@ def evaluate_repo(
         repo_root,
         "diff",
         "--no-renames",
+        "-z",
         "--name-only",
         f"{resolved_prod}..{resolved_target}",
     )
-    changed_paths = [line for line in names_out.splitlines() if line.strip()]
+    changed_paths = [entry for entry in names_out.split("\0") if entry.strip()]
     diff_out = _git(
         repo_root,
         "diff",
@@ -498,7 +659,7 @@ def resolve_github_repo_slug(repo_root: Path | None, explicit_slug: str | None =
     )
 
 
-def _gh_api_json(gh_bin: str, endpoint: str, *, timeout: float = 30.0) -> dict[str, object]:
+def _gh_api_raw(gh_bin: str, endpoint: str, *, timeout: float = 30.0) -> object:
     try:
         proc = subprocess.run(
             [gh_bin, "api", endpoint],
@@ -514,12 +675,90 @@ def _gh_api_json(gh_bin: str, endpoint: str, *, timeout: float = 30.0) -> dict[s
         detail = proc.stderr.strip() or proc.stdout.strip() or f"gh api exited {proc.returncode}"
         raise RuntimeError(f"gh api failed on {endpoint}: {detail}")
     try:
-        payload = json.loads(proc.stdout)
+        return json.loads(proc.stdout)
     except ValueError as exc:
         raise RuntimeError(f"gh api returned invalid JSON on {endpoint}") from exc
+
+
+def _gh_api_json(gh_bin: str, endpoint: str, *, timeout: float = 30.0) -> dict[str, object]:
+    payload = _gh_api_raw(gh_bin, endpoint, timeout=timeout)
     if not isinstance(payload, dict):
         raise RuntimeError(f"gh api returned non-object JSON on {endpoint}")
     return payload
+
+
+def _fetch_all_check_runs(
+    gh_bin: str,
+    repo_slug: str,
+    sha: str,
+    *,
+    timeout: float = 30.0,
+) -> list[object]:
+    first_endpoint = f"repos/{repo_slug}/commits/{sha}/check-runs?per_page=100"
+    first_payload = _gh_api_json(gh_bin, first_endpoint, timeout=timeout)
+    raw_runs = first_payload.get("check_runs")
+    if not isinstance(raw_runs, list):
+        raise RuntimeError("malformed check-runs payload: missing check_runs list")
+    total_raw = first_payload.get("total_count", len(raw_runs))
+    if isinstance(total_raw, bool) or not isinstance(total_raw, int) or total_raw < 0:
+        raise RuntimeError("malformed check-runs payload: invalid total_count")
+    all_runs = list(raw_runs)
+    page = 2
+    while len(all_runs) < total_raw:
+        if page > _MAX_CI_PAGES:
+            raise RuntimeError(
+                f"check-runs count ({total_raw}) exceeds pagination safety cap ({_MAX_CI_PAGES * 100})"
+            )
+        page_payload = _gh_api_json(
+            gh_bin,
+            f"repos/{repo_slug}/commits/{sha}/check-runs?per_page=100&page={page}",
+            timeout=timeout,
+        )
+        page_runs = page_payload.get("check_runs")
+        if not isinstance(page_runs, list) or not page_runs:
+            raise RuntimeError(
+                f"truncated check-runs pagination at page {page} ({len(all_runs)}/{total_raw})"
+            )
+        all_runs.extend(page_runs)
+        page += 1
+    return all_runs
+
+
+def _fetch_all_commit_statuses(
+    gh_bin: str,
+    repo_slug: str,
+    sha: str,
+    *,
+    timeout: float = 30.0,
+) -> list[object]:
+    status_endpoint = f"repos/{repo_slug}/commits/{sha}/status?per_page=100"
+    status_payload = _gh_api_json(gh_bin, status_endpoint, timeout=timeout)
+    raw_statuses = status_payload.get("statuses")
+    if not isinstance(raw_statuses, list):
+        raise RuntimeError("malformed commit status payload: missing statuses list")
+    total_raw = status_payload.get("total_count", len(raw_statuses))
+    if isinstance(total_raw, bool) or not isinstance(total_raw, int) or total_raw < 0:
+        raise RuntimeError("malformed commit status payload: invalid total_count")
+    all_statuses = list(raw_statuses)
+    page = 2
+    while len(all_statuses) < total_raw:
+        if page > _MAX_CI_PAGES:
+            raise RuntimeError(
+                f"commit statuses count ({total_raw}) exceeds pagination safety cap ({_MAX_CI_PAGES * 100})"
+            )
+        page_payload = _gh_api_json(
+            gh_bin,
+            f"repos/{repo_slug}/commits/{sha}/status?per_page=100&page={page}",
+            timeout=timeout,
+        )
+        page_statuses = page_payload.get("statuses")
+        if not isinstance(page_statuses, list) or not page_statuses:
+            raise RuntimeError(
+                f"truncated commit status pagination at page {page} ({len(all_statuses)}/{total_raw})"
+            )
+        all_statuses.extend(page_statuses)
+        page += 1
+    return all_statuses
 
 
 def verify_commit_ci(
@@ -542,16 +781,8 @@ def verify_commit_ci(
         )
 
     try:
-        checks_payload = _gh_api_json(
-            gh_bin,
-            f"repos/{repo_slug}/commits/{sha}/check-runs?per_page=100",
-            timeout=timeout,
-        )
-        status_payload = _gh_api_json(
-            gh_bin,
-            f"repos/{repo_slug}/commits/{sha}/status",
-            timeout=timeout,
-        )
+        raw_runs = _fetch_all_check_runs(gh_bin, repo_slug, sha, timeout=timeout)
+        raw_statuses = _fetch_all_commit_statuses(gh_bin, repo_slug, sha, timeout=timeout)
     except RuntimeError as exc:
         return CIDecision(
             verdict="CI_ERROR",
@@ -561,26 +792,22 @@ def verify_commit_ci(
             reasons=[str(exc)],
         )
 
-    raw_runs = checks_payload.get("check_runs")
-    if not isinstance(raw_runs, list):
-        return CIDecision(
-            verdict="CI_ERROR",
-            repo_slug=repo_slug,
-            target_sha=sha,
-            required_checks=list(required_checks),
-            reasons=["malformed check-runs payload: missing check_runs list"],
-        )
-
     # Deduplicate reruns on the same commit SHA by keeping the highest check-run id per check name.
     latest_by_name: dict[str, dict[str, object]] = {}
     for idx, item in enumerate(raw_runs):
         if not isinstance(item, dict):
-            continue
+            return CIDecision(
+                verdict="CI_ERROR",
+                repo_slug=repo_slug,
+                target_sha=sha,
+                required_checks=list(required_checks),
+                reasons=["malformed check-runs payload: non-object check_run entry"],
+            )
         name = str(item.get("name") or "").strip()
         if not name:
             continue
         run_id_raw = item.get("id")
-        run_id = int(run_id_raw) if isinstance(run_id_raw, int) else idx
+        run_id = int(run_id_raw) if isinstance(run_id_raw, int) and not isinstance(run_id_raw, bool) else idx
         prev = latest_by_name.get(name)
         prev_id = int(prev.get("_rank_id", -1)) if prev is not None else -1
         if prev is None or run_id >= prev_id:
@@ -618,21 +845,36 @@ def verify_commit_ci(
         elif concl not in ("success", "neutral", "skipped"):
             failed.append(f"check_failed: {name} (conclusion={concl or 'none'})")
 
-    raw_statuses = status_payload.get("statuses")
-    if isinstance(raw_statuses, list) and raw_statuses:
+    if raw_statuses:
         latest_status: dict[str, str] = {}
         for item in raw_statuses:
             if not isinstance(item, dict):
-                continue
+                return CIDecision(
+                    verdict="CI_ERROR",
+                    repo_slug=repo_slug,
+                    target_sha=sha,
+                    required_checks=list(required_checks),
+                    reasons=["malformed commit status payload: non-object status entry"],
+                )
             ctx = str(item.get("context") or "").strip()
-            state = str(item.get("state") or "").lower()
-            if ctx and ctx not in latest_status:
+            if not ctx:
+                return CIDecision(
+                    verdict="CI_ERROR",
+                    repo_slug=repo_slug,
+                    target_sha=sha,
+                    required_checks=list(required_checks),
+                    reasons=["malformed commit status payload: missing context"],
+                )
+            state = str(item.get("state") or "").strip().lower()
+            if ctx not in latest_status:
                 latest_status[ctx] = state
         for ctx, state in sorted(latest_status.items()):
-            if state in ("failure", "error"):
-                failed.append(f"commit_status_failed: {ctx} (state={state})")
-            elif state == "pending":
+            if state == "success":
+                continue
+            if state == "pending":
                 pending.append(f"commit_status_pending: {ctx}")
+            else:
+                failed.append(f"commit_status_failed: {ctx} (state={state or 'unknown'})")
 
     if failed:
         return CIDecision(
@@ -659,22 +901,47 @@ def verify_commit_ci(
     )
 
 
+def _validate_state_dir(base_dir: Path) -> Path:
+    """Validate `base_dir` is a real directory (not a symlink at leaf) without dereferencing child links."""
+    try:
+        st = os.lstat(base_dir)
+    except OSError as exc:
+        raise RuntimeError(f"state directory does not exist: {base_dir}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"state directory is missing or symlink: {base_dir}")
+    return base_dir
+
+
 def _safe_child_path(base_dir: Path, filename: str) -> Path:
-    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+    """Construct `<base_dir>/<filename>` WITHOUT following symlinks on `base_dir` or `filename`."""
+    _validate_state_dir(base_dir)
+    if (
+        "/" in filename
+        or "\\" in filename
+        or "\0" in filename
+        or filename in ("", ".", "..")
+    ):
         raise ValueError(f"unsafe state filename: {filename!r}")
-    resolved_base = base_dir.resolve()
-    candidate = (resolved_base / filename).resolve()
-    if not candidate.is_relative_to(resolved_base):
-        raise ValueError(f"path escapes state_dir: {filename!r}")
+    candidate = base_dir / filename
+    try:
+        cst = os.lstat(candidate)
+    except FileNotFoundError:
+        return candidate
+    if stat.S_ISLNK(cst.st_mode):
+        raise RuntimeError(f"refusing symlink state file: {candidate}")
+    if not stat.S_ISREG(cst.st_mode):
+        raise RuntimeError(f"refusing non-regular state file: {candidate}")
     return candidate
 
 
 def _atomic_write_json_file(target: Path, payload: dict[str, object]) -> None:
-    parent = target.parent
-    if not parent.is_dir() or parent.is_symlink():
-        raise RuntimeError(f"state directory is missing or symlink: {parent}")
-    if target.is_symlink():
-        raise RuntimeError(f"refusing to overwrite symlink state file: {target}")
+    parent = _validate_state_dir(target.parent)
+    try:
+        tst = os.lstat(target)
+        if stat.S_ISLNK(tst.st_mode) or not stat.S_ISREG(tst.st_mode):
+            raise RuntimeError(f"refusing to overwrite symlink or non-regular state file: {target}")
+    except FileNotFoundError:
+        pass
     encoded = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp_str = tempfile.mkstemp(dir=str(parent), prefix=f".{target.name}.")
     tmp_path = Path(tmp_str)
@@ -685,6 +952,13 @@ def _atomic_write_json_file(target: Path, payload: dict[str, object]) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        # Re-check via lstat immediately before replace to reject symlink target.
+        try:
+            tst2 = os.lstat(target)
+            if stat.S_ISLNK(tst2.st_mode) or not stat.S_ISREG(tst2.st_mode):
+                raise RuntimeError(f"refusing to overwrite symlink or non-regular state file: {target}")
+        except FileNotFoundError:
+            pass
         os.replace(tmp_path, target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -694,20 +968,34 @@ def _atomic_write_json_file(target: Path, payload: dict[str, object]) -> None:
 def _has_owner_approval(state_dir: Path, source: str, target_sha: str) -> bool:
     if source not in SOURCE_PROFILES or not _SHA40_RE.match(target_sha):
         return False
-    if not state_dir.is_dir() or state_dir.is_symlink():
-        return False
     marker = _safe_child_path(state_dir, f"{source}-owner-approved-{target_sha}")
-    return marker.exists() and marker.is_file() and not marker.is_symlink()
+    try:
+        mst = os.lstat(marker)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISREG(mst.st_mode):
+        raise RuntimeError(f"refusing symlink or non-regular owner-approval marker: {marker}")
+    return True
 
 
-def _persist_owner_queue_state(state_dir: Path, decision: GuardDecision) -> None:
+def _persist_owner_queue_state(
+    state_dir: Path,
+    decision: GuardDecision,
+    *,
+    preserve_diff_hold_on_only_ci: bool = False,
+) -> None:
     if decision.source not in SOURCE_PROFILES:
         raise ValueError(f"unknown source {decision.source!r}")
     target = _safe_child_path(state_dir, f"{decision.source}-needs-owner.json")
     needs_owner = decision.verdict == "NEEDS_OWNER" or decision.ci_verdict == "CI_FAILED"
     if not needs_owner:
-        if target.is_symlink():
-            raise RuntimeError(f"refusing to unlink symlink state file: {target}")
+        if preserve_diff_hold_on_only_ci and target.exists():
+            try:
+                existing = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing = {}
+            if isinstance(existing, dict) and existing.get("verdict") == "NEEDS_OWNER":
+                return
         target.unlink(missing_ok=True)
         return
     reasons = list(decision.owner_reasons)
@@ -772,6 +1060,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional state directory for <source>-needs-owner.json and <source>-owner-approved-<sha>",
     )
+    parser.add_argument(
+        "--read-only-state",
+        action="store_true",
+        help="Inspect <source>-owner-approved-<sha> in --state-dir without writing/removing state files",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
 
@@ -795,8 +1088,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     gh_bin = (args.gh_bin or os.environ.get("AUTO_DELIVER_GH_BIN") or "gh").strip()
     req_checks = tuple(args.required_checks) if args.required_checks else ("unit-suite",)
+    persist_state = args.state_dir is not None and not args.read_only_state
 
     try:
+        if args.state_dir is not None:
+            _validate_state_dir(args.state_dir)
+
         if args.only_ci:
             resolved_target = args.target_sha.strip()
             if args.repo is not None and not _SHA40_RE.match(resolved_target):
@@ -818,8 +1115,12 @@ def main(argv: list[str] | None = None) -> int:
                 ci_verdict=ci.verdict,
                 ci_reasons=ci.reasons,
             )
-            if args.state_dir is not None and ci.verdict in ("CI_GREEN", "CI_FAILED"):
-                _persist_owner_queue_state(args.state_dir, decision)
+            if persist_state and ci.verdict in ("CI_GREEN", "CI_FAILED"):
+                _persist_owner_queue_state(
+                    args.state_dir,
+                    decision,
+                    preserve_diff_hold_on_only_ci=True,
+                )
             _emit(decision, as_json=args.json)
             if ci.verdict == "CI_GREEN":
                 return 0
@@ -855,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if decision.verdict == "NEEDS_OWNER":
-            if args.state_dir is not None:
+            if persist_state:
                 _persist_owner_queue_state(args.state_dir, decision)
             _emit(decision, as_json=args.json)
             return 10
@@ -882,7 +1183,7 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(decision, as_json=args.json)
                 return 11
             if ci.verdict == "CI_FAILED":
-                if args.state_dir is not None:
+                if persist_state:
                     _persist_owner_queue_state(args.state_dir, decision)
                 _emit(decision, as_json=args.json)
                 return 12
@@ -890,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
                 _emit(decision, as_json=args.json)
                 return 2
 
-        if args.state_dir is not None:
+        if persist_state:
             _persist_owner_queue_state(args.state_dir, decision)
         _emit(decision, as_json=args.json)
         return 0

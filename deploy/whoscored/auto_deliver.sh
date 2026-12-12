@@ -445,14 +445,15 @@ for cand in "${SAFE_AUTO_DELIVER_GUARD:-}" \
   fi
 done
 [ -n "$SAFE_GUARD" ] || stop "не найден safe_auto_deliver_guard.py — автодоставка ${SHA:0:7} удержана fail-closed"
-GUARD_ARGS=(--source whoscored --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --check-ci)
-[ "$CHECK" = 0 ] && GUARD_ARGS+=(--state-dir "$STATE")
+GUARD_ARGS=(--source whoscored --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --state-dir "$STATE" --check-ci)
+[ "$CHECK" = 1 ] && GUARD_ARGS+=(--read-only-state)
 GUARD_OUT=$(python3 "$SAFE_GUARD" "${GUARD_ARGS[@]}" 2>&1)
 grc=$?
 if [ "$grc" != 0 ]; then
   guard_flat=$(printf '%s' "$GUARD_OUT" | tr '\n' ' ')
   log "Safe Auto-Deliver/CI удержал ${SHA:0:12} (код $grc): $guard_flat"
-  if [ "$CHECK" = 0 ] && [ "$grc" != 11 ]; then
+  [ "$CHECK" = 1 ] && exit 1
+  if [ "$grc" != 11 ]; then
     GSAID="$STATE/whoscored-guard-said-${SHA:0:12}-$grc"
     if [ ! -e "$GSAID" ] && [ ! -L "$GSAID" ]; then
       journal "удержано Safe Auto-Deliver/CI (код $grc)"

@@ -1341,11 +1341,14 @@ if [ "$delivered" = 0 ]; then
     fi
     exit 0
   fi
-  guard_repo="${FOTMOB_VALIDATION_ROOT:-$TREE}"
-  target_full=$(git -C "$guard_repo" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null \
-    || git -C "$TREE" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null || true)
+  guard_repo="$TREE"
+  if [ -n "${FOTMOB_VALIDATION_ROOT:-}" ] && [ -d "${FOTMOB_VALIDATION_ROOT}" ]; then
+    guard_repo="$FOTMOB_VALIDATION_ROOT"
+  fi
+  target_full=$(git -c safe.directory="$guard_repo" -C "$guard_repo" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null \
+    || git -c safe.directory="$TREE" -C "$TREE" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null || true)
   if [ "$ENFORCE_DIFF_GUARD" = 1 ]; then
-    prod_full=$(git -C "$TREE" --no-optional-locks rev-parse HEAD 2>/dev/null || true)
+    prod_full=$(git -c safe.directory="$TREE" -C "$TREE" --no-optional-locks rev-parse HEAD 2>/dev/null || true)
     GUARD_OUT=$(python3 "$SAFE_GUARD" --source fotmob --repo "$guard_repo" --prod-sha "$prod_full" --target-sha "${target_full:-$TARGET}" --state-dir "$STATE" --check-ci 2>&1)
     grc=$?
   else
