@@ -18,6 +18,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT / "deploy" / "transfermarkt"
+SHARED_GUARD = ROOT / "deploy" / "shared" / "safe_auto_deliver_guard.py"
 PATH_LINE = "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
 DAGS = (
     "dag_ingest_transfermarkt",
@@ -147,6 +148,26 @@ class Stand:
         docker = stubs / "docker"
         docker.write_text(DOCKER_STUB.replace("__STATE__", str(self.state)), encoding="utf-8")
         docker.chmod(0o755)
+        gh_stub = stubs / "gh"
+        gh_stub.write_text(
+            "#!/bin/bash\n"
+            f'S="{self.state}"\n'
+            'mode=$(cat "$S/gh_ci_mode" 2>/dev/null || echo green)\n'
+            'endpoint="${2:-}"\n'
+            'case "$mode" in\n'
+            '  error) echo "gh api error" >&2; exit 1 ;;\n'
+            '  pending) st="in_progress"; concl="null" ;;\n'
+            '  failed) st="completed"; concl=\'"failure"\' ;;\n'
+            '  *) st="completed"; concl=\'"success"\' ;;\n'
+            'esac\n'
+            'if [[ "$endpoint" == *"/check-runs"* ]]; then\n'
+            '  printf \'{"total_count":1,"check_runs":[{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}]}\\n\' "$st" "$concl"\n'
+            'else\n'
+            '  printf \'{"state":"pending","statuses":[]}\\n\'\n'
+            'fi\n',
+            encoding="utf-8",
+        )
+        gh_stub.chmod(0o755)
         install = tmp / "libexec"
         install.mkdir()
         text = (DEPLOY / "auto_deliver.sh").read_text(encoding="utf-8")
@@ -158,6 +179,9 @@ class Stand:
         )
         self.automat.chmod(0o755)
         (install / "env.sh").write_text((DEPLOY / "env.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        guard_copy = install / "dpf_safe_auto_deliver_guard.py"
+        guard_copy.write_text(SHARED_GUARD.read_text(encoding="utf-8"), encoding="utf-8")
+        guard_copy.chmod(0o755)
         platform = tmp / "platform.env"
         platform.write_text("X=1\n", encoding="utf-8")
         self.env_file = tmp / "transfermarkt.env"
@@ -202,6 +226,7 @@ class Stand:
         return subprocess.run(
             ["bash", str(self.automat)],
             env={"PATH": os.environ["PATH"], "TRANSFERMARKT_ENV_FILE": str(self.env_file),
+                 "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
                  "ACCEPT_WAIT": "2", "ACCEPT_POLL": "1", "DRAIN_POLL": "2", "DRAIN_POLL_STEP": "1",
                  **extra},
             capture_output=True, text=True, timeout=120,
@@ -1273,3 +1298,38 @@ def test_automat_mismatch_preserves_outcome_and_alert_when_restore_fails(deliver
     assert "не совпадает с релизом" in pending
     assert delivery.drain().exists()
     assert not (delivery.auto / "transfermarkt-auto-deliver.off").exists()
+
+
+@pytest.mark.unit
+def test_needs_owner_and_ci_failed_hold_before_drain_and_abort_existing_drain(delivery: Delivery) -> None:
+    # 1. Красный CI прерывает начатый дренаж, не ставит защёлку и не замораживает релиз.
+    delivery.put_drain(started_ago=60)
+    delivery.put("gh_ci_mode", "failed")
+    res_ci = delivery.run()
+    assert res_ci.returncode == 0, res_ci.stderr + delivery.log()
+    assert not delivery.deployed()
+    assert not delivery.drain().exists() and not delivery.flag().exists()
+    assert not delivery.latch().exists()
+
+    # 2. Правка контракта секций без допуска владельца → NEEDS_OWNER до начала дренажа.
+    delivery.put("gh_ci_mode", "green")
+    contracts = delivery.source / "scrapers" / "transfermarkt" / "section_contracts.py"
+    contracts.parent.mkdir(parents=True, exist_ok=True)
+    contracts.write_text("CONTRACTS = {}\n", encoding="utf-8")
+    _git(delivery.source, "add", "-A")
+    _git(delivery.source, "commit", "-q", "-m", "contract change")
+    gated_sha = _git(delivery.source, "rev-parse", "HEAD")
+
+    res_hold = delivery.run()
+    assert res_hold.returncode == 0, res_hold.stderr + delivery.log()
+    assert "NEEDS_OWNER" in delivery.log()
+    assert not delivery.deployed() and not delivery.drain().exists()
+    assert not delivery.latch(gated_sha).exists()
+    queue_file = delivery.auto / "transfermarkt-needs-owner.json"
+    assert queue_file.is_file() and '"needs_owner": true' in queue_file.read_text(encoding="utf-8")
+
+    # 3. Явный допуск владельца разблокирует доставку.
+    (delivery.auto / f"transfermarkt-owner-approved-{gated_sha}").touch()
+    res_ok = delivery.run()
+    assert res_ok.returncode == 0, res_ok.stderr + delivery.log()
+    assert delivery.deployed()

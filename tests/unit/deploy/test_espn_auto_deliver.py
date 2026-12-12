@@ -247,8 +247,29 @@ def _git_identity(monkeypatch):
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
     repo = Repo(tmp_path)
+    gh_stub = tmp_path / "gh"
+    gh_stub.write_text(
+        "#!/bin/bash\n"
+        f'mode=$(cat "{tmp_path}/gh_ci_mode" 2>/dev/null || echo green)\n'
+        'endpoint="${2:-}"\n'
+        'case "$mode" in\n'
+        '  error) echo "gh api error" >&2; exit 1 ;;\n'
+        '  pending) st="in_progress"; concl="null" ;;\n'
+        '  failed) st="completed"; concl=\'"failure"\' ;;\n'
+        '  *) st="completed"; concl=\'"success"\' ;;\n'
+        'esac\n'
+        'if [[ "$endpoint" == *"/check-runs"* ]]; then\n'
+        '  printf \'{"total_count":1,"check_runs":[{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}]}\\n\' "$st" "$concl"\n'
+        'else\n'
+        '  printf \'{"state":"pending","statuses":[]}\\n\'\n'
+        'fi\n',
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+    monkeypatch.setenv("AUTO_DELIVER_GH_BIN", str(gh_stub))
+    monkeypatch.setenv("AUTO_DELIVER_GITHUB_REPO", "sergeykuznetsov1995/data-platform-football")
     paths = ad.Paths(repo=repo.clone, deploy_dir=tmp_path / "deploy", release_parent=tmp_path / "rel",
                      env_file=tmp_path / "espn.env", tg_env=tmp_path / "tg.env", self_file=MODULE_PATH)
     paths.release_parent.mkdir()
@@ -336,10 +357,17 @@ def test_env_file_with_proxy_or_wide_mode_is_refused(env):
     assert up_calls(world) == []
 
 
-def test_pools_change_runs_init_before_up_and_is_accepted(env):
+def test_pools_change_holds_until_owner_approved_then_runs_init_before_up(env):
     repo, paths, world, host, base = env
     seed(env)
     sha = repo.commit({"deploy/espn/pools.json": json.dumps({"espn_live": {"slots": 6, "description": "d"}})}, "pools")
+    # Без допуска владельца правка pools.json удерживается с NEEDS_OWNER.
+    assert ad.main([], host=host) == 0
+    assert up_calls(world) == []
+    assert state(paths, "accepted") == base
+    assert (paths.state / "espn-needs-owner.json").is_file()
+
+    (paths.state / f"espn-owner-approved-{sha}").touch()
     assert ad.main([], host=host) == 0
     assert [c[0] for c in world.compose_calls] == ["run", "up"]
     assert world.pools["espn_live"] == (6, False)
@@ -367,7 +395,7 @@ def test_monotonic_master_must_descend_from_accepted(env):
     ("scrapers/other/x.py", False),               # вне замыкания импортов DAG
     ("README.md", False),
     ("scrapers/espn/helper.py", True),            # относительный импорт из wave
-    ("scrapers/base/trino_manager.py", True),     # общий модуль в замыкании
+    ("scrapers/base/trino_manager.py", False),    # общий модуль удерживается с NEEDS_OWNER до допуска владельца
     ("configs/espn/denominator.tsv", True),
     ("deploy/espn/README.md", False),
     ("deploy/espn/systemd/espn-1510-measure.service", False),
@@ -608,6 +636,7 @@ def test_pools_differ_from_code_fail_acceptance(env):
     seed(env)
     world.ignore_init = True
     sha = repo.commit({"deploy/espn/pools.json": json.dumps({"espn_live": {"slots": 6, "description": "d"}})}, "pools")
+    (paths.state / f"espn-owner-approved-{sha}").touch()
     assert ad.main([], host=host) == 1   # откат на старые пулы (4) проходит
     assert "пулы ≠ pools.json (слоты|include_deferred): espn_live=4|f (надо 6|f)" in host.sent[0]
     assert state(paths, "rejected") == sha
@@ -618,6 +647,7 @@ def test_include_deferred_change_runs_init_and_extra_pool_fails_acceptance(env):
     seed(env)
     sha = repo.commit({"deploy/espn/pools.json": json.dumps(
         {"espn_live": {"slots": 4, "description": "d", "include_deferred": True}})}, "deferred")
+    (paths.state / f"espn-owner-approved-{sha}").touch()
     assert ad.main([], host=host) == 0
     assert [c[0] for c in world.compose_calls] == ["run", "up"]
     assert world.pools["espn_live"] == (4, True) and state(paths, "accepted") == sha
@@ -693,6 +723,41 @@ def test_manual_rollback_returns_previous_and_rejects_current(env):
     assert world.root == paths.root(base)
     assert ad.main([], host=host) == 0          # cron не возвращает откаченный master
     assert state(paths, "accepted") == base
+
+
+def test_rollback_succeeds_even_when_master_edits_auto_deliver_py_and_ci_is_red(env, tmp_path):
+    repo, paths, world, host, base = env
+    seed(env)
+    sha = repo.commit({"scrapers/espn/helper.py": "def go():\n    return 2\n"}, "fix")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == sha
+
+    # На master поменялся сам auto_deliver.py и покраснел CI — аварийный --rollback обязан работать!
+    repo.commit({"deploy/espn/auto_deliver.py": MODULE_PATH.read_text() + "\n# broken master\n"}, "self2")
+    (tmp_path / "gh_ci_mode").write_text("failed\n", encoding="utf-8")
+    assert ad.main(["--rollback"], host=host) == 0
+    assert state(paths, "accepted") == base
+
+
+def test_ci_pending_and_ci_failed_hold_espn_cron_and_block_manual_target(env, tmp_path):
+    repo, paths, world, host, base = env
+    seed(env)
+    sha = repo.commit({"scrapers/espn/helper.py": "def go():\n    return 5\n"}, "fix")
+
+    (tmp_path / "gh_ci_mode").write_text("pending\n", encoding="utf-8")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert host.sent == []
+
+    (tmp_path / "gh_ci_mode").write_text("failed\n", encoding="utf-8")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == base
+    assert len(host.sent) == 1 and "не прошёл GitHub CI" in host.sent[0]
+    assert ad.main(["--target", sha], host=host) == 1
+
+    (tmp_path / "gh_ci_mode").write_text("green\n", encoding="utf-8")
+    assert ad.main([], host=host) == 0
+    assert state(paths, "accepted") == sha
 
 
 # ---------- корни релиза ----------

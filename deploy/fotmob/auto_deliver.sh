@@ -56,6 +56,7 @@ ENV_FILE="${FOTMOB_ENV_FILE:-/etc/data-platform/fotmob.env}"
 . "$HERE/env.sh"
 . "$HERE/delivery_barrier.sh"
 fotmob_load_env "$ENV_FILE" || exit 2
+ENFORCE_DIFF_GUARD="${FOTMOB_ENFORCE_DIFF_GUARD:-0}"
 # При оборванной доставке используем её сохранённые пины, даже если указатель
 # следующего пакета уже изменён. Без снимка неверный пакет требует рук и алерта.
 PACKAGE_FAILED=0
@@ -1318,6 +1319,54 @@ if [ "$delivered" = 0 ]; then
   # проверке `-e` выглядела бы вечно взведённой, и доставки не было бы никогда —
   # молча (ревью Sol, раунд 16).
   if is_plain "$ATTEMPTED"; then
+    exit 0
+  fi
+  # Единый гейт Safe Auto-Deliver + GitHub CI (deploy/shared/auto_deliver_contract.md)
+  SAFE_GUARD=""
+  for cand in "${SAFE_AUTO_DELIVER_GUARD:-}" \
+              "$HERE/../shared/safe_auto_deliver_guard.py" \
+              "$HERE/dpf_safe_auto_deliver_guard.py" \
+              "/usr/local/libexec/dpf-safe-auto-deliver-guard"; do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then
+      SAFE_GUARD="$cand"
+      break
+    fi
+  done
+  if [ -z "$SAFE_GUARD" ]; then
+    log "НЕ НАЙДЕН safe_auto_deliver_guard.py — fail-closed удержание $TARGET"
+    said_guard="$STATE/fotmob-guard-missing-$(date -u +%F)"
+    if ! odd_path "$said_guard" && ! said_today "$said_guard"; then
+      tg_durable "⛔ FotMob: не найден safe_auto_deliver_guard.py рядом с автоматом — доставка $TARGET удержана fail-closed. Лог: $LOG"
+      mark_said "$said_guard"
+    fi
+    exit 0
+  fi
+  guard_repo="$TREE"
+  if [ -n "${FOTMOB_VALIDATION_ROOT:-}" ] && [ -d "${FOTMOB_VALIDATION_ROOT}" ]; then
+    guard_repo="$FOTMOB_VALIDATION_ROOT"
+  fi
+  target_full=$(git -c safe.directory="$guard_repo" -C "$guard_repo" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null \
+    || git -c safe.directory="$TREE" -C "$TREE" --no-optional-locks rev-parse "$TARGET^{commit}" 2>/dev/null || true)
+  if [ "$ENFORCE_DIFF_GUARD" = 1 ]; then
+    prod_full=$(git -c safe.directory="$TREE" -C "$TREE" --no-optional-locks rev-parse HEAD 2>/dev/null || true)
+    GUARD_OUT=$(python3 "$SAFE_GUARD" --source fotmob --repo "$guard_repo" --prod-sha "$prod_full" --target-sha "${target_full:-$TARGET}" --state-dir "$STATE" --check-ci 2>&1)
+    grc=$?
+  else
+    GUARD_OUT=$(python3 "$SAFE_GUARD" --source fotmob --repo "$guard_repo" --target-sha "${target_full:-$TARGET}" --state-dir "$STATE" --only-ci 2>&1)
+    grc=$?
+  fi
+  if [ "$grc" != 0 ]; then
+    guard_flat=$(printf '%s' "$GUARD_OUT" | tr '\n' ' ')
+    if [ "$grc" = 11 ]; then
+      log "GitHub CI для $TARGET ещё выполняется (CI_PENDING): $guard_flat — защёлку не ставим, повтор следующим тиком"
+      exit 0
+    fi
+    log "GitHub CI / Safe Auto-Deliver не пропустил $TARGET (код $grc): $guard_flat"
+    said_guard="$STATE/fotmob-guard-blocked-${TARGET}-$grc"
+    if ! odd_path "$said_guard" && ! is_plain "$said_guard"; then
+      tg_durable "⛔ FotMob: пакет $TARGET удержан проверкой GitHub CI / Safe Auto-Deliver (код $grc): $guard_flat. Доставки не будет. Лог: $LOG"
+      mk_marker "$said_guard" || true
+    fi
     exit 0
   fi
   # Без работающей защёлки доставку начинать нельзя: cron повторял бы цикл

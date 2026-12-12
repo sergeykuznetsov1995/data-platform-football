@@ -433,6 +433,35 @@ if [ "$SHA" = "$ACC" ] || g diff --quiet "$ACC" "$SHA" -- $WS_PATHS; then
 fi
 LATCH="$STATE/whoscored-auto-deliver-attempted-${SHA:0:12}"   # одна попытка на SHA, не на сутки
 if [ "$CHECK" = 0 ] && [ -f "$LATCH" ]; then log "попытка доставки ${SHA:0:12} уже была — жду нового коммита master"; exit 0; fi
+SELF_DIR=$(dirname "$(readlink -f "$SELF")")
+SAFE_GUARD=""
+for cand in "${SAFE_AUTO_DELIVER_GUARD:-}" \
+            "$SELF_DIR/../shared/safe_auto_deliver_guard.py" \
+            "$SELF_DIR/dpf_safe_auto_deliver_guard.py" \
+            "/usr/local/libexec/dpf-safe-auto-deliver-guard"; do
+  if [ -n "$cand" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then
+    SAFE_GUARD="$cand"
+    break
+  fi
+done
+[ -n "$SAFE_GUARD" ] || stop "не найден safe_auto_deliver_guard.py — автодоставка ${SHA:0:7} удержана fail-closed"
+GUARD_ARGS=(--source whoscored --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --state-dir "$STATE" --check-ci)
+[ "$CHECK" = 1 ] && GUARD_ARGS+=(--read-only-state)
+GUARD_OUT=$(python3 "$SAFE_GUARD" "${GUARD_ARGS[@]}" 2>&1)
+grc=$?
+if [ "$grc" != 0 ]; then
+  guard_flat=$(printf '%s' "$GUARD_OUT" | tr '\n' ' ')
+  log "Safe Auto-Deliver/CI удержал ${SHA:0:12} (код $grc): $guard_flat"
+  [ "$CHECK" = 1 ] && exit 1
+  if [ "$grc" != 11 ]; then
+    GSAID="$STATE/whoscored-guard-said-${SHA:0:12}-$grc"
+    if [ ! -e "$GSAID" ] && [ ! -L "$GSAID" ]; then
+      journal "удержано Safe Auto-Deliver/CI (код $grc)"
+      tg "⏸ WhoScored: коммит ${SHA:0:7} удержан Safe Auto-Deliver / GitHub CI (код $grc): $guard_flat" && touch "$GSAID"
+    fi
+  fi
+  exit 0
+fi
 [ "$CHECK" = 0 ] && touch "$LATCH"
 [ "$(md5sum < "$SELF" | cut -c1-32)" = "$(g show "$SHA:deploy/whoscored/auto_deliver.sh" 2>/dev/null | md5sum | cut -c1-32)" ] \
   || stop "копия автомата $SELF отстала от master ${SHA:0:7} — переустанови копию (README)"
