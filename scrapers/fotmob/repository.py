@@ -660,11 +660,22 @@ def _keep_newest(
         index[key] = view
 
 
-def _successful_terminal(
+def _latest_terminal(
     durable: Optional[Mapping[str, Any]], pending: Optional[Mapping[str, Any]],
 ) -> Optional[dict[str, Any]]:
     selected = _newer_raw_entity_view(durable, pending) if pending is not None else durable
-    return dict(selected) if selected and selected.get("status") in SUCCESS_STATES else None
+    return (
+        dict(selected)
+        if selected and selected.get("status") in TERMINAL_OBSERVATION_STATES
+        else None
+    )
+
+
+def _successful_terminal(
+    durable: Optional[Mapping[str, Any]], pending: Optional[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    selected = _latest_terminal(durable, pending)
+    return selected if selected and selected.get("status") in SUCCESS_STATES else None
 
 
 def _is_sha256(value: object) -> bool:
@@ -3110,19 +3121,14 @@ class FotMobRepository:
         view = dict(zip(self._READ_COLUMNS, rows[0])) if rows else None
         return _successful_terminal(view, buffered)
 
-    def latest_entity_success(
+    def latest_entity_terminal(
         self,
         target_type: str,
         entity_id: str | int,
         *,
         run_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        """Return the latest logical success independent of a rotating URL.
-
-        Next.js build ids change the physical player URL even when the player
-        identity does not.  Incremental snapshot planning must therefore key
-        freshness by ``(target_type, entity_id)`` rather than URL hash.
-        """
+        """Return the latest terminal observation (success, not_modified, or not_available)."""
 
         key = (str(target_type), str(entity_id))
         normalized_run_id = str(run_id).strip() if run_id is not None else None
@@ -3136,15 +3142,15 @@ class FotMobRepository:
                 else None
             )
         if self._preloaded and normalized_run_id is None:
-            return _successful_terminal(self._entity_index.get(key), buffered)
+            return _latest_terminal(self._entity_index.get(key), buffered)
         if (
             self._preloaded_run_id == normalized_run_id
             and normalized_run_id is not None
         ):
-            return _successful_terminal(self._run_entity_index.get(key), buffered)
+            return _latest_terminal(self._run_entity_index.get(key), buffered)
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
-            return _successful_terminal(None, buffered)
+            return _latest_terminal(None, buffered)
         trino = manager_getter()
         safe_type = str(target_type).replace("'", "''")
         safe_id = str(entity_id).replace("'", "''")
@@ -3172,7 +3178,28 @@ class FotMobRepository:
             """
         )
         view = dict(zip(self._READ_COLUMNS, rows[0])) if rows else None
-        return _successful_terminal(view, buffered)
+        return _latest_terminal(view, buffered)
+
+    def latest_entity_success(
+        self,
+        target_type: str,
+        entity_id: str | int,
+        *,
+        run_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Return the latest logical success independent of a rotating URL.
+
+        Next.js build ids change the physical player URL even when the player
+        identity does not.  Incremental snapshot planning must therefore key
+        freshness by ``(target_type, entity_id)`` rather than URL hash.
+        """
+
+        terminal = self.latest_entity_terminal(target_type, entity_id, run_id=run_id)
+        return (
+            terminal
+            if terminal is not None and terminal.get("status") in SUCCESS_STATES
+            else None
+        )
 
     def latest_entity_attempt(
         self,
@@ -4084,7 +4111,7 @@ class MemoryFotMobRepository:
                 )
         return None
 
-    def latest_entity_success(
+    def latest_entity_terminal(
         self,
         target_type: str,
         entity_id: str | int,
@@ -4106,12 +4133,22 @@ class MemoryFotMobRepository:
                 and commit.parser_version == PARSER_VERSION
                 and commit.status.value in TERMINAL_OBSERVATION_STATES
             ):
-                return (
-                    commit.manifest_row()
-                    if commit.status.value in SUCCESS_STATES
-                    else None
-                )
+                return commit.manifest_row()
         return None
+
+    def latest_entity_success(
+        self,
+        target_type: str,
+        entity_id: str | int,
+        *,
+        run_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        terminal = self.latest_entity_terminal(target_type, entity_id, run_id=run_id)
+        return (
+            terminal
+            if terminal is not None and terminal.get("status") in SUCCESS_STATES
+            else None
+        )
 
     def latest_entity_attempt(
         self,
