@@ -12,7 +12,11 @@ from scrapers.fotmob.heatmap_coverage import (
     build_coverage_report,
     classify_match_coverage,
 )
-from scripts.fotmob_heatmap_coverage import REQUIRED_TRINO_USER, validate_trino_user
+from scripts.fotmob_heatmap_coverage import (
+    REQUIRED_TRINO_USER,
+    build_strided_chunks,
+    validate_trino_user,
+)
 
 
 def _item(match_id: int, **overrides) -> MatchCoverageInput:
@@ -283,3 +287,16 @@ def test_validate_trino_user_enforces_src_fotmob():
     for bad in ("airflow", "admin", "", None):
         with pytest.raises(ValueError, match="src_fotmob"):
             validate_trino_user(bad)
+
+
+def test_build_strided_chunks_distributes_low_id_competitions_evenly():
+    comps = [(i, f"League {i}") for i in range(1, 11)]
+    chunks = build_strided_chunks(comps, 4)
+    # 10 items / chunk_size 4 -> 3 chunks, first 3 biggest leagues spread 1 per chunk
+    assert len(chunks) == 3
+    assert [c[0][0] for c in chunks] == [1, 2, 3]
+    flattened = sorted(item[0] for chunk in chunks for item in chunk)
+    assert flattened == list(range(1, 11))
+    assert build_strided_chunks([], 4) == []
+    with pytest.raises(ValueError, match="positive"):
+        build_strided_chunks(comps, 0)

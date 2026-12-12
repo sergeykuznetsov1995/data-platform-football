@@ -26,7 +26,19 @@ from scrapers.fotmob.heatmap_coverage import (
 
 
 REQUIRED_TRINO_USER = "src_fotmob"
-DEFAULT_CHUNK_SIZE = 38
+DEFAULT_CHUNK_SIZE = 15
+
+
+def build_strided_chunks(
+    competitions: list[tuple[int, str]], chunk_size: int
+) -> list[list[tuple[int, str]]]:
+    """Distribute competitions round-robin across chunks so large low-ID leagues spread evenly."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if not competitions:
+        return []
+    num_chunks = (len(competitions) + chunk_size - 1) // chunk_size
+    return [competitions[i::num_chunks] for i in range(num_chunks)]
 
 
 def validate_trino_user(user: str | None) -> str:
@@ -294,8 +306,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if scope_qid:
                 query_ids.append(scope_qid)
-            for start in range(0, len(competitions), args.chunk_size):
-                chunk = competitions[start : start + args.chunk_size]
+            chunks = build_strided_chunks(competitions, args.chunk_size)
+            for idx, chunk in enumerate(chunks, start=1):
                 chunk_items, qid = _fetch_chunk_items(
                     cur,
                     args.catalog,
@@ -306,6 +318,12 @@ def main(argv: list[str] | None = None) -> int:
                 if qid:
                     query_ids.append(qid)
                 all_items.extend(chunk_items)
+                print(
+                    f"[fotmob_heatmap_coverage] chunk {idx}/{len(chunks)} "
+                    f"comps={len(chunk)} matches={len(chunk_items)} qid={qid}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     # Deduplicate across competitions only if a match ever appeared in multiple chunks.
     deduped_by_id: dict[int, MatchCoverageInput] = {}
