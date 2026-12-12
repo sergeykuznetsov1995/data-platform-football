@@ -80,7 +80,10 @@ from .match_refresh import (
     MatchRefresh, match_refresh, match_time, source_observed_at,
 )
 from .heatmaps import aggregate_heatmap_report
-from .heatmap_service import sync_match_heatmap as _sync_match_heatmap
+from .heatmap_service import (
+    backfill_match_heatmaps as _backfill_match_heatmaps,
+    sync_match_heatmap as _sync_match_heatmap,
+)
 from .transport import FetchOutcome, FetchResult, FotMobTransport, canonicalize_target
 
 
@@ -3509,6 +3512,36 @@ class FotMobIngestService:
         if heatmap_deferred:
             result.metadata["heatmap_deferred"] = list(dict.fromkeys(heatmap_deferred))
         return result
+
+    def sync_heatmap_backfill(
+        self,
+        matches: Sequence[Mapping[str, Any]],
+        *,
+        limit: Optional[int] = None,
+        identity_only: bool = False,
+        replay_only: bool = False,
+        skip_terminal: bool = True,
+    ) -> OperationResult:
+        """Backfill historical heatmaps or repair identities from saved parent raw."""
+
+        operation = OperationResult(
+            "heatmaps",
+            attempted=len(matches) if limit is None else min(len(matches), max(0, int(limit))),
+            metadata={
+                "identity_only": bool(identity_only),
+                "replay_only": bool(replay_only),
+                "skip_terminal": bool(skip_terminal),
+            },
+        )
+        return _backfill_match_heatmaps(
+            self,
+            matches,
+            operation=operation,
+            limit=limit,
+            identity_only=identity_only,
+            replay_only=replay_only,
+            skip_terminal=skip_terminal,
+        )
 
     @staticmethod
     def _team_rows(

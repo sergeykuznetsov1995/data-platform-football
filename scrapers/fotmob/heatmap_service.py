@@ -1,6 +1,7 @@
 """Publish heatmaps after the parent match commit, without undoing that commit."""
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from hashlib import sha256
 from typing import Any
@@ -11,6 +12,8 @@ from scrapers.fotmob.heatmaps import (
     HEATMAP_IDENTITY_RESOLVER_VERSION,
     HeatmapObservation,
     HeatmapOutcome,
+    aggregate_heatmap_report,
+    build_heatmap_reference,
     classify_heatmap_fetch,
     extract_heatmap_reference,
     observation_from_parse,
@@ -19,8 +22,10 @@ from scrapers.fotmob.heatmaps import (
 )
 from scrapers.fotmob.match_refresh import match_time
 from scrapers.fotmob.planner import BudgetExceeded, RunMode
+from scrapers.fotmob.raw_store import RawStoreError
 from scrapers.fotmob.repository import (
     PARSER_VERSION,
+    SUCCESS_STATES,
     ManifestStatus,
     TableRows,
     deterministic_target_batch_id,
@@ -156,6 +161,156 @@ def _commit_outcome(
     )
 
 
+def parse_manifest_capabilities(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Decode ``capabilities_json`` from a manifest view without raising."""
+    if not isinstance(row, Mapping):
+        return {}
+    raw = row.get("capabilities_json")
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+    return {}
+
+
+def classify_terminal_heatmap_manifest(row: Mapping[str, Any] | None) -> str | None:
+    """Return a skip-worthy terminal heatmap outcome, or ``None`` if retryable/incomplete."""
+    if not isinstance(row, Mapping):
+        return None
+    status = str(row.get("status") or "").strip().lower()
+    error_code = str(row.get("error_code") or "").strip().lower()
+    caps = parse_manifest_capabilities(row)
+    if (
+        status == ManifestStatus.NOT_AVAILABLE.value
+        and error_code == HeatmapOutcome.RESOURCE_UNAVAILABLE.value
+    ):
+        return HeatmapOutcome.RESOURCE_UNAVAILABLE.value
+    if status in SUCCESS_STATES:
+        content_hash = str(row.get("content_hash") or "").strip()
+        raw_uri = str(row.get("raw_uri") or "").strip()
+        target_key = str(row.get("target_key") or "").strip()
+        if not (content_hash and raw_uri and target_key):
+            return None
+        outcome = str(caps.get("heatmap_outcome") or "").strip().lower()
+        if outcome in (HeatmapOutcome.SUCCESS.value, HeatmapOutcome.NOT_APPLICABLE.value):
+            return outcome
+        return HeatmapOutcome.SUCCESS.value
+    return None
+
+
+def _has_matching_identity(
+    service: Any,
+    match_id: int,
+    heatmap_batch_id: str,
+    parent_content_hash: str | None,
+) -> bool:
+    if not heatmap_batch_id or not parent_content_hash:
+        return False
+    identity = service.repository.latest_entity_success("heatmap_identity", match_id)
+    if identity is None:
+        return False
+    caps = parse_manifest_capabilities(identity)
+    return (
+        caps.get("heatmap_batch_id") == heatmap_batch_id
+        and caps.get("parent_content_hash") == parent_content_hash
+        and caps.get("resolver_version") == HEATMAP_IDENTITY_RESOLVER_VERSION
+    )
+
+
+def _commit_heatmap_identity(
+    service: Any,
+    match: Mapping[str, Any],
+    match_id: int,
+    parent_fetch: FetchResult,
+    heatmap_fetch: FetchResult,
+    reference: Any,
+    parsed: Any,
+    metadata: AssetMetadata,
+    timestamp: Any,
+    operation: Any,
+    paths: list[str],
+    deferred: list[str],
+) -> bool:
+    """Resolve and commit ``fotmob_heatmap_player_identities`` for a parsed heatmap."""
+    if not parent_fetch.content_hash or not parent_fetch.raw_uri:
+        _defer(operation, deferred, match_id, "identity parent.raw_provenance.missing")
+        return False
+    try:
+        heatmap_batch_id = deterministic_target_batch_id(
+            reference.target.target_key, heatmap_fetch.content_hash, PARSER_VERSION
+        )
+        identity_rows = resolve_heatmap_players(
+            parent_fetch.data,
+            match_id,
+            parsed.player_keys,
+            metadata,
+            heatmap_batch_id=heatmap_batch_id,
+            parent_content_hash=parent_fetch.content_hash,
+            parent_raw_uri=parent_fetch.raw_uri,
+        )
+        identity_dicts = []
+        for identity in identity_rows:
+            row = asdict(identity)
+            row["match_status"] = identity.match_status.value
+            row["identity_status"] = identity.identity_status.value
+            row["_observed_at"] = timestamp
+            identity_dicts.append(row)
+        identity_observation = sha256(
+            json.dumps(
+                [
+                    HEATMAP_IDENTITY_RESOLVER_VERSION,
+                    parent_fetch.content_hash,
+                    heatmap_batch_id,
+                ],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        identity_target_key = sha256(
+            f"heatmap-identity:{reference.target.target_key}".encode("utf-8")
+        ).hexdigest()
+        identity_fetch = replace(heatmap_fetch, target_key=identity_target_key)
+        paths.extend(
+            service._commit_for_fetch(
+                identity_fetch,
+                target_type="heatmap_identity",
+                competition_id=match["competition_id"],
+                source_season_key=match["source_season_key"],
+                entity_id=str(match_id),
+                datasets=(
+                    TableRows(
+                        "fotmob_heatmap_player_identities",
+                        identity_dicts,
+                        "heatmap_player_identities",
+                    ),
+                ),
+                expected_counts={
+                    "heatmap_player_identities": len(identity_dicts),
+                },
+                observation_id=identity_observation,
+                capabilities={
+                    "heatmap_target_key": reference.target.target_key,
+                    "heatmap_batch_id": heatmap_batch_id,
+                    "parent_content_hash": parent_fetch.content_hash,
+                    "resolver_version": HEATMAP_IDENTITY_RESOLVER_VERSION,
+                },
+            )
+        )
+        return True
+    except Exception as exc:
+        operation.record_exception(
+            f"match {match_id}: heatmap identity processing failed: "
+            f"{type(exc).__name__}: {exc}",
+            exc,
+        )
+        return False
+
+
 def sync_match_heatmap(
     service: Any,
     match: Any,
@@ -167,6 +322,7 @@ def sync_match_heatmap(
     cutoff_at: Any,
     observations: list,
     deferred: list[str],
+    replay_heatmap: bool = False,
 ) -> list[str]:
     """Commit the child asset independently of an already successful parent match."""
     paths: list[str] = []
@@ -217,7 +373,7 @@ def sync_match_heatmap(
         reference = result.reference
         has_url = True
         try:
-            if service.mode == RunMode.REPLAY:
+            if replay_heatmap or service.mode == RunMode.REPLAY:
                 fetch = service._fetch(reference.target.canonical_url, replay=True)
             else:
                 fetch = _fetch_heatmap(
@@ -283,7 +439,7 @@ def sync_match_heatmap(
         parsed = parse_heatmap(fetch.body, metadata)
         origin = (
             FetchOrigin.REPLAY
-            if service.mode == RunMode.REPLAY or fetch.attempts == 0
+            if replay_heatmap or service.mode == RunMode.REPLAY or fetch.attempts == 0
             else FetchOrigin.NETWORK
         )
         observations.append(observation_from_parse(service.run_id, metadata, parsed, origin))
@@ -319,74 +475,20 @@ def sync_match_heatmap(
                     },
                 )
             )
-            if not parent_fetch.content_hash or not parent_fetch.raw_uri:
-                _defer(operation, deferred, match_id, "identity parent.raw_provenance.missing")
-                return paths
-            try:
-                heatmap_batch_id = deterministic_target_batch_id(
-                    reference.target.target_key, fetch.content_hash, PARSER_VERSION
-                )
-                identity_rows = resolve_heatmap_players(
-                    parent_fetch.data,
-                    match_id,
-                    parsed.player_keys,
-                    metadata,
-                    heatmap_batch_id=heatmap_batch_id,
-                    parent_content_hash=parent_fetch.content_hash,
-                    parent_raw_uri=parent_fetch.raw_uri,
-                )
-                identity_dicts = []
-                for identity in identity_rows:
-                    row = asdict(identity)
-                    row["match_status"] = identity.match_status.value
-                    row["identity_status"] = identity.identity_status.value
-                    row["_observed_at"] = timestamp
-                    identity_dicts.append(row)
-                identity_observation = sha256(json.dumps(
-                    [
-                        HEATMAP_IDENTITY_RESOLVER_VERSION,
-                        parent_fetch.content_hash,
-                        heatmap_batch_id,
-                    ],
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")).hexdigest()
-                identity_target_key = sha256(
-                    f"heatmap-identity:{reference.target.target_key}".encode("utf-8")
-                ).hexdigest()
-                identity_fetch = replace(fetch, target_key=identity_target_key)
-                paths.extend(
-                    service._commit_for_fetch(
-                        identity_fetch,
-                        target_type="heatmap_identity",
-                        competition_id=match["competition_id"],
-                        source_season_key=match["source_season_key"],
-                        entity_id=str(match_id),
-                        datasets=(
-                            TableRows(
-                                "fotmob_heatmap_player_identities",
-                                identity_dicts,
-                                "heatmap_player_identities",
-                            ),
-                        ),
-                        expected_counts={
-                            "heatmap_player_identities": len(identity_dicts),
-                        },
-                        observation_id=identity_observation,
-                        capabilities={
-                            "heatmap_target_key": reference.target.target_key,
-                            "heatmap_batch_id": heatmap_batch_id,
-                            "parent_content_hash": parent_fetch.content_hash,
-                            "resolver_version": HEATMAP_IDENTITY_RESOLVER_VERSION,
-                        },
-                    )
-                )
-            except Exception as exc:
-                operation.record_exception(
-                    f"match {match_id}: heatmap identity processing failed: "
-                    f"{type(exc).__name__}: {exc}",
-                    exc,
-                )
+            _commit_heatmap_identity(
+                service,
+                match,
+                match_id,
+                parent_fetch,
+                fetch,
+                reference,
+                parsed,
+                metadata,
+                timestamp,
+                operation,
+                paths,
+                deferred,
+            )
         else:
             _commit_outcome(
                 service, match, match_id, fetch, operation, paths, parsed.outcome,
@@ -416,3 +518,305 @@ def sync_match_heatmap(
                 )
             )
     return paths
+
+
+def _load_parent_offline(service: Any, match_id: int) -> FetchResult | None:
+    """Load the saved parent ``matchDetails`` payload strictly offline (0 HTTP)."""
+    try:
+        fetch = service._fetch("matchDetails", {"matchId": str(match_id)}, replay=True)
+    except RawStoreError:
+        return None
+    if (
+        not fetch.ok
+        or not isinstance(fetch.data, Mapping)
+        or not fetch.content_hash
+        or not fetch.raw_uri
+    ):
+        return None
+    return fetch
+
+
+def _repair_heatmap_identity_offline(
+    service: Any,
+    match: Mapping[str, Any],
+    match_id: int,
+    terminal_row: Mapping[str, Any],
+    parent_fetch: FetchResult,
+    operation: Any,
+    paths: list[str],
+    deferred: list[str],
+) -> bool:
+    """Populate ``fotmob_heatmap_player_identities`` offline from saved raw blobs."""
+    caps = parse_manifest_capabilities(terminal_row)
+    ref_result = extract_heatmap_reference(parent_fetch.data, match_id)
+    reference = ref_result.reference
+    if reference is None:
+        source_url = caps.get("heatmap_url") or caps.get("canonical_url")
+        if not isinstance(source_url, str) or not source_url.strip():
+            _defer(operation, deferred, match_id, "identity repair missing heatmap reference")
+            return False
+        try:
+            reference = build_heatmap_reference(match_id, source_url)
+        except ValueError as exc:
+            _defer(operation, deferred, match_id, f"identity repair invalid reference: {exc}")
+            return False
+
+    target_key = str(terminal_row.get("target_key") or "").strip()
+    if target_key != reference.target.target_key:
+        source_url = caps.get("heatmap_url") or caps.get("canonical_url")
+        if isinstance(source_url, str) and source_url.strip():
+            try:
+                reference = build_heatmap_reference(match_id, source_url)
+            except ValueError:
+                pass
+    if target_key != reference.target.target_key:
+        _defer(operation, deferred, match_id, "identity repair target_key mismatch")
+        return False
+
+    try:
+        heatmap_fetch = service.transport.replay_target_key(
+            target_key, observation=terminal_row
+        )
+    except RawStoreError as exc:
+        _defer(operation, deferred, match_id, f"identity repair raw missing: {exc}")
+        return False
+
+    observed_at = (
+        heatmap_fetch.source_observed_at
+        or heatmap_fetch.validated_at
+        or heatmap_fetch.fetched_at
+    )
+    if (
+        not isinstance(heatmap_fetch.body, bytes)
+        or not heatmap_fetch.content_hash
+        or not heatmap_fetch.raw_uri
+        or not observed_at
+    ):
+        _defer(operation, deferred, match_id, "identity repair heatmap provenance missing")
+        return False
+
+    metadata = AssetMetadata(
+        reference=reference,
+        observed_at=observed_at,
+        content_hash=heatmap_fetch.content_hash,
+        raw_uri=heatmap_fetch.raw_uri,
+        competition_id=match["competition_id"],
+        source_season_key=match["source_season_key"],
+        http_last_modified=heatmap_fetch.last_modified,
+    )
+    parsed = parse_heatmap(heatmap_fetch.body, metadata)
+    if parsed.outcome not in (HeatmapOutcome.SUCCESS, HeatmapOutcome.NOT_APPLICABLE):
+        _defer(
+            operation,
+            deferred,
+            match_id,
+            f"identity repair parse returned {parsed.outcome.value}",
+        )
+        return False
+
+    timestamp = match_time(observed_at)
+    return _commit_heatmap_identity(
+        service,
+        match,
+        match_id,
+        parent_fetch,
+        heatmap_fetch,
+        reference,
+        parsed,
+        metadata,
+        timestamp,
+        operation,
+        paths,
+        deferred,
+    )
+
+
+def backfill_match_heatmaps(
+    service: Any,
+    matches: Sequence[Mapping[str, Any]],
+    *,
+    operation: Any = None,
+    limit: int | None = None,
+    identity_only: bool = False,
+    replay_only: bool = False,
+    skip_terminal: bool = True,
+) -> Any:
+    """Backfill historical heatmaps or repair missing player identities bounded by budget.
+
+    Parent ``matchDetails`` payloads are always loaded strictly offline from raw storage
+    (0 HTTP requests). Proven terminal outcomes (``success``, ``not_applicable``,
+    ``resource_unavailable``) are skipped when ``skip_terminal=True`` unless an existing
+    asset still needs offline ``fotmob_heatmap_player_identities`` repair.
+    """
+    if operation is None:
+        from scrapers.fotmob.service import OperationResult
+
+        operation = OperationResult(
+            "heatmaps",
+            attempted=len(matches) if limit is None else min(len(matches), max(0, int(limit))),
+        )
+
+    deduped: list[Mapping[str, Any]] = []
+    seen_match_ids: set[int] = set()
+    for match in matches:
+        match_id = int(match["match_id"])
+        if match_id in seen_match_ids:
+            continue
+        seen_match_ids.add(match_id)
+        deduped.append(match)
+    selected = deduped if limit is None else deduped[: max(0, int(limit))]
+    operation.attempted = len(selected)
+    observations: list[HeatmapObservation] = []
+    deferred: list[str] = []
+    summary = {
+        "skipped_terminal_success": 0,
+        "skipped_terminal_unavailable": 0,
+        "identity_repaired": 0,
+        "identity_only_skipped": 0,
+        "parent_raw_missing": 0,
+    }
+    max_attempts = max(1, int(getattr(service.transport, "max_attempts", 1)))
+
+    for match in selected:
+        try:
+            service._raise_if_cancelled()
+        except Exception as exc:
+            operation.metadata["deferred_reason"] = str(exc)
+            break
+
+        if not identity_only and not replay_only and service.mode != RunMode.REPLAY:
+            if getattr(service.transport, "stop_reason", None) == "ban":
+                operation.metadata["deferred_reason"] = "ban"
+                break
+
+        match_id = int(match["match_id"])
+        terminal_row = (
+            service.repository.latest_entity_terminal("heatmap", match_id)
+            if skip_terminal or identity_only
+            else None
+        )
+        terminal_kind = classify_terminal_heatmap_manifest(terminal_row)
+
+        if skip_terminal and terminal_kind == HeatmapOutcome.RESOURCE_UNAVAILABLE.value:
+            summary["skipped_terminal_unavailable"] += 1
+            operation.skipped += 1
+            operation.not_available += 1
+            continue
+
+        if terminal_kind in (HeatmapOutcome.SUCCESS.value, HeatmapOutcome.NOT_APPLICABLE.value):
+            assert terminal_row is not None
+            heatmap_batch_id = str(terminal_row.get("batch_id") or "").strip()
+            if not heatmap_batch_id:
+                heatmap_batch_id = deterministic_target_batch_id(
+                    str(terminal_row["target_key"]),
+                    str(terminal_row["content_hash"]),
+                    PARSER_VERSION,
+                )
+            parent_manifest = service.repository.latest_entity_success("match", match_id)
+            parent_hash_hint = (
+                str(parent_manifest.get("content_hash") or "").strip()
+                if parent_manifest is not None
+                else None
+            )
+            if parent_hash_hint and _has_matching_identity(
+                service, match_id, heatmap_batch_id, parent_hash_hint
+            ):
+                summary["skipped_terminal_success"] += 1
+                operation.skipped += 1
+                continue
+
+            parent_fetch = _load_parent_offline(service, match_id)
+            if parent_fetch is None:
+                summary["parent_raw_missing"] += 1
+                _defer(operation, deferred, match_id, "parent raw missing for identity check")
+                observations.append(
+                    HeatmapObservation(service.run_id, match_id, HeatmapOutcome.UNKNOWN, False)
+                )
+                continue
+
+            if _has_matching_identity(
+                service, match_id, heatmap_batch_id, parent_fetch.content_hash
+            ):
+                summary["skipped_terminal_success"] += 1
+                operation.skipped += 1
+                continue
+
+            paths: list[str] = []
+            repaired = _repair_heatmap_identity_offline(
+                service,
+                match,
+                match_id,
+                terminal_row,
+                parent_fetch,
+                operation,
+                paths,
+                deferred,
+            )
+            operation.tables.extend(paths)
+            if repaired:
+                summary["identity_repaired"] += 1
+                operation.succeeded += 1
+            continue
+
+        if identity_only:
+            summary["identity_only_skipped"] += 1
+            operation.skipped += 1
+            continue
+
+        if not replay_only and service.mode != RunMode.REPLAY:
+            if (
+                service.ledger.direct_bytes >= service.ledger.budget.max_direct_bytes
+                or service.ledger.remaining_requests < max_attempts
+            ):
+                operation.metadata["deferred_reason"] = "budget_exhausted"
+                break
+
+        parent_fetch = _load_parent_offline(service, match_id)
+        if parent_fetch is None:
+            summary["parent_raw_missing"] += 1
+            _defer(operation, deferred, match_id, "parent raw missing for heatmap backfill")
+            observations.append(
+                HeatmapObservation(service.run_id, match_id, HeatmapOutcome.UNKNOWN, False)
+            )
+            continue
+
+        before_obs = len(observations)
+        before_deferred = len(deferred)
+        paths = sync_match_heatmap(
+            service,
+            match,
+            parent_fetch,
+            operation,
+            late=False,
+            single_attempt=False,
+            cutoff_at=None,
+            observations=observations,
+            deferred=deferred,
+            replay_heatmap=replay_only,
+        )
+        operation.tables.extend(paths)
+        if len(observations) > before_obs:
+            latest_obs = observations[-1]
+            if latest_obs.outcome in (HeatmapOutcome.SUCCESS, HeatmapOutcome.NOT_APPLICABLE):
+                operation.succeeded += 1
+            elif latest_obs.outcome == HeatmapOutcome.RESOURCE_UNAVAILABLE:
+                operation.not_available += 1
+            elif latest_obs.outcome == HeatmapOutcome.URL_MISSING:
+                operation.skipped += 1
+
+        if not replay_only and service.mode != RunMode.REPLAY:
+            new_deferred = deferred[before_deferred:]
+            if any("BudgetExceeded" in msg or "budget" in msg.lower() for msg in new_deferred):
+                operation.metadata["deferred_reason"] = "budget_exhausted"
+                break
+            if getattr(service.transport, "stop_reason", None) == "ban":
+                operation.metadata["deferred_reason"] = "ban"
+                break
+
+    report = aggregate_heatmap_report(observations)
+    operation.metadata["heatmap_report"] = report
+    operation.metadata["backfill_summary"] = summary
+    operation.counts["heatmap_typed_rows"] = int(report.get("typed_rows", 0))
+    if deferred:
+        operation.metadata["heatmap_deferred"] = list(dict.fromkeys(deferred))
+    return operation
