@@ -66,7 +66,10 @@ jobs:
           tls_dir="$RUNNER_TEMP/tls-client"
           tls_lib="$tls_dir/tls-client.so"
           install -d -m 0755 "$cache_dir" "$tls_dir"
-          if [[ ! -f "$cached_lib" ]]; then
+          if [[ -L "$cached_lib" ]]; then
+            unlink "$cached_lib"
+          fi
+          if [[ ! -f "$cached_lib" ]] || ! echo "e4a4a5d771d1bd1558186a5ee46af1dfa1318bd31950d68ccd81ed30bad078fc  $cached_lib" | sha256sum -c - >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
               --connect-timeout 20 --max-time 300 -fsSL \
               https://github.com/bogdanfinn/tls-client/releases/download/v1.13.1/tls-client-linux-ubuntu-amd64-1.13.1.so \
@@ -147,7 +150,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qE '^(compose.*\.ya?ml|deploy/.*\.ya?ml|\.env\.example|tests/integration/test_compose_validity\.py|\.github/workflows/ci\.yml)$'; then
+          changed_files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+          if grep -qE '^(compose.*\.ya?ml|deploy/.*\.ya?ml|configs/(openmetadata|superset)/|\.env\.example$|tests/integration/test_compose_validity\.py$|\.github/workflows/ci\.yml$)' <<< "$changed_files"; then
             pytest -q tests/integration/test_compose_validity.py
           else
             echo "No Compose recipe files modified in diff"

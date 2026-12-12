@@ -34,10 +34,14 @@ def test_discover_all_dag_files_includes_main_and_espn_dags():
     assert "deploy/espn/dags/dag_espn_history.py" in rels
 
 
-def test_verify_all_dags_succeeds_on_clean_bag_and_enables_shared_when_utils_ignored(tmp_path):
+def test_verify_all_dags_succeeds_on_clean_bag_and_enables_shared_with_grouped_airflowignore(tmp_path):
     (tmp_path / "dags").mkdir()
     (tmp_path / "dags/dag_a.py").write_text("# dag_a\n", encoding="utf-8")
-    (tmp_path / "dags/.airflowignore").write_text("^utils/\n", encoding="utf-8")
+    (tmp_path / "dags/.airflowignore").write_text(
+        "# comment mentioning utils/ must be stripped\n"
+        "^(?:configs|plugins|scripts|sql|utils|__pycache__)(?:$|/)\n",
+        encoding="utf-8",
+    )
     (tmp_path / "deploy/espn/dags").mkdir(parents=True)
     (tmp_path / "deploy/espn/dags/dag_espn_current.py").write_text("# espn\n", encoding="utf-8")
     for rel in (
@@ -62,6 +66,34 @@ def test_verify_all_dags_succeeds_on_clean_bag_and_enables_shared_when_utils_ign
     assert counts == {"dag_a": 2, "dag_espn_current": 2}
     assert "shared:safe=True" in visited
     assert "espn:safe=True" in visited
+
+
+def test_comment_only_utils_mention_does_not_enable_shared_contour(tmp_path):
+    (tmp_path / "dags").mkdir()
+    (tmp_path / "dags/.airflowignore").write_text("# TODO: add ^utils/ after #2639\n", encoding="utf-8")
+    names = [name for name, _, _ in mod.contour_specs(tmp_path)]
+    assert "shared" not in names
+
+
+def test_verify_all_dags_fails_closed_on_duplicate_dag_id_and_missing_contour_ignore(tmp_path):
+    (tmp_path / "dags").mkdir()
+    (tmp_path / "dags/dag_one.py").write_text("# 1\n", encoding="utf-8")
+    (tmp_path / "dags/dag_two.py").write_text("# 2\n", encoding="utf-8")
+
+    def dup_dagbag(*, dag_folder: str, include_examples: bool, safe_mode: bool):
+        del dag_folder, include_examples, safe_mode
+        return SimpleNamespace(import_errors={}, dags={"same_dag_id": SimpleNamespace(tasks=["t1"])})
+
+    with pytest.raises(SystemExit, match="duplicate dag_id"):
+        mod.verify_all_dags(tmp_path, dagbag_factory=dup_dagbag)
+
+    # Unique dag_id per file, but missing required contour .airflowignore
+    def ok_file_dagbag(*, dag_folder: str, include_examples: bool, safe_mode: bool):
+        del include_examples, safe_mode
+        return SimpleNamespace(import_errors={}, dags={Path(dag_folder).stem: SimpleNamespace(tasks=["t1"])})
+
+    with pytest.raises(SystemExit, match="missing required .airflowignore"):
+        mod.verify_all_dags(tmp_path, dagbag_factory=ok_file_dagbag)
 
 
 def test_verify_all_dags_fails_closed_on_import_error(tmp_path):

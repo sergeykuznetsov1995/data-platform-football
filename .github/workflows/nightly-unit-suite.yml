@@ -62,7 +62,10 @@ jobs:
           tls_dir="$RUNNER_TEMP/tls-client"
           tls_lib="$tls_dir/tls-client.so"
           install -d -m 0755 "$cache_dir" "$tls_dir"
-          if [[ ! -f "$cached_lib" ]]; then
+          if [[ -L "$cached_lib" ]]; then
+            unlink "$cached_lib"
+          fi
+          if [[ ! -f "$cached_lib" ]] || ! echo "e4a4a5d771d1bd1558186a5ee46af1dfa1318bd31950d68ccd81ed30bad078fc  $cached_lib" | sha256sum -c - >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
               --connect-timeout 20 --max-time 300 -fsSL \
               https://github.com/bogdanfinn/tls-client/releases/download/v1.13.1/tls-client-linux-ubuntu-amd64-1.13.1.so \

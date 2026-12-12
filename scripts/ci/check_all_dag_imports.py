@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -53,6 +54,24 @@ def discover_all_dag_files(repo_root: Path) -> list[Path]:
     return found
 
 
+def _airflowignore_matches(ignore_path: Path, rel_path: str) -> bool:
+    """Evaluate `.airflowignore` regex rules with Airflow's `#` comment-stripping semantics."""
+    if not ignore_path.is_file():
+        return False
+    patterns: list[re.Pattern[str]] = []
+    for raw in ignore_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        cleaned = re.sub(r"\s*#.*", "", raw).strip()
+        if cleaned:
+            patterns.append(re.compile(cleaned))
+    if not patterns:
+        return False
+    parts = Path(rel_path).parts
+    return any(
+        any(p.search("/".join(parts[:depth])) for p in patterns)
+        for depth in range(1, len(parts) + 1)
+    )
+
+
 def contour_specs(repo_root: Path) -> list[tuple[str, Path, Path]]:
     """Return `(contour_name, dags_source_dir, airflowignore_path)` tuples to verify."""
     specs: list[tuple[str, Path, Path]] = [
@@ -63,10 +82,8 @@ def contour_specs(repo_root: Path) -> list[tuple[str, Path, Path]]:
         ("espn", repo_root / "deploy/espn/dags", repo_root / "deploy/espn/dags/.airflowignore"),
     ]
     shared_ignore = repo_root / "dags/.airflowignore"
-    if shared_ignore.is_file():
-        txt = shared_ignore.read_text(encoding="utf-8", errors="ignore")
-        if "^utils/" in txt or "utils/" in txt:
-            specs.insert(0, ("shared", repo_root / "dags", shared_ignore))
+    if _airflowignore_matches(shared_ignore, "utils/transfermarkt_native_v2.py"):
+        specs.insert(0, ("shared", repo_root / "dags", shared_ignore))
     return specs
 
 
@@ -86,6 +103,7 @@ def verify_all_dags(
 
     file_errors: list[str] = []
     task_counts: dict[str, int] = {}
+    dag_owners: dict[str, str] = {}
 
     for dag_file in dag_files:
         rel = dag_file.relative_to(repo_root).as_posix()
@@ -110,6 +128,12 @@ def verify_all_dags(
             file_errors.append(f"{rel}: loaded 0 DAG objects")
             continue
         for dag_id, dag_obj in sorted(dags.items()):
+            if dag_id in dag_owners:
+                file_errors.append(
+                    f"{rel} ({dag_id}): duplicate dag_id already defined in {dag_owners[dag_id]}"
+                )
+                continue
+            dag_owners[dag_id] = rel
             tasks = getattr(dag_obj, "tasks", ())
             if len(tasks) < 1:
                 file_errors.append(f"{rel} ({dag_id}): DAG has 0 tasks")
@@ -125,10 +149,15 @@ def verify_all_dags(
         for name, src_dir, ignore_path in contour_specs(repo_root):
             if not src_dir.is_dir():
                 continue
+            if name != "espn" and not ignore_path.is_file():
+                contour_errors.append(f"[{name}] missing required .airflowignore: {ignore_path}")
+                continue
             stage_dir = tmp_root / name
             shutil.copytree(src_dir, stage_dir, symlinks=True)
             if ignore_path.is_file():
-                shutil.copyfile(ignore_path, stage_dir / ".airflowignore")
+                target_ignore = stage_dir / ".airflowignore"
+                target_ignore.unlink(missing_ok=True)
+                shutil.copyfile(ignore_path, target_ignore)
             contour_env = (
                 {"FOTMOB_ISOLATED_STACK": "1"}
                 if name == "fotmob"
