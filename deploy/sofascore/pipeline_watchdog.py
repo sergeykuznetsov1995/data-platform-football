@@ -347,7 +347,10 @@ def main(argv=None):
         parser.error("unsupported state version")
     args.state.parent.mkdir(parents=True, exist_ok=True)
     with args.state.with_suffix(args.state.suffix + ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
         # Read after taking the lock; an overlapping invocation may have saved
         # state between argument parsing and acquiring the lock.
         state = json.loads(args.state.read_text()) if args.state.exists() else {"version": 1}

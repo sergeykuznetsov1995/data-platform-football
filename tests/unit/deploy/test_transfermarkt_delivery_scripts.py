@@ -71,6 +71,7 @@ case "$cmd" in
         *"state IN ('queued','running')"*)
           case "$sql" in *dag_ingest_transfermarkt*) [ -e "$S/ingest_running" ] && { echo 1; exit 0; } ;; esac
           cat "$S/registry_busy" 2>/dev/null || echo 0 ;;
+        *"UPDATE dag SET is_paused=true"*) dag=${sql#*dag_id=\'}; dag=${dag%%\'*}; echo t > "$S/paused_$dag" ;;
         *is_paused*) dag=${sql#*dag_id=\'}; dag=${dag%%\'*}
           if [[ "$sql" == *coalesce* ]] && [ ! -e "$S/paused_$dag" ]; then echo -
           else cat "$S/paused_$dag"; fi ;;
@@ -492,6 +493,7 @@ case "$cmd" in
         cat "$S/manual_busy"; exit 0
       fi
       case "$sql" in
+        *"UPDATE dag SET is_paused=true"*) dag=${sql#*dag_id=\'}; dag=${dag%%\'*}; echo t > "$S/paused_$dag" ;;
         *is_paused*) dag=${sql#*dag_id=\'}; dag=${dag%%\'*}; cat "$S/paused_$dag" 2>/dev/null || echo - ;;
         *last_parsed_time*) cat "$S/registered" 2>/dev/null || echo 0 ;;
         *import_error*|*dag_run*) echo 0 ;;

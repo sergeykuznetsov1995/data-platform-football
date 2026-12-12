@@ -14,8 +14,14 @@
 #   . "$(dirname "$0")/env.sh"; transfermarkt_load_env "$ENV_FILE" || exit 2
 
 transfermarkt_load_env() {
-  local file="$1" line key value
+  local file="$1" line key value stale
   [ -r "$file" ] || { echo "нет env-файла контура: $file" >&2; return 2; }
+  for stale in $(compgen -e TM_) $(compgen -e TRANSFERMARKT_); do
+    case "$stale" in
+      TRANSFERMARKT_ENV_FILE|TRANSFERMARKT_DEPLOY_LOCK|TRANSFERMARKT_DEPLOY_LOCK_FD|TRANSFERMARKT_DEPLOY_METADB_TIMEOUT|TRANSFERMARKT_LEDGER_MAX_AGE_DAYS|TRANSFERMARKT_ROTATE_*) ;;
+      *) unset -v "$stale" ;;
+    esac
+  done
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
     case "$line" in ''|'#'*) continue ;; esac
@@ -27,9 +33,11 @@ transfermarkt_load_env() {
       *) echo "недопустимый ключ в $file (ожидаются TRANSFERMARKT_*/TM_*): $key" >&2; return 2 ;;
     esac
     case "$key" in *[!A-Z0-9_]*) echo "недопустимое имя переменной в $file: $key" >&2; return 2 ;; esac
+    case "$value" in *'$'*) echo "значение $key в $file содержит '\$' — подстановки не поддерживаются" >&2; return 2 ;; esac
     case "$value" in
       \'*\') value=${value#\'}; value=${value%\'} ;;
       \"*\") value=${value#\"}; value=${value%\"}; value=${value//\\\"/\"}; value=${value//\\\\/\\} ;;
+      *' #'*) echo "значение $key в $file содержит inline-комментарий ' #' — compose обрезал бы его" >&2; return 2 ;;
     esac
     # Снять переменную целиком (в том числе атрибут export, унаследованный от окружения),
     # затем задать заново как обычную переменную оболочки.
@@ -84,10 +92,17 @@ transfermarkt_take_deploy_lock() {  # transfermarkt_take_deploy_lock <fd>
 # правку делает автомат ночной доставки при откате, и две копии одного `sed`
 # рано или поздно разъехались бы — откат перепинывал бы не то, что перепинул выкат.
 transfermarkt_set_env_var() {  # transfermarkt_set_env_var <file> <key> <value>
-  # Значение подставляется в правую часть sed: `&` в нём развернулось бы в найденное.
-  # Путям релиза и hex-идентификаторам это не грозит; шире функция не применяется.
-  grep -q "^$2=" "$1" || { echo "в $1 нет строки $2=" >&2; return 2; }
-  sed -i "s#^$2=.*#$2=$3#" "$1"
+  local file="$1" key="$2" val="$3" dir tmp
+  [ -f "$file" ] && [ ! -L "$file" ] || { echo "env-файл не обычный файл: $file" >&2; return 2; }
+  grep -q "^${key}=" "$file" || { echo "в $file нет строки ${key}=" >&2; return 2; }
+  dir=$(dirname "$file")
+  tmp=$(mktemp "$dir/.tm-env.XXXXXX") || return 2
+  if ! awk -v k="$key" -v v="$val" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$file" > "$tmp" \
+     || ! chmod --reference="$file" "$tmp" 2>/dev/null \
+     || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 2
+  fi
 }
 
 # /health шлюза изнутри планировщика: режим transfermarkt-only и ни одного ключа daily_*

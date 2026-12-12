@@ -29,14 +29,16 @@ LOG=${FOTMOB_LOG:?FOTMOB_LOG не задан в env-файле}
 
 # 0 — только если Telegram ответил "ok":true.
 tg(){
-  local resp
+  local resp tok_esc
   # shellcheck disable=SC1090
   . "$TG_ENV"
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
     echo "в $TG_ENV нет TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID" >&2; return 1
   fi
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] $*" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] $*" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   echo "Telegram не принял алерт (ответ: $(printf '%s' "$resp" | head -c 200))" >&2
   return 1
