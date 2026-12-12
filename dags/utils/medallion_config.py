@@ -1541,6 +1541,17 @@ def get_competition_floor_basis(competition_id: str) -> Tuple[int, int]:
     )
 
 
+def _season_id_matches(configured_id: int, token: str) -> bool:
+    """Match a positive integer ``competitions.yaml`` season id against a
+    canonical season token, including zero-padded 4-digit split-year labels
+    such as ``'0809'`` (stored as integer ``809``) or ``'0001'`` (``1``)."""
+    if str(configured_id) == token:
+        return True
+    if len(token) == 4 and token.isdigit() and configured_id < 1000:
+        return f"{configured_id:04d}" == token
+    return False
+
+
 def get_season_team_count(competition_id: str, canonical_season) -> int:
     """team_count of ONE configured season (#946: SofaScore workload band).
 
@@ -1550,12 +1561,13 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
     over all seasons (get_competition_floor_basis).
 
     ``canonical_season`` is the Bronze partition label ('2526' for club leagues,
-    '2026' for single_year tournaments) and is matched against the season ids in
-    competitions.yaml. Fail-closed: an unknown competition or a season that is
-    not configured raises MedallionConfigError — guessing a band would authorize
-    paid traffic against an unmeasured workload class. ``team_count`` itself is
-    a load-time invariant (validate_competitions above rejects a season without
-    a positive team_count).
+    '2026' for single_year tournaments, '0809' for 2008/09 split-year seasons)
+    and is matched against the season ids in competitions.yaml. Fail-closed: an
+    unknown competition or a season that is not configured raises
+    MedallionConfigError — guessing a band would authorize paid traffic against
+    an unmeasured workload class. ``team_count`` itself is a load-time
+    invariant (validate_competitions above rejects a season without a positive
+    team_count).
     """
     doc = load_competitions()
     token = str(canonical_season).strip()
@@ -1563,7 +1575,7 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
         if c['id'] != competition_id:
             continue
         for s in (c.get('seasons') or []):
-            if str(s['id']) == token:
+            if _season_id_matches(int(s['id']), token):
                 if s.get('team_count_pending') is True:
                     raise MedallionConfigError("season team_count evidence is pending")
                 return int(s['team_count'])
