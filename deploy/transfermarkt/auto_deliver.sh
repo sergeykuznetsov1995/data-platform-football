@@ -121,14 +121,16 @@ said_today(){ is_plain "$1"; }
 mark_said(){ mk_marker "$1" || log "не смог поставить отметку $1 — сообщение повторится следующим заходом"; }
 set_off(){ mk_marker "$OFF" || log "ВЫКЛЮЧАТЕЛЬ $OFF НЕ ЗАПИСАН — следующий тик не остановится"; }
 tg(){
-  local text="$*" resp
+  local text="$*" resp tok_esc
   if [ ! -f "$TG_ENV" ]; then log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $TG_ENV): $text"; return 1; fi
   . "$TG_ENV"
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
     log "АЛЕРТ НЕ ДОСТАВЛЕН (нет токена/чата): $text"; return 1
   fi
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   log "АЛЕРТ НЕ ДОСТАВЛЕН (ответ: $(printf '%s' "$resp" | head -c 200)): $text"
   return 1
@@ -195,7 +197,7 @@ lock_alert(){
 # X — метабаза не ответила («не знаю», а не «нет»).
 metadb(){
   local out
-  if ! out=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$METADB" psql -U airflow -d airflow -tA -c "$1" 2>/dev/null); then
+  if ! out=$(timeout -k 5 "$METADB_TIMEOUT" docker exec "$METADB" psql -U airflow -d airflow -tA -c "$1" 2>/dev/null 8>&- 9>&-); then
     echo X; return
   fi
   printf '%s' "$out" | tr -d ' \r'
@@ -231,6 +233,7 @@ pool_want(){  # rollback uses only persisted values, never a helper in old code
 }
 pool_desc(){
   case "$1" in
+    ingest_scraper_pool) printf '%s' 'Shared scraper pool' ;;
     transfermarkt_control) printf '%s' 'Transfermarkt current planning and DQ only' ;;
     transfermarkt_proxy) printf '%s' 'Transfermarkt production and registry proxy work' ;;
     transfermarkt_backfill_proxy) printf '%s' 'Transfermarkt historical backfill only; bounded dedicated proxy slot' ;;
@@ -246,7 +249,14 @@ RESTORE_NOTE=""
 ROLLBACK_NOTE=""
 restore_pause(){  # restore_pause <dag_id> <t|f>
   local dag="$1" want="$2" now
-  case "$want" in t) sched airflow dags pause "$dag" ;; f) sched airflow dags unpause "$dag" ;; *) return 0 ;; esac
+  case "$want" in
+    t)
+      if ! sched airflow dags pause "$dag"; then
+        metadb "UPDATE dag SET is_paused=true WHERE dag_id='$dag';" >/dev/null || true
+      fi ;;
+    f) sched airflow dags unpause "$dag" ;;
+    *) return 0 ;;
+  esac
   now=$(metadb "SELECT is_paused FROM dag WHERE dag_id='$dag';")
   [ "$now" = "$want" ] && { log "$dag: пауза вернулась к '$want'"; return 0; }
   RESTORE_NOTE="$RESTORE_NOTE $dag остался в состоянии paused='$now' вместо '$want';"
@@ -834,19 +844,16 @@ if odd_path "$LOG"; then
   set_off
   exit 1
 fi
-for p in "$LOCK" "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$BEHIND" "$DRAIN" "$DRAIN.tmp" \
-         "$STATE"/transfermarkt-auto-deliver-attempted-* "$STATE"/transfermarkt-window-*.env; do
-  if odd_path "$p"; then
-    log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
-    tg "Transfermarkt: на месте $p не обычный файл — состояние автомата недостоверно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
-    set_off
-    exit 1
-  fi
-done
+if odd_path "$LOCK"; then
+  log "НА МЕСТЕ $LOCK НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
+  tg "Transfermarkt: на месте $LOCK не обычный файл — состояние автомата недостоверно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
+  set_off
+  exit 1
+fi
 
 # ============================ Шаг 1: замки ============================
-# Свой замок (fd 9) — один тик за раз; замок выката (fd 8) — общий с ручным deploy.sh,
-# держится весь тик и передаётся внутрь deploy.sh.
+# Свой замок (fd 9) — один тик за раз; под ним проверяем транзиентные файлы состояния (без TOCTOU);
+# замок выката (fd 8) — общий с ручным deploy.sh, держится весь тик и передаётся внутрь deploy.sh.
 if ! { exec 9>"$LOCK"; } 2>/dev/null; then
   lock_alert "не могу открыть замок $LOCK"
   exit 1
@@ -858,6 +865,15 @@ if [ "$frc" != 0 ]; then
   lock_alert "flock отказал кодом $frc (не конкуренция)"
   exit 1
 fi
+for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$BEHIND" "$DRAIN" "$DRAIN.tmp" \
+         "$STATE"/transfermarkt-auto-deliver-attempted-* "$STATE"/transfermarkt-window-*.env; do
+  if odd_path "$p"; then
+    log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
+    tg "Transfermarkt: на месте $p не обычный файл — состояние автомата недостоверно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
+    set_off
+    exit 1
+  fi
+done
 transfermarkt_take_deploy_lock 8; drc=$?
 if [ "$drc" != 0 ]; then
   if [ "$drc" = 1 ]; then
@@ -1266,7 +1282,7 @@ if [ -z "$SCHED_CREATED_BEFORE" ]; then
   tg_durable "Transfermarkt: не читается .Created контейнера $SCHED — факт пересоздания недоказуем. Бой не тронут. Лог: $LOG"
   exit 1
 fi
-if ! mk_marker "$SNAPSHOT"; then
+if odd_path "$SNAPSHOT" || ! mk_marker "$SNAPSHOT.tmp"; then
   set_off
   hands_close "" "снимок отката не записывается" t
   tg_durable "Transfermarkt: не могу записать снимок отката ($SNAPSHOT). Доставки не будет. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
@@ -1297,7 +1313,8 @@ fi
   done
   printf 'OLD_POOLS=%s\n' "${old_pools# }"
   printf 'SCHED_CREATED=%s\n' "$SCHED_CREATED_BEFORE"
-} >> "$SNAPSHOT" 2>/dev/null
+} > "$SNAPSHOT.tmp" 2>/dev/null
+mv -f "$SNAPSHOT.tmp" "$SNAPSHOT" 2>/dev/null || rm -f "$SNAPSHOT.tmp"
 snap_ok=1
 snapshot_ok || snap_ok=0
 [ "$(snap_get OLD_RELEASE_ROOT)" = "$OLD" ] || snap_ok=0
@@ -1340,13 +1357,13 @@ if [ "$rc" = 124 ]; then
   kill -KILL -"$dpid" 2>/dev/null
 fi
 log "deploy.sh вернул $rc"
-flag_clear   # выкат кончился (успех, провал или rc=4): новые порции снова допускаются
 
 # ============================ Шаг 10: исход ============================
 # rc=4 — «контур занят или замок занят, выкат не начат»: не провал кода, а «не сейчас»
 # (как SofaScore #2000): запись busy (в серию провалов не идёт), защёлка sha — busy до
 # BUSY_RETRY. Контур не вернулся — авария: failed, выключатель.
 if [ "$rc" = 4 ]; then
+  flag_clear
   log "контур занят или замок занят — выкат не начинался, откатывать нечего"
   restored=1
   restore_state || restored=0
@@ -1368,7 +1385,8 @@ if [ "$rc" = 4 ]; then
   exit 0
 fi
 # NEW сохраняет TM-пулы deploy.sh по streams; ДО приёмки возвращаем исходные паузы
-# и общий ingest-пул. Откат и EXIT-trap по умолчанию возвращают все OLD-пулы.
+# и общий ingest-пул (контракт test_auto_deliver_window_and_contract), но флаг дренажа
+# держим до завершения приёмки/отката, а при сбое отката не распауживаем DAG на сломанном $NEW.
 restored=1
 if [ "$rc" = 0 ]; then
   restore_state new || restored=0
@@ -1394,17 +1412,24 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
     # Сломанное дерево прошло приёмку — приёмка слепа. Возвращаем бой и кричим.
     log "УЧЕНИЯ ПРОВАЛЕНЫ: сломанное дерево $NEW прошло приёмку — откатываю"
     started_before=$(inspect -f '{{.State.StartedAt}}' "$SCHED")
-    rollback_to_old "$OLD" "$started_before" && rm -f "$INFLIGHT"
+    if rollback_to_old "$OLD" "$started_before"; then
+      rm -f "$INFLIGHT"
+    elif [ "$(mounts_all_in "$OLD")" != 1 ]; then
+      RESTORE_PENDING=""
+    fi
+    flag_clear
     set_off
     tg_durable "Transfermarkt: УЧЕНИЯ ОТКАТА ПРОВАЛЕНЫ — дерево с намеренной ошибкой импорта прошло приёмку. Бой возвращён на $OLD (если откат подтвердился — маркер доставки снят). НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     exit 1
   fi
-  printf '%s\n' "$WANT" > "$ACCEPTED" 2>/dev/null || log "маркер приёмки $ACCEPTED не записан"
+  flag_clear
   if [ "$restored" != 1 ]; then
-    tg_durable "Transfermarkt: код ${WANT:0:8} доставлен и приёмка сошлась, НО паузы/пулы не вернулись к снимку —$RESTORE_NOTE НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     rm -f "$INFLIGHT"
+    { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+      || log "маркер приёмки $ACCEPTED не записан"
     set_off
     window_close "$WIN" failed "доставлено и принято, но контур не вернулся:$RESTORE_NOTE" f
+    tg_durable "Transfermarkt: код ${WANT:0:8} доставлен и приёмка сошлась, НО паузы/пулы не вернулись к снимку —$RESTORE_NOTE НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     exit 1
   fi
   extra=""
@@ -1415,6 +1440,8 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   tg_durable "Transfermarkt: доставлено ${WANT:0:8} → $NEW, приёмка подтверждена (4 DAG перечитаны после старта нового scheduler'а, ошибок импорта нет, шлюз healthy в transfermarkt-gw, монты в новом дереве, /health transfermarkt-only, TM-пулы по streams, исходные паузы). Деревьев release-*: $n.${extra}"
   win_write "$WIN" "DELIVERY_PHASE=finishing" || true
   rm -f "$INFLIGHT"
+  { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+    || log "маркер приёмки $ACCEPTED не записан"
   window_close "$WIN" delivered "приёмка подтверждена" t
   exit 0
 fi
@@ -1427,6 +1454,7 @@ if [ "$DRILL" != 1 ]; then
   [ "$wrc" = 1 ] || fails=$(fail_streak)
 fi
 if rollback_to_old "$OLD" "$started_before"; then
+  flag_clear
   log "ОТКАТ ПОДТВЕРЖДЁН: бой на $OLD"
   rm -f "$INFLIGHT"
   if [ "$DRILL" = 1 ]; then
@@ -1452,6 +1480,11 @@ if rollback_to_old "$OLD" "$started_before"; then
     tg_durable "$msg"
   fi
 else
+  flag_clear
+  if [ "$(mounts_all_in "$OLD")" != 1 ]; then
+    RESTORE_PENDING=""
+    RESTORE_NOTE="$RESTORE_NOTE монты не вернулись на $OLD — паузы DAG сохранены, чтобы не запустить сбор на непринятом дереве;"
+  fi
   log "ОТКАТ НЕ ПОДТВЕРЖДЁН — глушу автомат, маркер доставки оставляю"
   tg_durable "Transfermarkt: доставка ${WANT:0:8} провалилась (rc=$rc) И откат на $OLD не подтверждён.${ROLLBACK_NOTE}${RESTORE_NOTE:+ Не вернулось:$RESTORE_NOTE} НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
   set_off

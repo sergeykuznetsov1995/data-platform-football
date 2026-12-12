@@ -190,15 +190,17 @@ set_off(){ mk_marker "$OFF" || log "ВЫКЛЮЧАТЕЛЬ $OFF НЕ ЗАПИС�
 # Отправляем сами и проверяем ответ API: штатный хук tg-send выходит нулём и при
 # отсутствии настроек, и при упавшем curl, поэтому подтверждением доставки быть не может.
 tg(){
-  local text="$*" resp
+  local text="$*" resp tok_esc
   if [ ! -f "$TG_ENV" ]; then log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $TG_ENV): $text"; return 1; fi
   # shellcheck disable=SC1090
   . "$TG_ENV"
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
     log "АЛЕРТ НЕ ДОСТАВЛЕН (нет токена/чата): $text"; return 1
   fi
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   log "АЛЕРТ НЕ ДОСТАВЛЕН (ответ: $(printf '%s' "$resp" | head -c 200)): $text"
   return 1
@@ -521,10 +523,17 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
   ROLLBACK_NOTE=""
   # Откат ПЕРЕСОЗДАЁТ контейнеры: обслуживание манифеста обязано стоять на паузе и здесь,
   # независимо от того, кто её снял (идемпотентно; свой прогон обслуживания оборвался бы).
-  sched airflow dags pause "$MAINT"
+  # Если новый $SCHED упал, CLI `docker exec $SCHED airflow dags pause` недоступен — ставим
+  # паузу напрямую в метабазе, чтобы мёртвый $SCHED никогда не срывал откат (#ADL-P0-02).
+  if ! sched airflow dags pause "$MAINT"; then
+    metadb "UPDATE dag SET is_paused=true WHERE dag_id='$MAINT';" >/dev/null || true
+  fi
   compact_pause=$(metadb "SELECT is_paused FROM dag WHERE dag_id='$COMPACT';")
   case "$compact_pause" in
-    t|f) sched airflow dags pause "$COMPACT"
+    t|f)
+      if ! sched airflow dags pause "$COMPACT"; then
+        metadb "UPDATE dag SET is_paused=true WHERE dag_id='$COMPACT';" >/dev/null || true
+      fi
       [ "$(metadb "SELECT is_paused FROM dag WHERE dag_id='$COMPACT';")" = t ] || return 1 ;;
     '') ;;  # First release: DAG is not registered on the old tree.
     *) return 1 ;;
@@ -550,7 +559,7 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
   SOFASCORE_PROXY_BUDGET_ARTIFACT_ID="$(snap_get OLD_ARTIFACT_ID)" \
   timeout -k 30 600 docker compose -p sofascore-airflow -f "$old/deploy/sofascore/airflow.compose.yaml" \
     --env-file "$PLATFORM_ENV" --env-file "$ENV_FILE" \
-    up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1
+    up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 8>&- 9>&-
   # shellcheck disable=SC2086
   SOFASCORE_RELEASE_ROOT="$old" \
   SOFASCORE_PROXY_BUDGET_ARTIFACT_HOST="$(snap_get OLD_ARTIFACT_HOST)" \
@@ -558,9 +567,9 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
   timeout -k 30 600 docker compose -p sofascore-gw -f "$old/deploy/sofascore/gateway.compose.yaml" \
     --project-directory "$old" \
     --env-file "$PLATFORM_ENV" --env-file "$ENV_FILE" \
-    up -d --no-deps --force-recreate $GATEWAYS >> "$LOG" 2>&1
+    up -d --no-deps --force-recreate $GATEWAYS >> "$LOG" 2>&1 8>&- 9>&-
   while IFS= read -r c; do
-    timeout -k 5 60 systemctl restart "$c" >> "$LOG" 2>&1
+    timeout -k 5 60 systemctl restart "$c" >> "$LOG" 2>&1 8>&- 9>&-
   done <<< "$WATCHDOG_UNITS"
   restore_state
   # Откат завершён — обслуживание возвращается в то состояние, в каком было до доставки.
@@ -906,22 +915,15 @@ if odd_path "$LOG"; then
   exit 1
 fi
 
-# ---- 0б. Обобщённый гейт подмены ----------------------------------------------------------
-# У каждого своего пути ровно одно законное состояние: «обычный файл» или «ничего нет».
-# Symlink принимает запись с нулевым кодом и читается пустым; каталог рвёт перенаправление;
-# FIFO вешает чтение навсегда вместе с замком. Любой из них — руки, а не «маркера нет».
-for p in "$LOCK" "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$LASTDRAIN" "$BEHIND" \
-         "$STATE"/sofascore-auto-deliver-attempted-* "$STATE"/sofascore-window-*.env; do
-  if odd_path "$p"; then
-    log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
-    tg "🆘 SofaScore: на месте $p не обычный файл — понять состояние автомата нельзя, писать туда опасно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
-    set_off
-    exit 1
-  fi
-done
-
-# ---- 0в. Замок ---------------------------------------------------------------------------
-# Один экземпляр: доставка идёт десятки минут, cron будит каждые 5.
+# ---- 0б. Замок автомата + обобщённый гейт подмены -----------------------------------------
+# Сначала проверяем только сам $LOCK, берём свой flock (fd 9), и уже под ним обходим все
+# транзиентные файлы состояния (иначе параллельный тик ловит TOCTOU на *.tmp / window-*.env).
+if odd_path "$LOCK"; then
+  log "НА МЕСТЕ $LOCK НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
+  tg "🆘 SofaScore: на месте $LOCK не обычный файл — понять состояние автомата нельзя, писать туда опасно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
+  set_off
+  exit 1
+fi
 if ! { exec 9>"$LOCK"; } 2>/dev/null; then
   lock_alert "не могу открыть замок $LOCK"
   exit 1
@@ -935,12 +937,41 @@ if [ "$frc" != 0 ]; then
   lock_alert "flock отказал кодом $frc (не конкуренция)"
   exit 1
 fi
+for p in "$PENDING" "$OFF" "$INFLIGHT" "$ACCEPTED" "$SNAPSHOT" "$LASTDRAIN" "$BEHIND" \
+         "$STATE"/sofascore-auto-deliver-attempted-* "$STATE"/sofascore-window-*.env; do
+  if odd_path "$p"; then
+    log "НА МЕСТЕ $p НЕ ОБЫЧНЫЙ ФАЙЛ — состояние автомата недостоверно, глушу"
+    tg "🆘 SofaScore: на месте $p не обычный файл — понять состояние автомата нельзя, писать туда опасно. Ничего не делаю. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
+    set_off
+    exit 1
+  fi
+done
+
+# ---- 0г. Недоставленные алерты ------------------------------------------------------------
+# ДО выключателя и ДО deploy.lock: заглушенный автомат обязан договорить очередь, не мешая
+# ручному deploy.sh захватывать deploy.lock (ADL-P1-04).
+flush_pending
+
+# ---- 0г2. Просроченные окна ----------------------------------------------------------------
+# До выключателя (план 1245 §3.3, порядок тика): при .off разрешены только записи исходов и
+# диагностика. Контур здесь не трогается.
+close_overdue_windows
+# Открытая запись, пережившая просроченное закрытие, — продолжение попытки (самоустановка
+# автомата, сбой заморозки): исходы этого тика пишутся в неё.
+WIN=$(latest_open_window)
+
+# ---- 0д. Выключатель (до захвата deploy.lock) ----------------------------------------------
+if is_plain "$OFF"; then
+  if is_plain "$INFLIGHT" && ! said_today "$STATE/sofascore-off-reminded-$TODAY"; then
+    tg_durable "🆘 SofaScore: автомат заглушен ($OFF), а незакрытая доставка ещё висит ($INFLIGHT). Бой: $LIVE_ROOT. НУЖНЫ РУКИ."
+    mark_said "$STATE/sofascore-off-reminded-$TODAY"
+  fi
+  exit 0
+fi
 
 # ---- 0в2. Замок выката --------------------------------------------------------------------
-# Один протокол на автомат и ручной deploy.sh. Раньше здесь стоял `pgrep deploy.sh`: между
-# «процесса нет» и первым изменением контура помещался целый чужой выкат, а обратной проверки
-# у deploy.sh не было вовсе. Замок берётся ДО разбора незакрытой доставки и держится весь тик
-# (снимок, заморозка, выкат, приёмка, восстановление, откат) — освобождается выходом процесса.
+# Один протокол на автомат и ручной deploy.sh. Берётся только когда автомат не заглушен ($OFF
+# проверен выше), держится весь тик (снимок, заморозка, выкат, приёмка, восстановление, откат).
 sofascore_take_deploy_lock 8; drc=$?
 if [ "$drc" != 0 ]; then
   if [ "$drc" = 1 ]; then
@@ -963,27 +994,7 @@ sofascore_deploy_lock_init
   lock_alert "путь замка выката изменился под замком"
   exit 1
 }
-
-# ---- 0г. Недоставленные алерты ------------------------------------------------------------
-# ДО выключателя: заглушенный автомат тем более обязан договорить то, что не смог сказать.
-flush_pending
-
-# ---- 0г2. Просроченные окна ----------------------------------------------------------------
-# До выключателя (план 1245 §3.3, порядок тика): при .off разрешены только записи исходов и
-# диагностика. Контур здесь не трогается.
-close_overdue_windows
-# Открытая запись, пережившая просроченное закрытие, — продолжение попытки (самоустановка
-# автомата, сбой заморозки): исходы этого тика пишутся в неё.
-WIN=$(latest_open_window)
-
-# ---- 0д. Выключатель ----------------------------------------------------------------------
-if is_plain "$OFF"; then
-  if is_plain "$INFLIGHT" && ! said_today "$STATE/sofascore-off-reminded-$TODAY"; then
-    tg_durable "🆘 SofaScore: автомат заглушен ($OFF), а незакрытая доставка ещё висит ($INFLIGHT). Бой: $LIVE_ROOT. НУЖНЫ РУКИ."
-    mark_said "$STATE/sofascore-off-reminded-$TODAY"
-  fi
-  exit 0
-fi
+if is_plain "$OFF"; then exit 0; fi
 
 # ---- 0е. Предпосылки, без которых доставка сломала бы бой ---------------------------------
 # Без общего .env платформы `docker compose` упал бы уже ПОСЛЕ перепина env-файла контура.
@@ -1444,18 +1455,20 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   restored=1
   restore_state || restored=0
   restore_maint || restored=0
-  printf '%s\n' "$WANT" > "$ACCEPTED" 2>/dev/null || log "маркер приёмки $ACCEPTED не записан"
   # Код в бою и принят — но если контур не вернулся в рабочее состояние (история осталась
   # на паузе, слот пула не восстановлен), это «зелёно, но пусто»: кампания простоит до
   # утра, ровно то, ради чего автомат и заведён. Такой исход обязан звучать как авария.
+  # Маркер $ACCEPTED пишется СТРОГО после снятия $INFLIGHT (ADL-P1-04): иначе сбой очереди
+  # в tg_durable выставил бы .off при живом $INFLIGHT и уже записанном $ACCEPTED, что после
+  # снятия .off привело бы к ложному откату принятого релиза.
   if [ "$restored" != 1 ]; then
     log "ДОСТАВЛЕНО, НО КОНТУР НЕ ВЕРНУЛСЯ В РАБОТУ:$RESTORE_NOTE — глушу автомат"
-    # Выключатель обязателен: контур стоит, и следующий коммит начал бы новый выкат прямо
-    # на остановленной кампании. Разбирают руки, они же снимают .off.
-    tg_durable "🆘 SofaScore: код ${WANT:0:8} доставлен и приёмка сошлась, НО контур не вернулся в рабочее состояние —$RESTORE_NOTE Кампания будет стоять, пока это не поправят. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     rm -f "$INFLIGHT"
+    { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+      || log "маркер приёмки $ACCEPTED не записан"
     set_off
     window_close "$WIN" failed "доставлено и принято, но контур не вернулся:$RESTORE_NOTE" f
+    tg_durable "🆘 SofaScore: код ${WANT:0:8} доставлен и приёмка сошлась, НО контур не вернулся в рабочее состояние —$RESTORE_NOTE Кампания будет стоять, пока это не поправят. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     exit 1
   fi
   # Доказательство учёта шага drain: оплаченный скоуп кампании либо доехал до state.json,
@@ -1472,11 +1485,11 @@ if [ "$rc" = 0 ] && [ "$seen" = 1 ]; then
   # Маркер снимаем ПОСЛЕ гарантированной отправки: смерть между снятием и сообщением
   # оставила бы исход немым, а защёлка sha — следующие тики молчаливыми.
   tg_durable "✅ SofaScore: доставлено ${WANT:0:8} → $NEW, приёмка подтверждена (шесть DAG перечитаны после старта нового scheduler'а, ошибок импорта нет, три шлюза healthy на 1 GiB в проекте sofascore-gw, монты scheduler'а и шлюзов ведут в новое дерево, пулы как были, три сторожа на новом дереве). artifact_id=${SOFASCORE_PROXY_BUDGET_ARTIFACT_ID:0:12}, деплой занял $(( $(date -u +%s) - now ))s. Учёт оплаченного скоупа истории: $accounted.${extra}"
-  # delivered пишется ПОСЛЕДНИМ (план 1245 §3.3): фаза finishing → снятие INFLIGHT → исход.
-  # Обрыв до снятия маркера — следующий тик разберёт INFLIGHT (откат, failed); обрыв между
-  # снятием и записью — просроченное закрытие даст unknown по DELIVERY_PHASE=finishing.
+  # delivered пишется ПОСЛЕДНИМ (план 1245 §3.3): фаза finishing → снятие INFLIGHT → $ACCEPTED → исход.
   win_write "$WIN" "DELIVERY_PHASE=finishing" || true
   rm -f "$INFLIGHT"
+  { printf '%s\n' "$WANT" > "$ACCEPTED.tmp" && mv -f "$ACCEPTED.tmp" "$ACCEPTED"; } 2>/dev/null \
+    || log "маркер приёмки $ACCEPTED не записан"
   window_close "$WIN" delivered "приёмка подтверждена" t
   exit 0
 fi

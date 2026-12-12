@@ -64,19 +64,22 @@ tasks_ok() {
 log() { echo "$*"; [ "$CHECK" = 1 ] || echo "$(date -u +%FT%TZ) [$MODE] $*" >> "$LOG"; }
 journal() { [ "$CHECK" = 1 ] || echo "$(date -u +%FT%TZ) mode=$MODE sha=${SHA:0:12} $*" >> "$OUT/journal.log"; }
 tg() {
-  local text="$1" resp
+  local text="$1" resp tok_esc
   if [ "$CHECK" = 1 ]; then log "(--check: в Telegram не шлём) $text"; return 0; fi
   if [ ! -f "$TG_ENV" ]; then log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $TG_ENV): $text"; return 1; fi
   # shellcheck disable=SC1090
   . "$TG_ENV"
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN:-}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID:-}" --data-urlencode text="$text" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN:-}
+  tok_esc=${tok_esc//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID:-}" --data-urlencode text="$text" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   log "АЛЕРТ НЕ ДОСТАВЛЕН (ответ: $(printf '%s' "$resp" | head -c 200)): $text"
   return 1
 }
 stop() { log "СТОП: $1"; tg "⛔ WhoScored: $1"; journal "стоп: $1"; exit 1; }
-q() { docker exec "$METADB" psql -U airflow -d airflow -At -c "$1" 2>/dev/null; }
+q() { timeout -k 5 "${METADB_TIMEOUT:-30}" docker exec "$METADB" psql -U airflow -d airflow -At -c "$1" 2>/dev/null 9>&-; }
 g() { git -C "$SRC" "$@"; }
 is_sha() { [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]] && g cat-file -e "$1^{commit}" 2>/dev/null; }
 put() { echo "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }   # атомарная запись маркера
@@ -242,23 +245,23 @@ deploy_to() {
   if [ -n "$up" ] && [ -f "$SRC/$AF_COMPOSE" ]; then
     log "  изменён $AF_COMPOSE — пересоздаю только airflow-scheduler"
     docker compose -p "$COMPOSE_PROJECT" -f "$SRC/$AF_COMPOSE" --env-file "$COMPOSE_ENV_FILE" \
-      up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 || { REASON="compose up airflow-scheduler"; return 1; }
+      up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 9>&- || { REASON="compose up airflow-scheduler"; return 1; }
     restart=""
   elif [ -n "$up" ]; then
     log "  в ${to:0:12} нет $AF_COMPOSE — только рестарт (compose — руками)"; restart=1
   fi
   if [ "$(docker inspect -f '{{.State.Running}}' "$SCHED" 2>/dev/null)" != true ]; then
     log "  $SCHED не запущен — рестарт до import-check"
-    docker restart "$SCHED" >> "$LOG" 2>&1 || { REASON="рестарт $SCHED"; return 1; }
+    docker restart "$SCHED" >> "$LOG" 2>&1 9>&- || { REASON="рестарт $SCHED"; return 1; }
     restart=""
   fi
   timeout 300 docker exec -w /opt/airflow/dags -e PYTHONDONTWRITEBYTECODE=1 "$SCHED" \
-    python -c 'import dag_ingest_whoscored, dag_backfill_whoscored' >> "$LOG" 2>&1 \
+    python -c 'import dag_ingest_whoscored, dag_backfill_whoscored' >> "$LOG" 2>&1 9>&- \
     || { REASON="import-check в $SCHED"; return 1; }
   log "  import-check пройден"
   if [ -n "$restart" ]; then
     log "  изменены dags/utils — рестарт $SCHED"
-    docker restart "$SCHED" >> "$LOG" 2>&1 || { REASON="рестарт $SCHED"; return 1; }
+    docker restart "$SCHED" >> "$LOG" 2>&1 9>&- || { REASON="рестарт $SCHED"; return 1; }
   fi
   g diff --quiet "$from" "$to" -- "$GW_COMPOSE" \
     || tg "ℹ️ WhoScored: в ${to:0:7} изменён $GW_COMPOSE — whoscored_flaresolverr пересоздаётся руками (README)"
@@ -298,8 +301,12 @@ case "$SELF" in "$(readlink -f "$SRC")"/*) echo "запуск из $SRC запр
 case "$MODE" in night|--check|--rollback) ;; *) echo "режимы: (без аргумента) | --check | --rollback [sha]"; exit 2 ;; esac
 if [ "$CHECK" = 0 ]; then
   mkdir -p "$STATE" "$OUT"
-  exec 9>"$LOCK"
-  flock -n 9 || { log "другой запуск держит замок — выход"; exit 0; }
+  exec 9>"$LOCK" || stop "не могу открыть замок $LOCK"
+  flock -n 9; frc=$?
+  if [ "$frc" != 0 ]; then
+    [ "$frc" = 1 ] && { log "другой запуск держит замок — выход"; exit 0; }
+    stop "flock отказал кодом $frc (не конкуренция)"
+  fi
 fi
 ACC=$(cat "$ACCEPTED" 2>/dev/null)
 
@@ -389,15 +396,27 @@ if [ -f "$INFLIGHT" ]; then
   NOW=$(measure "$AT") || { log "Trino не ответил — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
   read -r NM NE NF <<< "$NOW"
   if [ "$NM" -le 0 ] && [ "$NE" -le 0 ]; then
-    # Задачи зелёные, а строк нет: источник мог быть пуст — без отката, но и НЕ принято.
-    # Доставка остаётся висящей; следующий завершённый прогон разбирается заново.
-    [ "$CHECK" = 1 ] && { log "заметка: прогон $RID зелёный, но строк после доставки нет (манифест +$NF) — не принято, без отката"; exit 0; }
+    # Задачи зелёные, а строк нет: один пустой день допустим, но бесконечный сдвиг after=$NEXT
+    # навечно вешает INFLIGHT и блокирует доставку фикса (ADL-P1-06). После MAX_EMPTY_RUNS (по умолч. 2)
+    # пустых прогонов подряд — автооткат.
+    EMPTY=$(iget empty_runs)
+    case "$EMPTY" in ''|*[!0-9]*) EMPTY=0 ;; esac
+    EMPTY=$(( EMPTY + 1 ))
+    MAX_EMPTY=${WHOSCORED_MAX_EMPTY_RUNS:-2}
+    if [ "$EMPTY" -ge "$MAX_EMPTY" ]; then
+      WHY="прогон $RID: $EMPTY прогона подряд без новых строк матчей/событий (манифест +$NF)"
+      [ "$CHECK" = 1 ] && { log "заметка: приёмка провалена ($WHY) — cron-тик откатит на ${PREV:0:12}"; exit 0; }
+      BUSY=$(busy_reason); [ -z "$BUSY" ] || { log "приёмка провалена ($WHY), откат ждёт: $BUSY"; exit 0; }
+      auto_rollback "$PREV" "$WHY" "$SHA"
+    fi
+    [ "$CHECK" = 1 ] && { log "заметка: прогон $RID зелёный, но строк после доставки нет (манифест +$NF, пустых подряд $EMPTY/$MAX_EMPTY) — не принято, без отката"; exit 0; }
     NEXT=$(q "select start_date from dag_run where dag_id='dag_ingest_whoscored' and run_id='$RID'")
     [ -n "$NEXT" ] || { log "метабаза не ответила — повтор следующим тиком"; exit 0; }
-    put "$INFLIGHT" "$(grep -v '^after=' "$INFLIGHT")
-after=$NEXT" || { touch "$OFF"; tg "🆘 WhoScored: не записан $INFLIGHT — НУЖНЫ РУКИ; автомат выключен"; exit 2; }
-    journal "прогон $RID зелёный, строк после доставки 0 (манифест +$NF) — не принято, ждёт следующий прогон"
-    tg "⚠️ WhoScored: доставка ${SHA:0:7}: прогон $RID зелёный, но новых строк матчей/событий после доставки нет (манифест +$NF) — НУЖНЫ РУКИ; без отката, не принято, жду следующий прогон"
+    put "$INFLIGHT" "$(grep -vE '^(after|empty_runs)=' "$INFLIGHT")
+after=$NEXT
+empty_runs=$EMPTY" || { touch "$OFF"; tg "🆘 WhoScored: не записан $INFLIGHT — НУЖНЫ РУКИ; автомат выключен"; exit 2; }
+    journal "прогон $RID зелёный, строк после доставки 0 (манифест +$NF, пустых $EMPTY/$MAX_EMPTY) — не принято, ждёт следующий прогон"
+    tg "⚠️ WhoScored: доставка ${SHA:0:7}: прогон $RID зелёный, но новых строк матчей/событий после доставки нет (манифест +$NF, пустых $EMPTY/$MAX_EMPTY) — НУЖНЫ РУКИ; без отката, не принято, жду следующий прогон"
     exit 0
   fi
   [ "$CHECK" = 1 ] && { log "заметка: приёмка сейчас прошла бы; после доставки матчей +$NM, событий +$NE, манифест +$NF"; exit 0; }
