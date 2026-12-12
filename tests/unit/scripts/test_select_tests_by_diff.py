@@ -809,7 +809,22 @@ def test_disk_ast_imports_and_literal_path_references_selected(tmp_path):
         'tests/unit/scripts/test_fotmob_csv.py',
         'CSV = "docs/research/fotmob-scope/scope-registry.csv"\n',
     )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_parent_readme.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'AUTO = ROOT / "deploy" / "clubelo" / "auto_deliver.sh"\n'
+        'README = AUTO.parent / "README.md"\n',
+    )
     avail = mod.scan_available_tests(tmp_path)
+
+    # AUTO.parent / "README.md" resolves deploy/clubelo/README.md
+    v_parent, p_parent = mod.select_tests(
+        ['deploy/clubelo/README.md'], avail, repo_root=tmp_path
+    )
+    assert v_parent == 'list'
+    assert p_parent == ['tests/unit/deploy/test_parent_readme.py']
 
     # 1. Understat module selects its AST importer and drops foreign espn_parsers
     v1, p1 = mod.select_tests(
@@ -887,7 +902,22 @@ def test_ordered_path_tuples_importlib_and_syntax_error_resilience(tmp_path):
         'tests/unit/scrapers/test_broken_syntax.py',
         'def broken(:\n    pass\n',
     )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_parent_readme.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'AUTO = ROOT / "deploy" / "clubelo" / "auto_deliver.sh"\n'
+        'README = AUTO.parent / "README.md"\n',
+    )
     avail = mod.scan_available_tests(tmp_path)
+
+    # AUTO.parent / "README.md" resolves deploy/clubelo/README.md
+    v_parent, p_parent = mod.select_tests(
+        ['deploy/clubelo/README.md'], avail, repo_root=tmp_path
+    )
+    assert v_parent == 'list'
+    assert p_parent == ['tests/unit/deploy/test_parent_readme.py']
 
     # Cartesian combination scrapers/espn/html_parser.py must NOT match test_unrelated_literals.py
     v_cart, p_cart = mod.select_tests(
@@ -973,3 +1003,9 @@ def test_real_repo_root_no_self_match_and_shared_dags_utils_escalation():
     assert v_fb_ctrl == 'list'
     assert 'tests/unit/dags/test_fbref_history_controller.py' in p_fb_ctrl
     assert 'tests/unit/deploy/test_sofascore_contour_recipe.py' in p_fb_ctrl
+
+    v_ce_doc, p_ce_doc = mod.select_tests(
+        ['deploy/clubelo/README.md'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_ce_doc == 'list'
+    assert 'tests/unit/deploy/test_clubelo_delivery_script.py' in p_ce_doc

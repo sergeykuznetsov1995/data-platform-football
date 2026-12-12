@@ -397,6 +397,22 @@ def _eval_path_expr(
     if isinstance(expr, ast.Name):
         return env.get(expr.id)
 
+    if isinstance(expr, ast.Attribute) and expr.attr == "parent":
+        sub = _eval_path_expr(expr.value, env)
+        return sub[:-1] if sub else None
+
+    if (
+        isinstance(expr, ast.Subscript)
+        and isinstance(expr.value, ast.Attribute)
+        and expr.value.attr == "parents"
+        and isinstance(expr.slice, ast.Constant)
+        and isinstance(expr.slice.value, int)
+        and expr.slice.value >= 0
+    ):
+        sub = _eval_path_expr(expr.value.value, env)
+        drop = expr.slice.value + 1
+        return sub[:-drop] if sub and len(sub) >= drop else None
+
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
         right = _eval_path_expr(expr.right, env)
         if not right:
