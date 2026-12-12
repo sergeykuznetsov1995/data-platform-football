@@ -90,12 +90,12 @@ ISOLATED_CONTOURS: dict[str, tuple[Path, Path, set[str]]] = {
 
 
 def _load_airflow_patterns(ignore_path: Path) -> list[re.Pattern[str]]:
-    """Parse `.airflowignore` lines using Airflow's comment-stripping rules (`re.sub(r'#.*', '')`)."""
+    """Parse `.airflowignore` lines using Airflow's exact `re.sub(r'\\s*#.*', '', line)` rule."""
     compiled: list[re.Pattern[str]] = []
     for raw_line in ignore_path.read_text(encoding="utf-8").splitlines():
-        stripped_comment = re.sub(r"#.*", "", raw_line).strip()
-        if stripped_comment:
-            compiled.append(re.compile(stripped_comment))
+        pattern_line = re.sub(r"\s*#.*", "", raw_line)
+        if pattern_line:
+            compiled.append(re.compile(pattern_line))
     assert compiled, f"{ignore_path} produced zero active ignore patterns"
     return compiled
 
@@ -130,11 +130,12 @@ def test_all_airflowignores_are_pure_re2_without_lookaheads_or_inline_hashes(nam
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
+        assert raw == raw.strip(), f"{path}:{lineno}: leading/trailing whitespace is literal in Airflow RE2"
         assert "#" not in raw, f"{path}:{lineno}: inline '#' gets truncated by Airflow comment parser"
-        for forbidden in ("(?!", "(?=", "(?<!", "(?<="):
-            assert forbidden not in raw, f"{path}:{lineno}: RE2 forbids lookaround {forbidden!r}"
+        for forbidden in ("(?!", "(?=", "(?<!", "(?<=", r"\Z", "(?P=", "(?(", "(?>", "*+", "++", "?+"):
+            assert forbidden not in raw, f"{path}:{lineno}: RE2 forbids construct {forbidden!r}"
         assert not re.search(r"\\[1-9]", raw), f"{path}:{lineno}: RE2 forbids backreferences"
-        re.compile(raw.strip())
+        re.compile(raw)
 
 
 @pytest.mark.unit
