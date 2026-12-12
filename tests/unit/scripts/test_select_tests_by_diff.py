@@ -691,18 +691,32 @@ def test_real_git_bad_ref_exit_three(tmp_path, monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 
 
-def test_cross_source_stem_collision_does_not_mask_missing_own_tests():
-    """scrapers/understat/parsers.py must NOT be satisfied by foreign parsers tests."""
-    foreign_only = [
+def test_cross_source_and_neutral_generic_stem_collisions_escalate():
+    """Generic scraper stems must NOT match foreign or neutral/infra tests."""
+    pool = [
         'tests/unit/scrapers/test_espn_parsers.py',
         'tests/unit/scrapers/test_fotmob_parsers.py',
-        'tests/unit/scrapers/test_whoscored_discovery_parsers.py',
+        'tests/unit/scrapers/test_parsers.py',
+        'tests/unit/scrapers/test_constants.py',
+        'tests/unit/scrapers/test_flaresolverr_client.py',
+        'tests/unit/scrapers/test_retry_policy.py',
+        'tests/unit/scrapers/test_iceberg_writer.py',
+        'tests/unit/dags/test_dag_master_pipeline_fail_closed.py',
+        'tests/unit/dq/test_coverage.py',
+        'tests/unit/espn/test_parsers.py',
     ]
-    verdict, payload = mod.select_tests(
-        ['scrapers/understat/parsers.py'], foreign_only
-    )
-    assert verdict == 'full'
-    assert payload == [('scrapers/understat/parsers.py', 'no-test-mapping')]
+    for path in (
+        'scrapers/understat/parsers.py',
+        'scrapers/understat/constants.py',
+        'scrapers/whoscored/client.py',
+        'scrapers/understat/policy.py',
+        'scrapers/understat/pipeline.py',
+        'scrapers/understat/writer.py',
+        'scrapers/whoscored/coverage.py',
+    ):
+        verdict, payload = mod.select_tests([path], pool)
+        assert verdict == 'full', f'{path} unexpectedly returned {payload}'
+        assert payload == [(path, 'no-test-mapping')]
 
 
 def test_cross_source_stem_filters_foreign_noise_when_own_test_exists():
@@ -825,9 +839,137 @@ def test_disk_ast_imports_and_literal_path_references_selected(tmp_path):
     assert p4 == ['tests/unit/scripts/test_fotmob_csv.py']
 
     v5, p5 = mod.select_tests(
-        ['deploy/espn/README.md', 'docs/operations/unreferenced.md'],
+        ['deploy/espn/README.md', 'docs/operations/unreferenced.md', '.local/tasks/x/findings.json'],
         avail,
         repo_root=tmp_path,
     )
     assert v5 == 'list'
     assert p5 == ['tests/unit/deploy/test_espn_doc_contract.py']
+
+
+def test_ordered_path_tuples_importlib_and_syntax_error_resilience(tmp_path):
+    """Cross-literal tokens must not synthesize fake paths; importlib & module bindings work."""
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_unrelated_literals.py',
+        'A = "scrapers/espn/abc.py"\n'
+        'B = "scrapers/understat/parsers.py"\n'
+        'C = "scrapers/fbref/html_parser.py"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/dags/test_dynamic_import.py',
+        'import importlib\n'
+        'def test_dyn():\n'
+        '    importlib.import_module("dags.dag_custom_flow")\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_demo_contour_recipe.py',
+        'def test_recipe():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/sql/test_family_silver_sql.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'SILVER = ROOT / "dags/sql/silver"\n'
+        'TABLES = ("fotmob_players", "fotmob_transfers")\n'
+        'EXACT = SILVER / "clubelo_ratings.sql"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'def test_charter():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_broken_syntax.py',
+        'def broken(:\n    pass\n',
+    )
+    avail = mod.scan_available_tests(tmp_path)
+
+    # Cartesian combination scrapers/espn/html_parser.py must NOT match test_unrelated_literals.py
+    v_cart, p_cart = mod.select_tests(
+        ['scrapers/espn/html_parser.py'], avail, repo_root=tmp_path
+    )
+    assert v_cart == 'full'
+    assert p_cart == [('scrapers/espn/html_parser.py', 'no-test-mapping')]
+
+    # Dynamic importlib.import_module + contour_recipe inclusion for tested root DAG
+    v_dag, p_dag = mod.select_tests(
+        ['dags/dag_custom_flow.py'], avail, repo_root=tmp_path
+    )
+    assert v_dag == 'list'
+    assert p_dag == [
+        'tests/unit/dags/test_dynamic_import.py',
+        'tests/unit/deploy/test_demo_contour_recipe.py',
+    ]
+
+    # Untested brand-new root DAG still escalates to FULL despite contour_recipe test existing
+    v_untested_dag, p_untested_dag = mod.select_tests(
+        ['dags/dag_untested_new.py'], avail, repo_root=tmp_path
+    )
+    assert v_untested_dag == 'full'
+    assert p_untested_dag == [('dags/dag_untested_new.py', 'no-test-mapping')]
+
+    # Family SQL table stems + module-level Path binding + Silver charter test inclusion
+    v_sql1, p_sql1 = mod.select_tests(
+        ['dags/sql/silver/fotmob_players.sql.j2'], avail, repo_root=tmp_path
+    )
+    assert v_sql1 == 'list'
+    assert p_sql1 == [
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'tests/unit/sql/test_family_silver_sql.py',
+    ]
+
+    v_sql2, p_sql2 = mod.select_tests(
+        ['dags/sql/silver/clubelo_ratings.sql'], avail, repo_root=tmp_path
+    )
+    assert v_sql2 == 'list'
+    assert p_sql2 == [
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'tests/unit/sql/test_family_silver_sql.py',
+    ]
+
+
+def test_real_repo_root_no_self_match_and_shared_dags_utils_escalation():
+    """Verify real REPO_ROOT behaviour for negative escalations, Silver SQL, and DAGs."""
+    real_avail = mod.scan_available_tests(REPO_ROOT)
+
+    for unmapped in (
+        'scrapers/espn/new_module.py',
+        'scrapers/espn/html_parser.py',
+        'scrapers/whoscored/client.py',
+        'scrapers/understat/policy.py',
+        'docs/research/fotmob-scope/untested.csv',
+    ):
+        verdict, payload = mod.select_tests([unmapped], real_avail, repo_root=REPO_ROOT)
+        assert verdict == 'full', f'{unmapped} unexpectedly returned {payload}'
+        assert payload == [(unmapped, 'no-test-mapping')]
+
+    for shared_util in (
+        'dags/utils/default_args.py',
+        'dags/utils/config.py',
+        'dags/utils/alerts.py',
+        'dags/utils/silver_tasks.py',
+        'dags/utils/medallion_config.py',
+    ):
+        verdict, payload = mod.select_tests([shared_util], real_avail, repo_root=REPO_ROOT)
+        assert verdict == 'full'
+        assert payload == [(shared_util, 'dag-shared-utils')]
+
+    v_fm_sql, p_fm_sql = mod.select_tests(
+        ['dags/sql/silver/fotmob_players.sql.j2'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_fm_sql == 'list'
+    assert 'tests/unit/sql/test_fotmob_entity_silver_sql.py' in p_fm_sql
+    assert 'tests/unit/scripts/test_audit_silver_charter.py' in p_fm_sql
+    assert 'tests/unit/dags/test_dag_collect_fotmob_players.py' not in p_fm_sql
+
+    v_fb_ctrl, p_fb_ctrl = mod.select_tests(
+        ['dags/dag_fbref_history_controller.py'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_fb_ctrl == 'list'
+    assert 'tests/unit/dags/test_fbref_history_controller.py' in p_fb_ctrl
+    assert 'tests/unit/deploy/test_sofascore_contour_recipe.py' in p_fb_ctrl

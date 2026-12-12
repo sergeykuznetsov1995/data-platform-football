@@ -63,6 +63,7 @@ R_PACKAGE_INIT = "package-init"
 R_FIXTURES = "fixtures"
 R_CONFIGS = "configs"
 R_DAG_PLUGINS = "dag-plugins"
+R_DAG_SHARED_UTILS = "dag-shared-utils"
 R_WORKFLOW = "workflow"
 R_TEST_SELECTOR = "test-selector"
 R_TESTS_NON_UNIT = "tests-non-unit"
@@ -102,6 +103,70 @@ CONFIG_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
 }
 
 DOC_DATA_SUFFIXES: tuple[str, ...] = (".csv", ".json", ".yaml", ".yml", ".tsv")
+SELF_META_TEST = "tests/unit/scripts/test_select_tests_by_diff.py"
+SILVER_CHARTER_TEST = "tests/unit/scripts/test_audit_silver_charter.py"
+
+# Generic per-source module names that must NOT match neutral/base/infra tests
+# lacking the source's own token (direct AST imports on disk still match).
+GENERIC_SCRAPER_STEMS: frozenset[str] = frozenset(
+    {
+        "attempts",
+        "bronze",
+        "bronze_schema",
+        "catalog",
+        "client",
+        "config",
+        "constants",
+        "contracts",
+        "coverage",
+        "daily",
+        "domain",
+        "errors",
+        "exceptions",
+        "gate",
+        "helpers",
+        "history",
+        "http",
+        "iceberg_writer",
+        "loader",
+        "maintenance",
+        "manager",
+        "metrics",
+        "models",
+        "normalize",
+        "normalizer",
+        "parser",
+        "parsers",
+        "pipeline",
+        "policy",
+        "proxy_lease",
+        "quality",
+        "raw_store",
+        "registry",
+        "runner",
+        "runtime",
+        "schema",
+        "schemas",
+        "scraper",
+        "season",
+        "service",
+        "session",
+        "settings",
+        "state",
+        "storage",
+        "store",
+        "streams",
+        "tasks",
+        "trino",
+        "trino_manager",
+        "typed_bronze",
+        "types",
+        "utils",
+        "validation",
+        "validator",
+        "writer",
+    }
+)
 
 
 def _source_prefix(name: str) -> str | None:
@@ -146,6 +211,9 @@ def classify(path: str) -> tuple[str, str]:
     parts = _parts(path)
     norm = "/".join(parts)
     basename = parts[-1] if parts else path
+
+    if parts and parts[0] == ".local":
+        return "none", ""
 
     if basename == "conftest.py":
         return "full", R_CONFTEST
@@ -222,9 +290,20 @@ def classify(path: str) -> tuple[str, str]:
             return "map_scraper", f"{src}:{stem}"
         return "map", stem
 
-    if stem is not None and (under("dags") or under("scripts")):
-        # dags/sql/** is covered by under("dags"); a stem shorter than 4
-        # characters matches too broadly (e.g. "x", "abc") -> FULL.
+    if stem is not None and under("dags"):
+        if len(stem) < 4:
+            return "full", R_SHORT_STEM
+        if len(parts) >= 3 and parts[1] == "utils":
+            if _source_prefix(stem) is None and not stem.startswith("xref_"):
+                return "full", R_DAG_SHARED_UTILS
+            return "map", stem
+        if len(parts) >= 3 and parts[1] == "sql":
+            return "map_sql", f"{parts[2]}:{stem}"
+        if len(parts) == 2 and basename.startswith("dag_") and basename.endswith(".py"):
+            return "map_dag", stem
+        return "map", stem
+
+    if stem is not None and under("scripts"):
         if len(stem) < 4:
             return "full", R_SHORT_STEM
         return "map", stem
@@ -280,16 +359,146 @@ def test_body(test_path: str) -> str:
     return basename
 
 
+_DOTTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_PATH_CTORS = frozenset({"Path", "PurePath", "PurePosixPath"})
+
+
+def _test_has_source_token(test_path: str, src: str) -> bool:
+    pat = _SOURCE_PATTERNS[src]
+    if pat.search(test_body(test_path)):
+        return True
+    dir_tokens = _parts(test_path)[2:-1]
+    return any(pat.search(seg) for seg in dir_tokens)
+
+
 def _is_foreign_source_test(test_path: str, own_src: str) -> bool:
-    """True if test_path's filename names another known source and NOT own_src."""
-    body = test_body(test_path)
-    if _SOURCE_PATTERNS[own_src].search(body):
+    """True if test_path names another known source (in dir or filename) and NOT own_src."""
+    if _test_has_source_token(test_path, own_src):
         return False
     return any(
-        pat.search(body)
-        for other_src, pat in _SOURCE_PATTERNS.items()
+        _test_has_source_token(test_path, other_src)
+        for other_src in KNOWN_SOURCES
         if other_src != own_src
     )
+
+
+def _eval_path_expr(
+    expr: ast.AST,
+    env: dict[str, tuple[str, ...]],
+) -> tuple[str, ...] | None:
+    """Resolve an AST path expression (`Path(...)`, `a / 'b'`, `os.path.join`) to ordered segments."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        val = expr.value
+        if not val or len(val) > 300 or "\n" in val or "://" in val:
+            return None
+        segs = tuple(_parts(val))
+        return segs if segs else None
+
+    if isinstance(expr, ast.Name):
+        return env.get(expr.id)
+
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Div):
+        right = _eval_path_expr(expr.right, env)
+        if not right:
+            return None
+        left = _eval_path_expr(expr.left, env)
+        if left is None:
+            if isinstance(expr.left, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
+                left = ()
+            else:
+                return None
+        return left + right
+
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        is_path_ctor = (
+            (isinstance(func, ast.Name) and func.id in _PATH_CTORS)
+            or (isinstance(func, ast.Attribute) and func.attr in _PATH_CTORS)
+        )
+        is_os_join = (
+            isinstance(func, ast.Attribute)
+            and func.attr == "join"
+            and (
+                (isinstance(func.value, ast.Name) and func.value.id in ("path", "posixpath"))
+                or (isinstance(func.value, ast.Attribute) and func.value.attr in ("path", "posixpath"))
+            )
+        )
+        if is_path_ctor or is_os_join:
+            if not expr.args:
+                return ()
+            acc: list[str] = []
+            for idx, arg in enumerate(expr.args):
+                sub = _eval_path_expr(arg, env)
+                if sub is None:
+                    if idx == 0 and isinstance(arg, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
+                        continue
+                    return None
+                acc.extend(sub)
+            return tuple(acc)
+
+        if isinstance(func, ast.Attribute):
+            if func.attr in ("resolve", "expanduser"):
+                return _eval_path_expr(func.value, env)
+            if func.attr == "joinpath" and expr.args:
+                base = _eval_path_expr(func.value, env)
+                if base is None:
+                    if isinstance(func.value, (ast.Name, ast.Call, ast.Attribute, ast.Subscript)):
+                        base = ()
+                    else:
+                        return None
+                acc = list(base)
+                for arg in expr.args:
+                    sub = _eval_path_expr(arg, env)
+                    if not sub:
+                        return None
+                    acc.extend(sub)
+                return tuple(acc)
+    return None
+
+
+def _extract_ordered_path_tuples(tree: ast.Module) -> set[tuple[str, ...]]:
+    """Collect ordered path tuples from module bindings, Path/`/` expressions, and `/` literals."""
+    env: dict[str, tuple[str, ...]] = {}
+    for stmt in tree.body:
+        target_name: str | None = None
+        value_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name = stmt.targets[0].id
+            value_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            target_name = stmt.target.id
+            value_node = stmt.value
+        if target_name and value_node is not None:
+            resolved = _eval_path_expr(value_node, env)
+            if resolved:
+                env[target_name] = resolved
+
+    tuples: set[tuple[str, ...]] = set(env.values())
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.Call)):
+            resolved = _eval_path_expr(node, env)
+            if resolved:
+                tuples.add(resolved)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if "/" in val and len(val) <= 300 and "\n" not in val and "://" not in val:
+                segs = tuple(_parts(val))
+                if segs:
+                    tuples.add(segs)
+    return tuples
+
+
+def _match_dotted_module(
+    dotted: str,
+    module_targets: dict[str, set[str]],
+    refs: dict[str, set[str]],
+    t_rel: str,
+) -> None:
+    name = dotted
+    while name:
+        for matched_norm in module_targets.get(name, ()):
+            refs[matched_norm].add(t_rel)
+        name = name.rsplit(".", 1)[0] if "." in name else ""
 
 
 def _resolve_disk_references(
@@ -300,9 +509,9 @@ def _resolve_disk_references(
     """Find unit tests in `available` that directly AST-import or reference each path.
 
     Fast two-stage scan: C-speed substring filter skips unrelated test files,
-    then AST walk inspects imports and literal path constants on candidates.
-    When `repo_root` is None or `tests/unit` does not exist on disk (e.g. pure
-    synthetic unit tests), returns an empty mapping without touching disk.
+    then AST walk inspects imports, dynamic module strings, and ordered path
+    expressions on candidates. Excludes the selector's own meta-test from
+    reverse string matching so negative test literals never mask `FULL`.
     """
     if repo_root is None or not changed_norms or not available:
         return {}
@@ -310,26 +519,34 @@ def _resolve_disk_references(
     if not unit_dir.is_dir():
         return {}
 
-    # Build target lookup keys for the changed paths only.
     module_targets: dict[str, set[str]] = {}  # dotted module -> {norm_path}
-    path_parts_map: dict[str, list[str]] = {}
+    sql_stem_targets: dict[str, set[str]] = {}  # sql table stem -> {norm_path}
+    path_parts_map: dict[str, tuple[str, ...]] = {}
     filter_needles: set[str] = set()
 
     for norm in changed_norms:
         parts = _parts(norm)
         if not parts:
             continue
-        path_parts_map[norm] = parts
+        t_parts = tuple(parts)
+        path_parts_map[norm] = t_parts
         bname = parts[-1]
         filter_needles.add(bname)
+        if len(parts) >= 3 and parts[:2] == ["dags", "sql"]:
+            sql_stem = derive_stem(bname)
+            if sql_stem:
+                sql_stem_targets.setdefault(sql_stem, set()).add(norm)
+                filter_needles.add(sql_stem)
         if norm.endswith(".py") and parts[0] in ("scrapers", "dags", "scripts", "deploy"):
             mod_full = norm[:-3].replace("/", ".")
             if mod_full.endswith(".__init__"):
                 mod_full = mod_full[:-9]
             module_targets.setdefault(mod_full, set()).add(norm)
             leaf = mod_full.rsplit(".", 1)[-1]
-            if leaf:
+            if len(parts) <= 2 and leaf:
                 filter_needles.add(leaf)
+            elif len(parts) >= 3:
+                filter_needles.add(parts[-2])
             if norm.startswith("dags/"):
                 sub_mod = norm[len("dags/") : -3].replace("/", ".")
                 if not sub_mod.endswith(".__init__"):
@@ -342,6 +559,8 @@ def _resolve_disk_references(
     needles_tuple = tuple(sorted(filter_needles))
 
     for t_rel in available:
+        if t_rel == SELF_META_TEST:
+            continue
         t_file = repo_root / t_rel
         if not t_file.is_file():
             continue
@@ -356,55 +575,51 @@ def _resolve_disk_references(
         except SyntaxError:
             continue
 
-        segs: set[str] = set()
-        slash_literals: list[str] = []
+        is_sql_test = t_rel.startswith("tests/unit/sql/")
         bare_literals: set[str] = set()
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    name = alias.name
-                    while name:
-                        for matched_norm in module_targets.get(name, ()):
-                            refs[matched_norm].add(t_rel)
-                        name = name.rsplit(".", 1)[0] if "." in name else ""
+                    _match_dotted_module(alias.name, module_targets, refs, t_rel)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 base = node.module
                 for alias in node.names:
                     cand = f"{base}.{alias.name}"
                     for matched_norm in module_targets.get(cand, ()):
                         refs[matched_norm].add(t_rel)
-                name = base
-                while name:
-                    for matched_norm in module_targets.get(name, ()):
-                        refs[matched_norm].add(t_rel)
-                    name = name.rsplit(".", 1)[0] if "." in name else ""
+                _match_dotted_module(base, module_targets, refs, t_rel)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                 val = node.value
                 if not val or len(val) > 300 or "\n" in val:
                     continue
-                if "/" in val:
-                    slash_literals.append(val)
-                    for part in val.split("/"):
-                        if part and part != ".":
-                            segs.add(part)
-                else:
+                if "/" not in val:
                     bare_literals.add(val)
-                    segs.add(val)
+                    if is_sql_test and val in sql_stem_targets:
+                        for matched_norm in sql_stem_targets[val]:
+                            refs[matched_norm].add(t_rel)
+                    if (
+                        module_targets
+                        and _DOTTED_IDENT_RE.fullmatch(val)
+                        and (
+                            val in module_targets
+                            or val.startswith(("scrapers.", "dags.", "scripts.", "deploy.", "utils."))
+                        )
+                    ):
+                        _match_dotted_module(val, module_targets, refs, t_rel)
 
-        for norm, parts in path_parts_map.items():
+        ordered_tuples = _extract_ordered_path_tuples(tree)
+
+        for norm, t_parts in path_parts_map.items():
             if t_rel in refs[norm]:
                 continue
-            bname = parts[-1]
-            if len(parts) == 1:
-                if bname in bare_literals or any(
-                    lit == bname or lit == f"./{bname}" for lit in slash_literals
-                ):
+            k = len(t_parts)
+            if k == 1:
+                bname = t_parts[0]
+                if bname in bare_literals or any(tup[-1] == bname and len(tup) == 1 for tup in ordered_tuples):
                     refs[norm].add(t_rel)
             else:
-                if any(norm in lit for lit in slash_literals):
-                    refs[norm].add(t_rel)
-                elif bname in segs and all(p in segs for p in parts):
+                if any(len(tup) >= k and tup[-k:] == t_parts for tup in ordered_tuples):
                     refs[norm].add(t_rel)
 
     return refs
@@ -436,8 +651,14 @@ def select_tests(
     if triggers:
         return "full", sorted(triggers)
 
+    dedup_norms = list(dict.fromkeys(non_full_norms))
     available_set = set(available)
-    disk_refs = _resolve_disk_references(repo_root, non_full_norms, available)
+    contour_recipe_tests = [
+        t
+        for t in available
+        if t.startswith("tests/unit/deploy/test_") and t.endswith("_contour_recipe.py")
+    ]
+    disk_refs = _resolve_disk_references(repo_root, dedup_norms, available)
     selected: set[str] = set()
 
     for path, norm, kind, value in classified:
@@ -448,14 +669,50 @@ def select_tests(
         elif kind == "map_scraper":
             own_src, stem = value.split(":", 1)
             pattern = _match_pattern(stem)
+            stem_has_own_src = bool(_SOURCE_PATTERNS[own_src].search(stem))
             matches = [
                 t
                 for t in available
-                if pattern.search(test_body(t)) and not _is_foreign_source_test(t, own_src)
+                if pattern.search(test_body(t))
+                and not _is_foreign_source_test(t, own_src)
+                and (
+                    stem_has_own_src
+                    or _test_has_source_token(t, own_src)
+                    or (stem not in GENERIC_SCRAPER_STEMS and test_body(t) == stem)
+                )
             ]
             combined = set(matches) | direct_refs
             if combined:
                 selected.update(combined)
+            else:
+                triggers.append((path, R_NO_TEST_MAPPING))
+        elif kind == "map_sql":
+            sublayer, stem = value.split(":", 1)
+            pattern = _match_pattern(stem)
+            matches = [
+                t
+                for t in available
+                if t.startswith("tests/unit/sql/") and pattern.search(test_body(t))
+            ]
+            combined = set(matches) | direct_refs
+            if combined:
+                selected.update(combined)
+                if (
+                    sublayer == "silver"
+                    and repo_root is not None
+                    and SILVER_CHARTER_TEST in available_set
+                    and (repo_root / SILVER_CHARTER_TEST).is_file()
+                ):
+                    selected.add(SILVER_CHARTER_TEST)
+            else:
+                triggers.append((path, R_NO_TEST_MAPPING))
+        elif kind == "map_dag":
+            pattern = _match_pattern(value)
+            matches = [t for t in available if pattern.search(test_body(t))]
+            combined = set(matches) | direct_refs
+            if combined:
+                selected.update(combined)
+                selected.update(contour_recipe_tests)
             else:
                 triggers.append((path, R_NO_TEST_MAPPING))
         elif kind == "map":
