@@ -1093,10 +1093,36 @@ competitions:
         assert mod.get_season_team_count("SS-20862", "0809") == 36
         assert mod.get_season_team_count("SS-20862", 809) == 36
         assert mod.get_season_team_count("SS-20862", "0001") == 16
-        with pytest.raises(mod.MedallionConfigError, match="has no season"):
-            mod.get_season_team_count("SS-20862", "00809")
-        with pytest.raises(mod.MedallionConfigError, match="has no season"):
-            mod.get_season_team_count("SS-20862", "0910")
+        for bad_token in ("00809", "0910", "001", "01", "٠٨٠٩"):
+            with pytest.raises(mod.MedallionConfigError, match="has no season"):
+                mod.get_season_team_count("SS-20862", bad_token)
+
+        # Direct helper guards: bool, non-positive, and single_year zero-padding fail closed.
+        assert mod._season_id_matches(True, "0001") is False
+        assert mod._season_id_matches(True, "1") is False
+        assert mod._season_id_matches(True, "True") is False
+        assert mod._season_id_matches(0, "0000") is False
+        assert mod._season_id_matches(0, "0") is False
+        assert mod._season_id_matches(-1, "-1") is False
+        assert mod._season_id_matches(809, "0809", season_format="single_year") is False
+
+    def test_bool_season_id_is_rejected_at_load(self, tmp_path, monkeypatch):
+        mod = _write_competitions(tmp_path, monkeypatch, """\
+competitions:
+  - id: "SS-20862"
+    name: "Gamma Ethniki"
+    country: "Greece"
+    tier: 1
+    seasons:
+      - id: true
+        season_format: "split_year"
+        format: "league_round_robin"
+        team_count: 36
+    sources: {primary: ["sofascore"], fallback: []}
+    in_scope: false
+""")
+        with pytest.raises(mod.MedallionConfigError, match="must be positive int"):
+            mod.get_season_team_count("SS-20862", "0001")
 
     def test_unconfigured_season_raises(self, mock_config_dir):
         # A league enabled in the SofaScore registry whose competitions.yaml

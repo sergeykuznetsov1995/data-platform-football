@@ -451,7 +451,7 @@ def _validate_competitions_schema(doc: Dict) -> None:
                     f"must be a mapping with 'id'"
                 )
             sid = s['id']
-            if not isinstance(sid, int) or sid <= 0:
+            if isinstance(sid, bool) or not isinstance(sid, int) or sid <= 0:
                 raise MedallionConfigError(
                     f"competitions.yaml: competitions[{i}].seasons[{j}].id "
                     f"must be positive int (got {sid!r})"
@@ -1541,13 +1541,26 @@ def get_competition_floor_basis(competition_id: str) -> Tuple[int, int]:
     )
 
 
-def _season_id_matches(configured_id: int, token: str) -> bool:
+def _season_id_matches(
+    configured_id: object,
+    token: str,
+    *,
+    season_format: str = "split_year",
+) -> bool:
     """Match a positive integer ``competitions.yaml`` season id against a
-    canonical season token, including zero-padded 4-digit split-year labels
+    canonical season token, including zero-padded 4-digit ``split_year`` labels
     such as ``'0809'`` (stored as integer ``809``) or ``'0001'`` (``1``)."""
+    if isinstance(configured_id, bool) or not isinstance(configured_id, int) or configured_id <= 0:
+        return False
     if str(configured_id) == token:
         return True
-    if len(token) == 4 and token.isdigit() and configured_id < 1000:
+    if (
+        season_format == "split_year"
+        and len(token) == 4
+        and token.isascii()
+        and token.isdigit()
+        and configured_id < 1000
+    ):
         return f"{configured_id:04d}" == token
     return False
 
@@ -1575,7 +1588,11 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
         if c['id'] != competition_id:
             continue
         for s in (c.get('seasons') or []):
-            if _season_id_matches(int(s['id']), token):
+            if _season_id_matches(
+                s['id'],
+                token,
+                season_format=s.get('season_format') or 'split_year',
+            ):
                 if s.get('team_count_pending') is True:
                     raise MedallionConfigError("season team_count evidence is pending")
                 return int(s['team_count'])
