@@ -37,6 +37,7 @@ MSK = ZoneInfo("Europe/Moscow")
 STATUS_URL = "https://football.sk-vpn-2026.uk/status/"
 DEFAULT_OUT_DIR = Path("/var/lib/docker/volumes/caddy_data/_data/status")
 LOCK_PATH = Path("/root/watchdog/state/status_page.lock")
+CGROUP_OOM_STATE_PATH = Path("/root/watchdog/state/cgroup_oom_state.json")
 TG_ENV_PATH = Path("/root/.claude/telegram.env")
 REPO_ROOT = Path("/root/data-platform-football")
 HANDOFFS_DIR = Path("/root/handoffs")
@@ -515,11 +516,12 @@ def fetch_dag_overview(
         elif state in ("success", "failed") and info[d]["last_done"] is None:
             info[d]["last_done"] = rec
 
+    primary_dag_id = dag_ids[0] if dag_ids else ""
     for d, meta in info.items():
         done = meta["last_done"]
         if done and done["state"] == "success":
             tf = ""
-            if green_lie_task_filter:
+            if green_lie_task_filter and d == primary_dag_id:
                 t_quoted = ",".join(sql_lit(t) for t in green_lie_task_filter)
                 tf = f"AND task_id IN ({t_quoted}) "
             gl_rows = psql_rows(
@@ -537,7 +539,7 @@ def build_dag_error_copy(
     site_title: str,
     now: datetime,
     metadb: str,
-    log_root: Path,
+    log_root: Path | Sequence[Path],
     dag_id: str,
     run_rec: dict[str, Any],
     extra_note: str = "",
@@ -656,19 +658,20 @@ def collect_storage_hygiene_signals(
     maint_rows = fetch_maint_runs()
     if maint_rows is not None:
         states = {r[0]: r[1] for r in maint_rows if len(r) >= 2}
+        has_ts_col = {r[0] for r in maint_rows if len(r) >= 3}
         ts_map = {r[0]: parse_iso_utc(r[2]) for r in maint_rows if len(r) >= 3 and r[2]}
         daily_st = states.get("dag_iceberg_maintenance_daily")
         weekly_st = states.get("dag_iceberg_maintenance")
         maint_bad = False
-        if daily_st is None and weekly_st is None:
+        if daily_st is None:
             yellow.append("Нет завершённых прогонов dag_iceberg_maintenance_daily")
             maint_bad = True
-        if daily_st == "failed":
+        elif daily_st == "failed":
             yellow.append("Последний dag_iceberg_maintenance_daily упал")
             maint_bad = True
-        elif daily_st == "success":
+        elif daily_st == "success" and "dag_iceberg_maintenance_daily" in has_ts_col:
             daily_dt = ts_map.get("dag_iceberg_maintenance_daily")
-            if daily_dt is not None and (now - daily_dt) > timedelta(hours=36):
+            if daily_dt is None or (now - daily_dt) > timedelta(hours=36):
                 yellow.append("dag_iceberg_maintenance_daily устарел (>36ч)")
                 maint_bad = True
         if weekly_st == "failed":
@@ -680,6 +683,92 @@ def collect_storage_hygiene_signals(
         meta.append("Iceberg уборка: сбой" if maint_bad else "Iceberg уборка: ОК")
 
     return red, yellow, meta
+
+
+def _detect_recent_cgroup_ooms(
+    now: datetime,
+    all_containers: dict[str, dict[str, Any]],
+    names: Sequence[str],
+    state_path: Path | None = CGROUP_OOM_STATE_PATH,
+    persist: bool = False,
+) -> list[str]:
+    """Report stopped OOMKilled containers and 24h cgroup ``oom_kill`` deltas.
+
+    Lifetime ``memory.events`` ``oom_kill`` and Docker ``State.OOMKilled`` stay
+    non-zero on healthy long-running containers until recreation; seeding a
+    baseline on first run avoids permanent false-yellow alerts while catching
+    every new increment over the next 24h.
+    """
+    alerts: list[str] = []
+    now_epoch = int(now.timestamp())
+
+    prior_baseline: dict[str, int] | None = None
+    prior_events: list[dict[str, Any]] = []
+    if state_path is not None and state_path.is_file():
+        try:
+            raw = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict) and isinstance(raw.get("baseline"), dict):
+                prior_baseline = {}
+                for k, v in raw["baseline"].items():
+                    try:
+                        prior_baseline[str(k)] = max(0, int(v))
+                    except (TypeError, ValueError):
+                        continue
+                if isinstance(raw.get("events"), list):
+                    prior_events = [e for e in raw["events"] if isinstance(e, dict)]
+        except (OSError, ValueError):
+            prior_baseline = None
+
+    new_baseline: dict[str, int] = dict(prior_baseline or {})
+    active_events: list[dict[str, Any]] = []
+    for ev in prior_events:
+        try:
+            ts_ep = int(ev.get("ts_epoch") or 0)
+            delta = int(ev.get("delta") or 0)
+            cname = str(ev.get("container") or "")
+        except (TypeError, ValueError):
+            continue
+        if cname and delta > 0 and 0 <= (now_epoch - ts_ep) <= 86400:
+            active_events.append({"container": cname, "delta": delta, "ts_epoch": ts_ep})
+
+    for name in names:
+        cinfo = all_containers.get(name)
+        if not cinfo:
+            continue
+        if cinfo.get("status") != "running" and cinfo.get("oom_killed_flag"):
+            alerts.append(f"{name}(OOMKilled)")
+        try:
+            curr = max(0, int(cinfo.get("oom_kills") or 0))
+        except (TypeError, ValueError):
+            curr = 0
+        if prior_baseline is not None:
+            prev = prior_baseline.get(name, 0)
+            if curr > prev:
+                active_events.append({"container": name, "delta": curr - prev, "ts_epoch": now_epoch})
+        new_baseline[name] = curr
+
+    totals_24h: dict[str, int] = {}
+    for ev in active_events:
+        cname = ev["container"]
+        totals_24h[cname] = totals_24h.get(cname, 0) + int(ev["delta"])
+    for cname, delta in sorted(totals_24h.items()):
+        alerts.append(f"{cname}=+{delta}")
+
+    if persist and state_path is not None:
+        try:
+            atomic_write(
+                state_path,
+                json.dumps(
+                    {"updated_epoch": now_epoch, "baseline": new_baseline, "events": active_events},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+            )
+        except OSError:
+            pass
+
+    return alerts
 
 
 def fetch_import_error_counts(
@@ -702,6 +791,8 @@ def collect_server_card(
     now: datetime,
     all_containers: dict[str, dict[str, Any]],
     import_errors_by_db: dict[str, int] | None = None,
+    cgroup_oom_state_path: Path | None = CGROUP_OOM_STATE_PATH,
+    persist_state: bool = False,
 ) -> dict[str, Any]:
     mem: dict[str, int] = {}
     try:
@@ -728,15 +819,20 @@ def collect_server_card(
     disk_free_gib = disk_usage.free / (1024**3)
     disk_used_pct = (disk_usage.used / disk_usage.total * 100.0) if disk_usage.total else 0.0
 
+    monitored_names = (*CORE_CONTAINERS, *SCHEDULER_CONTAINERS, *PROXY_CONTAINERS)
     bad_containers: list[str] = []
-    cgroup_oom_containers: list[str] = []
-    for name in (*CORE_CONTAINERS, *SCHEDULER_CONTAINERS, *PROXY_CONTAINERS):
+    for name in monitored_names:
         cinfo = all_containers.get(name)
         if not cinfo or container_bad(cinfo):
             st = f"{cinfo['status']}/{cinfo['health']}" if cinfo else "missing"
             bad_containers.append(f"{name} ({st})")
-        if cinfo and (cinfo.get("oom_killed_flag") or int(cinfo.get("oom_kills") or 0) > 0):
-            cgroup_oom_containers.append(f"{name}={int(cinfo.get('oom_kills') or 1)}")
+    cgroup_oom_containers = _detect_recent_cgroup_ooms(
+        now,
+        all_containers,
+        monitored_names,
+        state_path=cgroup_oom_state_path,
+        persist=persist_state,
+    )
 
     # Ядро: OOM за последние 24 часа
     oom_recent_2h: list[str] = []
@@ -1069,9 +1165,11 @@ def _sofascore_extra() -> tuple[list[str], str, str]:
     if hc.is_file():
         try:
             data = json.loads(hc.read_text(errors="replace"))
-            completed = len(data.get("completed_scopes") or data.get("completed") or [])
-            if completed:
-                meta.append(f"История: {completed} скоупов")
+            if isinstance(data, dict):
+                scopes = data.get("completed_scopes") or data.get("completed") or []
+                completed = len(scopes) if isinstance(scopes, (list, dict, tuple, set)) else 0
+                if completed:
+                    meta.append(f"История: {completed} скоупов")
         except (OSError, ValueError, TypeError):
             pass
     st_rep = Path("/var/lib/sofascore-standings-report/latest.txt")
@@ -1213,6 +1311,8 @@ def _clubelo_extra(now: datetime | None = None) -> tuple[list[str], str, str]:
             try:
                 latest = files[-1]
                 data = json.loads(latest.read_text(errors="replace"))
+                if not isinstance(data, dict):
+                    return meta, warn, red
                 verdict = str(data.get("verdict") or "?")
                 cov = data.get("covered_minutes")
                 day_name = latest.stem
@@ -1295,28 +1395,75 @@ def _read_env_value(env_path: Path, key: str) -> str:
     return ""
 
 
-def _parse_delivered_journal_sha(journal_path: Path, accepted_path: Path | None = None) -> str:
-    if accepted_path is not None and accepted_path.is_file():
-        try:
-            acc = accepted_path.read_text(encoding="utf-8", errors="replace").strip()
-            if re.fullmatch(r"[0-9a-fA-F]{7,40}", acc):
-                return acc[:8]
-        except OSError:
-            pass
+def _read_hex_sha_file(path: Path) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        val = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if re.fullmatch(r"[0-9a-fA-F]{7,40}", val):
+        return val[:8]
+    return ""
+
+
+def _parse_delivered_journal_sha(
+    journal_path: Path,
+    accepted_path: Path | Sequence[Path] | None = None,
+) -> str:
+    if accepted_path is not None:
+        acc_list = [accepted_path] if isinstance(accepted_path, Path) else list(accepted_path)
+        for cand in acc_list:
+            sha = _read_hex_sha_file(cand)
+            if sha:
+                return sha
     if not journal_path.is_file():
         return ""
     try:
-        lines = journal_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:]
+        lines = journal_path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
     except OSError:
         return ""
     for ln in reversed(lines):
-        if "доставлено:" not in ln and "delivered" not in ln.lower():
+        low = ln.lower()
+        if "стоп:" in low or "отмена" in low or "не подтверждён" in low or "mode=--check" in low:
             continue
-        if "стоп:" in ln.lower() or "отмена" in ln.lower() or "mode=--check" in ln:
+        is_accepted_event = (
+            "доставлено:" in ln
+            or "delivered" in low
+            or "нечего доставлять, база сдвинута" in low
+            or ("ручной откат" in low and "принят" in low)
+        )
+        if not is_accepted_event:
             continue
-        m = re.search(r"\bsha=([0-9a-fA-F]{7,40})", ln)
+        m = re.search(r"\b(?:sha=|откат\s+)([0-9a-fA-F]{7,40})", ln)
         if m:
             return m.group(1)[:8]
+    return ""
+
+
+def _resolve_fbref_verified_manifest_sha(
+    tasks_root: Path = Path("/root/data-platform-football/.local/tasks"),
+) -> str:
+    if not tasks_root.is_dir():
+        return ""
+    try:
+        manifests = sorted(
+            tasks_root.glob("fbref-delivery-*/state-*/manifest.json"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0,
+            reverse=True,
+        )
+    except OSError:
+        return ""
+    for mpath in manifests[:10]:
+        try:
+            mdata = json.loads(mpath.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(mdata, dict) or mdata.get("phase") != "verified":
+            continue
+        src_sha = str(mdata.get("source") or "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", src_sha):
+            return src_sha[:8]
     return ""
 
 
@@ -1334,19 +1481,23 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
     """Resolve currently deployed SHA from local runtime state (0 Trino queries)."""
     try:
         if site_id == "espn":
-            p = Path("/root/espn-deploy/state/accepted")
-            if p.is_file():
-                val = p.read_text(encoding="utf-8", errors="replace").strip()
-                if val:
-                    return val[:8]
+            sha = _read_hex_sha_file(Path("/root/espn-deploy/state/accepted"))
+            if sha:
+                return sha
         elif site_id == "fotmob":
             rc, out, _ = run_cmd(["git", "-C", "/root/dpf-fotmob-930-runtime", "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
-            if rc == 0 and out.strip():
+            if rc == 0 and re.fullmatch(r"[0-9a-fA-F]{7,40}", out.strip()):
                 return out.strip()[:8]
+            sha = _read_hex_sha_file(Path("/root/watchdog/state/fotmob-b6-accepted"))
+            if sha:
+                return sha
         elif site_id == "whoscored":
             rc, out, _ = run_cmd(["git", "-C", "/root/whoscored-1017-runtime/src", "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
-            if rc == 0 and out.strip():
+            if rc == 0 and re.fullmatch(r"[0-9a-fA-F]{7,40}", out.strip()):
                 return out.strip()[:8]
+            sha = _read_hex_sha_file(Path("/root/watchdog/state/whoscored-accepted"))
+            if sha:
+                return sha
         elif site_id == "sofascore":
             root = _read_env_value(Path("/etc/data-platform/sofascore.env"), "SOFASCORE_RELEASE_ROOT")
             m = re.search(r"release-([0-9a-fA-F]{7,40})", root)
@@ -1360,23 +1511,34 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
         elif site_id == "clubelo":
             sha = _parse_delivered_journal_sha(
                 Path("/root/clubelo-deliveries/journal.log"),
-                Path("/root/clubelo-deliveries/accepted"),
+                (
+                    Path("/root/watchdog/state/clubelo-accepted"),
+                    Path("/root/clubelo-deliveries/accepted"),
+                ),
             )
             if sha:
                 return sha
         elif site_id == "understat":
             sha = _parse_delivered_journal_sha(
                 Path("/root/understat-deliveries/journal.log"),
-                Path("/root/understat-deliveries/accepted"),
+                (
+                    Path("/root/watchdog/state/understat-accepted"),
+                    Path("/root/understat-deliveries/accepted"),
+                ),
             )
             if sha:
                 return sha
         elif site_id == "fbref":
-            acc = Path("/root/fbref-deliveries/accepted")
-            if acc.is_file():
-                val = acc.read_text(encoding="utf-8", errors="replace").strip()
-                if val:
-                    return val[:8]
+            for cand in (
+                Path("/root/watchdog/state/fbref-accepted"),
+                Path("/root/fbref-deliveries/accepted"),
+            ):
+                sha = _read_hex_sha_file(cand)
+                if sha:
+                    return sha
+            sha = _resolve_fbref_verified_manifest_sha()
+            if sha:
+                return sha
     except OSError:
         pass
     return (meta.get("prod_sha") or "")[:8]
@@ -1487,15 +1649,18 @@ def parse_ledger_today_bytes(
         if not ts.startswith(today_utc):
             continue
         ev_type = obj.get("event_type")
-        if ev_type == "bytes":
-            total += int(obj.get("bytes") or 0)
-        elif ev_type is None:
-            if obj.get("total_bytes") is not None:
-                total += int(obj.get("total_bytes") or 0)
-            elif obj.get("bytes") is not None:
+        try:
+            if ev_type == "bytes":
                 total += int(obj.get("bytes") or 0)
-            else:
-                total += int(obj.get("up_bytes") or 0) + int(obj.get("down_bytes") or 0)
+            elif ev_type is None:
+                if obj.get("total_bytes") is not None:
+                    total += int(obj.get("total_bytes") or 0)
+                elif obj.get("bytes") is not None:
+                    total += int(obj.get("bytes") or 0)
+                else:
+                    total += int(obj.get("up_bytes") or 0) + int(obj.get("down_bytes") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
     return max(0, total)
 
 
@@ -1568,7 +1733,8 @@ def collect_proxy_spend(
         total_mb_cum: float | None = None
         if bytes_path.is_file():
             try:
-                bdata = json.loads(bytes_path.read_text(encoding="utf-8", errors="replace"))
+                raw_bdata = json.loads(bytes_path.read_text(encoding="utf-8", errors="replace"))
+                bdata = raw_bdata if isinstance(raw_bdata, dict) else {}
             except (OSError, ValueError):
                 bdata = {}
             daily = bdata.get("daily") if isinstance(bdata.get("daily"), dict) else {}
@@ -1624,10 +1790,15 @@ def collect_proxy_spend(
 
         notes: list[str] = []
         stop = health.get("transfermarkt_source_stop")
-        if isinstance(stop, dict) and float(stop.get("until") or 0) > now_epoch:
-            until_msk = datetime.fromtimestamp(float(stop["until"]), tz=MSK).strftime("%H:%M МСК")
-            reason = str(stop.get("reason") or "stop")
-            notes.append(f"пауза ({reason}) до {until_msk}")
+        if isinstance(stop, dict):
+            try:
+                until_epoch = float(stop.get("until") or 0)
+            except (TypeError, ValueError, OverflowError):
+                until_epoch = 0.0
+            if until_epoch > now_epoch:
+                until_msk = datetime.fromtimestamp(until_epoch, tz=MSK).strftime("%H:%M МСК")
+                reason = str(stop.get("reason") or "stop")
+                notes.append(f"пауза ({reason}) до {until_msk}")
         if budget_mib is None:
             notes.append("нет суточного лимита")
 
@@ -1705,7 +1876,8 @@ def collect_control_plane(
     if handoffs_dir.is_dir():
         for hpath in sorted(handoffs_dir.glob("*-latest.md")):
             try:
-                sz = hpath.stat().st_size
+                st = hpath.stat()
+                sz = st.st_size
             except OSError:
                 continue
             if sz > 15360:
@@ -1713,7 +1885,12 @@ def collect_control_plane(
             hmeta = parse_handoff_meta(hpath)
             meta_by_name[hpath.name] = hmeta
             upd_dt = _parse_handoff_updated_msk(hmeta.get("updated_msk", ""))
-            if upd_dt is not None and (now - upd_dt.astimezone(timezone.utc)) > timedelta(days=7):
+            ref_utc = (
+                upd_dt.astimezone(timezone.utc)
+                if upd_dt is not None
+                else datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+            )
+            if (now - ref_utc) > timedelta(days=7):
                 stale_handoffs.append(hpath.name)
 
     source_handoff_names: set[str] = set()
@@ -1796,7 +1973,7 @@ def collect_control_plane(
     }
 
 
-def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
+def collect_snapshot(now: datetime | None = None, persist_state: bool = False) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     needed_containers = sorted(
         set(CORE_CONTAINERS)
@@ -1815,7 +1992,7 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
     )
     all_containers = inspect_containers(needed_containers)
 
-    server_card = collect_server_card(now, all_containers)
+    server_card = collect_server_card(now, all_containers, persist_state=persist_state)
     ss_logs = resolve_sofascore_log_roots()
     shared_logs = Path("/root/data-platform-football/logs")
 
@@ -2504,6 +2681,8 @@ def split_two_sentences(text: str) -> list[str]:
     ]
     if len(parts) > 2 and re.search(r"\b\d{1,2}\.\d{1,2}\.$", parts[0]):
         parts = [f"{parts[0]} {parts[1]}", *parts[2:]]
+    if len(parts) > 2 and re.search(r"\b\d{1,2}\.\d{1,2}\.$", parts[1]):
+        parts = [parts[0], f"{parts[1]} {parts[2]}", *parts[3:]]
     normalized: list[str] = []
     for p in parts[:2]:
         if p[-1] not in ".!?…":
@@ -2691,6 +2870,8 @@ def load_recent_snapshot(out_dir: Path, max_age_sec: int = 300) -> dict[str, Any
         return None
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         epoch = int(data.get("generated_epoch") or 0)
         if (datetime.now(timezone.utc).timestamp() - epoch) <= max_age_sec:
             return data
@@ -2745,7 +2926,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshot = load_recent_snapshot(args.out_dir, max_age_sec=300)
 
         if snapshot is None:
-            snapshot = collect_snapshot()
+            snapshot = collect_snapshot(persist_state=not args.dry_run)
             if not args.dry_run:
                 write_status_files(snapshot, args.out_dir)
 

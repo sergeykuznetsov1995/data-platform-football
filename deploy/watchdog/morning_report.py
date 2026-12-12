@@ -10,14 +10,20 @@
 """
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
-try:
-    from deploy.watchdog import status_page
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import status_page  # type: ignore[no-redef]
+if __package__:
+    from . import status_page
+else:
+    _sibling = Path(__file__).resolve().with_name("status_page.py")
+    _spec = importlib.util.spec_from_file_location("status_page", _sibling)
+    if _spec is None or _spec.loader is None:
+        raise ImportError(f"Cannot load sibling {_sibling}")
+    status_page = importlib.util.module_from_spec(_spec)
+    sys.modules.setdefault("status_page", status_page)
+    _spec.loader.exec_module(status_page)
 
 
 def main(argv: list[str] | None = None) -> int:

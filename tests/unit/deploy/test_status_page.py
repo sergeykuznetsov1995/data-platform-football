@@ -64,6 +64,12 @@ class StatusPageUnitTests(unittest.TestCase):
         self.assertEqual(len(sents_date), 2)
         self.assertIn("На паузе Transfermarkt и Understat.", sents_date[1])
 
+        sents_date2 = status_page.split_two_sentences(
+            "Сервер в норме, работают 6 сайтов. Срез приёмки от 12.12. SofaScore и FotMob зелёные."
+        )
+        self.assertEqual(len(sents_date2), 2)
+        self.assertIn("SofaScore и FotMob зелёные.", sents_date2[1])
+
     def test_pick_root_failed_task_skips_cleanup_task(self) -> None:
         fake_rows = [
             ["release_publication_lock", "-1", "1", "failed"],
@@ -209,16 +215,41 @@ class StatusPageUnitTests(unittest.TestCase):
         self.assertEqual(meta["needs_owner"], "false")
         self.assertEqual(meta["owner_action"], "Выкат #2616 после 17.12")
 
-    def test_parse_delivered_journal_sha_ignores_cancelled_entries(self) -> None:
+    def test_parse_delivered_journal_sha_and_fbref_manifest_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            journal = Path(tmp) / "journal.log"
+            tdir = Path(tmp)
+            journal = tdir / "journal.log"
             journal.write_text(
                 "2026-12-09 18:10 МСК доставлено: sha=31d9300f ok\n"
+                "2026-12-10 12:00 МСК нечего доставлять, база сдвинута sha=a7c98d00\n"
                 "2026-12-12 10:00 МСК mode=--check кандидат sha=6e377d5c\n"
                 "2026-12-12 10:05 МСК стоп: ОТМЕНА (флаг .off) sha=6e377d5c\n",
                 encoding="utf-8",
             )
-            self.assertEqual(status_page._parse_delivered_journal_sha(journal), "31d9300f")
+            missing_acc = tdir / "missing-accepted"
+            self.assertEqual(
+                status_page._parse_delivered_journal_sha(journal, (missing_acc,)),
+                "a7c98d00",
+            )
+
+            # Rollback accepted vs unconfirmed
+            journal_rb = tdir / "journal_rb.log"
+            journal_rb.write_text(
+                "2026-12-09 18:10 МСК доставлено: sha=31d9300f ok\n"
+                "2026-12-11 09:00 МСК ручной откат deadbeef принят\n"
+                "2026-12-11 09:05 МСК ручной откат badcafe0 НЕ подтверждён\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(status_page._parse_delivered_journal_sha(journal_rb), "deadbeef")
+
+            # FBref verified manifest resolution
+            m1 = tdir / "fbref-delivery-20261027" / "state-2606"
+            m1.mkdir(parents=True)
+            (m1 / "manifest.json").write_text(
+                '{"phase": "verified", "source": "6a758eb71b83e65d092daddd887ce5635753cf15"}',
+                encoding="utf-8",
+            )
+            self.assertEqual(status_page._resolve_fbref_verified_manifest_sha(tdir), "6a758eb7")
 
     def test_collect_control_plane_scans_all_handoffs_and_overlays_live_hold(self) -> None:
         now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
@@ -561,7 +592,7 @@ class StatusPageUnitTests(unittest.TestCase):
         self.assertEqual(card_yellow["level"], "yellow")
         self.assertIn("dag_sec", card_yellow["summary"])
 
-    def test_collect_server_card_reports_import_errors_and_cgroup_oom(self) -> None:
+    def test_collect_server_card_reports_import_errors_and_cgroup_oom_deltas(self) -> None:
         now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
         names = (*status_page.CORE_CONTAINERS, *status_page.SCHEDULER_CONTAINERS, *status_page.PROXY_CONTAINERS)
         all_conts = {
@@ -571,23 +602,94 @@ class StatusPageUnitTests(unittest.TestCase):
                 "restarts": 0,
                 "mem_limit_gib": 4.0,
                 "anon_gib": 1.0,
-                "oom_kills": 2 if name == "trino" else 0,
-                "oom_killed_flag": False,
+                "oom_kills": 2 if name == "postgres" else 0,
+                "oom_killed_flag": name == "postgres",
             }
             for name in names
         }
-        with (
-            mock.patch.object(status_page, "run_cmd", return_value=(0, "", "")),
-            mock.patch.object(status_page, "collect_storage_hygiene_signals", return_value=([], [], ["Бэкап: ОК"])),
-        ):
-            card = status_page.collect_server_card(
-                now,
-                all_conts,
-                import_errors_by_db={"postgres": 2},
+        with tempfile.TemporaryDirectory() as tmp:
+            oom_state = Path(tmp) / "cgroup_oom_state.json"
+            with (
+                mock.patch.object(status_page, "run_cmd", return_value=(0, "", "")),
+                mock.patch.object(status_page, "collect_storage_hygiene_signals", return_value=([], [], ["Бэкап: ОК"])),
+            ):
+                # First run seeds baseline from historical running container counters -> green (no permanent false-yellow!)
+                card_seed = status_page.collect_server_card(
+                    now,
+                    all_conts,
+                    import_errors_by_db={},
+                    cgroup_oom_state_path=oom_state,
+                    persist_state=True,
+                )
+                self.assertEqual(card_seed["level"], "green")
+
+                # Subsequent increment (+1 on postgres) + import_error -> yellow with both signals
+                all_conts["postgres"]["oom_kills"] = 3
+                card_delta = status_page.collect_server_card(
+                    now,
+                    all_conts,
+                    import_errors_by_db={"postgres": 2},
+                    cgroup_oom_state_path=oom_state,
+                    persist_state=True,
+                )
+            self.assertEqual(card_delta["level"], "yellow")
+            self.assertIn("import_error", card_delta["error_copy"])
+            self.assertIn("postgres=+1", card_delta["error_copy"])
+
+    def test_malformed_non_dict_json_and_secondary_green_lie_filter_scope(self) -> None:
+        now = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Non-dict JSON in status.json and bytes.json and non-numeric ledger fields must never raise
+            (tdir / "status.json").write_text("[]", encoding="utf-8")
+            self.assertIsNone(status_page.load_recent_snapshot(tdir))
+
+            gw_dir = tdir / "gw"
+            gw_dir.mkdir()
+            (gw_dir / "bytes.json").write_text("null", encoding="utf-8")
+            (gw_dir / "paid_requests.jsonl").write_text(
+                '{"event_type":"bytes","occurred_at":"2026-12-12T01:00:00Z","bytes":"not-an-int"}\n'
+                '{"event_type":"bytes","occurred_at":"2026-12-12T01:01:00Z","bytes":1048576}\n',
+                encoding="utf-8",
             )
-        self.assertEqual(card["level"], "yellow")
-        self.assertIn("import_error", card["error_copy"])
-        self.assertIn("trino=2", card["error_copy"])
+            with mock.patch.object(
+                status_page,
+                "fetch_gateway_health",
+                return_value={"transfermarkt_source_stop": {"until": "bad-float"}},
+            ):
+                ps = status_page.collect_proxy_spend(
+                    now,
+                    {"gw_c": {"status": "running"}},
+                    gateways=(("gw", "GW", "gw_c", gw_dir),),
+                )
+            self.assertEqual(ps["rows"][0]["today_mib"], 1.0)
+
+        # green_lie_task_filter must apply ONLY to primary DAG, not secondary DAG
+        sql_calls: list[str] = []
+
+        def _fake_psql(_db: str, sql: str, timeout: int = 15) -> list[list[str]]:
+            del timeout
+            sql_calls.append(sql)
+            if "FROM dag " in sql:
+                return [["dag_ingest_whoscored", "f"], ["dag_backfill_whoscored", "f"]]
+            if "FROM dag_run " in sql:
+                return [
+                    ["dag_ingest_whoscored", "success", "r1", "2026-12-12T10:00:00Z", "2026-12-12T10:10:00Z", "1"],
+                    ["dag_backfill_whoscored", "success", "r2", "2026-12-12T10:00:00Z", "2026-12-12T10:10:00Z", "1"],
+                ]
+            return [["1"]]
+
+        with mock.patch.object(status_page, "psql_rows", side_effect=_fake_psql):
+            ov = status_page.fetch_dag_overview(
+                "whoscored-airflow-metadb",
+                ("dag_ingest_whoscored", "dag_backfill_whoscored"),
+                green_lie_task_filter=("discover_catalog", "ingest_matches"),
+            )
+        assert ov is not None
+        self.assertTrue(ov["dag_backfill_whoscored"]["green_lie"])
+        sec_sql = [s for s in sql_calls if "dag_backfill_whoscored" in s and "FROM task_instance" in s]
+        self.assertEqual(len(sec_sql), 1)
+        self.assertNotIn("discover_catalog", sec_sql[0])
 
     def test_main_notify_collects_fresh_deterministic_summary_and_waits_for_lock(self) -> None:
         now = datetime(2026, 12, 12, 6, 0, tzinfo=timezone.utc)
