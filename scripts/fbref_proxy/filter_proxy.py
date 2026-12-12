@@ -1716,6 +1716,33 @@ def _lease_url_budget_bytes(lease: Lease) -> int:
     return URL_BUDGET_BYTES
 
 
+def _lease_remaining_budgets(lease: Lease) -> dict[str, int | None]:
+    """Return non-negative DagRun, URL, and shared-daily window headroom.
+
+    Mirrors ``_create_lease`` admission counters (spend-only); SofaScore
+    parent-envelope and signed-allocation caps remain governed separately.
+    """
+    run_key = lease.dagrun_key
+    dagrun_remaining = max(
+        0, _lease_dagrun_budget_bytes(lease) - _run_total_bytes(run_key)
+    )
+    url_remaining = max(
+        0,
+        _lease_url_budget_bytes(lease)
+        - _url_total_bytes(run_key, lease.canonical_url),
+    )
+    daily_remaining = (
+        max(0, DAILY_BUDGET_BYTES - _daily_total_bytes())
+        if _uses_shared_daily_budget(lease.source)
+        else None
+    )
+    return {
+        "dagrun_remaining_bytes": dagrun_remaining,
+        "url_remaining_bytes": url_remaining,
+        "daily_remaining_bytes": daily_remaining,
+    }
+
+
 def _canonical_url(value: Any) -> str:
     raw = str(value or "").strip()
     parts = urlsplit(raw)
@@ -4607,6 +4634,7 @@ async def _handle_control(
                 "proxy_approval_id": "",
                 "proxy_approval_sha256": "",
                 "provider_meter": "",
+                **_lease_remaining_budgets(lease),
             },
         )
         return True
