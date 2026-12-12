@@ -39,6 +39,8 @@ for gw in "${GATEWAY_CONTAINERS[@]}"; do
   docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' "$gw"
   [ "$(docker inspect -f '{{.State.Health.Status}}' "$gw" 2>/dev/null)" = "healthy" ] && ok "$gw healthy" || fail "$gw не healthy"
   [ "$(docker inspect -f '{{.HostConfig.Memory}}' "$gw" 2>/dev/null)" = "1073741824" ] && ok "$gw лимит памяти 1 GiB" || fail "$gw лимит памяти ≠ 1 GiB"
+  gw_pids=$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$gw" 2>/dev/null || true)
+  case "$gw_pids" in ''|0|'<nil>'|null|-*|*[!0-9]*) fail "$gw PidsLimit не задан (${gw_pids:-<пусто>})" ;; *) ok "$gw PidsLimit=$gw_pids" ;; esac
   docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$gw" \
     | grep -A1 -E "discovery-dagrun-budget-bytes" || fail "$gw: нет аргумента бюджета discovery"
   docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$gw" | grep -E "ARTIFACT|PAID" || true
@@ -57,6 +59,8 @@ echo "== 3. Планировщик: дерево и env кампании =="
 docker inspect -f 'Started={{.State.StartedAt}} Health={{.State.Health.Status}}' sofascore-airflow-scheduler
 docker inspect -f '{{range .Mounts}}{{.Source}} -> {{.Destination}}{{"\n"}}{{end}}' sofascore-airflow-scheduler
 [ "$(docker inspect -f '{{.State.Health.Status}}' sofascore-airflow-scheduler 2>/dev/null)" = "healthy" ] && ok "scheduler healthy" || fail "scheduler не healthy"
+sched_pids=$(docker inspect -f '{{.HostConfig.PidsLimit}}' sofascore-airflow-scheduler 2>/dev/null || true)
+case "$sched_pids" in ''|0|'<nil>'|null|-*|*[!0-9]*) fail "scheduler PidsLimit не задан (${sched_pids:-<пусто>})" ;; *) ok "scheduler PidsLimit=$sched_pids" ;; esac
 docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' sofascore-airflow-scheduler | grep -qE "ALL_MENS_STATE=" && ok "env кампании на месте" || fail "нет env кампании"
 echo "-- точные пары монтов (destination → ожидаемый source) --"
 check_mounts() {  # check_mounts <container> <dest>=<expected-source> ...

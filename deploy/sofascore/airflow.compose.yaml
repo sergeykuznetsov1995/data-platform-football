@@ -18,6 +18,12 @@
 #   ВСЕГДА --no-deps: без него depends_on пересоздаст airflow-init (см. SHARED-STACK-PROTOCOL.md).
 name: sofascore-airflow
 
+x-ss-logging: &ss-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 x-ss-airflow-common: &ss-airflow-common
   image: ${SOFASCORE_AIRFLOW_IMAGE:?set the pinned SofaScore Airflow image}
   shm_size: '512m'
@@ -25,6 +31,7 @@ x-ss-airflow-common: &ss-airflow-common
     - no-new-privileges:true
   cap_drop: [ALL]
   cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+  logging: *ss-logging
   environment: &ss-airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY:?set the Airflow fernet key}
@@ -230,6 +237,7 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, FOWNER, DAC_READ_SEARCH]
+    logging: *ss-logging
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: ${SOFASCORE_AIRFLOW_DB_PASSWORD:?set the SofaScore metadata-DB password}
@@ -244,10 +252,12 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    memswap_limit: 512M
     deploy:
       resources:
         limits:
           memory: 512M
+          pids: 1024
         reservations:
           memory: 128M
 
@@ -277,6 +287,12 @@ services:
     depends_on:
       airflow-metadb:
         condition: service_healthy
+    memswap_limit: 2G
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          pids: 1024
 
   airflow-scheduler:
     <<: *ss-airflow-common
@@ -292,10 +308,12 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 10G
     deploy:
       resources:
         limits:
           memory: 10G
+          pids: 8192
         reservations:
           memory: 1G
 
@@ -320,10 +338,12 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 2G
     deploy:
       resources:
         limits:
           memory: 2G
+          pids: 1024
 
 volumes:
   # Имена совпадают с живыми томами контура — данные метабазы переживают смену файла.
