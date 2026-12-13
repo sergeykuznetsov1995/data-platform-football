@@ -1,0 +1,417 @@
+# Transfermarkt Native v2 Silver — декларативное ядро (Charter §8).
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и контрактный тест
+# tests/unit/configs/test_transfermarkt_silver_core_schema.py.
+# Охватывает ТОЛЬКО 12 таблиц native v2 (`transfermarkt_*_v2`); legacy v1 таблицы
+# (`transfermarkt_{players,transfers,market_value_history,coaches}`) остаются под общими
+# правилами Charter §4 до завершения cutover.
+#
+# Контекст турнира/розыгрыша источника: (competition_id VARCHAR, edition_id VARCHAR).
+# Таблицы scope: context партиционируются по [competition_id, edition_id]; глобальные
+# таблицы (scope: global) беспартиционные (справочники реестра несут context_as_key: true).
+# Колонки input_snapshot_ids, build_id, scope_set_id добавляются DAG-раннером
+# (_inject_model_lineage) поверх pure-SELECT файлов и объявлены в runner_columns.
+version: 1
+source: transfermarkt_v2
+context_columns: [competition_id, edition_id]
+lineage_columns: []         # per-table lineage объявлен в tables.*.columns в точном порядке SELECT
+runner_columns:             # добавляются _inject_model_lineage до run_silver_transform (вне SQL SELECT)
+  - {name: input_snapshot_ids, type: VARCHAR, from: "runner: _inject_model_lineage"}
+  - {name: build_id, type: VARCHAR, from: "runner: _inject_model_lineage"}
+  - {name: scope_set_id, type: VARCHAR, from: "runner: _inject_model_lineage"}
+global_xref_consumers:
+  # Глобальные cross-competition мосты (§8 п. 7): агрегируют season-scoped silver.xref_*
+  # с жёсткой проверкой однозначности (1:1 -> canonical_id, иначе NULL / *_conflict),
+  # поэтому не несут предикат (league, season) и гарантируют отсутствие fan-out.
+  - transfermarkt_player_xref_global_v2
+  - transfermarkt_coach_stints_v2
+entity_resolution_bridges:
+  # Детерминированные таблицы разрешения сущностей/членства (§8 п. 7), читающие
+  # transfer_events исключительно для построения универсума player_id или tie-break
+  # MAX(transfer_date) <= edition_end_date (не агрегация матчевых/событийных метрик R1).
+  - transfermarkt_player_xref_global_v2
+  - transfermarkt_player_team_season_assignment_v2
+tables:
+  transfermarkt_competitions_v2:
+    scope: global
+    context_as_key: true
+    task: native_v2
+    grain: "один турнир реестра Transfermarkt (competition_id)"
+    natural_key: [competition_id]
+    partitioning: []
+    sources: [transfermarkt_competitions]
+    dedup_order: ["TRY_CAST(discovered_at AS timestamp(6)) DESC", "_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "transfermarkt_competitions.competition_id"}
+      - {name: slug, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.slug"}
+      - {name: name, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.name"}
+      - {name: country, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.country"}
+      - {name: confederation, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.confederation"}
+      - {name: competition_type, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.competition_type"}
+      - {name: gender, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.gender"}
+      - {name: team_type, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.team_type"}
+      - {name: age_category, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.age_category"}
+      - {name: season_format, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.season_format"}
+      - {name: active, type: BOOLEAN, nullable: true, from: "derived: TRY_CAST(transfermarkt_competitions.active AS boolean)", conform: try}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.source_url"}
+      - {name: discovered_at, type: "TIMESTAMP(6)", nullable: true, from: "derived: TRY_CAST(transfermarkt_competitions.discovered_at AS timestamp(6))", conform: try}
+      - {name: canonical_competition_id, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.canonical_competition_id"}
+      - {name: classification_status, type: VARCHAR, nullable: false, from: "transfermarkt_competitions.classification_status"}
+      - {name: classification_evidence, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.classification_evidence"}
+      - {name: registry_snapshot_id, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.registry_snapshot_id"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.source_body_hash"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.schema_revision"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_competitions.fetched_at"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_competitions.scope_id"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_competitions._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_competitions._batch_id"}
+    raw_json: []
+
+  transfermarkt_competition_editions_v2:
+    scope: global
+    context_as_key: true
+    task: native_v2
+    grain: "один розыгрыш турнира Transfermarkt (competition_id, edition_id)"
+    natural_key: [competition_id, edition_id]
+    partitioning: []
+    sources: [transfermarkt_competition_editions]
+    dedup_order: ["TRY_CAST(discovered_at AS timestamp(6)) DESC", "_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "transfermarkt_competition_editions.competition_id"}
+      - {name: edition_id, type: VARCHAR, nullable: false, from: "transfermarkt_competition_editions.edition_id"}
+      - {name: edition_label, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.edition_label"}
+      - {name: canonical_season, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.canonical_season"}
+      - {name: season_format, type: VARCHAR, nullable: false, from: "transfermarkt_competition_editions.season_format"}
+      - {name: start_date, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.start_date AS date)", conform: try}
+      - {name: end_date, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.end_date AS date)", conform: try}
+      - {name: active, type: BOOLEAN, nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.active AS boolean)", conform: try}
+      - {name: is_current, type: BOOLEAN, nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.current AS boolean)", conform: try}
+      - {name: participant_count, type: INTEGER, nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.participant_count AS integer)", conform: try}
+      - {name: participant_hash, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.participant_hash"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.source_url"}
+      - {name: discovered_at, type: "TIMESTAMP(6)", nullable: true, from: "derived: TRY_CAST(transfermarkt_competition_editions.discovered_at AS timestamp(6))", conform: try}
+      - {name: registry_snapshot_id, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.registry_snapshot_id"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.source_body_hash"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.schema_revision"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_competition_editions.fetched_at"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions.scope_id"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_competition_editions._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_competition_editions._batch_id"}
+    raw_json: []
+
+  transfermarkt_player_xref_global_v2:
+    scope: global
+    task: native_v2
+    grain: "один глобальный player_id Transfermarkt с биективным разрешением в canonical_id"
+    natural_key: [player_id]
+    partitioning: []
+    sources:
+      - transfermarkt_squad_memberships
+      - transfermarkt_player_attribute_observations
+      - transfermarkt_market_value_points
+      - transfermarkt_transfer_events
+      - silver.xref_player
+    dedup_order: ["GROUP BY player_id"]
+    columns:
+      - {name: player_id, type: VARCHAR, nullable: false, from: "derived: UNION player_id across native Transfermarkt Bronze tables"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: unique non-orphan silver.xref_player.canonical_id when 1:1 in both directions"}
+      - {name: resolution_status, type: VARCHAR, nullable: false, from: "derived: resolved | orphan | source_conflict | canonical_conflict"}
+      - {name: canonical_candidate_count, type: BIGINT, nullable: false, from: "derived: COUNT(DISTINCT silver.xref_player.canonical_id) non-orphan"}
+      - {name: source_player_count, type: BIGINT, nullable: false, from: "derived: COUNT(DISTINCT player_id) per single canonical candidate"}
+      - {name: mapping_rows, type: BIGINT, nullable: false, from: "derived: COUNT(silver.xref_player.source_id)"}
+      - {name: first_mapped_season, type: VARCHAR, nullable: true, from: "derived: MIN(silver.xref_player.season)"}
+      - {name: last_mapped_season, type: VARCHAR, nullable: true, from: "derived: MAX(silver.xref_player.season)"}
+    raw_json: []
+
+  transfermarkt_squad_memberships_v2:
+    scope: context
+    task: native_v2
+    grain: "одно членство игрока в клубе в рамках (competition_id, edition_id)"
+    natural_key: [competition_id, edition_id, club_id, player_id]
+    partitioning: [competition_id, edition_id]
+    sources: [transfermarkt_squad_memberships]
+    dedup_order: ["observed_at DESC", "_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.competition_id"}
+      - {name: edition_id, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.edition_id"}
+      - {name: club_id, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.club_id"}
+      - {name: club_slug, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.club_slug"}
+      - {name: club_name, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.club_name"}
+      - {name: player_id, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.player_id"}
+      - {name: player_slug, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.player_slug"}
+      - {name: player_name, type: VARCHAR, nullable: false, from: "transfermarkt_squad_memberships.player_name"}
+      - {name: observed_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_squad_memberships.observed_at"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_squad_memberships._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships._batch_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_squad_memberships.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.scope_id"}
+      - {name: league, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.league"}
+      - {name: season, type: VARCHAR, nullable: true, from: "transfermarkt_squad_memberships.season"}
+    raw_json: []
+
+  transfermarkt_player_attribute_observations_v2:
+    scope: context
+    task: native_v2
+    grain: "одно наблюдение атрибутов игрока со страницы состава (competition_id, edition_id, club_id, player_id, observed_at)"
+    natural_key: [competition_id, edition_id, club_id, player_id, observed_at]
+    partitioning: [competition_id, edition_id]
+    sources: [transfermarkt_player_attribute_observations]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.competition_id"}
+      - {name: edition_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.edition_id"}
+      - {name: player_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.player_id"}
+      - {name: player_slug, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.player_slug"}
+      - {name: name, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.name"}
+      - {name: position, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.position"}
+      - {name: dob, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_attribute_observations.dob AS date)", conform: try}
+      - {name: age, type: INTEGER, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_attribute_observations.age AS integer)", conform: try}
+      - {name: height_cm, type: INTEGER, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_attribute_observations.height_cm AS integer)", conform: try}
+      - {name: foot, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.foot"}
+      - {name: nationality, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.nationality"}
+      - {name: contract_until, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_attribute_observations.contract_until AS date)", conform: try}
+      - {name: market_value_eur, type: BIGINT, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_attribute_observations.market_value_eur AS bigint)", conform: try}
+      - {name: club_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_attribute_observations.club_id"}
+      - {name: club_name, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.club_name"}
+      - {name: observed_at, type: "TIMESTAMP(6)", nullable: false, from: "transfermarkt_player_attribute_observations.observed_at"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_player_attribute_observations._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations._batch_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_player_attribute_observations.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.scope_id"}
+      - {name: league, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.league"}
+      - {name: season, type: VARCHAR, nullable: true, from: "transfermarkt_player_attribute_observations.season"}
+    raw_json: []
+
+  transfermarkt_player_contract_observations_v2:
+    scope: context
+    task: native_v2
+    grain: "одно наблюдение контракта игрока со страницы состава (competition_id, edition_id, team_id, player_id, observed_at)"
+    natural_key: [competition_id, edition_id, team_id, player_id, observed_at]
+    partitioning: [competition_id, edition_id]
+    sources: [transfermarkt_player_contract_observations, silver.transfermarkt_player_xref_global_v2]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_contract_observations.competition_id"}
+      - {name: edition_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_contract_observations.edition_id"}
+      - {name: team_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_contract_observations.team_id"}
+      - {name: team_name, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.team_name"}
+      - {name: player_id, type: VARCHAR, nullable: false, from: "transfermarkt_player_contract_observations.player_id"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: silver.transfermarkt_player_xref_global_v2.canonical_id (resolved only)"}
+      - {name: contract_until, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_player_contract_observations.contract_until AS date)", conform: try}
+      - {name: observed_at, type: "TIMESTAMP(6)", nullable: false, from: "transfermarkt_player_contract_observations.observed_at"}
+      - {name: applicability_status, type: VARCHAR, nullable: false, from: "transfermarkt_player_contract_observations.applicability_status"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.source_body_hash"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.schema_revision"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_player_contract_observations.fetched_at"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations.scope_id"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_player_contract_observations._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_player_contract_observations._batch_id"}
+    raw_json: []
+
+  transfermarkt_player_attributes_v2:
+    scope: global
+    task: native_v2
+    grain: "одна сводная карточка атрибутов игрока на глобальный player_id"
+    natural_key: [player_id]
+    partitioning: []
+    sources:
+      - silver.transfermarkt_player_attribute_observations_v2
+      - silver.transfermarkt_market_value_points_v2
+      - silver.transfermarkt_player_contract_observations_v2
+      - silver.transfermarkt_competition_editions_v2
+      - silver.transfermarkt_player_xref_global_v2
+    dedup_order: ["CASE WHEN season = latest_scope_season THEN 0 ELSE 1 END", "observed_at DESC", "_bronze_ingested_at DESC", "completeness_score DESC", "club_id ASC"]
+    columns:
+      - {name: player_id, type: VARCHAR, nullable: false, from: "silver.transfermarkt_player_attribute_observations_v2.player_id"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: silver.transfermarkt_player_xref_global_v2.canonical_id (resolved only)"}
+      - {name: player_slug, type: VARCHAR, nullable: true, from: "derived: best non-null player_slug across observations"}
+      - {name: name, type: VARCHAR, nullable: false, from: "derived: best non-null name across observations"}
+      - {name: position, type: VARCHAR, nullable: true, from: "derived: best non-null position across observations"}
+      - {name: dob, type: DATE, nullable: true, from: "derived: best non-null dob across observations"}
+      - {name: age, type: INTEGER, nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.age"}
+      - {name: height_cm, type: INTEGER, nullable: true, from: "derived: best non-null height_cm across observations"}
+      - {name: foot, type: VARCHAR, nullable: true, from: "derived: best non-null foot across observations"}
+      - {name: nationality, type: VARCHAR, nullable: true, from: "derived: best non-null nationality across observations"}
+      - {name: contract_until, type: DATE, nullable: true, from: "derived: latest applicable contract_until without forward-fill"}
+      - {name: current_market_value_eur, type: BIGINT, nullable: true, from: "derived: COALESCE(latest_mv.value_eur, latest_obs.market_value_eur)"}
+      - {name: current_market_value_date, type: DATE, nullable: true, from: "silver.transfermarkt_market_value_points_v2.mv_date"}
+      - {name: observed_club_id, type: VARCHAR, nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.club_id"}
+      - {name: observed_club_name, type: VARCHAR, nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.club_name"}
+      - {name: observed_at, type: "TIMESTAMP(6)", nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.observed_at"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2._bronze_ingested_at"}
+      - {name: observed_league, type: VARCHAR, nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.league"}
+      - {name: observed_season, type: VARCHAR, nullable: true, from: "silver.transfermarkt_player_attribute_observations_v2.season"}
+      - {name: completeness_score, type: INTEGER, nullable: false, from: "derived: count of non-null bio fields (0..6)"}
+    raw_json: []
+
+  transfermarkt_market_value_points_v2:
+    scope: global
+    task: native_v2
+    grain: "одна точка рыночной стоимости игрока на дату (player_id, mv_date)"
+    natural_key: [player_id, mv_date]
+    partitioning: []
+    sources: [transfermarkt_market_value_points, silver.transfermarkt_player_xref_global_v2]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: player_id, type: VARCHAR, nullable: false, from: "transfermarkt_market_value_points.player_id"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: silver.transfermarkt_player_xref_global_v2.canonical_id (resolved only)"}
+      - {name: mv_date, type: DATE, nullable: false, from: "transfermarkt_market_value_points.mv_date"}
+      - {name: value_eur, type: BIGINT, nullable: false, from: "derived: TRY_CAST(transfermarkt_market_value_points.value_eur AS bigint)", conform: try}
+      - {name: club_name, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.club_name"}
+      - {name: age, type: INTEGER, nullable: true, from: "derived: TRY_CAST(transfermarkt_market_value_points.age AS integer)", conform: try}
+      - {name: mv_raw, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.mv_raw"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_market_value_points._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points._batch_id"}
+      - {name: source_competition_id, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.source_competition_id"}
+      - {name: source_edition_id, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.source_edition_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_market_value_points.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_market_value_points.scope_id"}
+    raw_json: []
+
+  transfermarkt_transfer_events_v2:
+    scope: global
+    task: native_v2
+    grain: "одно трансферное событие карьеры игрока (player_id, transfer_id)"
+    natural_key: [player_id, transfer_id]
+    partitioning: []
+    sources: [transfermarkt_transfer_events, silver.transfermarkt_player_xref_global_v2]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: transfer_id, type: VARCHAR, nullable: false, from: "transfermarkt_transfer_events.transfer_id"}
+      - {name: player_id, type: VARCHAR, nullable: false, from: "transfermarkt_transfer_events.player_id"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: silver.transfermarkt_player_xref_global_v2.canonical_id (resolved only)"}
+      - {name: transfer_date, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_transfer_events.transfer_date AS date)", conform: try}
+      - {name: event_season, type: VARCHAR, nullable: true, from: "derived: normalized slug from event_season or transfer_date"}
+      - {name: from_club_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.from_club_id"}
+      - {name: from_club_id_canonical, type: VARCHAR, nullable: true, from: "derived: team_aliases canonical slug for from_club_name"}
+      - {name: from_club_name, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.from_club_name"}
+      - {name: to_club_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.to_club_id"}
+      - {name: to_club_id_canonical, type: VARCHAR, nullable: true, from: "derived: team_aliases canonical slug for to_club_name"}
+      - {name: to_club_name, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.to_club_name"}
+      - {name: fee_text, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.fee_text"}
+      - {name: fee_eur, type: BIGINT, nullable: true, from: "derived: TRY_CAST(transfermarkt_transfer_events.fee_eur AS bigint)", conform: try}
+      - {name: market_value_eur, type: BIGINT, nullable: true, from: "derived: TRY_CAST(transfermarkt_transfer_events.market_value_eur AS bigint)", conform: try}
+      - {name: is_upcoming, type: BOOLEAN, nullable: true, from: "transfermarkt_transfer_events.is_upcoming"}
+      - {name: is_loan, type: BOOLEAN, nullable: false, from: "derived: COALESCE(LOWER(fee_text) LIKE '%loan%', false)"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_transfer_events._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events._batch_id"}
+      - {name: source_competition_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.source_competition_id"}
+      - {name: source_edition_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.source_edition_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_transfer_events.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_transfer_events.scope_id"}
+    raw_json: []
+
+  transfermarkt_coach_profiles_v2:
+    scope: global
+    task: native_v2
+    grain: "один глобальный профиль тренера Transfermarkt (coach_id)"
+    natural_key: [coach_id]
+    partitioning: []
+    sources: [transfermarkt_coach_profiles]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    columns:
+      - {name: coach_id, type: VARCHAR, nullable: false, from: "transfermarkt_coach_profiles.coach_id"}
+      - {name: coach_slug, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.coach_slug"}
+      - {name: name, type: VARCHAR, nullable: false, from: "transfermarkt_coach_profiles.name"}
+      - {name: dob, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_coach_profiles.dob AS date)", conform: try}
+      - {name: nationality, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.nationality"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_coach_profiles._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles._batch_id"}
+      - {name: source_competition_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.source_competition_id"}
+      - {name: source_edition_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.source_edition_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_coach_profiles.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_profiles.scope_id"}
+    raw_json: []
+
+  transfermarkt_coach_stints_v2:
+    scope: global
+    task: native_v2
+    grain: "один период работы тренера в клубе (club_id, coach_id, appointed_date, left_date)"
+    natural_key: [club_id, coach_id, appointed_date, left_date]
+    nullable_natural_key_columns: [appointed_date, left_date]
+    partitioning: []
+    sources: [transfermarkt_coach_stints, silver.xref_manager, silver.xref_team]
+    dedup_order: ["_ingested_at DESC", "_batch_id DESC", "source_body_hash DESC"]
+    notes: "одна из границ (appointed_date или left_date) может быть NULL, но строки с обоими NULL запрещены Bronze/Silver DQ"
+    columns:
+      - {name: club_id, type: VARCHAR, nullable: false, from: "transfermarkt_coach_stints.club_id"}
+      - {name: team_id, type: VARCHAR, nullable: true, from: "derived: unique non-orphan silver.xref_team.canonical_id for club_name"}
+      - {name: club_name, type: VARCHAR, nullable: false, from: "transfermarkt_coach_stints.club_name"}
+      - {name: coach_id, type: VARCHAR, nullable: false, from: "transfermarkt_coach_stints.coach_id"}
+      - {name: manager_id, type: VARCHAR, nullable: true, from: "derived: unique non-orphan silver.xref_manager.canonical_id for coach_id"}
+      - {name: coach_slug, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.coach_slug"}
+      - {name: name, type: VARCHAR, nullable: false, from: "transfermarkt_coach_stints.name"}
+      - {name: role, type: VARCHAR, nullable: false, from: "transfermarkt_coach_stints.role"}
+      - {name: appointed_date, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_coach_stints.appointed_date AS date)"}
+      - {name: left_date, type: DATE, nullable: true, from: "derived: TRY_CAST(transfermarkt_coach_stints.left_date AS date)"}
+      - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_coach_stints._ingested_at"}
+      - {name: _batch_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints._batch_id"}
+      - {name: source_competition_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.source_competition_id"}
+      - {name: source_edition_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.source_edition_id"}
+      - {name: source_url, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.source_url"}
+      - {name: source_body_hash, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.source_body_hash"}
+      - {name: fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "transfermarkt_coach_stints.fetched_at"}
+      - {name: parser_revision, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.parser_revision"}
+      - {name: schema_revision, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.schema_revision"}
+      - {name: cycle_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.cycle_id"}
+      - {name: scope_id, type: VARCHAR, nullable: true, from: "transfermarkt_coach_stints.scope_id"}
+    raw_json: []
+
+  transfermarkt_player_team_season_assignment_v2:
+    scope: context
+    task: native_v2
+    grain: "одно детерминированное назначение клуба игроку на конец розыгрыша (competition_id, edition_id, player_id)"
+    natural_key: [competition_id, edition_id, player_id]
+    partitioning: [competition_id, edition_id]
+    sources:
+      - silver.transfermarkt_squad_memberships_v2
+      - silver.transfermarkt_competition_editions_v2
+      - silver.transfermarkt_transfer_events_v2
+      - silver.transfermarkt_player_xref_global_v2
+      - silver.xref_team
+    dedup_order: ["GROUP BY competition_id, edition_id, league, season, player_id"]
+    columns:
+      - {name: competition_id, type: VARCHAR, nullable: false, from: "silver.transfermarkt_squad_memberships_v2.competition_id"}
+      - {name: edition_id, type: VARCHAR, nullable: false, from: "silver.transfermarkt_squad_memberships_v2.edition_id"}
+      - {name: player_id, type: VARCHAR, nullable: false, from: "silver.transfermarkt_squad_memberships_v2.player_id"}
+      - {name: canonical_id, type: VARCHAR, nullable: true, from: "derived: silver.transfermarkt_player_xref_global_v2.canonical_id (resolved only)"}
+      - {name: club_id, type: VARCHAR, nullable: true, from: "derived: single membership club_id or latest transfer to_club_id <= edition_end_date"}
+      - {name: team_id, type: VARCHAR, nullable: true, from: "derived: silver.xref_team.canonical_id scoped to (club_name, league, season)"}
+      - {name: club_name, type: VARCHAR, nullable: true, from: "derived: single membership club_name or latest transfer club_name"}
+      - {name: membership_count, type: BIGINT, nullable: false, from: "derived: COUNT(*) of squad memberships in (competition_id, edition_id, player_id)"}
+      - {name: assignment_status, type: VARCHAR, nullable: false, from: "derived: single_membership | latest_transfer | ambiguous"}
+      - {name: latest_transfer_date, type: DATE, nullable: true, from: "derived: MAX(transfer_date) <= edition_end_date"}
+      - {name: league, type: VARCHAR, nullable: true, from: "silver.transfermarkt_squad_memberships_v2.league"}
+      - {name: season, type: VARCHAR, nullable: true, from: "silver.transfermarkt_squad_memberships_v2.season"}
+    raw_json: []
