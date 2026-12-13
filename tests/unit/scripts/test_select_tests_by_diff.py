@@ -683,3 +683,329 @@ def test_real_git_bad_ref_exit_three(tmp_path, monkeypatch, capsys):
     assert code == 3
     assert captured.out == ''
     assert captured.err.strip() != ''
+
+
+# ---------------------------------------------------------------------------
+# Group 11: blind-spot regressions (cross-source stems, shared proxy/schemas,
+#           docs SQL/CSV, .gitignore, README contracts, AST direct importers)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_source_and_neutral_generic_stem_collisions_escalate():
+    """Generic scraper stems must NOT match foreign or neutral/infra tests."""
+    pool = [
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'tests/unit/scrapers/test_fotmob_parsers.py',
+        'tests/unit/scrapers/test_parsers.py',
+        'tests/unit/scrapers/test_constants.py',
+        'tests/unit/scrapers/test_flaresolverr_client.py',
+        'tests/unit/scrapers/test_retry_policy.py',
+        'tests/unit/scrapers/test_iceberg_writer.py',
+        'tests/unit/dags/test_dag_master_pipeline_fail_closed.py',
+        'tests/unit/dq/test_coverage.py',
+        'tests/unit/espn/test_parsers.py',
+    ]
+    for path in (
+        'scrapers/understat/parsers.py',
+        'scrapers/understat/constants.py',
+        'scrapers/whoscored/client.py',
+        'scrapers/understat/policy.py',
+        'scrapers/understat/pipeline.py',
+        'scrapers/understat/writer.py',
+        'scrapers/whoscored/coverage.py',
+    ):
+        verdict, payload = mod.select_tests([path], pool)
+        assert verdict == 'full', f'{path} unexpectedly returned {payload}'
+        assert payload == [(path, 'no-test-mapping')]
+
+
+def test_cross_source_stem_filters_foreign_noise_when_own_test_exists():
+    pool = [
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'tests/unit/scrapers/test_fotmob_parsers.py',
+        'tests/unit/scrapers/test_understat_parsers.py',
+    ]
+    verdict, payload = mod.select_tests(['scrapers/understat/parsers.py'], pool)
+    assert verdict == 'list'
+    assert payload == ['tests/unit/scrapers/test_understat_parsers.py']
+
+
+@pytest.mark.parametrize(
+    ('changed', 'reason'),
+    [
+        ('scrapers/schemas/fbref.py', 'scraper-schemas'),
+        ('scrapers/schemas/whoscored.py', 'scraper-schemas'),
+        ('scrapers/schemas/common.py', 'scraper-schemas'),
+        ('scripts/proxy_filter/filter_proxy.py', 'shared-proxy'),
+        ('scripts/fbref_proxy/filter_proxy.py', 'shared-proxy'),
+        ('scripts/flaresolverr_extended.py', 'shared-proxy'),
+    ],
+)
+def test_shared_schemas_and_proxy_gateways_escalate_to_full(changed, reason):
+    verdict, payload = mod.select_tests([changed], AVAILABLE)
+    assert verdict == 'full'
+    assert payload == [(changed, reason)]
+
+
+@pytest.mark.parametrize('src', ['capology', 'matchhistory', 'sofifa'])
+def test_all_eleven_known_sources_recognized_for_configs(src):
+    own_test = f'tests/unit/scrapers/test_{src}_scraper.py'
+    verdict, payload = mod.select_tests(
+        [f'configs/{src}/targets.json'], [own_test]
+    )
+    assert verdict == 'list'
+    assert payload == [own_test]
+
+
+def test_docs_sql_maps_by_stem_and_unreferenced_csv_or_gitignore_escalates():
+    sql_test = 'tests/unit/sql/test_fbref_male_completeness_control_sql.py'
+    verdict, payload = mod.select_tests(
+        ['docs/operations/sql/fbref_male_completeness_control.sql'],
+        [*AVAILABLE, sql_test],
+    )
+    assert verdict == 'list'
+    assert payload == [sql_test]
+
+    for unref in (
+        'docs/research/fotmob-scope/untested.csv',
+        '.gitignore',
+    ):
+        v_unref, p_unref = mod.select_tests([unref], AVAILABLE)
+        assert v_unref == 'full'
+        assert p_unref == [(unref, 'no-test-mapping')]
+
+
+def test_disk_ast_imports_and_literal_path_references_selected(tmp_path):
+    """Real on-disk tests/unit resolves AST imports, Path segments, and README contracts."""
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_understat_anomalies.py',
+        'from scrapers.understat.parsers import parse_shot\n'
+        'def test_x():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_espn_parsers.py',
+        'def test_foreign():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/sql/test_clubelo_sql.py',
+        'from pathlib import Path\n'
+        'AUDIT = Path("scripts") / "audit_silver_charter.py"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_gate.py',
+        'def test_g(repo_root):\n    assert (repo_root / ".gitignore").is_file()\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_espn_doc_contract.py',
+        'DOC = "deploy/espn/README.md"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_fotmob_csv.py',
+        'CSV = "docs/research/fotmob-scope/scope-registry.csv"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_parent_readme.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'AUTO = ROOT / "deploy" / "clubelo" / "auto_deliver.sh"\n'
+        'README = AUTO.parent / "README.md"\n',
+    )
+    avail = mod.scan_available_tests(tmp_path)
+
+    # AUTO.parent / "README.md" resolves deploy/clubelo/README.md
+    v_parent, p_parent = mod.select_tests(
+        ['deploy/clubelo/README.md'], avail, repo_root=tmp_path
+    )
+    assert v_parent == 'list'
+    assert p_parent == ['tests/unit/deploy/test_parent_readme.py']
+
+    # 1. Understat module selects its AST importer and drops foreign espn_parsers
+    v1, p1 = mod.select_tests(
+        ['scrapers/understat/parsers.py'], avail, repo_root=tmp_path
+    )
+    assert v1 == 'list'
+    assert p1 == ['tests/unit/scrapers/test_understat_anomalies.py']
+
+    # 2. Path segment resolution for scripts/audit_silver_charter.py
+    v2, p2 = mod.select_tests(
+        ['scripts/audit_silver_charter.py'], avail, repo_root=tmp_path
+    )
+    assert v2 == 'list'
+    assert p2 == ['tests/unit/sql/test_clubelo_sql.py']
+
+    # 3. .gitignore, CSV under docs/, and contract-tested deploy/espn/README.md
+    v3, p3 = mod.select_tests(['.gitignore'], avail, repo_root=tmp_path)
+    assert v3 == 'list'
+    assert p3 == ['tests/unit/scripts/test_gate.py']
+
+    v4, p4 = mod.select_tests(
+        ['docs/research/fotmob-scope/scope-registry.csv'],
+        avail,
+        repo_root=tmp_path,
+    )
+    assert v4 == 'list'
+    assert p4 == ['tests/unit/scripts/test_fotmob_csv.py']
+
+    v5, p5 = mod.select_tests(
+        ['deploy/espn/README.md', 'docs/operations/unreferenced.md', '.local/tasks/x/findings.json'],
+        avail,
+        repo_root=tmp_path,
+    )
+    assert v5 == 'list'
+    assert p5 == ['tests/unit/deploy/test_espn_doc_contract.py']
+
+
+def test_ordered_path_tuples_importlib_and_syntax_error_resilience(tmp_path):
+    """Cross-literal tokens must not synthesize fake paths; importlib & module bindings work."""
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_unrelated_literals.py',
+        'A = "scrapers/espn/abc.py"\n'
+        'B = "scrapers/understat/parsers.py"\n'
+        'C = "scrapers/fbref/html_parser.py"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/dags/test_dynamic_import.py',
+        'import importlib\n'
+        'def test_dyn():\n'
+        '    importlib.import_module("dags.dag_custom_flow")\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_demo_contour_recipe.py',
+        'def test_recipe():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/sql/test_family_silver_sql.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'SILVER = ROOT / "dags/sql/silver"\n'
+        'TABLES = ("fotmob_players", "fotmob_transfers")\n'
+        'EXACT = SILVER / "clubelo_ratings.sql"\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'def test_charter():\n    assert True\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/scrapers/test_broken_syntax.py',
+        'def broken(:\n    pass\n',
+    )
+    _write(
+        tmp_path,
+        'tests/unit/deploy/test_parent_readme.py',
+        'from pathlib import Path\n'
+        'ROOT = Path(__file__).resolve().parents[3]\n'
+        'AUTO = ROOT / "deploy" / "clubelo" / "auto_deliver.sh"\n'
+        'README = AUTO.parent / "README.md"\n',
+    )
+    avail = mod.scan_available_tests(tmp_path)
+
+    # AUTO.parent / "README.md" resolves deploy/clubelo/README.md
+    v_parent, p_parent = mod.select_tests(
+        ['deploy/clubelo/README.md'], avail, repo_root=tmp_path
+    )
+    assert v_parent == 'list'
+    assert p_parent == ['tests/unit/deploy/test_parent_readme.py']
+
+    # Cartesian combination scrapers/espn/html_parser.py must NOT match test_unrelated_literals.py
+    v_cart, p_cart = mod.select_tests(
+        ['scrapers/espn/html_parser.py'], avail, repo_root=tmp_path
+    )
+    assert v_cart == 'full'
+    assert p_cart == [('scrapers/espn/html_parser.py', 'no-test-mapping')]
+
+    # Dynamic importlib.import_module + contour_recipe inclusion for tested root DAG
+    v_dag, p_dag = mod.select_tests(
+        ['dags/dag_custom_flow.py'], avail, repo_root=tmp_path
+    )
+    assert v_dag == 'list'
+    assert p_dag == [
+        'tests/unit/dags/test_dynamic_import.py',
+        'tests/unit/deploy/test_demo_contour_recipe.py',
+    ]
+
+    # Untested brand-new root DAG still escalates to FULL despite contour_recipe test existing
+    v_untested_dag, p_untested_dag = mod.select_tests(
+        ['dags/dag_untested_new.py'], avail, repo_root=tmp_path
+    )
+    assert v_untested_dag == 'full'
+    assert p_untested_dag == [('dags/dag_untested_new.py', 'no-test-mapping')]
+
+    # Family SQL table stems + module-level Path binding + Silver charter test inclusion
+    v_sql1, p_sql1 = mod.select_tests(
+        ['dags/sql/silver/fotmob_players.sql.j2'], avail, repo_root=tmp_path
+    )
+    assert v_sql1 == 'list'
+    assert p_sql1 == [
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'tests/unit/sql/test_family_silver_sql.py',
+    ]
+
+    v_sql2, p_sql2 = mod.select_tests(
+        ['dags/sql/silver/clubelo_ratings.sql'], avail, repo_root=tmp_path
+    )
+    assert v_sql2 == 'list'
+    assert p_sql2 == [
+        'tests/unit/scripts/test_audit_silver_charter.py',
+        'tests/unit/sql/test_family_silver_sql.py',
+    ]
+
+
+def test_real_repo_root_no_self_match_and_shared_dags_utils_escalation():
+    """Verify real REPO_ROOT behaviour for negative escalations, Silver SQL, and DAGs."""
+    real_avail = mod.scan_available_tests(REPO_ROOT)
+
+    for unmapped in (
+        'scrapers/espn/new_module.py',
+        'scrapers/espn/html_parser.py',
+        'scrapers/whoscored/client.py',
+        'scrapers/understat/policy.py',
+        'docs/research/fotmob-scope/untested.csv',
+    ):
+        verdict, payload = mod.select_tests([unmapped], real_avail, repo_root=REPO_ROOT)
+        assert verdict == 'full', f'{unmapped} unexpectedly returned {payload}'
+        assert payload == [(unmapped, 'no-test-mapping')]
+
+    for shared_util in (
+        'dags/utils/default_args.py',
+        'dags/utils/config.py',
+        'dags/utils/alerts.py',
+        'dags/utils/silver_tasks.py',
+        'dags/utils/medallion_config.py',
+    ):
+        verdict, payload = mod.select_tests([shared_util], real_avail, repo_root=REPO_ROOT)
+        assert verdict == 'full'
+        assert payload == [(shared_util, 'dag-shared-utils')]
+
+    v_fm_sql, p_fm_sql = mod.select_tests(
+        ['dags/sql/silver/fotmob_players.sql.j2'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_fm_sql == 'list'
+    assert 'tests/unit/sql/test_fotmob_entity_silver_sql.py' in p_fm_sql
+    assert 'tests/unit/scripts/test_audit_silver_charter.py' in p_fm_sql
+    assert 'tests/unit/dags/test_dag_collect_fotmob_players.py' not in p_fm_sql
+
+    v_fb_ctrl, p_fb_ctrl = mod.select_tests(
+        ['dags/dag_fbref_history_controller.py'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_fb_ctrl == 'list'
+    assert 'tests/unit/dags/test_fbref_history_controller.py' in p_fb_ctrl
+    assert 'tests/unit/deploy/test_sofascore_contour_recipe.py' in p_fb_ctrl
+
+    v_ce_doc, p_ce_doc = mod.select_tests(
+        ['deploy/clubelo/README.md'], real_avail, repo_root=REPO_ROOT
+    )
+    assert v_ce_doc == 'list'
+    assert 'tests/unit/deploy/test_clubelo_delivery_script.py' in p_ce_doc
