@@ -94,9 +94,10 @@ def silver_sql_files() -> list[Path]:
     return [f for f in files if not _stem_of(f).endswith(FALLBACK_SUFFIX)]
 
 
-def gold_sql_files(gold_dir: Path = GOLD_SQL_DIR) -> list[Path]:
+def gold_sql_files(gold_dir: Path | None = None) -> list[Path]:
     """Gold SELECT files to audit — fallback `*_empty.sql` excluded."""
-    files = sorted(gold_dir.glob('*.sql')) + sorted(gold_dir.glob('*.sql.j2'))
+    target_dir = gold_dir if gold_dir is not None else GOLD_SQL_DIR
+    files = sorted(target_dir.glob('*.sql')) + sorted(target_dir.glob('*.sql.j2'))
     return [f for f in files if not _stem_of(f).endswith(FALLBACK_SUFFIX)]
 
 
@@ -1438,8 +1439,19 @@ def _check_dedup_tiebreaker(raw_sql: str, tree) -> list[dict]:
     return []
 
 
+def _is_id_like_column(col_name: str) -> bool:
+    """True only for identifier columns susceptible to integer-ID `.0` corruption (excludes float metrics like `fee_value`/`xg`)."""
+    cname = col_name.lower()
+    return (
+        cname == 'id'
+        or cname.endswith(('_id', '_key', '_code'))
+        or 'double' in cname
+        or 'float' in cname
+    )
+
+
 def _check_float_id_cast(raw_sql: str, tree) -> list[dict]:
-    """R10 (WARN): direct `CAST(<double_expr_or_col> AS VARCHAR)` hazard (produces `'123.0'`)."""
+    """R10 (WARN): direct `CAST(<double_id_col> AS VARCHAR)` hazard (produces `'123.0'`)."""
     _, exp = _try_sqlglot()
     double_map = _bronze_double_columns()
 
@@ -1471,12 +1483,12 @@ def _check_float_id_cast(raw_sql: str, tree) -> list[dict]:
                 }]
             elif isinstance(inner, exp.Column):
                 cname = inner.name.lower()
-                if cname in known_doubles or 'double' in cname or 'float' in cname:
+                if _is_id_like_column(cname) and (cname in known_doubles or 'double' in cname or 'float' in cname):
                     return [{
                         'rule': 'R10',
                         'sev': 'WARN',
                         'detail': (
-                            f'direct CAST({inner.name} AS VARCHAR) on DOUBLE column; '
+                            f'direct CAST({inner.name} AS VARCHAR) on DOUBLE ID column; '
                             'use CAST(CAST(x AS BIGINT) AS VARCHAR)'
                         ),
                     }]
@@ -1503,11 +1515,11 @@ def _check_float_id_cast(raw_sql: str, tree) -> list[dict]:
         re.IGNORECASE,
     ):
         cname = cm.group(1).lower()
-        if cname in known_doubles or 'double' in cname or 'float' in cname:
+        if _is_id_like_column(cname) and (cname in known_doubles or 'double' in cname or 'float' in cname):
             return [{
                 'rule': 'R10',
                 'sev': 'WARN',
-                'detail': f'direct CAST({cm.group(1)} AS VARCHAR) on DOUBLE column; cast via BIGINT first',
+                'detail': f'direct CAST({cm.group(1)} AS VARCHAR) on DOUBLE ID column; cast via BIGINT first',
             }]
     return []
 

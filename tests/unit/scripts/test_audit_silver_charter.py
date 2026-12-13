@@ -571,6 +571,15 @@ class TestR8EmptyFallbackParityR9TiebreakerR10FloatCastAndBroadenedR1:
         )
         assert [f for f in mod.audit_file(safe) if f['rule'] == 'R10'] == []
 
+        # Non-ID DOUBLE metric columns (e.g. `fee_value` in diagnostic `_conform_issues_json`)
+        # must NOT false-positive R10.
+        metric = tmp_path / 'fotmob_fee_diagnostic_profile.sql'
+        metric.write_text(
+            'SELECT CAST(fee_value AS VARCHAR) AS fee_raw, league, season '
+            'FROM iceberg.bronze.fotmob_transfers_current\n'
+        )
+        assert [f for f in mod.audit_file(metric) if f['rule'] == 'R10'] == []
+
     def test_broadened_r1_catches_non_season_named_rollup_over_match_source(self, tmp_path):
         # Table stem lacks 'season' ('profile' grain) yet aggregates over a *_match_* table.
         rollup = tmp_path / 'fbref_player_career_profile.sql'
@@ -787,13 +796,29 @@ class TestRound1ReviewRegressions:
 
     # ---- Important 3: `--gold --table <gold_table>` CLI routing -------------
 
-    def test_gold_table_cli_flag_routes_cleanly(self, tmp_path):
+    def test_gold_table_cli_flag_routes_cleanly(self, tmp_path, monkeypatch):
+        gold_dir = tmp_path / 'gold_sql'
+        gold_dir.mkdir()
+        (gold_dir / 'dim_team.sql').write_text("SELECT 'arsenal' AS team_id\n", encoding='utf-8')
+        (gold_dir / 'fct_broken_xref.sql').write_text(
+            """
+            SELECT s.player_id_raw AS player_id, s.league, s.season
+            FROM iceberg.silver.sofascore_player_ratings s
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'sofascore'
+             AND xp.source_id = s.player_id_raw
+             AND xp.league = s.league
+            """,
+            encoding='utf-8',
+        )
+        monkeypatch.setattr(mod, 'GOLD_SQL_DIR', gold_dir)
+
         assert mod.main(['--gold', '--table', 'dim_team', '--check']) == 0
         assert mod.main(['--gold', '--table', 'gold.dim_team', '--check']) == 0
-        assert mod.main(['--gold', '--table', 'fct_shot', '--check']) == 1
-        out_md = tmp_path / 'gold_fct_shot.md'
-        assert mod.main(['--gold', '--table', 'fct_shot', '--output', str(out_md)]) == 0
-        assert '`gold.fct_shot`' in out_md.read_text(encoding='utf-8')
+        assert mod.main(['--gold', '--table', 'fct_broken_xref', '--check']) == 1
+        out_md = tmp_path / 'gold_fct_broken_xref.md'
+        assert mod.main(['--gold', '--table', 'fct_broken_xref', '--output', str(out_md)]) == 0
+        assert '`gold.fct_broken_xref`' in out_md.read_text(encoding='utf-8')
 
         with pytest.raises(SystemExit):
             mod.main(['--table', 'dim_team', '--check'])
