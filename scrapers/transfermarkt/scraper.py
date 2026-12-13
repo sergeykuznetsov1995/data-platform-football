@@ -713,6 +713,33 @@ def materialize_legacy_coaches(
     out = _ensure_metadata(out, 'coaches')
     return out.reindex(columns=LEGACY_COACH_COLUMNS + _METADATA_COLUMNS)
 
+def _close_quietly(resource: object) -> None:
+    if resource is None:
+        return
+    closer = getattr(resource, 'close', None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _is_missing_bronze_table_error(exc: BaseException) -> bool:
+    rendered = str(exc).lower()
+    if 'refusing legacy fallback' in rendered:
+        return False
+    return any(
+        marker in rendered
+        for marker in (
+            'table_not_found',
+            'table not found',
+            'does not exist',
+            'tables absent',
+            'no such table',
+        )
+    )
+
+
 class TransfermarktScraper(BaseScraper):
     """Bronze ingest for Transfermarkt.
 
@@ -1255,16 +1282,19 @@ class TransfermarktScraper(BaseScraper):
 
         #1025 guard: an edition that once had a roster cannot silently become
         authoritative-empty — that would orphan the committed rows and hide a
-        source-side regression. Unreadable/absent native tables count as "no
-        roster" so the empty-shell path stays available during rollout.
+        source-side regression. Absent native/legacy tables count as "no
+        roster" so the empty-shell path stays available during rollout, while
+        real Trino/auth/network errors fail closed.
         """
 
         try:
             return bool(
                 self._resolve_player_ids_from_bronze(league, season_short)
             )
-        except Exception:  # noqa: BLE001 - rollout: native tables may be absent
-            return False
+        except Exception as exc:  # rollout: native tables may be absent
+            if _is_missing_bronze_table_error(exc):
+                return False
+            raise
 
     def _bronze_club_has_roster(
         self, league: str, season_short: str, club_id: str,
@@ -1274,10 +1304,12 @@ class TransfermarktScraper(BaseScraper):
         #1397 guard, the per-club twin of ``_bronze_scope_has_roster``: a
         club that once had a roster cannot silently become empty — the scope
         is written with replace_partitions and would drop its committed rows.
-        Unreadable/absent native tables count as "no roster" (rollout), same
-        as the scope-level guard.
+        Absent native tables count as "no roster" (rollout), while real
+        Trino/auth/network errors fail closed.
         """
 
+        conn = None
+        cur = None
         try:
             conn = self._bronze_connection()
             cur = conn.cursor()
@@ -1287,8 +1319,13 @@ class TransfermarktScraper(BaseScraper):
                 (league, season_short, str(club_id)),
             )
             return bool(cur.fetchall())
-        except Exception:  # noqa: BLE001 - rollout: native tables may be absent
-            return False
+        except Exception as exc:  # rollout: native tables may be absent
+            if _is_missing_bronze_table_error(exc):
+                return False
+            raise
+        finally:
+            _close_quietly(cur)
+            _close_quietly(conn)
 
     def _mark_authoritative_empty(self, label: str, context: Dict) -> None:
         """Mark a schema-valid source collection that is itself empty."""
@@ -1449,7 +1486,17 @@ class TransfermarktScraper(BaseScraper):
     def _fetch_json(self, url: str, label: str = 'json', context=None) -> Optional[dict]:
         return self._fetch_endpoint(url, as_json=True, label=label, context=context)
 
+    def _track_bronze_connection(self, connection):
+        owned = self.__dict__.setdefault('_owned_bronze_connections', [])
+        owned.append(connection)
+        return connection
+
     def close(self) -> None:
+        owned = self.__dict__.get('_owned_bronze_connections')
+        if owned:
+            while owned:
+                _close_quietly(owned.pop())
+        _close_quietly(self.__dict__.get('_iceberg_writer'))
         self._http_client.close()
         super().close()
 
@@ -1465,9 +1512,10 @@ class TransfermarktScraper(BaseScraper):
 
         user = os.environ.get('TRINO_USER', 'airflow')
         password = os.environ.get('TRINO_PASSWORD')
+        session_props = {'enable_dynamic_filtering': 'false'}
 
         if password:
-            return CommittingConnection(trino.dbapi.connect(
+            return self._track_bronze_connection(CommittingConnection(trino.dbapi.connect(
                 host=os.environ.get('TRINO_HOST', 'trino'),
                 port=int(os.environ.get('TRINO_PORT', 8443)),
                 user=user,
@@ -1475,13 +1523,17 @@ class TransfermarktScraper(BaseScraper):
                 http_scheme='https',
                 auth=trino_auth.BasicAuthentication(user, password),
                 verify=False,
-            ))
-        return CommittingConnection(trino.dbapi.connect(
+                request_timeout=300.0,
+                session_properties=session_props,
+            )))
+        return self._track_bronze_connection(CommittingConnection(trino.dbapi.connect(
             host=os.environ.get('TRINO_HOST', 'trino'),
             port=int(os.environ.get('TRINO_PORT', 8080)),
             user=user,
             catalog='iceberg',
-        ))
+            request_timeout=300.0,
+            session_properties=session_props,
+        )))
 
     def _resolve_player_ids_from_bronze(
         self,
@@ -1518,10 +1570,16 @@ class TransfermarktScraper(BaseScraper):
         )
 
         def _query(sql: str):
-            conn = self._bronze_connection()
-            cur = conn.cursor()
-            cur.execute(sql, (league, season_short))
-            return cur.fetchall()
+            conn = None
+            cur = None
+            try:
+                conn = self._bronze_connection()
+                cur = conn.cursor()
+                cur.execute(sql, (league, season_short))
+                return cur.fetchall()
+            finally:
+                _close_quietly(cur)
+                _close_quietly(conn)
 
         try:
             rows = _query(native_sql)
@@ -1562,10 +1620,16 @@ class TransfermarktScraper(BaseScraper):
         database failures abort rather than triggering a costly mass refetch.
         """
         def _rows(sql: str):
-            conn = self._bronze_connection()
-            cur = conn.cursor()
-            cur.execute(sql)
-            return cur.fetchall()
+            conn = None
+            cur = None
+            try:
+                conn = self._bronze_connection()
+                cur = conn.cursor()
+                cur.execute(sql)
+                return cur.fetchall()
+            finally:
+                _close_quietly(cur)
+                _close_quietly(conn)
 
         native_sql = (
             "SELECT coach_id, max(name), max(dob), max(nationality) "

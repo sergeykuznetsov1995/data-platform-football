@@ -2021,6 +2021,32 @@ class TestCredentialRedaction:
         assert 'http://****:****@proxy.invalid:1' in raw
         assert 'socks5://****:****@proxy.invalid:2' in raw
 
+    def test_write_results_sanitizes_nonfinite_floats_and_fails_closed_on_io_error(
+        self, temp_output, tmp_path,
+    ):
+        mod = _import_runner()
+        payload = {
+            'entity': 'players',
+            'metrics': {'nan_val': float('nan'), 'inf_val': float('inf'), 'ok': 1.5},
+            'traffic': {'telemetry_available': False},
+        }
+        mod._write_results(temp_output, payload, persist_traffic=False)
+        parsed = json.loads(
+            Path(temp_output).read_text(encoding='utf-8'),
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)),
+        )
+        assert parsed['metrics'] == {'nan_val': None, 'inf_val': None, 'ok': 1.5}
+
+        # Directory target forces atomic_write_text to fail; strict_output=True propagates.
+        bad_dir_target = tmp_path / 'as_dir'
+        bad_dir_target.mkdir()
+        with pytest.raises(OSError):
+            mod._write_results(str(bad_dir_target), payload, persist_traffic=False)
+        # strict_output=False (used by pre-I/O CLI argparse handlers) logs without raising.
+        mod._write_results(
+            str(bad_dir_target), payload, persist_traffic=False, strict_output=False,
+        )
+
     def test_hard_scrape_exception_is_redacted_in_result(self, temp_output):
         scraper = _build_scraper(df=_players_df(1))
         scraper.read_players.side_effect = RuntimeError(

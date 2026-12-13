@@ -217,3 +217,40 @@ def test_history_referee_lease_uses_dedicated_control_token(monkeypatch):
     monkeypatch.setenv('TM_BACKFILL_PROXY_CONTROL_TOKEN', 'h' * 32)
     provider = ProxyFilterLeaseProvider('http://offline.invalid')
     assert provider._control_token == 'h' * 32
+
+
+def test_referee_sweep_closes_runtime_on_success_and_error_paths(tmp_path):
+    values = [scope(competition='GB1'), scope(competition='ES1')]
+    base_factory = RuntimeFactory(tmp_path, values, broken=(values[1]['scope_id'],))
+    closed_scopes: list[str] = []
+
+    def tracking_factory(value):
+        ns = base_factory(value)
+        ns.close = lambda sid=value['scope_id']: closed_scopes.append(sid)
+        return ns
+
+    report = run_referee_sweep(
+        [registry_row(v) for v in values],
+        mode='current',
+        run_id='run-close-check',
+        state_dir=tmp_path,
+        scraper_factory=tracking_factory,
+        writer=base_factory.writer,
+        now_fn=lambda: NOW,
+    )
+    assert report['status'] == 'error'
+    assert set(closed_scopes) == {values[0]['scope_id'], values[1]['scope_id']}
+    assert len(closed_scopes) == 2
+
+    # Weekly directory refresh when monthly profiles are NOT due also closes runtime.
+    closed_scopes.clear()
+    run_referee_sweep(
+        [registry_row(values[0])],
+        mode='current',
+        run_id='run-weekly-close-check',
+        state_dir=tmp_path,
+        scraper_factory=tracking_factory,
+        writer=base_factory.writer,
+        now_fn=lambda: NOW + timedelta(days=8),
+    )
+    assert closed_scopes == [values[0]['scope_id']]
