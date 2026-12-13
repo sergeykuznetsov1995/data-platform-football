@@ -160,7 +160,12 @@ with DAG(
         poke_interval=5,
         timeout=3 * 60 * 60,
         execution_timeout=timedelta(hours=3),
-        pool="fbref_scraper_pool",
+        # FBref table safety is enforced by `_publication_fence` on
+        # `fbref_control.publication_lock` in `bronze_compaction.py`; using
+        # `iceberg_maintenance_pool` prevents night FBref tails from delaying
+        # non-FBref compaction and prevents compaction from starving 04:30 UTC
+        # `dag_fbref_history_controller` on `fbref_scraper_pool`.
+        pool="iceberg_maintenance_pool",
         priority_weight=10,
         weight_rule="absolute",
     )

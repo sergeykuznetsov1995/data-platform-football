@@ -107,13 +107,13 @@ def test_daily_maintenance_runs_logical_dq_retention(monkeypatch) -> None:
     assert mod._cleanup_whoscored_dq_stage() is expected
 
 
-def test_nightly_compaction_is_first_and_uses_fbref_pool():
+def test_nightly_compaction_is_first_and_uses_maintenance_pool():
     from airflow.operators.python import PythonOperator
     PythonOperator._instances.clear()
     _load_module()
     tasks = {task.task_id: task for task in PythonOperator._instances}
     task = tasks["compact_bronze"]
-    assert task._init_kwargs["pool"] == "fbref_scraper_pool"
+    assert task._init_kwargs["pool"] == "iceberg_maintenance_pool"
     assert task._init_kwargs["mode"] == "reschedule"
     assert task.downstream_task_ids == {
         "cleanup_whoscored_dq_stage_partitions",
