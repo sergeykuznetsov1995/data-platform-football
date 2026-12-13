@@ -22,7 +22,9 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "dag_schedule_or_pool_change",
         re.compile(
-            r"\b(?:schedule|schedule_interval|max_active_runs|is_paused_upon_creation|sofascore_history_pool)\b"
+            r"\b(?:schedule|schedule_interval|max_active_runs|max_active_tasks|"
+            r"is_paused_upon_creation|sofascore_history_pool|sofascore_players_pool|"
+            r"ingest_scraper_pool)\b"
         ),
     ),
     (
@@ -48,20 +50,47 @@ class GuardDecision:
     owner_reasons: list[str]
 
 
+_OTHER_SOURCE_TOKENS = (
+    "sofascore",
+    "fbref",
+    "fotmob",
+    "transfermarkt",
+    "whoscored",
+    "espn",
+    "clubelo",
+    "understat",
+    "capology",
+    "sofifa",
+    "matchhistory",
+)
+
+
 def _is_sofascore_path(path: str) -> bool:
     norm = path.strip().lstrip("./")
     if not norm:
         return False
     if norm.startswith(("scrapers/sofascore/", "configs/sofascore/", "deploy/sofascore/")):
         return True
-    if norm.startswith(("dags/", "dags/scripts/", "dags/utils/")) and "sofascore" in Path(norm).name:
+    if norm == "scripts/proxy_filter/sofascore_registry.py":
+        return True
+    if norm.startswith(("dags/", "dags/scripts/", "dags/utils/", "scripts/")) and (
+        "sofascore" in Path(norm).name
+    ):
         return True
     return bool(_SOURCE_TEST_RE.match(norm))
 
 
 def _is_shared_code_path(path: str) -> bool:
     norm = path.strip().lstrip("./")
-    return norm.startswith(("scrapers/base/", "scrapers/utils/", "deploy/shared_writer/"))
+    if norm.startswith(("scrapers/base/", "scrapers/utils/", "deploy/shared_writer/")):
+        return True
+    if norm == "scripts/proxy_filter/filter_proxy.py":
+        return True
+    if norm.startswith("dags/utils/") and norm.endswith(".py"):
+        fname = Path(norm).name
+        if not any(tok in fname for tok in _OTHER_SOURCE_TOKENS):
+            return True
+    return False
 
 
 def _split_diff_by_file(diff_text: str) -> dict[str, list[str]]:
@@ -150,11 +179,15 @@ def classify_diff(
 
 
 def _git(repo_root: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "--no-optional-locks", *args],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "--no-optional-locks", *args],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"git command timed out after {exc.timeout}s") from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or "git command failed"
         raise RuntimeError(detail)

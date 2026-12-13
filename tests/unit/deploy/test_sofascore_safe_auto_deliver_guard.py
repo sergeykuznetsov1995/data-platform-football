@@ -174,3 +174,41 @@ def test_cli_json_and_exit_codes_against_real_git_repo(tmp_path, capsys):
     # Bad ref -> exit 2
     rc_bad = mod.main(["--repo", str(repo), "--prod-sha", "deadbeefdeadbeef", "--target-sha", "HEAD"])
     assert rc_bad == 2
+
+
+def test_sofascore_scripts_registry_and_shared_dags_utils_are_classified():
+    res_script = mod.classify_diff(
+        ["scripts/enrich_sofascore_all_mens_snapshot.py"],
+        "",
+    )
+    assert res_script.verdict == "AUTO_SAFE"
+    assert "scripts/enrich_sofascore_all_mens_snapshot.py" in res_script.source_paths
+
+    res_reg = mod.classify_diff(
+        ["scripts/proxy_filter/sofascore_registry.py"],
+        "",
+    )
+    assert res_reg.verdict == "AUTO_SAFE"
+
+    res_pool = mod.classify_diff(
+        ["dags/dag_players_sofascore_all_mens.py"],
+        (
+            "diff --git a/dags/dag_players_sofascore_all_mens.py b/dags/dag_players_sofascore_all_mens.py\n"
+            "@@ -1 +1 @@\n"
+            '+    pool="sofascore_players_pool",\n'
+        ),
+    )
+    assert res_pool.verdict == "NEEDS_OWNER"
+    assert any(r.startswith("dag_schedule_or_pool_change:") for r in res_pool.owner_reasons)
+
+    for shared_path in (
+        "dags/utils/proxy_traffic.py",
+        "scripts/proxy_filter/filter_proxy.py",
+    ):
+        res_shared = mod.classify_diff([shared_path], "")
+        assert res_shared.verdict == "NEEDS_OWNER"
+        assert f"shared_core_change: {shared_path}" in res_shared.owner_reasons
+
+    # Unrelated source helper in dags/utils stays NO_SOURCE_CHANGES
+    res_other = mod.classify_diff(["dags/utils/fbref_pipeline_tasks.py"], "")
+    assert res_other.verdict == "NO_SOURCE_CHANGES"

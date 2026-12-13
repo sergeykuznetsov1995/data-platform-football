@@ -412,3 +412,20 @@ def test_planner_passes_include_blocked_through(replay, runtime):
     )
     assert runtime.scopes.call_count == 1
     assert runtime.scopes.call_args.kwargs["include_blocked"] is True
+
+
+def test_planner_closes_trino_manager_when_catalog_or_snapshot_fails(
+    replay, runtime, monkeypatch
+):
+    from scrapers.sofascore.catalog import SofaScoreCatalog
+
+    closable_manager = Mock()
+    runtime.manager.return_value = closable_manager
+    monkeypatch.setattr(
+        SofaScoreCatalog,
+        "load",
+        classmethod(lambda cls: (_ for _ in ()).throw(RuntimeError("catalog boom"))),
+    )
+    with pytest.raises(RuntimeError, match="catalog boom"):
+        replay.plan_replay_scopes()
+    closable_manager.close.assert_called_once()

@@ -2977,3 +2977,45 @@ def test_abort_prepared_request_closes_boundary_when_local_budget_reserve_fails(
     assert factory.transport._prepared_boundary is None
     assert client.owner is None
     assert client.close_calls == 1
+
+
+def test_transport_enter_failure_and_direct_close_release_client_session(tmp_path):
+    runtime, _ = _runtime(tmp_path)
+
+    class _SessionTrackingClient(_LeaseClient):
+        def __init__(self, fail_acquire=False):
+            super().__init__([0, 0], final_total=0)
+            self.fail_acquire = fail_acquire
+            self.session_closed = 0
+
+        def acquire(self, **kwargs):
+            if self.fail_acquire:
+                raise RuntimeError("slot busy")
+            return super().acquire(**kwargs)
+
+        def close_session(self):
+            self.session_closed += 1
+
+    failing_client = _SessionTrackingClient(fail_acquire=True)
+    failing_factory = _TransportFactory(failing_client, _Capture([]))
+    failing_transport = failing_factory(
+        runtime.engine,
+        canonical_url="https://www.sofascore.com/event/1",
+        scope="match",
+        entity="match_capture",
+    )
+    with pytest.raises(RuntimeError, match="slot busy"):
+        failing_transport.__enter__()
+    assert failing_client.session_closed == 1
+
+    ok_client = _SessionTrackingClient(fail_acquire=False)
+    ok_factory = _TransportFactory(ok_client, _Capture([]))
+    ok_transport = ok_factory(
+        runtime.engine,
+        canonical_url="https://www.sofascore.com/event/1",
+        scope="match",
+        entity="match_capture",
+    )
+    ok_transport.__enter__()
+    ok_transport.close(completed=True)
+    assert ok_client.session_closed == 1

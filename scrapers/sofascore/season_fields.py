@@ -8,11 +8,10 @@ and natural keys are validated before any row leaves the module.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from typing import Any
 
-from scrapers.sofascore._flatten import _auto_flatten
+from scrapers.sofascore._flatten import _auto_flatten, _canonical_bronze_json
 
 __all__ = [
     "assert_natural_keys",
@@ -24,7 +23,7 @@ __all__ = [
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return _canonical_bronze_json(value)
 
 
 def _payload_object(payload: Any, endpoint: str) -> Mapping[str, Any]:

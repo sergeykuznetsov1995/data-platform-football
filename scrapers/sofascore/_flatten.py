@@ -9,6 +9,10 @@ path prefix); renames / derivations live in Silver.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from decimal import Decimal
+import json
+import math
 import re
 
 
@@ -106,3 +110,29 @@ def _auto_flatten(payload, out, prefix='', skip=(), _depth=0):
                 continue  # never clobber a hard-coded anchor
             out[col] = _coerce_scalar(raw_val)
     return out
+
+
+def _sanitize_json_nonfinite(value):
+    """Replace non-finite float/Decimal tokens with ``None`` for RFC-8259 JSON."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return None if not math.isfinite(value) else value
+    if isinstance(value, Decimal):
+        return None if not value.is_finite() else value
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_nonfinite(item) for item in value]
+    return value
+
+
+def _canonical_bronze_json(value) -> str:
+    """Serialize nested Bronze JSON columns strictly per RFC-8259 (no bare NaN)."""
+    return json.dumps(
+        _sanitize_json_nonfinite(value),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )

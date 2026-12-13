@@ -23,6 +23,7 @@ from scrapers.base.base_scraper import SoccerdataScraper
 from scrapers.sofascore._flatten import (  # noqa: E402
     _MAX_FLATTEN_DEPTH as _MAX_FLATTEN_DEPTH,
     _auto_flatten,
+    _canonical_bronze_json,
     _camel_to_snake,
     _coerce_scalar,
 )
@@ -168,12 +169,7 @@ class SofaScoreScraper(SoccerdataScraper):
         def _side_list_json(value) -> Optional[str]:
             if not isinstance(value, (list, tuple)):
                 return None
-            return json.dumps(
-                value,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(',', ':'),
-            )
+            return _canonical_bronze_json(value)
 
         missing_players_json = _side_list_json(
             side_payload.get('missingPlayers', [])

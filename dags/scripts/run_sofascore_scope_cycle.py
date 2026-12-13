@@ -201,94 +201,103 @@ def run_phase(
     plan_phase = PLAN_PHASES[phase]
     entity = CAPTURE_ENTITIES[phase]
     dag_id = str(scope.get("dag_id") or "dag_backfill_sofascore_all_mens")
+    manifest_store = None
     try:
-        manifest_store = build_manifest_store(
-            str(scope.get("manifest_backend") or "trino")
-        )
-        plan = prepare_workload_plan(
-            dag_id=dag_id,
-            base_run_id=base_run_id,
-            phase=plan_phase,
-            competition_seasons=[CompetitionSeason(capture_key, canonical)],
-            artifact_path=workload_artifact,
-            output_path=destination / f"{plan_phase}-plan.json",
-            raw_store_uri=scope.get("raw_store_uri"),
-            manifest_backend=str(scope.get("manifest_backend") or "trino"),
-            manifest_store=manifest_store,
-            force_replace=bool(scope.get("force_replace")),
-            allow_inactive_season=True,
-            # #1368: the fields renewal resolves its admission-day key in
-            # the preparation itself, so every retry of one day reuses the
-            # same frozen plan (and key) instead of drifting across dates.
-            season_freshness_key=(
-                None if phase == "season_fields" else "final"
-            ),
-            season_evidence=str(scope.get("season_evidence") or "pages"),
-            players_force=True,
-            **({"explicit_match_ids": scope["explicit_match_ids"]}
-               if "explicit_match_ids" in scope else {}),
-        )
-    except PlayerEvidenceNotReady as exc:
-        # #1374: the season's match evidence has not closed yet.  No plan was
-        # written and the runner never started, so zero paid traffic left the
-        # cycle — an everyday early-season wait, not an incident.
+        try:
+            manifest_store = build_manifest_store(
+                str(scope.get("manifest_backend") or "trino")
+            )
+            plan = prepare_workload_plan(
+                dag_id=dag_id,
+                base_run_id=base_run_id,
+                phase=plan_phase,
+                competition_seasons=[CompetitionSeason(capture_key, canonical)],
+                artifact_path=workload_artifact,
+                output_path=destination / f"{plan_phase}-plan.json",
+                raw_store_uri=scope.get("raw_store_uri"),
+                manifest_backend=str(scope.get("manifest_backend") or "trino"),
+                manifest_store=manifest_store,
+                force_replace=bool(scope.get("force_replace")),
+                allow_inactive_season=True,
+                # #1368: the fields renewal resolves its admission-day key in
+                # the preparation itself, so every retry of one day reuses the
+                # same frozen plan (and key) instead of drifting across dates.
+                season_freshness_key=(
+                    None if phase == "season_fields" else "final"
+                ),
+                season_evidence=str(scope.get("season_evidence") or "pages"),
+                players_force=True,
+                **({"explicit_match_ids": scope["explicit_match_ids"]}
+                   if "explicit_match_ids" in scope else {}),
+            )
+        except PlayerEvidenceNotReady as exc:
+            # #1374: the season's match evidence has not closed yet.  No plan was
+            # written and the runner never started, so zero paid traffic left the
+            # cycle — an everyday early-season wait, not an incident.
+            return {
+                "phase": phase,
+                "status": "deferred",
+                "exit_code": None,
+                "plan": None,
+                "deferral_reason": f"{type(exc).__name__}: {exc}",
+                "source_request_count": 0,
+                "trino_queries": trino_accounting.snapshot(),
+            }
+        except Exception as exc:
+            # #1351: a plan that cannot be prepared from the scope's stored state
+            # (schema-rejected raw, max_pages) is a failed phase with its reason,
+            # not a cycle result with ``phases=[]`` that reads as unknown traffic
+            # and never builds a quarantine streak (урок 101).  Preparation reads
+            # only local raw, the manifest and config — it sends no request to the
+            # source, so 0 is the measured count, not a guess.
+            return {
+                "phase": phase,
+                "status": "failed",
+                "exit_code": None,
+                "plan": None,
+                "errors": [f"workload_plan_prepare: {type(exc).__name__}: {exc}"],
+                "source_request_count": 0,
+                "trino_queries": trino_accounting.snapshot(),
+            }
+        argv = [
+            "--entity", entity,
+            "--league", capture_key,
+            "--canonical-season", canonical,
+            "--allow-inactive-season",
+            "--manifest-backend", str(scope.get("manifest_backend") or "trino"),
+            "--workload-plan", str(plan),
+            "--output", str(destination / f"{phase}.json"),
+        ]
+        if scope.get("raw_store_uri"):
+            argv.extend(["--raw-store-uri", str(scope["raw_store_uri"])])
+        if scope.get("force_replace"):
+            argv.append("--force-replace")
+        report_path = destination / f"{phase}.json"
+        # An Airflow retry reuses this directory (sofascore_all_mens_state.py
+        # hashes the DagRun id, not the try number), so a report left by the
+        # previous try must not be read as this one's.
+        report_path.unlink(missing_ok=True)
+        exit_code = int(run_capture(argv, manifest_store=manifest_store))
+        report = _phase_report(report_path)
+        # A runner report without ``traffic`` still gets the phase's count.
+        report.setdefault("trino_queries", trino_accounting.snapshot())
+        status = "success" if exit_code == 0 else "failed"
+        if exit_code == 0 and isinstance(report.get("partial"), dict):
+            status = "partial"
         return {
             "phase": phase,
-            "status": "deferred",
-            "exit_code": None,
-            "plan": None,
-            "deferral_reason": f"{type(exc).__name__}: {exc}",
-            "source_request_count": 0,
-            "trino_queries": trino_accounting.snapshot(),
+            "status": status,
+            "exit_code": exit_code,
+            "plan": str(plan),
+            **report,
         }
-    except Exception as exc:
-        # #1351: a plan that cannot be prepared from the scope's stored state
-        # (schema-rejected raw, max_pages) is a failed phase with its reason,
-        # not a cycle result with ``phases=[]`` that reads as unknown traffic
-        # and never builds a quarantine streak (урок 101).  Preparation reads
-        # only local raw, the manifest and config — it sends no request to the
-        # source, so 0 is the measured count, not a guess.
-        return {
-            "phase": phase,
-            "status": "failed",
-            "exit_code": None,
-            "plan": None,
-            "errors": [f"workload_plan_prepare: {type(exc).__name__}: {exc}"],
-            "source_request_count": 0,
-            "trino_queries": trino_accounting.snapshot(),
-        }
-    argv = [
-        "--entity", entity,
-        "--league", capture_key,
-        "--canonical-season", canonical,
-        "--allow-inactive-season",
-        "--manifest-backend", str(scope.get("manifest_backend") or "trino"),
-        "--workload-plan", str(plan),
-        "--output", str(destination / f"{phase}.json"),
-    ]
-    if scope.get("raw_store_uri"):
-        argv.extend(["--raw-store-uri", str(scope["raw_store_uri"])])
-    if scope.get("force_replace"):
-        argv.append("--force-replace")
-    report_path = destination / f"{phase}.json"
-    # An Airflow retry reuses this directory (sofascore_all_mens_state.py
-    # hashes the DagRun id, not the try number), so a report left by the
-    # previous try must not be read as this one's.
-    report_path.unlink(missing_ok=True)
-    exit_code = int(run_capture(argv, manifest_store=manifest_store))
-    report = _phase_report(report_path)
-    # A runner report without ``traffic`` still gets the phase's count.
-    report.setdefault("trino_queries", trino_accounting.snapshot())
-    status = "success" if exit_code == 0 else "failed"
-    if exit_code == 0 and isinstance(report.get("partial"), dict):
-        status = "partial"
-    return {
-        "phase": phase,
-        "status": status,
-        "exit_code": exit_code,
-        "plan": str(plan),
-        **report,
-    }
+    finally:
+        close_store = getattr(manifest_store, "close", None)
+        if callable(close_store):
+            try:
+                close_store()
+            except Exception:
+                pass
 
 
 def _parser() -> argparse.ArgumentParser:

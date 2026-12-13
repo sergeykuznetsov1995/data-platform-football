@@ -192,6 +192,22 @@ class TrinoManifestStore(ManifestStore):
             )
         )
 
+    def close(self) -> None:
+        """Close the underlying TrinoTableManager connection, if open."""
+        closer = getattr(self.manager, "close", None)
+        if callable(closer):
+            closer()
+
+    def __enter__(self) -> "TrinoManifestStore":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        try:
+            self.close()
+        except Exception:
+            if exc is None:
+                raise
+
     @staticmethod
     def _select_columns() -> str:
         return ", ".join(f'"{column}"' for column in MANIFEST_COLUMNS)

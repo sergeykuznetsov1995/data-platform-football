@@ -431,6 +431,12 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     self._client.close(self._lease)
                 except Exception:
                     pass
+            close_session = getattr(self._client, "close_session", None)
+            if callable(close_session):
+                try:
+                    close_session()
+                except Exception:
+                    pass
             self._closed = True
             raise
         self._entered = True
@@ -1172,6 +1178,12 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         self._capture = None
         self._capture_cm = None
         self._closed = True
+        close_session = getattr(self._client, "close_session", None)
+        if callable(close_session):
+            try:
+                close_session()
+            except Exception:
+                pass
         if lease_error is not None:
             raise lease_error
         if final is not None:
