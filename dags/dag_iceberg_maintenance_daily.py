@@ -116,13 +116,19 @@ def _maintain_ops(**_ctx) -> Dict[str, Any]:
     from datetime import timezone
 
     from utils.maintenance_tasks import _get_trino_connection
-    from utils.ops_maintenance import maintain_ops_tables
+    from utils.ops_maintenance import OPS_ORPHAN_RETENTION, maintain_ops_tables
+
+    logical_date = _ctx.get("logical_date")
+    extra_kwargs: Dict[str, Any] = {}
+    if logical_date is not None and logical_date.weekday() == 6:
+        extra_kwargs["orphan_retention"] = OPS_ORPHAN_RETENTION
 
     # Stay inside the task's 1 h execution_timeout; busy tables do not fail.
     result = maintain_ops_tables(
         _get_trino_connection,
         deadline=datetime.now(timezone.utc) + timedelta(minutes=55),
         dry_run=False,
+        **extra_kwargs,
     )
     if result["exit_code"]:
         from airflow.exceptions import AirflowFailException
@@ -151,10 +157,15 @@ with DAG(
         retries=0,
         python_callable=_compact_bronze,
         mode="reschedule",
-        poke_interval=5,
+        poke_interval=15,
         timeout=3 * 60 * 60,
         execution_timeout=timedelta(hours=3),
-        pool="fbref_scraper_pool",
+        # FBref table safety is enforced by `_publication_fence` on
+        # `fbref_control.publication_lock` in `bronze_compaction.py`; using
+        # `iceberg_maintenance_pool` prevents night FBref tails from delaying
+        # non-FBref compaction and prevents compaction from starving 04:30 UTC
+        # `dag_fbref_history_controller` on `fbref_scraper_pool`.
+        pool="iceberg_maintenance_pool",
         priority_weight=10,
         weight_rule="absolute",
     )
@@ -162,22 +173,29 @@ with DAG(
     cleanup_whoscored_dq_stage = PythonOperator(
         task_id="cleanup_whoscored_dq_stage_partitions",
         python_callable=_cleanup_whoscored_dq_stage,
+        pool="iceberg_maintenance_pool",
+        trigger_rule="all_done",
     )
 
     maintain_whoscored = PythonOperator(
         task_id="maintain_whoscored_bronze",
         python_callable=_maintain_whoscored,
+        pool="iceberg_maintenance_pool",
+        trigger_rule="all_done",
     )
 
     maintain_other_high_churn = PythonOperator(
         task_id="maintain_other_high_churn_bronze",
         python_callable=_maintain_other_high_churn,
+        pool="iceberg_maintenance_pool",
+        trigger_rule="all_done",
     )
 
     maintain_ops = PythonOperator(
         task_id="maintain_ops",
         python_callable=_maintain_ops,
         execution_timeout=timedelta(hours=1),
+        pool="iceberg_maintenance_pool",
         # Ops journals are independent of Bronze retention outcomes.
         trigger_rule="all_done",
     )

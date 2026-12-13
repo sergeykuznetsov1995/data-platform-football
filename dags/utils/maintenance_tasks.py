@@ -32,9 +32,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 import os
 import re
+import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import (
@@ -170,6 +172,13 @@ FOTMOB_NATIVE_HIGH_CHURN: Tuple[str, ...] = (
     "fotmob_ingest_manifest",
 )
 
+CLUBELO_ACTIVE_HIGH_CHURN: Tuple[str, ...] = (
+    "clubelo_rank_snapshot",
+    "clubelo_result",
+    "clubelo_fixture",
+    "clubelo_raw_page",
+)
+
 HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     *WHOSCORED_HIGH_CHURN,
     "fbref_schedule",
@@ -192,6 +201,7 @@ HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     "matchhistory_results",  # #307: was matchhistory_games (legacy table dropped)
     *FOTMOB_NATIVE_HIGH_CHURN,
     "fotmob_c1_inputs",
+    *CLUBELO_ACTIVE_HIGH_CHURN,
     "sofascore_schedule",
     "sofascore_events",
     "sofascore_incidents",
@@ -1853,8 +1863,88 @@ def _maintain_one(conn, fq: str, retention_threshold: str) -> dict:
     return _maintain_one_unprotected(conn, fq, retention_threshold)
 
 
+EXPIRE_SNAPSHOTS_CHUNK = 5000
+_DURATION_PARTS_RE = re.compile(r"^([1-9][0-9]*)(ms|s|m|h|d)$")
+_DURATION_UNIT_SECONDS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}
+_QUOTED_ICEBERG_FQ_RE = re.compile(r'^iceberg\."((?:[^"]|"")+)"\."((?:[^"]|"")+)"$')
+_PLAIN_ICEBERG_FQ_RE = re.compile(r"^iceberg\.([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)$")
+
+
+def _now_unix() -> float:
+    return time.time()
+
+
+def _snapshots_table_sql(fq: str) -> Optional[str]:
+    quoted = _QUOTED_ICEBERG_FQ_RE.fullmatch(fq)
+    if quoted:
+        schema = quoted.group(1).replace('""', '"')
+        table = quoted.group(2).replace('""', '"')
+        return f"iceberg.{_quote_identifier(schema)}.{_quote_identifier(table + '$snapshots')}"
+    plain = _PLAIN_ICEBERG_FQ_RE.fullmatch(fq)
+    if plain:
+        return (
+            f"iceberg.{_quote_identifier(plain.group(1))}."
+            f"{_quote_identifier(plain.group(2) + '$snapshots')}"
+        )
+    return None
+
+
+def _expire_snapshots_chunked(
+    conn,
+    fq: str,
+    retention_threshold: str,
+    *,
+    chunk_size: int = EXPIRE_SNAPSHOTS_CHUNK,
+) -> dict:
+    """Expire snapshots oldest-first in <=chunk_size batches so Lakekeeper never hits HTTP 413."""
+    dur = _DURATION_PARTS_RE.fullmatch(retention_threshold)
+    snapshots_sql = _snapshots_table_sql(fq)
+    if dur is not None and snapshots_sql is not None and chunk_size >= 1:
+        retention_secs = int(dur.group(1)) * _DURATION_UNIT_SECONDS[dur.group(2)]
+        previous: Optional[float] = None
+        while True:
+            cutoff = _now_unix() - retention_secs
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    f"SELECT to_unixtime(committed_at) FROM {snapshots_sql} "
+                    f"WHERE to_unixtime(committed_at) < {cutoff:.3f} "
+                    f"ORDER BY committed_at OFFSET {chunk_size - 1} LIMIT 1"
+                )
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+            raw_val = (
+                rows[0][0]
+                if isinstance(rows, (list, tuple))
+                and rows
+                and isinstance(rows[0], (list, tuple))
+                and rows[0]
+                else None
+            )
+            if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+                break
+            boundary = float(raw_val)
+            if previous is not None and boundary <= previous:
+                break
+            previous = boundary
+            threshold = max(math.ceil(retention_secs), math.ceil(_now_unix() - boundary))
+            step_res = _exec_alter(
+                conn,
+                f"ALTER TABLE {fq} EXECUTE expire_snapshots(retention_threshold => '{threshold}s')",
+            )
+            if isinstance(step_res, dict) and step_res.get("maintenance_skipped"):
+                return step_res
+    return _exec_alter(
+        conn,
+        f"ALTER TABLE {fq} EXECUTE expire_snapshots(retention_threshold => '{retention_threshold}')",
+    )
+
+
 def _maintain_one_unprotected(conn, fq: str, retention_threshold: str) -> dict:
-    _exec_alter(conn, f"ALTER TABLE {fq} EXECUTE expire_snapshots(retention_threshold => '{retention_threshold}')")
+    expire_res = _expire_snapshots_chunked(conn, fq, retention_threshold)
+    if isinstance(expire_res, dict) and expire_res.get("maintenance_skipped"):
+        return expire_res
     return _exec_alter(conn, f"ALTER TABLE {fq} EXECUTE remove_orphan_files(retention_threshold => '{retention_threshold}')")
 
 

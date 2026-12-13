@@ -31,6 +31,11 @@ from utils import maintenance_tasks as maintenance
 
 OPS_SCHEMA = "ops"
 OPS_RETENTION = "3d"
+OPS_ORPHAN_RETENTION = "14d"
+MIN_OPS_ORPHAN_RETENTION_SECONDS = 7 * 86400
+OPS_TABLE_RETENTION_OVERRIDES = {
+    "transfermarkt_core_receipts_v1": "1d",
+}
 COMMIT_ATTEMPTS = 4
 EXPIRE_CHUNK = 5000
 _IDENTIFIER_RE = re.compile(r"^[a-z0-9_]+$")
@@ -160,6 +165,7 @@ def maintain_ops_tables(
     *,
     schema: str = OPS_SCHEMA,
     retention: str = OPS_RETENTION,
+    orphan_retention: str | None = None,
     exclude=(),
     only=None,
     deadline: datetime,
@@ -178,11 +184,18 @@ def maintain_ops_tables(
         raise ValueError("schema must be a plain identifier")
     if not maintenance._RETENTION_THRESHOLD_RE.fullmatch(retention):
         raise ValueError("retention must be a positive Trino duration")
+    if orphan_retention is not None:
+        if not maintenance._RETENTION_THRESHOLD_RE.fullmatch(orphan_retention):
+            raise ValueError("orphan_retention must be a positive Trino duration")
+        if _retention_seconds(orphan_retention) < MIN_OPS_ORPHAN_RETENTION_SECONDS:
+            raise ValueError("orphan_retention for ops tables must be at least 7d")
     if deadline.tzinfo is None:
         raise ValueError("deadline must be timezone-aware")
     stop = Path(stop_file) if stop_file else None
     summary = dict(event="summary", schema=schema, retention=retention,
                    dry_run=dry_run, tables={}, stop_reason="error", exit_code=1)
+    if orphan_retention is not None:
+        summary["orphan_retention"] = orphan_retention
 
     def record(event):
         if journal is not None:
@@ -216,7 +229,14 @@ def maintain_ops_tables(
             if _now() >= deadline:
                 summary["stop_reason"] = "deadline"
                 break
+            table_retention = (
+                OPS_TABLE_RETENTION_OVERRIDES.get(table, retention)
+                if retention == OPS_RETENTION
+                else retention
+            )
             event = dict(event="table", table=table, before=before[table])
+            if table_retention != retention:
+                event["retention"] = table_retention
             if dry_run:
                 event["status"] = "planned"
             else:
@@ -225,8 +245,20 @@ def maintain_ops_tables(
                     optimized = _alter_with_retry(
                         conn, f"ALTER TABLE {fq} EXECUTE optimize", deadline, sleep)
                     expired, commits = _expire_in_chunks(
-                        conn, schema, table, retention, deadline, sleep)
-                    event["status"] = "ok" if optimized and expired else "busy"
+                        conn, schema, table, table_retention, deadline, sleep)
+                    orphans_ok = True
+                    if orphan_retention is not None:
+                        orphans_ok = _alter_with_retry(
+                            conn,
+                            f"ALTER TABLE {fq} EXECUTE remove_orphan_files("
+                            f"retention_threshold => '{orphan_retention}')",
+                            deadline,
+                            sleep,
+                        )
+                        event["orphans_cleaned"] = orphans_ok
+                    event["status"] = (
+                        "ok" if optimized and expired and orphans_ok else "busy"
+                    )
                     event["optimized"], event["expired"] = optimized, expired
                     event["expire_commits"] = commits
                     event["after"] = _metrics(conn, schema, table)

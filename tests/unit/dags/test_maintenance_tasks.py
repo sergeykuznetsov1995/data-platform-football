@@ -1850,3 +1850,80 @@ class TestDeletePartitionCompaction:
         )
         assert result["failures"] == []
         assert result["retention_tables_succeeded"] == 1
+
+
+@pytest.mark.unit
+class TestChunkedBronzeSnapshotExpirationAndClubEloAllowlist:
+    def test_active_clubelo_daily_tables_in_high_churn_allowlist(self):
+        from utils.maintenance_tasks import (
+            CLUBELO_ACTIVE_HIGH_CHURN,
+            HIGH_CHURN_BRONZE,
+            NON_WHOSCORED_HIGH_CHURN,
+        )
+
+        assert CLUBELO_ACTIVE_HIGH_CHURN == (
+            "clubelo_rank_snapshot",
+            "clubelo_result",
+            "clubelo_fixture",
+            "clubelo_raw_page",
+        )
+        assert set(CLUBELO_ACTIVE_HIGH_CHURN) <= set(HIGH_CHURN_BRONZE)
+        assert set(CLUBELO_ACTIVE_HIGH_CHURN) <= set(NON_WHOSCORED_HIGH_CHURN)
+        assert "clubelo_ratings_historical" not in HIGH_CHURN_BRONZE
+
+    def test_maintain_one_unprotected_chunks_expire_snapshots_oldest_first(
+        self, monkeypatch
+    ):
+        import utils.maintenance_tasks as maintenance
+
+        now_ts = 1_800_000_000.0
+        day = 86400
+        boundaries = [now_ts - 12 * day, now_ts - 7 * day]
+        monkeypatch.setattr(maintenance, "_now_unix", lambda: now_ts)
+
+        class _ChunkConn:
+            def __init__(self):
+                self.statements: list[str] = []
+
+            def cursor(self):
+                owner = self
+
+                class _Cur:
+                    description = (("deleted_files_count",), ("scanned_files_count",))
+
+                    def __init__(self):
+                        self.rows = []
+
+                    def execute(self, sql):
+                        owner.statements.append(sql)
+                        if "OFFSET" in sql:
+                            self.rows = [(boundaries.pop(0),)] if boundaries else []
+                        else:
+                            self.rows = [(2, 10)]
+
+                    def fetchall(self):
+                        return self.rows
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+        conn = _ChunkConn()
+        stats = maintenance._maintain_one_unprotected(
+            conn, 'iceberg."bronze"."whoscored_events"', "3d"
+        )
+        assert stats == {"deleted_files_count": 2, "scanned_files_count": 10}
+        alters = [s for s in conn.statements if s.startswith("ALTER TABLE")]
+        assert alters == [
+            f'ALTER TABLE iceberg."bronze"."whoscored_events" EXECUTE expire_snapshots(retention_threshold => \'{12 * day}s\')',
+            f'ALTER TABLE iceberg."bronze"."whoscored_events" EXECUTE expire_snapshots(retention_threshold => \'{7 * day}s\')',
+            'ALTER TABLE iceberg."bronze"."whoscored_events" EXECUTE expire_snapshots(retention_threshold => \'3d\')',
+            'ALTER TABLE iceberg."bronze"."whoscored_events" EXECUTE remove_orphan_files(retention_threshold => \'3d\')',
+        ]
+        offset_queries = [s for s in conn.statements if "OFFSET" in s]
+        assert len(offset_queries) == 3
+        assert (
+            f"OFFSET {maintenance.EXPIRE_SNAPSHOTS_CHUNK - 1} LIMIT 1"
+            in offset_queries[0]
+        )
