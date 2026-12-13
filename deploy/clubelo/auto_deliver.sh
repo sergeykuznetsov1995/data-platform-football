@@ -34,28 +34,37 @@ ACCEPTED_F="$STATE/clubelo-accepted"
 INFLIGHT="$STATE/clubelo-inflight"
 OFF="$STATE/clubelo-auto-deliver.off"
 
-mkdir -p "$STATE" "$OUT"
+[ "$MODE" = --check ] || mkdir -p "$STATE" "$OUT"
 LOG="$OUT/auto_deliver.log"
 DAY=$(date -u +%Y%m%d)
 SHA="" FILES_N=0
 
-log() { echo "$(date -u +%FT%TZ) [$MODE] $*" >> "$LOG"; echo "$*"; }
-journal() { echo "$(date -u +%FT%TZ) mode=$MODE sha=${SHA:0:12} files=$FILES_N $*" >> "$OUT/journal.log"; }
+log() { echo "$*"; [ "$MODE" = --check ] || echo "$(date -u +%FT%TZ) [$MODE] $*" >> "$LOG"; }
+journal() { [ "$MODE" = --check ] || echo "$(date -u +%FT%TZ) mode=$MODE sha=${SHA:0:12} files=$FILES_N $*" >> "$OUT/journal.log"; }
 tg() {
-  local text="$1" resp
+  local text="$1" resp tok_esc
   if [ "$MODE" = "--check" ]; then log "(--check: в Telegram не шлём) $text"; return 0; fi
   if [ ! -f "$TG_ENV" ]; then log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $TG_ENV): $text"; return 1; fi
   # shellcheck disable=SC1090
   . "$TG_ENV"
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN:-}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID:-}" --data-urlencode text="$text" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN:-}
+  tok_esc=${tok_esc//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID:-}" --data-urlencode text="$text" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   log "АЛЕРТ НЕ ДОСТАВЛЕН (ответ: $(printf '%s' "$resp" | head -c 200)): $text"
   return 1
 }
 # Стоп с алертом: ничего не записано (или откат уже решён вызывающим).
 stop() { log "СТОП: $1"; tg "⛔ ClubElo: $1"; journal "стоп: $1"; exit 1; }
-q() { docker exec "$METADB" psql -U airflow -d airflow -At -c "$1" 2>/dev/null; }
+q() {
+  if [ "$MODE" = --check ]; then
+    timeout -k 5 "${METADB_TIMEOUT:-30}" docker exec "$METADB" psql -U airflow -d airflow -At -c "$1" 2>/dev/null
+  else
+    timeout -k 5 "${METADB_TIMEOUT:-30}" docker exec "$METADB" psql -U airflow -d airflow -At -c "$1" 2>/dev/null 9>&-
+  fi
+}
 g() { git -C "$REPO" "$@"; }
 
 # Файл в scrapers/clubelo/ или тест ClubElo в tests/ — там создание и удаление разрешены.
@@ -168,8 +177,14 @@ shared_sig() {
   ) | sha256sum | cut -c1-12
 }
 
-exec 9>"$STATE/clubelo-auto-deliver.lock"
-flock -n 9 || { log "другой запуск держит замок — выход"; exit 0; }
+if [ "$MODE" != --check ]; then
+  exec 9>"$STATE/clubelo-auto-deliver.lock" || stop "не могу открыть замок"
+  flock -n 9; frc=$?
+  if [ "$frc" != 0 ]; then
+    [ "$frc" = 1 ] && { log "другой запуск держит замок — выход"; exit 0; }
+    stop "flock отказал кодом $frc (не конкуренция)"
+  fi
+fi
 
 if [ "$MODE" = "--rollback" ]; then
   RB="${2:-}"; BK="$OUT/$RB"
@@ -187,7 +202,7 @@ if [ "$MODE" = "--rollback" ]; then
   tg "🆘 ClubElo: ручной откат $RB НЕ подтверждён ($REASON) — НУЖНЫ РУКИ; автомат выключен ($OFF)"
   exit 2
 fi
-[ "$MODE" = night ] || [ "$MODE" = --check ] || { echo "режимы: (без аргумента) | --check | --rollback <YYYYMMDD>"; exit 2; }
+[ "$MODE" = night ] || [ "$MODE" = --check ] || { echo "режимы: (без аргумента) | --check | --rollback <YYYYMMDD[-N]>"; exit 2; }
 
 # --- защёлки ночного режима (в --check только отмечаются)
 if [ -f "$OFF" ]; then
@@ -196,6 +211,24 @@ fi
 if [ -f "$INFLIGHT" ]; then
   if [ "$MODE" = --check ]; then log "заметка: висит $INFLIGHT"
   else
+    read -r INF_SHA INF_BK < "$INFLIGHT" || true
+    if [ "${INF_SHA:-}" != "rollback" ] && [ -n "${INF_BK:-}" ] \
+       && [ -f "$OUT/$INF_BK/files" ] && [ -f "$OUT/$INF_BK/accepted-before" ]; then
+      BUSY=$(busy_reason)
+      [ -z "$BUSY" ] || { log "прерванная доставка $INF_BK, автооткат ждёт: $BUSY"; exit 0; }
+      INF_BASE=$(cat "$OUT/$INF_BK/accepted-before"); SHA=$INF_SHA
+      REASON="возврат файлов не удался"
+      if restore "$OUT/$INF_BK" "$INF_BK" && { REASON="метабаза не отвечает"; CUT=$(q "select now()"); [ -n "$CUT" ]; } \
+         && accept "$CUT" "$INF_BASE" "$OUT/$INF_BK" && { REASON="не записан $ACCEPTED_F"; set_accepted "$INF_BASE"; }; then
+        rm -f "$INFLIGHT"
+        journal "прерванная доставка $INF_BK откачена автоматически"
+        tg "↩️ ClubElo: прерванная доставка $INF_BK (${INF_SHA:0:7}) автоматически откачена к ${INF_BASE:0:7}"
+        exit 1
+      fi
+      touch "$OFF"; journal "прерванная доставка $INF_BK: автооткат НЕ подтверждён ($REASON), выключатель поставлен"
+      tg "🆘 ClubElo: прерванная доставка $INF_BK (${INF_SHA:0:7}) — автооткат НЕ подтверждён ($REASON), НУЖНЫ РУКИ; автомат выключен ($OFF)"
+      exit 2
+    fi
     log "висит $INFLIGHT ($(cat "$INFLIGHT")) — ничего не делаю"
     R="$STATE/clubelo-inflight-reminded-$DAY"
     [ -f "$R" ] || { tg "🆘 ClubElo: незавершённая доставка ($(cat "$INFLIGHT")) — НУЖНЫ РУКИ, см. $LOG" && touch "$R"; }
@@ -233,7 +266,7 @@ if ! timeout 990 "$CHECK_PY" -I "$CHECKER" prepare "$COMPAT" "$TREE" $SHARED_PAT
   [ "$MODE" = night ] && touch "$COMPAT_BLOCKED"
   stop "ОТМЕНА: совместимость ClubElo с общими модулями не подтверждена"
 fi
-rm -f "$STATE"/clubelo-compat-blocked-*
+[ "$MODE" = night ] && rm -f "$STATE"/clubelo-compat-blocked-*
 log "база ${ACC:0:7} → master ${SHA:0:7}; совместимость общих модулей проверена"
 
 # --- бой = база ИЛИ target: ранее вручную доставленные файлы допустимы.
@@ -270,7 +303,6 @@ if [ "${#ST[@]}" = 0 ]; then
 fi
 LATCH="$STATE/clubelo-auto-deliver-attempted-${SHA:0:12}"   # одна попытка на SHA, не на сутки (гриль 29.10)
 if [ "$MODE" = night ] && [ -f "$LATCH" ]; then log "попытка доставки ${SHA:0:12} уже была — жду нового коммита master"; exit 0; fi
-[ "$MODE" = night ] && touch "$LATCH"
 # Порядок: модули ClubElo (__init__ последним), DAG-файлы, тесты, удаления — в самом конце.
 live() { for f in "${!ST[@]}"; do [ "${ST[$f]}" != D ] && echo "$f"; done; }
 ORDERED=$(
@@ -283,7 +315,14 @@ ORDERED=$(
 FILES_N=$(echo "$ORDERED" | wc -l)
 
 # --- предзапись: новые байты во временную папку, *.py компилируются (строкой, без .pyc)
-BK="$OUT/$DAY"; WORK="$BK"
+# Вторая доставка за те же UTC-сутки не затирает $OUT/$DAY (ADL-P0-03): получает $OUT/$DAY-2, -3...
+BK_ID="$DAY"
+if [ "$MODE" != --check ] && [ -e "$OUT/$BK_ID/accepted-before" ]; then
+  bk_n=2
+  while [ -e "$OUT/${DAY}-${bk_n}/accepted-before" ]; do bk_n=$((bk_n + 1)); done
+  BK_ID="${DAY}-${bk_n}"
+fi
+BK="$OUT/$BK_ID"; WORK="$BK"
 if [ "$MODE" = --check ]; then WORK=$(mktemp -d); CHECK_WORK=$WORK; fi
 for f in $ORDERED; do
   # Новый относительно базы файл уже мог быть доставлен вручную. Сохранить .prev.
@@ -301,7 +340,8 @@ log "к доставке ($FILES_N): $(for f in $ORDERED; do printf '%s %s; ' "$
   || stop "ОТМЕНА: общие модули изменились после проверки"
 BUSY=$(busy_reason)
 [ -z "$BUSY" ] || stop "ОТМЕНА: перед записью $BUSY"
-if [ "$MODE" = --check ]; then log "проверки пройдены (--check, ничего не записано)"; journal "check: проверки пройдены"; exit 0; fi
+if [ "$MODE" = --check ]; then log "проверки пройдены (--check, ничего не записано)"; exit 0; fi
+[ "$MODE" = night ] && touch "$LATCH"
 
 # --- запись
 # Снимок полного смешанного набора для проверки отката, база остаётся прежней.
@@ -310,16 +350,16 @@ if [ "$MODE" = --check ]; then log "проверки пройдены (--check, 
 (cd "$TREE" && while read -r f; do sha256sum "$f" || exit 1; done < "$BK/own-before") > "$BK/own-before.sha256" \
   || stop "не записан снимок ClubElo до доставки"
 # Состояние для отката пишется ДО первой записи в бой; не записалось — в бой не идём.
-{ echo "$SHA $DAY" > "$INFLIGHT" && echo "$ACC" > "$BK/accepted-before" && : > "$BK/files"; } \
+{ echo "$SHA $BK_ID" > "$INFLIGHT" && echo "$ACC" > "$BK/accepted-before" && : > "$BK/files"; } \
   || { rm -f "$INFLIGHT"; stop "не записано состояние доставки (inflight/accepted-before/files) — бой не тронут"; }
 WRITE_OK=1
 for f in $ORDERED; do
   mkdir -p "$BK/$(dirname "$f")" || { WRITE_OK=0; REASON="каталог копии $f"; break; }
   if [ "${ST[$f]}" = A ]; then
-    { : > "$BK/$f.absent-$DAY" && echo "A $f" >> "$BK/files" && mkdir -p "$TREE/$(dirname "$f")"; } \
+    { : > "$BK/$f.absent-$BK_ID" && echo "A $f" >> "$BK/files" && mkdir -p "$TREE/$(dirname "$f")"; } \
       || { WRITE_OK=0; REASON="подготовка нового $f"; break; }
   else
-    { cp -p "$TREE/$f" "$BK/$f.prev-$DAY" && cmp -s "$TREE/$f" "$BK/$f.prev-$DAY" && echo "${ST[$f]} $f" >> "$BK/files"; } \
+    { cp -p "$TREE/$f" "$BK/$f.prev-$BK_ID" && cmp -s "$TREE/$f" "$BK/$f.prev-$BK_ID" && echo "${ST[$f]} $f" >> "$BK/files"; } \
       || { WRITE_OK=0; REASON="копия .prev $f"; break; }
   fi
   if [ "${ST[$f]}" = D ]; then
@@ -348,7 +388,7 @@ fi
 log "приёмка/запись провалена: $REASON — откат"
 WHY="$REASON"
 ROK=0
-if restore "$BK" "$DAY"; then
+if restore "$BK" "$BK_ID"; then
   CUT=$(q "select now()")
   if [ -z "$CUT" ]; then REASON="метабаза не отвечает"; elif accept "$CUT" "$ACC" "$BK"; then ROK=1; fi
 else REASON="возврат файлов не удался"; fi

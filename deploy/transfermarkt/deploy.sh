@@ -60,12 +60,21 @@ set_pause() {  # set_pause <dag_id> <t|f>
 }
 
 STEP="start"
+PREV_ENV_RELEASE="${TRANSFERMARKT_RELEASE_ROOT:-}"
 # Паузы до выката: при коде 4 (бой не тронут) возвращаются как были.
 declare -A WAS_PAUSED=()
 on_exit() {
   local rc=$? d
   [ "$rc" -eq 0 ] && return 0
   set +e
+  if [ -n "${PREV_ENV_RELEASE:-}" ] && [ "$PREV_ENV_RELEASE" != "$RELEASE" ]; then
+    case "$STEP" in
+      repin-env|gateway-stop|ledger-rotate)
+        if transfermarkt_set_env_var "$ENV_FILE" TRANSFERMARKT_RELEASE_ROOT "$PREV_ENV_RELEASE"; then
+          log "env file $ENV_FILE reverted back to $PREV_ENV_RELEASE after early failure at '$STEP'"
+        fi ;;
+    esac
+  fi
   log "FAILED at step '$STEP' (rc=$rc); env file: $ENV_FILE — проверь, какое дерево там записано"
   if [ "$rc" -eq 4 ]; then
     for d in "${!WAS_PAUSED[@]}"; do
@@ -147,7 +156,9 @@ for d in $GUARD_DAGS; do
   esac
 done
 for d in "${!WAS_PAUSED[@]}"; do
-  timeout -k 5 60 docker exec "$SCHED" airflow dags pause "$d" >> "$LOG" 2>&1 8>&- || true
+  if ! timeout -k 5 60 docker exec "$SCHED" airflow dags pause "$d" >> "$LOG" 2>&1 8>&-; then
+    $PSQL "UPDATE dag SET is_paused=true WHERE dag_id='$d';" >/dev/null 2>&1 || true
+  fi
   [ "$(is_paused "$d")" = t ] || { log "$d не встал на паузу — nothing deployed"; exit 4; }
 done
 busy=$($PSQL "SELECT (SELECT count(*) FROM dag_run WHERE dag_id IN ($GUARD_DAGS_SQL) AND (state='running' OR (dag_id='$MANUAL' AND state='queued'))) + (SELECT count(*) FROM task_instance WHERE dag_id IN ($GUARD_DAGS_SQL) AND state IN ('queued','running','restarting'));" || true)
@@ -162,7 +173,7 @@ log "env file $ENV_FILE repinned to $RELEASE"
 
 STEP="gateway-stop"
 TRANSFERMARKT_RELEASE_ROOT="$RELEASE" TRANSFERMARKT_PROXY_POOL_JSON=unused \
-docker compose -p transfermarkt-gw -f "$GW_COMPOSE" --project-directory "$RELEASE" \
+timeout -k 30 600 docker compose -p transfermarkt-gw -f "$GW_COMPOSE" --project-directory "$RELEASE" \
   --env-file "$TRANSFERMARKT_PLATFORM_ENV_FILE" --env-file "$ENV_FILE" \
   stop "$GW" >> "$LOG" 2>&1 8>&- || { log "gateway stop failed"; exit 5; }
 
@@ -201,7 +212,7 @@ STEP="gateway-up"
 TRANSFERMARKT_RELEASE_ROOT="$RELEASE" \
 TRANSFERMARKT_PROXY_POOL_JSON="$(cat "$TRANSFERMARKT_PROXY_POOL_FILE")" \
 TRANSFERMARKT_BACKFILL_PROXY_POOL_JSON="$HISTORY_POOL_JSON" \
-docker compose -p transfermarkt-gw -f "$GW_COMPOSE" --project-directory "$RELEASE" \
+timeout -k 30 600 docker compose -p transfermarkt-gw -f "$GW_COMPOSE" --project-directory "$RELEASE" \
   --env-file "$TRANSFERMARKT_PLATFORM_ENV_FILE" --env-file "$ENV_FILE" \
   up -d --no-deps --force-recreate "$GW" >> "$LOG" 2>&1 8>&- || { log "gateway up failed"; exit 5; }
 log "gateway up: $GW"
@@ -218,7 +229,7 @@ log "$GW healthy; HostConfig.Memory=$mem"
 
 STEP="scheduler-up"
 TRANSFERMARKT_RELEASE_ROOT="$RELEASE" \
-docker compose -p transfermarkt-airflow -f "$SCHED_COMPOSE" --project-directory "$RELEASE" \
+timeout -k 30 600 docker compose -p transfermarkt-airflow -f "$SCHED_COMPOSE" --project-directory "$RELEASE" \
   --env-file "$TRANSFERMARKT_PLATFORM_ENV_FILE" --env-file "$ENV_FILE" \
   up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 8>&- || { log "scheduler up failed"; exit 6; }
 STARTED=$(docker inspect -f '{{.State.StartedAt}}' "$SCHED")

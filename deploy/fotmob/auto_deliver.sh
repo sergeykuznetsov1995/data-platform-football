@@ -189,7 +189,7 @@ set_off(){ mk_marker "$OFF" || log "ВЫКЛЮЧАТЕЛЬ $OFF НЕ ЗАПИС�
 # при отсутствии настроек, и при упавшем curl, поэтому подтверждением доставки
 # служить не может (ревью Sol, раунд 7). Успех — только «ok":true» от Telegram.
 tg(){
-  local text="$*" resp env_file="$TG_ENV"
+  local text="$*" resp env_file="$TG_ENV" tok_esc
   if [ ! -f "$env_file" ]; then
     log "АЛЕРТ НЕ ДОСТАВЛЕН (нет $env_file): $text"; return 1
   fi
@@ -198,8 +198,10 @@ tg(){
   if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
     log "АЛЕРТ НЕ ДОСТАВЛЕН (нет токена/чата): $text"; return 1
   fi
-  resp=$(curl -s --max-time 15 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-    -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
+  tok_esc=${TELEGRAM_BOT_TOKEN//\\/\\\\}; tok_esc=${tok_esc//\"/\\\"}; tok_esc=${tok_esc//$'\n'/}
+  resp=$(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$tok_esc" \
+    | curl -s --max-time 15 --config - \
+      -d chat_id="${TELEGRAM_CHAT_ID}" --data-urlencode text="[$(hostname)] ${text}" 2>/dev/null)
   case "$resp" in *'"ok":true'*) return 0 ;; esac
   log "АЛЕРТ НЕ ДОСТАВЛЕН (ответ: $(printf '%s' "$resp" | head -c 200)): $text"
   return 1
@@ -1370,8 +1372,15 @@ if [ "$delivered" = 0 ]; then
   # чтобы ручной запуск «по памяти» не прошёл мимо маркера, отката и алертов.
   NONCE_FILE=$STATE/fotmob-deliver-nonce
   nonce=$(openssl rand -hex 16 2>/dev/null)
-  if [ -z "$nonce" ] || ! mk_marker "$NONCE_FILE" \
-     || ! { printf '%s\n' "$nonce" > "$NONCE_FILE"; } 2>/dev/null; then
+  nonce_tmp=""
+  if [ -n "$nonce" ] && ! odd_path "$NONCE_FILE"; then
+    nonce_tmp=$(mktemp "$STATE/.fotmob-nonce.XXXXXX" 2>/dev/null || true)
+  fi
+  if [ -z "$nonce" ] || [ -z "$nonce_tmp" ] \
+     || ! printf '%s\n' "$nonce" > "$nonce_tmp" \
+     || ! mv -T -- "$nonce_tmp" "$NONCE_FILE" 2>/dev/null \
+     || ! is_plain "$NONCE_FILE"; then
+    [ -z "$nonce_tmp" ] || rm -f -- "$nonce_tmp"
     log "НЕ МОГУ ВЫПИСАТЬ ПРОПУСК ДОСТАВКИ ($NONCE_FILE) — доставку не начинаю"
     tg_durable "🆘 FotMob: не могу выписать одноразовый пропуск доставки ($NONCE_FILE) — доставки не будет. НУЖНЫ РУКИ. Автомат глушу: снять $OFF после разбора. Лог: $LOG"
     set_off

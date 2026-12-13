@@ -548,7 +548,12 @@ def _tg_env(values: dict[str, str]) -> None:
 
 
 def _curl_stub(stubs: Path, sent: Path, reply: str) -> None:
-    _stub(stubs, "curl", f'printf "%s\\n" "$*" >> "{sent}"; printf "%s" \'{reply}\'\n')
+    _stub(
+        stubs,
+        "curl",
+        f'stdin_cfg=""; case " $* " in *" --config - "*|*" -K - "*) stdin_cfg=$(cat | tr "\\n" " ") ;; esac; '
+        f'printf "ARGV=%s STDIN=%s\\n" "$*" "$stdin_cfg" >> "{sent}"; printf "%s" \'{reply}\'\n',
+    )
 
 
 @pytest.mark.unit
@@ -615,6 +620,7 @@ def test_window_alert_inside_an_open_window_sends_via_the_env_token_and_latches_
     assert proc.returncode == 0, proc.stderr
     assert calls.read_text(encoding="utf-8").startswith("exec stub-metadb psql")
     request = sent.read_text(encoding="utf-8")
+    assert "bott0k" not in request.split("STDIN=")[0]
     assert "api.telegram.org/bott0k/sendMessage" in request and "chat_id=42" in request
     assert "окно доставки ОТКРЫТО" in request and values["FOTMOB_LOG"] in request
     assert (Path(values["FOTMOB_STATE_DIR"]) / "fotmob-window-alert-2026-01-01").exists()

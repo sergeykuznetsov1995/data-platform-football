@@ -158,7 +158,11 @@ esac
         _script(self.stubs / "date", f'''args=(); for a in "$@"; do [ "$a" = -u ] || args+=("$a"); done
 exec /bin/date -u -d "$(cat {ss}/now)" "${{args[@]}}"
 ''')
-        _script(self.stubs / "curl", f'printf "%s\\n" "$*" >> {ss}/tg.log; echo \'{{"ok":true}}\'\n')
+        _script(
+            self.stubs / "curl",
+            f'stdin_cfg=""; case " $* " in *" --config - "*|*" -K - "*) stdin_cfg=$(cat | tr "\\n" " ") ;; esac; '
+            f'printf "ARGV=%s STDIN=%s\\n" "$*" "$stdin_cfg" >> {ss}/tg.log; echo \'{{"ok":true}}\'\n',
+        )
         _script(self.stubs / "pgrep", "exit 1\n")
         _script(self.stubs / "sleep", "exit 0\n")
 

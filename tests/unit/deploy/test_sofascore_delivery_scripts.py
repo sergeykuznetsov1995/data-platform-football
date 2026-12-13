@@ -378,6 +378,7 @@ case "$1" in
       case "$sql" in
         *next_dagrun_create_after*) cat "$S/next_run" 2>/dev/null || echo 0 ;;
         *slot_pool*) pool=${{sql#*pool=\\'}}; pool=${{pool%%\\'*}}; cat "$S/pool_$pool" 2>/dev/null || echo "" ;;
+        *"UPDATE dag SET is_paused=true"*) dag=${{sql#*dag_id=\\'}}; dag=${{dag%%\\'*}}; echo t > "$S/paused_$dag" ;;
         *is_paused*) dag=${{sql#*dag_id=\\'}}; dag=${{dag%%\\'*}}; cat "$S/paused_$dag" ;;
         *"FROM import_error"*) cat "$S/import_error" ;;
         *dag_run*) cat "$S/busy" ;;

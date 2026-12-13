@@ -85,11 +85,11 @@ barrier_release() {
 barrier_idle() {
   local active host_rc container_rc
   active=$(barrier_sql "SELECT (SELECT count(*) FROM dag_run WHERE dag_id IN ($BARRIER_DAGS,'dag_ingest_fotmob') AND state IN ('running','queued')) + (SELECT count(*) FROM task_instance WHERE dag_id IN ($BARRIER_DAGS,'dag_ingest_fotmob') AND state IN ('running','queued','scheduled','restarting','deferred','up_for_retry','up_for_reschedule'));") || return 2
-  pgrep -f "dags/scripts/run_fotmob_scrape[r].py|$FOTMOB_CAMPAIGN_DIR/[d]river.sh|run-id fotmob-his[t]-" >/dev/null 2>&1
+  pgrep -f "dags/scripts/run_fotmob_scrape[r].py|$FOTMOB_CAMPAIGN_DIR/[d]river.sh|run-id fotmob-his[t]-|scrapers\\.fotmob\\.maintenanc[e]" >/dev/null 2>&1
   host_rc=$?
   [ "$host_rc" -le 1 ] || return 2
   timeout -k 5 "${METADB_TIMEOUT:-30}" docker exec "$FOTMOB_SCHEDULER_CONTAINER" \
-    pgrep -f 'run_fotmob_scrape[r].py|run-id fotmob-his[t]-' >/dev/null 2>&1
+    pgrep -f 'run_fotmob_scrape[r].py|run-id fotmob-his[t]-|scrapers\.fotmob\.maintenanc[e]' >/dev/null 2>&1
   container_rc=$?
   [ "$container_rc" -le 1 ] || return 2
   [ "$active" = 0 ] && [ "$host_rc" = 1 ] && [ "$container_rc" = 1 ] || return 1

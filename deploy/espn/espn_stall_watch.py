@@ -456,10 +456,10 @@ def main(argv=None):
         ap.error("--dry-run пишет state: укажите отдельный --state, боевой не трогаем")
 
     args.state.parent.mkdir(parents=True, exist_ok=True)
-    with open(args.state.with_name(args.state.name + ".lock"), "w", encoding="utf-8") as lock:
+    with open(args.state.with_name(args.state.name + ".lock"), "a", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             print("espn_stall_watch: предыдущий запуск ещё идёт — выхожу")
             return 0
 

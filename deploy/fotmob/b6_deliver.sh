@@ -151,9 +151,9 @@ cd "$TREE"
 case "$(git rev-parse HEAD)" in "$ROLLBACK_SHA"*) : ;; *) die "HEAD не $ROLLBACK_SHA — дерево кто-то трогал, разобраться прежде";; esac
 git cat-file -e "${TARGET}^{commit}" 2>/dev/null || git fetch origin
 git cat-file -e "${TARGET}^{commit}" || die "объекта $TARGET нет даже после fetch"
-if git rev-parse -q --verify origin/master >/dev/null 2>&1; then
+if om_full=$(git rev-parse -q --verify origin/master 2>/dev/null); then
   om=$(git rev-parse --short origin/master)
-  [ "$om" = "$TARGET" ] || echo "ВНИМАНИЕ: origin/master ушёл вперёд ($om) — ставим пиненный $TARGET, свежие коммиты отдельным решением"
+  case "$om_full" in "$TARGET"*) : ;; *) echo "ВНИМАНИЕ: origin/master ушёл вперёд ($om) — ставим пиненный $TARGET, свежие коммиты отдельным решением" ;; esac
 fi
 echo "дерево чистое на $ROLLBACK_SHA, цель $TARGET доступна"
 
