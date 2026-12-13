@@ -275,7 +275,7 @@ SELECT
     m.referee_id,
     json_extract_scalar(m.info_box_j, '$.Referee.text') AS referee_name,
     json_extract_scalar(m.info_box_j, '$.Referee.countryCode') AS referee_country_code,
-    TRY_CAST(json_extract_scalar(m.match_facts_json, '$.playerOfTheMatch.id') AS BIGINT)
+    NULLIF(TRY_CAST(json_extract_scalar(m.match_facts_json, '$.playerOfTheMatch.id') AS BIGINT), 0)
         AS player_of_the_match_id,
     json_extract_scalar(m.lineup_json, '$.lineupType') AS lineup_type,
     json_extract_scalar(m.lineup_json, '$.source') AS lineup_source,

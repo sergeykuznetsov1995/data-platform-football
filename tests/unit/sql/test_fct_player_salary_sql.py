@@ -40,11 +40,20 @@ def _translate(sql_text: str) -> str:
     statements = sqlglot.transpile(sql_text, read="trino", write="duckdb")
     if not statements:
         raise RuntimeError("sqlglot transpile produced no output")
-    return statements[0].replace("iceberg.silver.", "silver.")
+    return (
+        statements[0]
+        .replace("iceberg.silver.", "silver.")
+        .replace("iceberg.gold.", "gold.")
+    )
 
 
 def _bootstrap(con) -> None:
     con.execute("CREATE SCHEMA IF NOT EXISTS silver")
+    con.execute("CREATE SCHEMA IF NOT EXISTS gold")
+    con.execute("CREATE TABLE gold.dim_competition (league VARCHAR)")
+    con.execute("INSERT INTO gold.dim_competition VALUES (?)", (LEAGUE,))
+    con.execute("CREATE TABLE gold.dim_season (season VARCHAR)")
+    con.execute("INSERT INTO gold.dim_season VALUES (?)", (SEASON,))
     con.execute("""
         CREATE TABLE silver.capology_player_salaries (
             player_slug          VARCHAR,

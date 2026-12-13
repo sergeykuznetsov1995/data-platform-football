@@ -32,6 +32,27 @@ xref_fbref AS (
     FROM iceberg.silver.xref_player
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
+      AND league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              league = 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND SUBSTR(season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              league <> 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 -- #463/#515: silver keeper-профиль per-(player, squad) — счётчики СУММИРУЮТСЯ

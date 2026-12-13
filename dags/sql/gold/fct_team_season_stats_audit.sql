@@ -54,28 +54,51 @@ xref_fbref AS (
     FROM iceberg.silver.xref_team
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
+      AND league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              league = 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND SUBSTR(season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              league <> 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 xref_ws AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                         AS ws_team_name,
         league,
-        season                                            AS season_slug
+        season                                            AS season_slug,
+        MIN(canonical_id)                                 AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 xref_ss AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                         AS ss_team_name,
         league,
-        season                                            AS season_slug
+        season                                            AS season_slug,
+        MIN(canonical_id)                                 AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 -- WhoScored numeric↔name mapping (see main fct file header for KNOWN GAP).
@@ -91,6 +114,20 @@ ws_name_to_id AS (
                     league, season
     FROM iceberg.bronze.whoscored_schedule_current
     WHERE away_team_id IS NOT NULL
+),
+
+ws_canonical_id AS (
+    SELECT
+        xw.canonical_id,
+        wn.league,
+        wn.season                                         AS season_slug,
+        MAX(wn.ws_team_id)                                AS ws_team_id
+    FROM ws_name_to_id wn
+    INNER JOIN xref_ws xw
+        ON  xw.ws_team_name = wn.ws_team_name
+        AND xw.league       = wn.league
+        AND xw.season_slug  = wn.season
+    GROUP BY xw.canonical_id, wn.league, wn.season
 ),
 
 -- ===== Inlined per-source season aggregates (#478, усечены до diff-колонок) =====
@@ -126,27 +163,31 @@ ws_season_rollup AS (
 
 ss_team_season AS (
     SELECT
-        team_id,
-        league,
-        season,
-        CAST(COUNT(*)              AS INTEGER) AS appearances,
-        CAST(SUM(goals_for)        AS INTEGER) AS goals,
-        CAST(SUM(goals_against)    AS INTEGER) AS goals_conceded,
-        CAST(SUM(assists)          AS INTEGER) AS assists,
-        CAST(SUM(yellow_cards)     AS INTEGER) AS yellow_cards,
-        CAST(SUM(red_cards)        AS INTEGER) AS red_cards,
-        CAST(SUM(total_shots)      AS INTEGER) AS total_shots,
-        CAST(SUM(shots_on_target)  AS INTEGER) AS shots_on_target,
-        CAST(SUM(interceptions)    AS INTEGER) AS interceptions,
-        CAST(SUM(tackles_won)      AS INTEGER) AS tackles_won,
-        CAST(SUM(fouls)            AS INTEGER) AS fouls_committed,
-        CAST(SUM(offsides)         AS INTEGER) AS offsides,
-        CAST(SUM(total_crosses)    AS INTEGER) AS total_crosses,
-        ROUND(SUM(expected_goals),         2)  AS expected_goals,
-        ROUND(SUM(expected_goals_against), 2)  AS expected_goals_against
-    FROM iceberg.silver.sofascore_team_match
-    WHERE team_id IS NOT NULL
-    GROUP BY team_id, league, season
+        xs.canonical_id                            AS canonical_id,
+        stm.league                                 AS league,
+        stm.season                                 AS season,
+        CAST(COUNT(*)                  AS INTEGER) AS appearances,
+        CAST(SUM(stm.goals_for)        AS INTEGER) AS goals,
+        CAST(SUM(stm.goals_against)    AS INTEGER) AS goals_conceded,
+        CAST(SUM(stm.assists)          AS INTEGER) AS assists,
+        CAST(SUM(stm.yellow_cards)     AS INTEGER) AS yellow_cards,
+        CAST(SUM(stm.red_cards)        AS INTEGER) AS red_cards,
+        CAST(SUM(stm.total_shots)      AS INTEGER) AS total_shots,
+        CAST(SUM(stm.shots_on_target)  AS INTEGER) AS shots_on_target,
+        CAST(SUM(stm.interceptions)    AS INTEGER) AS interceptions,
+        CAST(SUM(stm.tackles_won)      AS INTEGER) AS tackles_won,
+        CAST(SUM(stm.fouls)            AS INTEGER) AS fouls_committed,
+        CAST(SUM(stm.offsides)         AS INTEGER) AS offsides,
+        CAST(SUM(stm.total_crosses)    AS INTEGER) AS total_crosses,
+        ROUND(SUM(stm.expected_goals),         2)  AS expected_goals,
+        ROUND(SUM(stm.expected_goals_against), 2)  AS expected_goals_against
+    FROM iceberg.silver.sofascore_team_match stm
+    INNER JOIN xref_ss xs
+        ON  xs.ss_team_name = stm.team_id
+        AND xs.league       = stm.league
+        AND xs.season_slug  = stm.season
+    WHERE stm.team_id IS NOT NULL
+    GROUP BY xs.canonical_id, stm.league, stm.season
 )
 
 SELECT
@@ -209,23 +250,15 @@ INNER JOIN us_team_season us
     ON  us.team_id_canonical = xf.canonical_id
     AND us.league            = xf.league
     AND us.season            = xf.season_slug
-LEFT JOIN xref_ws xw
-    ON  xw.canonical_id = xf.canonical_id
-    AND xw.league       = xf.league
-    AND xw.season_slug  = xf.season_slug
-LEFT JOIN ws_name_to_id wn
-    ON  wn.ws_team_name = xw.ws_team_name
-    AND wn.league       = xw.league
-    AND wn.season       = xw.season_slug
+LEFT JOIN ws_canonical_id wci
+    ON  wci.canonical_id = xf.canonical_id
+    AND wci.league       = xf.league
+    AND wci.season_slug  = xf.season_slug
 LEFT JOIN ws_season_rollup ws
-    ON  ws.team_id = wn.ws_team_id
-    AND ws.league  = wn.league
-    AND ws.season  = wn.season
-LEFT JOIN xref_ss xs
-    ON  xs.canonical_id = xf.canonical_id
-    AND xs.league       = xf.league
-    AND xs.season_slug  = xf.season_slug
+    ON  ws.team_id = wci.ws_team_id
+    AND ws.league  = wci.league
+    AND ws.season  = wci.season_slug
 LEFT JOIN ss_team_season ss
-    ON  ss.team_id = xs.ss_team_name
-    AND ss.league  = xs.league
-    AND ss.season  = xs.season_slug
+    ON  ss.canonical_id = xf.canonical_id
+    AND ss.league       = xf.league
+    AND ss.season       = xf.season_slug

@@ -292,18 +292,18 @@ SELECT
     -- ========= Source-backed stable PK with legacy fallback =========
     CASE
         WHEN source_event_id IS NOT NULL THEN
-            'ws:' || CAST(game_id AS varchar)
-                  || ':' || CAST(source_event_id AS varchar)
-        ELSE CAST(game_id AS varchar)
+            'ws:' || CAST(CAST(game_id AS BIGINT) AS varchar)
+                  || ':' || CAST(CAST(source_event_id AS BIGINT) AS varchar)
+        ELSE CAST(CAST(game_id AS BIGINT) AS varchar)
                   || '_' || LPAD(CAST(event_seq AS varchar), 5, '0')
     END                                                      AS event_id,
-    CAST(game_id AS varchar)                                 AS match_id,
+    CAST(CAST(game_id AS BIGINT) AS varchar)                 AS match_id,
 
     -- Keep the source relationship explicit instead of forcing consumers to
     -- parse the canonical event_id string.
-    CAST(source_event_id AS varchar)                          AS source_event_id_raw,
-    CAST(team_event_id AS varchar)                            AS team_event_id_raw,
-    CAST(related_team_event_id AS varchar)                    AS related_team_event_id_raw,
+    CAST(CAST(source_event_id AS BIGINT) AS varchar)         AS source_event_id_raw,
+    CAST(CAST(team_event_id AS BIGINT) AS varchar)           AS team_event_id_raw,
+    CAST(CAST(related_team_event_id AS BIGINT) AS varchar)   AS related_team_event_id_raw,
 
     -- ========= Raw entity references (resolved in Gold via xref) =========
     -- bronze stores team_id / player_id as DOUBLE; direct CAST to varchar

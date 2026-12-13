@@ -174,7 +174,7 @@ def test_emitter_preserves_priority_order_and_wrap():
     )
     # A computed per-source fallback expression must survive verbatim.
     assert pm["m_penalty_attempts"] == (
-        "CAST(COALESCE(fb.penalty_attempts, ss.penalties_missed + ss.penalty_goals) "
+        "CAST(COALESCE(fb.penalty_attempts, COALESCE(ss.penalties_missed, 0) + ss.penalty_goals) "
         "AS BIGINT) AS penalty_attempts,"
     )
 

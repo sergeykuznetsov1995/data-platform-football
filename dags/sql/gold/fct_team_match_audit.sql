@@ -95,80 +95,75 @@ fb_team AS (
 
 -- ===== xref bridges =====
 xref_team_fbref AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                            AS fbref_team_name,
         league,
-        season                                               AS fbref_season_year_str
+        season                                               AS fbref_season_year_str,
+        MIN(canonical_id)                                    AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
-),
-
-xref_team_us AS (
-    SELECT DISTINCT
-        canonical_id,
-        source_id                                            AS us_team_name,
-        league,
-        season                                               AS season_slug
-    FROM iceberg.silver.xref_team
-    WHERE source = 'understat'
-      AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 xref_match_us AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id                                         AS match_id_canonical,
-        source_id                                            AS us_match_id,
+        MAX(source_id)                                       AS us_match_id,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_match
     WHERE source = 'understat'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_team_ws AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                            AS ws_team_name,
         league,
-        season                                               AS season_slug
+        season                                               AS season_slug,
+        MIN(canonical_id)                                    AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 xref_match_ws AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id                                         AS match_id_canonical,
-        source_id                                            AS ws_match_id,
+        MAX(source_id)                                       AS ws_match_id,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_match
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_team_ss AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                            AS ss_team_name,
         league,
-        season                                               AS season_slug
+        season                                               AS season_slug,
+        MIN(canonical_id)                                    AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 xref_match_ss AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id                                         AS match_id_canonical,
-        source_id                                            AS ss_match_id,
+        MAX(source_id)                                       AS ss_match_id,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_match
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 -- WS team_id NUMERIC ↔ NAME bridge (same fail-soft pattern as fct_team_match)
@@ -190,6 +185,35 @@ ws_team_name_bridge AS (
         season
     FROM iceberg.bronze.whoscored_schedule_current
     WHERE away_team_id IS NOT NULL
+),
+
+ws_canonical_bridge AS (
+    SELECT
+        xtw.canonical_id,
+        wsb.league,
+        wsb.season                  AS season_slug,
+        MAX(wsb.ws_team_id_numeric) AS ws_team_id_numeric
+    FROM ws_team_name_bridge wsb
+    INNER JOIN xref_team_ws xtw
+        ON  xtw.ws_team_name = wsb.ws_team_name
+        AND xtw.league       = wsb.league
+        AND xtw.season_slug  = wsb.season
+    GROUP BY xtw.canonical_id, wsb.league, wsb.season
+),
+
+ss_match_team_bridge AS (
+    SELECT
+        stm.match_id,
+        xts.canonical_id,
+        stm.league,
+        stm.season            AS season_slug,
+        MAX(stm.team_id)      AS ss_team_name
+    FROM iceberg.silver.sofascore_team_match stm
+    INNER JOIN xref_team_ss xts
+        ON  xts.ss_team_name = stm.team_id
+        AND xts.league       = stm.league
+        AND xts.season_slug  = stm.season
+    GROUP BY stm.match_id, xts.canonical_id, stm.league, stm.season
 )
 
 SELECT
@@ -245,11 +269,7 @@ INNER JOIN xref_team_fbref xtf
     AND xtf.league                 = fb.league
     AND xtf.fbref_season_year_str  = CAST(fb.season_year AS varchar)
 
--- ===== Understat INNER spine =====
-INNER JOIN xref_team_us xtu
-    ON  xtu.canonical_id = xtf.canonical_id
-    AND xtu.league       = fb.league
-    AND xtu.season_slug  = fb.season_slug
+-- ===== Understat INNER spine (understat_team_match carries team_id_canonical) =====
 INNER JOIN xref_match_us xmu
     ON  xmu.match_id_canonical = fb.match_id
     AND xmu.league             = fb.league
@@ -260,37 +280,34 @@ INNER JOIN iceberg.silver.understat_team_match us
     AND us.league            = fb.league
     AND us.season            = fb.season_slug
 
--- ===== SofaScore LEFT =====
-LEFT JOIN xref_team_ss xts
-    ON  xts.canonical_id = xtf.canonical_id
-    AND xts.league       = fb.league
-    AND xts.season_slug  = fb.season_slug
+-- ===== SofaScore LEFT (forward-resolved via ss_match_team_bridge) =====
 LEFT JOIN xref_match_ss xms
     ON  xms.match_id_canonical = fb.match_id
     AND xms.league             = fb.league
     AND xms.season_slug        = fb.season_slug
+LEFT JOIN ss_match_team_bridge smtb
+    ON  smtb.match_id     = xms.ss_match_id
+    AND smtb.canonical_id = xtf.canonical_id
+    AND smtb.league       = fb.league
+    AND smtb.season_slug  = fb.season_slug
 LEFT JOIN iceberg.silver.sofascore_team_match ss
     ON  ss.match_id = xms.ss_match_id
-    AND ss.team_id  = xts.ss_team_name
+    AND ss.team_id  = smtb.ss_team_name
     AND ss.league   = fb.league
     AND ss.season   = fb.season_slug
 
--- ===== WhoScored LEFT (fail-soft) =====
-LEFT JOIN xref_team_ws xtw
-    ON  xtw.canonical_id = xtf.canonical_id
-    AND xtw.league       = fb.league
-    AND xtw.season_slug  = fb.season_slug
-LEFT JOIN ws_team_name_bridge wsb
-    ON  wsb.ws_team_name = xtw.ws_team_name
-    AND wsb.league       = fb.league
-    AND wsb.season       = fb.season_slug
+-- ===== WhoScored LEFT (forward-resolved via ws_canonical_bridge) =====
+LEFT JOIN ws_canonical_bridge wcb
+    ON  wcb.canonical_id = xtf.canonical_id
+    AND wcb.league       = fb.league
+    AND wcb.season_slug  = fb.season_slug
 LEFT JOIN xref_match_ws xmw
     ON  xmw.match_id_canonical = fb.match_id
     AND xmw.league             = fb.league
     AND xmw.season_slug        = fb.season_slug
 LEFT JOIN iceberg.silver.whoscored_team_match ws
     ON  ws.match_id = xmw.ws_match_id
-    AND ws.team_id  = wsb.ws_team_id_numeric
+    AND ws.team_id  = wcb.ws_team_id_numeric
     AND ws.league   = fb.league
     AND ws.season   = fb.season_slug
 

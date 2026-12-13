@@ -40,6 +40,8 @@ _ICEBERG_TO_LOCAL = {
     "iceberg.silver.xref_team":                         "silver_xref_team",
     "iceberg.silver.fbref_keeper_profile":              "silver_fbref_keeper_profile",
     "iceberg.silver.whoscored_player_season_aggregate": "silver_whoscored_player_season_aggregate",
+    "iceberg.gold.dim_competition":                     "gold_dim_competition",
+    "iceberg.gold.dim_season":                          "gold_dim_season",
 }
 
 
@@ -81,6 +83,8 @@ _TABLES = {
                            "season", "confidence"],
     "silver_fbref_keeper_profile":              _FB_COLS,
     "silver_whoscored_player_season_aggregate": _WS_COLS,
+    "gold_dim_competition":                     ["league"],
+    "gold_dim_season":                          ["season"],
 }
 
 LEAGUE = "ENG-Premier League"
@@ -94,6 +98,8 @@ def duck_conn():
     con = duckdb.connect()
     for table, cols in _TABLES.items():
         con.execute(_ddl(table, cols))
+    con.execute("INSERT INTO gold_dim_competition VALUES (?)", [LEAGUE])
+    con.execute("INSERT INTO gold_dim_season VALUES (?)", [SEASON])
     con.execute(
         "INSERT INTO silver_xref_player VALUES "
         "('fb_abc12345', 'fbref', 'abc12345', ?, ?, 'exact')",

@@ -219,7 +219,7 @@ fct_player_match:
     wrap: "CAST({coalesce} AS BIGINT)"
     sources:
       - {src: fbref,     expr: "fb.penalty_attempts"}
-      - {src: sofascore, expr: "ss.penalties_missed + ss.penalty_goals"}
+      - {src: sofascore, expr: "COALESCE(ss.penalties_missed, 0) + ss.penalty_goals"}
   penalties_won:
     wrap: "CAST({coalesce} AS BIGINT)"
     sources:

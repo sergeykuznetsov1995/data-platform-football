@@ -39,7 +39,7 @@ WITH lineups AS (
         season,
         _ingested_at,
         ROW_NUMBER() OVER (
-            PARTITION BY game_id, player_id
+            PARTITION BY game_id, player_id, league, season
             ORDER BY _ingested_at DESC
         ) AS rn
     FROM iceberg.bronze.whoscored_lineups_current

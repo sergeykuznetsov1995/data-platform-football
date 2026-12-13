@@ -43,3 +43,24 @@ SELECT
     s.league,
     s.season
 FROM iceberg.silver.capology_player_salaries s
+WHERE s.league IN (SELECT league FROM iceberg.gold.dim_competition)
+  AND s.season IN (SELECT season FROM iceberg.gold.dim_season)
+  AND s.league IN (
+      'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+      'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+  )
+  AND (
+      (
+          s.league = 'INT-World Cup'
+          AND LENGTH(s.season) = 4
+          AND SUBSTR(s.season, 1, 2) IN ('19', '20')
+          AND TRY_CAST(SUBSTR(s.season, 3, 2) AS INTEGER)
+              <> MOD(TRY_CAST(SUBSTR(s.season, 1, 2) AS INTEGER) + 1, 100)
+      )
+      OR (
+          s.league <> 'INT-World Cup'
+          AND LENGTH(s.season) = 4
+          AND TRY_CAST(SUBSTR(s.season, 3, 2) AS INTEGER)
+              = MOD(TRY_CAST(SUBSTR(s.season, 1, 2) AS INTEGER) + 1, 100)
+      )
+  )

@@ -79,28 +79,51 @@ xref_fbref AS (
     FROM iceberg.silver.xref_team
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
+      AND league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              league = 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND SUBSTR(season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              league <> 'INT-World Cup'
+              AND LENGTH(season) = 4
+              AND TRY_CAST(SUBSTR(season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 xref_ws AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                         AS ws_team_name,
         league,
-        season                                            AS season_slug
+        season                                            AS season_slug,
+        MIN(canonical_id)                                 AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 xref_ss AS (
-    SELECT DISTINCT
-        canonical_id,
+    SELECT
         source_id                                         AS ss_team_name,
         league,
-        season                                            AS season_slug
+        season                                            AS season_slug,
+        MIN(canonical_id)                                 AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
 ),
 
 -- WhoScored numeric team_id ↔ team name mapping derived from bronze schedule.
@@ -124,24 +147,34 @@ ws_name_to_id AS (
     WHERE away_team_id IS NOT NULL
 ),
 
+ws_canonical_id AS (
+    SELECT
+        xw.canonical_id,
+        wn.league,
+        wn.season                                         AS season_slug,
+        MAX(wn.ws_team_id)                                AS ws_team_id
+    FROM ws_name_to_id wn
+    INNER JOIN xref_ws xw
+        ON  xw.ws_team_name = wn.ws_team_name
+        AND xw.league       = wn.league
+        AND xw.season_slug  = wn.season
+    GROUP BY xw.canonical_id, wn.league, wn.season
+),
+
 -- ===== Team-finance sources (issue #192) =====
 -- Capology has no schedule universe and therefore still bridges through
 -- xref_team. Transfermarkt is already canonicalised by its state-selected
 -- team-season reader below.
-
--- Same #814 fan-out guard as xref_tm above: 2 capology-алиаса на один canonical
--- в сезоне задвоили бы всю строку fct_team_season_stats через LEFT JOIN
--- cap_finance ниже. Сворачиваем к одному алиасу тем же MAX+GROUP BY.
 xref_cap AS (
     SELECT
-        canonical_id,
-        MAX(source_id)                                    AS cap_club_name,
+        source_id                                         AS cap_club_name,
         league,
-        season                                            AS season_slug
+        season                                            AS season_slug,
+        MIN(canonical_id)                                 AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'capology'
       AND confidence <> 'orphan'
-    GROUP BY canonical_id, league, season
+    GROUP BY source_id, league, season
 ),
 
 -- State-selected Transfermarkt value. Legacy reproduces the historical
@@ -155,19 +188,23 @@ tm_finance AS (
     FROM iceberg.gold.transfermarkt_team_season_market_value
 ),
 
--- Wage bill: SUM годового gross-фонда (GBP + EUR для кросс-валютной сопоставимости
--- со squad_market_value_eur, issue #195). Silver уже отфильтрован (active OR loan)
--- + currency='GBP'; annual_gross_{gbp,eur} = weekly_gross_{gbp,eur} * 52.
+-- Wage bill: forward-resolved through xref_cap BEFORE aggregating to canonical_id
+-- so multiple Capology club spellings in one season sum into one row without
+-- dropping wages or fanning out.
 cap_finance AS (
     SELECT
-        club_name                                         AS cap_club_name,
-        league,
-        season                                            AS season_slug,
-        CAST(SUM(annual_gross_gbp) AS BIGINT)             AS total_wage_bill_gbp,
-        CAST(SUM(annual_gross_eur) AS BIGINT)             AS total_wage_bill_eur
-    FROM iceberg.silver.capology_player_salaries
-    WHERE annual_gross_gbp IS NOT NULL
-    GROUP BY club_name, league, season
+        xcap.canonical_id,
+        cps.league,
+        cps.season                                        AS season_slug,
+        CAST(SUM(cps.annual_gross_gbp) AS BIGINT)         AS total_wage_bill_gbp,
+        CAST(SUM(cps.annual_gross_eur) AS BIGINT)         AS total_wage_bill_eur
+    FROM iceberg.silver.capology_player_salaries cps
+    INNER JOIN xref_cap xcap
+        ON  xcap.cap_club_name = cps.club_name
+        AND xcap.league        = cps.league
+        AND xcap.season_slug   = cps.season
+    WHERE cps.annual_gross_gbp IS NOT NULL
+    GROUP BY xcap.canonical_id, cps.league, cps.season
 ),
 
 -- Declared club payroll (#643): прямой team-level фонд (gross/net/adjusted) из
@@ -344,68 +381,72 @@ ws_team_season AS (
 -- FBref / Understat / WhoScored.
 ss_match_rollup AS (
     SELECT
-        team_id,
-        league,
-        season,
+        xs.canonical_id           AS canonical_id,
+        stm.league                AS league,
+        stm.season                AS season,
 
         -- ===== Identity / appearances =====
         COUNT(*)                  AS appearances,
-        SUM(minutes)              AS minutes_played,
+        SUM(stm.minutes)          AS minutes_played,
 
         -- ===== HARD_FACT — outcome =====
-        SUM(goals_for)            AS goals,
-        SUM(goals_against)        AS goals_conceded,
-        SUM(assists)              AS assists,
+        SUM(stm.goals_for)        AS goals,
+        SUM(stm.goals_against)    AS goals_conceded,
+        SUM(stm.assists)          AS assists,
 
         -- ===== HARD_FACT — discipline =====
-        SUM(yellow_cards)         AS yellow_cards,
-        SUM(red_cards)            AS red_cards,
-        SUM(fouls)                AS fouls_committed,
-        SUM(offsides)             AS offsides,
+        SUM(stm.yellow_cards)     AS yellow_cards,
+        SUM(stm.red_cards)        AS red_cards,
+        SUM(stm.fouls)            AS fouls_committed,
+        SUM(stm.offsides)         AS offsides,
 
         -- ===== HARD_FACT — shots =====
-        SUM(total_shots)          AS total_shots,
-        SUM(shots_on_target)      AS shots_on_target,
+        SUM(stm.total_shots)      AS total_shots,
+        SUM(stm.shots_on_target)  AS shots_on_target,
 
         -- ===== HARD_FACT — defending =====
-        SUM(interceptions)        AS interceptions,
-        SUM(tackles_won)          AS tackles_won,
-        SUM(total_tackles)        AS total_tackles,
+        SUM(stm.interceptions)    AS interceptions,
+        SUM(stm.tackles_won)      AS tackles_won,
+        SUM(stm.total_tackles)    AS total_tackles,
 
         -- ===== HARD_FACT — passing =====
-        SUM(total_passes)         AS total_passes,
-        SUM(accurate_passes)      AS accurate_passes,
+        SUM(stm.total_passes)     AS total_passes,
+        SUM(stm.accurate_passes)  AS accurate_passes,
 
         -- ===== Possession =====
-        AVG(possession_pct)       AS possession_pct_avg,
+        AVG(stm.possession_pct)   AS possession_pct_avg,
 
         -- ===== MODELED =====
-        SUM(expected_goals)         AS expected_goals,
-        SUM(expected_goals_against) AS expected_goals_against,
+        SUM(stm.expected_goals)         AS expected_goals,
+        SUM(stm.expected_goals_against) AS expected_goals_against,
 
         -- ===== UNIQUE_SOFASCORE — corners =====
-        SUM(corner_kicks)         AS corner_kicks,
+        SUM(stm.corner_kicks)     AS corner_kicks,
 
         -- ===== UNIQUE_SOFASCORE — duels (totals for pct derivation) =====
-        SUM(ground_duels_won)     AS ground_duels_won,
-        SUM(ground_duels_total)   AS ground_duels_total,
-        SUM(aerial_duels_won)     AS aerial_duels_won,
-        SUM(aerial_duels_total)   AS aerial_duels_total,
+        SUM(stm.ground_duels_won)   AS ground_duels_won,
+        SUM(stm.ground_duels_total) AS ground_duels_total,
+        SUM(stm.aerial_duels_won)   AS aerial_duels_won,
+        SUM(stm.aerial_duels_total) AS aerial_duels_total,
 
         -- ===== UNIQUE_SOFASCORE — long balls / crosses =====
-        SUM(accurate_long_balls)  AS accurate_long_balls,
-        SUM(total_long_balls)     AS total_long_balls,
-        SUM(accurate_crosses)     AS accurate_crosses,
-        SUM(total_crosses)        AS total_crosses
+        SUM(stm.accurate_long_balls) AS accurate_long_balls,
+        SUM(stm.total_long_balls)    AS total_long_balls,
+        SUM(stm.accurate_crosses)    AS accurate_crosses,
+        SUM(stm.total_crosses)       AS total_crosses
 
-    FROM iceberg.silver.sofascore_team_match
-    WHERE team_id IS NOT NULL
-    GROUP BY team_id, league, season
+    FROM iceberg.silver.sofascore_team_match stm
+    INNER JOIN xref_ss xs
+        ON  xs.ss_team_name = stm.team_id
+        AND xs.league       = stm.league
+        AND xs.season_slug  = stm.season
+    WHERE stm.team_id IS NOT NULL
+    GROUP BY xs.canonical_id, stm.league, stm.season
 ),
 
 ss_team_season AS (
     SELECT
-        team_id,
+        canonical_id,
         CAST(appearances    AS INTEGER) AS appearances,
         minutes_played,
         CAST(goals          AS INTEGER) AS goals,
@@ -625,42 +666,29 @@ LEFT JOIN us_team_season us
     ON  us.team_id_canonical = xf.canonical_id
     AND us.league            = xf.league
     AND us.season            = xf.season_slug
--- WhoScored: xref source_id = team NAME, Silver team_id = NUMERIC; bridge
--- через bronze.whoscored_schedule (mapping name→numeric).
-LEFT JOIN xref_ws xw
-    ON  xw.canonical_id = xf.canonical_id
-    AND xw.league       = xf.league
-    AND xw.season_slug  = xf.season_slug
-LEFT JOIN ws_name_to_id wn
-    ON  wn.ws_team_name = xw.ws_team_name
-    AND wn.league       = xw.league
-    AND wn.season       = xw.season_slug
+-- WhoScored: forward-resolved via ws_canonical_id (name->canonical->numeric).
+LEFT JOIN ws_canonical_id wci
+    ON  wci.canonical_id = xf.canonical_id
+    AND wci.league       = xf.league
+    AND wci.season_slug  = xf.season_slug
 LEFT JOIN ws_team_season ws
-    ON  ws.team_id = wn.ws_team_id
-    AND ws.league  = wn.league
-    AND ws.season  = wn.season
-LEFT JOIN xref_ss xs
-    ON  xs.canonical_id = xf.canonical_id
-    AND xs.league       = xf.league
-    AND xs.season_slug  = xf.season_slug
+    ON  ws.team_id = wci.ws_team_id
+    AND ws.league  = wci.league
+    AND ws.season  = wci.season_slug
 LEFT JOIN ss_team_season ss
-    ON  ss.team_id = xs.ss_team_name
-    AND ss.league  = xs.league
-    AND ss.season  = xs.season_slug
+    ON  ss.canonical_id = xf.canonical_id
+    AND ss.league       = xf.league
+    AND ss.season       = xf.season_slug
 -- Transfermarkt squad value is already canonical team/league/season grain.
 LEFT JOIN tm_finance tmf
     ON  tmf.team_id      = xf.canonical_id
     AND tmf.league       = xf.league
     AND tmf.season_slug  = xf.season_slug
--- Capology wage bill (#192): same bridge pattern via xref_cap + cap_finance.
-LEFT JOIN xref_cap xcap
-    ON  xcap.canonical_id = xf.canonical_id
-    AND xcap.league       = xf.league
-    AND xcap.season_slug  = xf.season_slug
+-- Capology wage bill (#192): forward-resolved inside cap_finance.
 LEFT JOIN cap_finance capf
-    ON  capf.cap_club_name = xcap.cap_club_name
-    AND capf.league        = xcap.league
-    AND capf.season_slug   = xcap.season_slug
+    ON  capf.canonical_id = xf.canonical_id
+    AND capf.league       = xf.league
+    AND capf.season_slug  = xf.season_slug
 -- Direct Capology team-finance (#643): Silver несёт canonical_id → JOIN напрямую
 -- (без xref_cap-моста). (league, season) predicate обязателен (fan-out guard).
 LEFT JOIN cap_payroll cpay

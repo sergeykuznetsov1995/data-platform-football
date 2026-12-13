@@ -301,26 +301,20 @@ def test_multi_club_assignment_ignores_post_season_transfer_when_executed():
 def test_team_season_value_uses_current_squad_snapshot():
     sql = ' '.join(_text(GOLD / 'transfermarkt_team_season_market_value_v2.sql').lower().split())
     for relation in (
-        'iceberg.silver.transfermarkt_squad_memberships_v2',
+        'iceberg.silver.transfermarkt_player_team_season_assignment_v2',
+        'iceberg.silver.transfermarkt_competition_editions_v2',
+        'iceberg.silver.transfermarkt_market_value_points_v2',
         'iceberg.silver.transfermarkt_player_attribute_observations_v2',
+        'iceberg.silver.transfermarkt_squad_memberships_v2',
         'iceberg.silver.xref_team',
     ):
         assert relation in sql
-    for legacy_input in (
-        'market_value_points', 'competition_editions', 'player_team_season_assignment',
-        'edition_end_date', 'assignment_status',
-    ):
-        assert legacy_input not in sql
-    assert (
-        'partition by player_id, league, season '
-        'order by observed_at desc, _bronze_ingested_at desc, club_id asc'
-    ) in sql
-    assert (
-        'partition by competition_id, edition_id, club_id, player_id '
-        'order by observed_at desc, _bronze_ingested_at desc, _batch_id desc, source_body_hash desc'
-    ) in sql
-    assert 'x.league = p.league' in sql
-    assert 'x.season = p.season' in sql
+    assert 'edition_end_date' in sql
+    assert 'mv.mv_date <= a.edition_end_date' in sql
+    assert 'coalesce(mv.value_eur, obs.market_value_eur)' in sql
+    assert 'assignment_status' in sql
+    assert 'x.league = a.league' in sql
+    assert 'x.season = a.season' in sql
     assert 'ambiguous_players_excluded' in sql
 
 
@@ -330,19 +324,55 @@ def test_team_season_value_current_snapshot_executes():
     with duckdb.connect() as con:
         con.execute("CREATE SCHEMA silver")
         con.execute("""
+            CREATE TABLE silver.transfermarkt_competition_editions_v2 (
+                competition_id VARCHAR, edition_id VARCHAR, end_date DATE,
+                season_format VARCHAR, canonical_season VARCHAR
+            )
+        """)
+        con.execute("""
+            INSERT INTO silver.transfermarkt_competition_editions_v2 VALUES
+                ('eng', '25', NULL, 'split_year', '2526'),
+                ('wc', '26', NULL, 'single_year', '2026')
+        """)
+        con.execute("""
+            CREATE TABLE silver.transfermarkt_player_team_season_assignment_v2 (
+                competition_id VARCHAR, edition_id VARCHAR, player_id VARCHAR,
+                canonical_id VARCHAR, club_id VARCHAR, team_id VARCHAR,
+                club_name VARCHAR, membership_count BIGINT, assignment_status VARCHAR,
+                latest_transfer_date DATE, league VARCHAR, season VARCHAR
+            )
+        """)
+        con.execute("""
+            INSERT INTO silver.transfermarkt_player_team_season_assignment_v2 VALUES
+                ('eng', '25', 'p1', 'fb_p1', 'a', NULL, 'Club A', 1, 'single_membership', NULL, 'ENG', '2526'),
+                ('eng', '25', 'p2', 'fb_p2', 'a', NULL, 'Club A', 2, 'latest_transfer', DATE '2026-01-15', 'ENG', '2526'),
+                ('eng', '25', 'p_amb', NULL, NULL, NULL, NULL, 2, 'ambiguous', NULL, 'ENG', '2526'),
+                ('eng', '25', 'p3', NULL, 'o', NULL, 'Orphan Club', 1, 'single_membership', NULL, 'ENG', '2526'),
+                ('wc', '26', 'wc1', 'fb_wc1', 'w', 'world_team', 'World Team', 1, 'single_membership', NULL, 'WORLD', '2026')
+        """)
+        con.execute("""
             CREATE TABLE silver.transfermarkt_squad_memberships_v2 (
                 competition_id VARCHAR, edition_id VARCHAR, club_id VARCHAR, club_name VARCHAR,
-                player_id VARCHAR, observed_at TIMESTAMP, _bronze_ingested_at TIMESTAMP,
-                league VARCHAR, season VARCHAR
+                player_id VARCHAR, league VARCHAR, season VARCHAR
             )
         """)
         con.execute("""
             INSERT INTO silver.transfermarkt_squad_memberships_v2 VALUES
-                ('eng', '25', 'a', 'Club A', 'p1', '2026-08-01', '2026-08-02', 'ENG', '2526'),
-                ('eng', '25', 'b', 'Club B', 'p2', '2025-08-01', '2025-08-02', 'ENG', '2526'),
-                ('eng', '25', 'a', 'Club A', 'p2', '2026-08-01', '2026-08-02', 'ENG', '2526'),
-                ('eng', '25', 'o', 'Orphan Club', 'p3', '2026-08-01', '2026-08-02', 'ENG', '2526'),
-                ('wc', '26', 'w', 'World Team', 'wc1', '2027-01-01', '2027-01-02', 'WORLD', '2026')
+                ('eng', '25', 'a', 'Club A', 'p_amb', 'ENG', '2526'),
+                ('eng', '25', 'o', 'Orphan Club', 'p_amb', 'ENG', '2526')
+        """)
+        con.execute("""
+            CREATE TABLE silver.transfermarkt_market_value_points_v2 (
+                player_id VARCHAR, mv_date DATE, value_eur BIGINT,
+                _bronze_ingested_at TIMESTAMP, _batch_id VARCHAR, source_body_hash VARCHAR
+            )
+        """)
+        con.execute("""
+            INSERT INTO silver.transfermarkt_market_value_points_v2 VALUES
+                ('p1', DATE '2026-05-20', 20000000, '2026-08-02', '1', 'a'),
+                ('p1', DATE '2026-08-01', 99000000, '2026-08-02', '2', 'b'),
+                ('wc1', DATE '2026-12-15', 50000000, '2027-01-02', '3', 'c'),
+                ('wc1', DATE '2027-02-01', 80000000, '2027-02-02', '4', 'd')
         """)
         con.execute("""
             CREATE TABLE silver.transfermarkt_player_attribute_observations_v2 (
@@ -353,13 +383,9 @@ def test_team_season_value_current_snapshot_executes():
         """)
         con.execute("""
             INSERT INTO silver.transfermarkt_player_attribute_observations_v2 VALUES
-                ('eng', '25', 'a', 'p1', 10000000, '2025-08-01', '2025-08-02', '1', 'a'),
-                ('eng', '25', 'a', 'p1', 20000000, '2026-08-01', '2026-08-02', '2', 'b'),
-                ('eng', '24', 'a', 'p1', 90000000, '2026-09-01', '2026-09-02', '3', 'c'),
-                ('eng', '25', 'b', 'p2', 100000000, '2025-08-01', '2025-08-02', '1', 'd'),
+                ('eng', '25', 'a', 'p1', 99000000, '2026-08-01', '2026-08-02', '2', 'b'),
                 ('eng', '25', 'a', 'p2', 5000000, '2026-08-01', '2026-08-02', '2', 'e'),
-                ('eng', '25', 'o', 'p3', NULL, '2026-08-01', '2026-08-02', '2', 'f'),
-                ('wc', '26', 'w', 'wc1', 50000000, '2027-01-01', '2027-01-02', '3', 'g')
+                ('eng', '25', 'o', 'p3', NULL, '2026-08-01', '2026-08-02', '2', 'f')
         """)
         con.execute("""
             CREATE TABLE silver.xref_team (
@@ -382,8 +408,8 @@ def test_team_season_value_current_snapshot_executes():
             'assigned_players', 'ambiguous_players_excluded', 'league', 'season',
         ]
         assert sorted(result.fetchall()) == [
-            ('team_a', 'Club A', 25_000_000, 2, 2, 0, 'ENG', '2526'),
-            ('tm_orphan_club', 'Orphan Club', None, 0, 1, 0, 'ENG', '2526'),
+            ('team_a', 'Club A', 25_000_000, 2, 2, 1, 'ENG', '2526'),
+            ('tm_orphan_club', 'Orphan Club', None, 0, 1, 1, 'ENG', '2526'),
             ('world_team', 'World Team', 50_000_000, 1, 1, 0, 'WORLD', '2026'),
         ]
 

@@ -223,7 +223,7 @@ SELECT
     TRY_CAST(json_extract_scalar(v.shot_j, '$.isOwnGoal') AS BOOLEAN) AS is_own_goal,
     TRY_CAST(json_extract_scalar(v.shot_j, '$.isSavedOffLine') AS BOOLEAN) AS is_saved_off_line,
     TRY_CAST(json_extract_scalar(v.shot_j, '$.isFromInsideBox') AS BOOLEAN) AS is_from_inside_box,
-    TRY_CAST(json_extract_scalar(v.shot_j, '$.keeperId') AS BIGINT) AS keeper_id,
+    NULLIF(TRY_CAST(json_extract_scalar(v.shot_j, '$.keeperId') AS BIGINT), 0) AS keeper_id,
     COALESCE(v.period = 'PenaltyShootout', FALSE) AS is_penalty_shootout,
     json_format(v.shot_j) AS shot_json,
     v._bronze_batch_id,

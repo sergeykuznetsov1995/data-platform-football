@@ -217,7 +217,7 @@ SELECT
     CASE WHEN v.is_home THEN v.home_team_id WHEN NOT v.is_home THEN v.away_team_id END AS team_id,
     NULLIF(TRY_CAST(json_extract_scalar(v.event_j, '$.player.id') AS BIGINT), 0) AS player_id,
     json_extract_scalar(v.event_j, '$.nameStr') AS player_name,
-    TRY_CAST(json_extract_scalar(v.event_j, '$.assistPlayerId') AS BIGINT) AS assist_player_id,
+    NULLIF(TRY_CAST(json_extract_scalar(v.event_j, '$.assistPlayerId') AS BIGINT), 0) AS assist_player_id,
     json_extract_scalar(v.event_j, '$.assistInput') AS assist_player_name,
     TRY_CAST(json_extract_scalar(v.event_j, '$.homeScore') AS INTEGER) AS home_score,
     TRY_CAST(json_extract_scalar(v.event_j, '$.awayScore') AS INTEGER) AS away_score,

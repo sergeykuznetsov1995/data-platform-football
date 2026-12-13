@@ -55,12 +55,12 @@ SELECT
     COUNT(*)                                                                  AS total_events,
 
     -- ========= Pass-block =========
-    COUNT_IF(action_canonical = 'pass')                                       AS pass_total,
-    COUNT_IF(action_canonical = 'pass' AND outcome_success)                   AS pass_ok,
-    ROUND(100.0 * COUNT_IF(action_canonical = 'pass' AND outcome_success)
-          / NULLIF(COUNT_IF(action_canonical = 'pass'), 0), 2)                AS pass_pct,
-    -- KeyPass qualifier preserved on Pass rows; SPADL keeps qualifiers_raw verbatim.
-    COUNT_IF(action_canonical = 'pass'
+    COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short')) AS pass_total,
+    COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short') AND outcome_success) AS pass_ok,
+    ROUND(100.0 * COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short') AND outcome_success)
+          / NULLIF(COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short')), 0), 2) AS pass_pct,
+    -- KeyPass qualifier preserved on Pass/Cross/Set-piece rows; SPADL keeps qualifiers_raw verbatim.
+    COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short')
              AND regexp_like(COALESCE(qualifiers_raw, ''),
                              '"displayName"\s*:\s*"KeyPass"'))                AS key_passes_ws,
 
@@ -91,13 +91,26 @@ SELECT
              AND _action_source_note IN ('SavedShot', 'Goal'))               AS shots_on_target_proxy,
 
     -- ========= Discipline =========
-    COUNT_IF(action_canonical = 'foul')                                       AS fouls_committed,
+    COUNT_IF(action_canonical = 'foul' AND NOT COALESCE(outcome_success, FALSE)) AS fouls_committed,
 
     -- ========= Spatial =========
-    COUNT_IF(x >= 83 AND y BETWEEN 21 AND 79
-             AND action_canonical IN ('pass','take_on','shot','dribble','bad_touch')) AS touches_in_box,
-    COUNT_IF(action_canonical IN ('tackle','interception','clearance',
-                                   'ball_recovery','foul')
+    COUNT_IF(
+        x >= 83 AND y BETWEEN 21 AND 79
+        AND (
+            action_canonical IN (
+                'pass', 'cross', 'freekick_short', 'freekick_crossed',
+                'take_on', 'shot', 'shot_penalty', 'shot_freekick',
+                'dribble', 'bad_touch', 'interception', 'clearance',
+                'ball_recovery'
+            )
+            OR (
+                action_canonical = 'tackle'
+                AND COALESCE(_action_source_note, '') <> 'aerial_paired:Aerial'
+            )
+        )
+    )                                                                         AS touches_in_box,
+    COUNT_IF((action_canonical IN ('tackle', 'interception', 'clearance', 'ball_recovery')
+              OR (action_canonical = 'foul' AND NOT COALESCE(outcome_success, FALSE)))
              AND x < 33.33)                                                   AS defensive_actions_third,
 
     -- ========= Set-piece (qualifier-based, see header) =========

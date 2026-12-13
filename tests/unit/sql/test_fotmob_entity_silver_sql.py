@@ -27,7 +27,7 @@ import os
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pytest
@@ -360,7 +360,14 @@ def _career_date(v):
 
 
 def _decimal(v):
-    return None if _text(v) is None else Decimal(_text(v))
+    text = _text(v)
+    if text is None:
+        return None
+    try:
+        dec = Decimal(text)
+    except InvalidOperation:
+        return None
+    return dec if dec.is_finite() else None
 
 
 def convert(value, dtype: str):
@@ -463,6 +470,8 @@ def _row(table: str, ctx: dict, derived: dict, *, element=None, extra_issues=())
             out[name] = raw
             continue
         value = convert(raw, dtype)
+        if 'id 0' in str(col.get('rule', '')) and value == 0:
+            value = None
         if (table, name) in EPOCH_MS_DATES:
             value = _career_date(raw)
         if col.get('conform') == 'try' and dtype in INT_RANGE and isinstance(raw, str):

@@ -81,7 +81,7 @@ tables:
       - {name: referee_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.infoBox.Referee.id", conform: try, registry: [M0452]}
       - {name: referee_name, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.infoBox.Referee.text", registry: [M0464]}
       - {name: referee_country_code, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.infoBox.Referee.countryCode", registry: [M0451]}
-      - {name: player_of_the_match_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.playerOfTheMatch.id", registry: [M0507]}
+      - {name: player_of_the_match_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.playerOfTheMatch.id", rule: "id 0 или отсутствует -> NULL", registry: [M0507]}
       - {name: lineup_type, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.lineup_json:$.lineupType", registry: [M0277]}
       - {name: lineup_source, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.lineup_json:$.source", registry: [M0279]}
       - {name: weather_description, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.payload_json:$.content.weather.description", registry: [M1033]}
@@ -268,7 +268,7 @@ tables:
       - {name: team_id, type: BIGINT, nullable: true, from: "derived: home_team_id/away_team_id матча по side"}
       - {name: player_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].player.id", rule: "id 0 или отсутствует -> NULL; строка сохраняется (см. opta_id и local_player_key)", registry: [M0329, M0399]}
       - {name: player_name, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].nameStr", registry: [M0321, M0393]}
-      - {name: assist_player_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].assistPlayerId", registry: [M0293]}
+      - {name: assist_player_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].assistPlayerId", rule: "id 0 или отсутствует -> NULL", registry: [M0293]}
       - {name: assist_player_name, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].assistInput", registry: [M0291]}
       - {name: home_score, type: INTEGER, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].homeScore", registry: [M0312, M0388]}
       - {name: away_score, type: INTEGER, nullable: true, from: "fotmob_match_payloads_current.match_facts_json:$.events.events[*].awayScore", registry: [M0296, M0381]}
@@ -321,7 +321,7 @@ tables:
       - {name: is_own_goal, type: BOOLEAN, nullable: true, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*].isOwnGoal", registry: [M0912]}
       - {name: is_saved_off_line, type: BOOLEAN, nullable: true, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*].isSavedOffLine", registry: [M0913]}
       - {name: is_from_inside_box, type: BOOLEAN, nullable: true, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*].isFromInsideBox", registry: [M0910]}
-      - {name: keeper_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*].keeperId", registry: [M0914]}
+      - {name: keeper_id, type: BIGINT, nullable: true, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*].keeperId", rule: "id 0 или отсутствует -> NULL", registry: [M0914]}
       - {name: is_penalty_shootout, type: BOOLEAN, nullable: false, from: "derived: period = 'PenaltyShootout'"}
     raw_json:
       - {name: shot_json, from: "fotmob_match_payloads_current.shotmap_json:$.shots[*]", holds: "элемент удара целиком (onGoalShot.zoomRatio, имена, цвет)"}
@@ -737,7 +737,7 @@ tables:
     dedup_order: ["_observed_at DESC", "_ingested_at DESC"]
     columns:
       - {name: transfer_event_id, type: VARCHAR, nullable: false, from: "fotmob_transfer_events_current.transfer_event_id", registry: [E0247]}
-      - {name: player_id, type: BIGINT, nullable: true, from: "fotmob_transfer_events_current.player_id", registry: [E0230]}
+      - {name: player_id, type: BIGINT, nullable: true, from: "fotmob_transfer_events_current.player_id", rule: "id 0 или отсутствует -> NULL", registry: [E0230]}
       - {name: player_name, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.player_name", registry: [E0231]}
       - {name: position_label, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.position_label", registry: [E0245]}
       - {name: position_key, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.position_key", registry: [E0246]}
@@ -752,8 +752,8 @@ tables:
       - {name: to_team_full_name, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.to_club_full_name", registry: [E3298]}
       - {name: fee_text, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.fee_text", registry: [E0240, E3287]}
       - {name: localized_fee_text, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.localized_fee_text", registry: [E3288]}
-      - {name: fee_value, type: "DECIMAL(38,8)", nullable: true, from: "fotmob_transfer_events_current.fee_value", registry: [E0241, E0242]}
-      - {name: market_value, type: "DECIMAL(38,8)", nullable: true, from: "fotmob_transfer_events_current.market_value", registry: [E0244]}
+      - {name: fee_value, type: "DECIMAL(38,8)", nullable: true, from: "fotmob_transfer_events_current.fee_value", conform: try, registry: [E0241, E0242]}
+      - {name: market_value, type: "DECIMAL(38,8)", nullable: true, from: "fotmob_transfer_events_current.market_value", conform: try, registry: [E0244]}
       - {name: money_currency, type: VARCHAR, nullable: true, from: "derived: NULL — FotMob не передаёт валюту в этой секции (по подписи «€» в карточке игрока вероятно EUR; не подтверждено — вопрос в следующий гриль)"}
       - {name: is_on_loan, type: BOOLEAN, nullable: true, from: "fotmob_transfer_events_current.on_loan", registry: [E0239]}
       - {name: transfer_type_key, type: VARCHAR, nullable: true, from: "fotmob_transfer_events_current.transfer_type_key", registry: [E0237]}

@@ -59,8 +59,9 @@ WITH events_dedup AS (
             _ingested_at,
             ROW_NUMBER() OVER (
                 PARTITION BY
-                    game_id, source_event_id, period, minute, second, type,
-                    team_id, player_id, qualifiers
+                    league, season, game_id, source_event_id, period, minute,
+                    second, type, outcome_type, team_id, player_id,
+                    x, y, end_x, end_y, qualifiers
                 ORDER BY _ingested_at DESC
             ) AS rn
         FROM iceberg.bronze.whoscored_events_current
@@ -139,21 +140,17 @@ SELECT
     COUNT_IF(type = 'TakeOn' AND outcome_type = 'Successful')             AS dribbles_won,
 
     -- ========= Discipline =========
-    COUNT_IF(type = 'Foul')                                               AS fouls_committed,
-    -- Fouls drawn: Foul rows where outcome flags the OPPOSING player as fouled.
-    -- WhoScored attributes the foul to the offender, "fouled" qualifier
-    -- present on the same row; without paired-event we can't reliably
-    -- separate. Use OffenceFouled flag in qualifiers (Opta convention).
-    COUNT_IF(type = 'Foul'
-             AND regexp_like(COALESCE(qualifiers, ''),
-                             '"displayName"\s*:\s*"OffenceFouled"'))      AS fouls_drawn,
+    -- Opta emits paired Foul rows: Unsuccessful on the offender, Successful on
+    -- the victim who won the free kick.
+    COUNT_IF(type = 'Foul' AND COALESCE(outcome_type, 'Unsuccessful') = 'Unsuccessful') AS fouls_committed,
+    COUNT_IF(type = 'Foul' AND outcome_type = 'Successful')               AS fouls_drawn,
     COUNT_IF(type = 'OffsideGiven')                                       AS offsides,
     COUNT_IF(type = 'Card'
              AND regexp_like(COALESCE(qualifiers, ''),
                              '"displayName"\s*:\s*"Yellow"'))             AS yellow_cards,
     COUNT_IF(type = 'Card'
              AND regexp_like(COALESCE(qualifiers, ''),
-                             '"displayName"\s*:\s*"Red"'))                AS red_cards,
+                             '"displayName"\s*:\s*"(Red|SecondYellow)"')) AS red_cards,
     COUNT_IF(type = 'Card'
              AND regexp_like(COALESCE(qualifiers, ''),
                              '"displayName"\s*:\s*"SecondYellow"'))       AS second_yellow_cards,

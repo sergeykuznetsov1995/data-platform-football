@@ -187,6 +187,30 @@ def _create_gold_dims(con: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS iceberg.silver.xref_team (
+            source VARCHAR,
+            source_id VARCHAR,
+            canonical_id VARCHAR,
+            league VARCHAR,
+            season VARCHAR,
+            confidence VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS iceberg.silver.xref_player (
+            source VARCHAR,
+            source_id VARCHAR,
+            canonical_id VARCHAR,
+            league VARCHAR,
+            season VARCHAR,
+            confidence VARCHAR
+        )
+        """
+    )
 
 
 # ---------------------------------------------------------------------------

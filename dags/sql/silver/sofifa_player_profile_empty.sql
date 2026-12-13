@@ -37,7 +37,7 @@ SELECT
     CAST(NULL AS BIGINT)        AS wage_eur,
     CAST(NULL AS BIGINT)        AS release_clause_eur,
     CAST(NULL AS INTEGER)       AS contract_valid_until,
-    CAST(NULL AS TIMESTAMP)     AS joined,
+    CAST(NULL AS VARCHAR)       AS joined,
 
     CAST(NULL AS VARCHAR)       AS position,
     CAST(NULL AS VARCHAR)       AS dob,
@@ -49,7 +49,7 @@ SELECT
     CAST(NULL AS VARCHAR)       AS team,
     CAST(NULL AS VARCHAR)       AS fifa_edition,
 
-    CAST(NULL AS TIMESTAMP)     AS _bronze_ingested_at,
+    CAST(NULL AS TIMESTAMP(6))  AS _bronze_ingested_at,
 
     -- Partition keys last (from spine, matching writer convention).
     league,

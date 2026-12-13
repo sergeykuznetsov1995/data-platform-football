@@ -129,7 +129,7 @@ sm AS (
         league,
         season,
         ROW_NUMBER() OVER (
-            PARTITION BY match_id, shot_id
+            PARTITION BY match_id, shot_id, league, season
             ORDER BY _ingested_at DESC
         ) AS rn
     FROM iceberg.bronze.sofascore_event_shotmap
@@ -149,7 +149,7 @@ sched AS (
             COALESCE(away_team, away_team_name) AS away_team,
             league, season,
             ROW_NUMBER() OVER (
-                PARTITION BY game_id
+                PARTITION BY game_id, league, season
                 ORDER BY _ingested_at DESC
             ) AS rn
         FROM iceberg.bronze.sofascore_schedule

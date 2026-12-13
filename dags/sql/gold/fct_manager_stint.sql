@@ -69,11 +69,45 @@ WITH manager_match_log AS (
              THEN SUBSTR(m.source_season_id, 3, 2) || SUBSTR(m.source_season_id, 8, 2)
              WHEN NULLIF(TRIM(m.source_season_id), '') IS NOT NULL
                  THEN TRIM(m.source_season_id)
-             WHEN m.league = 'INT-World Cup'
+             WHEN m.league IN (
+                 'INT-World Cup',
+                 'INT-European Championship',
+                 'INT-Africa Cup of Nations',
+                 'INT-Copa America'
+             )
              THEN LPAD(CAST(m.season AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(m.season, 100) AS varchar), 2, '0')
                   || LPAD(CAST(MOD(m.season + 1, 100) AS varchar), 2, '0')
         END  AS season,
+        -- Chronological integer start year for open/closed stint gating:
+        -- prevents lexical '2026' < '2526' bug on single-year tournaments.
+        CASE
+            WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}-[0-9]{4}$')
+                THEN TRY_CAST(SUBSTR(m.source_season_id, 1, 4) AS INTEGER)
+            WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}$')
+                 AND SUBSTR(m.source_season_id, 1, 2) IN ('19', '20')
+                 AND (
+                     m.league IN (
+                         'INT-World Cup',
+                         'INT-European Championship',
+                         'INT-Africa Cup of Nations',
+                         'INT-Copa America'
+                     )
+                     OR TRY_CAST(SUBSTR(m.source_season_id, 3, 2) AS INTEGER)
+                        <> MOD(TRY_CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) + 1, 100)
+                 )
+                THEN TRY_CAST(m.source_season_id AS INTEGER)
+            WHEN m.season IS NOT NULL AND m.season >= 1900
+                THEN TRY_CAST(m.season AS INTEGER)
+            WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}$')
+                THEN CASE
+                    WHEN TRY_CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) >= 70
+                        THEN TRY_CAST('19' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
+                    ELSE TRY_CAST('20' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
+                END
+            ELSE TRY_CAST(EXTRACT(YEAR FROM s.date) AS INTEGER)
+        END  AS season_chron_year,
+        CASE WHEN m.league LIKE 'INT-%' THEN 'INT' ELSE 'CLUB' END AS comp_family,
         s.date                                            AS match_date,
         CASE m.side WHEN 'home' THEN s.home ELSE s.away END  AS schedule_team,
         xm.canonical_id                                   AS manager_canonical_id
@@ -98,7 +132,12 @@ WITH manager_match_log AS (
                                  THEN SUBSTR(m.source_season_id, 3, 2) || SUBSTR(m.source_season_id, 8, 2)
                                  WHEN NULLIF(TRIM(m.source_season_id), '') IS NOT NULL
                                      THEN TRIM(m.source_season_id)
-                                 WHEN m.league = 'INT-World Cup'
+                                 WHEN m.league IN (
+                                     'INT-World Cup',
+                                     'INT-European Championship',
+                                     'INT-Africa Cup of Nations',
+                                     'INT-Copa America'
+                                 )
                                  THEN LPAD(CAST(m.season AS varchar), 4, '0')
                                  ELSE LPAD(CAST(MOD(m.season, 100) AS varchar), 2, '0')
                                       || LPAD(CAST(MOD(m.season + 1, 100) AS varchar), 2, '0')
@@ -132,7 +171,15 @@ manager_match_log_dedup AS (
         SELECT mmr.*,
                ROW_NUMBER() OVER (
                    PARTITION BY team_canonical_id, match_date
-                   ORDER BY manager_canonical_id, match_id
+                   ORDER BY
+                       manager_canonical_id ASC,
+                       match_id ASC,
+                       season_chron_year ASC,
+                       season ASC,
+                       league ASC,
+                       schedule_team ASC,
+                       raw_manager_name ASC,
+                       raw_team ASC
                )                                          AS rn
         FROM manager_match_log_resolved mmr
     )
@@ -146,12 +193,13 @@ stints_marked AS (
     SELECT
         manager_canonical_id,
         team_canonical_id,
+        match_id,
         match_date,
         league,
         season,
         CASE
             WHEN LAG(manager_canonical_id) OVER (
-                PARTITION BY team_canonical_id ORDER BY match_date
+                PARTITION BY team_canonical_id ORDER BY match_date ASC, match_id ASC
             ) = manager_canonical_id THEN 0
             ELSE 1
         END                                               AS is_new_stint
@@ -164,11 +212,12 @@ stints_grouped AS (
     SELECT
         manager_canonical_id,
         team_canonical_id,
+        match_id,
         match_date,
         league,
         season,
         SUM(is_new_stint) OVER (
-            PARTITION BY team_canonical_id ORDER BY match_date
+            PARTITION BY team_canonical_id ORDER BY match_date ASC, match_id ASC
             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
         )                                                 AS stint_id
     FROM stints_marked
@@ -201,37 +250,43 @@ with_valid_to AS (
     FROM stint_boundaries
 ),
 
--- Per-team latest season + last-match-date — used to (a) close stints for
--- relegated teams that have no matches in the global latest season and
--- (b) gate is_current.
+-- Per-team latest chronological season + last-match-date — used to (a) close
+-- stints for relegated/absent teams that have no matches in their competition
+-- family's latest season and (b) gate is_current without lexical '2026' < '2526'
+-- errors across single-year vs split-year slugs.
 team_last_match AS (
-    SELECT team_canonical_id,
-           MAX(season)     AS team_max_season,
-           MAX(match_date) AS team_last_match_date
+    SELECT
+        team_canonical_id,
+        MAX(comp_family)       AS comp_family,
+        MAX(season_chron_year) AS team_max_chron_year,
+        MAX(match_date)        AS team_last_match_date
     FROM manager_match_log_resolved
     GROUP BY team_canonical_id
 ),
 
 global_max AS (
-    SELECT MAX(season) AS global_max_season FROM manager_match_log_resolved
+    SELECT
+        comp_family,
+        MAX(season_chron_year) AS global_max_chron_year
+    FROM manager_match_log_resolved
+    GROUP BY comp_family
 )
 
 SELECT
     wvt.manager_canonical_id                              AS manager_id,
     wvt.team_canonical_id                                 AS team_id,
     wvt.valid_from,
-    -- If team is not in the latest global season (relegated / left dataset),
-    -- close the still-open stint with team's last match date + 1 day so the
-    -- closed-open interval semantics stay intact and downstream "manager X
-    -- in season Y" JOINs work correctly.
+    -- If team is not in the latest chronological season of its competition
+    -- family (relegated / left dataset), close the still-open stint with
+    -- team's last match date + 1 day so closed-open interval semantics hold.
     CASE
-        WHEN wvt.valid_to IS NULL AND tlm.team_max_season < g.global_max_season
+        WHEN wvt.valid_to IS NULL AND tlm.team_max_chron_year < g.global_max_chron_year
             THEN CAST(DATE_ADD('day', 1, tlm.team_last_match_date) AS DATE)
         ELSE wvt.valid_to
     END                                                   AS valid_to,
     -- is_current only when (a) this is the latest stint of the team AND
-    -- (b) the team has matches in the latest global season.
-    (wvt.valid_to IS NULL AND tlm.team_max_season = g.global_max_season)
+    -- (b) the team has matches in the latest season of its competition family.
+    (wvt.valid_to IS NULL AND tlm.team_max_chron_year >= g.global_max_chron_year)
                                                           AS is_current,
     wvt.matches_in_charge,
     wvt.league,
@@ -239,4 +294,5 @@ SELECT
 FROM with_valid_to wvt
 INNER JOIN team_last_match tlm
     ON tlm.team_canonical_id = wvt.team_canonical_id
-CROSS JOIN global_max g
+INNER JOIN global_max g
+    ON g.comp_family = tlm.comp_family

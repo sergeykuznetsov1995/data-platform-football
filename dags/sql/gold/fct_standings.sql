@@ -76,22 +76,78 @@ with ss_raw as (
       and x.confidence <> 'orphan'
 ),
 
-unioned as (
+resolved as (
     -- #1590: single source (FotMob fallback removed).
-    select * from ss_raw
+    -- Materialise team_id, gate to canonical (dim_competition, dim_season)
+    -- scope, and deduplicate (league, season, team_id) across multi-group rows.
+    select
+        league,
+        season,
+        coalesce(
+            canonical_team_id,
+            'ss_' || lower(regexp_replace(team_name_raw, '[^a-zA-Z0-9]+', '_'))
+        )                                                     as team_id,
+        case
+            when canonical_team_id is not null   then 'fbref_canonical'
+            else                                      'sofascore_orphan'
+        end                                                   as team_id_source,
+        standings_source,
+        team_name_raw,
+        played,
+        wins,
+        draws,
+        losses,
+        goals_for,
+        goals_against,
+        goal_diff,
+        points,
+        group_id,
+        snapshot_at,
+        row_number() over (
+            partition by
+                league,
+                season,
+                coalesce(
+                    canonical_team_id,
+                    'ss_' || lower(regexp_replace(team_name_raw, '[^a-zA-Z0-9]+', '_'))
+                )
+            order by
+                case when group_id is not null then 0 else 1 end asc,
+                played desc nulls last,
+                points desc nulls last,
+                snapshot_at desc nulls last,
+                coalesce(group_id, '') asc,
+                team_name_raw asc
+        )                                                     as team_rn
+    from ss_raw
+    where league in (select league from iceberg.gold.dim_competition)
+      and season in (select season from iceberg.gold.dim_season)
+      and league in (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      and (
+          (
+              league = 'INT-World Cup'
+              and length(season) = 4
+              and substr(season, 1, 2) in ('19', '20')
+              and try_cast(substr(season, 3, 2) as integer)
+                  <> mod(try_cast(substr(season, 1, 2) as integer) + 1, 100)
+          )
+          or (
+              league <> 'INT-World Cup'
+              and length(season) = 4
+              and try_cast(substr(season, 3, 2) as integer)
+                  = mod(try_cast(substr(season, 1, 2) as integer) + 1, 100)
+          )
+      )
 )
 
 select
     league,
     season,
-    coalesce(
-        canonical_team_id,
-        'ss_' || lower(regexp_replace(team_name_raw, '[^a-zA-Z0-9]+', '_'))
-    )                                                     as team_id,
-    case
-        when canonical_team_id is not null   then 'fbref_canonical'
-        else                                      'sofascore_orphan'
-    end                                                   as team_id_source,
+    team_id,
+    team_id_source,
     standings_source,
     team_name_raw,
     played,
@@ -106,18 +162,11 @@ select
     cast(
         row_number() over (
             partition by league, season, coalesce(group_id, '')
-            order by points desc, goal_diff desc, goals_for desc
+            order by points desc, goal_diff desc, goals_for desc, team_id asc
         ) as integer
     )                                                     as position,
     cast(points as double) / nullif(played, 0)            as points_per_game,
     snapshot_at,
     cast(snapshot_at as date)                             as as_of_date
-from unioned
--- Scope to the canonical season universe (gold.dim_season, rendered from
--- configs/medallion/competitions.yaml). The Silver standings source carries
--- SofaScore HISTORICAL seasons beyond the platform's FBref spine
--- (e.g. 2010/11-2015/16) that dim_season does NOT list; without this filter
--- they orphan ref_integrity[fct_standings.season -> dim_season] and fail
--- validate_gold_quality. dim_season is a tiny config dim materialised in an
--- earlier Gold layer (s2a_config_dims), so it always exists when this runs.
-where season in (select season from iceberg.gold.dim_season)
+from resolved
+where team_rn = 1
