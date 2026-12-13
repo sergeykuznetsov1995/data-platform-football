@@ -160,10 +160,10 @@ league_map (competition_id, league) AS (
 fotmob_matches AS (
     -- #930 cutover: native replacement for the retired legacy schedule table.
     -- season: source_season_key is the EXACT source string ('2025/2026' club,
-    -- '2026' single-year) — year-start = substr(key, 1, 4), then the existing
-    -- legacy slug CASE (#404 + #913): WC → 4-digit year, everything else
-    -- (incl. Euro/AFCON/Copa — bit-compatible with legacy) → 'YYyy'. NOT
-    -- derived from the key's shape (AFCON single-year key would drift).
+    -- '2026' single-year) — year-start = substr(key, 1, 4), then the unified
+    -- league CASE (#404 + #913 + SGR-P1-11): all 4 single_year international
+    -- tournaments (WC, Euro, AFCON, Copa America) → 4-digit year, while
+    -- split-year club leagues → 'YYyy' (derived by league, not key shape).
     -- Same expression as xref_match.sql — the two must stay in lock-step.
     SELECT
         home_team_name,

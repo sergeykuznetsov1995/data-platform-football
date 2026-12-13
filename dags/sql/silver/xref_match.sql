@@ -447,7 +447,7 @@ mh_resolved AS (
                     CASE
                         WHEN REGEXP_LIKE(TRIM(s.match_date), '^\d{1,2}/\d{1,2}/\d{2}$')
                         THEN TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%y') AS date))
-                        ELSE COALESCE(TRY(CAST(date_parse(s.match_date, '%d/%m/%Y') AS date)), TRY(CAST(date_parse(s.match_date, '%d/%m/%y') AS date)))
+                        ELSE COALESCE(TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%Y') AS date)), TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%y') AS date)))
                     END                                                AS parsed_match_date,
                     s.home_team,
                     s.away_team,

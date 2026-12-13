@@ -235,6 +235,41 @@ class TestMultiLeagueStagedPromotion:
                 expected_rows=0,
             )
 
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RuntimeError("File s3://bronze/table_part/0001.parquet does not exist"),
+            RuntimeError("Schema iceberg.silver does not exist"),
+            type(
+                "_TrinoStorageErr",
+                (RuntimeError,),
+                {"error_name": "HIVE_FILE_NOT_FOUND"},
+            )("Table data file s3://silver/xref_player/part.parquet does not exist"),
+        ],
+    )
+    def test_non_table_not_found_errors_never_bypass_shrink_guard(
+        self, monkeypatch, exc
+    ):
+        assert xpr._is_table_not_found(exc) is False
+
+        def fake_execute(_conn, sql, fetch=False):
+            s = sql.strip()
+            if fetch and "xref_player__stage_tok" in s:
+                return [[10]]
+            if fetch and s == "SELECT COUNT(*) FROM iceberg.silver.xref_player":
+                raise exc
+            return None
+
+        monkeypatch.setattr(xpr, "_get_trino_connection", lambda *a, **k: _DummyConn())
+        monkeypatch.setattr(xpr, "_execute", fake_execute)
+
+        with pytest.raises(RuntimeError):
+            xpr.promote_staged_resolver_tables(
+                stage_target="iceberg.silver.xref_player__stage_tok",
+                target_table="iceberg.silver.xref_player",
+                expected_rows=10,
+            )
+
 
 @pytest.fixture
 def xref_dag_module(monkeypatch):

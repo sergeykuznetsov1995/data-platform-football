@@ -107,9 +107,9 @@ league_map (competition_id, league) AS (
 --    Правило season-ключа:
 --      * season_year = TRY_CAST(substr(source_season_key, 1, 4) AS integer) —
 --        корректно для обеих форм ключа ('2025/2026' -> 2025, '2025' -> 2025);
---      * слаг — СУЩЕСТВУЮЩИЙ legacy-CASE по league, НИКОГДА не по форме ключа
---        (single-year ключ AFCON обязан дать '2526', а не '2025' — иначе
---        битовое расхождение с legacy silver и разрыв JOIN'ов xref);
+--      * слаг — CASE по league, НИКОГДА не по форме ключа: все 4 турнира
+--        single_year (ЧМ, Евро, КАН, Кубок Америки) дают 4-значный год
+--        ('2026'/'2027'/'2028'), а split-year клубные лиги дают 'YYyy';
 --      * is_current_season = is_selected OR is_latest (то, что источник сейчас
 --        показывает по умолчанию; live: comp 47 -> '2026/2027').
 season_axis AS (

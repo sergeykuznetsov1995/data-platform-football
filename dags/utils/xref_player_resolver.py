@@ -1941,14 +1941,15 @@ MIN_MULTI_LEAGUE_RETENTION_RATIO = 0.5
 def _is_table_not_found(exc: Exception) -> bool:
     """True only when Trino/Iceberg reports that the target table does not exist."""
     err_name = getattr(exc, 'error_name', None)
-    if err_name == 'TABLE_NOT_FOUND':
-        return True
+    if err_name:
+        return err_name == 'TABLE_NOT_FOUND'
     msg = str(exc).lower()
-    return (
-        'table_not_found' in msg
-        or 'does not exist' in msg
-        or ('not found' in msg and 'table' in msg)
-    )
+    if 'table_not_found' in msg:
+        return True
+    if 'file' in msg:
+        return False
+    has_table_word = bool(re.search(r'\btable\b', msg))
+    return has_table_word and ('does not exist' in msg or 'not found' in msg)
 
 
 def _swap_stage_into_live(

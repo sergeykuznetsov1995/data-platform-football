@@ -424,11 +424,11 @@ class TestPkDedup:
         )
 
     def test_matchhistory_safe_date_parse(self):
-        """SGR-P0-07: MatchHistory uses TRY(CAST(date_parse(..., '%d/%m/%Y' / '%d/%m/%y') AS date))."""
+        """SGR-P0-07: MatchHistory uses TRY(CAST(date_parse(TRIM(...), '%d/%m/%Y' / '%d/%m/%y') AS date))."""
         non_comment = _strip_comments(_read_sql())
         assert (
-            "COALESCE(TRY(CAST(date_parse(s.match_date, '%d/%m/%Y') AS date)), "
-            "TRY(CAST(date_parse(s.match_date, '%d/%m/%y') AS date)))"
+            "COALESCE(TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%Y') AS date)), "
+            "TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%y') AS date)))"
         ) in non_comment
 
 
