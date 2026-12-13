@@ -41,6 +41,14 @@ def test_daily_maintenance_is_split_serial_and_fail_closed() -> None:
     assert tasks["maintain_ops"].upstream_task_ids == {"maintain_other_high_churn_bronze"}
     assert tasks["maintain_ops"]._init_kwargs["trigger_rule"] == "all_done"
     assert tasks["maintain_ops"]._init_kwargs["execution_timeout"] == timedelta(hours=1)
+    for task_id in (
+        "cleanup_whoscored_dq_stage_partitions",
+        "maintain_whoscored_bronze",
+        "maintain_other_high_churn_bronze",
+        "maintain_ops",
+    ):
+        assert tasks[task_id]._init_kwargs["pool"] == "iceberg_maintenance_pool"
+        assert tasks[task_id]._init_kwargs["trigger_rule"] == "all_done"
     assert tasks["maintain_whoscored_bronze"].upstream_task_ids == {
         "cleanup_whoscored_dq_stage_partitions"
     }
@@ -159,3 +167,11 @@ def test_daily_ops_task_tolerates_busy_and_fails_on_failure(monkeypatch) -> None
     result = {"exit_code": 1, "stop_reason": "exhausted", "busy": 0, "failed": 1}
     with pytest.raises(Exception, match="1 failed"):
         mod._maintain_ops()
+
+    result = {"exit_code": 0, "stop_reason": "exhausted", "busy": 0, "failed": 0}
+    sunday = datetime(2026, 12, 13, 3, 0, tzinfo=timezone.utc)
+    monday = datetime(2026, 12, 14, 3, 0, tzinfo=timezone.utc)
+    mod._maintain_ops(logical_date=sunday)
+    mod._maintain_ops(logical_date=monday)
+    assert calls[-2]["orphan_retention"] == "14d"
+    assert "orphan_retention" not in calls[-1]

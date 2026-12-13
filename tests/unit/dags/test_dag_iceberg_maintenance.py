@@ -40,3 +40,4 @@ def test_weekly_has_single_sweep_task_with_long_timeout() -> None:
     # The ops manifest moved to the daily maintain_ops task (no duplicate).
     assert set(tasks) == {"maintain_iceberg_tables"}
     assert tasks["maintain_iceberg_tables"]._init_kwargs["execution_timeout"] == timedelta(hours=3)
+    assert tasks["maintain_iceberg_tables"]._init_kwargs["pool"] == "iceberg_maintenance_pool"

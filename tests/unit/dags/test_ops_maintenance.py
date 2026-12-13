@@ -238,3 +238,33 @@ def test_cli_default_budget_leaves_room_for_bronze_compaction():
 
     src = Path(cli.__file__).read_text()
     assert re.search(r'"--seconds", type=int, default=45 \* 60', src)
+
+
+def test_per_table_retention_override_and_conservative_weekly_orphans(tmp_path):
+    conn = FakeTrino({"transfermarkt_core_receipts_v1": 120, "espn_http_attempt_v1": 10})
+    result, events, _ = _run(conn, tmp_path, dry_run=False, orphan_retention="14d")
+    assert result["exit_code"] == 0
+    assert result["orphan_retention"] == "14d"
+    alters = _alters(conn)
+    assert (
+        'ALTER TABLE iceberg."ops"."transfermarkt_core_receipts_v1" '
+        "EXECUTE expire_snapshots(retention_threshold => '1d')"
+    ) in alters
+    assert (
+        'ALTER TABLE iceberg."ops"."espn_http_attempt_v1" '
+        "EXECUTE expire_snapshots(retention_threshold => '3d')"
+    ) in alters
+    assert (
+        'ALTER TABLE iceberg."ops"."transfermarkt_core_receipts_v1" '
+        "EXECUTE remove_orphan_files(retention_threshold => '14d')"
+    ) in alters
+    assert events[0]["retention"] == "1d"
+    assert events[0]["orphans_cleaned"] is True
+
+    with pytest.raises(ValueError, match="at least 7d"):
+        ops.maintain_ops_tables(
+            lambda: FakeTrino({"a": 1}),
+            deadline=DEADLINE,
+            orphan_retention="3d",
+            dry_run=True,
+        )

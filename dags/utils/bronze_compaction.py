@@ -9,6 +9,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+import re
 from threading import Event, Thread
 import time
 
@@ -90,10 +92,16 @@ TRANSFERMARKT_TABLES = (
     "transfermarkt_national_career_aggregate_observations",
     "transfermarkt_player_representation_observations",
 )
+CLUBELO_TABLES = maintenance.CLUBELO_ACTIVE_HIGH_CHURN
+ISOLATED_SCHEDULED_COMPACTION_TABLES = ("sofascore_schedule",)
+MAX_STORED_CHECKPOINTS = 14
+_CHECKPOINT_KEY_RE = re.compile(r"^bronze_compaction_[0-9a-f]{64}$")
+
 BRONZE_COMPACTION_TABLES = (
     *maintenance.WHOSCORED_HIGH_CHURN,
     *maintenance.FOTMOB_NATIVE_HIGH_CHURN,
     "fotmob_c1_inputs",
+    *CLUBELO_TABLES,
     *FBREF_TABLES,
     *ESPN_TABLES,
     *SOFASCORE_TABLES,
@@ -107,6 +115,22 @@ BRONZE_COMPACTION_TABLES = (
     "understat_team_season_breakdowns",
     "matchhistory_results",
 )
+
+
+def scheduled_compaction_tables() -> tuple[str, ...]:
+    """Tables compacted by the shared 03:00 UTC sensor.
+
+    ``sofascore_schedule`` has its own isolated 03:00 UTC maintenance DAG
+    (``dag_sofascore_schedule_maintenance``) and stays in
+    ``BRONZE_COMPACTION_TABLES`` for manual ``--table`` catchup while being
+    excluded from the shared nightly sweep by default.
+    """
+    raw = os.environ.get("BRONZE_COMPACTION_EXCLUDE_TABLES")
+    if raw is None:
+        excluded = set(ISOLATED_SCHEDULED_COMPACTION_TABLES)
+    else:
+        excluded = {item.strip() for item in raw.split(",") if item.strip()}
+    return tuple(table for table in BRONZE_COMPACTION_TABLES if table not in excluded)
 
 
 def nightly_deadline(now=None):
@@ -584,10 +608,7 @@ def run_compaction(
                                 )
                                 if (
                                     type(remaining) is not int
-                                    or remaining
-                                    or type(before) is not int
-                                    or type(after) is not int
-                                    or after >= before
+                                    or remaining != 0
                                 ):
                                     raise RuntimeError("Compaction made no proven progress")
                         if skipped:
@@ -634,6 +655,55 @@ def run_compaction(
     return result
 
 
+def _prune_stale_compaction_checkpoints(
+    *,
+    keep: int = MAX_STORED_CHECKPOINTS,
+    current_key: str | None = None,
+) -> int:
+    """Keep at most ``keep`` per-DagRun compaction checkpoints in Airflow ``variable``."""
+    if type(keep) is not int or keep < 1:
+        raise ValueError("keep must be a positive integer")
+    from airflow.models import Variable
+    from airflow.utils.session import create_session
+    from sqlalchemy import text
+
+    key_col = getattr(Variable, "key", None)
+    if key_col is None or not hasattr(key_col, "like"):
+        return 0
+
+    def _sort_key(row):
+        deadline_val = ""
+        try:
+            payload = json.loads(row.val) if getattr(row, "val", None) else {}
+            if isinstance(payload, dict) and isinstance(payload.get("deadline"), str):
+                deadline_val = payload["deadline"]
+        except Exception:
+            deadline_val = ""
+        return (deadline_val, int(getattr(row, "id", 0) or 0), str(row.key))
+
+    with create_session() as session:
+        session.execute(text("SET LOCAL lock_timeout = '1s'"))
+        session.execute(text("SET LOCAL statement_timeout = '1s'"))
+        candidates = [
+            row
+            for row in session.query(Variable).filter(key_col.like("bronze_compaction_%")).all()
+            if isinstance(getattr(row, "key", None), str)
+            and _CHECKPOINT_KEY_RE.fullmatch(row.key)
+        ]
+        if len(candidates) <= keep:
+            return 0
+        candidates.sort(key=_sort_key)
+        keep_keys = {row.key for row in candidates[-keep:]}
+        if current_key:
+            keep_keys.add(current_key)
+        deleted = 0
+        for row in candidates:
+            if row.key not in keep_keys:
+                session.delete(row)
+                deleted += 1
+        return deleted
+
+
 def compaction_step(*, context, tables, deadline, **kwargs):
     """One portion per sensor poke releases the pool between rewrites."""
     checkpoint_key = None
@@ -672,13 +742,18 @@ def compaction_step(*, context, tables, deadline, **kwargs):
     result["deadline"] = deadline.isoformat()
     if checkpoint_key:
         Variable.set(checkpoint_key, result, serialize_json=True)
+        if result["stop_reason"] not in {"busy", "yield"}:
+            try:
+                _prune_stale_compaction_checkpoints(current_key=checkpoint_key)
+            except Exception:
+                logger.warning("Failed to prune stale compaction checkpoints", exc_info=True)
     return result
 
 
 def compact_nightly(*, reschedule_on_busy=False, **context):
     result = compaction_step(
         context=context,
-        tables=BRONZE_COMPACTION_TABLES,
+        tables=scheduled_compaction_tables(),
         deadline=nightly_deadline(),
         rotation=datetime.now(timezone.utc).date().toordinal(),
     )

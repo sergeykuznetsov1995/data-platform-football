@@ -1023,3 +1023,106 @@ def test_run_compaction_honors_tm_maintenance_skipped_on_both_paths(runner, monk
     assert res_del["targets"]["transfermarkt_market_value_points"] == "skipped"
     assert res_del["failures"] == []
     assert res_del["portions"] == 1
+
+
+def test_scheduled_compaction_excludes_isolated_sofascore_schedule_and_includes_clubelo(monkeypatch):
+    monkeypatch.delenv("BRONZE_COMPACTION_EXCLUDE_TABLES", raising=False)
+    scheduled = compaction.scheduled_compaction_tables()
+    assert "sofascore_schedule" in compaction.BRONZE_COMPACTION_TABLES
+    assert "sofascore_schedule" not in scheduled
+    for table in ("clubelo_rank_snapshot", "clubelo_result", "clubelo_fixture", "clubelo_raw_page"):
+        assert table in compaction.BRONZE_COMPACTION_TABLES
+        assert table in scheduled
+    assert "clubelo_ratings_historical" not in scheduled
+
+    monkeypatch.setenv("BRONZE_COMPACTION_EXCLUDE_TABLES", "espn_match, fbref_schedule")
+    override = compaction.scheduled_compaction_tables()
+    assert "sofascore_schedule" in override
+    assert "espn_match" not in override
+    assert "fbref_schedule" not in override
+
+
+def test_clean_compaction_succeeds_under_concurrent_writes_when_targeted_files_vanish(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["espn_match"])
+    monkeypatch.setattr(
+        maintenance,
+        "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult(
+            (("s3://clean/a.parquet", 10), ("s3://clean/b.parquet", 20)), 0, "p1"
+        ),
+    )
+    monkeypatch.setattr(maintenance, "_compact_exact_files", lambda *_a, **_kw: {})
+    # Total table files grew 50 -> 55 due to concurrent partition writes, while remaining == 0.
+    counts = iter([50, 0, 55])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    res = compaction.run_compaction(tables=("espn_match",), deadline=runner, max_portions=1)
+    assert res["failures"] == []
+    assert res["targets"]["espn_match"] == "pending"
+
+
+def test_prune_stale_compaction_checkpoints_preserves_budget_and_newest_keys(monkeypatch):
+    from contextlib import contextmanager
+    import json
+    import sys
+    from types import ModuleType
+
+    class FakeKeyCol:
+        def like(self, pattern):
+            return pattern
+
+    class FakeVar:
+        key = FakeKeyCol()
+
+        def __init__(self, row_id, key, val):
+            self.id = row_id
+            self.key = key
+            self.val = val
+
+    budget_row = FakeVar(1, "bronze_compaction_shared_budget", json.dumps({"window": "2026-12-13"}))
+    unrelated = FakeVar(2, "bronze_compaction_notes", "keep")
+    checkpoints = [
+        FakeVar(
+            10 + idx,
+            f"bronze_compaction_{idx:064x}",
+            json.dumps({"deadline": f"2026-12-{idx + 1:02d}T05:00:00+00:00"}),
+        )
+        for idx in range(6)
+    ]
+    store = [budget_row, unrelated, *checkpoints]
+
+    class FakeSession:
+        def execute(self, _stmt):
+            pass
+
+        def query(self, _model):
+            return self
+
+        def filter(self, _pred):
+            return self
+
+        def all(self):
+            return [r for r in store if r.key.startswith("bronze_compaction_")]
+
+        def delete(self, row):
+            store.remove(row)
+
+    @contextmanager
+    def create_session():
+        yield FakeSession()
+
+    sess_mod = ModuleType("airflow.utils.session")
+    sess_mod.create_session = create_session
+    monkeypatch.setitem(sys.modules, "airflow.utils.session", sess_mod)
+    monkeypatch.setattr(sys.modules["airflow.models"], "Variable", FakeVar)
+
+    deleted = compaction._prune_stale_compaction_checkpoints(
+        keep=3, current_key=f"bronze_compaction_{0:064x}"
+    )
+    assert deleted == 2
+    remaining_keys = {r.key for r in store}
+    assert "bronze_compaction_shared_budget" in remaining_keys
+    assert "bronze_compaction_notes" in remaining_keys
+    assert f"bronze_compaction_{0:064x}" in remaining_keys
+    assert f"bronze_compaction_{3:064x}" in remaining_keys
+    assert f"bronze_compaction_{4:064x}" in remaining_keys
+    assert f"bronze_compaction_{5:064x}" in remaining_keys

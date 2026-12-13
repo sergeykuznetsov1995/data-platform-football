@@ -75,6 +75,7 @@ with DAG(
     PythonOperator(
         task_id="maintain_iceberg_tables",
         python_callable=_maintain,
+        pool="iceberg_maintenance_pool",
         # One task sweeps ~400 tables incl. orphan scans; the 30 min
         # SILVER_ARGS default is too short for it.
         execution_timeout=timedelta(hours=3),
