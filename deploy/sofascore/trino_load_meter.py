@@ -356,7 +356,7 @@ def classify(event, monitor_user):
         else:
             continue
         hints.add(qualified)
-        if match[1]:
+        if match[1] and not (match[1] == "from" and re.search(r"\bdelete\s+$", clean_sql[: match.start()])):
             read_hints.add(qualified)
     for match in UNQUAL_REFERENCE.finditer(clean_sql):
         keyword, table_part = match[1], match[2]
@@ -367,7 +367,9 @@ def classify(event, monitor_user):
             continue
         qualified = _resolve_unqualified(table_part, reads, writes)
         hints.add(qualified)
-        if keyword in ("from", "join", "using"):
+        if keyword in ("from", "join", "using") and not (
+            keyword == "from" and re.search(r"\bdelete\s+$", clean_sql[: match.start()])
+        ):
             read_hints.add(qualified)
 
     stats = event.get("statistics")
