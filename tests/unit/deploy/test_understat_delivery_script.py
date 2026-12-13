@@ -89,6 +89,9 @@ class Stand:
         self.installed = tmp / "understat-auto-deliver.sh"
         self.installed.write_text(self.installed_text, encoding="utf-8")
         self.installed.chmod(0o755)
+        guard_copy = tmp / "dpf_safe_auto_deliver_guard.py"
+        guard_copy.write_text((ROOT / "deploy" / "shared" / "safe_auto_deliver_guard.py").read_text(encoding="utf-8"), encoding="utf-8")
+        guard_copy.chmod(0o755)
         self.source = tmp / "source"
         self.source.mkdir()
         _git(self.source, "init", "-q", "-b", "master")
@@ -151,11 +154,26 @@ exec /bin/date -u -d "$(cat {ss}/now)" "${{args[@]}}"
         _script(self.stubs / "curl", f'printf "%s\\n" "$*" >> {ss}/tg.log; echo \'{{"ok":true}}\'\n')
         _script(self.stubs / "pgrep", "exit 1\n")
         _script(self.stubs / "sleep", "exit 0\n")
+        _script(self.stubs / "gh", f'''mode=$(cat {ss}/gh_ci_mode 2>/dev/null || echo green)
+endpoint="${{2:-}}"
+case "$mode" in
+  error) echo "gh api error" >&2; exit 1 ;;
+  pending) st="in_progress"; concl="null" ;;
+  failed) st="completed"; concl='"failure"' ;;
+  *) st="completed"; concl='"success"' ;;
+esac
+if [[ "$endpoint" == *"/check-runs"* ]]; then
+  printf '{{"total_count":1,"check_runs":[{{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}}]}}\\n' "$st" "$concl"
+else
+  printf '{{"state":"pending","statuses":[]}}\\n'
+fi
+''')
 
     def run(self, *args: str) -> subprocess.CompletedProcess:
         env = {
             "HOME": str(self.tmp), "TREE": str(self.tree), "REPO": str(self.repo),
             "STATE": str(self.state), "OUT": str(self.out), "TG_ENV": str(self.tg_env),
+            "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
         }
         return subprocess.run(
             ["bash", str(self.installed), *args], env=env, capture_output=True, text=True, timeout=120,
@@ -414,3 +432,23 @@ def test_allowed_lag_does_not_cover_other_shared_files(stand: Stand) -> None:
     (stand.tree / "dags/utils/config.py").write_text(LAG_BODY, encoding="utf-8")
     res = stand.run()
     assert res.returncode == 1 and "ОТМЕНА: общий модуль dags/utils/config.py в бою ≠ master" in stand.log()
+
+
+def test_needs_owner_and_ci_failed_hold_understat_without_latch(stand: Stand) -> None:
+    (stand.ss / "gh_ci_mode").write_text("failed\n", encoding="utf-8")
+    sha_ci = stand.master({MAIN: "VERSION = 2\n"})
+    assert stand.run().returncode == 0
+    assert stand.accepted() == stand.base
+    assert not (stand.state / f"understat-auto-deliver-attempted-{sha_ci[:12]}").exists()
+
+    (stand.ss / "gh_ci_mode").write_text("green\n", encoding="utf-8")
+    sha_contract = stand.master({"scrapers/understat/contracts.py": "PARSER_VERSION = 'v9'\n"})
+    assert stand.run().returncode == 0
+    assert stand.accepted() == stand.base
+    assert (stand.state / "understat-needs-owner.json").is_file()
+    assert not (stand.state / f"understat-auto-deliver-attempted-{sha_contract[:12]}").exists()
+
+    (stand.state / f"understat-owner-approved-{sha_contract}").touch()
+    assert stand.run().returncode == 0
+    assert stand.accepted() == sha_contract
+    assert stand.tree_text(MAIN) == "VERSION = 2\n"

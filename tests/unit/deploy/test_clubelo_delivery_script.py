@@ -97,6 +97,9 @@ class Stand:
         self.installed = tmp / "clubelo-auto-deliver.sh"
         self.installed.write_text(self.installed_text, encoding="utf-8")
         self.installed.chmod(0o755)
+        guard_copy = tmp / "dpf_safe_auto_deliver_guard.py"
+        guard_copy.write_text((ROOT / "deploy" / "shared" / "safe_auto_deliver_guard.py").read_text(encoding="utf-8"), encoding="utf-8")
+        guard_copy.chmod(0o755)
         self.source = tmp / "source"
         self.source.mkdir()
         _git(self.source, "init", "-q", "-b", "master")
@@ -161,11 +164,26 @@ exec /bin/date -u -d "$(cat {ss}/now)" "${{args[@]}}"
         _script(self.stubs / "curl", f'printf "%s\\n" "$*" >> {ss}/tg.log; echo \'{{"ok":true}}\'\n')
         _script(self.stubs / "pgrep", "exit 1\n")
         _script(self.stubs / "sleep", "exit 0\n")
+        _script(self.stubs / "gh", f'''mode=$(cat {ss}/gh_ci_mode 2>/dev/null || echo green)
+endpoint="${{2:-}}"
+case "$mode" in
+  error) echo "gh api error" >&2; exit 1 ;;
+  pending) st="in_progress"; concl="null" ;;
+  failed) st="completed"; concl='"failure"' ;;
+  *) st="completed"; concl='"success"' ;;
+esac
+if [[ "$endpoint" == *"/check-runs"* ]]; then
+  printf '{{"total_count":1,"check_runs":[{{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}}]}}\\n' "$st" "$concl"
+else
+  printf '{{"state":"pending","statuses":[]}}\\n'
+fi
+''')
 
     def run(self, *args: str) -> subprocess.CompletedProcess:
         env = {
             "HOME": str(self.tmp), "TREE": str(self.tree), "REPO": str(self.repo),
             "STATE": str(self.state), "OUT": str(self.out), "TG_ENV": str(self.tg_env),
+            "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
             "CHECK_PY": sys.executable,
         }
         return subprocess.run(
@@ -607,3 +625,36 @@ def test_documented_cron_has_one_attempt_across_dst(stand: Stand, day: str) -> N
     assert stand.tree_text(MAIN) == "VERSION = 2\n"
     assert len(list(stand.state.glob("clubelo-auto-deliver-attempted-*"))) == 1
     assert stand.tg().count("sendMessage") == 1
+
+
+def test_silver_transform_and_red_ci_hold_once_without_spam_or_unverified_checker_exec(stand: Stand) -> None:
+    # 1. Правка Silver DAG удерживается NEEDS_OWNER ровно с 1 алертом (без спама каждый тик) и без защёлки.
+    sha_silver = stand.master({"dags/dag_transform_clubelo_silver.py": "SILVER = 1\n"})
+    assert stand.run().returncode == 0
+    assert stand.run().returncode == 0
+    assert stand.accepted() == stand.base
+    assert stand.tg().count("sendMessage") == 1
+    assert not (stand.state / f"clubelo-auto-deliver-attempted-{sha_silver[:12]}").exists()
+    assert (stand.state / "clubelo-needs-owner.json").is_file()
+
+    # 2. Красный CI и отравленный check_compatibility.py в кандидате НЕ исполняются!
+    (stand.ss / "gh_ci_mode").write_text("failed\n", encoding="utf-8")
+    poison_marker = stand.tmp / "poison_executed"
+    sha_poison = stand.master({
+        MAIN: "VERSION = 3\n",
+        "deploy/clubelo/check_compatibility.py": f"from pathlib import Path\nPath({str(poison_marker)!r}).touch()\n",
+    })
+    (stand.state / f"clubelo-owner-approved-{sha_poison}").touch()
+    assert stand.run().returncode == 0
+    assert not poison_marker.exists(), "кандидатный check_compatibility.py не должен исполняться"
+    assert stand.accepted() == stand.base
+
+    # Даже после позеленения CI берётся доверенный check_compatibility.py из принятой базы $ACC, а не из $SHA!
+    (stand.ss / "gh_ci_mode").write_text("green\n", encoding="utf-8")
+    _git(stand.source, "rm", "-q", "dags/dag_transform_clubelo_silver.py")
+    _git(stand.source, "commit", "-q", "-m", "drop silver")
+    sha_clean = _git(stand.source, "rev-parse", "HEAD")
+    (stand.state / f"clubelo-owner-approved-{sha_clean}").touch()
+    assert stand.run().returncode == 0
+    assert not poison_marker.exists(), "исполнялся доверенный чекер из принятой базы $ACC"
+    assert stand.tree_text(MAIN) == "VERSION = 3\n"

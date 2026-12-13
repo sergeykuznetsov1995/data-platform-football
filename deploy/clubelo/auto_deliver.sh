@@ -216,6 +216,36 @@ ACC=$(cat "$ACCEPTED_F" 2>/dev/null)
   || stop "автомат не знает базы: $ACCEPTED_F пуст/не SHA/нет такого коммита — посей руками (README)"
 [ "$(md5sum < "$SELF" | cut -c1-32)" = "$(g show "$SHA:deploy/clubelo/auto_deliver.sh" 2>/dev/null | md5sum | cut -c1-32)" ] \
   || stop "копия автомата отстала от master ${SHA:0:7}, переустанови: cp из master (README)"
+if [ "$ACC" != "$SHA" ]; then
+  SELF_DIR=$(dirname "$(readlink -f "$SELF")")
+  SAFE_GUARD=""
+  for cand in "${SAFE_AUTO_DELIVER_GUARD:-}" \
+              "$SELF_DIR/../shared/safe_auto_deliver_guard.py" \
+              "$SELF_DIR/dpf_safe_auto_deliver_guard.py" \
+              "/usr/local/libexec/dpf-safe-auto-deliver-guard"; do
+    if [ -n "$cand" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then
+      SAFE_GUARD="$cand"
+      break
+    fi
+  done
+  [ -n "$SAFE_GUARD" ] || stop "не найден safe_auto_deliver_guard.py — автодоставка ${SHA:0:7} удержана fail-closed"
+  GUARD_ARGS=(--source clubelo --repo "$REPO" --prod-sha "$ACC" --target-sha "$SHA" --state-dir "$STATE" --check-ci)
+  [ "$MODE" = --check ] && GUARD_ARGS+=(--read-only-state)
+  GUARD_OUT=$(python3 "$SAFE_GUARD" "${GUARD_ARGS[@]}" 2>&1); grc=$?
+  if [ "$grc" != 0 ]; then
+    guard_flat=$(printf '%s' "$GUARD_OUT" | tr '\n' ' ')
+    log "Safe Auto-Deliver/CI удержал ${SHA:0:12} (код $grc): $guard_flat"
+    [ "$MODE" = --check ] && exit 1
+    if [ "$grc" != 11 ]; then
+      GSAID="$STATE/clubelo-guard-said-${SHA:0:12}-$grc"
+      if [ ! -e "$GSAID" ] && [ ! -L "$GSAID" ]; then
+        journal "удержано Safe Auto-Deliver/CI (код $grc)"
+        tg "⏸ ClubElo: коммит ${SHA:0:7} удержан Safe Auto-Deliver / GitHub CI (код $grc): $guard_flat" && touch "$GSAID"
+      fi
+    fi
+    exit 0
+  fi
+fi
 # Кандидат фиксирован SHA; shared целиком заменяются снимком боя, включая удаления.
 COMPAT_BLOCKED="$STATE/clubelo-compat-blocked-${SHA:0:12}-$(shared_sig)"
 if [ "$MODE" = night ] && [ -f "$COMPAT_BLOCKED" ]; then
@@ -225,7 +255,20 @@ fi
 COMPAT=$(mktemp -d) || stop "ОТМЕНА: временная копия"
 trap 'rm -rf "${COMPAT:?}"; [ -z "${CHECK_WORK:-}" ] || rm -rf "${CHECK_WORK:?}"' EXIT
 g archive "$SHA" | tar -x -C "$COMPAT" || stop "ОТМЕНА: git archive кандидата"
-CHECKER="$COMPAT/deploy/clubelo/check_compatibility.py"
+CHECKER=""
+for cand in "${CLUBELO_CHECKER:-}" \
+            "$(dirname "$(readlink -f "$SELF")")/check_compatibility.py" \
+            "/usr/local/libexec/clubelo-check-compatibility.py"; do
+  if [ -n "$cand" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then
+    CHECKER="$cand"
+    break
+  fi
+done
+if [ -z "$CHECKER" ]; then
+  CHECKER="$COMPAT/.trusted_check_compatibility.py"
+  g show "$ACC:deploy/clubelo/check_compatibility.py" > "$CHECKER" \
+    || stop "ОТМЕНА: нет доверенного check_compatibility.py в базе ${ACC:0:7}"
+fi
 CHECK_PY="${CHECK_PY:-/root/.venvs/dpf-test/bin/python}"
 # Внешний timeout покрывает также чтение/копирование и ошибки тестового окружения.
 # 990 с: внутренний бюджет чекера поднят до 900 с — набор ClubElo вырос до ~442 с (21.11).

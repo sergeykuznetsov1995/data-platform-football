@@ -127,10 +127,33 @@ def _barrier_stub_cases(tmp_path: Path) -> str:
     )
 
 
+def _ensure_gh_stub(stubs: Path, tmp_path: Path) -> None:
+    if (stubs / "gh").exists():
+        return
+    _stub(
+        stubs,
+        "gh",
+        f'mode=$(cat "{tmp_path}/gh_ci_mode" 2>/dev/null || echo green)\n'
+        'endpoint="${2:-}"\n'
+        'case "$mode" in\n'
+        '  error) echo "gh api error" >&2; exit 1 ;;\n'
+        '  pending) st="in_progress"; concl="null" ;;\n'
+        '  failed) st="completed"; concl=\'"failure"\' ;;\n'
+        '  *) st="completed"; concl=\'"success"\' ;;\n'
+        'esac\n'
+        'if [[ "$endpoint" == *"/check-runs"* ]]; then\n'
+        '  printf \'{"total_count":1,"check_runs":[{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}]}\\n\' "$st" "$concl"\n'
+        'else\n'
+        '  printf \'{"state":"pending","statuses":[]}\\n\'\n'
+        'fi\n',
+    )
+
+
 def _install(tmp_path: Path, stubs: Path) -> Path:
     """Копия deploy/fotmob как после `install` рунбука (скрипты рядом, автомат зовёт
     b6_deliver.sh по соседству) с ровно одной правкой: фиксированный PATH автомата
     получает впереди каталог заглушек. Возвращает путь установленного автомата."""
+    _ensure_gh_stub(stubs, tmp_path)
     libexec = tmp_path / "libexec"
     libexec.mkdir()
     for src in (AUTO, B6, ALERT, ENV_SH, DEPLOY / "delivery_barrier.sh"):
@@ -140,6 +163,10 @@ def _install(tmp_path: Path, stubs: Path) -> Path:
             text = text.replace(PATH_LINE, PATH_LINE.replace("export PATH=", f"export PATH={stubs}:"))
         (libexec / src.name).write_text(text, encoding="utf-8")
         (libexec / src.name).chmod(0o755)
+    guard_src = DEPLOY.parent / "shared" / "safe_auto_deliver_guard.py"
+    guard_dst = libexec / "dpf_safe_auto_deliver_guard.py"
+    guard_dst.write_text(guard_src.read_text(encoding="utf-8"), encoding="utf-8")
+    guard_dst.chmod(0o755)
     return libexec / AUTO.name
 
 
@@ -149,9 +176,11 @@ def _run(script: Path, *args: str, env_file: Path, stubs: Path | None = None, ex
         "PATH": os.environ["PATH"],
         "HOME": os.environ.get("HOME", "/nonexistent"),
         "FOTMOB_ENV_FILE": str(env_file),
+        "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
         "LANG": "C.UTF-8",
     }
     if stubs is not None:
+        _ensure_gh_stub(stubs, env_file.parent)
         env["PATH"] = f"{stubs}:{env['PATH']}"
     if extra_env:
         env.update(extra_env)
@@ -2065,3 +2094,35 @@ def test_untouched_barrier_failure_escalates_when_rollback_cannot_be_confirmed(t
     sent = w["sent"].read_text(encoding="utf-8")
     assert "барьер доставки не подтверждён" in sent
     assert "предполётная проверка" not in sent
+
+
+@pytest.mark.unit
+def test_ci_pending_and_ci_failed_hold_fotmob_delivery_without_burning_latch(tmp_path: Path) -> None:
+    """Жёлтый или красный GitHub CI удерживает автодоставку FotMob ДО создания суточной
+    защёлки ATTEMPTED; после перехода CI в green тот же тик доставляет пакет."""
+    w = _phase2_world(tmp_path, "")
+    _git(w["repo"], "checkout", "-q", "--detach", w["one"])
+    (w["state"] / "fotmob-b6-accepted").unlink()
+    w["log"].write_text("")
+    validation = Path(w["values"]["FOTMOB_VALIDATION_ROOT"])
+    _git(tmp_path, "clone", "-q", str(w["repo"]), str(validation))
+    _git(validation, "checkout", "-q", "--detach", w["two"])
+    _date_stub(w["stubs"], "2000")
+    w["values"]["FOTMOB_REPOSITORY_MD5"] = w["values"]["FOTMOB_NEW_CODE_MD5"]
+    _write_env(w["env_file"], **w["values"])
+    (w["state"] / "fotmob-campaign.hold").touch()
+
+    ci_mode_file = tmp_path / "gh_ci_mode"
+    ci_mode_file.write_text("pending\n", encoding="utf-8")
+    proc_pending = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"])
+    assert proc_pending.returncode == 0
+    assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
+    assert not list(w["state"].glob("fotmob-auto-deliver-attempted-*"))
+    assert "CI_PENDING" in w["log"].read_text(encoding="utf-8")
+
+    ci_mode_file.write_text("failed\n", encoding="utf-8")
+    proc_failed = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"])
+    assert proc_failed.returncode == 0
+    assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
+    assert not list(w["state"].glob("fotmob-auto-deliver-attempted-*"))
+    assert "код 12" in w["log"].read_text(encoding="utf-8")

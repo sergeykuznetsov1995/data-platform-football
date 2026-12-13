@@ -28,6 +28,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPLOY = ROOT / "deploy" / "sofascore"
+SHARED_GUARD = ROOT / "deploy" / "shared" / "safe_auto_deliver_guard.py"
 ENV_SH = DEPLOY / "env.sh"
 AUTO = DEPLOY / "auto_deliver.sh"
 # Фиксированный PATH автомата (cron-гигиена): заглушки из PATH окружения он не видит.
@@ -289,6 +290,24 @@ exec /usr/bin/flock "$@"
         self.put("import_error", "0")
         self.put("busy", "0")
         self._flock_stub()
+        _script(
+            self.stubs, "gh",
+            '''S="${STUB_STATE:?}"
+mode=$(cat "$S/gh_ci_mode" 2>/dev/null || echo green)
+endpoint="${2:-}"
+case "$mode" in
+  error) echo "gh api error" >&2; exit 1 ;;
+  pending) st="in_progress"; concl="null" ;;
+  failed) st="completed"; concl='"failure"' ;;
+  *) st="completed"; concl='"success"' ;;
+esac
+if [[ "$endpoint" == *"/check-runs"* ]]; then
+  printf '{"total_count":1,"check_runs":[{"id":1,"name":"unit-suite","status":"%s","conclusion":%s}]}\\n' "$st" "$concl"
+else
+  printf '{"state":"pending","statuses":[]}\\n'
+fi
+''',
+        )
         self.put("gw_health", "healthy")
         self.put("gw_memory", "1073741824")
         self.put("gw_project", "sofascore-gw")
@@ -435,6 +454,9 @@ exit 0
         for src in (AUTO, ENV_SH):
             (libexec / src.name).write_text(_installed_text(src, self.stubs), encoding="utf-8")
             (libexec / src.name).chmod(0o755)
+        guard_copy = libexec / "dpf_safe_auto_deliver_guard.py"
+        guard_copy.write_text(SHARED_GUARD.read_text(encoding="utf-8"), encoding="utf-8")
+        guard_copy.chmod(0o755)
         return libexec / AUTO.name
 
     def run(self, *, keep_copy: bool = False, **extra: str) -> subprocess.CompletedProcess:
@@ -447,6 +469,7 @@ exit 0
             "LANG": "C.UTF-8",
             "SOFASCORE_ENV_FILE": str(self.env_file),
             "STUB_STATE": str(self.stub_state),
+            "AUTO_DELIVER_GITHUB_REPO": "sergeykuznetsov1995/data-platform-football",
             "ACCEPT_WAIT": "40",
             "ACCEPT_POLL": "20",
             "ROLLBACK_IDLE_WAIT": "0",
@@ -1660,24 +1683,28 @@ def test_a_matching_automat_is_verified_before_the_delivery(stand: Stand) -> Non
 
 
 @pytest.mark.unit
-def test_a_stale_automat_installs_itself_from_the_release_and_delivers_next_tick(stand: Stand) -> None:
-    """Копия ≠ релиз впервые → установлена из релиза атомарно, md5 совпал, тик вышел без
-    выката и без защёлки; следующий тик (уже новой копией) доставил."""
+def test_a_stale_automat_holds_on_needs_owner_and_delivers_after_owner_sync(stand: Stand) -> None:
+    """Контракт Safe Auto-Deliver (ADL-P0-01): правка auto_deliver.sh в master без допуска
+    владельца удерживается с NEEDS_OWNER без самоперезаписи и без защёлки; после явного допуска
+    и ручной синхронизации установленной копии доставка проходит."""
     _advance_master(stand, "# новая версия автомата\n")
     stand.watchdog_pids()
-    proc = stand.run()
+    copy = stand.install()
+    orig_md5 = _md5(copy)
+    proc = stand.run(keep_copy=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr + stand.log_text()
-    copy = stand.tmp / "libexec" / AUTO.name
-    assert _md5(copy) == _md5(stand.new_tree / "deploy" / "sofascore" / AUTO.name)
-    assert copy.stat().st_mode & 0o777 == 0o755
-    assert "автомат обновлён из релиза" in stand.log_text()
-    assert (stand.state / f"sofascore-automat-installed-{stand.new_sha[:8]}").exists()
+    assert _md5(copy) == orig_md5, "самоперезапись отключена"
+    assert "NEEDS_OWNER" in stand.log_text()
+    queue_file = stand.state / "sofascore-needs-owner.json"
+    assert queue_file.is_file()
+    assert '"needs_owner": true' in queue_file.read_text(encoding="utf-8")
     assert not stand.calls("deploy")
     assert not list(stand.state.glob("sofascore-auto-deliver-attempted-*"))
-    assert not list((stand.tmp / "libexec").glob(".*install-tmp"))
-    rec = _window(stand, stand.today)
-    assert rec["AUTOMAT"] == "installed" and "OUTCOME" not in rec, rec
 
+    # Явный допуск владельца + ручная синхронизация установленной копии → доставка успешна.
+    (stand.state / f"sofascore-owner-approved-{stand.new_sha}").touch()
+    copy.write_text((stand.source / "deploy" / "sofascore" / AUTO.name).read_text(encoding="utf-8"), encoding="utf-8")
+    copy.chmod(0o755)
     stand.put("now_epoch", str(_epoch("2026-09-03 03:35:00")))
     proc = stand.run(keep_copy=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr + stand.log_text()
@@ -1700,28 +1727,39 @@ def _assert_mismatch(stand: Stand, proc: subprocess.CompletedProcess, copy_md5: 
 
 
 @pytest.mark.unit
-def test_a_stale_automat_after_an_install_is_a_red_night(stand: Stand) -> None:
-    """Копия ≠ релиз, а отметка об установке из этого релиза уже стоит → красный маркер,
-    запись failed, доставки нет, тревога."""
+def test_a_stale_automat_even_when_owner_approved_refuses_self_overwrite_and_fails_closed(stand: Stand) -> None:
+    """Даже при наличии маркера owner-approved несинхронизированная копия на диске НЕ
+    перезаписывает себя под root, а закрывает попытку failed/mismatch."""
     _advance_master(stand, "# новая версия автомата\n")
     stand.watchdog_pids()
-    (stand.state / f"sofascore-automat-installed-{stand.new_sha[:8]}").touch()
+    (stand.state / f"sofascore-owner-approved-{stand.new_sha}").touch()
     copy_md5 = _md5(stand.install())
     _assert_mismatch(stand, stand.run(keep_copy=True), copy_md5)
 
 
 @pytest.mark.unit
-def test_an_automat_that_cannot_install_itself_is_a_red_night(stand: Stand) -> None:
-    """Каталог копии недоступен на запись (стенд идёт от root, поэтому невозможность записи
-    изображается каталогом на месте временного файла установки) → то же, что выше."""
-    _advance_master(stand, "# новая версия автомата\n")
+def test_ci_pending_and_ci_failed_hold_delivery_without_burning_latch(stand: Stand) -> None:
+    """Жёлтый CI (pending) и красный CI (failed) удерживают доставку без защёлки ATTEMPTED;
+    после позеленения CI тот же коммит доставляется."""
     stand.watchdog_pids()
-    copy_md5 = _md5(stand.install())
-    blocker = stand.tmp / "libexec" / f".{AUTO.name}.install-tmp"
-    blocker.mkdir()
-    (blocker / "keep").touch()
-    _assert_mismatch(stand, stand.run(keep_copy=True), copy_md5)
-    assert "установка копии из релиза не удалась" in _window(stand, stand.today)["REASON"]
+    stand.put("gh_ci_mode", "pending")
+    proc_pending = stand.run()
+    assert proc_pending.returncode == 0
+    assert "CI_PENDING" in stand.log_text()
+    assert not stand.calls("deploy")
+    assert not list(stand.state.glob("sofascore-auto-deliver-attempted-*"))
+
+    stand.put("gh_ci_mode", "failed")
+    proc_failed = stand.run()
+    assert proc_failed.returncode == 0
+    assert "код 12" in stand.log_text()
+    assert not stand.calls("deploy")
+    assert not list(stand.state.glob("sofascore-auto-deliver-attempted-*"))
+
+    stand.put("gh_ci_mode", "green")
+    proc_green = stand.run()
+    assert proc_green.returncode == 0, proc_green.stdout + proc_green.stderr + stand.log_text()
+    assert len(stand.calls("deploy")) == 1
 
 
 # ---- #1265 / #1362: запись окна ------------------------------------------------------------
@@ -1945,6 +1983,7 @@ def test_an_instance_loaded_before_the_self_install_does_not_deliver(stand: Stan
     тем временем заменили релизом. Сверка по файлу сказала бы «сверен», и доставку повёл бы
     старый код. Сверяется то, что исполняется: тик без доставки, без защёлки и без отметок."""
     _advance_master(stand, "# новая версия автомата\n")
+    (stand.state / f"sofascore-owner-approved-{stand.new_sha}").touch()
     stand.watchdog_pids()
     copy = stand.install()
     old_md5 = _md5(copy)
