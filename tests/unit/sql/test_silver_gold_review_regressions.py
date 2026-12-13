@@ -414,7 +414,7 @@ def test_fct_standings_scope_gating_tiebreak_and_multigroup_dedup():
     con.execute("CREATE TABLE gold.dim_season (season VARCHAR)")
     con.execute("INSERT INTO gold.dim_season VALUES ('2026')")
 
-    ts = TIMESTAMP = datetime(2026, 6, 20, 12, 0, 0)
+    ts = datetime(2026, 6, 20, 12, 0, 0)
     con.execute(
         """
         INSERT INTO silver.sofascore_league_table VALUES
