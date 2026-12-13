@@ -163,6 +163,7 @@ class WhoScoredTrinoManager(TrinoTableManager):
         if "query_max_run_time" in self._session_properties:
             raise ValueError("Set query_max_run_seconds to bound the server run time")
         self._session_properties["query_max_run_time"] = f"{query_max_run_seconds}s"
+        self._session_properties.setdefault("enable_dynamic_filtering", "false")
         self.budget = shared_budget() if budget is None else budget
 
     @property
@@ -189,6 +190,7 @@ class WhoScoredTrinoManager(TrinoTableManager):
             http_scheme="https",
             auth=trino.auth.BasicAuthentication(self.user, self._password),
             verify=False,  # same self-signed source endpoint as the shared client
+            request_timeout=300.0,
             session_properties=self._session_properties,
             # Retrying an initial POST can publish a second, ambiguous write.
             max_attempts=1,
