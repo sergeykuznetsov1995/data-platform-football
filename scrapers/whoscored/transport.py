@@ -2226,7 +2226,7 @@ class WhoScoredTransport:
             try:
                 self._validate(response, validator)
             except WhoScoredTransportError as exc:
-                if exc.kind is FailureKind.CONTENT:
+                if exc.kind is FailureKind.CONTENT and response.content:
                     self._store_response(key, response)
                 raise
             return response
@@ -2275,6 +2275,7 @@ class WhoScoredTransport:
                         and exc.kind in {
                             FailureKind.HTTP_STATUS,
                             FailureKind.TIMEOUT,
+                            FailureKind.CONTENT,
                         }
                     )
                     if not retryable_direct or attempt + 1 >= self.direct_http_attempts:
@@ -2384,7 +2385,7 @@ class WhoScoredTransport:
                     self._drop_browser_session(
                         self._direct_fs, TransportRoute.DIRECT_FLARESOLVERR
                     )
-                    if exc.kind is FailureKind.CONTENT:
+                    if exc.kind is FailureKind.CONTENT and browser.content:
                         self._store_response(key, browser)
                     raise
                 member_blaming_browser = (
@@ -2409,6 +2410,7 @@ class WhoScoredTransport:
                         FailureKind.TIMEOUT,
                         FailureKind.BROWSER,
                         FailureKind.PROXY,
+                        FailureKind.CONTENT,
                     }
                     and attempt + 1 < self.direct_browser_attempts
                 ):
@@ -2443,7 +2445,7 @@ class WhoScoredTransport:
                     if before_network is not None:
                         before_network()
                     continue
-                if exc.kind is FailureKind.CONTENT:
+                if exc.kind is FailureKind.CONTENT and browser.content:
                     self._store_response(key, browser)
                 raise
             return _store(browser)
@@ -2566,8 +2568,7 @@ class WhoScoredTransport:
                     gated.append((index, item, True))
                     break
                 except WhoScoredTransportError as exc:
-                    if exc.kind is FailureKind.CONTENT:
-                        assert direct is not None
+                    if exc.kind is FailureKind.CONTENT and direct is not None and direct.content:
                         self._store_response(item.cache_key, direct)
                     if self._source_inconclusive(item.url):
                         self._direct_gate_circuits.discard(gate_key)
@@ -2575,6 +2576,7 @@ class WhoScoredTransport:
                     retryable_direct = exc.retryable and exc.kind in {
                         FailureKind.HTTP_STATUS,
                         FailureKind.TIMEOUT,
+                        FailureKind.CONTENT,
                     }
                     if retryable_direct and attempt + 1 < self.direct_http_attempts:
                         self._wait_before_direct_http_retry(attempt)
@@ -2714,7 +2716,7 @@ class WhoScoredTransport:
                         if exc.source_wide:
                             source_wide_cf = source_wide_cf or exc
                     except WhoScoredTransportError as exc:
-                        if exc.kind is FailureKind.CONTENT:
+                        if exc.kind is FailureKind.CONTENT and browser.content:
                             self._store_response(item.cache_key, browser)
                         last_item_errors[item.cache_key] = exc
                         non_cf_evidence[item.cache_key] = exc
@@ -3918,6 +3920,7 @@ class WhoScoredTransport:
                 kind=FailureKind.CONTENT,
                 url=response.url,
                 route=response.route,
+                retryable=True,
             )
         if validator is None or payload_checked:
             return
