@@ -5394,3 +5394,116 @@ def test_sync_matches_keeps_real_cloudflare_challenge_retryable(tmp_path):
     assert len(repository.failures) == 1
     assert repository.failures[0].state == "retryable"
     assert not raw_store.has(match_page_target(2039095))
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda url: CloudflareChallenge(
+            'FlareSolverr HTTP 500: Probably your IP is banned',
+            url=url,
+            route=TransportRoute.DIRECT_FLARESOLVERR,
+            status_code=500,
+        ),
+        lambda url: WhoScoredTransportError(
+            "HTTP 502",
+            kind=FailureKind.HTTP_STATUS,
+            url=url,
+            route=TransportRoute.DIRECT_HTTP,
+            status_code=502,
+            retryable=False,
+        ),
+        lambda url: WhoScoredTransportError(
+            "empty response",
+            kind=FailureKind.CONTENT,
+            url=url,
+            route=TransportRoute.DIRECT_HTTP,
+            retryable=True,
+        ),
+    ],
+)
+def test_xg_direct_challenge_and_5xx_defer_stage_without_failing_weekly_run(
+    tmp_path, error_factory
+):
+    """#1478: transient FlareSolverr/5xx/empty-body failures defer weekly xG."""
+    service, repo, now, _, fetched, _, version = _xg_service(
+        tmp_path, stages=(700, 701)
+    )
+    _xg_previous(repo, now, version, stages=(700, 701), days_ago=8)
+    original = json.dumps(repo.stage_snapshot, sort_keys=True)
+    prepare = service._prepare_stage_statistics
+
+    def fail_second(**kwargs):
+        if kwargs["stage_id"] == 700:
+            return prepare(**kwargs)
+        raise error_factory(kwargs["url"])
+
+    service._prepare_stage_statistics = fail_second
+    result = service.sync_stage_feeds()
+
+    assert result.status == "success", result.errors
+    assert result.skipped == 1
+    assert result.metadata["stage_xg_deferred"] == [701]
+    assert result.metadata["stage_xg_checked"] == []
+    assert not repo.scope_snapshots
+    assert json.dumps(repo.stage_snapshot, sort_keys=True) == original
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_status"),
+    [
+        (
+            WhoScoredTransportError(
+                "HTTP 502",
+                kind=FailureKind.HTTP_STATUS,
+                url="https://www.whoscored.com/tournaments/36/data/",
+                route=TransportRoute.DIRECT_HTTP,
+                status_code=502,
+                retryable=False,
+            ),
+            "success",
+        ),
+        (
+            WhoScoredTransportError(
+                "empty response",
+                kind=FailureKind.CONTENT,
+                url="https://www.whoscored.com/tournaments/36/data/",
+                route=TransportRoute.DIRECT_HTTP,
+                retryable=True,
+            ),
+            "success",
+        ),
+        (
+            WhoScoredTransportError(
+                "HTTP 404",
+                kind=FailureKind.HTTP_STATUS,
+                url="https://www.whoscored.com/tournaments/36/data/",
+                route=TransportRoute.DIRECT_HTTP,
+                status_code=404,
+                retryable=False,
+            ),
+            "failed",
+        ),
+    ],
+)
+def test_xg_schedule_collection_transport_error_defers_only_transient_failures(
+    tmp_path, exc, expected_status
+):
+    """#1478: transient schedule transport errors defer weekly xG; 4xx stays fatal."""
+    service, repo, now, _, _, _, version = _xg_service(tmp_path, stages=(700, 701))
+    _xg_previous(repo, now, version, stages=(700, 701), days_ago=8)
+
+    def fail_schedule():
+        raise exc
+
+    service._collect_season_schedule = fail_schedule
+    result = service.sync_stage_feeds()
+
+    assert result.status == expected_status
+    assert not repo.scope_snapshots
+    if expected_status == "success":
+        assert result.skipped == 1
+        assert result.metadata["stage_xg_deferred"] == [700, 701]
+        assert result.metadata["stage_xg_checked"] == []
+    else:
+        assert "HTTP 404" in result.errors[0]

@@ -6029,3 +6029,44 @@ def test_cf_marked_page_still_raises_cloudflare_on_ordinary_validator_error():
             "https://www.whoscored.com/Matches/2039095/Live",
             validator=_ordinary_error,
         )
+
+
+@pytest.mark.unit
+def test_empty_http_200_response_retries_and_does_not_crash_raw_cache():
+    """#1478: a 0-byte HTTP 200 payload must retry instead of raising RawStoreError."""
+
+    class StrictRawCache(MemoryRawCache):
+        def store(self, key, payload, sha256):
+            if not payload.content:
+                raise RuntimeError(f"Refusing to store an empty response for {key}")
+            return super().store(key, payload, sha256)
+
+    url = "https://www.whoscored.com/tournaments/25554/data/?d=202611"
+    key = "whoscored:schedule:25554:202611"
+    raw_cache = StrictRawCache()
+    direct = FakeHTTPSession(
+        FakeHTTPResponse(status_code=200, content=b""),
+        FakeHTTPResponse(status_code=200, content=b'{"tournaments":[]}'),
+    )
+    transport, _ = _transport(direct, raw_cache=raw_cache, attempts=2)
+
+    response = transport.fetch(url, cache_key=key)
+    assert response.content == b'{"tournaments":[]}'
+    assert len(direct.calls) == 2
+    assert len(raw_cache.stored) == 1
+
+    always_empty = FakeHTTPSession(
+        FakeHTTPResponse(status_code=200, content=b""),
+        FakeHTTPResponse(status_code=200, content=b""),
+        FakeHTTPResponse(status_code=200, content=b""),
+    )
+    failing_transport, _ = _transport(
+        always_empty,
+        raw_cache=StrictRawCache(),
+        attempts=2,
+    )
+    with pytest.raises(WhoScoredTransportError) as caught:
+        failing_transport.fetch(url, cache_key=key)
+    assert caught.value.kind is FailureKind.CONTENT
+    assert caught.value.retryable is True
+    assert "empty response" in str(caught.value)
