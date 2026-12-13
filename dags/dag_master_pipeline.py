@@ -233,23 +233,38 @@ def resolve_scheduled_fbref_control_run(**context) -> str:
     if str(source_run.get('status') or '').casefold() != 'succeeded':
         raise AirflowException('scheduled FBref control run is not succeeded')
     publication_lock = control.get_publication_lock(source='fbref')
-    if (
-        publication_lock is None
-        or not bool(publication_lock.get('active'))
-        or str(publication_lock.get('owner_run_id')) != str(control_run_id)
-    ):
-        raise AirflowException(
-            'scheduled FBref publication generation is not exclusively locked'
-        )
     from utils.fbref_pipeline_tasks import (
         FBREF_PUBLICATION_LOCK_TTL_SECONDS,
     )
 
-    control.renew_publication_lock(
-        control_run_id,
-        source='fbref',
-        ttl_seconds=FBREF_PUBLICATION_LOCK_TTL_SECONDS,
+    lock_active = publication_lock is not None and bool(
+        publication_lock.get('active')
     )
+    if lock_active:
+        if str(publication_lock.get('owner_run_id')) != str(control_run_id):
+            raise AirflowException(
+                'scheduled FBref publication generation is not exclusively locked'
+            )
+        control.renew_publication_lock(
+            control_run_id,
+            source='fbref',
+            ttl_seconds=FBREF_PUBLICATION_LOCK_TTL_SECONDS,
+        )
+    else:
+        acquirer = getattr(control, 'acquire_publication_lock', None)
+        if not callable(acquirer):
+            raise AirflowException(
+                'scheduled FBref publication generation is not exclusively locked'
+            )
+        acquired = acquirer(
+            control_run_id,
+            dag_id='dag_master_pipeline',
+            ttl_seconds=FBREF_PUBLICATION_LOCK_TTL_SECONDS,
+        )
+        if isinstance(acquired, dict) and not acquired.get('acquired', True):
+            raise AirflowException(
+                'scheduled FBref publication generation is not exclusively locked'
+            )
     return str(control_run_id)
 
 
@@ -490,8 +505,9 @@ def _transfermarkt_gold_gate(**context) -> Dict[str, Any]:
     from airflow.exceptions import AirflowException
 
     conn = tm_v2.connect()
-    cur = conn.cursor()
+    cur = None
     try:
+        cur = conn.cursor()
         state = tm_v2.read_reader_state(cur, allow_missing=True)
         result = state.to_dict()
         if state.active_version != 'v2':
@@ -545,7 +561,8 @@ def _transfermarkt_gold_gate(**context) -> Dict[str, Any]:
         )
         return result
     finally:
-        cur.close()
+        if cur is not None:
+            cur.close()
         conn.close()
 
 
@@ -557,7 +574,7 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
         Pipeline report
     """
     import logging
-    from datetime import datetime as dt
+    from datetime import datetime as dt, timezone
 
     logger = logging.getLogger(__name__)
 
@@ -565,7 +582,7 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
     check_result = ti.xcom_pull(task_ids='check_pipeline_success')
 
     report = {
-        'timestamp': dt.utcnow().isoformat(),
+        'timestamp': dt.now(timezone.utc).isoformat(),
         'pipeline_status': check_result.get('status', 'unknown') if check_result else 'unknown',
         'total_dags': len(INGESTION_DAGS),
         'successful_dags': len(check_result.get('successful_dags', [])) if check_result else 0,
@@ -590,14 +607,24 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
     return report
 
 
+# Quarantined by default (`is_paused_upon_creation=True`, `schedule=None`)
+# while isolated source contours (WhoScored/FotMob/SofaScore/ESPN/TM) own
+# autonomous schedules and FBref Silver (#1634) remains retired.
+MASTER_PIPELINE_SCHEDULE = (
+    SCHEDULES.get('dag_master_pipeline', '0 14 * * *')
+    if os.environ.get('MASTER_PIPELINE_SCHEDULE_ENABLED', '0').strip() == '1'
+    else None
+)
+
 # DAG definition
 with DAG(
     dag_id='dag_master_pipeline',
     default_args=MASTER_ARGS,
     description='Master pipeline orchestrating all data ingestion DAGs',
-    schedule=SCHEDULES.get('dag_master_pipeline', '0 14 * * *'),
+    schedule=MASTER_PIPELINE_SCHEDULE,
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    is_paused_upon_creation=True,
     tags=DAG_TAGS.get('master', ['orchestration', 'master', 'pipeline']),
     max_active_runs=1,
     # Computed from seven sequential 12h source triggers, then the bounded

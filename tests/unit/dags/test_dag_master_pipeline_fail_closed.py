@@ -643,3 +643,51 @@ def test_master_clubelo_trigger_keeps_history_and_watch_off(slot):
     assert gate_daily(**context) is True
     assert gate_history(**context) is False
     assert gate_watch(**context) is False
+
+
+def test_master_dag_is_quarantined_and_paused_upon_creation(monkeypatch):
+    monkeypatch.delenv("MASTER_PIPELINE_SCHEDULE_ENABLED", raising=False)
+    module = _reload_master()
+    assert module.dag._dag_kwargs["is_paused_upon_creation"] is True
+    assert module.dag._dag_kwargs["schedule"] is None
+
+
+def test_master_reacquires_fbref_lock_after_source_run_released_it(
+    monkeypatch,
+):
+    module = _reload_master()
+    import scrapers.fbref.control as control
+
+    expected_id = "22222222-2222-4222-8222-222222222222"
+    acquire = MagicMock(return_value={"acquired": True})
+    store = SimpleNamespace(
+        get_run=lambda run_id: {
+            "run_type": "current",
+            "status": "succeeded",
+        }
+        if run_id == expected_id
+        else None,
+        get_publication_lock=lambda source: {
+            "owner_run_id": None,
+            "active": False,
+        },
+        acquire_publication_lock=acquire,
+        renew_publication_lock=MagicMock(),
+    )
+    monkeypatch.setattr(control.ControlStore, "from_env", lambda: store)
+    monkeypatch.setattr(
+        control, "make_control_run_id", lambda *_a, **_kw: expected_id
+    )
+
+    assert (
+        module.resolve_scheduled_fbref_control_run(
+            logical_date=datetime(2026, 7, 14, 14, tzinfo=timezone.utc)
+        )
+        == expected_id
+    )
+    acquire.assert_called_once_with(
+        expected_id,
+        dag_id="dag_master_pipeline",
+        ttl_seconds=18 * 60 * 60,
+    )
+    store.renew_publication_lock.assert_not_called()
