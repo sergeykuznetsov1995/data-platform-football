@@ -210,10 +210,15 @@ def resolve_scheduled_fbref_control_run(**context) -> str:
 
     from airflow.exceptions import AirflowException
     from scrapers.fbref.control import ControlStore, make_control_run_id
+    from utils.fbref_pipeline_tasks import (
+        FBREF_PUBLICATION_LOCK_TTL_SECONDS,
+        validate_fbref_publication_scope,
+    )
 
+    dag_run = context.get('dag_run')
+    dag = context.get('dag')
     logical_date = context.get('logical_date')
-    if logical_date is None:
-        dag_run = context.get('dag_run')
+    if logical_date is None and dag_run is not None:
         logical_date = getattr(dag_run, 'logical_date', None)
     if logical_date is None:
         raise AirflowException('master run has no logical_date')
@@ -232,32 +237,133 @@ def resolve_scheduled_fbref_control_run(**context) -> str:
         raise AirflowException('scheduled FBref control run is not current')
     if str(source_run.get('status') or '').casefold() != 'succeeded':
         raise AirflowException('scheduled FBref control run is not succeeded')
+
+    caller_dag_id = str(
+        getattr(dag_run, 'dag_id', None)
+        or getattr(dag, 'dag_id', None)
+        or 'dag_master_pipeline'
+    )
+    airflow_run_id = (
+        getattr(dag_run, 'run_id', None) or context.get('run_id')
+    )
+    consumer_run_id = (
+        make_control_run_id(str(airflow_run_id), dag_id='dag_master_pipeline')
+        if caller_dag_id == 'dag_master_pipeline' and airflow_run_id
+        else None
+    )
+
     publication_lock = control.get_publication_lock(source='fbref')
-    if (
-        publication_lock is None
-        or not bool(publication_lock.get('active'))
-        or str(publication_lock.get('owner_run_id')) != str(control_run_id)
+    lock_active = publication_lock is not None and bool(
+        publication_lock.get('active')
+    )
+    if lock_active:
+        owner_id = str(publication_lock.get('owner_run_id'))
+        if owner_id == str(control_run_id) or (
+            consumer_run_id is not None and owner_id == str(consumer_run_id)
+        ):
+            control.renew_publication_lock(
+                owner_id,
+                source='fbref',
+                ttl_seconds=FBREF_PUBLICATION_LOCK_TTL_SECONDS,
+            )
+            return str(control_run_id)
+        raise AirflowException(
+            'scheduled FBref publication generation is not exclusively locked'
+        )
+
+    # `dag_ingest_fbref` releases `publication_lock` in its terminal finalizer
+    # after exporting immutable `fbref_target_scope` rows. Non-releasing callers
+    # (e.g. `dag_sofascore_pipeline`) only validate that exported scope, whereas
+    # `dag_master_pipeline` acquires a fresh `running` publication consumer run
+    # (`ControlStore.acquire_publication_lock` rejects terminal/reused run_ids).
+    if callable(getattr(control, 'get_publication_scope', None)):
+        validate_fbref_publication_scope(control_run_id=control_run_id)
+    if caller_dag_id != 'dag_master_pipeline':
+        return str(control_run_id)
+
+    create_run = getattr(control, 'create_run', None)
+    start_run = getattr(control, 'start_run', None)
+    acquirer = getattr(control, 'acquire_publication_lock', None)
+    if not (
+        consumer_run_id is not None
+        and callable(create_run)
+        and callable(start_run)
+        and callable(acquirer)
     ):
         raise AirflowException(
             'scheduled FBref publication generation is not exclusively locked'
         )
-    from utils.fbref_pipeline_tasks import (
-        FBREF_PUBLICATION_LOCK_TTL_SECONDS,
-    )
+    existing_consumer = control.get_run(consumer_run_id)
+    if existing_consumer is None:
+        create_run(
+            'publication',
+            run_id=consumer_run_id,
+            request_limit=0,
+            byte_limit=0,
+            metadata={
+                'fbref_control_run_id': str(control_run_id),
+                'dag_id': 'dag_master_pipeline',
+            },
+        )
+        start_run(consumer_run_id, reopen_targets=False)
+    elif str(existing_consumer.get('status') or '').casefold() == 'pending':
+        start_run(consumer_run_id, reopen_targets=False)
+    elif str(existing_consumer.get('status') or '').casefold() != 'running':
+        raise AirflowException(
+            f'FBref master publication consumer run {consumer_run_id} is terminal'
+        )
 
-    control.renew_publication_lock(
-        control_run_id,
-        source='fbref',
+    acquired = acquirer(
+        consumer_run_id,
+        dag_id='dag_master_pipeline',
         ttl_seconds=FBREF_PUBLICATION_LOCK_TTL_SECONDS,
     )
+    if isinstance(acquired, dict) and not acquired.get('acquired', True) and not acquired.get('idempotent', False):
+        raise AirflowException(
+            'scheduled FBref publication generation is not exclusively locked'
+        )
     return str(control_run_id)
+
+
+def _release_master_or_source_fbref_lock(
+    *,
+    logical_date,
+    dag_run,
+    context: Dict[str, Any],
+    succeeded: bool,
+) -> dict:
+    from scrapers.fbref.control import ControlStore, make_control_run_id
+    from utils.fbref_pipeline_tasks import release_fbref_publication_lock
+
+    source_logical_date = logical_date - timedelta(hours=8)
+    source_airflow_run_id = f"scheduled__{source_logical_date.isoformat()}"
+    source_control_run_id = make_control_run_id(
+        source_airflow_run_id, dag_id='dag_ingest_fbref'
+    )
+    airflow_run_id = (
+        getattr(dag_run, 'run_id', None) or context.get('run_id')
+    )
+    if airflow_run_id:
+        consumer_run_id = make_control_run_id(
+            str(airflow_run_id), dag_id='dag_master_pipeline'
+        )
+        control = ControlStore.from_env()
+        lock = control.get_publication_lock(source='fbref')
+        if lock is not None and str(lock.get('owner_run_id')) == str(
+            consumer_run_id
+        ):
+            released = release_fbref_publication_lock(
+                control_run_id=consumer_run_id
+            )
+            finisher = getattr(control, 'finish_run', None)
+            if callable(finisher):
+                finisher(consumer_run_id, succeeded=succeeded)
+            return released
+    return release_fbref_publication_lock(control_run_id=source_control_run_id)
 
 
 def release_scheduled_fbref_publication_lock(**context) -> dict:
     """Release only after the exact scheduled source sensor succeeded."""
-
-    from scrapers.fbref.control import make_control_run_id
-    from utils.fbref_pipeline_tasks import release_fbref_publication_lock
 
     dag_run = context.get('dag_run')
     instances = (
@@ -298,15 +404,11 @@ def release_scheduled_fbref_publication_lock(**context) -> dict:
                 logical_date = getattr(dag_run, 'logical_date', None)
             if logical_date is None:
                 raise ValueError('master cleanup has no logical_date')
-            source_logical_date = logical_date - timedelta(hours=8)
-            source_airflow_run_id = (
-                f"scheduled__{source_logical_date.isoformat()}"
-            )
-            control_run_id = make_control_run_id(
-                source_airflow_run_id, dag_id='dag_ingest_fbref'
-            )
-            release_fbref_publication_lock(
-                control_run_id=control_run_id
+            _release_master_or_source_fbref_lock(
+                logical_date=logical_date,
+                dag_run=dag_run,
+                context=context,
+                succeeded=False,
             )
         raise AirflowException(
             'FBref master publication did not succeed; '
@@ -320,12 +422,12 @@ def release_scheduled_fbref_publication_lock(**context) -> dict:
         logical_date = getattr(dag_run, 'logical_date', None)
     if logical_date is None:
         raise ValueError('master cleanup has no logical_date')
-    source_logical_date = logical_date - timedelta(hours=8)
-    source_airflow_run_id = f"scheduled__{source_logical_date.isoformat()}"
-    control_run_id = make_control_run_id(
-        source_airflow_run_id, dag_id='dag_ingest_fbref'
+    return _release_master_or_source_fbref_lock(
+        logical_date=logical_date,
+        dag_run=dag_run,
+        context=context,
+        succeeded=True,
     )
-    return release_fbref_publication_lock(control_run_id=control_run_id)
 
 
 def enforce_required_source_success(**context) -> Dict[str, str]:
@@ -490,8 +592,9 @@ def _transfermarkt_gold_gate(**context) -> Dict[str, Any]:
     from airflow.exceptions import AirflowException
 
     conn = tm_v2.connect()
-    cur = conn.cursor()
+    cur = None
     try:
+        cur = conn.cursor()
         state = tm_v2.read_reader_state(cur, allow_missing=True)
         result = state.to_dict()
         if state.active_version != 'v2':
@@ -545,7 +648,8 @@ def _transfermarkt_gold_gate(**context) -> Dict[str, Any]:
         )
         return result
     finally:
-        cur.close()
+        if cur is not None:
+            cur.close()
         conn.close()
 
 
@@ -557,7 +661,7 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
         Pipeline report
     """
     import logging
-    from datetime import datetime as dt
+    from datetime import datetime as dt, timezone
 
     logger = logging.getLogger(__name__)
 
@@ -565,7 +669,7 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
     check_result = ti.xcom_pull(task_ids='check_pipeline_success')
 
     report = {
-        'timestamp': dt.utcnow().isoformat(),
+        'timestamp': dt.now(timezone.utc).isoformat(),
         'pipeline_status': check_result.get('status', 'unknown') if check_result else 'unknown',
         'total_dags': len(INGESTION_DAGS),
         'successful_dags': len(check_result.get('successful_dags', [])) if check_result else 0,
@@ -590,14 +694,24 @@ def generate_pipeline_report(**context) -> Dict[str, Any]:
     return report
 
 
+# Quarantined by default (`is_paused_upon_creation=True`, `schedule=None`)
+# while isolated source contours (WhoScored/FotMob/SofaScore/ESPN/TM) own
+# autonomous schedules and FBref Silver (#1634) remains retired.
+MASTER_PIPELINE_SCHEDULE = (
+    SCHEDULES.get('dag_master_pipeline', '0 14 * * *')
+    if os.environ.get('MASTER_PIPELINE_SCHEDULE_ENABLED', '0').strip() == '1'
+    else None
+)
+
 # DAG definition
 with DAG(
     dag_id='dag_master_pipeline',
     default_args=MASTER_ARGS,
     description='Master pipeline orchestrating all data ingestion DAGs',
-    schedule=SCHEDULES.get('dag_master_pipeline', '0 14 * * *'),
+    schedule=MASTER_PIPELINE_SCHEDULE,
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    is_paused_upon_creation=True,
     tags=DAG_TAGS.get('master', ['orchestration', 'master', 'pipeline']),
     max_active_runs=1,
     # Computed from seven sequential 12h source triggers, then the bounded
