@@ -1932,6 +1932,197 @@ def _materialize_table_via_stage(
             )
 
 
+#: Minimum live-row retention fraction required before swapping a staged
+#: multi-league xref_player table into live (guards against partial-corpus
+#: truncation). Cold-start (non-existent live table) bypasses the ratio check.
+MIN_MULTI_LEAGUE_RETENTION_RATIO = 0.5
+
+
+def _is_table_not_found(exc: Exception) -> bool:
+    """True only when Trino/Iceberg reports that the target table does not exist."""
+    err_name = getattr(exc, 'error_name', None)
+    if err_name == 'TABLE_NOT_FOUND':
+        return True
+    msg = str(exc).lower()
+    return (
+        'table_not_found' in msg
+        or 'does not exist' in msg
+        or ('not found' in msg and 'table' in msg)
+    )
+
+
+def _swap_stage_into_live(
+    conn,
+    *,
+    stage_table: str,
+    live_table: str,
+    columns_sql: str,
+    expected_rows: int,
+) -> int:
+    """Atomically promote ``stage_table`` into ``live_table`` and verify count."""
+    _validate_table_reference(stage_table)
+    _validate_table_reference(live_table)
+    ctas_sql = (
+        f"CREATE OR REPLACE TABLE {live_table}\n"
+        f"WITH (\n"
+        f"    format = 'PARQUET',\n"
+        f"    partitioning = ARRAY['league', 'season']\n"
+        f")\n"
+        f"AS\n"
+        f"SELECT {columns_sql}\n"
+        f"FROM {stage_table}"
+    )
+    try:
+        _execute(conn, ctas_sql)
+    except Exception as exc:
+        if not _is_positional_schema_drift(exc):
+            raise
+        logger.warning(
+            "Schema drift on %s (positional ICEBERG_COMMIT_ERROR) — "
+            "auto-healing via DROP TABLE + CTAS from verified stage %s: %s",
+            live_table,
+            stage_table,
+            exc,
+        )
+        _execute(conn, f"DROP TABLE IF EXISTS {live_table}")
+        _execute(conn, ctas_sql)
+    live_count = _query_count(conn, f"SELECT COUNT(*) FROM {live_table}")
+    if live_count != expected_rows:
+        raise ResolverError(
+            f"Post-swap row-count mismatch on {live_table}: "
+            f"expected {expected_rows}, found {live_count}"
+        )
+    return live_count
+
+
+def promote_staged_resolver_tables(
+    *,
+    stage_target: str,
+    target_table: str = DEFAULT_TARGET_TABLE,
+    expected_rows: int,
+    stage_review: Optional[str] = None,
+    review_table: str = DEFAULT_REVIEW_TABLE,
+    expected_review_rows: int = 0,
+    min_retention_ratio: float = MIN_MULTI_LEAGUE_RETENTION_RATIO,
+) -> Dict[str, int]:
+    """Verify non-empty + shrink guard on multi-league staged tables, then swap.
+
+    Used by ``dag_transform_xref._run_xref_player`` so all in-scope leagues
+    accumulate in isolated ``__stage_<token>`` tables before touching live
+    ``iceberg.silver.xref_player``. If any league fails mid-loop or the staged
+    table fails the shrink guard, live ``xref_player`` stays completely intact.
+    """
+    _validate_table_reference(stage_target)
+    _validate_table_reference(target_table)
+    if stage_review is not None:
+        _validate_table_reference(stage_review)
+        _validate_table_reference(review_table)
+
+    conn = _get_trino_connection()
+    try:
+        stage_count = _query_count(conn, f"SELECT COUNT(*) FROM {stage_target}")
+        if stage_count <= 0:
+            raise ResolverError(
+                f"Refusing to promote empty staged xref_player table "
+                f"{stage_target} into {target_table}"
+            )
+        if stage_count != expected_rows:
+            raise ResolverError(
+                f"Multi-league staging row-count mismatch on {stage_target}: "
+                f"expected {expected_rows}, found {stage_count}"
+            )
+
+        prev_count = 0
+        try:
+            prev_count = _query_count(conn, f"SELECT COUNT(*) FROM {target_table}")
+        except Exception as exc:
+            if not _is_table_not_found(exc):
+                raise
+            prev_count = 0
+
+        if prev_count > 0 and min_retention_ratio > 0:
+            min_allowed = prev_count * min_retention_ratio
+            if stage_count < min_allowed:
+                raise ResolverError(
+                    f"Shrink guard triggered on {target_table}: staged count "
+                    f"{stage_count} is below {min_retention_ratio:.0%} of live "
+                    f"count {prev_count}"
+                )
+
+        if stage_review is not None:
+            stage_review_count = _query_count(
+                conn, f"SELECT COUNT(*) FROM {stage_review}"
+            )
+            if stage_review_count != expected_review_rows:
+                raise ResolverError(
+                    f"Multi-league review staging row-count mismatch on "
+                    f"{stage_review}: expected {expected_review_rows}, "
+                    f"found {stage_review_count}"
+                )
+
+        promoted_rows = _swap_stage_into_live(
+            conn,
+            stage_table=stage_target,
+            live_table=target_table,
+            columns_sql=_TARGET_COLUMNS,
+            expected_rows=expected_rows,
+        )
+        promoted_review = 0
+        if stage_review is not None:
+            promoted_review = _swap_stage_into_live(
+                conn,
+                stage_table=stage_review,
+                live_table=review_table,
+                columns_sql=_REVIEW_COLUMNS,
+                expected_rows=expected_review_rows,
+            )
+        return {
+            'rows_promoted': promoted_rows,
+            'review_promoted': promoted_review,
+            'previous_live_rows': prev_count,
+        }
+    finally:
+        try:
+            conn.close()
+        except Exception as close_exc:
+            logger.warning("Failed to close Trino connection: %s", close_exc)
+
+
+def cleanup_staged_resolver_tables(*stage_tables: Optional[str]) -> None:
+    """Best-effort ``DROP TABLE IF EXISTS`` cleanup for multi-league staging."""
+    tables = [t for t in stage_tables if t]
+    if not tables:
+        return
+    for t in tables:
+        _validate_table_reference(t)
+
+    try:
+        conn = _get_trino_connection()
+    except Exception as conn_exc:
+        logger.warning(
+            "Failed to connect to Trino during staging cleanup (%s): %s",
+            tables,
+            conn_exc,
+        )
+        return
+
+    try:
+        for t in tables:
+            try:
+                _execute(conn, f"DROP TABLE IF EXISTS {t}")
+            except Exception as drop_exc:
+                logger.warning(
+                    "Failed to drop multi-league staging table %s: %s",
+                    t,
+                    drop_exc,
+                )
+    finally:
+        try:
+            conn.close()
+        except Exception as close_exc:
+            logger.warning("Failed to close Trino connection: %s", close_exc)
+
+
 # ---------------------------------------------------------------------------
 # Build the materialised rows
 # ---------------------------------------------------------------------------
@@ -2242,69 +2433,123 @@ def _espn_identity(row: Dict[str, Any]) -> str:
 def _dedup_canonical_per_season(
     rows: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    """Collapse multiple ``source_id`` rows per ``(canonical_id, source,
-    league, season)`` down to one (issue #70).
+    """Enforce universal PK uniqueness on ``(source, source_id, league, season)``
+    (Pass 1) and collapse per-canonical fan-out on ``(canonical_id, source,
+    league, season)`` (Pass 2).
 
-    A single canonical_id can legitimately bind to several source_ids in the
-    same season — Understat exposes Harrison Reed as both 910 and 6827, FotMob
-    profiles get split across in-season transfers, etc. When a downstream Gold
-    fact JOINs ``silver.xref_player`` on ``(source, source_id)`` without
-    ``(league, season)``, the duplicate rows fan-out 2×; the prior workaround
-    was a ROW_NUMBER CTE inside ``fct_player_match.sql``.
+    Pass 1 (Universal PK dedup — EVERY source, resolved + orphan):
+      A mid-season transfer in multi-club Bronze feeds (Understat, SoFIFA,
+      Transfermarkt, FBref, ESPN) can yield multiple club-stint rows sharing
+      the same ``(source, source_id, league, season)`` PK — including two
+      orphans, one resolved + one orphan, or two resolved stints landing on
+      different ``fb_*`` canonicals. Pass 1 collapses every PK group to a
+      single deterministic winner:
+        1. ``resolved`` (``confidence != 'orphan'``) beats ``orphan``.
+        2. Strongest confidence tier (:data:`_TIER_RANK`, smaller = stronger).
+        3. Highest ``bronze_signal`` (minutes / games proxy; ``-1.0`` sentinel).
+        4. Highest ``match_score``.
+        5. Deterministic ``(int(source_id), str(source_id), canonical_team,
+           raw_team_name, canonical_id)`` tie-breaker.
 
-    Tiebreaker (largest wins):
-      1. ``bronze_signal`` — minutes_played / games proxy from each source's
-         Bronze. ``-1.0`` sentinel for sources with no proxy (TM, Capology)
-         degenerates this rank.
-      2. ``int(source_id)`` if the string is purely numeric, else 0.
-      3. lexicographic ``source_id`` — last-resort deterministic order.
-
-    Orphan rows (``confidence == 'orphan'``) are passed through unchanged —
-    their canonical_id is source-private (``orphan:<...>``) so they cannot
-    fan-out a real canonical in Gold.
-
-    ESPN gets per-identity handling (#720 + #803). ESPN has no native
-    player_id, so ``source_id`` is the ``'<name>|<team>'`` composite and a
-    within-season transfer resolves both club-stints to the SAME canonical_id.
-    Its only downstream consumer — ``gold/fct_lineup.sql`` — JOINs on
-    ``(display_name, raw_team_name, league, season)``, which disambiguates by
-    club, so two stints of the SAME name are legitimate, NOT the fan-out this
-    function targets, and both survive (#720). But on a thin historical FBref
-    spine the surname tier can bind a DIFFERENT player onto an existing
-    canonical (e.g. ``Steven Sessegnon|Fulham`` onto Ryan's ``fb_…``). When a
-    canonical carries ≥2 distinct name-identities in one season, the
-    strongest-confidence-tier identity owns it (keeping all its club-stints)
-    and the rest are demoted to orphan (#803) so they cannot pollute the real
-    canonical. ESPN Bronze rows are unique per ``(player, team, league,
-    season)`` (``_fetch_espn_players`` GROUP BY), so same-name pass-through
-    introduces no true duplicates.
+    Pass 2 (Canonical collision protection per ``(canonical_id, source, league,
+    season)`` on Pass-1 winners):
+      * Orphan winners pass straight through (unique on PK from Pass 1, and
+        source-private ``<prefix>_<id>`` canonicals cannot fan-out Gold).
+      * ESPN (#720 + #803): ``source_id`` is ``'<name>|<team>'``; same-name
+        multi-club stints carry distinct ``source_id``s and survive (#720),
+        while ≥2 distinct name-identities on one canonical keep the
+        strongest-tier owner and demote namesakes to ``es_<source_id>`` orphans
+        (#803). Duplicate ``(source='espn', source_id, league, season)`` rows
+        are already collapsed in Pass 1.
+      * Transfermarkt (#788): ≥2 distinct ``source_id``s on one canonical keep
+        the strongest-tier owner and demote false matches to ``tm_<source_id>``
+        orphans.
+      * All other sources (#70): ≥2 distinct ``source_id``s on one canonical
+        collapse to the strongest-tier / highest-``_tie_key`` winner.
 
     Returns ``(deduped_rows, removed_per_source)``.
     """
     from collections import defaultdict
 
+    def _tie_key(r: Dict[str, Any]) -> Tuple[float, int, str]:
+        sig = r.get('bronze_signal')
+        sig_f = float(sig) if sig is not None else -1.0
+        sid_raw = r.get('source_id') or ''
+        sid_str = str(sid_raw)
+        try:
+            sid_int = int(sid_str)
+        except (TypeError, ValueError):
+            sid_int = 0
+        return (sig_f, sid_int, sid_str)
+
+    def _pk_rank_key(
+        r: Dict[str, Any],
+    ) -> Tuple[int, int, float, float, int, str, str, str, str]:
+        is_resolved = 1 if r.get('confidence') != 'orphan' else 0
+        neg_tier = -_TIER_RANK.get(r.get('confidence'), 99)
+        sig_f, sid_int, sid_str = _tie_key(r)
+        ms = r.get('match_score')
+        score_f = float(ms) if ms is not None else -1.0
+        cteam = str(r.get('canonical_team') or '')
+        rteam = str(r.get('raw_team_name') or '')
+        cid = str(r.get('canonical_id') or '')
+        return (
+            is_resolved,
+            neg_tier,
+            sig_f,
+            score_f,
+            sid_int,
+            sid_str,
+            cteam,
+            rteam,
+            cid,
+        )
+
+    removed: Dict[str, int] = defaultdict(int)
+
+    # Pass 1 — strict PK uniqueness on (source, str(source_id), league, str(season))
+    # across ALL sources (resolved and orphan alike).
+    pk_groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        pk_key = (
+            row['source'],
+            str(row['source_id']),
+            row['league'],
+            str(row['season']),
+        )
+        pk_groups[pk_key].append(row)
+
+    pk_winners: List[Dict[str, Any]] = []
+    for members in pk_groups.values():
+        if len(members) == 1:
+            pk_winners.append(members[0])
+            continue
+        winner = max(members, key=_pk_rank_key)
+        pk_winners.append(winner)
+        removed[winner['source']] += len(members) - 1
+
+    # Pass 2 — per-canonical collision protection on Pass-1 winners.
+    # Because Pass 1 already collapsed every (source, source_id, league, season)
+    # tuple to at most one row, demoting a Pass-2 loser in-place to orphan
+    # cannot collide with any existing orphan PK.
     out: List[Dict[str, Any]] = []
     groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = defaultdict(list)
-    # #803: ESPN is no longer blanket-exempt — collected separately so a
-    # canonical bound to two DIFFERENT players in one season can be resolved
-    # (same-name multi-team stints still pass through, see below).
     espn_groups: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
-    # #788: ALL Transfermarkt rows (resolved + orphan) go to a two-pass dedup
-    # below. TM Bronze is per-(player, club, season), so one player_id with a
-    # mid-season transfer yields two anchor rows that can resolve DIFFERENTLY
-    # (one to FBref, the other orphan / to a different fb_id). The PK is
-    # (source, source_id, league, season) — no club — so they MUST collapse to
-    # one row, else a PK duplicate. Collected here (TM-check before the orphan
-    # passthrough so TM orphans land in the same dedup).
-    tm_rows: List[Dict[str, Any]] = []
-    for row in rows:
-        if row.get('source') == 'transfermarkt':
-            tm_rows.append(row)
-            continue
+    tm_canon: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for row in pk_winners:
         if row.get('confidence') == 'orphan':
             out.append(row)
             continue
-        if row.get('source') == 'espn':
+        src = row.get('source')
+        if src == 'transfermarkt':
+            tm_canon[(
+                row['canonical_id'],
+                row['league'],
+                str(row['season']),
+            )].append(row)
+            continue
+        if src == 'espn':
             espn_groups[(
                 row['canonical_id'],
                 row['league'],
@@ -2319,30 +2564,28 @@ def _dedup_canonical_per_season(
         )
         groups[key].append(row)
 
-    def _tie_key(r: Dict[str, Any]) -> Tuple[float, int, str]:
-        sig = r.get('bronze_signal')
-        sig_f = float(sig) if sig is not None else -1.0
-        sid_raw = r.get('source_id') or ''
-        sid_str = str(sid_raw)
-        try:
-            sid_int = int(sid_str)
-        except (TypeError, ValueError):
-            sid_int = 0
-        return (sig_f, sid_int, sid_str)
+    def _canon_rank_key(
+        r: Dict[str, Any],
+    ) -> Tuple[int, Tuple[float, int, str], str, str]:
+        return (
+            -_TIER_RANK.get(r.get('confidence'), 99),
+            _tie_key(r),
+            str(r.get('canonical_team') or ''),
+            str(r.get('raw_team_name') or ''),
+        )
 
-    removed: Dict[str, int] = defaultdict(int)
     for members in groups.values():
         if len(members) == 1:
             out.append(members[0])
             continue
-        winner = max(members, key=_tie_key)
+        winner = max(members, key=_canon_rank_key)
         out.append(winner)
         removed[winner['source']] += len(members) - 1
 
     # #803: ESPN canonical-collision resolution. One name-identity per canonical
     # per season is the invariant; ≥2 distinct identities ⇒ keep the
-    # strongest-tier owner (all its club-stints) and demote the rest to orphan
-    # so a surname-tier false match cannot pollute a real canonical in Gold.
+    # strongest-tier owner (all its distinct-PK club-stints) and demote the rest
+    # to orphan so a surname-tier false match cannot pollute a real canonical.
     for members in espn_groups.values():
         if len({_espn_identity(m) for m in members}) <= 1:
             out.extend(members)
@@ -2365,41 +2608,9 @@ def _dedup_canonical_per_season(
                 out.append(demoted)
                 removed['espn'] += 1
 
-    # #788: Transfermarkt two-pass dedup.
-    # Pass 1 (PK): one row per (source_id, league, season). A mid-season transfer
-    # gives a player_id two anchor rows (different clubs) that resolve
-    # differently; the PK has no club, so collapse to ONE — prefer the
-    # strongest-tier RESOLVED stint (a player found in any club is resolved),
-    # else a single orphan. Without this, a resolved stint + an orphan stint of
-    # the same player_id are a PK duplicate (#788 live: 141 dups, all TM).
-    tm_pk: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
-    for r in tm_rows:
-        tm_pk[(str(r['source_id']), r['league'], str(r['season']))].append(r)
-
-    def _tm_pk_key(r: Dict[str, Any]) -> Tuple[int, int, float, int]:
-        # Prefer resolved over orphan, then stronger tier, then _tie_key (signal,
-        # source_id) — negated so a single ``min`` picks the best stint.
-        is_orphan = 0 if r.get('confidence') != 'orphan' else 1
-        tier = _TIER_RANK.get(r.get('confidence'), 99)
-        sig_f, sid_int, _ = _tie_key(r)
-        return (is_orphan, tier, -sig_f, -sid_int)
-
-    tm_pk_winners: List[Dict[str, Any]] = []
-    for members in tm_pk.values():
-        if len(members) > 1:
-            removed['transfermarkt'] += len(members) - 1
-        tm_pk_winners.append(min(members, key=_tm_pk_key))
-
-    # Pass 2 (fan-out): ≥2 DISTINCT source_ids on one canonical/season is a false
-    # fuzzy-match on the thin spine — keep the strongest-tier owner, demote the
-    # rest to tm_<source_id> orphans so they don't fan-out the real canonical.
-    tm_canon: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = defaultdict(list)
-    for r in tm_pk_winners:
-        if r.get('confidence') == 'orphan':
-            out.append(r)
-            continue
-        tm_canon[(r['canonical_id'], r['league'], str(r['season']))].append(r)
-
+    # #788: Transfermarkt Pass 2 (fan-out): ≥2 DISTINCT source_ids on one
+    # canonical/season is a false fuzzy-match on the thin spine — keep the
+    # strongest-tier owner, demote the rest to tm_<source_id> orphans.
     for members in tm_canon.values():
         if len(members) == 1:
             out.append(members[0])

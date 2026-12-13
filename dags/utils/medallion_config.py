@@ -405,6 +405,104 @@ def _validate_player_aliases_schema(doc: Dict) -> None:
             )
 
 
+_COMPETITION_FORMAT_TO_PAYLOAD: Dict[str, str] = {
+    'league': 'league',
+    'league_round_robin': 'league',
+    'group_knockout': 'group_knockout',
+}
+_COMPETITION_FORMAT_TO_GOLD: Dict[str, str] = {
+    'league': 'league_round_robin',
+    'league_round_robin': 'league_round_robin',
+    'group_knockout': 'group_knockout',
+}
+
+
+def normalize_competition_format(
+    fmt: Optional[str],
+    *,
+    for_gold: bool = False,
+) -> str:
+    """Normalize competition/season format across scraper and Gold vocabularies.
+
+    Scrapers branch on payload shape (``'league'`` vs ``'group_knockout'``),
+    while Gold ``dim_competition`` and season DQ floors use
+    ``'league_round_robin'`` vs ``'group_knockout'``. Accepting both aliases
+    and normalizing via this single helper keeps ``medallion_config`` and
+    ``dim_loaders`` strictly consistent.
+    """
+    if fmt is None:
+        raw = 'league'
+    elif isinstance(fmt, str) and fmt.strip():
+        raw = fmt.strip()
+    else:
+        raise MedallionConfigError(
+            f"competition_format must be 'league', 'league_round_robin', or "
+            f"'group_knockout' (got {fmt!r})"
+        )
+    mapping = (
+        _COMPETITION_FORMAT_TO_GOLD
+        if for_gold
+        else _COMPETITION_FORMAT_TO_PAYLOAD
+    )
+    if raw not in mapping:
+        raise MedallionConfigError(
+            f"competition_format must be 'league', 'league_round_robin', or "
+            f"'group_knockout' (got {fmt!r})"
+        )
+    return mapping[raw]
+
+
+def _validate_season_dates(
+    comp_id: str,
+    comp_idx: int,
+    season: Dict,
+    season_idx: int,
+    *,
+    in_scope: bool,
+) -> None:
+    """Enforce ISO ``start``/``end`` dates (required whenever ``in_scope=True``)."""
+    sid = season.get('id')
+    raw_start = season.get('start')
+    raw_end = season.get('end')
+
+    if in_scope:
+        missing = [
+            field
+            for field, val in (('start', raw_start), ('end', raw_end))
+            if val is None or isinstance(val, bool) or not str(val).strip()
+        ]
+        if missing:
+            raise MedallionConfigError(
+                f"competitions.yaml: competitions[{comp_idx}].seasons[{season_idx}] "
+                f"({comp_id!r} season {sid!r}) is in_scope=true and requires "
+                f"non-empty {', '.join(repr(m) for m in missing)} date(s)"
+            )
+
+    parsed: Dict[str, datetime.date] = {}
+    for field, val in (('start', raw_start), ('end', raw_end)):
+        if val is None:
+            continue
+        if isinstance(val, bool) or not str(val).strip():
+            raise MedallionConfigError(
+                f"competitions.yaml: competitions[{comp_idx}].seasons[{season_idx}].{field} "
+                f"({comp_id!r} season {sid!r}) must be a valid ISO date (got {val!r})"
+            )
+        try:
+            parsed[field] = datetime.date.fromisoformat(str(val).strip())
+        except ValueError as exc:
+            raise MedallionConfigError(
+                f"competitions.yaml: competitions[{comp_idx}].seasons[{season_idx}].{field} "
+                f"({comp_id!r} season {sid!r}) invalid ISO date {val!r}: {exc}"
+            ) from exc
+
+    if 'start' in parsed and 'end' in parsed and parsed['start'] > parsed['end']:
+        raise MedallionConfigError(
+            f"competitions.yaml: competitions[{comp_idx}].seasons[{season_idx}] "
+            f"({comp_id!r} season {sid!r}) has start > end "
+            f"({parsed['start']} > {parsed['end']})"
+        )
+
+
 def _validate_competitions_schema(doc: Dict) -> None:
     if not isinstance(doc, dict) or 'competitions' not in doc:
         raise MedallionConfigError(
@@ -432,15 +530,18 @@ def _validate_competitions_schema(doc: Dict) -> None:
                 f"missing/empty 'country' (required for gold.dim_competition)"
             )
         # Top-level competition_format drives payload-shape scraper branches
-        # (get_competition_format) — a typo would silently fall back to
-        # 'league' and skip group-table parsing (#920 review hardening).
+        # (get_competition_format) and gold.dim_competition — accept both
+        # 'league' and 'league_round_robin' aliases plus 'group_knockout'.
         comp_fmt = c.get('competition_format')
-        if comp_fmt is not None and comp_fmt not in ('league', 'group_knockout'):
+        if comp_fmt is not None and comp_fmt not in (
+            'league', 'league_round_robin', 'group_knockout',
+        ):
             raise MedallionConfigError(
                 f"competitions.yaml: competitions[{i}] ({c.get('id')}) "
-                f"competition_format must be 'league' or 'group_knockout' "
-                f"(got {comp_fmt!r})"
+                f"competition_format must be 'league', 'league_round_robin', "
+                f"or 'group_knockout' (got {comp_fmt!r})"
             )
+        in_scope = bool(c.get('in_scope') is True)
         # Validate seasons list and season_format (issue #913 Phase 2).
         # season_format per-season is optional; default 'split_year' everywhere
         # except explicit single-year tournaments (e.g. INT-World Cup 2026).
@@ -467,10 +568,10 @@ def _validate_competitions_schema(doc: Dict) -> None:
             # time so a mis-onboarded competition fails in tests, not when
             # the validate task first runs in prod.
             cfmt = s.get('format')
-            if cfmt not in ('league_round_robin', 'group_knockout'):
+            if cfmt not in ('league', 'league_round_robin', 'group_knockout'):
                 raise MedallionConfigError(
                     f"competitions.yaml: competitions[{i}].seasons[{j}].format "
-                    f"must be 'league_round_robin' or 'group_knockout' "
+                    f"must be 'league', 'league_round_robin', or 'group_knockout' "
                     f"(got {cfmt!r})"
                 )
             tc = s.get('team_count')
@@ -496,6 +597,7 @@ def _validate_competitions_schema(doc: Dict) -> None:
                     f"({c.get('id')}): group_knockout seasons require an "
                     f"explicit 'match_count'"
                 )
+            _validate_season_dates(c['id'], i, s, j, in_scope=in_scope)
         # Cross-check: a group_knockout season under a competition whose
         # top-level competition_format was forgotten would leave
         # is_group_knockout() False — group tables silently parsed by the
@@ -509,6 +611,15 @@ def _validate_competitions_schema(doc: Dict) -> None:
                 f"competitions.yaml: competitions[{i}] ({c.get('id')}) has "
                 f"group_knockout seasons but no top-level "
                 f"'competition_format: group_knockout'"
+            )
+        if comp_fmt == 'group_knockout' and any(
+            s.get('format') in ('league', 'league_round_robin')
+            for s in (c.get('seasons') or [])
+            if isinstance(s, dict)
+        ):
+            raise MedallionConfigError(
+                f"competitions.yaml: competitions[{i}] ({c.get('id')}) has "
+                f"'competition_format: group_knockout' but league_round_robin season(s)"
             )
 
 
@@ -1499,7 +1610,7 @@ def _season_match_count(season: Dict, competition_id: str) -> int:
     mc = season.get('match_count')
     if mc is not None:
         return int(mc)
-    if season.get('format') == 'league_round_robin':
+    if season.get('format') in ('league', 'league_round_robin'):
         n = int(season['team_count'])
         return n * (n - 1)
     raise MedallionConfigError(
@@ -1578,7 +1689,8 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
 
 def get_competition_format(competition_id: str) -> str:
     """Top-level ``competition_format`` ('group_knockout' for cup
-    tournaments), default 'league' — club leagues omit the field.
+    tournaments), default 'league' — club leagues omit the field or set
+    ``league`` / ``league_round_robin``.
 
     Drives scraper branches that depend on PAYLOAD SHAPE (group standings
     tables, stage-shaped calendars), not on season windows: single-year
@@ -1589,7 +1701,9 @@ def get_competition_format(competition_id: str) -> str:
     doc = load_competitions()
     for c in doc['competitions']:
         if c['id'] == competition_id:
-            return c.get('competition_format', 'league')
+            return normalize_competition_format(
+                c.get('competition_format'), for_gold=False
+            )
     return 'league'
 
 

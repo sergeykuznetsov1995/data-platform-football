@@ -82,11 +82,23 @@ def render_dim_competition_sql(template_path: str, out_path: str) -> str:
     """
     # Lazy import: keeps the module top import-light (no PyYAML pull for DAGs
     # that don't render config-driven dims).
-    from utils.medallion_config import _escape_sql_string, load_competitions
+    from utils.medallion_config import (
+        _escape_sql_string,
+        load_competitions,
+        normalize_competition_format,
+    )
 
     rows: List[str] = []
     for c in load_competitions()['competitions']:
-        fmt = c.get('competition_format') or 'league_round_robin'
+        raw_fmt = c.get('competition_format')
+        if raw_fmt is None:
+            season_fmts = [
+                s.get('format')
+                for s in (c.get('seasons') or [])
+                if isinstance(s, dict) and s.get('format')
+            ]
+            raw_fmt = season_fmts[0] if season_fmts else 'league_round_robin'
+        fmt = normalize_competition_format(raw_fmt, for_gold=True)
         intl = 'true' if c.get('is_international') else 'false'
         rows.append(
             f"('{_escape_sql_string(c['id'])}', "
@@ -131,11 +143,35 @@ def render_dim_season_sql(template_path: str, out_path: str) -> str:
     for c in load_competitions()['competitions']:
         if not c.get('in_scope'):
             continue
+        comp_id = c.get('id', '<unknown>')
         for s in c.get('seasons') or []:
             # YAML season id is an int (2425 or 2026) — format as 4-digit slug.
             slug = f"{int(s['id']):04d}"
-            start = date.fromisoformat(str(s['start']))
-            end = date.fromisoformat(str(s['end']))
+            raw_start = s.get('start')
+            raw_end = s.get('end')
+            missing = [
+                field
+                for field, val in (('start', raw_start), ('end', raw_end))
+                if val is None or isinstance(val, bool) or not str(val).strip()
+            ]
+            if missing:
+                raise ValueError(
+                    f"in_scope competition {comp_id!r} season {slug!r} is missing "
+                    f"required {', '.join(repr(m) for m in missing)} date(s)"
+                )
+            try:
+                start = date.fromisoformat(str(raw_start).strip())
+                end = date.fromisoformat(str(raw_end).strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"in_scope competition {comp_id!r} season {slug!r} has invalid "
+                    f"ISO date ({raw_start!r}..{raw_end!r}): {exc}"
+                ) from exc
+            if start > end:
+                raise ValueError(
+                    f"in_scope competition {comp_id!r} season {slug!r} has "
+                    f"start > end ({start} > {end})"
+                )
             kind = s.get('season_format', 'split_year')
             if slug in seasons:
                 seasons[slug]['start'] = min(seasons[slug]['start'], start)

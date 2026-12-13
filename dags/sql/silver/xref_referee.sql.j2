@@ -105,26 +105,28 @@ aliases AS (
 
 raw_refs AS (
     SELECT 'fbref' AS source, referee AS source_id, league,
-           -- #913 Phase 2
-           CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-                THEN source_season_id
-                WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-                THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+           -- #913 Phase 2 + YYYY-YY + full single_year tournament set
+           CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+                THEN TRIM(source_season_id)
+                WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+                THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+                WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+                THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
                 WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
                 THEN TRIM(source_season_id)
-                WHEN league = 'INT-World Cup'
+                WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
                 THEN LPAD(CAST(season AS varchar), 4, '0')
                 ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-           END AS season  -- year-start / WC → slug (#404 + #913)
+           END AS season  -- year-start / single_year → slug (#404 + #913)
       FROM iceberg.bronze.fbref_schedule
      WHERE referee IS NOT NULL AND referee <> ''
     UNION
     SELECT 'matchhistory' AS source, referee AS source_id, league,
-           -- #913 Phase 2
-           CASE WHEN league = 'INT-World Cup'
+           -- #913 Phase 2 + full single_year tournament set
+           CASE WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
                 THEN LPAD(CAST(season AS varchar), 4, '0')
                 ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-           END AS season  -- year-start / WC → slug (#404 + #913)
+           END AS season  -- year-start / single_year → slug (#404 + #913)
       FROM iceberg.bronze.matchhistory_results  -- #307: was matchhistory_games (referee col unchanged)
      WHERE referee IS NOT NULL AND referee <> ''
     UNION
@@ -135,15 +137,13 @@ raw_refs AS (
     -- committed row per match (manifest identity) → the legacy ROW_NUMBER
     -- latest-snapshot dedup is gone. league via league_map(competition_id)
     -- (payloads competition_id is varchar → CAST bigint); season year-start
-    -- from source_season_key ('2025/2026'/'2026' → 2025/2026) — slug derived
-    -- by league, NOT by the key's shape (single-year AFCON keys must still
-    -- produce the club-style slug, bit-compatible with legacy).
+    -- from source_season_key ('2025/2026'/'2026' → 2025/2026).
     SELECT 'fotmob' AS source, referee_name AS source_id, league,
-           -- #913 Phase 2
-           CASE WHEN league = 'INT-World Cup'
+           -- #913 Phase 2 + full single_year tournament set
+           CASE WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
                 THEN LPAD(CAST(season_year AS varchar), 4, '0')
                 ELSE LPAD(CAST(MOD(season_year, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season_year + 1, 100) AS varchar), 2, '0')
-           END AS season  -- year-start / WC → slug (#404 + #913)
+           END AS season  -- year-start / single_year → slug (#404 + #913)
       FROM (
           SELECT json_extract_scalar(p.match_facts_json, '$.infoBox.Referee.text')
                      AS referee_name,

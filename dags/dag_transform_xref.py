@@ -332,21 +332,29 @@ def _run_xref_player(**context) -> Dict[str, Any]:
     ``in_scope: true`` in competitions.yaml — a SEQUENTIAL in-task loop, NOT
     Airflow dynamic task mapping, deliberately: (a) ``max_active_tasks=1``
     serialises mapped instances anyway, so mapping buys no parallelism here;
-    (b) the first league runs ``write_mode='rebuild'`` (DROP+CREATE) and the
-    rest ``'replace_league'`` — an ordering a retry of one mapped instance
-    cannot guarantee; (c) mapped instances would fragment the summary XCom the
-    DQ task consumes. Revisit ``.expand()`` once leagues are fully independent.
+    (b) all leagues accumulate in an isolated multi-league staging table
+    ``xref_player__stage_<token>`` (plus ``xref_player_review__stage_<token>``)
+    before non-empty + shrink-guard verification and atomic ``CREATE OR REPLACE``
+    promotion into live ``iceberg.silver.xref_player``; (c) mapped instances
+    would fragment the summary XCom the DQ task consumes.
 
-    ``run_resolver`` raises ``ResolverError`` if a league's known-pair
-    regression drops below the gate — that aborts the DAG before the
-    remaining leagues run (a league with no curated anchors skips the gate
-    with a WARNING).
+    If any league fails mid-loop (e.g. ``ResolverError`` on known-pair
+    regression or Trino write error), live ``iceberg.silver.xref_player`` is
+    left completely untouched and the staging tables are dropped in ``finally``.
 
     Summary dict (keyed by league) is pushed to XCom for the downstream DQ
     check (T6) to consume.
     """
+    import uuid
+
     from utils.medallion_config import get_in_scope_competitions
-    from utils.xref_player_resolver import run_resolver
+    from utils.xref_player_resolver import (
+        DEFAULT_REVIEW_TABLE,
+        DEFAULT_TARGET_TABLE,
+        cleanup_staged_resolver_tables,
+        promote_staged_resolver_tables,
+        run_resolver,
+    )
 
     leagues = get_in_scope_competitions()
     if not leagues:
@@ -355,21 +363,61 @@ def _run_xref_player(**context) -> Dict[str, Any]:
             "materialise an empty xref_player."
         )
 
+    token = uuid.uuid4().hex[:12]
+    target_table = DEFAULT_TARGET_TABLE
+    review_table = DEFAULT_REVIEW_TABLE
+    stage_target = f"{target_table}__stage_{token}"
+    stage_review = f"{review_table}__stage_{token}"
+
     summaries: Dict[str, Any] = {}
-    for i, league in enumerate(leagues):
-        summaries[league] = run_resolver(
-            target_table='iceberg.silver.xref_player',
-            league=league,
-            seasons=None,            # all configured seasons for the league
-            chunk_size=500,
-            drop_before_insert=True,
-            write_mode='rebuild' if i == 0 else 'replace_league',
+    try:
+        for i, league in enumerate(leagues):
+            league_summary = run_resolver(
+                target_table=stage_target,
+                review_table=stage_review,
+                league=league,
+                seasons=None,            # all configured seasons for the league
+                chunk_size=500,
+                drop_before_insert=True,
+                write_mode='rebuild' if i == 0 else 'replace_league',
+            )
+            summaries[league] = {
+                **league_summary,
+                'target_table': target_table,
+                'review_table': review_table,
+            }
+            logger.info(
+                "xref_player staged summary (%s -> %s): %s",
+                league,
+                stage_target,
+                summaries[league],
+            )
+
+        expected_rows = sum(
+            int(s.get('rows_inserted', 0)) for s in summaries.values()
+        )
+        expected_review_rows = sum(
+            int(s.get('review_inserted', 0)) for s in summaries.values()
+        )
+        promoted = promote_staged_resolver_tables(
+            stage_target=stage_target,
+            target_table=target_table,
+            expected_rows=expected_rows,
+            stage_review=stage_review,
+            review_table=review_table,
+            expected_review_rows=expected_review_rows,
         )
         logger.info(
-            "xref_player resolver summary (%s): %s", league, summaries[league]
+            "Promoted multi-league xref_player stage %s -> %s: %s",
+            stage_target,
+            target_table,
+            promoted,
         )
+    finally:
+        cleanup_staged_resolver_tables(stage_target, stage_review)
 
-    context['ti'].xcom_push(key='resolver_summary', value=summaries)
+    if context.get('ti') is not None:
+        context['ti'].xcom_push(key='resolver_summary', value=summaries)
     return summaries
 
 
@@ -443,7 +491,7 @@ def _validate_xref(**context) -> Dict[str, Any]:
             report.results.append(CheckResult(
                 name=f"orphan_rate[{table}]",
                 kind='coverage',
-                severity='WARNING',
+                severity='ERROR',
                 passed=False,
                 error=str(e),
             ))
@@ -549,7 +597,7 @@ def _validate_xref(**context) -> Dict[str, Any]:
         report.results.append(CheckResult(
             name='bronze_xref_freshness[xref_player]',
             kind='freshness',
-            severity='WARNING',
+            severity='ERROR',
             passed=False,
             error=str(e),
         ))

@@ -299,6 +299,30 @@ class TestXrefTeamTemplateStructure:
             or "CAST(NULL AS DOUBLE)" in sql
         ), "expected CAST(NULL AS double) for match_score (no fuzzy in team xref)"
 
+    def test_fbref_yyyy_yy_and_sofifa_try_cast_mod100(self):
+        """SGR-P1-11 / SGR-P2-01: FBref handles YYYY-YY and SoFIFA uses safe TRY_CAST + MOD(..., 100)."""
+        sql = _read_template()
+        assert r"^\d{4}-\d{2}$" in sql
+        assert "TRY_CAST(regexp_extract(fifa_edition, '(\\d+)', 1) AS INTEGER)" in sql
+
+        sqlglot = pytest.importorskip("sqlglot")
+        duckdb = pytest.importorskip("duckdb")
+        ed = "TRY_CAST(regexp_extract(ed_col, '(\\d+)', 1) AS INTEGER)"
+        probe = (
+            f"SELECT ed_col, "
+            f"LPAD(CAST(MOD(MOD({ed}, 100) + 99, 100) AS varchar), 2, '0') "
+            f"|| LPAD(CAST(MOD({ed}, 100) AS varchar), 2, '0') AS slug "
+            f"FROM (VALUES ('FC 26'), ('FIFA 2024'), ('FIFA 00'), ('EA Sports FC')) AS t(ed_col)"
+        )
+        transpiled = sqlglot.transpile(probe, read="trino", write="duckdb")[0]
+        got = dict(duckdb.connect(":memory:").execute(transpiled).fetchall())
+        assert got == {
+            "FC 26": "2526",
+            "FIFA 2024": "2324",
+            "FIFA 00": "9900",
+            "EA Sports FC": None,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Render-time tests — call into medallion_config to substitute the placeholder.

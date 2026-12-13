@@ -432,3 +432,11 @@ class TestFbrefSeasonSlugDedup:
         assert "source_season_id" not in keys
         assert "season" not in keys
         assert re.search(r"^\s*1,\s*3,\s*4,\s*5,\s*6\s*$", keys, re.M)
+
+    def test_fbref_yyyy_yy_and_deterministic_row_number_tiebreakers(self):
+        """SGR-P1-11 / SGR-P2-01: FBref handles YYYY-YY and manager windows have deterministic tie-breakers."""
+        sql = _read_sql()
+        assert r"^\d{4}-\d{2}$" in sql
+        assert "CAST(sq.member_id AS varchar) DESC" in sql
+        assert "CAST(coach_id AS varchar) DESC" in sql
+        assert "CAST(s.coach_id AS varchar) DESC" in sql

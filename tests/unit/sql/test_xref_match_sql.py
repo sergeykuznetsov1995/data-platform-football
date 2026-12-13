@@ -410,3 +410,171 @@ class TestPkDedup:
             "dedup ORDER BY must reference the FBref-spine season (fs.fb_season) "
             "so the season-consistent row wins"
         )
+
+    def test_source_pk_dedup_cte_present(self):
+        """SGR-P0-04: source_pk_dedup enforces 1 row per (source, source_id, league, season)."""
+        non_comment = _strip_comments(_read_sql())
+        assert re.search(r"\bsource_pk_dedup\s+AS\b", non_comment), (
+            "expected source_pk_dedup CTE enforcing (source, source_id, league, season) uniqueness"
+        )
+        assert re.search(
+            r"PARTITION\s+BY\s+u\.source\s*,\s*u\.source_id\s*,\s*u\.league\s*,\s*u\.season",
+            non_comment,
+            re.IGNORECASE,
+        )
+
+    def test_matchhistory_safe_date_parse(self):
+        """SGR-P0-07: MatchHistory uses TRY(CAST(date_parse(..., '%d/%m/%Y' / '%d/%m/%y') AS date))."""
+        non_comment = _strip_comments(_read_sql())
+        assert (
+            "COALESCE(TRY(CAST(date_parse(s.match_date, '%d/%m/%Y') AS date)), "
+            "TRY(CAST(date_parse(s.match_date, '%d/%m/%y') AS date)))"
+        ) in non_comment
+
+
+class TestXrefMatchDuckDBExecution:
+    """Execute transpiled xref_match.sql in DuckDB to prove behavioral invariants."""
+
+    def test_postponement_dedup_dual_pk_and_safe_date_parse(self):
+        sqlglot = pytest.importorskip("sqlglot")
+        duckdb = pytest.importorskip("duckdb")
+
+        transpiled = sqlglot.transpile(_read_sql(), read="trino", write="duckdb")[0]
+        con = duckdb.connect(":memory:")
+        con.execute("ATTACH ':memory:' AS iceberg")
+        con.execute("CREATE SCHEMA iceberg.ops")
+        con.execute("CREATE SCHEMA iceberg.bronze")
+        con.execute("CREATE SCHEMA iceberg.silver")
+        con.execute("CREATE OR REPLACE MACRO xxhash64(x) AS hash(x)")
+
+        con.execute("""
+            CREATE TABLE iceberg.ops.understat_ingest_manifest_v1 (
+                contract_version VARCHAR, league VARCHAR, season VARCHAR,
+                batch_id VARCHAR, status VARCHAR, completed_at TIMESTAMP,
+                attempt_id VARCHAR
+            )
+        """)
+        con.execute("""
+            CREATE TABLE iceberg.silver.xref_team (
+                canonical_id VARCHAR, source VARCHAR, source_id VARCHAR,
+                display_name VARCHAR, league VARCHAR, season VARCHAR,
+                confidence VARCHAR, match_score DOUBLE
+            )
+        """)
+        for src in ("fbref", "whoscored", "understat", "sofascore", "fotmob", "matchhistory", "espn"):
+            con.execute(
+                "INSERT INTO iceberg.silver.xref_team VALUES "
+                "(?, ?, 'Arsenal', 'Arsenal', 'ENG-Premier League', '2425', 'name_alias', NULL), "
+                "(?, ?, 'Chelsea', 'Chelsea', 'ENG-Premier League', '2425', 'name_alias', NULL)",
+                ("arsenal", src, "chelsea", src),
+            )
+        con.execute(
+            "INSERT INTO iceberg.silver.xref_team VALUES "
+            "('spain', 'fbref', 'Spain', 'Spain', 'INT-European Championship', '2028', 'name_alias', NULL), "
+            "('france', 'fbref', 'France', 'France', 'INT-European Championship', '2028', 'name_alias', NULL)"
+        )
+
+        con.execute("""
+            CREATE TABLE iceberg.bronze.fbref_schedule (
+                match_url VARCHAR, wk VARCHAR, date VARCHAR, home VARCHAR,
+                away VARCHAR, league VARCHAR, season BIGINT,
+                source_season_id VARCHAR, _ingested_at TIMESTAMP
+            )
+        """)
+        # Postponed FBref fixture: old date 2025-01-10 replaced by 2025-02-20;
+        # plus YYYY-YY source_season_id ('2024-25' -> '2425') and single_year Euro 2028.
+        con.execute("""
+            INSERT INTO iceberg.bronze.fbref_schedule VALUES
+            ('/en/matches/a1b2c3d4/Arsenal-Chelsea', '20', '2025-01-10', 'Arsenal', 'Chelsea', 'ENG-Premier League', 2024, '2024-25', TIMESTAMP '2025-01-01 10:00:00'),
+            ('/en/matches/a1b2c3d4/Arsenal-Chelsea', '20', '2025-02-20', 'Arsenal', 'Chelsea', 'ENG-Premier League', 2024, '2024-25', TIMESTAMP '2025-02-01 10:00:00'),
+            (NULL, '20', '2025-02-20', 'Arsenal', 'Chelsea', 'ENG-Premier League', 2024, '2024-25', TIMESTAMP '2025-01-15 10:00:00'),
+            ('/en/matches/e2800001/Spain-France', '1', '2028-06-15', 'Spain', 'France', 'INT-European Championship', 2028, NULL, TIMESTAMP '2028-06-01 10:00:00')
+        """)
+
+        con.execute("""
+            CREATE TABLE iceberg.bronze.whoscored_schedule_current (
+                game_id BIGINT, date TIMESTAMP, home_team VARCHAR,
+                away_team VARCHAR, league VARCHAR, season VARCHAR,
+                _ingested_at TIMESTAMP
+            )
+        """)
+        # Postponed WhoScored game_id=101: stale row on 2025-01-10 must NOT emit orphan ws_101!
+        con.execute("""
+            INSERT INTO iceberg.bronze.whoscored_schedule_current VALUES
+            (101, TIMESTAMP '2025-01-10 15:00:00', 'Arsenal', 'Chelsea', 'ENG-Premier League', '2425', TIMESTAMP '2025-01-01 10:00:00'),
+            (101, TIMESTAMP '2025-02-20 20:00:00', 'Arsenal', 'Chelsea', 'ENG-Premier League', '2425', TIMESTAMP '2025-02-01 10:00:00')
+        """)
+
+        con.execute("""
+            CREATE TABLE iceberg.bronze.understat_schedule (
+                game_id BIGINT, date TIMESTAMP, home_team VARCHAR,
+                away_team VARCHAR, league VARCHAR, season VARCHAR,
+                _batch_id VARCHAR, _ingested_at TIMESTAMP
+            )
+        """)
+        con.execute("""
+            CREATE TABLE iceberg.bronze.sofascore_schedule (
+                game_id BIGINT, date TIMESTAMP, start_timestamp BIGINT,
+                home_team VARCHAR, home_team_name VARCHAR,
+                away_team VARCHAR, away_team_name VARCHAR,
+                league VARCHAR, season VARCHAR, _ingested_at TIMESTAMP
+            )
+        """)
+        con.execute("""
+            CREATE TABLE iceberg.bronze.fotmob_matches_current (
+                match_id BIGINT, competition_id BIGINT, source_season_key VARCHAR,
+                utc_time VARCHAR, home_team_name VARCHAR, away_team_name VARCHAR,
+                _observed_at TIMESTAMP, _ingested_at TIMESTAMP
+            )
+        """)
+        con.execute("""
+            CREATE TABLE iceberg.bronze.matchhistory_results (
+                match_date VARCHAR, home_team VARCHAR, away_team VARCHAR,
+                league VARCHAR, season BIGINT, _ingested_at TIMESTAMP
+            )
+        """)
+        # 2-digit year ('20/02/25') + malformed row ('not-a-date') must not crash!
+        con.execute("""
+            INSERT INTO iceberg.bronze.matchhistory_results VALUES
+            ('20/02/25', 'Arsenal', 'Chelsea', 'ENG-Premier League', 2024, TIMESTAMP '2025-02-21 09:00:00'),
+            ('not-a-date', 'Arsenal', 'Chelsea', 'ENG-Premier League', 2024, TIMESTAMP '2025-02-21 09:00:00')
+        """)
+
+        con.execute("""
+            CREATE TABLE iceberg.bronze.espn_schedule (
+                game_id BIGINT, game VARCHAR, home_team VARCHAR,
+                away_team VARCHAR, league VARCHAR, season VARCHAR,
+                _ingested_at TIMESTAMP
+            )
+        """)
+        # Duplicate physical match across two seasons ('2425' real, '2526' copy).
+        con.execute("""
+            INSERT INTO iceberg.bronze.espn_schedule VALUES
+            (9001, '2025-02-20 Arsenal-Chelsea', 'Arsenal', 'Chelsea', 'ENG-Premier League', '2425', TIMESTAMP '2025-02-20 22:00:00'),
+            (9001, '2025-02-20 Arsenal-Chelsea', 'Arsenal', 'Chelsea', 'ENG-Premier League', '2526', TIMESTAMP '2025-02-20 22:00:00')
+        """)
+
+        rows = con.execute(transpiled).fetchall()
+        cols = [d[0] for d in con.description]
+        records = [dict(zip(cols, r)) for r in rows]
+
+        # Strict dual uniqueness: BOTH (canonical_id, source) AND (source, source_id, league, season).
+        canon_pks = [(r["canonical_id"], r["source"]) for r in records]
+        src_pks = [(r["source"], r["source_id"], r["league"], r["season"]) for r in records]
+        assert len(canon_pks) == len(set(canon_pks))
+        assert len(src_pks) == len(set(src_pks))
+
+        # Postponed WhoScored game_id=101 bridged cleanly to a1b2c3d4 (not fut_% and no ws_101 orphan).
+        ws = [r for r in records if r["source"] == "whoscored"]
+        assert len(ws) == 1
+        assert ws[0]["canonical_id"] == "a1b2c3d4"
+        assert ws[0]["confidence"] == "date_team_match"
+
+        # MatchHistory 2-digit year bridged to a1b2c3d4; malformed row safely ignored.
+        mh = [r for r in records if r["source"] == "matchhistory"]
+        assert len(mh) == 1
+        assert mh[0]["canonical_id"] == "a1b2c3d4"
+
+        # Euro 2028 single_year season slug preserved as '2028'.
+        euro = [r for r in records if r["league"] == "INT-European Championship"]
+        assert len(euro) == 1 and euro[0]["season"] == "2028"
