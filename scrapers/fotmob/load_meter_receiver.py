@@ -519,6 +519,14 @@ def _clubelo_module():
     return trino_load_meter
 
 
+def _sofascore_module():
+    try:
+        from deploy.sofascore import trino_load_meter as sofascore_trino_load_meter
+    except ImportError:  # standalone host installation
+        import sofascore_trino_load_meter
+    return sofascore_trino_load_meter
+
+
 def append_records(root: Path, records: Sequence[Mapping[str, Any]], *, now: datetime, tag: str = "recv") -> Path:
     """Atomically append records as one raw JSONL artifact, then rotate."""
     directory = root / "raw"
@@ -556,7 +564,8 @@ class EventReceiver:
     """Counter state and POST processing; the HTTP layer is a thin adapter."""
 
     def __init__(self, root: Path, tables_cache: Path | None = None, *, clubelo_root: Path | None = None,
-                 clubelo_monitor_user: str | None = None):
+                 clubelo_monitor_user: str | None = None, sofascore_root: Path | None = None,
+                 sofascore_monitor_user: str | None = None):
         self.root = Path(root)
         self.tables_cache = Path(tables_cache) if tables_cache is not None else None
         self._lock = threading.Lock()
@@ -576,6 +585,18 @@ class EventReceiver:
                 self._clubelo = _clubelo_module().Sink(clubelo_root, clubelo_monitor_user)
             except Exception as exc:
                 print(f"clubelo_meter: {type(exc).__name__}", file=sys.stderr)
+        self.sofascore_enabled = sofascore_root is not None
+        self._sofascore_lock = threading.Lock()
+        self._sofascore_pending = Counter()
+        self._sofascore = None
+        if self.sofascore_enabled:
+            try:
+                self._sofascore = _sofascore_module().Sink(sofascore_root, sofascore_monitor_user)
+            except Exception as exc:
+                print(f"sofascore_meter: {type(exc).__name__}", file=sys.stderr)
+
+    def _has_side_sinks(self) -> bool:
+        return self._clubelo is not None or self._sofascore is not None
 
     def tables(self) -> list[str]:
         if self.tables_cache is None:
@@ -609,9 +630,11 @@ class EventReceiver:
                 self.malformed_total += 1
         return outcome, event
 
-    def _primary_post(self, body, received_at):
+    def _primary_post(self, body, received_at, *, has_side_sinks: bool | None = None):
         event = None
-        if self._clubelo is None:
+        if has_side_sinks is None:
+            has_side_sinks = self._has_side_sinks()
+        if not has_side_sinks:
             with self._lock:
                 tables = self.tables()
             records, outcome = handle_post_body(body, tables=tables, received_at=received_at)
@@ -630,42 +653,72 @@ class EventReceiver:
         event, error = _decode(body)
         return self._record_primary(event, error, received_at)
 
+    @staticmethod
+    def _release_pending(lock: threading.Lock, pending: Counter, minute: int) -> None:
+        with lock:
+            pending[minute] -= 1
+            if not pending[minute]:
+                del pending[minute]
+
+    @staticmethod
+    def _deliver_to_sink(sink, gap_fn, event, received, received_at, *, truncated: bool) -> None:
+        if truncated:
+            gap_fn(received_at)
+        else:
+            try:
+                sink.capture(event, received.isoformat())
+            except Exception:
+                gap_fn(received_at)
+
     @contextmanager
     def _delivery(self, body, truncated=False):
         received = datetime.now(meter.UTC)
         received_at = meter.utc_text(received)
-        sink = self._clubelo
-        if sink is None:
-            outcome, _ = self._primary_post(body, received_at)
+        clubelo = self._clubelo
+        sofascore = self._sofascore
+        if clubelo is None and sofascore is None:
+            outcome, _ = self._primary_post(body, received_at, has_side_sinks=False)
             yield outcome, 201
             return
         minute = int(received.replace(second=0, microsecond=0).timestamp())
-        with self._clubelo_lock:
-            self._clubelo_pending[minute] += 1
+        clubelo_held = clubelo is not None
+        sofascore_held = sofascore is not None
+        if clubelo_held:
+            with self._clubelo_lock:
+                self._clubelo_pending[minute] += 1
+        if sofascore_held:
+            with self._sofascore_lock:
+                self._sofascore_pending[minute] += 1
         try:
-            outcome, event = self._primary_post(body, received_at)
+            outcome, event = self._primary_post(body, received_at, has_side_sinks=True)
             try:
                 yield outcome, 201  # HTTP acknowledges the persisted primary result here.
             finally:
-                if truncated:
-                    self._clubelo_gap(received_at)
-                else:
+                if clubelo_held:
                     try:
-                        sink.capture(event, received.isoformat())
-                    except Exception:
-                        self._clubelo_gap(received_at)
+                        self._deliver_to_sink(clubelo, self._clubelo_gap, event, received, received_at, truncated=truncated)
+                    finally:
+                        clubelo_held = False
+                        self._release_pending(self._clubelo_lock, self._clubelo_pending, minute)
+                if sofascore_held:
+                    try:
+                        self._deliver_to_sink(sofascore, self._sofascore_gap, event, received, received_at, truncated=truncated)
+                    finally:
+                        sofascore_held = False
+                        self._release_pending(self._sofascore_lock, self._sofascore_pending, minute)
         finally:
-            with self._clubelo_lock:
-                self._clubelo_pending[minute] -= 1
-                if not self._clubelo_pending[minute]:
-                    del self._clubelo_pending[minute]
+            if clubelo_held:
+                self._release_pending(self._clubelo_lock, self._clubelo_pending, minute)
+            if sofascore_held:
+                self._release_pending(self._sofascore_lock, self._sofascore_pending, minute)
 
     @contextmanager
     def _delivery_stream(self, stream: Any, length: int):
         received = datetime.now(meter.UTC)
         received_at = meter.utc_text(received)
-        sink = self._clubelo
-        if sink is None:
+        clubelo = self._clubelo
+        sofascore = self._sofascore
+        if clubelo is None and sofascore is None:
             event, error, truncated = _decode_stream(stream, length)
             if truncated:
                 event, error = None, "malformed"
@@ -673,8 +726,14 @@ class EventReceiver:
             yield outcome, 201
             return
         minute = int(received.replace(second=0, microsecond=0).timestamp())
-        with self._clubelo_lock:
-            self._clubelo_pending[minute] += 1
+        clubelo_held = clubelo is not None
+        sofascore_held = sofascore is not None
+        if clubelo_held:
+            with self._clubelo_lock:
+                self._clubelo_pending[minute] += 1
+        if sofascore_held:
+            with self._sofascore_lock:
+                self._sofascore_pending[minute] += 1
         try:
             event, error, truncated = _decode_stream(stream, length)
             if truncated:
@@ -683,18 +742,23 @@ class EventReceiver:
             try:
                 yield outcome, 201  # HTTP acknowledges the persisted primary result here.
             finally:
-                if truncated:
-                    self._clubelo_gap(received_at)
-                else:
+                if clubelo_held:
                     try:
-                        sink.capture(event, received.isoformat())
-                    except Exception:
-                        self._clubelo_gap(received_at)
+                        self._deliver_to_sink(clubelo, self._clubelo_gap, event, received, received_at, truncated=truncated)
+                    finally:
+                        clubelo_held = False
+                        self._release_pending(self._clubelo_lock, self._clubelo_pending, minute)
+                if sofascore_held:
+                    try:
+                        self._deliver_to_sink(sofascore, self._sofascore_gap, event, received, received_at, truncated=truncated)
+                    finally:
+                        sofascore_held = False
+                        self._release_pending(self._sofascore_lock, self._sofascore_pending, minute)
         finally:
-            with self._clubelo_lock:
-                self._clubelo_pending[minute] -= 1
-                if not self._clubelo_pending[minute]:
-                    del self._clubelo_pending[minute]
+            if clubelo_held:
+                self._release_pending(self._clubelo_lock, self._clubelo_pending, minute)
+            if sofascore_held:
+                self._release_pending(self._sofascore_lock, self._sofascore_pending, minute)
 
     def post(self, body: bytes) -> tuple[str, int]:
         with self._delivery(body) as result:
@@ -711,8 +775,17 @@ class EventReceiver:
             except Exception:
                 self._clubelo.disable()
 
+    def _sofascore_gap(self, received_at):
+        if self._sofascore is not None:
+            try:
+                self._sofascore.gap(received_at)
+            except Exception:
+                self._sofascore.disable()
+
     def dropped(self):
-        self._clubelo_gap(meter.utc_text(datetime.now(meter.UTC)))
+        received_at = meter.utc_text(datetime.now(meter.UTC))
+        self._clubelo_gap(received_at)
+        self._sofascore_gap(received_at)
 
     def clubelo_health(self):
         with self._clubelo_lock:
@@ -722,6 +795,14 @@ class EventReceiver:
             # A request in the new minute can overlap the heartbeat for the
             # previous one. Withhold only minutes still being processed.
             health["event_minutes"] = [m for m in health["event_minutes"] if m not in self._clubelo_pending]
+            return health
+
+    def sofascore_health(self):
+        with self._sofascore_lock:
+            if self._sofascore is None:
+                return {"enabled": self.sofascore_enabled, "ready": False}
+            health = self._sofascore.health()
+            health["event_minutes"] = [m for m in health["event_minutes"] if m not in self._sofascore_pending]
             return health
 
     def health(self) -> dict[str, Any]:
@@ -738,7 +819,8 @@ class _PostHandler(BaseHTTPRequestHandler):
         return
 
     def do_POST(self) -> None:
-        shared = getattr(self.receiver, "clubelo_enabled", False)
+        shared = bool(getattr(self.receiver, "clubelo_enabled", False)
+                      or getattr(self.receiver, "sofascore_enabled", False))
         with ExitStack() as delivery:
             try:
                 length = int(self.headers.get("Content-Length") or 0)
@@ -765,6 +847,8 @@ class _PostHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if self.path == "/clubelo-healthz" and getattr(self.receiver, "clubelo_enabled", False):
             health = self.receiver.clubelo_health()
+        elif self.path == "/sofascore-healthz" and getattr(self.receiver, "sofascore_enabled", False):
+            health = self.receiver.sofascore_health()
         elif self.path == "/healthz":
             health = self.receiver.health()
         else:
@@ -785,6 +869,8 @@ def _serve(receiver: EventReceiver, host: str, port: int) -> None:
     server = ThreadingHTTPServer((host, port), handler)
     if receiver._clubelo is not None:
         receiver._clubelo.activate()
+    if receiver._sofascore is not None:
+        receiver._sofascore.activate()
     print(f"fotmob_load_meter_receiver: {host}:{port} root={receiver.root}", file=sys.stderr)
     try:
         server.serve_forever()
@@ -802,6 +888,8 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--tables-cache", type=Path)
     serve.add_argument("--clubelo-root", type=Path)
     serve.add_argument("--clubelo-monitor-user", help="verified dedicated read-only monitor principal")
+    serve.add_argument("--sofascore-root", type=Path)
+    serve.add_argument("--sofascore-monitor-user", help="verified dedicated read-only monitor principal")
     beat = commands.add_parser("heartbeat")
     beat.add_argument("--root", type=Path, default=meter.DEFAULT_ROOT)
     beat.add_argument("--discovered", type=Path, required=True)
@@ -809,6 +897,8 @@ def _parser() -> argparse.ArgumentParser:
     beat.add_argument("--window-end")
     beat.add_argument("--clubelo-root", type=Path)
     beat.add_argument("--clubelo-health-url", default="http://127.0.0.1:4849/clubelo-healthz")
+    beat.add_argument("--sofascore-root", type=Path)
+    beat.add_argument("--sofascore-health-url", default="http://127.0.0.1:4849/sofascore-healthz")
     return parser
 
 
@@ -817,7 +907,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "serve":
             _serve(EventReceiver(args.root, args.tables_cache, clubelo_root=args.clubelo_root,
-                                 clubelo_monitor_user=args.clubelo_monitor_user), args.host, args.port)
+                                 clubelo_monitor_user=args.clubelo_monitor_user,
+                                 sofascore_root=args.sofascore_root,
+                                 sofascore_monitor_user=args.sofascore_monitor_user), args.host, args.port)
             return 0
         end = meter.utc_datetime(args.window_end) if args.window_end else datetime.now(meter.UTC).replace(microsecond=0)
         payload = json.loads(args.discovered.read_text(encoding="utf-8"))
@@ -833,6 +925,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _clubelo_module().heartbeat(args.clubelo_root, end, args.status, args.clubelo_health_url)
             except Exception as exc:
                 print(f"clubelo_heartbeat: {type(exc).__name__}", file=sys.stderr)
+        if args.sofascore_root is not None:
+            try:
+                _sofascore_module().heartbeat(args.sofascore_root, end, args.status, args.sofascore_health_url)
+            except Exception as exc:
+                print(f"sofascore_heartbeat: {type(exc).__name__}", file=sys.stderr)
         return 0
     except Exception as exc:
         # Raw exception text can contain HTTP headers, credentials or SQL.
