@@ -1,11 +1,20 @@
 # Публичная схема (без VPN): один listener :443 на ${PUBLIC_IP}.
 # Гейт — Keycloak SSO у каждого сервиса (Superset/JupyterHub/Airflow — OAuth,
 # Trino — PASSWORD для машинных + OAUTH2 для людей).
-# /admin и master-realm Keycloak закрыты снаружи: админка — через SSH-туннель
+# На auth.<домен> действует строгий allowlist (/realms/football/* и статика темы):
+# /admin и /realms/master закрыты снаружи (403), админка — через SSH-туннель
 # на 127.0.0.1:8180 (KC_HOSTNAME_ADMIN в compose.yaml).
 # ACME HTTP-01: все A-записи -> ${PUBLIC_IP}, :80 опубликован там же
 # (bi, auth, jupyter, airflow, trino, meta, football).
 # JSON access-log на /var/log/caddy (bind на хост) — его читает fail2ban.
+
+{
+	servers {
+		# В compose опубликованы только TCP :80 и :443 (без 443/udp); отключаем h3,
+		# чтобы Caddy не рассылал холостой Alt-Svc: h3=":443".
+		protocols h1 h2
+	}
+}
 
 (logging) {
 	log {
@@ -19,19 +28,59 @@
 	}
 }
 
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		-Server
+	}
+}
+
+(upstream_down) {
+	handle_errors 502 503 504 {
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		header Retry-After "300"
+		respond "Сервис временно остановлен на плановое окно обслуживания. Попробуйте позже." 503
+	}
+}
+
 # Superset: дашборды. Аналитики — Keycloak SSO; гость (роль Public,
 # configs/superset/create_public_role.py) видит три дашборда без логина (#1570).
 https://bi.{$PLATFORM_DOMAIN} {
 	import logging
-	reverse_proxy superset:8088
+	import security_headers
+	import upstream_down
+
+	request_body {
+		max_size 2MB
+	}
+
+	@blocked_bi path /health
+	respond @blocked_bi 403
+
+	reverse_proxy superset:8088 {
+		transport http {
+			# Gunicorn закрывает idle-соединения через 2 с; не переиспользуем их
+			# для POST-запросов графиков, которые нельзя безопасно ретраить.
+			keepalive off
+		}
+	}
 }
 
 # Публичный лендинг (#1570) + закрытая страница /status/ (Basic Auth).
 https://football.{$PLATFORM_DOMAIN} {
 	import logging
 	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
 		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()"
+		-Server
 	}
 
 	@status_bare path /status
@@ -54,27 +103,66 @@ https://football.{$PLATFORM_DOMAIN} {
 	}
 }
 
-# Keycloak: публичен только юзер-флоу (realm football).
+# Keycloak: публичен ТОЛЬКО юзер-флоу realm football и статика темы (allowlist).
+# Защита от расхождений нормализации URL (//, matrix-параметры ';', %2f/%3b)
+# между Caddy и Quarkus/JAX-RS.
 https://auth.{$PLATFORM_DOMAIN} {
 	import logging
-	@admin path /admin /admin/* /realms/master /realms/master/*
-	respond @admin 403
-	reverse_proxy keycloak:8080
+	import security_headers
+	import upstream_down
+
+	@ambiguous_kc path_regexp (?i)(//|;|\.\.)
+	@encoded_kc expression `{http.request.orig_uri.path}.matches("(?i)(%2f|%5c|%3b|%2e|%00)")`
+	respond @ambiguous_kc 403
+	respond @encoded_kc 403
+
+	@allowed_kc path /realms/football /realms/football/* /resources/* /js/* /robots.txt
+	handle @allowed_kc {
+		reverse_proxy keycloak:8080
+	}
+	handle {
+		respond 403
+	}
 }
 
 https://jupyter.{$PLATFORM_DOMAIN} {
 	import logging
+	import security_headers
+	import upstream_down
+
+	@blocked_jupyter path /hub/health /hub/health/ /hub/api /hub/api/
+	respond @blocked_jupyter 403
+
 	reverse_proxy jupyterhub:8000
 }
 
+# Airflow: люди входят по OIDC session cookie; Basic Auth REST API для MCP
+# доступен ТОЛЬКО локально на 127.0.0.1:8081 — снаружи заголовок Authorization
+# режется с 403 (и дополнительно вычищается перед проксированием).
 https://airflow.{$PLATFORM_DOMAIN} {
 	import logging
-	reverse_proxy airflow-webserver:8080
+	import security_headers
+	import upstream_down
+
+	@external_auth_header header Authorization *
+	@blocked_airflow path /health /health/ /api/v1/health /api/v1/health/
+	respond @external_auth_header 403
+	respond @blocked_airflow 403
+
+	reverse_proxy airflow-webserver:8080 {
+		header_up -Authorization
+	}
 }
 
 # Trino говорит HTTPS сам (self-signed) — re-encrypt.
 https://trino.{$PLATFORM_DOMAIN} {
 	import logging
+	import security_headers
+	import upstream_down
+
+	@blocked_trino path /v1/info /v1/info/* /v1/status /v1/thread
+	respond @blocked_trino 403
+
 	reverse_proxy https://trino:8443 {
 		transport http {
 			tls
@@ -89,5 +177,15 @@ https://trino.{$PLATFORM_DOMAIN} {
 # basic-OM наружу не публикуется, доступ через SSH-туннель 127.0.0.1:8585.
 https://meta.{$PLATFORM_DOMAIN} {
 	import logging
+	import security_headers
+	import upstream_down
+
+	@ambiguous_meta path_regexp (?i)(//|;|\.\.)
+	@encoded_meta expression `{http.request.orig_uri.path}.matches("(?i)(%2f|%5c|%3b|%2e|%00)")`
+	@blocked_meta path /swagger /swagger/* /swagger.html /openapi.json /api/v1/system/config/jwks /api/v1/system/config/jwks/*
+	respond @ambiguous_meta 403
+	respond @encoded_meta 403
+	respond @blocked_meta 403
+
 	reverse_proxy openmetadata-server:8585
 }
