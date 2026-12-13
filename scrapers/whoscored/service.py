@@ -116,16 +116,23 @@ def _is_deferrable_stage_transport_error(exc: WhoScoredTransportError) -> bool:
     """True when a weekly stage-feed transport error should defer the scope.
 
     Unresolved Cloudflare challenges (with or without an open source circuit),
-    retryable network/browser/empty-body glitches, and upstream HTTP 5xx
-    responses (including pool-exhausted 502s) say nothing about the source's
-    stage schema; preserving the previous published xG snapshot avoids failing
-    the weekly run and re-running all 53 scopes across Airflow retries (#1478).
-    Non-retryable redirects (3xx), 4xx statuses and budget errors remain fatal.
+    retryable network/browser/empty-body glitches, pool-exhausted timeouts, and
+    upstream HTTP 5xx responses (including pool-exhausted 502s) say nothing
+    about the source's stage schema; preserving the previous published xG
+    snapshot avoids failing the weekly run and re-running all 53 scopes across
+    Airflow retries (#1478).  Local budget/config/cache faults, non-retryable
+    redirects (3xx) and 4xx statuses remain fatal.
     """
-    return bool(exc.retryable) or (
-        exc.kind is FailureKind.HTTP_STATUS
-        and exc.status_code is not None
-        and exc.status_code >= 500
+    if exc.kind in {FailureKind.BUDGET, FailureKind.CONFIG, FailureKind.CACHE}:
+        return False
+    return (
+        bool(exc.retryable)
+        or exc.kind is FailureKind.TIMEOUT
+        or (
+            exc.kind is FailureKind.HTTP_STATUS
+            and exc.status_code is not None
+            and exc.status_code >= 500
+        )
     )
 
 
@@ -3318,7 +3325,7 @@ class WhoScoredIngestService:
                 )
                 if source_match_unavailable:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     # Task-scoped safety ceilings and cache/proxy
@@ -3726,7 +3733,7 @@ class WhoScoredIngestService:
             except WhoScoredTransportError as exc:
                 if exc.status_code in {404, 410}:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     retryable_kinds = {
@@ -4080,7 +4087,7 @@ class WhoScoredIngestService:
                 }
                 if exc.status_code in {404, 410}:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     state = (

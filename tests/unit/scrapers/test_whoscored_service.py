@@ -5475,6 +5475,26 @@ def test_xg_direct_challenge_and_5xx_defer_stage_without_failing_weekly_run(
         ),
         (
             WhoScoredTransportError(
+                "HTTP request failed: TimeoutError",
+                kind=FailureKind.TIMEOUT,
+                url="https://www.whoscored.com/tournaments/36/data/",
+                route=TransportRoute.DIRECT_HTTP,
+                retryable=False,
+            ),
+            "success",
+        ),
+        (
+            WhoScoredTransportError(
+                "request ledger append failed: disk full",
+                kind=FailureKind.CONFIG,
+                url="https://www.whoscored.com/tournaments/36/data/",
+                route=TransportRoute.DIRECT_HTTP,
+                retryable=True,
+            ),
+            "failed",
+        ),
+        (
+            WhoScoredTransportError(
                 "HTTP 404",
                 kind=FailureKind.HTTP_STATUS,
                 url="https://www.whoscored.com/tournaments/36/data/",
@@ -5489,7 +5509,7 @@ def test_xg_direct_challenge_and_5xx_defer_stage_without_failing_weekly_run(
 def test_xg_schedule_collection_transport_error_defers_only_transient_failures(
     tmp_path, exc, expected_status
 ):
-    """#1478: transient schedule transport errors defer weekly xG; 4xx stays fatal."""
+    """#1478: transient schedule transport errors defer weekly xG; 4xx/config stay fatal."""
     service, repo, now, _, _, _, version = _xg_service(tmp_path, stages=(700, 701))
     _xg_previous(repo, now, version, stages=(700, 701), days_ago=8)
 
@@ -5506,4 +5526,69 @@ def test_xg_schedule_collection_transport_error_defers_only_transient_failures(
         assert result.metadata["stage_xg_deferred"] == [700, 701]
         assert result.metadata["stage_xg_checked"] == []
     else:
-        assert "HTTP 404" in result.errors[0]
+        assert str(exc) in result.errors[0]
+
+
+def test_exhausted_empty_http_200_records_retryable_not_parse_failed_across_entities(
+    tmp_path,
+):
+    """Retryable empty HTTP 200 CONTENT failures must never brick manifests as parse_failed."""
+    from scrapers.whoscored.transport import WhoScoredTransport
+
+    class _EmptyHTTP:
+        def get(self, url, **_kwargs):
+            return SimpleNamespace(
+                status_code=200,
+                content=b"",
+                headers={"content-type": "text/html"},
+                url=url,
+            )
+
+        def close(self):
+            return None
+
+    class _NoopFS:
+        def close(self):
+            return None
+
+    service, repository, _ = _service(tmp_path)
+    repository.list_match_candidates = lambda *_a, **_k: [
+        MatchCandidate(
+            game_id=1990001,
+            league="INT-World Cup",
+            season="2026",
+            game="Home-Away",
+            kickoff=datetime(2026, 11, 28),
+            status=6,
+            match_is_opta=True,
+        )
+    ]
+    repository.list_preview_candidates = lambda *_a, **_k: [
+        {
+            "game_id": 1990002,
+            "game": "Home-Away",
+            "date": datetime(2026, 11, 29),
+            "attempt_no": 1,
+            "force_refresh": False,
+        }
+    ]
+    service.transport = WhoScoredTransport(
+        direct_http_session=_EmptyHTTP(),
+        direct_fs_client=_NoopFS(),
+        direct_http_attempts=1,
+    )
+
+    match_res = service.sync_matches()
+    assert match_res.status == "retryable"
+    assert match_res.errors == []
+    assert repository.failures[-1].state == "retryable"
+
+    preview_res = service.sync_previews()
+    assert preview_res.status == "retryable"
+    assert preview_res.errors == []
+    assert repository.preview_failures[-1].state == "retryable"
+
+    profile_res = service.sync_profiles(player_ids=[777], limit=1)
+    assert profile_res.status == "retryable"
+    assert profile_res.errors == []
+    assert repository.profile_failures[-1]["state"] == "retryable"
