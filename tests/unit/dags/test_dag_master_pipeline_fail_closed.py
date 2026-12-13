@@ -657,37 +657,135 @@ def test_master_reacquires_fbref_lock_after_source_run_released_it(
 ):
     module = _reload_master()
     import scrapers.fbref.control as control
+    from scrapers.fbref.control import StateConflict
 
-    expected_id = "22222222-2222-4222-8222-222222222222"
-    acquire = MagicMock(return_value={"acquired": True})
-    store = SimpleNamespace(
-        get_run=lambda run_id: {
-            "run_type": "current",
-            "status": "succeeded",
-        }
-        if run_id == expected_id
-        else None,
-        get_publication_lock=lambda source: {
-            "owner_run_id": None,
-            "active": False,
-        },
-        acquire_publication_lock=acquire,
-        renew_publication_lock=MagicMock(),
-    )
+    source_id = "22222222-2222-4222-8222-222222222222"
+    consumer_id = "33333333-3333-4333-8333-333333333333"
+    runs = {
+        source_id: {"run_type": "current", "status": "succeeded"},
+    }
+    lock_state = {
+        "owner_run_id": source_id,
+        "released_at": "2026-07-14T09:00:00+00:00",
+        "active": False,
+    }
+
+    class FaithfulControlStore:
+        def get_run(self, run_id):
+            return runs.get(str(run_id))
+
+        def get_publication_lock(self, source="fbref"):
+            assert source == "fbref"
+            return dict(lock_state)
+
+        def create_run(
+            self, run_type, *, request_limit, byte_limit, run_id=None, metadata=None
+        ):
+            rid = str(run_id)
+            assert rid not in runs
+            runs[rid] = {
+                "run_type": run_type,
+                "status": "pending",
+                "request_limit": request_limit,
+                "byte_limit": byte_limit,
+                "metadata": dict(metadata or {}),
+            }
+            return rid
+
+        def start_run(self, run_id, *, reopen_targets=True):
+            assert reopen_targets is False
+            runs[str(run_id)]["status"] = "running"
+
+        def acquire_publication_lock(
+            self, run_id, *, dag_id, source="fbref", ttl_seconds=0
+        ):
+            rid = str(run_id)
+            run = runs.get(rid)
+            if run is None or run["status"] != "running":
+                raise StateConflict(
+                    "Publication lock owner must be an existing running run"
+                )
+            if (
+                lock_state["owner_run_id"] == rid
+                and lock_state["released_at"] is not None
+            ):
+                raise StateConflict(
+                    "Released or expired publication generation cannot be reacquired by the same run"
+                )
+            lock_state.update(
+                owner_run_id=rid,
+                owner_dag_id=dag_id,
+                released_at=None,
+                active=True,
+                ttl_seconds=ttl_seconds,
+            )
+            return {**lock_state, "acquired": True}
+
+        def release_publication_lock(self, run_id, *, source="fbref"):
+            rid = str(run_id)
+            if lock_state["owner_run_id"] != rid:
+                raise StateConflict(
+                    "Cannot release another control run's publication lock"
+                )
+            lock_state["active"] = False
+            lock_state["released_at"] = "2026-07-14T16:00:00+00:00"
+            return {"released": True}
+
+        def finish_run(self, run_id, *, succeeded):
+            runs[str(run_id)]["status"] = "succeeded" if succeeded else "failed"
+
+        def renew_publication_lock(self, *_a, **_kw):
+            raise AssertionError("Should acquire fresh consumer run, not renew")
+
+    store = FaithfulControlStore()
     monkeypatch.setattr(control.ControlStore, "from_env", lambda: store)
-    monkeypatch.setattr(
-        control, "make_control_run_id", lambda *_a, **_kw: expected_id
-    )
 
+    def make_id(airflow_run_id, dag_id):
+        if dag_id == "dag_ingest_fbref":
+            return source_id
+        assert dag_id == "dag_master_pipeline"
+        assert airflow_run_id == "manual__master_1"
+        return consumer_id
+
+    monkeypatch.setattr(control, "make_control_run_id", make_id)
+
+    # 1. Non-releasing caller (dag_sofascore_pipeline) resolves source_id without acquiring a lock
+    sofascore_run = SimpleNamespace(
+        dag_id="dag_sofascore_pipeline",
+        run_id="scheduled__2026-07-14T14:00:00+00:00",
+        logical_date=datetime(2026, 7, 14, 14, tzinfo=timezone.utc),
+    )
     assert (
-        module.resolve_scheduled_fbref_control_run(
-            logical_date=datetime(2026, 7, 14, 14, tzinfo=timezone.utc)
-        )
-        == expected_id
+        module.resolve_scheduled_fbref_control_run(dag_run=sofascore_run)
+        == source_id
     )
-    acquire.assert_called_once_with(
-        expected_id,
+    assert lock_state["active"] is False
+    assert consumer_id not in runs
+
+    # 2. Master caller creates running consumer run, acquires lock, and releases/finishes it cleanly
+    master_run = SimpleNamespace(
         dag_id="dag_master_pipeline",
-        ttl_seconds=18 * 60 * 60,
+        run_id="manual__master_1",
+        logical_date=datetime(2026, 7, 14, 14, tzinfo=timezone.utc),
+        get_task_instances=lambda: [
+            SimpleNamespace(task_id="wait_for_scheduled_fbref", state="success"),
+            SimpleNamespace(task_id="generate_pipeline_report", state="success"),
+        ],
     )
-    store.renew_publication_lock.assert_not_called()
+    assert (
+        module.resolve_scheduled_fbref_control_run(dag_run=master_run)
+        == source_id
+    )
+    assert lock_state["active"] is True
+    assert lock_state["owner_run_id"] == consumer_id
+    assert runs[consumer_id]["status"] == "running"
+
+    from utils import fbref_pipeline_tasks
+
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "_control_store", lambda: store
+    )
+    rel = module.release_scheduled_fbref_publication_lock(dag_run=master_run)
+    assert rel == {"released": True}
+    assert lock_state["active"] is False
+    assert runs[consumer_id]["status"] == "succeeded"
