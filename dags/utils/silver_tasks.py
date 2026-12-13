@@ -537,7 +537,7 @@ def run_silver_transform_partition_staged(
     28M-row corpus can exceed the coordinator heap even though each match is
     small.  This runner keeps the live table untouched while it:
 
-      1. clears any failed-run staging residue;
+      1. allocates a run-scoped staging table ``{table_name}__stage_{uuid}``;
       2. captures the source's complete, ordered logical commit set, then
          discovers and counts concrete ``(league, season)`` scopes;
       3. creates an empty stage and evaluates the SELECT once per scope;
@@ -556,11 +556,12 @@ def run_silver_transform_partition_staged(
     insufficient: replacing one manifest batch with another can preserve the
     source row count while producing a mixed-snapshot stage.
 
-    The runner is intentionally single-writer: its deterministic stage name
-    lets a retry clean residue even when a JVM OOM prevented in-process cleanup.
-    ``dag_transform_e3`` enforces this with ``max_active_runs=1``. A failure
-    before the final ``CREATE OR REPLACE`` drops only the staging table; the
-    existing live table is never dropped. Unlike
+    Each invocation writes into a uniquely suffixed ``{table_name}__stage_{uuid}``
+    staging table so concurrent partition runs cannot collide, and drops its own
+    stage in ``finally`` (reconnecting once if the work connection broke);
+    ``dag_transform_e3`` additionally serialises runs via ``max_active_runs=1``.
+    A failure before the final ``CREATE OR REPLACE`` drops only the staging
+    table; the existing live table is never dropped. Unlike
     :func:`run_silver_transform`, this safety-oriented path deliberately does
     not auto-heal positional schema drift by dropping the live table.
     """
@@ -631,10 +632,8 @@ def run_silver_transform_partition_staged(
     staging_created = False
     try:
         _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
-        # A coordinator JVM OOM can outlive both the work connection and the
-        # immediate reconnect attempt in finally. Because this runner is
-        # single-writer, every retry can safely reclaim that deterministic
-        # residue before doing any expensive source work.
+        # Defensively ensure the newly minted run-scoped stage name is absent
+        # before creating and populating the staging table.
         _execute(conn, f"DROP TABLE IF EXISTS {staging_table}")
 
         source_version_before = tuple(

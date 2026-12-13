@@ -173,6 +173,43 @@ class TestRunGoldTransformFallback:
 
         assert not tmp_sql.exists()
 
+    def test_direct_empty_sql_forwards_allow_empty_overwrite(self, tmp_path):
+        mod = _import_gold_tasks()
+        import utils.silver_tasks as st
+
+        fb_file = tmp_path / "fct_player_unavailable_empty.sql"
+        fb_file.write_text("SELECT NULL AS x WHERE FALSE")
+
+        # Direct call without fallback_sql_file/require_silver: default
+        # allow_empty_overwrite=False refuses to wipe populated Gold table.
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchall.side_effect = [
+            [],
+            [['fct_player_unavailable']],
+            [[42]],
+        ]
+        with patch.object(st, '_get_trino_connection', return_value=mock_conn):
+            with pytest.raises(RuntimeError, match="Refusing empty fallback overwrite"):
+                mod.run_gold_transform(
+                    sql_file=str(fb_file),
+                    table_name='fct_player_unavailable',
+                )
+
+        # Direct call with allow_empty_overwrite=True forwards flag and succeeds.
+        mock_conn2 = MagicMock()
+        mock_cur2 = MagicMock()
+        mock_conn2.cursor.return_value = mock_cur2
+        mock_cur2.fetchall.side_effect = [[], [], [[0]]]
+        with patch.object(st, '_get_trino_connection', return_value=mock_conn2):
+            res = mod.run_gold_transform(
+                sql_file=str(fb_file),
+                table_name='fct_player_unavailable',
+                allow_empty_overwrite=True,
+            )
+        assert res['status'] == 'success' and res['rows'] == 0
+
     def test_partition_j2_rendered_tempfile_cleaned_up_on_failure(self, tmp_path):
         mod = _import_gold_tasks()
         import utils.silver_tasks as st

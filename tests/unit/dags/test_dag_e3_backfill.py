@@ -103,6 +103,53 @@ def test_fct_shot_backfill_refuses_when_required_silver_missing(monkeypatch):
     assert called == []
 
 
+def test_gold_backfill_checks_xref_and_spine_silver_inputs(monkeypatch):
+    import pytest
+    from airflow.exceptions import AirflowException
+
+    module = _load_module()
+    assert {
+        "whoscored_events_spadl",
+        "xref_match",
+        "xref_team",
+        "xref_player",
+    } <= set(module.REQUIRED_SILVER_BY_GOLD_TABLE["fct_event"])
+    assert {
+        "understat_shots",
+        "sofascore_shots",
+        "fbref_match_enriched",
+        "xref_team",
+    } <= set(module.REQUIRED_SILVER_BY_GOLD_TABLE["fct_shot"])
+    assert {
+        "espn_lineup",
+        "fbref_match_lineups",
+        "sofascore_player_match_aggregate",
+        "whoscored_lineup",
+        "xref_match",
+        "xref_team",
+        "xref_player",
+    } <= set(module.REQUIRED_SILVER_BY_GOLD_TABLE["fct_lineup"])
+
+    called = []
+    monkeypatch.setattr(
+        "utils.silver_tasks.check_bronze_table_exists",
+        lambda table_name, schema="bronze", **kw: table_name != "xref_team",
+    )
+    monkeypatch.setattr(
+        "utils.gold_tasks.run_gold_partition_insert_wrapped",
+        lambda **kw: called.append(kw),
+    )
+
+    with pytest.raises(AirflowException, match="xref_team"):
+        module._run_gold_partition(
+            sql_file="dags/sql/gold/fct_event.sql",
+            table_name="fct_event",
+            params={"season": "2324", "league": "ENG-Premier League"},
+        )
+
+    assert called == []
+
+
 def test_validate_backfill_fails_closed_when_custom_error_check_crashes(monkeypatch):
     import pytest
     from airflow.exceptions import AirflowException

@@ -138,6 +138,7 @@ def run_gold_transform(
             partition_columns=partition_columns,
             add_timestamp=add_timestamp,
             fbref_control_run_id=fbref_control_run_id,
+            allow_empty_overwrite=allow_empty_overwrite,
         )
     finally:
         if rendered_temp_path is not None:

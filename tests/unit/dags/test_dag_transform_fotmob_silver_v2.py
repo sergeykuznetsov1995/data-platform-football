@@ -225,6 +225,16 @@ def test_admitted_cursor_delegates_close_and_context_manager(monkeypatch):
     ]
 
     events.clear()
-    direct = module.AdmittedCursor(SimpleNamespace(close=lambda: events.append("direct_close")))
+    from utils.fotmob_silver_admission import AdmittedCursor as SharedAdmittedCursor
+
+    assert module.AdmittedCursor is SharedAdmittedCursor
+    with SharedAdmittedCursor(
+        SimpleNamespace(close=lambda: events.append("shared_cm_close"))
+    ) as shared_cur:
+        assert shared_cur is not None
+    assert events == ["shared_cm_close"]
+
+    events.clear()
+    direct = SharedAdmittedCursor(SimpleNamespace(close=lambda: events.append("direct_close")))
     direct.close()
     assert events == ["direct_close"]

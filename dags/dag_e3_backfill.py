@@ -160,9 +160,27 @@ GOLD_E35_PARTITION_COLUMNS = ['league', 'season']
 # Required upstream Silver tables verified before executing per-partition
 # Gold backfill so missing Silver inputs can never wipe live Gold partitions.
 REQUIRED_SILVER_BY_GOLD_TABLE: Dict[str, tuple[str, ...]] = {
-    'fct_event': ('whoscored_events_spadl',),
-    'fct_shot': ('understat_shots', 'sofascore_shots'),
-    'fct_lineup': ('espn_lineup',),
+    'fct_event': (
+        'whoscored_events_spadl',
+        'xref_match',
+        'xref_team',
+        'xref_player',
+    ),
+    'fct_shot': (
+        'understat_shots',
+        'sofascore_shots',
+        'fbref_match_enriched',
+        'xref_team',
+    ),
+    'fct_lineup': (
+        'espn_lineup',
+        'fbref_match_lineups',
+        'sofascore_player_match_aggregate',
+        'whoscored_lineup',
+        'xref_match',
+        'xref_team',
+        'xref_player',
+    ),
 }
 
 

@@ -78,3 +78,22 @@ class AdmittedCursor:
 
     def fetchall(self):
         return self._cursor.fetchall()
+
+    def close(self):
+        close_fn = getattr(self._cursor, 'close', None)
+        if callable(close_fn):
+            return close_fn()
+        return None
+
+    def __enter__(self):
+        enter_fn = getattr(self._cursor, '__enter__', None)
+        if callable(enter_fn):
+            enter_fn()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        exit_fn = getattr(self._cursor, '__exit__', None)
+        if callable(exit_fn):
+            return exit_fn(exc_type, exc, tb)
+        self.close()
+        return False
