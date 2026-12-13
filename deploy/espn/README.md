@@ -146,7 +146,7 @@ ctime каталога, который пинует сторож WhoScored (`scr
 «Доставка»; корень релиза — `/opt/airflow`, он же `PYTHONPATH`, чтобы импортировался `scrapers.espn`). DAG создаётся на паузе
 (`is_paused_upon_creation=True`); первый живой прогон — после автодоставки #1507.
 
-Расписание `0 0,6,12,18 * * *` (UTC), `max_active_runs=1`, `catchup=False`, `dagrun_timeout` 120 мин; `execution_timeout` каждой задачи 60 мин (#2472).
+Расписание `20 1,7,13,19 * * *` (UTC), `max_active_runs=1`, `catchup=False`, `dagrun_timeout` 120 мин; `execution_timeout` каждой задачи 60 мин (#2472).
 Лимитер таблиц (`scrapers/espn/trino_budget.py`) держит отношение на время чужого оператора и ещё 46 мин после падения держателя (`INTERVAL + WRITE_TIMEOUT`), поэтому задача ждёт занятую таблицу, а не сжигает попытки внутри ожидания: 22.11.2026 — `plan_wave` в заморозке после смерти writer, 25.11.2026 — три группы 23 мин за одним MERGE перепарсинга.
 Логика — `scrapers/espn/wave.py` (чистые функции), DAG — обвязка.
 
@@ -338,7 +338,7 @@ ESPN иногда дописывает матч позже (составы/су�
 
 | Что | Как |
 | --- | --- |
-| расписание | каждые 30 мин (`*/30 * * * *`), `max_active_runs=1`, создаётся **на паузе** |
+| расписание | каждые 30 мин (`7,37 * * * *`), `max_active_runs=1`, создаётся **на паузе** |
 | задачи | `prepare` (таблицы bronze, журнал запросов, очередь) → `run_history` |
 | пул | `espn_history`: 1 слот, `priority_weight=1`, `weight_rule="absolute"` (`pools.json`) |
 | время | бюджет 12 мин от старта DAG-прогона (раннер выходит сам, запись пачки — после), таймаут задачи 18 мин, `dagrun_timeout` 20 мин, ретраев нет — следующий прогон через 30 мин; между прогонами истории ≥ 10 мин окна для доставки |
@@ -444,7 +444,7 @@ Cron ждёт конца живого замера темпа #1510 (при не
 `deploy/espn/dags` и модуля замера `scrapers/espn/measure_pace.py`, в т.ч. `scrapers/base/*`,
 `scrapers/espn/pace_*` и относительные импорты) → окно: нет
 running/queued `dag_espn_current` и `dag_espn_history` (#1509; прогон истории ≤ 20 мин, между прогонами ≥ 10 мин окна) и до
-волны 00/06/12/18 UTC ≥ 10 мин → корень релиза →
+волны 01:20/07:20/13:20/19:20 UTC ≥ 30 мин → корень релиза →
 [`run --rm --no-deps -T airflow-init`] → `up -d --no-deps --force-recreate airflow-scheduler
 airflow-webserver` с `ESPN_RELEASE_ROOT=<корень>` в окружении вызова → приёмка ≤ 7 мин:
 
