@@ -74,10 +74,22 @@ def _safe_ident(name: str, kind: str = "identifier") -> str:
 # Trino connection helper (same pattern as silver_tasks._get_trino_connection)
 # ---------------------------------------------------------------------------
 
-def _get_conn(catalog: str = 'iceberg') -> trino_lib.dbapi.Connection:
+def _get_conn(
+    catalog: str = 'iceberg',
+    request_timeout: Optional[float] = None,
+    session_properties: Optional[Dict[str, str]] = None,
+) -> trino_lib.dbapi.Connection:
     host = os.environ.get('TRINO_HOST', 'trino')
     user = os.environ.get('TRINO_USER', 'airflow')
     password = os.environ.get('TRINO_PASSWORD')
+    effective_timeout = (
+        float(os.environ.get('TRINO_REQUEST_TIMEOUT', '300.0'))
+        if request_timeout is None
+        else float(request_timeout)
+    )
+    effective_session_properties = {'enable_dynamic_filtering': 'false'}
+    if session_properties:
+        effective_session_properties.update(session_properties)
     if password:
         port = int(os.environ.get('TRINO_PORT', 8443))
         return trino_lib.dbapi.connect(
@@ -85,9 +97,18 @@ def _get_conn(catalog: str = 'iceberg') -> trino_lib.dbapi.Connection:
             http_scheme='https',
             auth=trino_lib.auth.BasicAuthentication(user, password),
             verify=False,
+            request_timeout=effective_timeout,
+            session_properties=effective_session_properties,
         )
     port = int(os.environ.get('TRINO_PORT', 8080))
-    return trino_lib.dbapi.connect(host=host, port=port, user=user, catalog=catalog)
+    return trino_lib.dbapi.connect(
+        host=host,
+        port=port,
+        user=user,
+        catalog=catalog,
+        request_timeout=effective_timeout,
+        session_properties=effective_session_properties,
+    )
 
 
 def _fetchone(conn, sql: str):

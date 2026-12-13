@@ -64,7 +64,8 @@ def _cursor():
         session_properties={**_PARTITION_STAGED_SESSION_PROPERTIES, **build.SESSION_PROPERTIES}
     )
     try:
-        yield AdmittedCursor(conn.cursor())
+        with AdmittedCursor(conn.cursor()) as admitted:
+            yield admitted
     finally:
         conn.close()
 

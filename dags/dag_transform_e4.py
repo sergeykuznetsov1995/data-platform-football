@@ -167,6 +167,11 @@ OPTIONAL_BRONZE_FOR_E4_SILVER: Dict[str, str] = {
     'sofascore_player_ratings': 'sofascore_player_ratings',
 }
 
+OPTIONAL_SILVER_FOR_E4_GOLD: Dict[str, str] = {
+    # gold table_name -> optional silver prerequisite (in iceberg.silver.*)
+    'fct_match_rating': 'sofascore_player_ratings',
+}
+
 
 # ---------------------------------------------------------------------------
 # Task callables -- imports are inside the callables so DAG parse stays cheap
@@ -222,7 +227,20 @@ def _run_gold_e4(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
     competition expansion. The partition columns MUST be the last columns
     in the SELECT (which they are -- see SQL files).
     """
+    from airflow.exceptions import AirflowSkipException
+
     from utils.gold_tasks import run_gold_transform
+    from utils.silver_tasks import check_bronze_table_exists
+
+    silver_dep = OPTIONAL_SILVER_FOR_E4_GOLD.get(table_name)
+    if silver_dep is not None:
+        if not check_bronze_table_exists(table_name=silver_dep, schema='silver'):
+            msg = (
+                f"gold_e4.{table_name}: silver.{silver_dep} is absent — "
+                "skipping optional Gold fact."
+            )
+            logger.warning(msg)
+            raise AirflowSkipException(msg)
 
     result = run_gold_transform(
         sql_file=sql_file,
@@ -256,8 +274,32 @@ def _validate_e4(**context) -> Dict[str, Any]:
     from utils.alerts import telegram_dq_summary
     from utils.data_quality import run_checks
     from utils.e4_dq import build_all_e4_checks
+    from utils.silver_tasks import check_bronze_table_exists
 
     all_checks = build_all_e4_checks()
+    if (
+        not check_bronze_table_exists(
+            table_name='sofascore_player_ratings', schema='silver'
+        )
+        and not check_bronze_table_exists(
+            table_name='sofascore_player_ratings', schema='bronze'
+        )
+    ):
+        skipped_tables = {
+            'iceberg.silver.sofascore_player_ratings',
+            'silver.sofascore_player_ratings',
+            'iceberg.gold.fct_match_rating',
+            'gold.fct_match_rating',
+        }
+        all_checks = [
+            chk for chk in all_checks
+            if chk.params.get('table') not in skipped_tables
+            and chk.params.get('child') not in skipped_tables
+        ]
+        logger.warning(
+            "E4 DQ: bronze/silver sofascore_player_ratings absent — "
+            "omitting ratings DQ checks for skipped optional branch"
+        )
     logger.info("E4 DQ: running %d standard checks from utils.e4_dq", len(all_checks))
 
     # raise_on_error=False so Telegram fires before we re-raise on
@@ -318,6 +360,7 @@ with DAG(
     # =========================================================================
     # TaskGroup: silver_e4 (sequential pure-SQL CTAS, max_active_tasks=1)
     # =========================================================================
+    silver_tasks_by_id: Dict[str, PythonOperator] = {}
     with TaskGroup(group_id='silver_e4') as silver_group:
         prev = None
         for task_id, sql_file, table_name in SILVER_E4_TRANSFORMS:
@@ -329,6 +372,7 @@ with DAG(
                     'table_name': table_name,
                 },
             )
+            silver_tasks_by_id[task_id] = t
             if prev is not None:
                 prev >> t
             prev = t
@@ -336,9 +380,11 @@ with DAG(
     # =========================================================================
     # TaskGroup: gold_e4 (sequential pure-SQL CTAS, max_active_tasks=1)
     # =========================================================================
-    # ``trigger_rule='none_failed'`` lets gold_e4 run even when the
-    # optional sofascore Silver task SKIPS. A failure (not a skip) still
-    # propagates and short-circuits the chain.
+    # ``trigger_rule='none_failed_min_one_success'`` lets fct_match_odds run
+    # when optional sofascore_player_ratings SKIPS while still blocking on any
+    # failure. Explicit ``sofascore_player_ratings >> fct_match_rating`` below
+    # ensures skipping sofascore_player_ratings cleanly skips fct_match_rating.
+    gold_tasks_by_id: Dict[str, PythonOperator] = {}
     with TaskGroup(group_id='gold_e4') as gold_group:
         prev = None
         for task_id, sql_file, table_name in GOLD_E4_TRANSFORMS:
@@ -349,10 +395,12 @@ with DAG(
                     'sql_file': sql_file,
                     'table_name': table_name,
                 },
-                # First gold task tolerates a skipped optional silver
-                # upstream; the rest chain off it normally (all_success).
-                trigger_rule='none_failed' if prev is None else 'all_success',
+                trigger_rule=(
+                    'none_failed_min_one_success'
+                    if prev is None else 'all_success'
+                ),
             )
+            gold_tasks_by_id[task_id] = t
             if prev is not None:
                 prev >> t
             prev = t
@@ -360,13 +408,13 @@ with DAG(
     # =========================================================================
     # Validation -- DQ checks + Telegram summary
     # =========================================================================
-    # ``trigger_rule='none_failed'`` so a SKIP on sofascore Silver doesn't
-    # block validation of the other 4 silver / 5 gold tables. A failure
-    # still short-circuits.
+    # ``trigger_rule='none_failed_min_one_success'`` so a SKIP on optional
+    # sofascore_player_ratings / fct_match_rating still validates
+    # matchhistory_match_odds / fct_match_odds while blocking on any failure.
     validate_task = PythonOperator(
         task_id='validate_e4',
         python_callable=_validate_e4,
-        trigger_rule='none_failed',
+        trigger_rule='none_failed_min_one_success',
     )
 
     end = EmptyOperator(task_id='end_marker')
@@ -374,6 +422,9 @@ with DAG(
     # =========================================================================
     # Dependencies
     # =========================================================================
+    silver_tasks_by_id['matchhistory_match_odds'] >> gold_tasks_by_id['fct_match_odds']
+    silver_tasks_by_id['sofascore_player_ratings'] >> gold_tasks_by_id['fct_match_rating']
+    gold_tasks_by_id['fct_match_odds'] >> validate_task
     (
         start
         >> publication_preflight

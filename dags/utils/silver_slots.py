@@ -437,11 +437,19 @@ def _switch_from(
         ))
         # Trino UPDATE row counts are not reliable: confirm the CAS by reading.
         after = read_reader_state(cur, spec)
-        if after.revision != state.revision + 1 or after.active_slot != slot:
+        if (
+            after is None
+            or after.revision != state.revision + 1
+            or after.active_slot != slot
+            or after.updated_by != actor
+        ):
+            actual_revision = getattr(after, 'revision', None)
+            actual_slot = getattr(after, 'active_slot', None)
+            actual_actor = getattr(after, 'updated_by', None)
             raise RevisionConflict(
                 f'{spec.source} reader CAS failed: expected revision='
-                f'{state.revision + 1} slot={slot}, actual revision='
-                f'{after.revision} slot={after.active_slot}'
+                f'{state.revision + 1} slot={slot} actor={actor!r}, actual revision='
+                f'{actual_revision} slot={actual_slot} actor={actual_actor!r}'
             )
         revision = after.revision
     if not spec.state_selected:

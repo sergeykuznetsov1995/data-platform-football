@@ -213,25 +213,10 @@ def _clubelo_trino_env() -> Iterator[None]:
     ``dags/utils/silver_tasks.py`` is pinned in the shared scheduler's runtime
     contract lock and reads ``TRINO_USER`` / ``TRINO_PASSWORD`` from ``os.environ``.
     Validating ``TRINO_SRC_CLUBELO_PASSWORD`` up front fails closed before any
-    connection attempt and restores the exact prior environment in ``finally``.
+    connection attempt without mutating process-global ``os.environ``.
     """
-    password = clubelo_silver_password()
-    with _TRINO_ENV_LOCK:
-        prev_user = os.environ.get("TRINO_USER")
-        prev_password = os.environ.get("TRINO_PASSWORD")
-        os.environ["TRINO_USER"] = CLUBELO_TRINO_USER
-        os.environ["TRINO_PASSWORD"] = password
-        try:
-            yield
-        finally:
-            if prev_user is None:
-                os.environ.pop("TRINO_USER", None)
-            else:
-                os.environ["TRINO_USER"] = prev_user
-            if prev_password is None:
-                os.environ.pop("TRINO_PASSWORD", None)
-            else:
-                os.environ["TRINO_PASSWORD"] = prev_password
+    clubelo_silver_password()
+    yield
 
 
 def _fetch_all(conn, sql: str):
@@ -355,19 +340,39 @@ def check_bronze_ready(**context: Any) -> bool:
         # Pre-flight non-empty check on the remaining 4 Bronze inputs before any
         # CREATE OR REPLACE runs, so an empty Bronze source cannot wipe Silver.
         source_rows = _fetch_all(conn, _BRONZE_SOURCES_NONEMPTY_SQL)
+        source_ready = {str(row[0]): bool(row[1]) for row in source_rows}
+        empty_sources = [
+            name for name in _SECONDARY_SILVER_TABLES if not source_ready.get(name, False)
+        ]
+        if empty_sources:
+            logger.warning(
+                "ClubElo Silver gate SKIP: Bronze source(s) have no valid rows: %s",
+                empty_sources,
+            )
+            return False
+
+        allow_row_shrink = params.get("allow_row_shrink") is True
+        if not allow_row_shrink:
+            active_counts = _read_active_silver_counts(conn)
+            if any(cnt > 0 for cnt in active_counts.values()):
+                bronze_recon_rows = _fetch_all(conn, build_bronze_reconciliation_sql())
+                expected_bronze_map = {
+                    str(row[0]): int(row[1]) for row in bronze_recon_rows
+                }
+                shrink_problems = evaluate_silver_row_shrink(
+                    expected_bronze_map,
+                    active_counts,
+                )
+                if shrink_problems:
+                    logger.warning(
+                        "ClubElo Silver gate SKIP: Bronze shrink below %.0f%% of "
+                        "active Silver: %s",
+                        MIN_COMPLETENESS * 100,
+                        "; ".join(shrink_problems),
+                    )
+                    return False
     finally:
         conn.close()
-
-    source_ready = {str(row[0]): bool(row[1]) for row in source_rows}
-    empty_sources = [
-        name for name in _SECONDARY_SILVER_TABLES if not source_ready.get(name, False)
-    ]
-    if empty_sources:
-        logger.warning(
-            "ClubElo Silver gate SKIP: Bronze source(s) have no valid rows: %s",
-            empty_sources,
-        )
-        return False
 
     logger.info(
         "ClubElo Silver gate PASS: latest_date=%s clubs=%d prev_date=%s prev_clubs=%s "
@@ -390,15 +395,18 @@ def run_clubelo_silver_transform(
     """Materialize one unpartitioned ClubElo Silver table via ``run_silver_transform``."""
     from utils.silver_tasks import run_silver_transform
 
-    with _clubelo_trino_env():
-        return run_silver_transform(
-            sql_file=sql_file,
-            table_name=table_name,
-            schema="silver",
-            catalog="iceberg",
-            partition_columns=[],
-            add_timestamp=True,
-        )
+    password = clubelo_silver_password()
+    return run_silver_transform(
+        sql_file=sql_file,
+        table_name=table_name,
+        schema="silver",
+        catalog="iceberg",
+        partition_columns=[],
+        add_timestamp=True,
+        trino_user=CLUBELO_TRINO_USER,
+        trino_password=password,
+        trino_source=CLUBELO_TRINO_SOURCE,
+    )
 
 
 def build_bronze_reconciliation_sql() -> str:
@@ -559,12 +567,80 @@ def build_silver_reconciliation_sql() -> str:
     return "\nUNION ALL\n".join(branches)
 
 
-def reconcile_silver_with_bronze(**context: Any) -> Dict[str, Any]:
+def build_active_silver_counts_sql(table_names: Sequence[str]) -> str:
+    """Build one ``UNION ALL`` query counting rows in currently active Silver tables."""
+    from utils.silver_tasks import _validate_identifier
+
+    branches = []
+    for table_name in table_names:
+        _validate_identifier(table_name, "table")
+        branches.append(
+            f"SELECT '{table_name}' AS table_name, COUNT(*) AS active_rows "
+            f"FROM iceberg.silver.{table_name}"
+        )
+    return "\nUNION ALL\n".join(branches)
+
+
+def _read_active_silver_counts(conn) -> Dict[str, int]:
+    """Return current active ``iceberg.silver.clubelo_*`` row counts for existing tables."""
+    declared = [spec.table_name for spec in CLUBELO_SILVER_TABLES]
+    declared_set = set(declared)
+    existing_rows = _fetch_all(conn, "SHOW TABLES FROM iceberg.silver LIKE 'clubelo_%'")
+    present = {str(row[0]) for row in existing_rows if row and row[0] is not None}
+    existing = [name for name in declared if name in present and name in declared_set]
+    if not existing:
+        return {}
+    count_rows = _fetch_all(conn, build_active_silver_counts_sql(existing))
+    return {str(row[0]): int(row[1]) for row in count_rows}
+
+
+def evaluate_silver_row_shrink(
+    candidate_counts: Dict[str, int],
+    active_counts: Dict[str, int],
+    *,
+    min_completeness: float = MIN_COMPLETENESS,
+) -> list[str]:
+    """Enforce ``>= 95%`` row-shrink completeness across all 6 ClubElo Silver tables."""
+    violations: list[str] = []
+    for spec in CLUBELO_SILVER_TABLES:
+        active_rows = int(active_counts.get(spec.table_name, 0) or 0)
+        if active_rows <= 0:
+            continue
+        candidate_rows = int(candidate_counts.get(spec.table_name, 0) or 0)
+        min_allowed = min_completeness * active_rows
+        if candidate_rows < min_allowed:
+            violations.append(
+                f"{spec.table_name}: rows={candidate_rows} < "
+                f"{min_completeness * 100:.0f}% of active silver "
+                f"({active_rows} rows, min={min_allowed:.2f})"
+            )
+    return violations
+
+
+def reconcile_silver_with_bronze(
+    active_silver_rows: Dict[str, int] | None = None,
+    *,
+    allow_row_shrink: bool | None = None,
+    **context: Any,
+) -> Dict[str, Any]:
     """Verify exact Silver vs Bronze parity across all 6 ClubElo tables.
 
     Fails the task on any count mismatch, zero-row table, duplicate natural key,
-    NULL natural key / ``_silver_created_at``, or missing table row.
+    NULL natural key / ``_silver_created_at``, missing table row, or ``< 95%``
+    shrink against an active Silver baseline (unless ``allow_row_shrink=True``).
     """
+    params = context.get("params") or {}
+    effective_allow_shrink = (
+        bool(allow_row_shrink)
+        if allow_row_shrink is not None
+        else (params.get("allow_row_shrink") is True)
+    )
+    baseline_silver = (
+        active_silver_rows
+        if active_silver_rows is not None
+        else params.get("active_silver_rows")
+    )
+
     expected_tables = tuple(spec.table_name for spec in CLUBELO_SILVER_TABLES)
     bronze_sql = build_bronze_reconciliation_sql()
     silver_sql = build_silver_reconciliation_sql()
@@ -616,6 +692,8 @@ def reconcile_silver_with_bronze(**context: Any) -> Dict[str, Any]:
             "distinct_key_rows": distinct_keys,
             "null_key_or_ts_rows": null_keys_or_ts,
         }
+        if isinstance(baseline_silver, dict) and table_name in baseline_silver:
+            report[table_name]["active_silver_rows"] = int(baseline_silver[table_name])
 
         if raw_bronze != expected_bronze:
             logger.info(
@@ -643,6 +721,17 @@ def reconcile_silver_with_bronze(**context: Any) -> Dict[str, Any]:
             problems.append(
                 f"{table_name}: {null_keys_or_ts} row(s) with NULL natural key or _silver_created_at"
             )
+
+    if isinstance(baseline_silver, dict) and not effective_allow_shrink:
+        candidate_silver_counts = {
+            name: vals[0] for name, vals in silver_map.items()
+        }
+        problems.extend(
+            evaluate_silver_row_shrink(
+                candidate_silver_counts,
+                {str(k): int(v) for k, v in baseline_silver.items()},
+            )
+        )
 
     logger.info("ClubElo Silver reconciliation summary: %s", report)
     if problems:

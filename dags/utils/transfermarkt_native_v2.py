@@ -1089,7 +1089,12 @@ def _table_missing(exc: BaseException) -> bool:
     )
 
 
-def connect():
+def connect(
+    *,
+    request_timeout: float | None = None,
+    session_properties: Mapping[str, str] | None = None,
+    **overrides: Any,
+):
     """Build the production Trino connection without importing Airflow."""
     import trino
 
@@ -1097,8 +1102,23 @@ def connect():
     password = os.environ.get('TRINO_PASSWORD')
     port = int(os.environ.get('TRINO_PORT', '8443' if password else '8080'))
     user = os.environ.get('TRINO_USER', 'airflow')
+    effective_timeout = (
+        float(os.environ.get('TRINO_REQUEST_TIMEOUT', '300.0'))
+        if request_timeout is None
+        else float(request_timeout)
+    )
+    effective_session_properties: dict[str, str] = {
+        'enable_dynamic_filtering': 'false',
+    }
+    if session_properties:
+        effective_session_properties.update(session_properties)
     kwargs: dict[str, Any] = {
-        'host': host, 'port': port, 'user': user, 'catalog': 'iceberg',
+        'host': host,
+        'port': port,
+        'user': user,
+        'catalog': 'iceberg',
+        'request_timeout': effective_timeout,
+        'session_properties': effective_session_properties,
     }
     if password:
         from trino.auth import BasicAuthentication
@@ -1108,6 +1128,8 @@ def connect():
             auth=BasicAuthentication(user, password),
             verify=False,
         )
+    if overrides:
+        kwargs.update(overrides)
     return trino.dbapi.connect(**kwargs)
 
 
@@ -5025,6 +5047,7 @@ def _apply_transition(
         affected == 1
         and new_state is not None
         and new_state.revision == revision + 1
+        and new_state.updated_by == actor
         and new_state.active_version == result['to_version']
         and (
             action not in {'advance_cycle', 'rollback_slot'}
@@ -5084,36 +5107,67 @@ def _apply_transition(
 
     event_type = 'rejected'
     compensated = False
-    if not applied and affected == 1:
+    if not applied:
+        observed_state = new_state
         try:
-            compensation_rows = _drain(cur, _compensation_sql(
-                from_state=state,
-                failed_revision=revision + 1,
-                actor=actor,
-            ))
-            compensation_affected = (
-                int(compensation_rows[0][0])
-                if compensation_rows and compensation_rows[0] else 0
+            observed_state = read_reader_state(cur, allow_missing=False)
+            new_state = observed_state
+        except Exception as exc:  # noqa: BLE001 - fall back to prior read
+            if observed_state is None:
+                failure_details.append(f'state-reread: {exc}')
+        our_update_committed = bool(
+            observed_state is not None
+            and observed_state.revision == revision + 1
+            and (
+                observed_state.updated_by == actor
+                or (affected == 1 and observed_state.updated_by is None)
             )
-            restored = read_reader_state(cur, allow_missing=False)
-            restored_views = verify_reader_views(
-                cur,
-                expected_version=state.active_version,
-                expected_revision=revision + 2,
-                expected_slot=(
-                    state.active_slot if state.active_version == 'v2' else None
-                ),
-                allow_static_slot=state.cleanup_completed_at is not None,
-            )
-            compensated = bool(
-                compensation_affected == 1
-                and restored.revision == revision + 2
-                and restored.active_version == state.active_version
-                and restored_views['passed']
-            )
-        except Exception as exc:  # noqa: BLE001 - surface partial recovery
-            failure_details.append(f'compensation: {exc}')
-        event_type = 'compensated' if compensated else 'compensation_failed'
+        )
+        if our_update_committed:
+            try:
+                compensation_rows = _drain(cur, _compensation_sql(
+                    from_state=state,
+                    failed_revision=revision + 1,
+                    actor=actor,
+                ))
+                compensation_affected = None
+                if (
+                    compensation_rows
+                    and compensation_rows[0]
+                    and compensation_rows[0][0] is not None
+                ):
+                    try:
+                        compensation_affected = int(compensation_rows[0][0])
+                    except (TypeError, ValueError):
+                        compensation_affected = None
+                restored = read_reader_state(cur, allow_missing=False)
+                restored_views = verify_reader_views(
+                    cur,
+                    expected_version=state.active_version,
+                    expected_revision=revision + 2,
+                    expected_slot=(
+                        state.active_slot if state.active_version == 'v2' else None
+                    ),
+                    allow_static_slot=state.cleanup_completed_at is not None,
+                )
+                compensated = bool(
+                    (compensation_affected in (None, 0, 1))
+                    and restored is not None
+                    and restored.revision == revision + 2
+                    and (
+                        restored.updated_by == actor
+                        or (
+                            compensation_affected == 1
+                            and restored.updated_by is None
+                        )
+                    )
+                    and restored.active_version == state.active_version
+                    and restored.active_slot == state.active_slot
+                    and restored_views['passed']
+                )
+            except Exception as exc:  # noqa: BLE001 - surface partial recovery
+                failure_details.append(f'compensation: {exc}')
+            event_type = 'compensated' if compensated else 'compensation_failed'
     if not history_applied:
         try:
             _drain(cur, _history_sql(

@@ -157,6 +157,32 @@ GOLD_E35_TRANSFORMS = [
 
 GOLD_E35_PARTITION_COLUMNS = ['league', 'season']
 
+# Required upstream Silver tables verified before executing per-partition
+# Gold backfill so missing Silver inputs can never wipe live Gold partitions.
+REQUIRED_SILVER_BY_GOLD_TABLE: Dict[str, tuple[str, ...]] = {
+    'fct_event': (
+        'whoscored_events_spadl',
+        'xref_match',
+        'xref_team',
+        'xref_player',
+    ),
+    'fct_shot': (
+        'understat_shots',
+        'sofascore_shots',
+        'fbref_match_enriched',
+        'xref_team',
+    ),
+    'fct_lineup': (
+        'espn_lineup',
+        'fbref_match_lineups',
+        'sofascore_player_match_aggregate',
+        'whoscored_lineup',
+        'xref_match',
+        'xref_team',
+        'xref_player',
+    ),
+}
+
 
 # ---------------------------------------------------------------------------
 # Param helpers — Airflow params dicts cannot live as module-level objects
@@ -412,14 +438,32 @@ def _run_gold_partition(sql_file: str, table_name: str, **context) -> Dict[str, 
 
     Uses the wrapper-style runner (``run_gold_partition_insert_wrapped``)
     because production E3 SQL files don't carry the
-    ``-- WHERE_PARTITION_FILTER_HERE`` sentinel. The wrapper engine
-    imposes no SQL changes; Trino's optimiser pushes the predicate down
-    past the outer wrapper for partition pruning.
+    ``-- WHERE_PARTITION_FILTER_HERE`` sentinel. Verifies required upstream
+    Silver tables (e.g. ``understat_shots`` and ``sofascore_shots`` for
+    ``fct_shot``) exist before modifying the Gold partition.
     """
     from utils.gold_tasks import run_gold_partition_insert_wrapped
+    from utils.silver_tasks import check_bronze_table_exists
 
     params = _read_params(context)
     partition_values = {'league': params['league'], 'season': params['season']}
+    required_silver = list(REQUIRED_SILVER_BY_GOLD_TABLE.get(table_name, ()))
+    if required_silver:
+        missing_silver = [
+            req_tbl
+            for req_tbl in required_silver
+            if not check_bronze_table_exists(
+                table_name=req_tbl,
+                schema='silver',
+            )
+        ]
+        if missing_silver:
+            raise AirflowException(
+                f"gold_backfill.{table_name} refused for partition="
+                f"{partition_values}: required Silver table(s) "
+                f"{missing_silver} do not exist"
+            )
+
     logger.info(
         "gold_backfill.%s: partition=%s",
         table_name, partition_values,
@@ -429,6 +473,7 @@ def _run_gold_partition(sql_file: str, table_name: str, **context) -> Dict[str, 
         table_name=table_name,
         partition_values=partition_values,
         partition_columns=GOLD_E35_PARTITION_COLUMNS,
+        require_silver=required_silver or None,
     )
     logger.info(
         "gold_backfill.%s: %d rows in %s (partition=%s)",
@@ -479,14 +524,14 @@ def _validate_backfill(**context) -> Dict[str, Any]:
         )
         report.results.append(parity_result)
     except Exception as e:
-        logger.exception("parity_check_event_counts_per_season crashed; recording WARNING")
+        logger.exception("parity_check_event_counts_per_season crashed; recording ERROR")
         report.results.append(CheckResult(
             name=(
                 "parity_check_event_counts_per_season "
                 f"season={season} league={league}"
             ),
             kind='custom',
-            severity='WARNING',
+            severity='ERROR',
             passed=False,
             error=str(e),
         ))
@@ -498,14 +543,14 @@ def _validate_backfill(**context) -> Dict[str, Any]:
         )
         report.results.append(completeness_result)
     except Exception as e:
-        logger.exception("completeness_check_events_per_season crashed; recording WARNING")
+        logger.exception("completeness_check_events_per_season crashed; recording ERROR")
         report.results.append(CheckResult(
             name=(
                 "completeness_check_events_per_season "
                 f"season={season} league={league}"
             ),
             kind='custom',
-            severity='WARNING',
+            severity='ERROR',
             passed=False,
             error=str(e),
         ))

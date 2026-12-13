@@ -128,6 +128,106 @@ class TestRunGoldTransformFallback:
 
         assert mock_run.call_args.kwargs['add_timestamp'] is False
 
+    def test_fallback_refuses_to_wipe_populated_gold_table(self, tmp_path):
+        mod = _import_gold_tasks()
+        import utils.silver_tasks as st
+
+        sql_file = tmp_path / "main.sql"
+        sql_file.write_text("SELECT 1 AS x")
+        fb_file = tmp_path / "fct_player_unavailable_empty.sql"
+        fb_file.write_text("SELECT NULL AS x WHERE FALSE")
+
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        # check_bronze_table_exists(silver) -> [], then inside run_silver_transform:
+        # CREATE SCHEMA -> [], SHOW TABLES(gold) -> [['fct_player_unavailable']], COUNT(*) -> [[125]]
+        mock_cur.fetchall.side_effect = [
+            [],
+            [],
+            [['fct_player_unavailable']],
+            [[125]],
+        ]
+
+        with patch.object(st, '_get_trino_connection', return_value=mock_conn):
+            with pytest.raises(RuntimeError, match="Refusing empty fallback overwrite"):
+                mod.run_gold_transform(
+                    sql_file=str(sql_file),
+                    table_name='fct_player_unavailable',
+                    fallback_sql_file=str(fb_file),
+                    require_silver=['whoscored_player_unavailable'],
+                )
+
+    def test_j2_rendered_tempfile_cleaned_up_even_on_failure(self, tmp_path):
+        mod = _import_gold_tasks()
+        tmp_sql = tmp_path / "rendered_fct_team_match.sql"
+        tmp_sql.write_text("SELECT 1 AS league, '2526' AS season")
+
+        with patch.object(mod, '_render_source_priority', return_value=str(tmp_sql)), \
+             patch.object(mod, 'run_silver_transform', side_effect=RuntimeError("CTAS boom")):
+            with pytest.raises(RuntimeError, match="CTAS boom"):
+                mod.run_gold_transform(
+                    sql_file="dags/sql/gold/fct_team_match.sql.j2",
+                    table_name='fct_team_match',
+                )
+
+        assert not tmp_sql.exists()
+
+    def test_direct_empty_sql_forwards_allow_empty_overwrite(self, tmp_path):
+        mod = _import_gold_tasks()
+        import utils.silver_tasks as st
+
+        fb_file = tmp_path / "fct_player_unavailable_empty.sql"
+        fb_file.write_text("SELECT NULL AS x WHERE FALSE")
+
+        # Direct call without fallback_sql_file/require_silver: default
+        # allow_empty_overwrite=False refuses to wipe populated Gold table.
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_conn.cursor.return_value = mock_cur
+        mock_cur.fetchall.side_effect = [
+            [],
+            [['fct_player_unavailable']],
+            [[42]],
+        ]
+        with patch.object(st, '_get_trino_connection', return_value=mock_conn):
+            with pytest.raises(RuntimeError, match="Refusing empty fallback overwrite"):
+                mod.run_gold_transform(
+                    sql_file=str(fb_file),
+                    table_name='fct_player_unavailable',
+                )
+
+        # Direct call with allow_empty_overwrite=True forwards flag and succeeds.
+        mock_conn2 = MagicMock()
+        mock_cur2 = MagicMock()
+        mock_conn2.cursor.return_value = mock_cur2
+        mock_cur2.fetchall.side_effect = [[], [], [[0]]]
+        with patch.object(st, '_get_trino_connection', return_value=mock_conn2):
+            res = mod.run_gold_transform(
+                sql_file=str(fb_file),
+                table_name='fct_player_unavailable',
+                allow_empty_overwrite=True,
+            )
+        assert res['status'] == 'success' and res['rows'] == 0
+
+    def test_partition_j2_rendered_tempfile_cleaned_up_on_failure(self, tmp_path):
+        mod = _import_gold_tasks()
+        import utils.silver_tasks as st
+
+        tmp_sql = tmp_path / "rendered_partition_fct.sql"
+        tmp_sql.write_text("SELECT 'ENG-Premier League' AS league, '2526' AS season")
+
+        with patch.object(mod, '_render_source_priority', return_value=str(tmp_sql)), \
+             patch.object(st, '_get_trino_connection', side_effect=RuntimeError("connect boom")):
+            with pytest.raises(RuntimeError, match="connect boom"):
+                mod.run_gold_partition_insert_wrapped(
+                    sql_file="dags/sql/gold/fct_team_match.sql.j2",
+                    table_name='fct_team_match',
+                    partition_values={'league': 'ENG-Premier League', 'season': '2526'},
+                )
+
+        assert not tmp_sql.exists()
+
 
 class TestSeasonAuditCoverageDenominator:
     """#1590: the season audit spine widened from FBref∩FotMob to all FBref

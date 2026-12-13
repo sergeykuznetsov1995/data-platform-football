@@ -413,23 +413,22 @@ class TestRunSilverTransform:
     def test_positional_schema_drift_triggers_drop_and_retry(self, tmp_path):
         """#741: when CREATE OR REPLACE trips the positional ICEBERG_COMMIT_ERROR
         (the SQL added/reordered columns vs the stale physical table), the runner
-        auto-heals: DROP TABLE IF EXISTS, then re-run the same CTAS on empty
-        ground (no positional match). Order must be CTAS(fail) → DROP → CTAS(ok)."""
+        auto-heals safely: build into a uniquely suffixed staging table first,
+        then DROP TABLE IF EXISTS live, then ALTER TABLE stage RENAME TO live."""
         sql_file = tmp_path / "test.sql"
         sql_file.write_text("SELECT 1 AS x")
 
-        # fetchall consumed for: SCHEMA, DROP, retry-CTAS, then COUNT fetch.
-        # (The failed CTAS raises in execute() before reaching fetchall.)
+        # fetchall consumed for: SCHEMA, CREATE stage, DROP live, RENAME stage, COUNT.
         mock_conn, mock_cursor = self._make_conn(
-            fetchall_side_effect=[[], [], [], [[42]]]
+            fetchall_side_effect=[[], [], [], [], [[42]]]
         )
         drift = Exception(
             "TrinoQueryError(type=EXTERNAL, name=ICEBERG_COMMIT_ERROR, "
             "message=\"The following columns have types incompatible with the "
             "existing columns in their respective positions: foo, bar\")"
         )
-        # SCHEMA(ok) → CREATE OR REPLACE(drift) → DROP(ok) → CREATE OR REPLACE(ok) → COUNT(ok)
-        mock_cursor.execute.side_effect = [None, drift, None, None, None]
+        # SCHEMA(ok) → CREATE OR REPLACE(drift) → CREATE stage(ok) → DROP(ok) → RENAME(ok) → COUNT(ok)
+        mock_cursor.execute.side_effect = [None, drift, None, None, None, None]
 
         result = self._run_transform(
             mock_conn, sql_file, table_name='t', trino_host='localhost',
@@ -443,14 +442,105 @@ class TestRunSilverTransform:
             i for i, s in enumerate(executed)
             if "CREATE OR REPLACE TABLE iceberg.silver.t" in s
         ]
+        stage_idx = [
+            i for i, s in enumerate(executed)
+            if s.startswith("CREATE TABLE iceberg.silver.t__stage_")
+        ]
         drop_idx = [
             i for i, s in enumerate(executed)
-            if s.startswith("DROP TABLE IF EXISTS iceberg.silver.t")
+            if s == "DROP TABLE IF EXISTS iceberg.silver.t"
         ]
-        # Two CREATE OR REPLACE (original + retry) with exactly one DROP between them.
-        assert len(cor_idx) == 2, executed
+        rename_idx = [
+            i for i, s in enumerate(executed)
+            if s.startswith("ALTER TABLE iceberg.silver.t__stage_")
+            and s.endswith(" RENAME TO iceberg.silver.t")
+        ]
+        assert len(cor_idx) == 1, executed
+        assert len(stage_idx) == 1, executed
         assert len(drop_idx) == 1, executed
-        assert cor_idx[0] < drop_idx[0] < cor_idx[1]
+        assert len(rename_idx) == 1, executed
+        assert cor_idx[0] < stage_idx[0] < drop_idx[0] < rename_idx[0]
+
+    def test_positional_schema_drift_stage_failure_keeps_live_and_cleans_stage(self, tmp_path):
+        """If the schema-drift staging CTAS times out/fails, the live table is
+        NEVER dropped and the transient staging table is cleaned up in finally."""
+        sql_file = tmp_path / "test.sql"
+        sql_file.write_text("SELECT 1 AS x")
+
+        mock_conn, mock_cursor = self._make_conn(
+            fetchall_side_effect=[[], []]
+        )
+        drift = Exception(
+            "ICEBERG_COMMIT_ERROR: The following columns have types incompatible "
+            "with the existing columns in their respective positions: foo"
+        )
+        mock_cursor.execute.side_effect = [
+            None,   # CREATE SCHEMA
+            drift,  # CREATE OR REPLACE
+            Exception("Query timed out building stage"),  # CREATE stage
+            None,   # DROP stage in finally
+        ]
+
+        with pytest.raises(RuntimeError, match="Query timed out building stage"):
+            self._run_transform(
+                mock_conn, sql_file, table_name='t', trino_host='localhost',
+            )
+
+        executed = [c[0][0] for c in mock_cursor.execute.call_args_list]
+        assert "DROP TABLE IF EXISTS iceberg.silver.t" not in executed
+        assert any(
+            s.startswith("DROP TABLE IF EXISTS iceberg.silver.t__stage_")
+            for s in executed
+        )
+
+    def test_empty_fallback_refuses_to_overwrite_populated_table(self, tmp_path):
+        fb_file = tmp_path / "sofifa_player_profile_empty.sql"
+        fb_file.write_text("SELECT 1 AS x WHERE FALSE")
+
+        # CREATE SCHEMA, SHOW TABLES -> exists, SELECT COUNT(*) -> 546
+        mock_conn, mock_cursor = self._make_conn(
+            fetchall_side_effect=[[], [['sofifa_player_profile']], [[546]]]
+        )
+
+        with pytest.raises(RuntimeError, match="Refusing empty fallback overwrite"):
+            self._run_transform(
+                mock_conn,
+                fb_file,
+                table_name='sofifa_player_profile',
+                trino_host='localhost',
+            )
+
+        executed = [c[0][0] for c in mock_cursor.execute.call_args_list]
+        assert not any("CREATE OR REPLACE TABLE" in s for s in executed)
+
+    def test_empty_fallback_allows_zero_row_or_explicit_override(self, tmp_path):
+        fb_file = tmp_path / "sofifa_player_profile_empty.sql"
+        fb_file.write_text("SELECT 1 AS x WHERE FALSE")
+
+        # 0-row existing table -> allowed: SCHEMA, SHOW TABLES, COUNT(0), CTAS, COUNT(0)
+        mock_conn, _ = self._make_conn(
+            fetchall_side_effect=[[], [['sofifa_player_profile']], [[0]], [], [[0]]]
+        )
+        res = self._run_transform(
+            mock_conn,
+            fb_file,
+            table_name='sofifa_player_profile',
+            trino_host='localhost',
+        )
+        assert res['status'] == 'success' and res['rows'] == 0
+
+        # Explicit allow_empty_overwrite=True skips the pre-check
+        mock_conn2, _ = self._make_conn(
+            fetchall_side_effect=[[], [], [[0]]]
+        )
+        res2 = self._run_transform(
+            mock_conn2,
+            fb_file,
+            table_name='sofifa_player_profile',
+            trino_host='localhost',
+            allow_empty_overwrite=True,
+        )
+        assert res2['status'] == 'success' and res2['rows'] == 0
 
     def test_generic_commit_error_does_not_drop(self, tmp_path):
         """#741 guard: a NON-positional ICEBERG_COMMIT_ERROR (e.g. a concurrent
@@ -503,7 +593,7 @@ class TestRunSilverTransformPartitionStaged:
                 ]
             if sql == "SELECT COUNT(*) FROM iceberg.bronze.whoscored_events_current":
                 return [[3]]
-            if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl_stage":
+            if sql.startswith("SELECT COUNT(*) FROM iceberg.silver.spadl__stage_"):
                 return [[3]]
             if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl":
                 return [[3]]
@@ -548,7 +638,7 @@ class TestRunSilverTransformPartitionStaged:
         ]
         assert len(replacements) == 1
         assert "CURRENT_TIMESTAMP AS _silver_created_at" in replacements[0]
-        assert "FROM iceberg.silver.spadl_stage" in replacements[0]
+        assert "FROM iceberg.silver.spadl__stage_" in replacements[0]
         assert "ROW_NUMBER" not in replacements[0]
         assert all("CURRENT_TIMESTAMP" not in sql for sql in inserts)
         assert not any(
@@ -558,11 +648,11 @@ class TestRunSilverTransformPartitionStaged:
         )
         stage_drops = [
             sql for sql in statements
-            if sql == "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+            if sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
         ]
-        # One preflight cleanup makes OOM residue retry-safe; one final cleanup
-        # removes the successfully published stage.
+        # One preflight cleanup + one final cleanup of the run-scoped stage.
         assert len(stage_drops) == 2
+        assert len(set(stage_drops)) == 1
         assert statements.count(STAGED_SOURCE_VERSION_SQL) == 2
         conn.close.assert_called_once()
 
@@ -581,7 +671,7 @@ class TestRunSilverTransformPartitionStaged:
                 return [("ENG-Premier League", "2526", 10)]
             if sql == "SELECT COUNT(*) FROM iceberg.bronze.events":
                 return [[10]]
-            if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl_stage":
+            if sql.startswith("SELECT COUNT(*) FROM iceberg.silver.spadl__stage_"):
                 return [[9]]
             return None
 
@@ -601,8 +691,9 @@ class TestRunSilverTransformPartitionStaged:
             "CREATE OR REPLACE TABLE iceberg.silver.spadl" in sql
             for sql in statements
         )
-        assert statements.count(
-            "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+        assert sum(
+            sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
+            for sql in statements
         ) == 2
         conn.close.assert_called_once()
 
@@ -619,7 +710,7 @@ class TestRunSilverTransformPartitionStaged:
                 return list(STAGED_SOURCE_VERSION)
             if sql.startswith("SELECT league, season, COUNT(*) AS __row_count"):
                 return [("ENG-Premier League", "2526", 10)]
-            if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl_stage":
+            if sql.startswith("SELECT COUNT(*) FROM iceberg.silver.spadl__stage_"):
                 return [[10]]
             if sql == "SELECT COUNT(*) FROM iceberg.bronze.events":
                 return [[11]]
@@ -641,8 +732,9 @@ class TestRunSilverTransformPartitionStaged:
             "CREATE OR REPLACE TABLE iceberg.silver.spadl" in sql
             for sql in statements
         )
-        assert statements.count(
-            "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+        assert sum(
+            sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
+            for sql in statements
         ) == 2
         conn.close.assert_called_once()
 
@@ -663,7 +755,7 @@ class TestRunSilverTransformPartitionStaged:
                 return [("ENG-Premier League", "2526", 101, batch_id)]
             if sql.startswith("SELECT league, season, COUNT(*) AS __row_count"):
                 return [("ENG-Premier League", "2526", 10)]
-            if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl_stage":
+            if sql.startswith("SELECT COUNT(*) FROM iceberg.silver.spadl__stage_"):
                 return [[10]]
             if sql == "SELECT COUNT(*) FROM iceberg.bronze.events":
                 return [[10]]
@@ -689,8 +781,9 @@ class TestRunSilverTransformPartitionStaged:
             "CREATE OR REPLACE TABLE iceberg.silver.spadl" in sql
             for sql in statements
         )
-        assert statements.count(
-            "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+        assert sum(
+            sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
+            for sql in statements
         ) == 2
         conn.close.assert_called_once()
 
@@ -708,7 +801,7 @@ class TestRunSilverTransformPartitionStaged:
                 return list(STAGED_SOURCE_VERSION)
             if sql.startswith("SELECT league, season, COUNT(*) AS __row_count"):
                 return [("ENG-Premier League", "2526", 1)]
-            if sql == "SELECT COUNT(*) FROM iceberg.silver.spadl_stage":
+            if sql.startswith("SELECT COUNT(*) FROM iceberg.silver.spadl__stage_"):
                 return [[1]]
             if sql == "SELECT COUNT(*) FROM iceberg.bronze.events":
                 return [[1]]
@@ -716,12 +809,12 @@ class TestRunSilverTransformPartitionStaged:
                 return [[1]]
             work_stage_drops = sum(
                 seen_conn is work_conn
-                and seen_sql == "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+                and seen_sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
                 for seen_conn, seen_sql in statements
             )
             if (
                 conn is work_conn
-                and sql == "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+                and sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
                 and work_stage_drops == 2
             ):
                 raise OSError("connection is closed")
@@ -747,7 +840,7 @@ class TestRunSilverTransformPartitionStaged:
         cleanup_drops = [
             sql for conn, sql in statements
             if conn is cleanup_conn
-            and sql == "DROP TABLE IF EXISTS iceberg.silver.spadl_stage"
+            and sql.startswith("DROP TABLE IF EXISTS iceberg.silver.spadl__stage_")
         ]
         assert len(cleanup_drops) == 1
         work_conn.close.assert_called_once()
@@ -842,6 +935,23 @@ class TestValidateSilverTables:
         assert result['details']['fbref_keeper_profile'] == -1
         assert any('query failed' in w for w in result['warnings'])
 
+    def test_explicit_zero_threshold_allows_empty_table_without_relaxing_min_rows(self):
+        mock_conn, _ = self._make_conn(fetchall_side_effect=[[[0]], [[5]]])
+
+        result = self._validate(
+            mock_conn,
+            {
+                'optional_empty_table': 0,
+                'required_table': -1,
+            },
+            min_rows=10,
+        )
+
+        assert result['status'] == 'partial_success'
+        assert len(result['warnings']) == 1
+        assert 'required_table: 5 rows (expected >= 10)' in result['warnings'][0]
+        assert all('optional_empty_table' not in w for w in result['warnings'])
+
 
 class TestCheckBronzeTableExists:
     """Tests for check_bronze_table_exists function."""
@@ -874,7 +984,7 @@ class TestCheckBronzeTableExists:
         assert result is False
         mock_conn.close.assert_called_once()
 
-    def test_connection_failure_returns_false(self):
+    def test_connection_failure_propagates_fail_closed(self):
         mod = _import_silver_tasks()
         mock_conn = MagicMock()
         mock_cursor = MagicMock()
@@ -882,6 +992,7 @@ class TestCheckBronzeTableExists:
         mock_cursor.execute.side_effect = Exception("Connection refused")
 
         with patch.object(mod, '_get_trino_connection', return_value=mock_conn):
-            result = mod.check_bronze_table_exists('fbref_shot_events')
+            with pytest.raises(Exception, match="Connection refused"):
+                mod.check_bronze_table_exists('fbref_shot_events')
 
-        assert result is False
+        mock_conn.close.assert_called_once()
