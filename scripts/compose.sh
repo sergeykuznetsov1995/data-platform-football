@@ -116,8 +116,8 @@ reject_storage_service() {
 }
 
 reject_docker_control_service() {
-  if [[ "${1}" == jupyterhub ]]; then
-    echo "Routine Compose ${compose_command} is forbidden for Docker-socket control service jupyterhub" >&2
+  if [[ "${1}" == jupyterhub || "${1}" == jupyterhub-docker-proxy ]]; then
+    echo "Routine Compose ${compose_command} is forbidden for Docker-socket control service ${1}" >&2
     exit 78
   fi
 }
@@ -646,7 +646,7 @@ audit_runtime_preconditions() {
       exit 78
     fi
     case "${one_off_service}" in
-      airflow-init|airflow-scheduler|airflow-webserver|lakekeeper-migrate|lakekeeper|trino|superset|superset-worker|superset-beat|openmetadata-migrate|openmetadata-server|openmetadata-ingestion|jupyterhub|seaweedfs|seaweedfs-*)
+      airflow-init|airflow-scheduler|airflow-webserver|lakekeeper-migrate|lakekeeper|trino|superset|superset-worker|superset-beat|openmetadata-migrate|openmetadata-server|openmetadata-ingestion|jupyterhub|jupyterhub-docker-proxy|seaweedfs|seaweedfs-*)
         echo "Running one-off writer ${one_off_id} (${one_off_service}) blocks storage lifecycle mutation" >&2
         exit 78
         ;;
