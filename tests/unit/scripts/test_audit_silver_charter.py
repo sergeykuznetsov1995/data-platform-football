@@ -1,5 +1,5 @@
 """
-Unit tests for scripts/audit_silver_charter.py — Layer B rule S2 (season type).
+Unit tests for scripts/audit_silver_charter.py — Layer A AST checks & Layer B schema checks.
 
 Strategy
 --------
@@ -9,10 +9,8 @@ pure given a cursor whose ``DESCRIBE`` result we fake — no Trino, no network.
 
 What we cover
 -------------
-S2 sanctioned year-start allowlist (#373):
-- a year-start table (e.g. fbref_player_match_stats) with bigint ``season``
-  yields a **WARN**, not an ERROR.
-- a non-allowlisted table with bigint ``season`` still yields an **ERROR**.
+S2 sanctioned year-start allowlist (#373 / #404):
+- any Silver table with bigint ``season`` yields an **ERROR**.
 - a table with proper varchar ``season`` yields no S2 finding.
 
 Charter §8 core schemas:
@@ -20,6 +18,19 @@ Charter §8 core schemas:
   and types are checked (S4), R7 blocks undeclared SQL files.
 - ClubElo (#2041): the real seasonless/leagueless schema — global tables, no
   league/season, source ids (game_id, segment_id) without S3.
+- Transfermarkt native v2 (SGR-P1-06): `transfermarkt_*_v2` routed to
+  `transfermarkt_v2` core schema while legacy v1 tables stay under §4.
+
+AST static checks (SGR-P1-07):
+- CTE-wrapped `xref_*` join missing `league` or `season` -> R3 ERROR.
+- Multi-`xref` query where 1st join is valid and 2nd misses `league` -> R3 ERROR.
+- Jinja `.sql.j2` template with `{{ placeholder }}` / `{% if %}` + `xref_*` join.
+- Broadened R1 rollup check on coarser non-`season`-named tables.
+- Sibling `*_empty.sql` column mismatch -> R8 ERROR.
+- Single-timestamp `ROW_NUMBER()` without tie-breaker -> R9 WARN.
+- Direct `CAST(double_col AS VARCHAR)` float-ID hazard -> R10 WARN.
+- Gold `audit_gold_xref_joins` / `audit_gold_file` (`xref_*` fan-out & `_canonical` leaks).
+- Full repo `main(['--check'])` across all `silver_sql_files()` -> exit 0.
 """
 
 from __future__ import annotations
@@ -244,10 +255,10 @@ class TestFotmobCoreLayerA:
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo; other sources opt in with their own schema file.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo'}
+        # #2016 FotMob, #2041 ClubElo, SGR-P1-06 Transfermarkt native v2.
+        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'transfermarkt_v2'}
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo'):
+        for src in ('fotmob', 'clubelo', 'transfermarkt_v2'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -327,3 +338,281 @@ class TestClubeloCoreLayerA:
         f = tmp_path / 'sofascore_clubs.sql'
         f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_league_table\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, {'clubelo': _CLUBELO_CORE})] == ['R5']
+
+
+# ---- Charter §8: Transfermarkt Native v2 (`SGR-P1-06`) ----------------------
+
+_TM_V2_CORE = mod.load_core_schemas()['transfermarkt_v2']
+
+
+class TestTransfermarktV2CoreRouting:
+    def test_only_v2_tables_route_to_transfermarkt_v2_core_schema(self):
+        assert len(_TM_V2_CORE['tables']) == 12
+        for table in _TM_V2_CORE['tables']:
+            assert mod.core_source_for_table(table) == 'transfermarkt_v2'
+        assert mod.core_source_for_table('transfermarkt_undeclared_v2') == 'transfermarkt_v2'
+        for legacy_v1 in (
+            'transfermarkt_players',
+            'transfermarkt_transfers',
+            'transfermarkt_market_value_history',
+            'transfermarkt_coaches',
+        ):
+            assert mod.core_source_for_table(legacy_v1) is None
+
+    def test_undeclared_v2_table_trips_r7_while_legacy_v1_does_not(self, tmp_path):
+        v2_extra = tmp_path / 'transfermarkt_rumours_v2.sql'
+        v2_extra.write_text('SELECT player_id FROM iceberg.bronze.transfermarkt_players\n')
+        v2_findings = mod.audit_file(v2_extra)
+        assert [f['rule'] for f in v2_findings if f['sev'] == 'ERROR'] == ['R7']
+
+        v1_file = tmp_path / 'transfermarkt_players.sql'
+        v1_file.write_text('SELECT player_id, league, season FROM iceberg.bronze.transfermarkt_players\n')
+        v1_findings = mod.audit_file(v1_file)
+        assert 'R7' not in {f['rule'] for f in v1_findings}
+
+    def test_audit_core_sql_detects_column_and_cast_drift(self, tmp_path):
+        bad_sql = tmp_path / 'transfermarkt_competitions_v2.sql'
+        bad_sql.write_text(
+            'SELECT CAST(competition_id AS BIGINT) AS competition_id '
+            'FROM iceberg.bronze.transfermarkt_competitions\n'
+        )
+        findings = mod.audit_core_sql(bad_sql, _TM_V2_CORE, 'transfermarkt_competitions_v2')
+        s4_errors = [f for f in findings if f['rule'] == 'S4' and f['sev'] == 'ERROR']
+        assert any('missing declared column slug' in f['detail'] for f in s4_errors)
+        assert any('cast as bigint, declared varchar' in f['detail'] for f in s4_errors)
+
+
+# ---- AST Blind-Spot Fixes (`SGR-P1-07`) ------------------------------------
+
+
+class TestAstXrefAndJinjaAudits:
+    def test_cte_wrapped_xref_join_missing_season_is_caught_as_r3(self, tmp_path):
+        f = tmp_path / 'sofascore_team_profile.sql'
+        f.write_text(
+            """
+            WITH xr AS (
+                SELECT canonical_id, source_id, league, season
+                FROM iceberg.silver.xref_team
+                WHERE source = 'sofascore'
+            )
+            SELECT t.team_id AS team_id_raw, xr.canonical_id AS team_id_canonical, t.league, t.season
+            FROM iceberg.bronze.sofascore_league_table t
+            LEFT JOIN xr
+              ON xr.source_id = t.team
+             AND xr.league = t.league
+            """
+        )
+        findings = mod.audit_file(f)
+        r3 = [x for x in findings if x['rule'] == 'R3']
+        assert len(r3) == 1
+        assert r3[0]['sev'] == 'ERROR'
+        assert 'season' in r3[0]['detail']
+
+    def test_cte_dropping_season_from_projection_is_caught_as_r3(self, tmp_path):
+        f = tmp_path / 'sofascore_player_profile.sql'
+        f.write_text(
+            """
+            WITH xr AS (
+                SELECT canonical_id, source_id, league
+                FROM iceberg.silver.xref_player
+                WHERE source = 'sofascore'
+            )
+            SELECT p.player_id AS player_id_raw, xr.canonical_id AS player_id_canonical, p.league, p.season
+            FROM iceberg.bronze.sofascore_player_profile p
+            LEFT JOIN xr
+              ON xr.source_id = p.player_id
+             AND xr.league = p.league
+            """
+        )
+        findings = mod.audit_file(f)
+        r3 = [x for x in findings if x['rule'] == 'R3']
+        assert len(r3) == 1
+        assert r3[0]['sev'] == 'ERROR'
+
+    def test_multi_xref_query_second_join_missing_league_is_caught(self, tmp_path):
+        # Proves the old `break`-after-first-xref blind spot is eliminated.
+        f = tmp_path / 'understat_player_match.sql'
+        f.write_text(
+            """
+            SELECT
+                s.player_id AS player_id_raw,
+                xp.canonical_id AS player_id_canonical,
+                xt.canonical_id AS team_id_canonical,
+                s.league,
+                s.season
+            FROM iceberg.bronze.understat_player_match_stats s
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'understat'
+             AND xp.source_id = CAST(s.player_id AS VARCHAR)
+             AND xp.league = s.league
+             AND xp.season = CAST(s.season AS VARCHAR)
+            LEFT JOIN iceberg.silver.xref_team xt
+              ON xt.source = 'understat'
+             AND xt.source_id = s.team
+             AND xt.season = CAST(s.season AS VARCHAR)
+            """
+        )
+        findings = mod.audit_file(f)
+        r3 = [x for x in findings if x['rule'] == 'R3']
+        assert len(r3) == 1
+        assert r3[0]['sev'] == 'ERROR'
+        assert 'xref_team' in r3[0]['detail']
+        assert 'league' in r3[0]['detail']
+
+    def test_jinja_sql_j2_template_with_placeholders_and_xref_is_audited(self, tmp_path):
+        bad_j2 = tmp_path / 'capology_player_salaries.sql.j2'
+        bad_j2.write_text(
+            """
+            WITH aliases AS (
+                SELECT raw_name, canonical_name
+                FROM (VALUES
+                    {{ team_aliases_values_sql }}
+                ) AS t(raw_name, canonical_name)
+            )
+            SELECT s.player_slug, xp.canonical_id AS player_id_canonical, s.league, s.season
+            FROM iceberg.bronze.capology_salaries s
+            LEFT JOIN aliases a ON a.raw_name = s.club
+            {% if enable_xref %}
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'capology'
+             AND xp.source_id = s.player_slug
+             AND xp.league = s.league
+            {% endif %}
+            WHERE {{ salary_scope }}
+            """
+        )
+        bad_findings = mod.audit_file(bad_j2)
+        assert [x['rule'] for x in bad_findings if x['rule'] == 'R3'] == ['R3']
+
+        good_j2 = tmp_path / 'capology_team_salaries.sql.j2'
+        good_j2.write_text(
+            bad_j2.read_text().replace(
+                'AND xp.league = s.league',
+                'AND xp.league = s.league AND xp.season = s.season',
+            )
+        )
+        good_findings = mod.audit_file(good_j2)
+        assert [x for x in good_findings if x['rule'] == 'R3'] == []
+
+
+class TestR8EmptyFallbackParityR9TiebreakerR10FloatCastAndBroadenedR1:
+    def test_sibling_empty_sql_column_mismatch_trips_r8_error(self, tmp_path):
+        primary = tmp_path / 'sofifa_player_profile.sql'
+        empty = tmp_path / 'sofifa_player_profile_empty.sql'
+        primary.write_text(
+            'SELECT player_id AS player_id_raw, overall, league, season '
+            'FROM iceberg.bronze.sofifa_player_ratings\n'
+        )
+        empty.write_text(
+            'SELECT CAST(NULL AS BIGINT) AS player_id_raw, '
+            'CAST(NULL AS VARCHAR) AS league, CAST(NULL AS VARCHAR) AS season '
+            'WHERE 1 = 0\n'
+        )
+        findings = mod.audit_file(primary)
+        r8 = [f for f in findings if f['rule'] == 'R8']
+        assert len(r8) == 1
+        assert r8[0]['sev'] == 'ERROR'
+        assert mod.has_unsanctioned_error('sofifa_player_profile', findings) is True
+
+        # Matching column list & order clears R8.
+        empty.write_text(
+            'SELECT CAST(NULL AS BIGINT) AS player_id_raw, '
+            'CAST(NULL AS INTEGER) AS overall, '
+            'CAST(NULL AS VARCHAR) AS league, CAST(NULL AS VARCHAR) AS season '
+            'WHERE 1 = 0\n'
+        )
+        assert [f for f in mod.audit_file(primary) if f['rule'] == 'R8'] == []
+
+    def test_row_number_without_tiebreaker_emits_r9_warn(self, tmp_path):
+        no_tie = tmp_path / 'sofascore_player_profile.sql'
+        no_tie.write_text(
+            """
+            SELECT player_id, league, season
+            FROM (
+                SELECT player_id, league, season,
+                       ROW_NUMBER() OVER (PARTITION BY id ORDER BY _ingested_at DESC) AS rn
+                FROM iceberg.bronze.sofascore_player_profile
+            )
+            WHERE rn = 1
+            """
+        )
+        findings = mod.audit_file(no_tie)
+        r9 = [f for f in findings if f['rule'] == 'R9']
+        assert len(r9) == 1
+        assert r9[0]['sev'] == 'WARN'
+        assert mod.has_unsanctioned_error('sofascore_player_profile', findings) is False
+
+        with_tie = tmp_path / 'sofascore_team_profile.sql'
+        with_tie.write_text(
+            no_tie.read_text().replace(
+                'ORDER BY _ingested_at DESC',
+                'ORDER BY _ingested_at DESC, _batch_id DESC',
+            )
+        )
+        assert [f for f in mod.audit_file(with_tie) if f['rule'] == 'R9'] == []
+
+    def test_direct_double_to_varchar_cast_emits_r10_warn(self, tmp_path):
+        # `home_team_id` in bronze.sofascore_schedule is typed `double` in bronze_schemas.json.
+        bad = tmp_path / 'sofascore_match_profile.sql'
+        bad.write_text(
+            'SELECT CAST(home_team_id AS VARCHAR) AS home_team_id_raw, league, season '
+            'FROM iceberg.bronze.sofascore_schedule\n'
+        )
+        r10 = [f for f in mod.audit_file(bad) if f['rule'] == 'R10']
+        assert len(r10) == 1
+        assert r10[0]['sev'] == 'WARN'
+
+        safe = tmp_path / 'sofascore_match_history.sql'
+        safe.write_text(
+            'SELECT CAST(CAST(home_team_id AS BIGINT) AS VARCHAR) AS home_team_id_raw, league, season '
+            'FROM iceberg.bronze.sofascore_schedule\n'
+        )
+        assert [f for f in mod.audit_file(safe) if f['rule'] == 'R10'] == []
+
+    def test_broadened_r1_catches_non_season_named_rollup_over_match_source(self, tmp_path):
+        # Table stem lacks 'season' ('profile' grain) yet aggregates over a *_match_* table.
+        rollup = tmp_path / 'fbref_player_career_profile.sql'
+        rollup.write_text(
+            """
+            SELECT player_id, SUM(goals) AS total_goals, league, MAX(season) AS season
+            FROM iceberg.bronze.fbref_player_match_stats
+            GROUP BY player_id, league
+            """
+        )
+        r1 = [f for f in mod.audit_file(rollup) if f['rule'] == 'R1']
+        assert len(r1) == 1
+        assert r1[0]['sev'] == 'ERROR'
+
+
+class TestGoldAuditModeAndFullRepoGate:
+    def test_audit_gold_xref_joins_flags_unsafe_xref_and_canonical_leak(self, tmp_path):
+        bad_gold = tmp_path / 'fct_bad_example.sql'
+        bad_gold.write_text(
+            """
+            SELECT
+                s.match_id_canonical,
+                xp.canonical_id AS player_id,
+                s.league,
+                s.season
+            FROM iceberg.silver.sofascore_player_ratings s
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'sofascore'
+             AND xp.source_id = s.player_id_raw
+             AND xp.league = s.league
+            """
+        )
+        results = mod.audit_gold_xref_joins(tmp_path)
+        rules = {(f['rule'], f['sev']) for f in results['fct_bad_example']}
+        assert ('R3', 'ERROR') in rules
+        assert ('G1', 'ERROR') in rules
+
+    def test_full_repo_silver_charter_check_gate_passes(self):
+        cores = mod.load_core_schemas()
+        for sql_file in mod.silver_sql_files():
+            stem = sql_file.name.replace('.sql.j2', '').replace('.sql', '')
+            findings = mod.audit_file(sql_file, cores)
+            core_src = mod.core_source_for_table(stem)
+            if core_src is not None and stem in mod.core_tables(cores, core_src):
+                findings.extend(mod.audit_core_sql(sql_file, cores[core_src], stem))
+            assert not mod.has_unsanctioned_error(stem, findings), (stem, findings)
+        assert mod.main(['--check']) == 0

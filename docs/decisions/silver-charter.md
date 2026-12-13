@@ -79,7 +79,7 @@ many rows is a derivation (forbidden). `100*acc/total` on a match-row = OK;
 
 Every Silver table MUST have:
 
-> Sources with a declared core schema (§8; registered: FotMob, ClubElo) replace the partition/
+> Sources with a declared core schema (§8; registered: FotMob, ClubElo, Transfermarkt native v2) replace the partition/
 > season/key-naming rules below with §8. Everything else in this section applies to them unchanged.
 
 - **Partition keys** (last in SELECT): `league` (varchar), `season` (varchar slug `'2425'`).
@@ -129,17 +129,26 @@ in `_build_silver_checks()` (`dags/utils/silver_tasks.py`).
 
 The checker `scripts/audit_silver_charter.py` runs two layers:
 
-- **Layer A (static, no Trino):** regex over `dags/sql/silver/*.sql[.j2]`.
-  - `R1 ROLLUP` (ERROR) — `GROUP BY` + aggregates that change grain **upward** (season from
-    match). Same-grain aggregation (player→team within a match) and PIVOT-CTEs are **not**
-    flagged.
+- **Layer A (static, no Trino):** AST (`sqlglot`, with regex fallback) over `dags/sql/silver/*.sql[.j2]`.
+  - `R1 ROLLUP` (ERROR) — `GROUP BY` + aggregates that change grain **upward** over a match/event
+    source on any coarser-grain table (`season`, `profile`, `aggregate`, `career`, etc.).
+    Same-grain aggregation (player→team within a match) and PIVOT-CTEs are **not** flagged.
   - `R2 SILVER_ON_SILVER` (WARN) — `FROM iceberg.silver.` where the source is not `xref_*`
     and not a same-entity sibling.
-  - `R3 XREF_PREDICATE` (ERROR) — `xref_*` JOIN missing `(league AND season)`.
+  - `R3 XREF_PREDICATE` (ERROR) — `xref_*` JOIN (direct or via a CTE) missing `(league AND season)`,
+    checked across **every** `xref_*` join in the query (except declared §8 `global_xref_consumers`).
   - `R4 CROSS_SOURCE_JOIN` (WARN) — ≥2 distinct `{source}_` prefixes in FROM/JOIN (xref excepted).
   - `R5 NAMING` (WARN) — file name not matching `{source}_{entity}_{grain}`.
   - `R6 NO_DDL` (ERROR) — file contains `CREATE TABLE`/`INSERT`.
   - `R7 CORE_SCHEMA` (ERROR) — file of a §8 source not declared in its core schema.
+  - `R8 EMPTY_FALLBACK_PARITY` (ERROR) — sibling `{table}_empty.sql` projects a different column
+    count, name, or order than `{table}.sql[.j2]`.
+  - `R9 DEDUP_TIEBREAKER` (WARN) — `ROW_NUMBER() OVER (... ORDER BY <timestamp> DESC)` without a
+    deterministic tie-breaker column.
+  - `R10 FLOAT_ID_CAST` (WARN) — direct `CAST(<double_col> AS VARCHAR)` hazard without an
+    intermediate `BIGINT`/`INTEGER` cast.
+  - Optional `--gold` mode (`audit_gold_xref_joins`) audits `dags/sql/gold/*.sql[.j2]` for unsafe
+    `xref_*` fan-out joins, sibling `*_empty.sql` parity, and `_canonical` output column leaks.
 - **Layer B (schema, Trino `DESCRIBE`):** presence of `_silver_created_at` / `league` /
   `season`; `season` is varchar not bigint; bare `*_id` naming drift.
   §8 core-schema tables: `S4` columns/types vs the schema instead (§8).
@@ -208,8 +217,11 @@ A source may declare its Silver core table-by-table in `configs/medallion/<sourc
 (registered in `CORE_SCHEMAS` of the checker). For such a source — and **only** for the tables its
 schema declares — the rules below replace the §4 partition/season/key-naming rules. Every other
 source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-10-31,
-`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677) and **ClubElo** (#2041, owner
-decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040).
+`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677), **ClubElo** (#2041, owner
+decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040), and
+**Transfermarkt native v2** (`transfermarkt_v2`: the 12 `transfermarkt_*_v2` tables in
+`configs/medallion/transfermarkt_silver/core_schema.yaml`; legacy v1
+`transfermarkt_{players,transfers,market_value_history,coaches}` stay under §4 until cutover).
 
 1. **Source context instead of the `(league, season)` slug.** Context-scoped tables are keyed and
    partitioned by the schema's `context_columns` — the source's own competition and season keys.
@@ -242,15 +254,35 @@ decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epi
    field, `elo_delta_1d`, keeps its `*_raw` twin); history rows are read only fenced by the
    manifest (`status='done'` on `(slug, _batch_id)`); match tables carry a per-column `timing`
    legend (identity / pre_match / post_match / metadata) for ML anti-leakage.
+7. **Global entity & cross-competition `xref` bridges** (Transfermarkt native v2). Transfermarkt
+   serves both edition-scoped observations (`context_columns: [competition_id, edition_id]`:
+   `transfermarkt_{squad_memberships,player_attribute_observations,player_contract_observations,player_team_season_assignment}_v2`)
+   and global career entities/facts (`scope: global`: `transfermarkt_{competitions,competition_editions}_v2`
+   with `context_as_key: true`, plus `transfermarkt_{player_xref_global,player_attributes,market_value_points,transfer_events,coach_profiles,coach_stints}_v2`).
+   Because career facts carry no single `(league, season)`, global canonical resolution is isolated
+   in explicit `global_xref_consumers` declared in `core_schema.yaml`:
+   - `transfermarkt_player_xref_global_v2` collapses season-scoped `silver.xref_player` into a
+     bijective global `player_id → canonical_id` bridge (`source_conflict` / `canonical_conflict`
+     emit `NULL` and block cutover DQ).
+   - `transfermarkt_coach_stints_v2` resolves `coach_id` / `club_name` against `silver.xref_manager`
+     and `silver.xref_team` only when `COUNT(DISTINCT canonical_id) FILTER (WHERE confidence <> 'orphan') = 1`
+     (`GROUP BY source_id`, zero fan-out).
+   - `transfermarkt_player_team_season_assignment_v2` (declared in `entity_resolution_bridges`
+     alongside `transfermarkt_player_xref_global_v2`) joins `transfermarkt_transfer_events_v2`
+     solely for a `MAX(transfer_date) <= edition_end_date` membership tie-breaker (not a metric
+     rollup) while keeping the mandatory `(league, season)` predicate on its `xref_team` join.
+   Model-build lineage columns (`input_snapshot_ids`, `build_id`, `scope_set_id`) injected by the
+   native v2 DAG wrapper are declared under `runner_columns`.
 
 Unchanged: pure SELECT (R6), dedup canon (§4; FotMob orders by `_observed_at` then
 `_ingested_at`), the Silver/Gold boundary (§2, R1), R2/R4, and the xref predicate (R3) whenever
-xref is joined. FotMob Silver reads only the confirmed `bronze.fotmob_*_current` views.
+xref is joined (outside declared §8 `global_xref_consumers`). FotMob Silver reads only the confirmed
+`bronze.fotmob_*_current` views.
 
 Checker: **R7** (Layer A, ERROR) — a SQL file of a registered source not declared in its core
-schema; declared names are exempt from R5. **S4** (Layer B) — a declared table's columns and types
-must match the schema (missing/mistyped = ERROR, undeclared = WARN); S1 requires the context
-columns for context-scoped tables instead of `league`/`season`.
+schema; declared names are exempt from R5. **S4** (Layer A `audit_core_sql` + Layer B `audit_schema`) —
+a declared table's columns and types must match the schema (missing/mistyped = ERROR, undeclared =
+WARN); S1 requires the context columns for context-scoped tables instead of `league`/`season`.
 
 ---
 
@@ -265,3 +297,4 @@ columns for context-scoped tables instead of `league`/`season`.
 | 2026-06-08 | #370 team-wave: 4 `*_team_season` rollups migrated Silver→Gold (`gold.*_team_season`, Stage 1.5 of `dag_transform_fbref_gold`); `fct_team_season_stats` + audit repointed; `fbref_team_season_profile` reclassified COMPLIANT; R1 detector tightened to require a match/event source. | #370 |
 | 2026-10-31 | §8 source core schemas (first: FotMob): source context instead of the slug, global profiles, raw `*_json` remainder, source ids; checker R7 + S4. | #2016 |
 | 2026-12-07 | §8: registered ClubElo (#2041) — seasonless/leagueless core schema: `context_columns: []`, all tables `scope: global` and unpartitioned (point 6); `club_key` identity, manifest `status='done'` fencing, match-column timing legend. | #2041 |
+| 2026-12-13 | §8: registered Transfermarkt native v2 (`transfermarkt_v2`, 12 `transfermarkt_*_v2` tables; `(competition_id, edition_id)` context + global career entities + bijective `global_xref_consumers` / `entity_resolution_bridges`). Upgraded `audit_silver_charter.py` to `sqlglot` AST checks (Jinja rendering, CTE-aware multi-`xref` R3, broadened R1, R8 `*_empty.sql` parity, R9 dedup tie-breaker WARN, R10 float-ID cast WARN, static `audit_core_sql`, and `--gold`). | SGR-P1-06 / SGR-P1-07 |
