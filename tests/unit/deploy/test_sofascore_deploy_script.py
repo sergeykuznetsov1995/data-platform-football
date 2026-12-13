@@ -1662,6 +1662,7 @@ def _postdeploy_stub(bin_dir: Path, mounts_file: Path) -> None:
             *".Type}}}}:{{{{.Destination}}}}={{{{.Source}}}}"*) grep "^$(printf '%s' "${{@: -1}}")|" "{mounts_file}" | cut -d'|' -f2- ;;
             *Health.Status*) echo healthy ;;
             *HostConfig.Memory*) echo 1073741824 ;;
+            *HostConfig.PidsLimit*) echo "${{STUB_PIDS_LIMIT-4096}}" ;;
             *Config.Cmd*) echo -- --sofascore-discovery-dagrun-budget-bytes; echo 67108864 ;;
             *Config.Env*) echo SOFASCORE_ALL_MENS_STATE=/x ;;
             *) echo "Memory=1073741824 Started=now Health=healthy" ;;

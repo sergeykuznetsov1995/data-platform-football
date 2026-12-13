@@ -16,11 +16,18 @@
 #     airflow-scheduler airflow-webserver
 name: espn-live
 
+x-espn-logging: &espn-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 x-espn-live-common: &espn-live-common
   image: data-platform-airflow-scheduler@sha256:5286d9cf18bf4328c8a360d6098e384d6bce8ea7bb559377ae1aad6a143617cf
   pull_policy: never
   user: "50000:0"
   shm_size: 512m
+  logging: *espn-logging
   security_opt:
     - no-new-privileges:true
   cap_drop:
@@ -94,6 +101,7 @@ services:
       - SETUID
       - FOWNER
       - DAC_READ_SEARCH
+    logging: *espn-logging
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: ${ESPN_LIVE_DB_PASSWORD:?}
@@ -110,6 +118,14 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+    memswap_limit: 1G
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          pids: 1024
+        reservations:
+          memory: 128M
 
   # Только схема metadb и пулы = pools.json (импорт + удаление пулов, которых нет в коде, кроме
   # default_pool); паузы DAG и прочее не трогает.
@@ -139,6 +155,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    memswap_limit: 2G
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          pids: 1024
 
   airflow-scheduler:
     <<: *espn-live-common
@@ -150,10 +172,12 @@ services:
       timeout: 10s
       retries: 10
       start_period: 60s
+    memswap_limit: 8G
     deploy:
       resources:
         limits:
           memory: 8G
+          pids: 4096
         reservations:
           memory: 1G
 
@@ -163,6 +187,18 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8089:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    memswap_limit: 2G
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          pids: 1024
 
 # Тома создаёт посев (README «Доставка»): state и logs — владелец 50000:0, иначе Airflow
 # (uid 50000) не пишет в свежий том, смонтированный на отсутствующий в образе путь.

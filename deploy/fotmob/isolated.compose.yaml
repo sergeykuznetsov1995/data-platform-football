@@ -30,6 +30,12 @@
 #   она подменяет дерево под bind-mount'ом (auto_deliver.sh / b6_deliver.sh).
 name: fotmob-airflow
 
+x-fm-logging: &fm-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 x-fm-airflow-common: &fm-airflow-common
   image: ${FOTMOB_AIRFLOW_IMAGE:?set the pinned FotMob Airflow image}
   shm_size: '512m'
@@ -37,6 +43,7 @@ x-fm-airflow-common: &fm-airflow-common
     - no-new-privileges:true
   cap_drop: [ALL]
   cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+  logging: *fm-logging
   environment: &fm-airflow-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY:?set the Airflow fernet key}
@@ -144,6 +151,7 @@ services:
       - no-new-privileges:true
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, FOWNER, DAC_READ_SEARCH]
+    logging: *fm-logging
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: ${FOTMOB_AIRFLOW_DB_PASSWORD:?set the FotMob metadata-DB password}
@@ -158,10 +166,12 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    memswap_limit: 512M
     deploy:
       resources:
         limits:
           memory: 512M
+          pids: 1024
         reservations:
           memory: 128M
 
@@ -190,6 +200,12 @@ services:
     depends_on:
       airflow-metadb:
         condition: service_healthy
+    memswap_limit: 2G
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          pids: 1024
 
   airflow-scheduler:
     <<: *fm-airflow-common
@@ -205,10 +221,12 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 10G
     deploy:
       resources:
         limits:
           memory: 10G
+          pids: 4096
         reservations:
           memory: 1G
 
@@ -233,10 +251,12 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 2G
     deploy:
       resources:
         limits:
           memory: 2G
+          pids: 1024
 
 volumes:
   fm_airflow_pgdata:

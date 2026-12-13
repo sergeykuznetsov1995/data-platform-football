@@ -45,6 +45,12 @@
 #      создаёт сервисы остановленными и проверяет их до первого старта.
 name: whoscored-gw
 
+x-ws-gw-logging: &ws-gw-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   # L7-шлюз: единственная точка, куда ходит scheduler. Не видит ни прокси, ни
   # браузера напрямую как источник трафика — только оркестрирует один bounded fetch
@@ -135,10 +141,13 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
+    logging: *ws-gw-logging
+    memswap_limit: 256M
     deploy:
       resources:
         limits:
           memory: 256M
+          pids: 1024
         reservations:
           memory: 64M
     depends_on:
@@ -188,10 +197,13 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    logging: *ws-gw-logging
+    memswap_limit: 2G
     deploy:
       resources:
         limits:
           memory: 2G
+          pids: 4096
         reservations:
           memory: 512M
     networks:
@@ -315,10 +327,13 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
+    logging: *ws-gw-logging
+    memswap_limit: 256M
     deploy:
       resources:
         limits:
           memory: 256M
+          pids: 1024
         reservations:
           memory: 64M
     networks:

@@ -30,6 +30,12 @@
 #     --env-file /root/data-platform-football/.env up -d --no-deps airflow-scheduler
 name: whoscored-airflow
 
+x-ws-logging: &ws-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 x-ws-airflow-common: &ws-airflow-common
   image: data-platform-airflow-scheduler:fbref-590579ef4649810ec7f0132a67e40a942b730e98
   pull_policy: never
@@ -37,6 +43,7 @@ x-ws-airflow-common: &ws-airflow-common
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
   cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+  logging: *ws-logging
   environment: &ws-airflow-env
     # ---------- Airflow core ----------
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -120,6 +127,7 @@ services:
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
     cap_add: [CHOWN, SETGID, SETUID, FOWNER, DAC_READ_SEARCH]
+    logging: *ws-logging
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD}
@@ -132,9 +140,10 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    memswap_limit: 512M
     deploy:
       resources:
-        limits: {memory: 512M}
+        limits: {memory: 512M, pids: 1024}
         reservations: {memory: 128M}
 
   airflow-init:
@@ -160,6 +169,9 @@ services:
     restart: "no"
     depends_on:
       airflow-metadb: {condition: service_healthy}
+    memswap_limit: 2G
+    deploy:
+      resources: {limits: {memory: 2G, pids: 1024}}
 
   airflow-scheduler:
     <<: *ws-airflow-common
@@ -174,9 +186,10 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 8G
     deploy:
       resources:
-        limits: {memory: 8G}
+        limits: {memory: 8G, pids: 4096}
         reservations: {memory: 1G}
 
   # Опциональный UI: … --profile ui up -d ; http://127.0.0.1:8085
@@ -198,8 +211,9 @@ services:
       retries: 5
       start_period: 60s
     restart: unless-stopped
+    memswap_limit: 2G
     deploy:
-      resources: {limits: {memory: 2G}}
+      resources: {limits: {memory: 2G, pids: 1024}}
 
 volumes:
   ws_airflow_pgdata:

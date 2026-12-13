@@ -48,6 +48,8 @@ echo "== 1. Шлюз: память, монты, /health =="
 docker inspect -f 'Memory={{.HostConfig.Memory}} Started={{.State.StartedAt}} Health={{.State.Health.Status}} Project={{index .Config.Labels "com.docker.compose.project"}}' "$GW"
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$GW" 2>/dev/null)" = "healthy" ] && ok "$GW healthy" || fail "$GW не healthy"
 [ "$(docker inspect -f '{{.HostConfig.Memory}}' "$GW" 2>/dev/null)" = "1073741824" ] && ok "$GW лимит памяти 1 GiB" || fail "$GW лимит памяти ≠ 1 GiB"
+gw_pids=$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$GW" 2>/dev/null || true)
+case "$gw_pids" in ''|0|'<nil>'|null|-*|*[!0-9]*) fail "$GW PidsLimit не задан (${gw_pids:-<пусто>})" ;; *) ok "$GW PidsLimit=$gw_pids" ;; esac
 cmd=$(docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$GW")
 printf '%s\n' "$cmd" | grep -qx transfermarkt-only && ok "--source-mode transfermarkt-only" || fail "шлюз не в режиме transfermarkt-only"
 printf '%s\n' "$cmd" | grep -qE -- "--(daily-budget-mb|dagrun-budget-bytes|transfermarkt-dagrun-budget-bytes|url-budget-bytes)" \
@@ -60,6 +62,8 @@ docker logs "$GW" --since 30m 2>&1 | grep -E "residential pool|paid_enabled|list
 echo "== 2. Планировщик: монты, env без секретов, /health шлюза изнутри =="
 docker inspect -f 'Started={{.State.StartedAt}} Health={{.State.Health.Status}}' "$SCHED"
 [ "$(docker inspect -f '{{.State.Health.Status}}' "$SCHED" 2>/dev/null)" = "healthy" ] && ok "scheduler healthy" || fail "scheduler не healthy"
+sched_pids=$(docker inspect -f '{{.HostConfig.PidsLimit}}' "$SCHED" 2>/dev/null || true)
+case "$sched_pids" in ''|0|'<nil>'|null|-*|*[!0-9]*) fail "scheduler PidsLimit не задан (${sched_pids:-<пусто>})" ;; *) ok "scheduler PidsLimit=$sched_pids" ;; esac
 check_mounts "$SCHED" \
   "/opt/airflow/dags=$RELEASE/dags" \
   "/opt/airflow/dags/.airflowignore=$RELEASE/deploy/transfermarkt/.airflowignore" \
