@@ -19,6 +19,8 @@ def test_fbref_stage_janitor_runs_bounded_after_compaction_window() -> None:
 
     assert mod.dag._dag_kwargs["dag_id"] == "dag_fbref_stage_janitor"
     assert mod.dag._dag_kwargs["schedule"] == "30 5 * * *"
+    assert mod.dag._dag_kwargs["is_paused_upon_creation"] is True
+    assert mod.dag._dag_kwargs["dagrun_timeout"] == timedelta(minutes=55)
     assert mod.dag._dag_kwargs["max_active_runs"] == 1
     assert mod.dag._dag_kwargs["default_args"]["retries"] == 0
     assert set(tasks) == {"janitor_fbref_generic_stages"}

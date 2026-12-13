@@ -653,7 +653,9 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
     raw_health = MagicMock(return_value={"status": "passed"})
     trino = object()
     trino_factory = MagicMock(return_value=trino)
-    trino_health = MagicMock(return_value={"status": "passed"})
+    trino_read_health = MagicMock(return_value={"status": "passed"})
+    trino_ddl_health = MagicMock(return_value={"status": "passed_ddl"})
+    monkeypatch.delenv("FBREF_TRINO_DDL_PREFLIGHT", raising=False)
     monkeypatch.setattr(
         "scrapers.fbref.raw_store.RawPageStore.from_uri", raw_from_uri
     )
@@ -664,7 +666,10 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
         "scrapers.base.trino_manager.TrinoTableManager", trino_factory
     )
     monkeypatch.setattr(
-        "scrapers.fbref.readiness.check_trino_roundtrip", trino_health
+        "scrapers.fbref.readiness.check_trino_read_access", trino_read_health
+    )
+    monkeypatch.setattr(
+        "scrapers.fbref.readiness.check_trino_roundtrip", trino_ddl_health
     )
 
     result = fbref_pipeline_tasks.validate_fbref_production_readiness(
@@ -689,7 +694,18 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
     control.validate_migrations.assert_called_once_with()
     raw_from_uri.assert_called_once_with("s3://football/raw/fbref")
     raw_health.assert_called_once_with(raw_store)
-    trino_health.assert_called_once_with(trino)
+    trino_read_health.assert_called_once_with(trino)
+    trino_ddl_health.assert_not_called()
+    monkeypatch.setenv("FBREF_TRINO_DDL_PREFLIGHT", "1")
+    ddl_result = fbref_pipeline_tasks.validate_fbref_production_readiness(
+        run_type="replay",
+        request_limit=0,
+        byte_limit_mb=0,
+        shard_size=25,
+    )
+    assert ddl_result["dependencies"]["trino"] == {"status": "passed_ddl"}
+    trino_ddl_health.assert_called_once_with(trino)
+    monkeypatch.delenv("FBREF_TRINO_DDL_PREFLIGHT", raising=False)
     browser_check.assert_called_once_with()
     proxy_check.assert_called_once_with(
         "http://fbref_proxy_filter:8899",
@@ -2598,6 +2614,68 @@ def test_dag_failure_callback_is_best_effort(monkeypatch):
             run_id="manual__failed", dag_id="dag_replay_fbref"
         )
     })
+
+
+@pytest.mark.unit
+def test_dag_failure_callback_releases_publication_lock_on_dagrun_timeout(
+    monkeypatch,
+):
+    abort = MagicMock(return_value={"status": "failed"})
+    release = MagicMock(return_value={"released": True})
+    monkeypatch.setattr(fbref_pipeline_tasks, "abort_fbref_run", abort)
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "release_fbref_publication_lock", release
+    )
+
+    fbref_pipeline_tasks.fbref_dag_failure_callback(
+        {
+            "dag_run": SimpleNamespace(
+                run_id="scheduled__timeout",
+                dag_id="dag_fbref_history_controller",
+                get_task_instances=lambda: [
+                    SimpleNamespace(
+                        task_id="acquire_publication_lock", state="success"
+                    ),
+                    SimpleNamespace(task_id="run_live_waves", state="running"),
+                ],
+            )
+        }
+    )
+
+    abort.assert_called_once()
+    release.assert_called_once_with(
+        airflow_run_id="scheduled__timeout",
+        dag_id="dag_fbref_history_controller",
+    )
+
+
+@pytest.mark.unit
+def test_dag_failure_callback_retains_lock_when_release_task_itself_failed(
+    monkeypatch,
+):
+    abort = MagicMock(return_value={"status": "failed"})
+    release = MagicMock()
+    monkeypatch.setattr(fbref_pipeline_tasks, "abort_fbref_run", abort)
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "release_fbref_publication_lock", release
+    )
+
+    fbref_pipeline_tasks.fbref_dag_failure_callback(
+        {
+            "dag_run": SimpleNamespace(
+                run_id="scheduled__release_failed",
+                dag_id="dag_ingest_fbref",
+                get_task_instances=lambda: [
+                    SimpleNamespace(
+                        task_id="release_publication_lock", state="failed"
+                    )
+                ],
+            )
+        }
+    )
+
+    abort.assert_called_once()
+    release.assert_not_called()
 
 
 @pytest.mark.unit

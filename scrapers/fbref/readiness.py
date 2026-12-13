@@ -34,6 +34,7 @@ from scrapers.fbref.proxy_lease import FBREF_DAG_IDS, METER_ID
 
 EXPECTED_RAW_STORE_URI = "s3://football/raw/fbref"
 _HEALTH_TOKEN_PREFIX = "fbref_health_"
+_TRINO_HEALTH_STAGE_PREFIX = "fbref_health__stg_"
 
 
 class ReadinessError(RuntimeError):
@@ -43,6 +44,11 @@ class ReadinessError(RuntimeError):
 def _health_token(value: Optional[object] = None) -> str:
     candidate = uuid.uuid4() if value is None else uuid.UUID(str(value))
     return _HEALTH_TOKEN_PREFIX + candidate.hex
+
+
+def _trino_health_table_name(value: Optional[object] = None) -> str:
+    candidate = uuid.uuid4() if value is None else uuid.UUID(str(value))
+    return _TRINO_HEALTH_STAGE_PREFIX + candidate.hex
 
 
 def validate_raw_store_uri(uri: object) -> str:
@@ -434,9 +440,9 @@ def check_raw_store_read_access(raw_store) -> dict:
 
 
 def check_trino_roundtrip(manager, *, token: Optional[object] = None) -> dict:
-    """Prove Iceberg write/read/drop capability with a unique health table."""
+    """Prove Iceberg write/read/drop capability with a unique `__stg_` health table."""
 
-    name = _health_token(token)
+    name = _trino_health_table_name(token)
     schema = "bronze"
     if manager.table_exists(schema, name):
         raise ReadinessError(f"Unexpected pre-existing Trino health table: {name}")

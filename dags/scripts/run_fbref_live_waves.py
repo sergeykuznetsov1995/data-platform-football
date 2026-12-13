@@ -48,6 +48,50 @@ LEASE_EXTENSION_RACE_HEADROOM_BYTES = 64 * 1024 * 1024
 _PR_SET_PDEATHSIG = 1
 
 
+def _close_fbref_pipeline(pipeline: object) -> None:
+    """Close Trino managers held by FBrefPipeline writers without mutating pipeline.py."""
+
+    p_dict = getattr(pipeline, "__dict__", None)
+    if isinstance(p_dict, dict) and (
+        "generic_writer" in p_dict or "typed_adapter" in p_dict
+    ):
+        seen: set[int] = set()
+        generic_writer = p_dict.get("generic_writer")
+        typed_adapter = p_dict.get("typed_adapter")
+        typed_writer = getattr(typed_adapter, "writer", None)
+        for owner in (generic_writer, typed_writer):
+            manager = getattr(owner, "manager", None)
+            if manager is None or id(manager) in seen:
+                continue
+            seen.add(id(manager))
+            mgr_close = getattr(manager, "close", None)
+            if callable(mgr_close):
+                mgr_close()
+        return
+    closer = getattr(pipeline, "close", None)
+    if callable(closer):
+        closer()
+
+
+@contextmanager
+def _managed_fbref_pipeline(pipeline: object):
+    """Yield *pipeline* and close its Trino managers on exit without masking errors."""
+
+    body_failed = False
+    try:
+        with managed_resource(pipeline) as active:
+            yield active
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        try:
+            _close_fbref_pipeline(pipeline)
+        except Exception:
+            if not body_failed:
+                raise
+
+
 class _RunnerTermination(SystemExit):
     """Request normal Python unwinding after the runner receives SIGTERM."""
 
@@ -471,7 +515,7 @@ def _run(args: argparse.Namespace) -> int:
         LEASE_EXTENSION_RACE_HEADROOM_BYTES, shared_remaining // 4
     )
     provider_byte_budget = shared_remaining - race_headroom
-    with managed_resource(FBrefPipeline.from_env()) as pipeline:
+    with _managed_fbref_pipeline(FBrefPipeline.from_env()) as pipeline:
         pipeline.finalization_guard = _defer_sigterm_during_finalization
         pipeline.fetcher_factory = (
             lambda _proxy_file, max_browser_requests, max_browser_bytes: FBrefFetcher(
