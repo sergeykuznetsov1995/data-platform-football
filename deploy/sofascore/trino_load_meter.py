@@ -61,9 +61,11 @@ PROBE = re.compile(
     r"select\s+(?:[01]|true|false|current_(?:user|catalog|schema|date|timestamp)(?:\s*\(\s*\))?|version\(\))"
     r"(?:\s+as\s+\w+)?\s*;?"
 )
+EXEC_IMMEDIATE_PROBE = re.compile(r"execute\s+immediate\s+'select\s+1\s*;?'\s*;?")
 META_TABLE = r"(?:(?:\w+\.)?information_schema\.\w+|(?:(?:iceberg\.)?(?:bronze|ops)\.)?sofascore_\w+\$\w+)"
 META_FROM = re.compile(rf"\bfrom\s+{META_TABLE}(?:\s+(?:as\s+)?\w+)?\s*(?=;?$|\b(?:where|group|order|limit)\b)")
-WRITE = re.compile(r"\b(?:insert|merge|update|delete|create|replace|truncate|alter|drop)\b")
+WRITE = re.compile(r"\b(?:insert|merge|update|delete|create|truncate|alter|drop)\b")
+SHARED_OPS_TABLES = frozenset({"proxy_traffic_runs"})
 # TrinoTableManager stages writes in ``<table>__stg_<suffix>`` (random 12-hex
 # or caller-provided staging_id) and drops it after MERGE. Staging tables are
 # never tracked Bronze/Ops data tables.
@@ -100,6 +102,13 @@ CREATE_TABLE_IF_NOT_EXISTS = re.compile(
 ALTER_ADD_COLUMN = re.compile(
     r"alter\s+table\s+(?:(?:iceberg\.)?(?:bronze|ops)\.)?sofascore_[a-z0-9_]+"
     r"\s+add\s+column\s+if\s+not\s+exists\s+[a-z0-9_]+\s+[a-z0-9_(),\s<>]+;?\s*$",
+    re.S,
+)
+SHARED_OPS_DDL = re.compile(
+    rf"(?:create\s+table\s+if\s+not\s+exists\s+(?:(?:iceberg\s*\.\s*)?ops\s*\.\s*)?proxy_traffic_runs\s*"
+    rf"{_BALANCED_PARENS_2}(?:\s*with\s*{_BALANCED_PARENS_1})?"
+    r"|alter\s+table\s+(?:(?:iceberg\s*\.\s*)?ops\s*\.\s*)?proxy_traffic_runs"
+    r"\s+add\s+column\s+if\s+not\s+exists\s+[a-z0-9_]+\s+[a-z0-9_(),\s<>]+)\s*;?\s*$",
     re.S,
 )
 # Platform Iceberg maintenance DDL (shared airflow account or source maintenance).
@@ -244,7 +253,7 @@ def event_violations(facts):
 
 def physical(entry):
     counts = Counter()
-    data = bad = staged = silver = False
+    data = bad = staged = silver = shared_ops = False
     for item in entry:
         if not isinstance(item, dict):
             bad = True
@@ -262,10 +271,26 @@ def physical(entry):
         if (catalog, schema) == ("iceberg", "silver") and TABLE_NAME.fullmatch(table):
             silver = True
             continue
+        if (catalog, schema) == ("iceberg", "ops") and table in SHARED_OPS_TABLES:
+            shared_ops = True
+            continue
         data = True
         if catalog == "iceberg" and schema in TRACKED_SCHEMAS and TABLE_NAME.fullmatch(table):
             counts[f"{schema}.{table}"] += 1
-    return counts, data, bad, staged, silver
+    return counts, data, bad, staged, silver, shared_ops
+
+
+def _error_name(event) -> str | None:
+    failure = event.get("failureInfo")
+    if not isinstance(failure, dict):
+        return None
+    err = failure.get("errorCode")
+    if isinstance(err, dict):
+        name = err.get("name")
+        return name if isinstance(name, str) else None
+    if isinstance(err, str):
+        return err
+    return None
 
 
 def _resolve_unqualified(table_name: str, reads: Counter, writes: Counter) -> str:
@@ -291,8 +316,10 @@ def classify(event, monitor_user):
     io_meta = io_meta if isinstance(io_meta, dict) else {}
     inputs = io_meta.get("inputs")
     output = io_meta.get("output")
-    reads, input_data, bad_in, staged_in, silver_in = physical(inputs if isinstance(inputs, list) else [])
-    writes, output_data, bad_out, staged_out, silver_out = physical(
+    reads, input_data, bad_in, staged_in, silver_in, shared_ops_in = physical(
+        inputs if isinstance(inputs, list) else []
+    )
+    writes, output_data, bad_out, staged_out, silver_out, shared_ops_out = physical(
         output if isinstance(output, list) else [output] if output is not None else []
     )
     broken = bad_in or bad_out or (inputs is not None and not isinstance(inputs, list))
@@ -356,6 +383,10 @@ def classify(event, monitor_user):
             staged
             or silver_in
             or silver_out
+            or shared_ops_in
+            or shared_ops_out
+            or EXEC_IMMEDIATE_PROBE.fullmatch(sql.strip())
+            or SHARED_OPS_DDL.fullmatch(clean_sql)
             or (inputs and not bad_in)
             or SCHEMA_DDL.fullmatch(clean_sql)
             or SILVER_DROP.fullmatch(clean_sql)
@@ -399,13 +430,28 @@ def classify(event, monitor_user):
         actor = "unknown"
 
     silver_write = own and silver_out and not output_data and not (hints - read_hints)
+    # trino-python-client cursor.fetchone() + cursor.close() routinely cancels
+    # single-row SELECT queries after receiving row 1 (USER_CANCELED) with full
+    # ioMetadata.inputs populated. Count the scan normally without flagging the
+    # day uncertain as long as no write occurred and every referenced table was read.
+    user_canceled_readonly = (
+        meta.get("queryState") == "FAILED"
+        and not partial
+        and _error_name(event) == "USER_CANCELED"
+        and bool(reads)
+        and not writes
+        and not output_data
+        and not WRITE.search(clean_sql)
+        and not hints.difference(reads)
+        and not read_hints.difference(reads)
+    )
     uncertain = (
         broken
         or not (reads or writes)
         or bool(hints.difference(reads, writes))
         or bool(read_hints.difference(reads))
         or (not writes and not silver_write and bool(WRITE.search(clean_sql)) and bool(hints))
-        or not success
+        or (not success and not user_canceled_readonly)
     )
     return {
         "actor": actor,
