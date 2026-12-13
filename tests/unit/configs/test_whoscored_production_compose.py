@@ -354,7 +354,7 @@ def test_seaweedfs_planes_keep_healthchecks_and_persistent_data() -> None:
     assert "healthcheck" in services["seaweedfs"]
     assert services["seaweedfs"]["command"][-3:] == [
         "-allowDeleteBucketNotEmpty=false",
-        "-concurrentFileUploadLimit=16",
+        "-concurrentFileUploadLimit=64",
         "-concurrentUploadLimitMB=512",
     ]
     raw = (ROOT / "compose.seaweedfs-supervised.yaml").read_text(encoding="utf-8")

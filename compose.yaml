@@ -273,9 +273,16 @@ services:
     container_name: seaweedfs
     hostname: seaweedfs
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     # Keep routine Compose reconciliation from escalating to SIGKILL while the
     # embedded master/filer/volume services flush metadata and object writes.
     stop_grace_period: 120s
+    environment:
+      GOMEMLIMIT: 4608MiB
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -321,6 +328,7 @@ services:
           memory: 6G
         reservations:
           memory: 256M
+    memswap_limit: 8G
 
   # The only SeaweedFS process reachable from application containers. It has
   # no data volume or filesystem capabilities and talks to the legacy filer on
@@ -353,7 +361,7 @@ services:
       - -port.iceberg=0
       - -iam=false
       - -allowDeleteBucketNotEmpty=false
-      - -concurrentFileUploadLimit=16
+      - -concurrentFileUploadLimit=64
       - -concurrentUploadLimitMB=512
     # The Go runtime must know about the cgroup ceiling: without GOMEMLIMIT
     # the GC let anon-RSS reach the 1G limit and cgroup-OOM killed the gateway
@@ -392,6 +400,7 @@ services:
           memory: 3G
         reservations:
           memory: 128M
+    memswap_limit: 3G
 
   # SeaweedFS 4.36 always opens an unauthenticated S3 gRPC listener at
   # HTTP-port+10000. Keep that process private and expose only its authenticated
@@ -403,6 +412,11 @@ services:
     user: "65534:65534"
     read_only: true
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
@@ -446,9 +460,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 128M
+          memory: 512M
         reservations:
           memory: 32M
+    memswap_limit: 1G
 
   # ===========================================================================
   # Lakekeeper - Iceberg REST Catalog (replaces Hive Metastore)
@@ -526,6 +541,7 @@ services:
           memory: 3G
         reservations:
           memory: 128M
+    memswap_limit: 3G
 
   # ===========================================================================
   # PostgreSQL - Metadata Storage
@@ -535,6 +551,12 @@ services:
     container_name: postgres
     hostname: postgres
     restart: unless-stopped
+    shm_size: "1g"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -557,7 +579,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./docker/images/postgres/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh
+      - ./docker/images/postgres/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh:ro
     networks:
       - backend
     healthcheck:
@@ -570,10 +592,11 @@ services:
       resources:
         limits:
           # One instance serves Airflow + Lakekeeper + Superset + OpenMetadata;
-          # 1G suffered cgroup OOM under concurrent Airflow (24G) + Lakekeeper load.
-          memory: 4G
+          # 1G/4G suffered cgroup OOM under concurrent Airflow (24G) + Lakekeeper load.
+          memory: 8G
         reservations:
           memory: 128M
+    memswap_limit: 9G
 
   # ===========================================================================
   # Redis - Celery Broker for Airflow
@@ -582,6 +605,12 @@ services:
     image: redis:7-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
     container_name: redis
     hostname: redis
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -608,6 +637,7 @@ services:
           memory: 128M
         reservations:
           memory: 64M
+    memswap_limit: 256M
 
   # ===========================================================================
   # Tor Proxy - Alternative for Cloudflare bypass
@@ -738,6 +768,7 @@ services:
         airflow pools set "$${WHOSCORED_DIRECT_POOL}" "$${WHOSCORED_SOURCE_POOL_SLOTS}" 'WhoScored bounded direct-only source concurrency'
         airflow pools set "$${WHOSCORED_DQ_POOL}" 2 'WhoScored bounded Iceberg data-quality queries'
         airflow pools set 'whoscored_storage_pool' 1 'WhoScored serialized backup and restore verification'
+        airflow pools set 'iceberg_maintenance_pool' 1 'Serialize Iceberg snapshot, orphan, and ops maintenance tasks'
         echo "Airflow initialization complete"
     environment:
       <<: *airflow-common-env
@@ -1012,6 +1043,11 @@ services:
     container_name: trino
     hostname: trino
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -1040,7 +1076,7 @@ services:
       - "127.0.0.1:8082:8443"
       - "[::1]:8082:8443"
     volumes:
-      - ./configs/trino:/etc/trino
+      - ./configs/trino:/etc/trino:ro
     networks:
       - frontend
       - backend

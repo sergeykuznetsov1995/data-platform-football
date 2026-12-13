@@ -157,13 +157,19 @@ def test_memory_sizing_fits_compose_limit():
     per_node = _gb(props["query.max-memory-per-node"])
     headroom = _gb(props["memory.heap-headroom-per-node"])
     assert swap == limit, "no swap for the JVM"
-    assert xmx * 2 <= limit, "heap must leave >= 50% of the cgroup for off-heap"
+    # After MALLOC_ARENA_MAX=2 (#2122) + MaxMetaspaceSize=1536M, measured
+    # off-heap is ~2.0 GiB; >=6 GB (>=30% of 20G cgroup) stays reserved for
+    # native/direct memory around the 14g heap.
+    assert limit - xmx >= 6 and xmx * 10 <= limit * 7, (
+        "heap must leave >= 6GB (>= 30%) of the cgroup for off-heap"
+    )
     assert per_node + headroom <= xmx
     assert headroom >= 3, "planning memory of 100k-file bronze tables lives in headroom"
-    # #1620 kept task graphs at 10s; #2126 raised only query history to 600s for
-    # the load-meter watermark (K2 needs >=300s) — QueryInfo retention is cheap
-    # next to task graphs, and the heap doubled (5g -> 10g) between the two.
-    assert props["query.min-expire-age"] == "600s" and props["task.info.max-age"] == "10s"
+    # #1620 kept task graphs at 10s; #2126 requires >=300s of query history for
+    # the load-meter watermark (K2 at 60s polls), while <=600s bounds QueryInfo retention.
+    expire_match = re.fullmatch(r"(\d+)s", props["query.min-expire-age"].strip())
+    assert expire_match and 300 <= int(expire_match.group(1)) <= 600
+    assert props["task.info.max-age"] == "10s"
 
 
 @pytest.mark.unit
