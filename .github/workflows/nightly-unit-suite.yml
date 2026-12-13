@@ -2,15 +2,15 @@ name: Nightly unit suite
 
 # Ночной полный suite на master ловит кросс-регрессию и flakes. PR/push CI использует
 # diff-selector и поэтому не заменяет этот полный сигнал. Workflow не входит в required
-# checks и не блокирует доставку; при падении открывает/комментирует одну issue.
+# checks и не блокирует доставку; при падении/отмене открывает/комментирует одну issue.
 # Пропуск не является PASS: следующий рабочий цикл проверяет его по правилам TESTING.md.
 # Push-триггер не нужен: ci.yml проверяет выбранные тесты на точной master-ревизии.
 
 on:
   schedule:
-    # 02:23 UTC: вне top-of-hour пика GitHub cron, в стороне от
-    # sofascore-discovery (04:17 UTC).
-    - cron: "23 2 * * *"
+    # 21:17 UTC (00:17 МСК): с учётом очередей GitHub cron завершается до утреннего
+    # светофора 09:00 МСК и начала дневных смен.
+    - cron: "17 21 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -47,6 +47,39 @@ jobs:
         run: |
           python -m pip install --disable-pip-version-check -r requirements-ci.txt
 
+      - name: Cache pinned TLS library
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tls-client-cache
+          key: tls-client-linux-ubuntu-amd64-1.13.1-e4a4a5d771d1
+
+      - name: Preflight pinned TLS library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cache_dir="$RUNNER_TEMP/tls-client-cache"
+          cached_lib="$cache_dir/tls-client-1.13.1.so"
+          tls_dir="$RUNNER_TEMP/tls-client"
+          tls_lib="$tls_dir/tls-client.so"
+          install -d -m 0755 "$cache_dir" "$tls_dir"
+          if [[ -L "$cached_lib" ]]; then
+            unlink "$cached_lib"
+          fi
+          if [[ ! -f "$cached_lib" ]] || ! echo "e4a4a5d771d1bd1558186a5ee46af1dfa1318bd31950d68ccd81ed30bad078fc  $cached_lib" | sha256sum -c - >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 --proto-redir '=https' \
+              --connect-timeout 20 --max-time 300 -fsSL \
+              https://github.com/bogdanfinn/tls-client/releases/download/v1.13.1/tls-client-linux-ubuntu-amd64-1.13.1.so \
+              -o "$cached_lib"
+          fi
+          cp -f "$cached_lib" "$tls_lib"
+          echo "e4a4a5d771d1bd1558186a5ee46af1dfa1318bd31950d68ccd81ed30bad078fc  $tls_lib" \
+            | sha256sum -c -
+          test "$(stat -c %s "$tls_lib")" -eq 15236872
+          chmod 0444 "$tls_lib"
+          export TLS_LIBRARY_PATH="$tls_lib"
+          echo "TLS_LIBRARY_PATH=$tls_lib" >> "$GITHUB_ENV"
+          python -c "import tls_requests; client = tls_requests.Client(); client.close()"
+
       - name: Full unit suite
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
@@ -63,6 +96,7 @@ jobs:
             --ignore=tests/unit/scripts/test_validate_whoscored_build_provenance.py
 
       - name: Offline BI and catalog scripts
+        if: ${{ !cancelled() }}
         env:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
         # Явный выбор файла: в каталоге integration есть и live-тесты.
@@ -71,9 +105,9 @@ jobs:
   notify:
     name: nightly-suite-notify
     needs: unit
-    # Только реальное падение тестового job'а на master; skipped (dispatch из
-    # ветки) и cancelled не открывают issue.
-    if: failure() && github.ref == 'refs/heads/master'
+    # Реальное падение или отмена/таймаут тестового job'а на master; skipped
+    # (dispatch из ветки) не открывает issue.
+    if: (failure() || cancelled()) && needs.unit.result != 'skipped' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -91,15 +125,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          UNIT_RESULT: ${{ needs.unit.result }}
         run: |
           run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          body="Nightly full unit suite failed on master (${{ github.sha }}).
+          body="Nightly full unit suite ${UNIT_RESULT} on master (${{ github.sha }}).
           Run: $run_url
 
           ## Приёмка
 
           - **Тип:** одна проверка
-          - **Как проверить:** причина падения устранена; повторный запуск nightly-unit-suite (workflow_dispatch или очередное расписание) зелёный.
+          - **Как проверить:** причина сбоя/отмены устранена; повторный запуск nightly-unit-suite (workflow_dispatch или очередное расписание) зелёный.
           - **Шаг на проде:** нет
           - **Разрешение владельца на шаг на проде:** не требуется"
           number="$(gh issue list --state open --label nightly-unit-suite \

@@ -25,6 +25,7 @@ on:
       - "dags/utils/sofascore_dq.py"
       - "dags/utils/sofascore_pool_wait.py"
       - "dags/utils/sofascore_red_share.py"
+      - "dags/utils/**"
       - "deploy/sofascore/**"
       - "scrapers/base/**"
       - "scrapers/sofascore/**"
