@@ -94,22 +94,36 @@ class _Datasource:
 
 
 class _Dashboard:
-    def __init__(self, datasources: list[str]) -> None:
+    def __init__(self, datasources: list[str], json_metadata: str = "{}") -> None:
         self.datasources = [_Datasource(p) for p in datasources]
+        self.json_metadata = json_metadata
 
 
 class _Session:
-    def __init__(self, dashboards: dict[str, _Dashboard]) -> None:
-        self.dashboards, self.committed = dashboards, False
+    def __init__(
+        self,
+        dashboards: dict[str, _Dashboard],
+        filter_datasources: dict[int, _Datasource] | None = None,
+    ) -> None:
+        self.dashboards = dashboards
+        self.filter_datasources = filter_datasources or {}
+        self.committed = False
+        self._query_mode = "dashboard"
+        self._slug: str | None = None
+        self._id: int | None = None
 
-    def query(self, _model):
+    def query(self, model):
+        self._query_mode = "datasource" if model == "DatasourceModel" else "dashboard"
         return self
 
-    def filter_by(self, slug):
+    def filter_by(self, slug=None, id=None):
         self._slug = slug
+        self._id = id
         return self
 
     def one_or_none(self):
+        if self._query_mode == "datasource":
+            return self.filter_datasources.get(self._id)
         return self.dashboards.get(self._slug)
 
     def commit(self):
@@ -216,3 +230,51 @@ def test_missing_permission_is_an_error():
 
     assert "can_time_range on Api" in str(exc.value)
     assert ("can_time_range", "Api") not in _granted(sm)
+
+
+def test_native_filter_datasets_receive_datasource_access():
+    mod = _load_module()
+    sm = _SecurityManager(EXPECTED_VIEW_PERMISSIONS)
+    dashboards = dict(
+        _DASHBOARDS,
+        **{
+            "league-overview": _Dashboard(
+                ["[trino_iceberg].[v_lo_team_season](id:19)"],
+                json_metadata=(
+                    '{"native_filter_configuration": ['
+                    '{"targets": [{"datasetId": 91}]}, '
+                    '{"targets": [{}]}]}'
+                ),
+            )
+        },
+    )
+    filter_ds = {91: _Datasource("[trino_iceberg].[dim_team](id:91)")}
+    session = _Session(dashboards, filter_datasources=filter_ds)
+
+    result = mod.run(sm, session, object, "DatasourceModel")
+
+    assert (
+        "datasource_access",
+        "[trino_iceberg].[dim_team](id:91)",
+    ) in _granted(sm)
+    assert len(result["added"]) == len(EXPECTED_VIEW_PERMISSIONS) + 4
+
+
+def test_missing_native_filter_dataset_raises_system_exit():
+    mod = _load_module()
+    sm = _SecurityManager(EXPECTED_VIEW_PERMISSIONS)
+    dashboards = dict(
+        _DASHBOARDS,
+        **{
+            "league-overview": _Dashboard(
+                ["[trino_iceberg].[v_lo_team_season](id:19)"],
+                json_metadata='{"native_filter_configuration": [{"targets": [{"datasetId": 999}]}]}',
+            )
+        },
+    )
+    session = _Session(dashboards, filter_datasources={})
+
+    with pytest.raises(SystemExit) as exc:
+        mod.run(sm, session, object, "DatasourceModel")
+
+    assert "filter dataset 999" in str(exc.value)

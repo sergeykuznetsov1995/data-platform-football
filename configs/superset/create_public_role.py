@@ -3,8 +3,9 @@
 
 Идемпотентно: приводит права роли Public РОВНО к набору ниже (лишние
 снимает), чтобы повторный запуск всегда давал одно и то же состояние;
-если чего-то не хватает (право, дашборд) — завершается ошибкой.
-Гость получает только просмотр дашбордов из DASHBOARD_SLUGS и их датасетов:
+если чего-то не хватает (право, дашборд, датасет фильтра) — завершается ошибкой.
+Гость получает только просмотр дашбордов из DASHBOARD_SLUGS и их датасетов
+(включая отдельные датасеты из native_filter_configuration):
 без Explore, SQL Lab, экспорта и любых записей. PUBLIC_ROLE_LIKE в
 superset_config.py намеренно не задан — иначе `superset init` подмешал бы
 права Gamma (сохранение чартов/дашбордов). Вызывается из bootstrap.sh после
@@ -13,6 +14,7 @@ superset_config.py намеренно не задан — иначе `superset i
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -46,7 +48,12 @@ VIEW_PERMISSIONS = (
 )
 
 
-def run(security_manager: Any, session: Any, dashboard_model: Any) -> dict[str, list[str]]:
+def run(
+    security_manager: Any,
+    session: Any,
+    dashboard_model: Any,
+    datasource_model: Any = None,
+) -> dict[str, list[str]]:
     """Собрать нужные права и привести к ним роль. Возвращает добавленные/снятые.
 
     Отсутствующее право или дашборд — ошибка (SystemExit): роль всё равно
@@ -71,13 +78,39 @@ def run(security_manager: Any, session: Any, dashboard_model: Any) -> dict[str, 
         if not dashboard.datasources:
             missing.append(f"dashboard {slug}: ни одного датасета (чарты без датасета?)")
             continue
-        for datasource in dashboard.datasources:
+
+        datasources = list(dashboard.datasources)
+        # Dashboard.datasources включает только датасеты чартов. Нативные фильтры
+        # могут ссылаться на отдельный справочный датасет в json_metadata.
+        raw_metadata = getattr(dashboard, "json_metadata", None) or "{}"
+        metadata = json.loads(raw_metadata)
+        for native_filter in metadata.get("native_filter_configuration") or []:
+            if not isinstance(native_filter, dict):
+                continue
+            for target in native_filter.get("targets") or []:
+                if not isinstance(target, dict):
+                    continue
+                dataset_id = target.get("datasetId")
+                if dataset_id is None:
+                    continue  # time-range фильтры не привязаны к датасету
+                if datasource_model is None:
+                    continue
+                datasource = (
+                    session.query(datasource_model).filter_by(id=dataset_id).one_or_none()
+                )
+                if datasource is None:
+                    missing.append(f"dashboard {slug}: filter dataset {dataset_id}")
+                elif datasource not in datasources:
+                    datasources.append(datasource)
+
+        for datasource in datasources:
             pvm = security_manager.find_permission_view_menu(
                 "datasource_access", datasource.perm
             ) or security_manager.add_permission_view_menu(
                 "datasource_access", datasource.perm
             )
-            wanted.append(pvm)
+            if pvm not in wanted:
+                wanted.append(pvm)
 
     added, removed = [], []
     for pvm in list(role.permissions):
@@ -100,9 +133,10 @@ def main() -> None:
     app = create_app()
     with app.app_context():
         from superset import db, security_manager
+        from superset.connectors.sqla.models import SqlaTable
         from superset.models.dashboard import Dashboard
 
-        result = run(security_manager, db.session, Dashboard)
+        result = run(security_manager, db.session, Dashboard, SqlaTable)
         print(
             f"OK: роль {ROLE}: +{len(result['added'])} прав, "
             f"-{len(result['removed'])} прав; дашборды: {', '.join(DASHBOARD_SLUGS)}"

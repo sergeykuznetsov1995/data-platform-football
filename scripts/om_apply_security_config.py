@@ -52,6 +52,28 @@ ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 # Секции, которых нет в нашем сетапе: сервер отдаёт их пустыми болванками,
 # а валидация PUT требует в них обязательные поля (host/port/...) — шлём без них.
 DROP_SECTIONS = ("ldapConfiguration", "samlConfiguration")
+INSECURE_IMAGE_DEFAULT_JWT_KID = "Gb389a-9f76-gdjs-a92j-0242bk94356"
+INSECURE_PLACEHOLDER_JWT_KIDS = {
+    INSECURE_IMAGE_DEFAULT_JWT_KID,
+    "local-jwtkeys-required",
+}
+INSECURE_IMAGE_DEFAULT_PRIVKEY = "./conf/private_key.der"
+
+
+def validate_custom_jwt_keypair_env() -> None:
+    """Запретить включение публичного OIDC на публично известном RSA-ключе образа."""
+    kid = os.environ.get("OM_JWT_KEY_ID", "").strip()
+    priv = os.environ.get("OM_RSA_PRIVATE_KEY_FILE_PATH", "").strip()
+    if not kid or kid.startswith("<") or kid in INSECURE_PLACEHOLDER_JWT_KIDS:
+        sys.exit(
+            "OM_JWT_KEY_ID не задан или равен публичному дефолту образа "
+            f"({INSECURE_IMAGE_DEFAULT_JWT_KID}) — сначала выполните make gen-om-jwt-keys"
+        )
+    if not priv or priv == INSECURE_IMAGE_DEFAULT_PRIVKEY:
+        sys.exit(
+            "OM_RSA_PRIVATE_KEY_FILE_PATH не задан или указывает на встроенный в образ "
+            f"{INSECURE_IMAGE_DEFAULT_PRIVKEY} — укажите /etc/openmetadata/jwtkeys/private_key.der"
+        )
 
 
 def load_env() -> None:
@@ -147,6 +169,8 @@ def build_config(current: dict) -> dict:
     provider = os.environ.get("OM_AUTH_PROVIDER")
     if not provider:
         sys.exit("OM_AUTH_PROVIDER не задан — нечего применять")
+    if provider != "basic":
+        validate_custom_jwt_keypair_env()
 
     auth["provider"] = provider
     auth["providerName"] = os.environ.get("OM_AUTH_PROVIDER_NAME", "")
@@ -156,7 +180,7 @@ def build_config(current: dict) -> dict:
     auth["callbackUrl"] = os.environ.get("OM_AUTH_CALLBACK_URL", "")
     # code, а не дефолтный id_token: иначе JWT летит в адресной строке и Chrome
     # Safe Browsing блокирует страницу входа как фишинговую.
-    auth["responseType"] = os.environ.get("OM_AUTH_RESPONSE_TYPE", auth.get("responseType", "id_token"))
+    auth["responseType"] = os.environ.get("OM_AUTH_RESPONSE_TYPE", "code")
 
     public_keys = _env_list("OM_AUTH_PUBLIC_KEYS")
     if public_keys:
@@ -176,6 +200,8 @@ def build_config(current: dict) -> dict:
     self_signup = os.environ.get("OM_AUTH_ENABLE_SELF_SIGNUP")
     if self_signup is not None:
         auth["enableSelfSignup"] = self_signup.lower() == "true"
+    else:
+        auth["enableSelfSignup"] = False
 
     oidc = auth.get("oidcConfiguration") or {}
     oidc.update(

@@ -10,8 +10,10 @@
 #   OM_JWT_ISSUER / OM_JWT_KEY_ID (см. .env.example) — и перевыпустить
 #   OM_JWT_TOKEN (старые бот-токены после смены ключей невалидны).
 set -euo pipefail
+umask 027
 
-DIR="$(cd "$(dirname "$0")/.." && pwd)/configs/openmetadata/jwtkeys"
+DIR="${OM_JWTKEYS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/configs/openmetadata/jwtkeys}"
+OM_CONTAINER_GID="${OM_CONTAINER_GID:-1000}"
 
 if [[ -f "${DIR}/private_key.der" ]]; then
     echo "ERROR: ${DIR}/private_key.der уже существует." >&2
@@ -30,10 +32,14 @@ openssl pkcs8 -topk8 -inform PEM -outform DER -in "${TMP_PEM}" \
 openssl rsa -in "${TMP_PEM}" -pubout -outform DER \
     -out "${DIR}/public_key.der" 2>/dev/null
 
-# 644, не 600: контейнер OM работает от непривилегированного uid и должен
-# читать файлы (тот же компромисс, что у render_keycloak_realm.py).
-chmod 755 "${DIR}"
-chmod 644 "${DIR}"/*.der
+# 0750 / 0640 (без other::r-- на приватном RSA-ключе): при запуске от root
+# выдаём группу UID/GID контейнера openmetadata (1000), публичный ключ — 0644.
+if [[ "$(id -u)" == "0" ]]; then
+    chown "0:${OM_CONTAINER_GID}" "${DIR}" "${DIR}/private_key.der" "${DIR}/public_key.der"
+fi
+chmod 750 "${DIR}"
+chmod 640 "${DIR}/private_key.der"
+chmod 644 "${DIR}/public_key.der"
 
 echo "OK: ключи в ${DIR}"
 echo "Предлагаемый OM_JWT_KEY_ID=$(cat /proc/sys/kernel/random/uuid)"

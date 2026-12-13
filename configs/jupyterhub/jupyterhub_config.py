@@ -1,6 +1,6 @@
 # JupyterHub для аналитиков (docs/design/analyst-access.md, фаза 5).
 # Вход через Keycloak (группа analysts), у каждого юзера свой контейнер
-# (1G/1cpu) в изолированной сети dp-analyst с персональным томом.
+# (1G/1cpu) в изолированной internal-сети dp-analyst с персональным томом.
 import os
 import sys
 
@@ -19,7 +19,8 @@ c.JupyterHub.hub_ip = "0.0.0.0"
 c.JupyterHub.hub_connect_ip = "jupyterhub"
 c.JupyterHub.db_url = "sqlite:////srv/jupyterhub/jupyterhub.sqlite"
 c.JupyterHub.cookie_secret_file = "/srv/jupyterhub/jupyterhub_cookie_secret"
-# Защита RAM: не больше 12 одновременно работающих ноутбуков (12 x 1G).
+c.JupyterHub.cookie_max_age_days = 7
+# Защита RAM: не больше 12 одновременно работающих ноутбуков (12 x 1G, 0 swap).
 # Jupyter — инструмент продвинутых (~10-20 из ~100 юзеров); остальным Superset.
 c.JupyterHub.active_server_limit = 12
 
@@ -34,7 +35,7 @@ c.GenericOAuthenticator.authorize_url = f"{ISSUER}/protocol/openid-connect/auth"
 c.GenericOAuthenticator.token_url = f"{ISSUER}/protocol/openid-connect/token"
 c.GenericOAuthenticator.userdata_url = f"{ISSUER}/protocol/openid-connect/userinfo"
 c.GenericOAuthenticator.username_claim = "preferred_username"
-c.GenericOAuthenticator.scope = ["openid", "profile", "email"]
+c.GenericOAuthenticator.scope = ["openid", "profile", "email", "groups"]
 # Группы из claim groups: пускаем только аналитиков и админов платформы
 c.GenericOAuthenticator.manage_groups = True
 c.GenericOAuthenticator.claim_groups_key = "groups"
@@ -47,9 +48,18 @@ from dockerspawner import DockerSpawner  # noqa: E402
 c.JupyterHub.spawner_class = DockerSpawner
 c.DockerSpawner.image = "data-platform/jupyter-singleuser:latest"
 c.DockerSpawner.network_name = "dp-analyst"
+c.DockerSpawner.use_internal_ip = True
 c.DockerSpawner.remove = True
 c.DockerSpawner.mem_limit = "1G"
 c.DockerSpawner.cpu_limit = 1
+# Жёсткие container-guardrails на каждый спавн: запрет fork-bomb (pids_limit),
+# запрет вытеснения в swap (memswap_limit == mem_limit) и сброс Linux capabilities.
+c.DockerSpawner.extra_host_config = {
+    "cap_drop": ["ALL"],
+    "security_opt": ["no-new-privileges:true"],
+    "pids_limit": 512,
+    "memswap_limit": "1G",
+}
 c.DockerSpawner.notebook_dir = "/home/jovyan/work"
 c.DockerSpawner.volumes = {
     "jupyterhub-user-{username}": "/home/jovyan/work",
