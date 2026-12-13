@@ -1,12 +1,13 @@
 {
   "catalogs": [
-    { "user": "airflow|superset|openmetadata|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)", "allow": "all" },
+    { "user": "airflow|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)", "allow": "all" },
     { "group": "platform-admins", "allow": "all" },
+    { "user": "superset|openmetadata", "catalog": "iceberg|system", "allow": "read-only" },
     { "catalog": "iceberg|system", "allow": "read-only" },
     { "allow": "none" }
   ],
   "schemas": [
-    { "user": "airflow|superset|openmetadata|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)", "owner": true },
+    { "user": "airflow|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)", "owner": true },
     { "group": "platform-admins", "owner": true },
     { "owner": false }
   ],
@@ -19,12 +20,35 @@
       "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT"]
     },
     {
-      "user": "airflow|superset|openmetadata|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)",
+      "user": "airflow|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)",
       "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]
     },
     {
       "group": "platform-admins",
       "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]
+    },
+    {
+      "user": "superset|openmetadata",
+      "catalog": "iceberg",
+      "schema": "bronze|silver|gold",
+      "privileges": ["SELECT"]
+    },
+    {
+      "user": "openmetadata",
+      "catalog": "system",
+      "schema": "jdbc|metadata|runtime",
+      "privileges": ["SELECT"]
+    },
+    {
+      "user": "superset",
+      "catalog": "system",
+      "schema": "jdbc|metadata",
+      "privileges": ["SELECT"]
+    },
+    {
+      "catalog": "system",
+      "schema": "jdbc",
+      "privileges": ["SELECT"]
     },
     {
       "catalog": "iceberg",
@@ -35,7 +59,7 @@
   ],
   "procedures": [
     {
-      "user": "airflow|superset|openmetadata|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)",
+      "user": "airflow|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)",
       "privileges": ["EXECUTE", "GRANT_EXECUTE"]
     },
     {
@@ -44,6 +68,9 @@
     }
   ],
   "impersonation": [
-    { "original_user": "superset", "new_user": ".*" }
+    {
+      "original_user": "superset",
+      "new_user": "^(?!airflow$|superset$|openmetadata$|sergey$|src_).+"
+    }
   ]
 }

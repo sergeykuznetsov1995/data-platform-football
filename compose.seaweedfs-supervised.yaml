@@ -13,7 +13,13 @@ services:
       SEAWEEDFS_EXPECTED_INVENTORY_SHA256: ${SEAWEEDFS_EXPECTED_INVENTORY_SHA256:-}
       SEAWEEDFS_ALLOW_FRESH_TRANSITION: ${SEAWEEDFS_ALLOW_FRESH_TRANSITION:-}
       SEAWEEDFS_VOLUME_SIZE_LIMIT_MB: ${SEAWEEDFS_VOLUME_SIZE_LIMIT_MB:?protected mini volume size is required}
+      GOMEMLIMIT: 768MiB
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     stop_grace_period: 60s
     security_opt:
       - no-new-privileges:true
@@ -57,9 +63,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 512M
+          memory: 1G
         reservations:
           memory: 128M
+    memswap_limit: 1G
 
   seaweedfs-volume:
     image: chrislusf/seaweedfs:4.36@sha256:800b2115c63236e8bd0e5d572dc25dd493dc2feed08b54a2a269dc0101c9d94a
@@ -69,7 +76,13 @@ services:
       SEAWEEDFS_EXPECTED_INVENTORY_SHA256: ${SEAWEEDFS_EXPECTED_INVENTORY_SHA256:-}
       SEAWEEDFS_ALLOW_FRESH_TRANSITION: ${SEAWEEDFS_ALLOW_FRESH_TRANSITION:-}
       SEAWEEDFS_VOLUME_SIZE_LIMIT_MB: ${SEAWEEDFS_VOLUME_SIZE_LIMIT_MB:?protected mini volume size is required}
+      GOMEMLIMIT: 2GiB
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     stop_grace_period: 90s
     security_opt:
       - no-new-privileges:true
@@ -113,9 +126,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          memory: 3G
         reservations:
           memory: 256M
+    memswap_limit: 4G
 
   seaweedfs-filer:
     image: chrislusf/seaweedfs:4.36@sha256:800b2115c63236e8bd0e5d572dc25dd493dc2feed08b54a2a269dc0101c9d94a
@@ -125,7 +139,13 @@ services:
       SEAWEEDFS_EXPECTED_INVENTORY_SHA256: ${SEAWEEDFS_EXPECTED_INVENTORY_SHA256:-}
       SEAWEEDFS_ALLOW_FRESH_TRANSITION: ${SEAWEEDFS_ALLOW_FRESH_TRANSITION:-}
       SEAWEEDFS_VOLUME_SIZE_LIMIT_MB: ${SEAWEEDFS_VOLUME_SIZE_LIMIT_MB:?protected mini volume size is required}
+      GOMEMLIMIT: 2GiB
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     stop_grace_period: 60s
     security_opt:
       - no-new-privileges:true
@@ -169,12 +189,15 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: 3G
         reservations:
           memory: 128M
+    memswap_limit: 4G
 
   seaweedfs:
     stop_grace_period: 60s
+    environment: !override
+      GOMEMLIMIT: 2GiB
     # Compose 2.24.4+ `!override` prevents the legacy mini command, data mount,
     # and filesystem capabilities from leaking into the S3 gateway model.
     cap_add: !override []
@@ -187,7 +210,7 @@ services:
       - -port.iceberg=0
       - -iam=false
       - -allowDeleteBucketNotEmpty=false
-      - -concurrentFileUploadLimit=16
+      - -concurrentFileUploadLimit=64
       - -concurrentUploadLimitMB=512
     volumes: !override
       - ${SEAWEEDFS_S3_CONFIG_FILE:-./configs/seaweedfs/s3.config.json}:/etc/seaweedfs/s3.config.json:ro
@@ -206,9 +229,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: 3G
         reservations:
           memory: 128M
+    memswap_limit: 3G
 
   # The supervised overlay reuses `seaweedfs` itself as the S3 gateway, so the
   # legacy split gateway must not survive the topology transition.
