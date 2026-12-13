@@ -88,7 +88,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
         league, slug = season.scope.competition_id, season.scope.season_id
         started = time.monotonic()
         failed, did_work, attempted = True, False, 0
-        refresh_deferred = schedule_due = False
+        refresh_deferred = schedule_due = match_completed = False
         try:
             if current_running() or not enabled():
                 failed = False
@@ -143,6 +143,20 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                             consume(result)
                             attempted = result.attempted
                             did_work = True
+                            metadata = getattr(result, "metadata", None) or {}
+                            backlog = metadata.get("match_candidates")
+                            remaining = (
+                                backlog.get("remaining", 0)
+                                if isinstance(backlog, dict)
+                                else 0
+                            )
+                            match_completed = (
+                                not probe
+                                and not getattr(result, "errors", None)
+                                and not getattr(result, "retryable", None)
+                                and not getattr(result, "terminal", None)
+                                and remaining == 0
+                            )
                         elif previews:
                             consume(service.sync_previews(
                                 match_ids=[p["game_id"] for p in previews], historical=True,
@@ -178,10 +192,31 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                 failed = False
                 continue
             refreshed = inventory(catalog, repository, today=moment.date())
+            legacy_deleted = {}
+            if match_completed:
+                refreshed_cov = next(
+                    (s["coverage"] for s in refreshed if s["key"] == item["key"]),
+                    {},
+                )
+                if (
+                    refreshed_cov.get("schedule_ready")
+                    and not refreshed_cov.get("unknown_stages")
+                    and not refreshed_cov.get("deferred_stages")
+                    and refreshed_cov.get("closeable", 0) > 0
+                    and refreshed_cov.get("closed", 0) >= refreshed_cov["closeable"]
+                ):
+                    cleaner = getattr(repository, "cleanup_legacy_scope_matches", None)
+                    if callable(cleaner):
+                        cleaned = cleaner(league=league, season=slug)
+                        if isinstance(cleaned, dict):
+                            legacy_deleted = cleaned
             failed = False
-            return {"scope": item["key"], "wave": item["wave"], "attempted": attempted,
-                    "did_work": did_work, "duration_seconds": time.monotonic() - started,
-                    "pace": state.pace(refreshed, parked=checkpoint.parked(now=clock().timestamp()))}
+            summary = {"scope": item["key"], "wave": item["wave"], "attempted": attempted,
+                       "did_work": did_work, "duration_seconds": time.monotonic() - started,
+                       "pace": state.pace(refreshed, parked=checkpoint.parked(now=clock().timestamp()))}
+            if legacy_deleted:
+                summary["legacy_deleted"] = legacy_deleted
+            return summary
         finally:
             release_kwargs = dict(
                 now=clock().timestamp(),

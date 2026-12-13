@@ -809,3 +809,57 @@ def test_scheduled_wave_one_gate_blocker_keeps_priority(tmp_path):
     service.sync_matches.assert_called_once_with(limit=1, lane="history")
     kwargs["now"] = NOW + timedelta(seconds=60)
     assert history.run_chunk(**kwargs)["scope"] == "late=2526"
+
+
+def test_history_cleans_legacy_duplicates_once_scope_completes_matches(tmp_path):
+    """#1482: completing a scope's V2 match backlog triggers legacy DELETE once."""
+    kwargs, s, repo, service = setup_chunk(tmp_path)
+    key = (s.scope.competition_id, s.scope.season_id)
+
+    # First chunk still has remaining match candidates -> no legacy cleanup yet.
+    repo.history_coverage.side_effect = [
+        {key: coverage(closeable=10, closed=5)},
+        {key: coverage(closeable=10, closed=8)},
+    ]
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=3,
+        errors=[],
+        retryable=[],
+        terminal=[],
+        metadata={"match_candidates": {"count": 5, "attempted": 3, "remaining": 2}},
+    )
+    first = history.run_chunk(**kwargs)
+    assert "legacy_deleted" not in first
+    repo.cleanup_legacy_scope_matches.assert_not_called()
+
+    # Final chunk closes the scope -> cleanup_legacy_scope_matches runs once.
+    kwargs["now"] = NOW + timedelta(seconds=60)
+    repo.history_coverage.side_effect = [
+        {key: coverage(closeable=10, closed=8)},
+        {key: coverage(closeable=10, closed=10)},
+    ]
+    repo.cleanup_legacy_scope_matches.return_value = {
+        "whoscored_events": {"deleted": 3100, "legacy_before": 3100, "legacy_after": 0}
+    }
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=2,
+        errors=[],
+        retryable=[],
+        terminal=[],
+        metadata={"match_candidates": {"count": 2, "attempted": 2, "remaining": 0}},
+    )
+    second = history.run_chunk(**kwargs)
+    repo.cleanup_legacy_scope_matches.assert_called_once_with(
+        league=s.scope.competition_id,
+        season=s.scope.season_id,
+    )
+    assert second["legacy_deleted"]["whoscored_events"]["deleted"] == 3100
+
+    # Idle poll afterwards does not scan or call cleanup again.
+    kwargs["now"] = NOW + timedelta(seconds=state.COOLDOWN_SECONDS + 120)
+    repo.list_match_candidates.return_value = []
+    repo.history_coverage.side_effect = None
+    repo.history_coverage.return_value = {key: coverage(closeable=10, closed=10)}
+    idle = history.run_chunk(**kwargs)
+    assert idle["reason"] == "idle"
+    assert repo.cleanup_legacy_scope_matches.call_count == 1

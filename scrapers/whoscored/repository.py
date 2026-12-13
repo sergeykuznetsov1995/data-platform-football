@@ -4907,6 +4907,171 @@ class WhoScoredRepository:
                 league=league, season=season, batch_id=batch_id, expected=expected
             )
 
+    def cleanup_legacy_scope_matches(
+        self,
+        league: str,
+        season: str,
+        *,
+        dry_run: bool = False,
+        optimize: bool = False,
+        retention_threshold: str = "7d",
+    ) -> dict[str, dict[str, int]]:
+        """Delete physical legacy match rows superseded by verified V2 batches (#1482).
+
+        Only ``whoscored_events``, ``whoscored_lineups`` and
+        ``whoscored_missing_players`` contain pre-V2 rows (``_game_batch_id IS NULL``).
+        A legacy row is deleted only when the same ``(league, season, game_id)``
+        is published in ``whoscored_match_ingest_latest_success`` (``ws2-%`` with
+        non-null ``raw_uri``) and physically backed by ``whoscored_matches`` (plus
+        the target table itself for ``events``/``lineups``, or ``events`` for
+        ``missing_players``).  ``*_current`` views are untouched.
+        """
+        if optimize and not re.fullmatch(r"[1-9][0-9]*[dhms]", retention_threshold):
+            raise ValueError(
+                f"invalid Iceberg retention_threshold {retention_threshold!r}"
+            )
+        legacy_tables = tuple(
+            table
+            for table in (
+                "whoscored_events",
+                "whoscored_lineups",
+                "whoscored_missing_players",
+            )
+            if self.trino.table_exists(self.schema, table)
+        )
+        if (
+            not legacy_tables
+            or not self.trino.table_exists(self.schema, "whoscored_matches")
+            or not self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE)
+        ):
+            return {}
+
+        league_sql = _sql_string(league)
+        season_sql = _sql_string(season)
+
+        with self._commit_locks(
+            (
+                f"scope:{league}:{season}:legacy",
+                f"scope:{league}:{season}:matches",
+            )
+        ):
+            physical_selects = [
+                f"SELECT {_sql_string(table)} AS table_name, COUNT(*) AS legacy_rows "
+                f"FROM {self.catalog}.{self.schema}.{table} "
+                f"WHERE league = {league_sql} AND season = {season_sql} "
+                "AND _game_batch_id IS NULL"
+                for table in legacy_tables
+            ]
+            physical_rows = self.trino.execute_query(
+                " UNION ALL ".join(physical_selects)
+            )
+            physical_legacy = {
+                str(row[0]): int(row[1])
+                for row in physical_rows
+                if int(row[1]) > 0
+            }
+            if not physical_legacy:
+                return {}
+
+            candidates = [t for t in legacy_tables if t in physical_legacy]
+
+            def _verified_v2_games_sql(target_table: str) -> str:
+                evidence_table = (
+                    "whoscored_events"
+                    if target_table == "whoscored_missing_players"
+                    else target_table
+                )
+                return (
+                    "SELECT m.game_id "
+                    f"FROM {self.catalog}.{self.schema}.whoscored_match_ingest_latest_success m "
+                    f"JOIN {self.catalog}.{self.schema}.whoscored_matches v2m "
+                    "ON v2m.league = m.league AND v2m.season = m.season "
+                    "AND v2m.game_id = m.game_id AND v2m._game_batch_id = m.batch_id "
+                    f"WHERE m.league = {league_sql} AND m.season = {season_sql} "
+                    "AND m.state = 'success' AND m.batch_id LIKE 'ws2-%' "
+                    "AND m.raw_uri IS NOT NULL "
+                    f"AND EXISTS (SELECT 1 FROM {self.catalog}.{self.schema}.{evidence_table} ev "
+                    "WHERE ev.league = m.league AND ev.season = m.season "
+                    "AND CAST(ev.game_id AS BIGINT) = m.game_id "
+                    "AND ev._game_batch_id = m.batch_id)"
+                )
+
+            def _audit_counts(tables: Sequence[str]) -> dict[str, tuple[int, int, int]]:
+                parts = [
+                    f"SELECT {_sql_string(tbl)} AS table_name, "
+                    "COUNT_IF(_game_batch_id IS NULL) AS legacy_total, "
+                    "COUNT_IF(_game_batch_id IS NULL "
+                    f"AND CAST(game_id AS BIGINT) IN ({_verified_v2_games_sql(tbl)})) AS replaceable, "
+                    "COUNT_IF(_game_batch_id IS NOT NULL) AS v2_rows "
+                    f"FROM {self.catalog}.{self.schema}.{tbl} "
+                    f"WHERE league = {league_sql} AND season = {season_sql}"
+                    for tbl in tables
+                ]
+                rows = self.trino.execute_query(" UNION ALL ".join(parts))
+                return {
+                    str(r[0]): (int(r[1]), int(r[2]), int(r[3]))
+                    for r in rows
+                }
+
+            before = _audit_counts(candidates)
+            to_delete = [
+                tbl for tbl in candidates if before.get(tbl, (0, 0, 0))[1] > 0
+            ]
+            if dry_run or not to_delete:
+                return {
+                    tbl: {
+                        "legacy_before": before[tbl][0],
+                        "replaceable": before[tbl][1],
+                        "deleted": 0,
+                        "legacy_after": before[tbl][0],
+                        "v2_rows": before[tbl][2],
+                    }
+                    for tbl in candidates
+                    if dry_run or before[tbl][1] > 0
+                }
+
+            for tbl in to_delete:
+                self.trino._execute(
+                    f"DELETE FROM {self.catalog}.{self.schema}.{tbl} "
+                    f"WHERE league = {league_sql} AND season = {season_sql} "
+                    "AND _game_batch_id IS NULL "
+                    f"AND CAST(game_id AS BIGINT) IN ({_verified_v2_games_sql(tbl)})"
+                )
+
+            after = _audit_counts(to_delete)
+            summary: dict[str, dict[str, int]] = {}
+            for tbl in to_delete:
+                leg_before, rep_before, v2_before = before[tbl]
+                leg_after, rep_after, v2_after = after[tbl]
+                if v2_after < v2_before:
+                    raise BatchConflict(
+                        f"legacy cleanup {league}/{season}/{tbl} shrank V2 rows: "
+                        f"before={v2_before}, after={v2_after}"
+                    )
+                if rep_after != 0:
+                    raise BatchConflict(
+                        f"legacy cleanup {league}/{season}/{tbl} left "
+                        f"{rep_after} replaceable legacy rows"
+                    )
+                summary[tbl] = {
+                    "legacy_before": leg_before,
+                    "replaceable": rep_before,
+                    "deleted": max(0, leg_before - leg_after),
+                    "legacy_after": leg_after,
+                    "v2_rows": v2_after,
+                }
+
+            if optimize:
+                for tbl in to_delete:
+                    self.trino._execute(
+                        f"ALTER TABLE {self.catalog}.{self.schema}.{tbl} EXECUTE optimize"
+                    )
+                    self.trino._execute(
+                        f"ALTER TABLE {self.catalog}.{self.schema}.{tbl} "
+                        f"EXECUTE expire_snapshots(retention_threshold => '{retention_threshold}')"
+                    )
+            return summary
+
     def _cleanup_superseded_player_stage_batches(
         self, *, league: str, season: str, batch_id: str, expected: int
     ) -> None:

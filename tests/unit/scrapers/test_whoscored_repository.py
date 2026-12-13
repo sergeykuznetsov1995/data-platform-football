@@ -5187,3 +5187,144 @@ def test_schedule_checked_stages_are_canonical_and_part_of_batch_identity():
         assert "state = 'success'" in sql and "completed_at DESC" in sql
     assert batches[0] == batches[1] != batches[2]
     repository.writer.write_dataframe.assert_not_called()
+
+
+@pytest.mark.unit
+def test_cleanup_legacy_scope_matches_skips_when_no_physical_legacy_rows():
+    trino = MagicMock()
+    trino.table_exists.return_value = True
+    trino.execute_query.return_value = []
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    assert repository.cleanup_legacy_scope_matches("ENG-Premier League", "2526") == {}
+    assert trino.execute_query.call_count == 1
+    trino._execute.assert_not_called()
+
+
+@pytest.mark.unit
+def test_cleanup_legacy_scope_matches_deletes_only_v2_backed_rows_under_scope_locks(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path / "locks"))
+    trino = MagicMock()
+    trino.table_exists.return_value = True
+    trino.execute_query.side_effect = [
+        # Step 1: physical legacy preflight
+        [
+            ("whoscored_events", 3200),
+            ("whoscored_lineups", 88),
+            ("whoscored_missing_players", 12),
+        ],
+        # Step 2: before audit (legacy_total, replaceable, v2_rows)
+        # Note: missing_players has 12 legacy rows for an unreplaced game (replaceable=0)
+        [
+            ("whoscored_events", 3200, 3000, 4500),
+            ("whoscored_lineups", 88, 44, 60),
+            ("whoscored_missing_players", 12, 0, 10),
+        ],
+        # Step 3: post-delete audit on deleted tables only
+        [
+            ("whoscored_events", 200, 0, 4500),
+            ("whoscored_lineups", 44, 0, 60),
+        ],
+    ]
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+    locked_identities: list[tuple[str, ...]] = []
+    real_locks = repository._commit_locks
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def record_locks(identities):
+        items = tuple(sorted({str(v) for v in identities if str(v)}))
+        locked_identities.append(items)
+        with real_locks(items):
+            yield
+
+    repository._commit_locks = record_locks
+
+    summary = repository.cleanup_legacy_scope_matches(
+        league="ENG-Premier League",
+        season="2526",
+        optimize=True,
+        retention_threshold="7d",
+    )
+
+    assert summary == {
+        "whoscored_events": {
+            "legacy_before": 3200,
+            "replaceable": 3000,
+            "deleted": 3000,
+            "legacy_after": 200,
+            "v2_rows": 4500,
+        },
+        "whoscored_lineups": {
+            "legacy_before": 88,
+            "replaceable": 44,
+            "deleted": 44,
+            "legacy_after": 44,
+            "v2_rows": 60,
+        },
+    }
+    assert (
+        "scope:ENG-Premier League:2526:legacy",
+        "scope:ENG-Premier League:2526:matches",
+    ) in locked_identities
+
+    executed_sql = [call.args[0] for call in trino._execute.call_args_list]
+    delete_sqls = [sql for sql in executed_sql if sql.startswith("DELETE FROM")]
+    assert len(delete_sqls) == 2
+    assert all("_game_batch_id IS NULL" in sql for sql in delete_sqls)
+    assert all("whoscored_match_ingest_latest_success" in sql for sql in delete_sqls)
+    assert all("whoscored_missing_players" not in sql for sql in delete_sqls)
+    assert not any("CREATE OR REPLACE VIEW" in sql for sql in executed_sql)
+    assert sum("EXECUTE optimize" in sql for sql in executed_sql) == 2
+    assert sum("EXECUTE expire_snapshots(retention_threshold => '7d')" in sql for sql in executed_sql) == 2
+
+
+@pytest.mark.unit
+def test_cleanup_legacy_scope_matches_dry_run_and_guards(monkeypatch, tmp_path):
+    monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path / "locks"))
+    trino = MagicMock()
+    trino.table_exists.return_value = True
+    repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+    with pytest.raises(ValueError, match="retention_threshold"):
+        repository.cleanup_legacy_scope_matches(
+            league="ENG-Premier League",
+            season="2526",
+            optimize=True,
+            retention_threshold="7d; DROP TABLE x",
+        )
+
+    trino.execute_query.side_effect = [
+        [("whoscored_events", 1500)],
+        [("whoscored_events", 1500, 1500, 1600)],
+    ]
+    dry = repository.cleanup_legacy_scope_matches(
+        league="ENG-Premier League",
+        season="2526",
+        dry_run=True,
+    )
+    assert dry == {
+        "whoscored_events": {
+            "legacy_before": 1500,
+            "replaceable": 1500,
+            "deleted": 0,
+            "legacy_after": 1500,
+            "v2_rows": 1600,
+        }
+    }
+    trino._execute.assert_not_called()
+
+    # Guard against unexpected V2 row shrink after DELETE
+    trino.execute_query.side_effect = [
+        [("whoscored_events", 1500)],
+        [("whoscored_events", 1500, 1500, 1600)],
+        [("whoscored_events", 0, 0, 1599)],
+    ]
+    with pytest.raises(BatchConflict, match="shrank V2 rows"):
+        repository.cleanup_legacy_scope_matches(
+            league="ENG-Premier League",
+            season="2526",
+        )
