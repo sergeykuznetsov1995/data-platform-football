@@ -1,0 +1,25 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_match_stats_current
+  description: |
+    Каноническое представление матчевой статистики игроков WhoScored parser v9.
+    Публикует листовые метрики `whoscored_player_match_stats` только для последнего
+    успешного match manifest (`ws2-*`) по `(league, season, game_id)`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored.
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored.
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored.
+  - name: stat
+    description: Имя статистической метрики источника.
+  - name: minute
+    description: Минута матча для поминутных рядов (NULL для итогового значения).
+  - name: numeric_value
+    description: Числовое значение метрики (`double`).
+  - name: _game_batch_id
+    description: Идентификатор успешно опубликованного match batch (`ws2-*`).

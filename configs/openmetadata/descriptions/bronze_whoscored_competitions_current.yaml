@@ -1,0 +1,24 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_competitions_current
+  description: |
+    Актуальный снимок каталога турниров WhoScored parser v9, привязанный к
+    последнему успешному батчу `whoscored_catalog_manifest`. Служит источником
+    допущенных турниров (`eligibility = 'eligible'`) для `dag_ingest_whoscored` и
+    `dag_backfill_whoscored`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: competition_id
+    description: Канонический идентификатор турнира WhoScored.
+  - name: region_id
+    description: Числовой идентификатор региона WhoScored.
+  - name: tournament_id
+    description: Числовой идентификатор турнира WhoScored.
+  - name: tournament_name
+    description: Название турнира на WhoScored.
+  - name: eligibility
+    description: Статус допуска турнира (`eligible`, `excluded`, `quarantined`).
+  - name: _catalog_batch_id
+    description: Идентификатор актуального снимка каталога (`wsc2-*`).

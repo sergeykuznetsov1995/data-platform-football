@@ -1,0 +1,40 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_substitutions
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_substitutions
+  description: |
+    Append-only таблица замен матча WhoScored, извлечённая parser v9 (`#1483`) из
+    событий замен `matchCentreData` (`Card`/`SubstitutionOn`/`SubstitutionOff`).
+    Downstream читает `whoscored_substitutions_current`. Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: side
+    description: Сторона команды (`home` / `away`).
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored (bigint).
+  - name: player_id
+    description: Числовой идентификатор игрока, совершающего действие замены (bigint).
+  - name: player
+    description: Имя игрока.
+    tags:
+      - PII.Low
+  - name: action
+    description: Направление замены (`in` / `out` согласно событию источника).
+  - name: expanded_minute
+    description: Расширенная минута замены с учётом компенсированного времени (bigint).
+  - name: related_player_id
+    description: Числовой идентификатор парного игрока в замене (bigint).
+  - name: _game_batch_id
+    description: Идентификатор V2-батча матча (`ws2-*`).
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

@@ -1,13 +1,13 @@
 # WhoScored Events Backfill — Known-Missing Register (#878)
 
-> Status: **active** · Created 2026-07-08 · Owner: data-platform
-> Scope: `iceberg.bronze.whoscored_events` completeness floor after the #878
-> top-5 × 10-season events backfill.
+> Status: **active (reconciled for V2 / parser v9)** · Created 2026-07-08 · Updated 2026-12-13 (`#1493`) · Owner: data-platform
+> Scope: `iceberg.bronze.whoscored_events_current` completeness floor after the `#878`
+> top-5 × 10-season events backfill and V2 manifest migration (`#1457`).
 > Origin: issue [#895] (DQ validation of the #878 backfill). Refs: #878,
-> PR #885 (fast schedule path), PR #890 (`player_id` parser fix).
+> PR #885 (fast schedule path), PR #890 (`player_id` parser fix), #1474, #1483, #1484, #1493.
 > Enforced by: `dags/utils/e3_dq.py::WHOSCORED_KNOWN_MISSING_GAME_IDS` +
 > `completeness_check_events*`. **This file is the source of truth for the 49
-> (§2); keep the code constant in sync with it.**
+> historical schedule IDs (§2, of which 26 are played `status = 6` fixtures without upstream `matchCentreData`); keep the code constant in sync with it.**
 
 ## Summary
 
@@ -43,15 +43,37 @@ are listed; the other **39** `(league, season)` slices are **100%** complete.
 | ITA-Serie A | 2223 | 381 | 375 | 6 |
 | **Total (all 50 slices)** | | **17950** | **17901** | **49** |
 
-Reconciliation query (equivalent to the in-scraper `skip_existing` residual):
+Reconciliation query against the manifest-backed V2 serving views (`*_current`, matching `dags/utils/e3_dq.py::completeness_check_events`):
 
 ```sql
-SELECT s.game_id, s.league, s.season
-FROM iceberg.bronze.whoscored_schedule s
-LEFT JOIN (SELECT DISTINCT game_id FROM iceberg.bronze.whoscored_events) e
-       ON e.game_id = s.game_id
-WHERE e.game_id IS NULL AND s.game_id IS NOT NULL;
+SELECT s.game_id, s.league, s.season, s.status
+FROM iceberg.bronze.whoscored_schedule_current s
+LEFT JOIN (
+    SELECT DISTINCT league, season, game_id
+    FROM iceberg.bronze.whoscored_events_current
+) e
+  ON e.league = s.league AND e.season = s.season AND e.game_id = s.game_id
+WHERE e.game_id IS NULL
+  AND s.game_id IS NOT NULL
+  AND s.status = 6
+  AND NOT EXISTS (
+      SELECT 1 FROM iceberg.bronze.whoscored_match_ingest_manifest m
+      WHERE m.league = s.league AND m.season = s.season
+        AND m.game_id = CAST(s.game_id AS BIGINT)
+        AND m.state = 'success' AND m.batch_id LIKE 'ws2-%'
+        AND json_extract_scalar(json_parse(m.dataset_statuses_json), '$.events')
+            IN ('empty', 'not_available')
+  );
 ```
+
+### §1a. V2 Played-Denominator Counter Update (`#1457` / `#1493`)
+
+- Under the V2 played-match denominator (`s.status = 6`, excluding unplayed cancelled/abandoned fixtures), Top-5 `1617–2425` completeness is **17,901 / 17,927 (`99.85%`)** — only the **26** played fixtures in §2c lack `matchCentreData` on WhoScored.
+- The remaining **23** entries in §2a (`21` COVID-cancelled Ligue 1 `1920` fixtures) and §2b (`2` abandoned Ligue 1 `1617` fixtures) have `status != 6` (never completed). All **49** IDs (`21 + 2 + 26`) remain in `dags/utils/e3_dq.py::WHOSCORED_KNOWN_MISSING_GAME_IDS` as a backward-compatible superset so historical `status`-agnostic checks never regress.
+- For V2 (`ws2-*`) and `whoscored-parser-v9` (`#1474`, `#1483`, `#1484`):
+  - Upstream absences outside the legacy 49 set are recorded with raw-backed evidence in `whoscored_match_ingest_manifest` (`state = 'not_available'` with two-strike stage/game verification, or `dataset_statuses_json.events IN ('empty', 'not_available')`).
+  - Native Opta event identifiers (`source_event_id`, `opta_event_id` `BIGINT`) are persisted on all V2 batches (`whoscored-parser-v9`); only unreplaced `legacy-v1` rows (`_game_batch_id IS NULL`) carry `NULL` until replaced by `#1488` / `#1482`.
+  - Truncated match streams (§3 below, `#915` → `#1484`) are guarded in V2 by `expanded_max_minute` completeness validation and bounded to `TRUNCATED_MAX_ATTEMPTS = 3` (`terminal/truncated`) instead of silent `skip_existing` acceptance; two 2025/26 fixtures from the original 2026-07-08 table (`1903413`, `1911525`) were superseded by V2 re-ingestion, leaving 8 historical Top-5 candidates for Wave 2 history replay (`#1488`).
 
 ## §2 Sanctioned known-missing register (49)
 
@@ -175,3 +197,4 @@ Perfect parity — lineups cover exactly the same 17901 matches as events.
 | Date | Change | Ref |
 |---|---|---|
 | 2026-07-08 | Register created. 49 known-missing sanctioned (COVID 21 / abandoned 2 / no-matchCentreData 26). Completeness gate `completeness_check_events*` + `WHOSCORED_KNOWN_MISSING_GAME_IDS` added to `dags/utils/e3_dq.py` (wired into `dag_transform_e3` + `dag_e3_backfill`); `whoscored_events` wipe-floor raised 500k→20M in `config.py`. Parse-integrity ✓ (0 float-strings, 0 dict-strings, 0 bad JSON); 39 bronze content-dups (Silver-deduped, harmless) + 10 truncated matches flagged for re-scrape followup. Lineups parity 17901=17901. | #895 |
+| 2026-12-13 | Reconciled counters with V2 `*_current` views and played-match denominator (`status = 6`): **17,901 / 17,927 (`99.85%`)** played Top-5 fixtures (**26** upstream no-`matchCentreData` gaps + **23** unplayed COVID/abandoned fixtures kept in the 49-ID `WHOSCORED_KNOWN_MISSING_GAME_IDS` superset). Documented V2 `opta_event_id` persistence (`whoscored-parser-v9`, `#1483`) and bounded `terminal/truncated` handling (`#1484`, 8 remaining historical Top-5 truncated games). | #1493 |

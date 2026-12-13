@@ -1,0 +1,65 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_lineups
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_lineups
+  description: |
+    Append-only физическая таблица составов матчей WhoScored, разобранная parser v9
+    из `matchCentreData` (`home.players` / `away.players`). Grain — один игрок
+    одной команды в матче внутри батча `_game_batch_id`. Downstream-потребители
+    читают `whoscored_lineups_current`, где виден только последний успешный V2-батч
+    по `whoscored_match_ingest_manifest` (с fallback на до-V2 строки до их замены).
+    Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game
+    description: Строковый ключ матча (`YYYY-MM-DD Home-Away`).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored (bigint).
+  - name: team
+    description: Название команды.
+  - name: side
+    description: Сторона команды в матче (`home` или `away`).
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored (bigint).
+  - name: player
+    description: Имя игрока в источнике.
+    tags:
+      - PII.Low
+  - name: shirt_no
+    description: Игровой номер футболиста в матче.
+  - name: position
+    description: Позиция игрока по схеме WhoScored (например `GK`, `DC`, `MC`, `FW`, `Sub`).
+  - name: is_starter
+    description: Признак выхода в стартовом составе (`isFirstEleven`).
+  - name: is_man_of_the_match
+    description: Признак лучшего игрока матча по версии WhoScored (`isManOfTheMatch`).
+  - name: subbed_in_expanded_minute
+    description: Расширенная минута выхода на замену (NULL если не выходил со скамейки).
+  - name: subbed_out_expanded_minute
+    description: Расширенная минута ухода с поля на замену (NULL если не был заменён).
+  - name: minutes_played
+    description: Сыгранные минуты в матче.
+  - name: rating
+    description: Итоговый рейтинг WhoScored игрока за матч.
+  - name: height
+    description: Рост игрока (см) из карточки состава матча.
+  - name: weight
+    description: Вес игрока (кг) из карточки состава матча.
+  - name: age
+    description: Возраст игрока на момент публикации карточки состава.
+  - name: _game_batch_id
+    description: Идентификатор батча матча V2 (`ws2-*`; NULL у исторических строк legacy-v1).
+  - name: _payload_sha256
+    description: SHA-256 сырого ответа страницы матча в S3 raw store.
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

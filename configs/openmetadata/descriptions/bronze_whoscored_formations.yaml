@@ -1,0 +1,50 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_formations
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_formations
+  description: |
+    Append-only таблица тактических расстановок команд по отрезкам матча WhoScored
+    (parser v9, `formations` в `matchCentreData`). Фиксирует интервал минут
+    `[start_expanded_minute, end_expanded_minute]`, название схемы, капитана и
+    расположение игроков по слотам. Downstream читает `whoscored_formations_current`.
+    Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: side
+    description: Сторона команды (`home` / `away`).
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored (bigint).
+  - name: formation_index
+    description: Порядковый индекс отрезка расстановки внутри команды за матч (bigint).
+  - name: formation_id
+    description: Числовой идентификатор тактической схемы WhoScored (bigint).
+  - name: formation_name
+    description: Строковое обозначение схемы (например `442`, `4231`).
+  - name: start_expanded_minute
+    description: Начальная расширенная минута действия расстановки.
+  - name: end_expanded_minute
+    description: Конечная расширенная минута действия расстановки.
+  - name: captain_player_id
+    description: Числовой идентификатор капитана команды на данном отрезке.
+  - name: player_ids
+    description: JSON-массив `player_id` участников схемы.
+  - name: formation_slots
+    description: JSON-массив тактических слотов игроков в расстановке.
+  - name: formation_positions
+    description: JSON-массив координат/позиций в расстановке.
+  - name: jersey_numbers
+    description: JSON-массив игровых номеров участников схемы.
+  - name: _game_batch_id
+    description: Идентификатор V2-батча матча (`ws2-*`).
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

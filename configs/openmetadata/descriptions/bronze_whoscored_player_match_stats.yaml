@@ -1,0 +1,60 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_player_match_stats
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_match_stats
+  description: |
+    Append-only поминутные и сводные показатели игроков за матч WhoScored,
+    разобранные parser v9 из `matchCentreData` (`player.stats`). Хранит листовые
+    значения дерева метрик (`category`, `subcategory`, `stat`, `filter`, `minute`)
+    без потери детализации источника. Downstream читает
+    `whoscored_player_match_stats_current`. Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game
+    description: Строковый ключ матча (`YYYY-MM-DD Home-Away`).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: side
+    description: Сторона команды (`home` / `away`).
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored (bigint).
+  - name: team
+    description: Название команды.
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored (bigint).
+  - name: player
+    description: Имя игрока в источнике.
+    tags:
+      - PII.Low
+  - name: category
+    description: Верхнеуровневый ключ группы метрик в `player.stats`.
+  - name: subcategory
+    description: Подгруппа метрики в дереве `player.stats` (если присутствует).
+  - name: stat
+    description: Имя конкретной статистической метрики источника.
+  - name: filter
+    description: Дополнительный срез/фильтр метрики (если присутствует).
+  - name: minute
+    description: Расширенная минута матча для поминутных рядов (NULL для агрегатов за матч).
+  - name: numeric_value
+    description: Числовое значение метрики (`double`).
+  - name: text_value
+    description: Строковое значение метрики (если значение не числовое).
+  - name: boolean_value
+    description: Логическое значение метрики (если булево).
+  - name: value_json
+    description: Каноническое JSON-представление составного значения.
+  - name: source_path
+    description: Полный JSON-путь листа внутри `matchCentreData`.
+  - name: _game_batch_id
+    description: Идентификатор V2-батча матча (`ws2-*`).
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

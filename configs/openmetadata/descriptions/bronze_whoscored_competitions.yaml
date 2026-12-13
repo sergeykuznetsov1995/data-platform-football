@@ -1,0 +1,51 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_competitions
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_competitions
+  description: |
+    Append-only справочник турниров WhoScored, обнаруженных задачей
+    `discover_catalog` (parser v9) из `allRegions`. Содержит как допущенные мужские
+    взрослые турниры (`eligibility = 'eligible'`), так и исключённые женские,
+    молодёжные, резервные и карантинные турниры с зафиксированной причиной
+    (`classification_reason`). Актуальный снимок публикуется через
+    `whoscored_competitions_current` по последнему успешному `whoscored_catalog_manifest`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: competition_id
+    description: Канонический идентификатор турнира в платформе (например `ENG-Premier League` или `WS-233-85`).
+  - name: region_id
+    description: Числовой идентификатор региона/страны WhoScored (bigint).
+  - name: region_name
+    description: Название региона или страны в WhoScored.
+  - name: region_code
+    description: Короткий код региона/страны WhoScored.
+  - name: region_flag
+    description: CSS/символьный идентификатор флага региона в источнике.
+  - name: tournament_id
+    description: Числовой идентификатор турнира WhoScored внутри региона (bigint).
+  - name: tournament_name
+    description: Оригинальное название турнира на WhoScored.
+  - name: tournament_url
+    description: Относительный URL страницы турнира на WhoScored.
+  - name: sort_order
+    description: Порядок сортировки турнира в каталоге источника.
+  - name: source_sex
+    description: Признак пола турнира в источнике (bigint, если передан).
+  - name: eligibility
+    description: Решение классификатора каталога (`eligible`, `excluded`, `quarantined`).
+  - name: classification_reason
+    description: Доказательная причина допуска или отсева (senior_men / women / youth / reserve / technical_duplicate).
+  - name: classifier_version
+    description: Версия правил классификации турниров каталога.
+  - name: override_version
+    description: Версия реестра ручных переопределений `source-ID`.
+  - name: record_key
+    description: Уникальный ключ записи внутри снимка каталога.
+  - name: payload_json
+    description: Сырой JSON-объект записи турнира из `allRegions`.
+  - name: _catalog_batch_id
+    description: Идентификатор снимка каталога (`wsc2-*`), связывающий запись с `whoscored_catalog_manifest`.
