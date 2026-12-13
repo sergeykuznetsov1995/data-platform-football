@@ -260,11 +260,10 @@ def _build_gold_fct_match_odds_checks() -> List[Check]:
 
     Odds bounds
     -----------
-    Decimal odds quoted by football-data.co.uk live in [1.01, 1000.0].
+    Decimal odds quoted by football-data.co.uk live in [1.01, 100000.0]
+    (DECIMAL(10,3) supports long-shot closing/exchange quotes >= 1000.0).
     The lower bound is the minimum bookmaker margin (no quote of 1.00
-    or below, that would imply free money). The upper bound is the
-    practical cap on long-shot odds (1000+ is reserved for clearly
-    impossible outcomes like 50+1 minute corner). Out-of-range rows
+    or below, that would imply free money). Out-of-range rows
     indicate either a parser bug or a malformed CSV cell upstream.
     """
     table = 'iceberg.gold.fct_match_odds'
@@ -305,19 +304,19 @@ def _build_gold_fct_match_odds_checks() -> List[Check]:
         # some bookmakers don't quote certain markets.
         CHECK.value_range(
             table=table, column='odds_home',
-            min_val=1.01, max_val=1000.0,
+            min_val=1.01, max_val=100000.0,
             where='odds_home IS NOT NULL',
             severity='ERROR',
         ),
         CHECK.value_range(
             table=table, column='odds_draw',
-            min_val=1.01, max_val=1000.0,
+            min_val=1.01, max_val=100000.0,
             where='odds_draw IS NOT NULL',
             severity='ERROR',
         ),
         CHECK.value_range(
             table=table, column='odds_away',
-            min_val=1.01, max_val=1000.0,
+            min_val=1.01, max_val=100000.0,
             where='odds_away IS NOT NULL',
             severity='ERROR',
         ),

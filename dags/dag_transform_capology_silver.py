@@ -146,12 +146,12 @@ def _validate_silver_quality(**context) -> Dict[str, Any]:
         # ---------------------------------------------------------------
 
         # PK + critical NULLs — ERROR (PK breaks downstream JOINs).
-        # canonical_id EXCLUDED — Capology ~10.5% structural orphans
-        # (release/youth/no-FBref-counterpart) per
-        # feedback_xref_player_tm_capology.md.
+        # canonical_id EXCLUDED (~10.5% structural orphans) and weekly_gross_gbp
+        # EXCLUDED because historical Bronze partitions legitimately contain
+        # undisclosed NULL salaries (matching dag_ingest_capology Bronze DQ).
         CHECK.no_nulls(
             'silver.capology_player_salaries',
-            cols=['player_slug', 'weekly_gross_gbp', 'league', 'season'],
+            cols=['player_slug', 'league', 'season'],
         ),
 
         # PK uniqueness — ERROR. Natural key (player_slug, league, season).
@@ -160,11 +160,12 @@ def _validate_silver_quality(**context) -> Dict[str, Any]:
             pk=['player_slug', 'league', 'season'],
         ),
 
-        # Canonical-grain dedup — ERROR. WHERE filter обязателен:
-        # canonical_id NULL для orphans иначе чек упадёт на NULL'ах.
+        # Canonical-grain dedup — ERROR. Matches gold.fct_player_salary PK
+        # (player_id, league, season) when a player transfers across leagues
+        # mid-season. WHERE filter excludes NULL orphan canonical_ids.
         CHECK.no_duplicates(
             'silver.capology_player_salaries',
-            pk=['canonical_id', 'season'],
+            pk=['canonical_id', 'league', 'season'],
             where='canonical_id IS NOT NULL',
         ),
 
@@ -175,14 +176,18 @@ def _validate_silver_quality(**context) -> Dict[str, Any]:
             min_rows=400, severity='WARNING',
         ),
 
-        # canonical_id coverage — WARNING (parity с TM policy).
-        # warn_threshold=0.88 → выше 88% PASS
-        # error_threshold=0.80 → 80-88% WARNING, <80% ERROR
-        # DoD ≤7% orphan (≥93% coverage) — aspirational; live = 89.5%.
-        # Followup issue для resolver-tune.
+        # canonical_id coverage — WARNING (parity с TM policy), scoped to
+        # (league, season) partitions present in silver.xref_player so pre-1617
+        # historical partitions outside the xref spine do not trip <0.80 ERROR.
         CHECK.coverage(
             'silver.capology_player_salaries',
             column='canonical_id',
+            where=(
+                "(league, season) IN ("
+                "SELECT DISTINCT league, season "
+                "FROM iceberg.silver.xref_player "
+                "WHERE source = 'capology')"
+            ),
             warn_threshold=0.88,
             error_threshold=0.80,
             severity='WARNING',

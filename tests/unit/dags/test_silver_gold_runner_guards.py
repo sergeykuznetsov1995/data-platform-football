@@ -486,3 +486,79 @@ def test_maintenance_skips_silver_and_tm_transient_staging_tables(monkeypatch):
     assert result["tables_processed"] == 2
     assert result["retention_tables_succeeded"] == 2
     assert result["failures"] == []
+
+
+# ---------------------------------------------------------------------------
+# Cross-PR WT3 DQ gate sync: Capology historical seasons & E4 DECIMAL(10,3) odds
+# ---------------------------------------------------------------------------
+
+
+def test_capology_silver_dq_allows_historical_seasons_and_multi_league_transfers(
+    monkeypatch,
+):
+    capology = _reload_dag("dag_transform_capology_silver")
+    captured_checks = []
+
+    class _FakeReport:
+        results = []
+        errors = []
+        warnings = []
+        passed = []
+
+        @staticmethod
+        def summary():
+            return "ok"
+
+    monkeypatch.setattr(
+        "utils.data_quality.run_checks",
+        lambda checks, **kw: captured_checks.extend(checks) or _FakeReport(),
+    )
+    monkeypatch.setattr("utils.alerts.telegram_dq_summary", lambda *a, **kw: None)
+
+    capology._validate_silver_quality()
+
+    salary_no_nulls = next(
+        c
+        for c in captured_checks
+        if c.kind == "no_nulls"
+        and c.params.get("table") == "silver.capology_player_salaries"
+    )
+    assert salary_no_nulls.params["cols"] == ["player_slug", "league", "season"]
+    assert "weekly_gross_gbp" not in salary_no_nulls.params["cols"]
+
+    canonical_dedup = next(
+        c
+        for c in captured_checks
+        if c.kind == "no_duplicates"
+        and c.params.get("table") == "silver.capology_player_salaries"
+        and "canonical_id" in c.params.get("pk", [])
+    )
+    assert canonical_dedup.params["pk"] == ["canonical_id", "league", "season"]
+    assert canonical_dedup.params["where"] == "canonical_id IS NOT NULL"
+
+    coverage_chk = next(
+        c
+        for c in captured_checks
+        if c.kind == "coverage"
+        and c.name == "canonical_coverage[silver.capology_player_salaries]"
+    )
+    assert (
+        coverage_chk.params["where"]
+        == "(league, season) IN (SELECT DISTINCT league, season "
+        "FROM iceberg.silver.xref_player WHERE source = 'capology')"
+    )
+
+
+def test_e4_fct_match_odds_value_range_supports_decimal_10_3_longshots():
+    from utils.e4_dq import build_gold_e4_checks
+
+    odds_ranges = {
+        c.params["column"]: c.params
+        for c in build_gold_e4_checks()
+        if c.kind == "value_range"
+        and c.params.get("table") == "iceberg.gold.fct_match_odds"
+    }
+    assert set(odds_ranges) == {"odds_home", "odds_draw", "odds_away"}
+    for col, params in odds_ranges.items():
+        assert params["min"] == 1.01, col
+        assert params["max"] == 100000.0, col
