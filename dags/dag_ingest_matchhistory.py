@@ -28,7 +28,7 @@ from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
 from scrapers.base.dag_env import safe_dag_env
-from utils.config import MATCHHISTORY_LEAGUES, CURRENT_SEASON, SCHEDULES, DAG_TAGS
+from utils.config import MATCHHISTORY_LEAGUES, CURRENT_SEASON, DAG_TAGS
 from utils.default_args import SELENIUM_ARGS
 
 
