@@ -1,0 +1,21 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_characteristics_current
+  description: |
+    Актуальные сильные/слабые стороны и стиль игры футболистов WhoScored parser v9
+    (`#1483`), опубликованные последним успешным батчем `whoscored_profile_ingest_manifest`
+    (`wspr2-*`) для каждого `player_id`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored.
+  - name: kind
+    description: Тип характеристики (`strength`, `weakness`, `style`).
+  - name: name
+    description: Название характеристики игрока.
+  - name: level
+    description: Уровень выраженности характеристики.
+  - name: _profile_batch_id
+    description: Идентификатор актуального батча профиля (`wspr2-*`).

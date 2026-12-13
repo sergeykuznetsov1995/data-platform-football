@@ -1,0 +1,29 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_stage_stats_current
+  description: |
+    Актуальные игроцкие xG-показатели по стадиям турниров WhoScored parser v9
+    (`source_category = 'xg-stats'`, недельная политика `xg-only-v1`, `#1478`),
+    опубликованные последним успешным батчем `whoscored_scope_ingest_manifest`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored.
+  - name: season
+    description: Канонический slug сезона скоупа.
+  - name: stage_id
+    description: Числовой идентификатор стадии турнира WhoScored.
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored.
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored.
+  - name: source_category
+    description: Категория фида стадии (`xg-stats`).
+  - name: stat
+    description: Имя метрики в xG-сводке стадии.
+  - name: numeric_value
+    description: Числовое значение метрики (`double`).
+  - name: _scope_batch_id
+    description: Идентификатор опубликованного scope batch (`wss2-*`).

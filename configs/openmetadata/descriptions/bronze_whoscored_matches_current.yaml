@@ -1,0 +1,25 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_matches_current
+  description: |
+    Каноническое представление шапок матчей WhoScored parser v9. Публикует ровно
+    один актуальный снимок на `(league, season, game_id)`, подтверждённый последним
+    успешным коммитом в `whoscored_match_ingest_manifest` (`ws2-*`). Поле `start_time`
+    содержит локальное время `Europe/London`; UTC-время начала матча — в
+    `whoscored_schedule_current.date`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored.
+  - name: season
+    description: Канонический slug сезона скоупа.
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored.
+  - name: status_code
+    description: Числовой код статуса матча WhoScored (`6` = завершён).
+  - name: start_time
+    description: Локальное время начала матча (`Europe/London`), строка из источника.
+  - name: _game_batch_id
+    description: Идентификатор успешно опубликованного match batch (`ws2-*`).

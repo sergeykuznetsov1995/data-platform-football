@@ -1,0 +1,25 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_event_type_dictionary
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_event_type_dictionary
+  description: |
+    Контентно-адресуемый справочник числовых кодов типов событий и условий WhoScored
+    (`matchCentreEventTypeJson`, `#1483`), извлекаемый parser v9 со страниц матчей.
+    Записывается идемпотентно только при появлении нового `dictionary_sha256`.
+    Дедуплицированное представление — `whoscored_event_type_dictionary_current`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: dictionary_sha256
+    description: SHA-256 канонического JSON всего словаря `matchCentreEventTypeJson`.
+  - name: event_type_code
+    description: Числовой код типа/условия события в `satisfiedEventsTypes` (bigint).
+  - name: event_type_name
+    description: Символьное имя типа/условия события в словаре источника (например `shotNormal`, `passAccurate`).
+  - name: first_seen_game_id
+    description: Идентификатор матча WhoScored, на котором впервые зафиксирована данная версия словаря.
+  - name: parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

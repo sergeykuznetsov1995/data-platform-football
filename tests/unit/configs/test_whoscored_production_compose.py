@@ -811,7 +811,9 @@ def test_whoscored_store_prefixes_follow_the_physical_warehouse_bucket() -> None
 
 
 def test_one_time_storage_isolation_covers_heavy_without_paid_profile() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     rollout = runbook.split("### Targeted runtime deployment", 1)[0].rsplit(
@@ -833,7 +835,9 @@ def test_one_time_storage_isolation_covers_heavy_without_paid_profile() -> None:
 
 
 def test_ready_promotion_names_every_local_build_service() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     promotion = runbook.split("#### Future ready-v1 promotion", 1)[1].split(
@@ -859,7 +863,9 @@ def test_ready_promotion_names_every_local_build_service() -> None:
 
 
 def test_release_build_rejects_local_tool_caches() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     promotion = runbook.split("#### Future ready-v1 promotion", 1)[1].split(
@@ -871,7 +877,9 @@ def test_release_build_rejects_local_tool_caches() -> None:
 
 
 def test_ready_promotion_uses_the_ci_pinned_buildkit_builder() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     workflow = (ROOT / ".github" / "workflows" / "whoscored-ci.yml").read_text(
@@ -924,7 +932,9 @@ def test_ready_promotion_uses_the_ci_pinned_buildkit_builder() -> None:
 
 
 def test_targeted_rollout_creates_and_starts_only_one_admitted_service() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     rollout = runbook.split("### Targeted runtime deployment", 1)[1].split(
@@ -962,7 +972,9 @@ def test_targeted_rollout_creates_and_starts_only_one_admitted_service() -> None
 
 
 def test_split_cutover_inventory_gate_precedes_exact_id_lifecycle() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     rollout = runbook.split("##### One-time split-project cutover", 1)[1].split(
@@ -1042,7 +1054,9 @@ def test_split_cutover_inventory_gate_precedes_exact_id_lifecycle() -> None:
 
 
 def test_split_cutover_failure_controller_is_root_only_and_capture_complete() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     rollout = runbook.split("##### One-time split-project cutover", 1)[1].split(
@@ -1130,7 +1144,9 @@ def test_split_cutover_failure_controller_is_root_only_and_capture_complete() ->
 
 
 def test_split_cutover_requires_all_five_running_admission_before_finalize() -> None:
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
     rollout = runbook.split("##### One-time split-project cutover", 1)[1].split(

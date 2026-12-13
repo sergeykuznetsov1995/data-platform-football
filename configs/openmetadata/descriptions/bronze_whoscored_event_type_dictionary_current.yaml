@@ -1,0 +1,17 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_event_type_dictionary_current
+  description: |
+    Дедуплицированное представление словаря `matchCentreEventTypeJson` WhoScored
+    parser v9 (`#1483`) по ключу `(dictionary_sha256, event_type_code)`. Используется
+    для расшифровки числовых массивов `whoscored_events_current.satisfied_events_types`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: dictionary_sha256
+    description: SHA-256 версии словаря `matchCentreEventTypeJson`.
+  - name: event_type_code
+    description: Числовой код в `satisfied_events_types` (bigint).
+  - name: event_type_name
+    description: Название флага/типа события в словаре WhoScored.
