@@ -102,5 +102,23 @@ def test_cli_rejects_optimize_without_execute_and_bad_scope():
     with pytest.raises(SystemExit):
         cli.run(["--optimize"], repository_factory=lambda: fake)
 
+    with pytest.raises(SystemExit):
+        cli.run(
+            ["--execute", "--optimize", "--retention-threshold", "bad"],
+            repository_factory=lambda: fake,
+        )
+
+    with pytest.raises(SystemExit):
+        cli.run(
+            [
+                "--scope",
+                "ENG-Premier League=2526",
+                "--scope",
+                "ENG-Premier League=2526",
+            ],
+            repository_factory=lambda: fake,
+        )
+    assert fake.calls == []
+
     with pytest.raises(ValueError, match="Expected '<league>=<season>'"):
         cli.run(["--scope", "ENG-Premier League"], repository_factory=lambda: fake)

@@ -5205,8 +5205,24 @@ def test_cleanup_legacy_scope_matches_skips_when_no_physical_legacy_rows():
 def test_cleanup_legacy_scope_matches_deletes_only_v2_backed_rows_under_scope_locks(
     monkeypatch, tmp_path
 ):
+    from contextlib import contextmanager
+
+    from scrapers.whoscored.trino_budget import TrinoBudget
+
     monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path / "locks"))
+    now = [1000.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
     trino = MagicMock()
+    trino.budget = TrinoBudget(
+        tmp_path / "locks" / "trino",
+        clock=lambda: now[0],
+        sleep=fake_sleep,
+    )
     trino.table_exists.return_value = True
     trino.execute_query.side_effect = [
         # Step 1: physical legacy preflight
@@ -5231,8 +5247,6 @@ def test_cleanup_legacy_scope_matches_deletes_only_v2_backed_rows_under_scope_lo
     repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
     locked_identities: list[tuple[str, ...]] = []
     real_locks = repository._commit_locks
-
-    from contextlib import contextmanager
 
     @contextmanager
     def record_locks(identities):
@@ -5269,7 +5283,13 @@ def test_cleanup_legacy_scope_matches_deletes_only_v2_backed_rows_under_scope_lo
     assert (
         "scope:ENG-Premier League:2526:legacy",
         "scope:ENG-Premier League:2526:matches",
+        "scope:ENG-Premier League:2526:previews",
     ) in locked_identities
+
+    query_sqls = [call.args[0] for call in trino.execute_query.call_args_list]
+    assert "_preview_batch_id IS NULL" in query_sqls[0]
+    assert "whoscored_preview_ingest_latest_success" in query_sqls[1]
+    assert "wsp2-%" in query_sqls[1]
 
     executed_sql = [call.args[0] for call in trino._execute.call_args_list]
     delete_sqls = [sql for sql in executed_sql if sql.startswith("DELETE FROM")]
@@ -5280,6 +5300,52 @@ def test_cleanup_legacy_scope_matches_deletes_only_v2_backed_rows_under_scope_lo
     assert not any("CREATE OR REPLACE VIEW" in sql for sql in executed_sql)
     assert sum("EXECUTE optimize" in sql for sql in executed_sql) == 2
     assert sum("EXECUTE expire_snapshots(retention_threshold => '7d')" in sql for sql in executed_sql) == 2
+    # Each table gets paced between optimize and expire_snapshots on its commit: slot.
+    assert len(sleeps) == 2 and all(s == 60.0 for s in sleeps)
+
+
+@pytest.mark.unit
+def test_commit_sequence_locks_include_scope_keys_for_matches_and_previews(
+    monkeypatch, tmp_path
+):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from scrapers.whoscored.repository import _lock_commit_sequence
+
+    monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path / "locks"))
+    repository = WhoScoredRepository(writer=MagicMock(), trino=MagicMock())
+    seen: list[tuple[str, ...]] = []
+
+    @contextmanager
+    def capture(identities):
+        seen.append(tuple(sorted(set(identities))))
+        yield
+
+    repository._commit_locks = capture
+
+    def commit_matches(self, commits):
+        return tuple(c.game_id for c in commits)
+
+    def commit_previews(self, commits):
+        return tuple(c.game_id for c in commits)
+
+    wrapped_matches = _lock_commit_sequence(commit_matches)
+    wrapped_previews = _lock_commit_sequence(commit_previews)
+
+    item = SimpleNamespace(league="ENG-Premier League", season="2526", game_id=101)
+    assert wrapped_matches(repository, [item]) == (101,)
+    assert wrapped_previews(repository, [item]) == (101,)
+    assert seen == [
+        (
+            "commit_matches:ENG-Premier League:2526:101",
+            "scope:ENG-Premier League:2526:matches",
+        ),
+        (
+            "commit_previews:ENG-Premier League:2526:101",
+            "scope:ENG-Premier League:2526:previews",
+        ),
+    ]
 
 
 @pytest.mark.unit

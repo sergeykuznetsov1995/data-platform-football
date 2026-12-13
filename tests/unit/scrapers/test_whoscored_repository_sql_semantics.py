@@ -780,3 +780,276 @@ def test_history_checked_stages_require_positive_evidence(states, expected):
         assert row["checked_stage_ids"] == expected
     finally:
         con.close()
+
+
+@pytest.mark.unit
+def test_cleanup_legacy_scope_matches_preserves_all_current_views_and_unreplaced_previews(
+    monkeypatch, tmp_path
+):
+    """#1482: real SQL over match + preview schemas keeps *_current bit-identical."""
+    monkeypatch.setenv("WHOSCORED_LOCK_DIR", str(tmp_path / "locks"))
+    con = _connection()
+    try:
+        con.execute(
+            """
+            CREATE TABLE iceberg.bronze.whoscored_preview_ingest_manifest (
+                league VARCHAR, season VARCHAR, game_id BIGINT, state VARCHAR,
+                batch_id VARCHAR, raw_uri VARCHAR, missing_players_count BIGINT,
+                fetched_at TIMESTAMP, completed_at TIMESTAMP,
+                _ingested_at TIMESTAMP, _batch_id VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE iceberg.bronze.whoscored_matches (
+                league VARCHAR, season VARCHAR, game_id BIGINT,
+                _game_batch_id VARCHAR
+            )
+            """
+        )
+        # Note: whoscored_events and whoscored_lineups use _game_batch_id;
+        # whoscored_missing_players uses _preview_batch_id and has NO _game_batch_id!
+        con.execute(
+            """
+            CREATE TABLE iceberg.bronze.whoscored_events (
+                league VARCHAR, season VARCHAR, game_id BIGINT, event_id BIGINT,
+                _game_batch_id VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE iceberg.bronze.whoscored_lineups (
+                league VARCHAR, season VARCHAR, game_id BIGINT, player_id BIGINT,
+                _game_batch_id VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE TABLE iceberg.bronze.whoscored_missing_players (
+                league VARCHAR, season VARCHAR, game_id BIGINT, player_id BIGINT,
+                _preview_batch_id VARCHAR
+            )
+            """
+        )
+        con.execute(
+            """
+            CREATE VIEW iceberg.bronze.whoscored_match_ingest_latest_success AS
+            SELECT * EXCLUDE (_manifest_rank) FROM (
+                SELECT m.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY league, season, game_id
+                           ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC,
+                                    batch_id DESC, _batch_id DESC
+                       ) AS _manifest_rank
+                FROM iceberg.bronze.whoscored_match_ingest_manifest m
+                WHERE state = 'success'
+                  AND batch_id LIKE 'ws2-%'
+                  AND raw_uri IS NOT NULL
+            ) WHERE _manifest_rank = 1
+            """
+        )
+        con.execute(
+            """
+            CREATE VIEW iceberg.bronze.whoscored_preview_ingest_latest_success AS
+            SELECT * EXCLUDE (_manifest_rank) FROM (
+                SELECT m.*,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY league, season, game_id
+                           ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC,
+                                    batch_id DESC, _batch_id DESC
+                       ) AS _manifest_rank
+                FROM iceberg.bronze.whoscored_preview_ingest_manifest m
+                WHERE state = 'success'
+                  AND batch_id LIKE 'wsp2-%'
+                  AND raw_uri IS NOT NULL
+            ) WHERE _manifest_rank = 1
+            """
+        )
+        for tbl in ("whoscored_events", "whoscored_lineups"):
+            con.execute(
+                f"""
+                CREATE VIEW iceberg.bronze.{tbl}_current AS
+                SELECT d.*
+                FROM iceberg.bronze.{tbl} d
+                JOIN iceberg.bronze.whoscored_match_ingest_latest_success m
+                  ON m.league = d.league AND m.season = d.season
+                 AND m.game_id = CAST(d.game_id AS BIGINT)
+                 AND m.batch_id = d._game_batch_id
+                UNION ALL
+                SELECT d.*
+                FROM iceberg.bronze.{tbl} d
+                WHERE d._game_batch_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM iceberg.bronze.whoscored_match_ingest_latest_success m
+                      WHERE m.league = d.league AND m.season = d.season
+                        AND m.game_id = CAST(d.game_id AS BIGINT)
+                  )
+                """
+            )
+        con.execute(
+            """
+            CREATE VIEW iceberg.bronze.whoscored_missing_players_current AS
+            SELECT d.*
+            FROM iceberg.bronze.whoscored_missing_players d
+            JOIN iceberg.bronze.whoscored_preview_ingest_latest_success m
+              ON m.league = d.league AND m.season = d.season
+             AND m.game_id = CAST(d.game_id AS BIGINT)
+             AND m.batch_id = d._preview_batch_id
+            UNION ALL
+            SELECT d.*
+            FROM iceberg.bronze.whoscored_missing_players d
+            WHERE d._preview_batch_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM iceberg.bronze.whoscored_preview_ingest_latest_success m
+                  WHERE m.league = d.league AND m.season = d.season
+                    AND m.game_id = CAST(d.game_id AS BIGINT)
+              )
+            """
+        )
+
+        # Game 101: replaced in BOTH match (ws2-101) and preview (wsp2-101, count=1).
+        _attempt(con, 101, "success", 2)
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_matches VALUES (?, ?, 101, ?)",
+            [LEAGUE, SEASON, "ws2-101-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_events VALUES "
+            "(?, ?, 101, 1, NULL), (?, ?, 101, 2, ?)",
+            [LEAGUE, SEASON, LEAGUE, SEASON, "ws2-101-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_lineups VALUES "
+            "(?, ?, 101, 10, NULL), (?, ?, 101, 11, ?)",
+            [LEAGUE, SEASON, LEAGUE, SEASON, "ws2-101-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_preview_ingest_manifest VALUES "
+            "(?, ?, 101, 'success', 'wsp2-101', 's3://raw/p101', 1, ?, ?, ?, 'wsp2-101')",
+            [LEAGUE, SEASON, NOW, NOW, NOW],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_missing_players VALUES "
+            "(?, ?, 101, 901, NULL), (?, ?, 101, 902, 'wsp2-101')",
+            [LEAGUE, SEASON, LEAGUE, SEASON],
+        )
+
+        # Game 102: replaced in match (ws2-102), NO V2 preview -> legacy missing_players is LIVE!
+        _attempt(con, 102, "success", 2)
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_matches VALUES (?, ?, 102, ?)",
+            [LEAGUE, SEASON, "ws2-102-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_events VALUES "
+            "(?, ?, 102, 1, NULL), (?, ?, 102, 2, ?)",
+            [LEAGUE, SEASON, LEAGUE, SEASON, "ws2-102-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_lineups VALUES "
+            "(?, ?, 102, 20, NULL), (?, ?, 102, 21, ?)",
+            [LEAGUE, SEASON, LEAGUE, SEASON, "ws2-102-success-2"],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_missing_players VALUES (?, ?, 102, 920, NULL)",
+            [LEAGUE, SEASON],
+        )
+
+        # Game 103: zero-row V2 preview (wsp2-103, missing_players_count=0) supersedes legacy injury,
+        # while match has NOT been replaced by V2 yet -> legacy events/lineups stay LIVE!
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_events VALUES (?, ?, 103, 1, NULL)",
+            [LEAGUE, SEASON],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_lineups VALUES (?, ?, 103, 30, NULL)",
+            [LEAGUE, SEASON],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_preview_ingest_manifest VALUES "
+            "(?, ?, 103, 'success', 'wsp2-103', 's3://raw/p103', 0, ?, ?, ?, 'wsp2-103')",
+            [LEAGUE, SEASON, NOW, NOW, NOW],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_missing_players VALUES (?, ?, 103, 930, NULL)",
+            [LEAGUE, SEASON],
+        )
+
+        # Game 104: broken preview manifest claims missing_players_count=2 with 0 physical V2 rows -> fail closed!
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_preview_ingest_manifest VALUES "
+            "(?, ?, 104, 'success', 'wsp2-104', 's3://raw/p104', 2, ?, ?, ?, 'wsp2-104')",
+            [LEAGUE, SEASON, NOW, NOW, NOW],
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_missing_players VALUES (?, ?, 104, 940, NULL)",
+            [LEAGUE, SEASON],
+        )
+
+        def snapshot_current():
+            return {
+                view: sorted(
+                    con.execute(f"SELECT * FROM iceberg.bronze.{view}").fetchall()
+                )
+                for view in (
+                    "whoscored_events_current",
+                    "whoscored_lineups_current",
+                    "whoscored_missing_players_current",
+                )
+            }
+
+        before_views = snapshot_current()
+        # Sanity: game 102's legacy missing_players row IS visible in *_current!
+        assert (LEAGUE, SEASON, 102, 920, None) in before_views[
+            "whoscored_missing_players_current"
+        ]
+
+        def run_sql(sql):
+            rendered = sqlglot.transpile(sql, read="trino", write="duckdb")[0]
+            return con.execute(rendered).fetchall()
+
+        trino = MagicMock()
+        trino.table_exists.return_value = True
+        trino.execute_query.side_effect = run_sql
+        trino._execute.side_effect = run_sql
+        repository = WhoScoredRepository(writer=MagicMock(), trino=trino)
+
+        assert repository.has_physical_legacy_rows(LEAGUE, SEASON) is True
+        assert repository.has_physical_legacy_rows("OTHER", SEASON) is False
+
+        dry = repository.cleanup_legacy_scope_matches(LEAGUE, SEASON, dry_run=True)
+        assert dry["whoscored_events"]["replaceable"] == 2
+        assert dry["whoscored_lineups"]["replaceable"] == 2
+        assert dry["whoscored_missing_players"]["replaceable"] == 2
+
+        summary = repository.cleanup_legacy_scope_matches(LEAGUE, SEASON)
+        assert summary == {
+            "whoscored_events": {
+                "legacy_before": 3,
+                "replaceable": 2,
+                "deleted": 2,
+                "legacy_after": 1,
+                "v2_rows": 2,
+            },
+            "whoscored_lineups": {
+                "legacy_before": 3,
+                "replaceable": 2,
+                "deleted": 2,
+                "legacy_after": 1,
+                "v2_rows": 2,
+            },
+            "whoscored_missing_players": {
+                "legacy_before": 4,
+                "replaceable": 2,
+                "deleted": 2,
+                "legacy_after": 2,
+                "v2_rows": 1,
+            },
+        }
+        # Every *_current view is 100% bit-identical before and after DELETE!
+        assert snapshot_current() == before_views
+    finally:
+        con.close()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from typing import Sequence
 
@@ -39,8 +40,9 @@ def _parse_scope(spec: str) -> tuple[str, str]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Audit or delete WhoScored legacy match rows (_game_batch_id IS NULL) "
-            "already superseded by verified V2 ws2-* publications (#1482)."
+            "Audit or delete WhoScored legacy match/preview rows "
+            "(_game_batch_id IS NULL / _preview_batch_id IS NULL) already "
+            "superseded by verified V2 ws2-*/wsp2-* publications (#1482)."
         )
     )
     parser.add_argument(
@@ -88,8 +90,21 @@ def run(
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.optimize and args.dry_run:
         parser.error("--optimize requires --execute")
+    if args.optimize and not re.fullmatch(
+        r"[1-9][0-9]*[dhms]", str(args.retention_threshold)
+    ):
+        parser.error(
+            f"invalid Iceberg --retention-threshold {args.retention_threshold!r}"
+        )
     raw_scopes = tuple(args.scopes) if args.scopes else DEFAULT_ONE_OFF_SCOPES
-    parsed_scopes = [_parse_scope(spec) for spec in raw_scopes]
+    parsed_scopes: list[tuple[str, str]] = []
+    seen_scopes: set[tuple[str, str]] = set()
+    for spec in raw_scopes:
+        scope_pair = _parse_scope(spec)
+        if scope_pair in seen_scopes:
+            parser.error(f"Duplicate --scope value: {spec!r}")
+        seen_scopes.add(scope_pair)
+        parsed_scopes.append(scope_pair)
 
     results: dict[str, dict[str, dict[str, int]]] = {}
     totals = {"legacy_before": 0, "replaceable": 0, "deleted": 0, "legacy_after": 0}

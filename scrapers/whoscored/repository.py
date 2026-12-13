@@ -35,7 +35,13 @@ import pyarrow as pa
 
 from scrapers.base.iceberg_writer import IcebergWriter
 from scrapers.base.trino_manager import TrinoTableManager
-from scrapers.whoscored.trino import WhoScoredTrinoManager, WhoScoredWriter, shared_budget
+from scrapers.whoscored.trino import (
+    WhoScoredTrinoManager,
+    WhoScoredWriter,
+    _write_definitely_rejected,
+    shared_budget,
+)
+from scrapers.whoscored.trino_budget import TrinoBudget
 from scrapers.whoscored.catalog import WhoScoredCatalog
 from scrapers.whoscored.domain import WhoScoredScope
 from scrapers.whoscored.parsers import (
@@ -118,6 +124,13 @@ _APPROVED_SCOPE_SOURCE_REVISION = MappingProxyType(
 
 MATCH_MANIFEST_TABLE = "whoscored_match_ingest_manifest"
 PREVIEW_MANIFEST_TABLE = "whoscored_preview_ingest_manifest"
+_LEGACY_SCOPE_TABLE_BATCH_COLUMNS: Mapping[str, str] = MappingProxyType(
+    {
+        "whoscored_events": "_game_batch_id",
+        "whoscored_lineups": "_game_batch_id",
+        "whoscored_missing_players": "_preview_batch_id",
+    }
+)
 PROFILE_VERSIONS_TABLE = "whoscored_player_profile_versions"
 EVENT_TYPE_DICTIONARY_TABLE = "whoscored_event_type_dictionary"
 PROFILE_MANIFEST_TABLE = "whoscored_profile_ingest_manifest"
@@ -1218,11 +1231,13 @@ def _lock_commit_sequence(method):
         keys = []
         for commit in ordered:
             if hasattr(commit, "game_id"):
-                identity = (
-                    f"{getattr(commit, 'league', '')}:"
-                    f"{getattr(commit, 'season', '')}:"
-                    f"{int(commit.game_id)}"
-                )
+                league = getattr(commit, "league", "")
+                season = getattr(commit, "season", "")
+                identity = f"{league}:{season}:{int(commit.game_id)}"
+                if method.__name__ == "commit_matches":
+                    keys.append(f"scope:{league}:{season}:matches")
+                elif method.__name__ == "commit_previews":
+                    keys.append(f"scope:{league}:{season}:previews")
             else:
                 identity = f"player:{int(commit.player_id)}"
             keys.append(f"{method.__name__}:{identity}")
@@ -4534,7 +4549,9 @@ class WhoScoredRepository:
             for row in rows
         ]
 
-    def history_coverage(self) -> dict[tuple[str, str], dict[str, Any]]:
+    def history_coverage(
+        self, *, refresh: bool = False
+    ) -> dict[tuple[str, str], dict[str, Any]]:
         """Journal coverage, independent of due-attempt selection and leases.
 
         Unknown stages and delayed/exhausted retries remain debt. Only source
@@ -4609,8 +4626,13 @@ class WhoScoredRepository:
                    ARRAY_AGG(stage_id), COUNT_IF(deferred_games > 0), MAX(checked)
             FROM stages GROUP BY league, season
         """
-        rows = self.budget.snapshot(
-            f"history-coverage-v2:{prefix}", lambda: self.trino.execute_query(sql),
+        rows = (
+            self.trino.execute_query(sql)
+            if refresh
+            else self.budget.snapshot(
+                f"history-coverage-v2:{prefix}",
+                lambda: self.trino.execute_query(sql),
+            )
         )
         return {(str(r[0]), str(r[1])): dict(schedule_ready=True, closeable=int(r[2]),
                  closed=int(r[3]), unknown_stages=int(r[4]), closed_day=int(r[5]),
@@ -4907,6 +4929,26 @@ class WhoScoredRepository:
                 league=league, season=season, batch_id=batch_id, expected=expected
             )
 
+    def has_physical_legacy_rows(self, league: str, season: str) -> bool:
+        """Return True when the scope partition still has pre-V2 rows (0 manifest polls)."""
+        tables = tuple(
+            (table, batch_col)
+            for table, batch_col in _LEGACY_SCOPE_TABLE_BATCH_COLUMNS.items()
+            if self.trino.table_exists(self.schema, table)
+        )
+        if not tables:
+            return False
+        league_sql = _sql_string(league)
+        season_sql = _sql_string(season)
+        checks = [
+            f"EXISTS (SELECT 1 FROM {self.catalog}.{self.schema}.{table} "
+            f"WHERE league = {league_sql} AND season = {season_sql} "
+            f"AND {batch_col} IS NULL)"
+            for table, batch_col in tables
+        ]
+        rows = self.trino.execute_query("SELECT " + " OR ".join(checks))
+        return bool(rows and rows[0] and rows[0][0])
+
     def cleanup_legacy_scope_matches(
         self,
         league: str,
@@ -4916,34 +4958,38 @@ class WhoScoredRepository:
         optimize: bool = False,
         retention_threshold: str = "7d",
     ) -> dict[str, dict[str, int]]:
-        """Delete physical legacy match rows superseded by verified V2 batches (#1482).
+        """Delete physical legacy match/preview rows superseded by verified V2 batches (#1482).
 
-        Only ``whoscored_events``, ``whoscored_lineups`` and
-        ``whoscored_missing_players`` contain pre-V2 rows (``_game_batch_id IS NULL``).
-        A legacy row is deleted only when the same ``(league, season, game_id)``
-        is published in ``whoscored_match_ingest_latest_success`` (``ws2-%`` with
-        non-null ``raw_uri``) and physically backed by ``whoscored_matches`` (plus
-        the target table itself for ``events``/``lineups``, or ``events`` for
-        ``missing_players``).  ``*_current`` views are untouched.
+        Only ``whoscored_events`` / ``whoscored_lineups`` (``_game_batch_id IS NULL``)
+        and ``whoscored_missing_players`` (``_preview_batch_id IS NULL``) contain
+        pre-V2 rows.  Match tables are deleted only when the same
+        ``(league, season, game_id)`` is published in
+        ``whoscored_match_ingest_latest_success`` (``ws2-%``, non-null ``raw_uri``)
+        and physically backed by ``whoscored_matches`` plus the target table.
+        ``whoscored_missing_players`` rows are deleted only when superseded in
+        ``whoscored_preview_ingest_latest_success`` (``wsp2-%``, non-null ``raw_uri``)
+        with verified physical V2 rows (or an explicit zero-row ``missing_players_count = 0``
+        V2 preview snapshot).  ``*_current`` views are untouched.
         """
         if optimize and not re.fullmatch(r"[1-9][0-9]*[dhms]", retention_threshold):
             raise ValueError(
                 f"invalid Iceberg retention_threshold {retention_threshold!r}"
             )
-        legacy_tables = tuple(
-            table
-            for table in (
-                "whoscored_events",
-                "whoscored_lineups",
-                "whoscored_missing_players",
-            )
-            if self.trino.table_exists(self.schema, table)
-        )
-        if (
-            not legacy_tables
-            or not self.trino.table_exists(self.schema, "whoscored_matches")
-            or not self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE)
+        match_ready = self.trino.table_exists(
+            self.schema, "whoscored_matches"
+        ) and self.trino.table_exists(self.schema, MATCH_MANIFEST_TABLE)
+        preview_ready = self.trino.table_exists(self.schema, PREVIEW_MANIFEST_TABLE)
+        eligible_tables: list[str] = []
+        if match_ready:
+            for table in ("whoscored_events", "whoscored_lineups"):
+                if self.trino.table_exists(self.schema, table):
+                    eligible_tables.append(table)
+        if preview_ready and self.trino.table_exists(
+            self.schema, "whoscored_missing_players"
         ):
+            eligible_tables.append("whoscored_missing_players")
+        legacy_tables = tuple(eligible_tables)
+        if not legacy_tables:
             return {}
 
         league_sql = _sql_string(league)
@@ -4953,13 +4999,14 @@ class WhoScoredRepository:
             (
                 f"scope:{league}:{season}:legacy",
                 f"scope:{league}:{season}:matches",
+                f"scope:{league}:{season}:previews",
             )
         ):
             physical_selects = [
                 f"SELECT {_sql_string(table)} AS table_name, COUNT(*) AS legacy_rows "
                 f"FROM {self.catalog}.{self.schema}.{table} "
                 f"WHERE league = {league_sql} AND season = {season_sql} "
-                "AND _game_batch_id IS NULL"
+                f"AND {_LEGACY_SCOPE_TABLE_BATCH_COLUMNS[table]} IS NULL"
                 for table in legacy_tables
             ]
             physical_rows = self.trino.execute_query(
@@ -4976,11 +5023,25 @@ class WhoScoredRepository:
             candidates = [t for t in legacy_tables if t in physical_legacy]
 
             def _verified_v2_games_sql(target_table: str) -> str:
-                evidence_table = (
-                    "whoscored_events"
-                    if target_table == "whoscored_missing_players"
-                    else target_table
-                )
+                if target_table == "whoscored_missing_players":
+                    return (
+                        "SELECT m.game_id "
+                        f"FROM {self.catalog}.{self.schema}.whoscored_preview_ingest_latest_success m "
+                        f"WHERE m.league = {league_sql} AND m.season = {season_sql} "
+                        "AND m.state = 'success' AND m.batch_id LIKE 'wsp2-%' "
+                        "AND m.raw_uri IS NOT NULL "
+                        "AND (m.missing_players_count = 0 "
+                        "OR (COALESCE(m.missing_players_count, 0) > 0 AND ("
+                        f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_missing_players ev "
+                        "WHERE ev.league = m.league AND ev.season = m.season "
+                        "AND CAST(ev.game_id AS BIGINT) = m.game_id "
+                        "AND ev._preview_batch_id = m.batch_id) >= m.missing_players_count) "
+                        "OR (m.missing_players_count IS NULL AND EXISTS ("
+                        f"SELECT 1 FROM {self.catalog}.{self.schema}.whoscored_missing_players ev "
+                        "WHERE ev.league = m.league AND ev.season = m.season "
+                        "AND CAST(ev.game_id AS BIGINT) = m.game_id "
+                        "AND ev._preview_batch_id = m.batch_id)))"
+                    )
                 return (
                     "SELECT m.game_id "
                     f"FROM {self.catalog}.{self.schema}.whoscored_match_ingest_latest_success m "
@@ -4990,23 +5051,25 @@ class WhoScoredRepository:
                     f"WHERE m.league = {league_sql} AND m.season = {season_sql} "
                     "AND m.state = 'success' AND m.batch_id LIKE 'ws2-%' "
                     "AND m.raw_uri IS NOT NULL "
-                    f"AND EXISTS (SELECT 1 FROM {self.catalog}.{self.schema}.{evidence_table} ev "
+                    f"AND EXISTS (SELECT 1 FROM {self.catalog}.{self.schema}.{target_table} ev "
                     "WHERE ev.league = m.league AND ev.season = m.season "
                     "AND CAST(ev.game_id AS BIGINT) = m.game_id "
                     "AND ev._game_batch_id = m.batch_id)"
                 )
 
             def _audit_counts(tables: Sequence[str]) -> dict[str, tuple[int, int, int]]:
-                parts = [
-                    f"SELECT {_sql_string(tbl)} AS table_name, "
-                    "COUNT_IF(_game_batch_id IS NULL) AS legacy_total, "
-                    "COUNT_IF(_game_batch_id IS NULL "
-                    f"AND CAST(game_id AS BIGINT) IN ({_verified_v2_games_sql(tbl)})) AS replaceable, "
-                    "COUNT_IF(_game_batch_id IS NOT NULL) AS v2_rows "
-                    f"FROM {self.catalog}.{self.schema}.{tbl} "
-                    f"WHERE league = {league_sql} AND season = {season_sql}"
-                    for tbl in tables
-                ]
+                parts = []
+                for tbl in tables:
+                    batch_col = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[tbl]
+                    parts.append(
+                        f"SELECT {_sql_string(tbl)} AS table_name, "
+                        f"COUNT_IF({batch_col} IS NULL) AS legacy_total, "
+                        f"COUNT_IF({batch_col} IS NULL "
+                        f"AND CAST(game_id AS BIGINT) IN ({_verified_v2_games_sql(tbl)})) AS replaceable, "
+                        f"COUNT_IF({batch_col} IS NOT NULL) AS v2_rows "
+                        f"FROM {self.catalog}.{self.schema}.{tbl} "
+                        f"WHERE league = {league_sql} AND season = {season_sql}"
+                    )
                 rows = self.trino.execute_query(" UNION ALL ".join(parts))
                 return {
                     str(r[0]): (int(r[1]), int(r[2]), int(r[3]))
@@ -5031,10 +5094,11 @@ class WhoScoredRepository:
                 }
 
             for tbl in to_delete:
+                batch_col = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[tbl]
                 self.trino._execute(
                     f"DELETE FROM {self.catalog}.{self.schema}.{tbl} "
                     f"WHERE league = {league_sql} AND season = {season_sql} "
-                    "AND _game_batch_id IS NULL "
+                    f"AND {batch_col} IS NULL "
                     f"AND CAST(game_id AS BIGINT) IN ({_verified_v2_games_sql(tbl)})"
                 )
 
@@ -5062,14 +5126,22 @@ class WhoScoredRepository:
                 }
 
             if optimize:
+                trino_budget = getattr(self.trino, "budget", None)
+                use_budget = isinstance(trino_budget, TrinoBudget)
                 for tbl in to_delete:
-                    self.trino._execute(
-                        f"ALTER TABLE {self.catalog}.{self.schema}.{tbl} EXECUTE optimize"
-                    )
-                    self.trino._execute(
+                    commit_key = [f"commit:{self.catalog}.{self.schema}.{tbl}".lower()]
+                    for maintenance_sql in (
+                        f"ALTER TABLE {self.catalog}.{self.schema}.{tbl} EXECUTE optimize",
                         f"ALTER TABLE {self.catalog}.{self.schema}.{tbl} "
-                        f"EXECUTE expire_snapshots(retention_threshold => '{retention_threshold}')"
-                    )
+                        f"EXECUTE expire_snapshots(retention_threshold => '{retention_threshold}')",
+                    ):
+                        if use_budget:
+                            with trino_budget.statement(
+                                commit_key, rejected=_write_definitely_rejected
+                            ):
+                                self.trino._execute(maintenance_sql)
+                        else:
+                            self.trino._execute(maintenance_sql)
             return summary
 
     def _cleanup_superseded_player_stage_batches(

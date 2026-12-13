@@ -13,8 +13,14 @@ from .repository import STAGE_XG_FEED_POLICY
 logger = logging.getLogger(__name__)
 
 
-def inventory(catalog, repository, *, today):
-    coverage = repository.history_coverage()
+def inventory(catalog, repository, *, today, refresh: bool = False):
+    if refresh:
+        try:
+            coverage = repository.history_coverage(refresh=True)
+        except TypeError:
+            coverage = repository.history_coverage()
+    else:
+        coverage = repository.history_coverage()
     scopes = state.queue(catalog, today=today)
     for item in scopes:
         season = item["season"]
@@ -29,6 +35,27 @@ def inventory(catalog, repository, *, today):
             row["schedule_ready"] = False
         item["coverage"] = row
     return scopes
+
+
+def _clean_sync_result(result) -> bool:
+    attempted = getattr(result, "attempted", None)
+    return (
+        type(attempted) is int
+        and attempted > 0
+        and not getattr(result, "errors", None)
+        and not getattr(result, "retryable", None)
+        and not getattr(result, "terminal", None)
+    )
+
+
+def _scope_coverage_closed(cov) -> bool:
+    return bool(
+        cov.get("schedule_ready")
+        and not cov.get("unknown_stages")
+        and not cov.get("deferred_stages")
+        and cov.get("closeable", 0) > 0
+        and cov.get("closed", 0) >= cov["closeable"]
+    )
 
 
 def final_feeds(repository, season, *, moment) -> bool:
@@ -88,7 +115,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
         league, slug = season.scope.competition_id, season.scope.season_id
         started = time.monotonic()
         failed, did_work, attempted = True, False, 0
-        refresh_deferred = schedule_due = match_completed = False
+        refresh_deferred = schedule_due = match_completed = preview_batch_clean = False
         try:
             if current_running() or not enabled():
                 failed = False
@@ -145,23 +172,19 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                             did_work = True
                             metadata = getattr(result, "metadata", None) or {}
                             backlog = metadata.get("match_candidates")
-                            remaining = (
-                                backlog.get("remaining", 0)
-                                if isinstance(backlog, dict)
-                                else 0
-                            )
                             match_completed = (
                                 not probe
-                                and not getattr(result, "errors", None)
-                                and not getattr(result, "retryable", None)
-                                and not getattr(result, "terminal", None)
-                                and remaining == 0
+                                and _clean_sync_result(result)
+                                and isinstance(backlog, dict)
+                                and backlog.get("remaining") == 0
                             )
                         elif previews:
-                            consume(service.sync_previews(
+                            preview_result = service.sync_previews(
                                 match_ids=[p["game_id"] for p in previews], historical=True,
-                            ))
+                            )
+                            consume(preview_result)
                             did_work = True
+                            preview_batch_clean = _clean_sync_result(preview_result)
                         if players:
                             consume(service.sync_profiles(
                                 player_ids=players, limit=state.CHUNK_SIZE,
@@ -193,20 +216,38 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                 continue
             refreshed = inventory(catalog, repository, today=moment.date())
             legacy_deleted = {}
-            if match_completed:
-                refreshed_cov = next(
-                    (s["coverage"] for s in refreshed if s["key"] == item["key"]),
-                    {},
+            cleaner = getattr(repository, "cleanup_legacy_scope_matches", None)
+            if callable(cleaner) and (match_completed or preview_batch_clean):
+                has_legacy_fn = getattr(repository, "has_physical_legacy_rows", None)
+                has_legacy = (
+                    has_legacy_fn(league, slug) is not False
+                    if callable(has_legacy_fn)
+                    else True
                 )
-                if (
-                    refreshed_cov.get("schedule_ready")
-                    and not refreshed_cov.get("unknown_stages")
-                    and not refreshed_cov.get("deferred_stages")
-                    and refreshed_cov.get("closeable", 0) > 0
-                    and refreshed_cov.get("closed", 0) >= refreshed_cov["closeable"]
-                ):
-                    cleaner = getattr(repository, "cleanup_legacy_scope_matches", None)
-                    if callable(cleaner):
+                if has_legacy:
+                    should_clean = False
+                    if match_completed:
+                        refreshed_cov = next(
+                            (s["coverage"] for s in refreshed if s["key"] == item["key"]),
+                            {},
+                        )
+                        if not _scope_coverage_closed(refreshed_cov):
+                            refreshed = inventory(
+                                catalog, repository, today=moment.date(), refresh=True,
+                            )
+                            refreshed_cov = next(
+                                (s["coverage"] for s in refreshed if s["key"] == item["key"]),
+                                {},
+                            )
+                        should_clean = _scope_coverage_closed(refreshed_cov)
+                    elif preview_batch_clean:
+                        should_clean = (
+                            len(previews) < state.CHUNK_SIZE
+                            or not repository.list_preview_candidates(
+                                league, slug, limit=1, historical=True,
+                            )
+                        )
+                    if should_clean:
                         cleaned = cleaner(league=league, season=slug)
                         if isinstance(cleaned, dict):
                             legacy_deleted = cleaned
