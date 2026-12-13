@@ -1594,8 +1594,9 @@ with DAG(
     dag_id=DAG_ID,
     default_args=DEFAULT_ARGS,
     description="Current season of every adult-men SofaScore tournament, 3x/day",
-    # After the European evening, in the morning, after the daily ingest.
-    schedule="30 0,8,15 * * *",
+    # Staggered past 01:20-02:55 UTC Trino night peak (WhoScored/FBref/meters)
+    # and ahead of 20:10 UTC platform backup & 21:00 UTC Sunday DR drill.
+    schedule="15 3,10,17 * * *",
     start_date=datetime(2024, 1, 1, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,

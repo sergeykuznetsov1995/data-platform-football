@@ -358,18 +358,18 @@ def test_collect_detects_paused_refresh_without_scope_tis(tmp_path):
     def query(sql):
         if "json_build_object" in sql:
             return json.dumps({"closed": True, "demand_since": None, "last_run_end": None,
-                               "last_run_start": "2026-10-07T08:30:00+00:00"})
+                               "last_run_start": "2026-10-07T10:15:00+00:00"})
         raise RuntimeError("unused metric missing")
     sample = metrics.collect(tmp_path, tmp_path / "absent", NOW, query=query)
     assert sample["lanes"]["refresh"]["expected_work"] is True
-    assert sample["lanes"]["refresh"]["demand_since"] == "2026-10-08T00:30:00+00:00"
+    assert sample["lanes"]["refresh"]["demand_since"] == "2026-10-08T03:15:00+00:00"
 
 
 def test_collect_does_not_call_quiet_interval_a_missed_refresh(tmp_path):
     def query(sql):
         if "json_build_object" in sql:
             return json.dumps({"closed": False, "demand_since": None, "last_run_end": NOW.isoformat(),
-                               "last_run_start": "2026-10-08T00:30:00+00:00"})
+                               "last_run_start": "2026-10-08T03:15:00+00:00"})
         raise RuntimeError("unused metric missing")
     sample = metrics.collect(tmp_path, tmp_path / "absent", NOW, query=query)
     assert sample["lanes"]["refresh"]["expected_work"] is False

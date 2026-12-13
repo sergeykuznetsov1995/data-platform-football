@@ -186,8 +186,8 @@ def collect(runtime: Path, coverage_daily: Path, now: datetime, query=psql) -> d
                 sample["demand_since"] = sample["demand_since"] or sample["last_run_end"] or now.isoformat()
         else:
             # A paused scheduler creates no scope TIs. Detect a missed launch
-            # against the actual refresh DAG's three scheduled UTC times.
-            candidates = [now.replace(hour=h, minute=30, second=0, microsecond=0) for h in (0, 8, 15)]
+            # against the actual refresh DAG's three scheduled UTC times (15 3,10,17 * * *).
+            candidates = [now.replace(hour=h, minute=15, second=0, microsecond=0) for h in (3, 10, 17)]
             candidates += [at - timedelta(days=1) for at in candidates]
             due = max(at for at in candidates if at <= now - timedelta(minutes=15))
             last_start = datetime.fromisoformat(sample["last_run_start"]) if sample["last_run_start"] else None
