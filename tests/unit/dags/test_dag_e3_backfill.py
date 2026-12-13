@@ -79,18 +79,21 @@ def test_backfill_dag_is_paused_upon_creation():
 
 def test_fct_shot_backfill_refuses_when_required_silver_missing(monkeypatch):
     import pytest
+    import utils.gold_tasks  # pre-import before patching utils.silver_tasks to avoid binding fake symbol
+    import utils.silver_tasks
     from airflow.exceptions import AirflowException
 
+    assert utils.gold_tasks.check_bronze_table_exists is utils.silver_tasks.check_bronze_table_exists
     module = _load_module()
     called = []
 
     monkeypatch.setattr(
-        "utils.silver_tasks.check_bronze_table_exists",
-        lambda table_name, schema="bronze", **kw: table_name != "sofascore_shots",
-    )
-    monkeypatch.setattr(
         "utils.gold_tasks.run_gold_partition_insert_wrapped",
         lambda **kw: called.append(kw),
+    )
+    monkeypatch.setattr(
+        "utils.silver_tasks.check_bronze_table_exists",
+        lambda table_name, schema="bronze", **kw: table_name != "sofascore_shots",
     )
 
     with pytest.raises(AirflowException, match="sofascore_shots"):
@@ -105,8 +108,11 @@ def test_fct_shot_backfill_refuses_when_required_silver_missing(monkeypatch):
 
 def test_gold_backfill_checks_xref_and_spine_silver_inputs(monkeypatch):
     import pytest
+    import utils.gold_tasks  # pre-import before patching utils.silver_tasks to avoid binding fake symbol
+    import utils.silver_tasks
     from airflow.exceptions import AirflowException
 
+    assert utils.gold_tasks.check_bronze_table_exists is utils.silver_tasks.check_bronze_table_exists
     module = _load_module()
     assert {
         "whoscored_events_spadl",
@@ -132,12 +138,12 @@ def test_gold_backfill_checks_xref_and_spine_silver_inputs(monkeypatch):
 
     called = []
     monkeypatch.setattr(
-        "utils.silver_tasks.check_bronze_table_exists",
-        lambda table_name, schema="bronze", **kw: table_name != "xref_team",
-    )
-    monkeypatch.setattr(
         "utils.gold_tasks.run_gold_partition_insert_wrapped",
         lambda **kw: called.append(kw),
+    )
+    monkeypatch.setattr(
+        "utils.silver_tasks.check_bronze_table_exists",
+        lambda table_name, schema="bronze", **kw: table_name != "xref_team",
     )
 
     with pytest.raises(AirflowException, match="xref_team"):
