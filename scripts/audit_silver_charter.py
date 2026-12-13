@@ -145,9 +145,12 @@ _JINJA_EXPR = re.compile(r'\{\{\s*([^{}]+?)\s*\}\}')
 
 _AGG = re.compile(r'\b(SUM|AVG|MIN|MAX|COUNT)\s*\(', re.IGNORECASE)
 _GROUP_BY = re.compile(r'\bGROUP\s+BY\b', re.IGNORECASE)
-_MATCH_GRAIN_NAME = re.compile(r'(?:_match|_events)(?:_|$)', re.IGNORECASE)
+_MATCH_GRAIN_NAME = re.compile(
+    r'(?:_match(?:es|sheet)?|_events?|_shots?|_lineups?|_spadl)(?:_|$)',
+    re.IGNORECASE,
+)
 _MATCH_GRAIN_SRC = re.compile(
-    r'iceberg\.(?:bronze|silver)\.[a-z0-9_]*(?:_match|_events)[a-z0-9_]*',
+    r'iceberg\.(?:bronze|silver)\.[a-z0-9_]*(?:_match(?:es|sheet)?|_events?|_shots?|_lineups?|_spadl)(?:_[a-z0-9_]+|\b)',
     re.IGNORECASE,
 )
 _DDL = re.compile(r'\b(CREATE\s+TABLE|CREATE\s+OR\s+REPLACE|INSERT\s+INTO)\b', re.IGNORECASE)
@@ -333,12 +336,23 @@ def parse_trino_sql(raw: str):
         return None
 
 
+def _alias_declared_columns(node) -> list[str]:
+    talias = node.args.get('alias') if hasattr(node, 'args') else None
+    col_ids = getattr(talias, 'columns', None) if talias is not None else None
+    return [c.name for c in col_ids] if col_ids else []
+
+
 def _resolve_select_columns_ast(node, ctes: dict[str, object], depth: int = 0) -> list[str]:
     _, exp = _try_sqlglot()
     if exp is None or node is None or depth > 12:
         return []
+    if isinstance(node, list):
+        return list(node)
+    if isinstance(node, exp.Values):
+        return _alias_declared_columns(node)
     if isinstance(node, exp.Subquery):
-        return _resolve_select_columns_ast(node.this, ctes, depth + 1)
+        alias_cols = _alias_declared_columns(node)
+        return alias_cols or _resolve_select_columns_ast(node.this, ctes, depth + 1)
     if isinstance(node, exp.Union):
         return _resolve_select_columns_ast(node.left, ctes, depth + 1)
     if not isinstance(node, exp.Select):
@@ -348,9 +362,10 @@ def _resolve_select_columns_ast(node, ctes: dict[str, object], depth: int = 0) -
     with_clause = node.args.get('with_')
     if with_clause:
         for cte in with_clause.expressions:
-            local_ctes[cte.alias_or_name.lower()] = cte.this
+            cte_cols = _alias_declared_columns(cte)
+            local_ctes[cte.alias_or_name.lower()] = cte_cols or cte.this
 
-    # Map source alias/name -> underlying subquery or CTE expression for `SELECT *` / `alias.*`
+    # Map source alias/name -> underlying subquery, VALUES alias columns, or CTE expression for `SELECT *` / `alias.*`
     sources: dict[str, object] = {}
     from_clause = node.args.get('from_')
     rels = []
@@ -360,11 +375,19 @@ def _resolve_select_columns_ast(node, ctes: dict[str, object], depth: int = 0) -
         if j.this is not None:
             rels.append(j.this)
     for rel in rels:
-        if isinstance(rel, exp.Subquery):
+        if isinstance(rel, exp.Values):
             alias = (rel.alias or '').lower()
-            sources[alias] = rel.this
+            vcols = _alias_declared_columns(rel)
+            if vcols:
+                sources[alias] = vcols
+                if len(rels) == 1:
+                    sources['*'] = vcols
+        elif isinstance(rel, exp.Subquery):
+            alias = (rel.alias or '').lower()
+            target = _alias_declared_columns(rel) or rel.this
+            sources[alias] = target
             if len(rels) == 1:
-                sources['*'] = rel.this
+                sources['*'] = target
         elif isinstance(rel, exp.Table):
             tname = rel.name.lower()
             alias = (rel.alias or rel.name).lower()
@@ -493,12 +516,13 @@ def _extract_select_columns_regex(raw: str) -> list[str]:
 def extract_select_columns(raw: str) -> list[str]:
     """Return ordered output column names of a SQL / `.sql.j2` SELECT query."""
     tree = parse_trino_sql(raw)
+    top_ctes: dict[str, object] = {}
     if tree is not None:
-        top_ctes: dict[str, object] = {}
         with_clause = tree.args.get('with_')
         if with_clause:
             for cte in with_clause.expressions:
-                top_ctes[cte.alias_or_name.lower()] = cte.this
+                cte_cols = _alias_declared_columns(cte)
+                top_ctes[cte.alias_or_name.lower()] = cte_cols or cte.this
         cols = _resolve_select_columns_ast(tree, top_ctes)
         if cols:
             return cols
@@ -580,6 +604,68 @@ def _check_rollup_ast(tree) -> bool:
     return False
 
 
+def _unwrap_cast_or_paren(node, exp):
+    while isinstance(node, (exp.Paren, exp.Cast, exp.TryCast)):
+        node = node.this
+    return node
+
+
+def _pinned_single_literal_columns(where_expr, exp) -> set[str]:
+    """Columns pinned to a single constant value (`col = 'X'`) in a top-level conjunctive WHERE."""
+    if where_expr is None:
+        return set()
+    root = where_expr.this if isinstance(where_expr, exp.Where) else where_expr
+    pinned: set[str] = set()
+
+    def _collect_conjuncts(n):
+        while isinstance(n, exp.Paren):
+            n = n.this
+        if isinstance(n, exp.And):
+            _collect_conjuncts(n.left)
+            _collect_conjuncts(n.right)
+            return
+        if isinstance(n, exp.EQ):
+            lhs = _unwrap_cast_or_paren(n.left, exp)
+            rhs = _unwrap_cast_or_paren(n.right, exp)
+            if isinstance(lhs, exp.Column) and isinstance(rhs, (exp.Literal, exp.Boolean)):
+                pinned.add(lhs.name.lower())
+            elif isinstance(rhs, exp.Column) and isinstance(lhs, (exp.Literal, exp.Boolean)):
+                pinned.add(rhs.name.lower())
+
+    _collect_conjuncts(root)
+    return pinned
+
+
+def _columns_shallow(pred, exp) -> list:
+    """Return `exp.Column` nodes in ``pred`` WITHOUT descending into nested subqueries."""
+    cols = []
+    stop_types = tuple(
+        cls for cls in (
+            getattr(exp, 'Select', None),
+            getattr(exp, 'Subquery', None),
+            getattr(exp, 'Union', None),
+        )
+        if cls is not None
+    )
+
+    def _walk(n):
+        if n is None or isinstance(n, stop_types):
+            return
+        if isinstance(n, exp.Column):
+            cols.append(n)
+            return
+        for val in n.args.values():
+            if isinstance(val, list):
+                for item in val:
+                    if hasattr(item, 'args'):
+                        _walk(item)
+            elif hasattr(val, 'args'):
+                _walk(val)
+
+    _walk(pred)
+    return cols
+
+
 def _collect_cte_xref_lineage(tree, *, allow_gold_dedup_collapse: bool) -> dict[str, dict]:
     """Track CTEs that wrap `iceberg.silver.xref_*` so joins onto CTEs are audited too.
 
@@ -626,14 +712,13 @@ def _collect_cte_xref_lineage(tree, *, allow_gold_dedup_collapse: bool) -> dict[
         out_season_cols: set[str] = set()
 
         if isinstance(cte_body, exp.Select):
-            # Check if CTE itself pins league/season in WHERE (e.g. `WHERE league = 'ENG'`).
-            where_expr = cte_body.args.get('where')
-            if where_expr is not None:
-                where_cols = {c.name.lower() for c in where_expr.find_all(exp.Column)}
-                if where_cols & in_league_cols:
-                    league_fixed = True
-                if where_cols & in_season_cols:
-                    season_fixed = True
+            # Only mark league/season as pinned inside the CTE when a top-level conjunctive
+            # WHERE clause restricts it via single-literal equality (`WHERE league = 'ENG'`).
+            pinned_cols = _pinned_single_literal_columns(cte_body.args.get('where'), exp)
+            if pinned_cols & in_league_cols:
+                league_fixed = True
+            if pinned_cols & in_season_cols:
+                season_fixed = True
 
             for sel in cte_body.selects:
                 if isinstance(sel, exp.Star) or (isinstance(sel, exp.Column) and isinstance(sel.this, exp.Star)):
@@ -745,7 +830,7 @@ def _resolve_xref_relation(rel, xref_ctes: dict[str, dict]) -> dict | None:
             lcols, scols = set(), set()
             if isinstance(rel.this, exp.Select):
                 for sel in rel.this.selects:
-                    if isinstance(sel, exp.Star):
+                    if isinstance(sel, exp.Star) or (isinstance(sel, exp.Column) and isinstance(sel.this, exp.Star)):
                         lcols.add('league')
                         scols.add('season')
                     else:
@@ -816,9 +901,9 @@ def _check_xref_joins_ast(tree, *, layer: str = 'silver') -> list[dict]:
             constrained_cols = set(using_cols)
             pred_sql_lower = ' '.join(p.sql('trino').lower() for p in preds)
             for pred in preds:
-                for col in pred.find_all(exp.Column):
+                for col in _columns_shallow(pred, exp):
                     tbl = (col.table or '').lower()
-                    if not tbl or tbl == alias:
+                    if tbl == alias:
                         constrained_cols.add(col.name.lower())
 
             has_league = xr['league_fixed'] or bool(constrained_cols & xr['league_cols'])
@@ -848,74 +933,438 @@ def _check_xref_joins_ast(tree, *, layer: str = 'silver') -> list[dict]:
     return findings
 
 
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Given ``text[open_idx] == '('``, return ``(inner_body, end_idx_after_close)``."""
+    n = len(text)
+    if open_idx < 0 or open_idx >= n or text[open_idx] != '(':
+        return None
+    depth = 1
+    in_single = False
+    in_double = False
+    i = open_idx + 1
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1:i], i + 1
+        i += 1
+    return None
+
+
+def _strip_subqueries_regex(text: str) -> str:
+    """Replace parenthesized `(SELECT ...)` subqueries with `(__subq__)` so inner columns do not bleed out."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = text[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '(':
+            bal = _extract_balanced_parens(text, i)
+            if bal is not None:
+                inner, next_i = bal
+                if re.match(r'^\s*(?:SELECT|WITH)\b', inner, re.IGNORECASE):
+                    out.append('(__subq__)')
+                    i = next_i
+                    continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _scan_clause_until_boundary(
+    text: str, start_idx: int, stop_keywords: frozenset[str],
+) -> tuple[str, int]:
+    """Scan ``text`` from ``start_idx`` at paren depth 0 until an unmatched `)`, `;`, or top-level keyword."""
+    n = len(text)
+    depth = 0
+    in_single = False
+    in_double = False
+    i = start_idx
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            i += 1
+            continue
+        if ch == ')':
+            if depth == 0:
+                return text[start_idx:i], i
+            depth -= 1
+            i += 1
+            continue
+        if depth == 0 and ch == ';':
+            return text[start_idx:i], i
+        if depth == 0 and (ch.isalpha() or ch == '_'):
+            prev_ok = (i == start_idx or not (text[i - 1].isalnum() or text[i - 1] in ('_', '.')))
+            if prev_ok:
+                j = i + 1
+                while j < n and (text[j].isalnum() or text[j] == '_'):
+                    j += 1
+                word = text[i:j].lower()
+                if word in stop_keywords:
+                    return text[start_idx:i], i
+                i = j
+                continue
+        i += 1
+    return text[start_idx:], n
+
+
+def _split_top_level_csv(text: str) -> list[str]:
+    """Split comma-separated SQL expressions at paren depth 0."""
+    items: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    start = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth = max(0, depth - 1)
+            elif ch == ',' and depth == 0:
+                items.append(text[start:i])
+                start = i + 1
+        i += 1
+    tail = text[start:].strip()
+    if tail:
+        items.append(text[start:])
+    return items
+
+
+def _pinned_cols_regex(where_body: str, candidate_cols: set[str]) -> bool:
+    """True if top-level conjunctive ``where_body`` pins any col in ``candidate_cols`` via `= '...'`."""
+    clean = _strip_subqueries_regex(where_body)
+    # Reject if top-level OR is present.
+    depth = 0
+    in_single = False
+    n = len(clean)
+    i = 0
+    while i < n:
+        ch = clean[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and clean[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth = max(0, depth - 1)
+            elif depth == 0 and clean[i:i + 2].lower() == 'or':
+                b_ok = (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == '_'))
+                a_ok = (i + 2 >= n or not (clean[i + 2].isalnum() or clean[i + 2] == '_'))
+                if b_ok and a_ok:
+                    return False
+        i += 1
+    for col in candidate_cols:
+        pat = rf"(?:\b[a-zA-Z_][a-zA-Z0-9_]*\s*\.\s*)?\b{re.escape(col)}\b\s*=\s*(?:'[^']*'|[0-9]+|\bTRUE\b|\bFALSE\b)"
+        if re.search(pat, clean, re.IGNORECASE):
+            return True
+    return False
+
+
+_JOIN_STOP_KEYWORDS = frozenset({
+    'left', 'right', 'inner', 'full', 'cross', 'join', 'where',
+    'group', 'order', 'having', 'union', 'except', 'intersect', 'limit', 'window',
+})
+_WHERE_STOP_KEYWORDS = frozenset({
+    'group', 'order', 'having', 'union', 'except', 'intersect', 'limit', 'window',
+})
+
+
 def _check_xref_joins_regex(raw_sql: str, *, layer: str = 'silver') -> list[dict]:
-    """Regex fallback for R3 when sqlglot is unavailable (checks CTEs and all joins, no early break)."""
+    """Balanced-paren fallback for R3 when sqlglot is unavailable."""
     sql = sanitize_jinja_sql(raw_sql)
+    is_gold = (layer == 'gold')
     findings: list[dict] = []
 
-    # Map CTEs reading iceberg.silver.xref_* -> (base_xref, has_league_projected, has_season_projected)
-    cte_map: dict[str, tuple[str, bool, bool]] = {}
-    cte_re = re.compile(
-        r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\((SELECT\b.*?)\)\s*(?:,|\bSELECT\b)',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for cm in cte_re.finditer(sql):
-        cname = cm.group(1).lower()
-        cbody = cm.group(2)
-        xm = _XREF_REF.search(cbody)
-        if not xm:
+    # 1. Extract multi-line CTEs via balanced parentheses in declaration order.
+    # cte_name -> {'base': str, 'league_cols': set[str], 'season_cols': set[str],
+    #              'league_fixed': bool, 'season_fixed': bool}
+    cte_map: dict[str, dict] = {}
+    cte_hdr_re = re.compile(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\([^()]*\)\s*)?AS\s*\(', re.IGNORECASE)
+    pos = 0
+    while True:
+        hm = cte_hdr_re.search(sql, pos)
+        if not hm:
+            break
+        cname = hm.group(1).lower()
+        open_idx = hm.end() - 1
+        bal = _extract_balanced_parens(sql, open_idx)
+        if bal is None:
+            pos = hm.end()
             continue
-        # Skip CTEs that already perform a JOIN inside the CTE body (checked separately below).
-        if re.search(r'\bJOIN\b', cbody, re.IGNORECASE):
+        cbody, next_pos = bal
+        pos = next_pos
+        if cname in ('cast', 'try_cast') or not re.match(r'^\s*(?:SELECT|WITH)\b', cbody, re.IGNORECASE):
             continue
-        select_head = re.split(r'\bFROM\b', cbody, maxsplit=1, flags=re.IGNORECASE)[0].lower()
-        is_star = '*' in select_head
-        has_l = is_star or ('league' in select_head)
-        has_s = is_star or ('season' in select_head)
-        if layer == 'gold' and re.search(r'\bGROUP\s+BY\b', cbody, re.IGNORECASE):
-            gb_tail = re.split(r'\bGROUP\s+BY\b', cbody, maxsplit=1, flags=re.IGNORECASE)[1].lower()
-            if 'league' not in gb_tail and not has_l:
-                has_l = True
-            if 'season' not in gb_tail and not has_s:
-                has_s = True
-        cte_map[cname] = (xm.group(1).lower(), has_l, has_s)
 
-    join_re = re.compile(
+        # Identify referenced tables inside cbody.
+        all_tbls = [
+            m.group(1).lower()
+            for m in re.finditer(r'\b(?:FROM|JOIN)\s+(?:iceberg\.[a-z0-9_]+\.)?([a-zA-Z_][a-zA-Z0-9_]*)', cbody, re.IGNORECASE)
+        ]
+        if not all_tbls:
+            continue
+        base_xref: str | None = None
+        parent_info: dict | None = None
+        has_non_xref_fact = False
+        for tlow in all_tbls:
+            if tlow in XREF_TABLES:
+                base_xref = base_xref or tlow
+            elif tlow in cte_map:
+                base_xref = base_xref or cte_map[tlow]['base']
+                parent_info = cte_map[tlow]
+            else:
+                has_non_xref_fact = True
+        if base_xref is None or has_non_xref_fact:
+            continue
+
+        in_l = set(parent_info['league_cols']) if parent_info else {'league'}
+        in_s = set(parent_info['season_cols']) if parent_info else {'season'}
+        l_fixed = bool(parent_info['league_fixed']) if parent_info else False
+        s_fixed = bool(parent_info['season_fixed']) if parent_info else False
+
+        # Inspect outer SELECT ... FROM of cbody (depth 0).
+        sel_m = re.match(r'^\s*SELECT\s+(DISTINCT\s+)?', cbody, re.IGNORECASE)
+        out_l: set[str] = set()
+        out_s: set[str] = set()
+        is_distinct = bool(sel_m and sel_m.group(1))
+        if sel_m:
+            proj_str, after_proj = _scan_clause_until_boundary(cbody, sel_m.end(), frozenset({'from'}))
+            as_re = re.compile(r'\bAS\s+("([^"]+)"|[a-zA-Z_][a-zA-Z0-9_]*)\s*$', re.IGNORECASE)
+            for item in _split_top_level_csv(proj_str):
+                tok = item.strip()
+                if not tok:
+                    continue
+                if tok == '*' or tok.endswith('.*'):
+                    out_l |= in_l
+                    out_s |= in_s
+                    continue
+                m_as = as_re.search(tok)
+                out_name = (m_as.group(2) or m_as.group(1)).lower() if m_as else tok.rsplit('.', 1)[-1].strip('"').lower()
+                tok_low = tok.lower()
+                if any(re.search(rf'\b{re.escape(c)}\b', tok_low) for c in in_l) or 'league' in out_name:
+                    out_l.add(out_name)
+                if any(re.search(rf'\b{re.escape(c)}\b', tok_low) for c in in_s) or 'season' in out_name:
+                    out_s.add(out_name)
+
+            tail_cbody = cbody[after_proj:]
+            wm = re.search(r'\bWHERE\b', tail_cbody, re.IGNORECASE)
+            if wm:
+                wbody, _ = _scan_clause_until_boundary(tail_cbody, wm.end(), _WHERE_STOP_KEYWORDS)
+                if _pinned_cols_regex(wbody, in_l):
+                    l_fixed = True
+                if _pinned_cols_regex(wbody, in_s):
+                    s_fixed = True
+
+            if is_gold:
+                gbm = re.search(r'\bGROUP\s+BY\b', tail_cbody, re.IGNORECASE)
+                if gbm:
+                    gb_body, _ = _scan_clause_until_boundary(
+                        tail_cbody, gbm.end(), frozenset({'having', 'order', 'union', 'limit', 'window'}),
+                    )
+                    gb_low = gb_body.lower()
+                    if not any(re.search(rf'\b{re.escape(c)}\b', gb_low) for c in in_l) and not out_l:
+                        l_fixed = True
+                    if not any(re.search(rf'\b{re.escape(c)}\b', gb_low) for c in in_s) and not out_s:
+                        s_fixed = True
+                elif is_distinct:
+                    if not out_l:
+                        l_fixed = True
+                    if not out_s:
+                        s_fixed = True
+                else:
+                    rnm = re.search(r'ROW_NUMBER\s*\(\s*\)\s*OVER\s*\(', cbody, re.IGNORECASE)
+                    if rnm:
+                        over_bal = _extract_balanced_parens(cbody, rnm.end() - 1)
+                        if over_bal:
+                            over_low = over_bal[0].lower()
+                            part_part = re.split(r'\border\s+by\b', over_low, maxsplit=1)[0]
+                            if not any(re.search(rf'\b{re.escape(c)}\b', part_part) for c in in_l) and not out_l:
+                                l_fixed = True
+                            if not any(re.search(rf'\b{re.escape(c)}\b', part_part) for c in in_s) and not out_s:
+                                s_fixed = True
+        else:
+            out_l, out_s = set(in_l), set(in_s)
+
+        cte_map[cname] = {
+            'base': base_xref,
+            'league_cols': out_l,
+            'season_cols': out_s,
+            'league_fixed': l_fixed,
+            'season_fixed': s_fixed,
+        }
+
+    # 2. Scan every JOIN ... ON / USING clause with balanced-paren boundary detection.
+    join_hdr_re = re.compile(
         r'\bJOIN\s+(?:iceberg\.silver\.(xref_[a-z]+)|([a-zA-Z_][a-zA-Z0-9_]*))'
-        r'(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?\s+ON\s+(.*?)'
-        r'(?=\b(?:LEFT|RIGHT|INNER|FULL|CROSS)?\s*JOIN\b|\bWHERE\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bUNION\b|\bLIMIT\b|$)',
-        re.IGNORECASE | re.DOTALL,
+        r'(?:\s+(?:AS\s+)?(?!(?:ON|USING|LEFT|RIGHT|INNER|FULL|CROSS|JOIN|WHERE|GROUP|ORDER|UNION|LIMIT)\b)([a-zA-Z_][a-zA-Z0-9_]*))?'
+        r'\s*(?:(ON)\b|(USING)\s*\()',
+        re.IGNORECASE,
     )
-    sql_keywords = {'on', 'where', 'left', 'right', 'inner', 'full', 'cross', 'join', 'group', 'order'}
-    for jm in join_re.finditer(sql):
+    for jm in join_hdr_re.finditer(sql):
         direct_xref = jm.group(1)
         cte_ref = (jm.group(2) or '').lower()
-        alias_tok = (jm.group(3) or '').lower()
-        if alias_tok in sql_keywords:
-            alias_tok = ''
-        on_clause = jm.group(4).lower()
+        explicit_alias = (jm.group(3) or '').lower()
+        is_on = bool(jm.group(4))
 
         if direct_xref:
             base = direct_xref.lower()
+            alias = explicit_alias or base
             label = base
-            proj_l, proj_s = True, True
+            l_cols, s_cols = {'league'}, {'season'}
+            l_fixed, s_fixed = False, False
         elif cte_ref in cte_map:
-            base, proj_l, proj_s = cte_map[cte_ref]
+            cinfo = cte_map[cte_ref]
+            base = cinfo['base']
+            alias = explicit_alias or cte_ref
             label = f'{base} (via CTE {cte_ref})'
+            l_cols = set(cinfo['league_cols'])
+            s_cols = set(cinfo['season_cols'])
+            l_fixed = cinfo['league_fixed']
+            s_fixed = cinfo['season_fixed']
         else:
             continue
 
-        has_l = proj_l and ('league' in on_clause)
-        has_s = proj_s and ('season' in on_clause)
-        if layer == 'gold' and cte_ref in cte_map:
-            # If Gold dedup CTE collapsed season/league, proj_s/proj_l was marked True above only when collapsed;
-            # check whether the CTE actually omitted season/league from SELECT.
-            pass
-        if layer == 'gold' and has_l and not has_s:
-            if base == 'xref_team' and "'clubelo'" in on_clause:
+        using_cols: set[str] = set()
+        pred_chunks: list[str] = []
+        after_idx = jm.end()
+        if is_on:
+            on_body, after_idx = _scan_clause_until_boundary(sql, jm.end(), _JOIN_STOP_KEYWORDS)
+            pred_chunks.append(_strip_subqueries_regex(on_body))
+        else:
+            u_bal = _extract_balanced_parens(sql, jm.end() - 1)
+            if u_bal is not None:
+                using_cols = {c.strip().strip('"').lower() for c in u_bal[0].split(',') if c.strip()}
+                after_idx = u_bal[1]
+
+        # Also inspect the enclosing SELECT's WHERE clause (before unmatched `)` or `;`).
+        rem, stop_i = _scan_clause_until_boundary(sql, after_idx, frozenset({'where'}) | _WHERE_STOP_KEYWORDS)
+        if stop_i < len(sql) and sql[stop_i:stop_i + 5].lower() == 'where':
+            w_body, _ = _scan_clause_until_boundary(sql, stop_i + 5, _WHERE_STOP_KEYWORDS)
+            pred_chunks.append(_strip_subqueries_regex(w_body))
+
+        pred_text = ' '.join(pred_chunks)
+        pred_low = pred_text.lower()
+
+        def _alias_constrains(col_set: set[str]) -> bool:
+            if using_cols & col_set:
+                return True
+            for col in col_set:
+                if re.search(rf'\b{re.escape(alias)}\s*\.\s*{re.escape(col)}\b', pred_low):
+                    return True
+            return False
+
+        has_l = l_fixed or (bool(l_cols) and _alias_constrains(l_cols))
+        has_s = s_fixed or (bool(s_cols) and _alias_constrains(s_cols))
+
+        if is_gold and has_l and not has_s:
+            if base == 'xref_team' and "'clubelo'" in pred_low:
                 has_s = True
-            elif base == 'xref_match' and "'espn'" in on_clause:
+            elif base == 'xref_match' and "'espn'" in pred_low:
                 has_s = True
+
         if not (has_l and has_s):
             missing = [d for d, ok in (('league', has_l), ('season', has_s)) if not ok]
             findings.append({
@@ -952,22 +1401,39 @@ def _check_dedup_tiebreaker(raw_sql: str, tree) -> list[dict]:
                 }]
         return []
 
-    # Regex fallback
+    # Balanced-paren fallback when sqlglot is unavailable (handles nested parens in PARTITION BY).
     sanitized = sanitize_jinja_sql(raw_sql)
-    rn_re = re.compile(
-        r'ROW_NUMBER\s*\(\s*\)\s*OVER\s*\([^()]*?\bORDER\s+BY\s+([^()]+)\)',
-        re.IGNORECASE | re.DOTALL,
-    )
-    for m in rn_re.finditer(sanitized):
-        order_body = m.group(1).strip()
-        if ',' in order_body:
+    rn_hdr_re = re.compile(r'ROW_NUMBER\s*\(\s*\)\s*OVER\s*\(', re.IGNORECASE)
+    for m in rn_hdr_re.finditer(sanitized):
+        bal = _extract_balanced_parens(sanitized, m.end() - 1)
+        if bal is None:
             continue
-        col_tok = re.split(r'\s+', order_body)[0].rsplit('.', 1)[-1].strip('"').lower()
-        if col_tok in _TIMESTAMP_DEDUP_COLS:
+        over_body = bal[0]
+        # Find top-level ORDER BY inside OVER (...).
+        _, order_pos = _scan_clause_until_boundary(over_body, 0, frozenset({'order'}))
+        if order_pos >= len(over_body):
+            continue
+        ob_match = re.match(r'order\s+by\s+(.*)$', over_body[order_pos:], re.IGNORECASE | re.DOTALL)
+        if not ob_match:
+            continue
+        order_items = _split_top_level_csv(ob_match.group(1).strip())
+        if len(order_items) != 1:
+            continue
+        key_expr = re.sub(
+            r'\b(?:ASC|DESC|NULLS|FIRST|LAST|TRY_CAST|CAST|AS|TIMESTAMP)\b|\([0-9]+\)',
+            ' ',
+            order_items[0],
+            flags=re.IGNORECASE,
+        )
+        ident_tokens = [
+            tok.rsplit('.', 1)[-1].strip('"').lower()
+            for tok in re.findall(r'(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?"?[a-zA-Z_][a-zA-Z0-9_]*"?', key_expr)
+        ]
+        if ident_tokens and all(c in _TIMESTAMP_DEDUP_COLS for c in ident_tokens):
             return [{
                 'rule': 'R9',
                 'sev': 'WARN',
-                'detail': f'ROW_NUMBER() ordered only by {col_tok} without deterministic tie-breaker',
+                'detail': f'ROW_NUMBER() ordered only by {ident_tokens[0]} without deterministic tie-breaker',
             }]
     return []
 
@@ -1201,11 +1667,16 @@ def audit_core_sql(path: Path, core: dict, table: str) -> list[dict]:
     for col in actual_cols:
         if col not in expected_map:
             findings.append({'rule': 'S4', 'sev': 'WARN', 'detail': f'undeclared column {col}'})
-    if not findings and actual_cols != expected_order:
+    actual_declared_order = [c for c in actual_cols if c in expected_map]
+    expected_present_order = [c for c in expected_order if c in actual_set]
+    if actual_declared_order != expected_present_order:
         findings.append({
             'rule': 'S4',
             'sev': 'ERROR',
-            'detail': f'SELECT column order diverges from core_schema.yaml: {actual_cols} != {expected_order}',
+            'detail': (
+                f'SELECT column order diverges from core_schema.yaml: '
+                f'{actual_declared_order} != {expected_present_order}'
+            ),
         })
 
     # Also verify explicit top-level CAST/TRY_CAST target types when AST is available.
@@ -1387,9 +1858,16 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     files = silver_sql_files()
+    gold_files = gold_sql_files() if args.gold else []
     if args.table:
-        files = [f for f in files if _stem_of(f) == args.table]
-        if not files:
+        force_gold_only = args.table.startswith('gold.')
+        target_stem = args.table[len('gold.'):] if force_gold_only else args.table
+        files = [] if force_gold_only else [f for f in files if _stem_of(f) == target_stem]
+        if args.gold:
+            gold_files = [f for f in gold_files if _stem_of(f) == target_stem]
+            if not files and not gold_files:
+                sys.exit(f'no silver or gold SQL file for table {args.table!r}')
+        elif not files:
             sys.exit(f'no silver SQL file for table {args.table!r}')
 
     cores = load_core_schemas()
@@ -1402,11 +1880,8 @@ def main(argv: list[str] | None = None) -> int:
             per_table[stem].extend(audit_core_sql(f, cores[core_src], stem))
 
     if args.gold:
-        gold_results = audit_gold_xref_joins()
-        for gstem, gfindings in gold_results.items():
-            if args.table and gstem != args.table:
-                continue
-            per_table[f'gold.{gstem}'] = gfindings
+        for gf in gold_files:
+            per_table[f'gold.{_stem_of(gf)}'] = audit_gold_file(gf)
 
     # --check: Layer A gate (no Trino, no report file). Exit 1 on unsanctioned ERROR.
     if args.check:

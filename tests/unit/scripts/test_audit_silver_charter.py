@@ -39,6 +39,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 _SCRIPT_PATH = REPO_ROOT / 'scripts' / 'audit_silver_charter.py'
 
@@ -616,3 +618,255 @@ class TestGoldAuditModeAndFullRepoGate:
                 findings.extend(mod.audit_core_sql(sql_file, cores[core_src], stem))
             assert not mod.has_unsanctioned_error(stem, findings), (stem, findings)
         assert mod.main(['--check']) == 0
+
+
+class TestRound1ReviewRegressions:
+    """Regression suite covering Round 1 review findings (Important 1-3, Minor 1-5)."""
+
+    # ---- Important 1: AST R3 false-negative tightening ----------------------
+
+    @pytest.mark.parametrize(
+        'cte_where',
+        [
+            'WHERE league IS NOT NULL AND season IS NOT NULL',
+            "WHERE league IN ('ENG-Premier League', 'ESP-La Liga') AND season >= '2122'",
+            "WHERE league = 'ENG-Premier League' OR league = 'ESP-La Liga'",
+        ],
+    )
+    def test_cte_non_pinning_where_does_not_suppress_r3(self, tmp_path, cte_where):
+        f = tmp_path / 'sofascore_player_profile.sql'
+        f.write_text(
+            f"""
+            WITH xr AS (
+                SELECT canonical_id, source_id, league, season
+                FROM iceberg.silver.xref_player
+                {cte_where}
+            )
+            SELECT p.player_id AS player_id_raw, xr.canonical_id AS player_id_canonical, p.league, p.season
+            FROM iceberg.bronze.sofascore_player_profile p
+            LEFT JOIN xr ON xr.source_id = p.player_id
+            """
+        )
+        r3 = [x for x in mod.audit_file(f) if x['rule'] == 'R3']
+        assert len(r3) == 1 and r3[0]['sev'] == 'ERROR'
+        assert 'league' in r3[0]['detail'] and 'season' in r3[0]['detail']
+
+    def test_cte_single_literal_conjunctive_equality_pins_dimension(self, tmp_path):
+        f = tmp_path / 'sofascore_player_profile.sql'
+        f.write_text(
+            """
+            WITH xr AS (
+                SELECT canonical_id, source_id
+                FROM iceberg.silver.xref_player
+                WHERE source = 'sofascore'
+                  AND league = 'ENG-Premier League'
+                  AND season = '2425'
+            )
+            SELECT p.player_id AS player_id_raw, xr.canonical_id AS player_id_canonical, p.league, p.season
+            FROM iceberg.bronze.sofascore_player_profile p
+            LEFT JOIN xr ON xr.source_id = p.player_id
+            """
+        )
+        assert [x for x in mod.audit_file(f) if x['rule'] == 'R3'] == []
+
+    def test_unqualified_outer_where_on_fact_table_does_not_suppress_r3(self, tmp_path):
+        f = tmp_path / 'sofascore_player_profile.sql'
+        f.write_text(
+            """
+            SELECT p.player_id AS player_id_raw, xp.canonical_id AS player_id_canonical, p.league, p.season
+            FROM iceberg.bronze.sofascore_player_profile p
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'sofascore'
+             AND xp.source_id = p.player_id
+            WHERE league IS NOT NULL
+              AND season IS NOT NULL
+            """
+        )
+        r3 = [x for x in mod.audit_file(f) if x['rule'] == 'R3']
+        assert len(r3) == 1 and 'league' in r3[0]['detail'] and 'season' in r3[0]['detail']
+
+    def test_nested_subquery_referencing_same_alias_does_not_suppress_r3(self, tmp_path):
+        f = tmp_path / 'sofascore_player_profile.sql'
+        f.write_text(
+            """
+            SELECT p.player_id AS player_id_raw, xp.canonical_id AS player_id_canonical, p.league, p.season
+            FROM iceberg.bronze.sofascore_player_profile p
+            LEFT JOIN iceberg.silver.xref_player xp
+              ON xp.source = 'sofascore'
+             AND xp.source_id = p.player_id
+            WHERE p.player_id IN (
+                SELECT xp.player_id
+                FROM iceberg.bronze.sofascore_player_season_stats xp
+                WHERE xp.league = 'ENG-Premier League' AND xp.season = '2425'
+            )
+            """
+        )
+        r3 = [x for x in mod.audit_file(f) if x['rule'] == 'R3']
+        assert len(r3) == 1 and 'league' in r3[0]['detail'] and 'season' in r3[0]['detail']
+
+    # ---- Important 2 & Minor 3: Regex fallback without sqlglot --------------
+
+    def test_regex_fallback_cte_multiline_with_nested_parens_catches_r3(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(mod, '_try_sqlglot', lambda: (None, None))
+        f = tmp_path / 'sofascore_team_profile.sql'
+        f.write_text(
+            """
+            WITH xr AS (
+                SELECT
+                    COALESCE(canonical_id, 'unknown') AS canonical_id,
+                    TRIM(source_id) AS source_id,
+                    league,
+                    season
+                FROM iceberg.silver.xref_team
+                WHERE source = 'sofascore'
+            )
+            SELECT t.team_id AS team_id_raw, xr.canonical_id AS team_id_canonical, t.league, t.season
+            FROM iceberg.bronze.sofascore_league_table t
+            LEFT JOIN xr
+              ON xr.source_id = COALESCE(t.team, '')
+             AND xr.league = t.league
+            """
+        )
+        r3 = [x for x in mod.audit_file(f) if x['rule'] == 'R3']
+        assert len(r3) == 1 and 'season' in r3[0]['detail']
+
+    def test_regex_fallback_multi_xref_and_end_of_cte_boundary(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(mod, '_try_sqlglot', lambda: (None, None))
+        # Direct xref join at end of CTE 1 missing `season`; CTE 2 / outer SELECT
+        # mention `xp.season` / `league` / `season` after `)` — must NOT bleed across `)`.
+        f = tmp_path / 'understat_player_match.sql'
+        f.write_text(
+            """
+            WITH step1 AS (
+                SELECT s.player_id, xp.canonical_id, s.team, s.league, s.season
+                FROM iceberg.bronze.understat_player_match_stats s
+                LEFT JOIN iceberg.silver.xref_player xp
+                  ON xp.source = 'understat'
+                 AND xp.source_id = CAST(s.player_id AS VARCHAR)
+                 AND xp.league = s.league
+            ),
+            step2 AS (
+                SELECT xp.player_id, xp.canonical_id, xt.canonical_id AS team_id, xp.league, xp.season
+                FROM step1 xp
+                LEFT JOIN iceberg.silver.xref_team xt
+                  ON xt.source = 'understat'
+                 AND xt.source_id = xp.team
+                 AND xt.season = xp.season
+            )
+            SELECT player_id AS player_id_raw, canonical_id AS player_id_canonical,
+                   team_id AS team_id_canonical, league, season
+            FROM step2
+            """
+        )
+        r3 = [x for x in mod.audit_file(f) if x['rule'] == 'R3']
+        assert len(r3) == 2
+        details = ' | '.join(x['detail'] for x in r3)
+        assert 'xref_player' in details and 'xref_team' in details
+
+    def test_regex_fallback_r9_with_nested_parens_in_partition_by(self, tmp_path, monkeypatch):
+        sql = """
+        SELECT team_id, league, season
+        FROM (
+            SELECT team_id, league, season,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY league, season, COALESCE(team_id, team)
+                       ORDER BY _ingested_at DESC
+                   ) AS rn
+            FROM iceberg.bronze.sofascore_league_table
+        )
+        WHERE rn = 1
+        """
+        f = tmp_path / 'sofascore_league_profile.sql'
+        f.write_text(sql)
+        # AST mode:
+        assert len([x for x in mod.audit_file(f) if x['rule'] == 'R9']) == 1
+        # Regex fallback mode:
+        monkeypatch.setattr(mod, '_try_sqlglot', lambda: (None, None))
+        r9 = [x for x in mod.audit_file(f) if x['rule'] == 'R9']
+        assert len(r9) == 1 and r9[0]['sev'] == 'WARN'
+
+    # ---- Important 3: `--gold --table <gold_table>` CLI routing -------------
+
+    def test_gold_table_cli_flag_routes_cleanly(self, tmp_path):
+        assert mod.main(['--gold', '--table', 'dim_team', '--check']) == 0
+        assert mod.main(['--gold', '--table', 'gold.dim_team', '--check']) == 0
+        assert mod.main(['--gold', '--table', 'fct_shot', '--check']) == 1
+        out_md = tmp_path / 'gold_fct_shot.md'
+        assert mod.main(['--gold', '--table', 'fct_shot', '--output', str(out_md)]) == 0
+        assert '`gold.fct_shot`' in out_md.read_text(encoding='utf-8')
+
+        with pytest.raises(SystemExit):
+            mod.main(['--table', 'dim_team', '--check'])
+        with pytest.raises(SystemExit):
+            mod.main(['--gold', '--table', 'nonexistent_gold_table_xyz', '--check'])
+
+    # ---- Minor 1, 2, 4, 5 regressions ---------------------------------------
+
+    def test_audit_core_sql_reports_order_error_even_when_undeclared_warn_present(self, tmp_path):
+        # Minor 1: extra undeclared column (WARN) must NOT suppress out-of-order S4 ERROR.
+        core = {
+            'context_columns': [],
+            'lineage_columns': [],
+            'tables': {
+                'clubelo_mini': {
+                    'scope': 'global',
+                    'columns': [
+                        {'name': 'club_key', 'type': 'VARCHAR'},
+                        {'name': 'name', 'type': 'VARCHAR'},
+                    ],
+                },
+            },
+        }
+        f = tmp_path / 'clubelo_mini.sql'
+        f.write_text('SELECT name, club_key, extra_col FROM iceberg.bronze.clubelo_rank_snapshot\n')
+        findings = mod.audit_core_sql(f, core, 'clubelo_mini')
+        sevs = [(x['rule'], x['sev']) for x in findings]
+        assert ('S4', 'WARN') in sevs
+        assert ('S4', 'ERROR') in sevs
+
+    def test_inline_subquery_qualified_star_xref_join_audited(self, tmp_path):
+        # Minor 2: `SELECT x.*` inside an inline subquery relation.
+        bad = tmp_path / 'sofascore_team_profile.sql'
+        bad.write_text(
+            """
+            SELECT t.team_id AS team_id_raw, sub.canonical_id AS team_id_canonical, t.league, t.season
+            FROM iceberg.bronze.sofascore_league_table t
+            LEFT JOIN (
+                SELECT x.* FROM iceberg.silver.xref_team x WHERE x.source = 'sofascore'
+            ) sub
+              ON sub.source_id = t.team
+             AND sub.league = t.league
+            """
+        )
+        assert len([x for x in mod.audit_file(bad) if x['rule'] == 'R3']) == 1
+
+        good = tmp_path / 'sofascore_team_history.sql'
+        good.write_text(bad.read_text() + ' AND sub.season = t.season\n')
+        assert [x for x in mod.audit_file(good) if x['rule'] == 'R3'] == []
+
+    @pytest.mark.parametrize(
+        'match_src',
+        [
+            'iceberg.bronze.fotmob_matches_current',
+            'iceberg.silver.understat_shots',
+            'iceberg.silver.fbref_match_lineups',
+            'iceberg.silver.whoscored_events_spadl',
+        ],
+    )
+    def test_r1_detects_rollup_over_matches_shots_lineups_and_spadl(self, tmp_path, match_src):
+        # Minor 4: `_MATCH_GRAIN_NAME` / `_MATCH_GRAIN_SRC` aligned with `grain_of()`.
+        f = tmp_path / 'sofascore_player_career_profile.sql'
+        f.write_text(
+            f"""
+            SELECT player_id, COUNT(*) AS cnt, league, MAX(season) AS season
+            FROM {match_src}
+            GROUP BY player_id, league
+            """
+        )
+        r1 = [x for x in mod.audit_file(f) if x['rule'] == 'R1']
+        assert len(r1) == 1 and r1[0]['sev'] == 'ERROR'
+
+    def test_extract_select_columns_resolves_values_table_alias_columns(self):
+        # Minor 5: `SELECT * FROM (VALUES ...) AS t(c1, c2, ...)` resolves alias column list.
+        sql = "SELECT * FROM (VALUES ('ENG', 'Premier League', 1)) AS t(league, competition_name, tier)"
+        assert mod.extract_select_columns(sql) == ['league', 'competition_name', 'tier']
