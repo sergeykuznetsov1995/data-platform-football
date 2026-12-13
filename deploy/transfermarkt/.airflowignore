@@ -1,19 +1,29 @@
 # Изолированный контур Transfermarkt (#1387): монтируется поверх dags/.airflowignore
-# дерева релиза (deploy/transfermarkt/airflow.compose.yaml). В DagBag девять DAG:
-# четыре базовых, manual registry из factory, paused achievements и три referee DAG.
+# дерева релиза (deploy/transfermarkt/airflow.compose.yaml). В DagBag остаются только
+# восемь TM-DAG-файлов (9 DAG с учётом manual registry из factory) и пакетный __init__.py:
+#   - dag_ingest_transfermarkt.py
+#   - dag_discover_transfermarkt_registry.py
+#   - dag_backfill_transfermarkt.py
+#   - dag_transform_transfermarkt_silver.py
+#   - dag_ingest_transfermarkt_achievements.py
+#   - dag_ingest_transfermarkt_referees.py
+#   - dag_backfill_transfermarkt_referees.py
+#   - dag_dq_transfermarkt_referees.py
 # Пин — tests/unit/deploy/test_transfermarkt_contour_recipe.py.
-# ВНИМАНИЕ: движок regexp здесь RE2 (не Python re) — negative lookahead (?!...)
-# НЕ поддерживается и молча игнорируется. Поэтому — явный блок-лист всего прочего.
-# Новый чужой DAG в dags/ без строки здесь уронит тест восьми DAG-файлов.
-^configs/
-^plugins/
-^scripts/
-^sql/
-^utils/
-^dag_(accept|backup|bootstrap|canary|collect|e3|iceberg|master|orchestrate|proxy|refresh|reparse|replay|sofascore|superset|trigger)_
-^dag_backfill_(fbref|fotmob|sofascore_all_mens|understat|whoscored)\.py$
-^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofascore|sofifa|understat|whoscored)\.py$
-^dag_transform_(capology|clubelo|e3|e4|espn|fbref|fotmob|sofifa|xref)[_.]
-^dag_fbref_history_controller\.py$
-^dag_fbref_stage_janitor\.py$
-^dag_players_sofascore_all_mens\.py$
+# Движок regexp в Airflow — RE2 (без negative lookahead и без '#'): белый список записан
+# дополнением префиксного дерева, поэтому новые чужие DAG в dags/ блокируются автоматически.
+^(?:configs|plugins|scripts|sql|utils|__pycache__)(?:$|/)
+^(?:$|[^_d])
+^_(?:$|[^_])
+^__(?:$|[^i])
+^__i(?:$|[^n])
+^__in(?:$|[^i])
+^(?:__ini(?:$|[^t])|__init(?:$|[^_])|__init_(?:$|[^_])|__init__(?:$|[^.])|__init__\.(?:$|[^p])|__init__\.p(?:$|[^y])|__init__\.py(?:.|\n))
+^d(?:$|[^a])
+^da(?:$|[^g])
+^dag(?:$|[^_])
+^dag_(?:$|[^bdit])
+^(?:dag_b(?:$|[^a])|dag_ba(?:$|[^c])|dag_bac(?:$|[^k])|dag_back(?:$|[^f])|dag_backf(?:$|[^i])|dag_backfi(?:$|[^l])|dag_backfil(?:$|[^l])|dag_backfill(?:$|[^_])|dag_backfill_(?:$|[^t])|dag_backfill_t(?:$|[^r])|dag_backfill_tr(?:$|[^a])|dag_backfill_tra(?:$|[^n])|dag_backfill_tran(?:$|[^s])|dag_backfill_trans(?:$|[^f])|dag_backfill_transf(?:$|[^e])|dag_backfill_transfe(?:$|[^r])|dag_backfill_transfer(?:$|[^m])|dag_backfill_transferm(?:$|[^a])|dag_backfill_transferma(?:$|[^r])|dag_backfill_transfermar(?:$|[^k])|dag_backfill_transfermark(?:$|[^t])|dag_backfill_transfermarkt(?:$|[^._])|dag_backfill_transfermarkt\.(?:$|[^p])|dag_backfill_transfermarkt_(?:$|[^r])|dag_backfill_transfermarkt\.p(?:$|[^y])|dag_backfill_transfermarkt_r(?:$|[^e])|dag_backfill_transfermarkt\.py(?:.|\n)|dag_backfill_transfermarkt_re(?:$|[^f])|dag_backfill_transfermarkt_ref(?:$|[^e])|dag_backfill_transfermarkt_refe(?:$|[^r])|dag_backfill_transfermarkt_refer(?:$|[^e])|dag_backfill_transfermarkt_refere(?:$|[^e])|dag_backfill_transfermarkt_referee(?:$|[^s])|dag_backfill_transfermarkt_referees(?:$|[^.])|dag_backfill_transfermarkt_referees\.(?:$|[^p])|dag_backfill_transfermarkt_referees\.p(?:$|[^y])|dag_backfill_transfermarkt_referees\.py(?:.|\n))
+^(?:dag_d(?:$|[^iq])|dag_di(?:$|[^s])|dag_dq(?:$|[^_])|dag_dis(?:$|[^c])|dag_dq_(?:$|[^t])|dag_disc(?:$|[^o])|dag_dq_t(?:$|[^r])|dag_disco(?:$|[^v])|dag_dq_tr(?:$|[^a])|dag_discov(?:$|[^e])|dag_dq_tra(?:$|[^n])|dag_discove(?:$|[^r])|dag_dq_tran(?:$|[^s])|dag_discover(?:$|[^_])|dag_dq_trans(?:$|[^f])|dag_discover_(?:$|[^t])|dag_dq_transf(?:$|[^e])|dag_discover_t(?:$|[^r])|dag_dq_transfe(?:$|[^r])|dag_discover_tr(?:$|[^a])|dag_dq_transfer(?:$|[^m])|dag_discover_tra(?:$|[^n])|dag_dq_transferm(?:$|[^a])|dag_discover_tran(?:$|[^s])|dag_dq_transferma(?:$|[^r])|dag_discover_trans(?:$|[^f])|dag_dq_transfermar(?:$|[^k])|dag_discover_transf(?:$|[^e])|dag_dq_transfermark(?:$|[^t])|dag_discover_transfe(?:$|[^r])|dag_dq_transfermarkt(?:$|[^_])|dag_discover_transfer(?:$|[^m])|dag_dq_transfermarkt_(?:$|[^r])|dag_discover_transferm(?:$|[^a])|dag_dq_transfermarkt_r(?:$|[^e])|dag_discover_transferma(?:$|[^r])|dag_dq_transfermarkt_re(?:$|[^f])|dag_discover_transfermar(?:$|[^k])|dag_dq_transfermarkt_ref(?:$|[^e])|dag_discover_transfermark(?:$|[^t])|dag_dq_transfermarkt_refe(?:$|[^r])|dag_discover_transfermarkt(?:$|[^_])|dag_dq_transfermarkt_refer(?:$|[^e])|dag_discover_transfermarkt_(?:$|[^r])|dag_dq_transfermarkt_refere(?:$|[^e])|dag_discover_transfermarkt_r(?:$|[^e])|dag_dq_transfermarkt_referee(?:$|[^s])|dag_discover_transfermarkt_re(?:$|[^g])|dag_dq_transfermarkt_referees(?:$|[^.])|dag_discover_transfermarkt_reg(?:$|[^i])|dag_dq_transfermarkt_referees\.(?:$|[^p])|dag_discover_transfermarkt_regi(?:$|[^s])|dag_dq_transfermarkt_referees\.p(?:$|[^y])|dag_discover_transfermarkt_regis(?:$|[^t])|dag_dq_transfermarkt_referees\.py(?:.|\n)|dag_discover_transfermarkt_regist(?:$|[^r])|dag_discover_transfermarkt_registr(?:$|[^y])|dag_discover_transfermarkt_registry(?:$|[^.])|dag_discover_transfermarkt_registry\.(?:$|[^p])|dag_discover_transfermarkt_registry\.p(?:$|[^y])|dag_discover_transfermarkt_registry\.py(?:.|\n))
+^(?:dag_i(?:$|[^n])|dag_in(?:$|[^g])|dag_ing(?:$|[^e])|dag_inge(?:$|[^s])|dag_inges(?:$|[^t])|dag_ingest(?:$|[^_])|dag_ingest_(?:$|[^t])|dag_ingest_t(?:$|[^r])|dag_ingest_tr(?:$|[^a])|dag_ingest_tra(?:$|[^n])|dag_ingest_tran(?:$|[^s])|dag_ingest_trans(?:$|[^f])|dag_ingest_transf(?:$|[^e])|dag_ingest_transfe(?:$|[^r])|dag_ingest_transfer(?:$|[^m])|dag_ingest_transferm(?:$|[^a])|dag_ingest_transferma(?:$|[^r])|dag_ingest_transfermar(?:$|[^k])|dag_ingest_transfermark(?:$|[^t])|dag_ingest_transfermarkt(?:$|[^._])|dag_ingest_transfermarkt\.(?:$|[^p])|dag_ingest_transfermarkt_(?:$|[^ar])|dag_ingest_transfermarkt\.p(?:$|[^y])|dag_ingest_transfermarkt_a(?:$|[^c])|dag_ingest_transfermarkt_r(?:$|[^e])|dag_ingest_transfermarkt\.py(?:.|\n)|dag_ingest_transfermarkt_ac(?:$|[^h])|dag_ingest_transfermarkt_re(?:$|[^f])|dag_ingest_transfermarkt_ach(?:$|[^i])|dag_ingest_transfermarkt_ref(?:$|[^e])|dag_ingest_transfermarkt_achi(?:$|[^e])|dag_ingest_transfermarkt_refe(?:$|[^r])|dag_ingest_transfermarkt_achie(?:$|[^v])|dag_ingest_transfermarkt_refer(?:$|[^e])|dag_ingest_transfermarkt_achiev(?:$|[^e])|dag_ingest_transfermarkt_refere(?:$|[^e])|dag_ingest_transfermarkt_achieve(?:$|[^m])|dag_ingest_transfermarkt_referee(?:$|[^s])|dag_ingest_transfermarkt_achievem(?:$|[^e])|dag_ingest_transfermarkt_referees(?:$|[^.])|dag_ingest_transfermarkt_achieveme(?:$|[^n])|dag_ingest_transfermarkt_referees\.(?:$|[^p])|dag_ingest_transfermarkt_achievemen(?:$|[^t])|dag_ingest_transfermarkt_referees\.p(?:$|[^y])|dag_ingest_transfermarkt_achievement(?:$|[^s])|dag_ingest_transfermarkt_referees\.py(?:.|\n)|dag_ingest_transfermarkt_achievements(?:$|[^.])|dag_ingest_transfermarkt_achievements\.(?:$|[^p])|dag_ingest_transfermarkt_achievements\.p(?:$|[^y])|dag_ingest_transfermarkt_achievements\.py(?:.|\n))
+^(?:dag_t(?:$|[^r])|dag_tr(?:$|[^a])|dag_tra(?:$|[^n])|dag_tran(?:$|[^s])|dag_trans(?:$|[^f])|dag_transf(?:$|[^o])|dag_transfo(?:$|[^r])|dag_transfor(?:$|[^m])|dag_transform(?:$|[^_])|dag_transform_(?:$|[^t])|dag_transform_t(?:$|[^r])|dag_transform_tr(?:$|[^a])|dag_transform_tra(?:$|[^n])|dag_transform_tran(?:$|[^s])|dag_transform_trans(?:$|[^f])|dag_transform_transf(?:$|[^e])|dag_transform_transfe(?:$|[^r])|dag_transform_transfer(?:$|[^m])|dag_transform_transferm(?:$|[^a])|dag_transform_transferma(?:$|[^r])|dag_transform_transfermar(?:$|[^k])|dag_transform_transfermark(?:$|[^t])|dag_transform_transfermarkt(?:$|[^_])|dag_transform_transfermarkt_(?:$|[^s])|dag_transform_transfermarkt_s(?:$|[^i])|dag_transform_transfermarkt_si(?:$|[^l])|dag_transform_transfermarkt_sil(?:$|[^v])|dag_transform_transfermarkt_silv(?:$|[^e])|dag_transform_transfermarkt_silve(?:$|[^r])|dag_transform_transfermarkt_silver(?:$|[^.])|dag_transform_transfermarkt_silver\.(?:$|[^p])|dag_transform_transfermarkt_silver\.p(?:$|[^y])|dag_transform_transfermarkt_silver\.py(?:.|\n))

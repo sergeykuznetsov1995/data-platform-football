@@ -1671,6 +1671,11 @@ def _postdeploy_stub(bin_dir: Path, mounts_file: Path) -> None:
         if [ "$1" = exec ] && [ "$2" = sofascore-airflow-metadb ]; then
           case "${{@: -1}}" in
             *import_error*) echo 0 ;;
+            *"NOT IN"*)
+              case "${{@: -1}}" in
+                *"SELECT count(*)"*) echo "${{STUB_FOREIGN_ACTIVE_DAGS:-0}}" ;;
+                *) echo "dag_reparse_fbref|t" ;;
+              esac ;;
             *is_active=true*)
               n=0
               for dag in {' '.join(ACTIVE_DAG_ROSTER)}; do
@@ -1863,8 +1868,21 @@ def test_postdeploy_passes_only_when_every_mount_pair_matches(tmp_path: Path) ->
     # #1374: контур — семь DAG, полоса игроков в их числе; её состояния ещё может
     # не быть (прогонов не было) — это диагностика, а не провал выката.
     assert "✓ 7 DAG контура активны" in proc.stdout, proc.stdout
+    assert "✓ чужих активных DAG нет (0)" in proc.stdout, proc.stdout
     assert "players-state.json ещё нет — прогонов полосы не было" in proc.stdout, proc.stdout
     assert "players-results файлов: 0" in proc.stdout, proc.stdout
+
+
+@pytest.mark.unit
+def test_postdeploy_fails_when_foreign_active_dag_leaks_into_metadb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scheduler, gateways = _expected_mounts(tmp_path)
+    monkeypatch.setenv("STUB_FOREIGN_ACTIVE_DAGS", "1")
+    proc = _run_postdeploy(tmp_path, scheduler, gateways)
+    assert proc.returncode == 1
+    assert "✗ чужих активных DAG в метабазе: '1'" in proc.stdout, proc.stdout
+    assert "dag_reparse_fbref|t" in proc.stdout, proc.stdout
 
 
 @pytest.mark.unit

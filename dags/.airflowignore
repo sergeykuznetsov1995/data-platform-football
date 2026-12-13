@@ -1,12 +1,44 @@
-# Общий scheduler (проект data-platform). DAG изолированного контура SofaScore
-# (deploy/sofascore/airflow.compose.yaml) здесь не регистрируем:
-# dag_sofascore_manifest_maintenance дублирует обслуживание из dag_iceberg_maintenance;
-# двойной запуск = двойной прогон; dag_replay_sofascore_raw — ручной оффлайн-реплей
-# контура (paused-on-create, #1367), общему scheduler'у не нужен. Триггеры дейли
-# и её хвоста ушли с #1370.
-# Полоса игроков (#1374) — как и вся кампания all-mens: живёт только в контуре.
-# Изолированный контур накрывает этот файл своим deploy/sofascore/.airflowignore.
+# Общий scheduler (проект data-platform).
+# 1. Служебные подкаталоги внутри dags/ никогда не являются DAG-файлами:
+#    их исключение убирает лишний разбор 80+ модулей каждые 30 с и закрывает
+#    ошибки импорта от runtime-якорей в dags/scripts/*whoscored*.
+^(?:configs|plugins|scripts|sql|utils|__pycache__)(?:$|/)
+
+# 2. Снятые легаси-файлы WhoScored на старом общем дереве:
+^dag_(?:backup|canary)_whoscored_[a-z0-9_]*\.py$
+
+# 3. DAG изолированных Bronze-контуров (живут только в своих отдельных scheduler'ах,
+#    которые накрывают этот файл собственным deploy/<source>/.airflowignore;
+#    Silver/Gold трансформации вроде dag_transform_fotmob_silver_v2 остаются здесь):
+
+# --- SofaScore isolated contour (sofascore-airflow-scheduler, 7 DAG) ---
+^dag_ingest_sofascore\.py$
+^dag_backfill_sofascore_all_mens\.py$
+^dag_refresh_sofascore_all_mens\.py$
+^dag_players_sofascore_all_mens\.py$
 ^dag_sofascore_manifest_maintenance\.py$
 ^dag_sofascore_schedule_maintenance\.py$
-^dag_players_sofascore_all_mens\.py$
 ^dag_replay_sofascore_raw\.py$
+
+# --- FotMob isolated contour (fotmob-airflow-scheduler, 7 DAG) ---
+^dag_ingest_fotmob\.py$
+^dag_orchestrate_fotmob\.py$
+^dag_collect_fotmob_players\.py$
+^dag_refresh_fotmob\.py$
+^dag_backfill_fotmob\.py$
+^dag_trigger_fotmob_daily\.py$
+^dag_refresh_fotmob_c1\.py$
+
+# --- Transfermarkt isolated contour (transfermarkt-airflow-scheduler, 8 файлов / 9 DAG) ---
+^dag_ingest_transfermarkt\.py$
+^dag_discover_transfermarkt_registry\.py$
+^dag_backfill_transfermarkt\.py$
+^dag_transform_transfermarkt_silver\.py$
+^dag_ingest_transfermarkt_achievements\.py$
+^dag_ingest_transfermarkt_referees\.py$
+^dag_backfill_transfermarkt_referees\.py$
+^dag_dq_transfermarkt_referees\.py$
+
+# --- WhoScored isolated contour (whoscored-airflow-scheduler, 2 DAG) ---
+^dag_ingest_whoscored\.py$
+^dag_backfill_whoscored\.py$
