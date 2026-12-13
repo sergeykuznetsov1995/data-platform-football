@@ -655,3 +655,32 @@ def test_review_regressions_policies_schemas_spaces_pagination_and_symlinks(tmp_
     with pytest.raises(RuntimeError, match="symlink"):
         mod._persist_owner_queue_state(real_dir, dummy_decision)
     assert victim.exists(), "victim file inside state_dir must never be unlinked or overwritten via symlink"
+
+
+def test_uppercase_schedule_and_pool_constants_trigger_needs_owner():
+    espn_dag = "deploy/espn/dags/dag_espn_current.py"
+    diff_text = (
+        f"diff --git a/{espn_dag} b/{espn_dag}\n"
+        f"--- a/{espn_dag}\n"
+        f"+++ b/{espn_dag}\n"
+        "@@ -29,2 +29,2 @@\n"
+        '-SCHEDULE = "0 0,6,12,18 * * *"\n'
+        '+SCHEDULE = "20 1,7,13,19 * * *"\n'
+    )
+    res = mod.classify_diff([espn_dag], diff_text, source="espn")
+    assert res.verdict == "NEEDS_OWNER"
+    assert f"dag_schedule_or_pool_change: {espn_dag}" in res.owner_reasons
+
+
+def test_source_silver_and_gold_utils_trigger_silver_or_transform_change():
+    clubelo_silver = "dags/utils/clubelo_silver_tasks.py"
+    diff_text = (
+        f"diff --git a/{clubelo_silver} b/{clubelo_silver}\n"
+        f"--- a/{clubelo_silver}\n"
+        f"+++ b/{clubelo_silver}\n"
+        "@@ -40,1 +40,2 @@\n"
+        '+    trino_user="airflow",\n'
+    )
+    res = mod.classify_diff([clubelo_silver], diff_text, source="clubelo")
+    assert res.verdict == "NEEDS_OWNER"
+    assert f"silver_or_transform_change: {clubelo_silver}" in res.owner_reasons

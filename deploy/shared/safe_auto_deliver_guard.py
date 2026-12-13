@@ -183,7 +183,10 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\b(?:schedule|schedule_interval|max_active_runs|max_active_tasks|"
             r"max_active_tis_per_dag|is_paused_upon_creation|pool_slots|"
-            r"[a-z0-9_]+_pool)\b|\bpool\s*="
+            r"[a-z0-9_]+_pool)\b"
+            r"|\b(?:(?:[A-Z0-9_]+_)?(?:SCHEDULE|SCHEDULE_INTERVAL|POOL|POOL_SLOTS|"
+            r"MAX_ACTIVE_RUNS|MAX_ACTIVE_TASKS|MAX_ACTIVE_TIS_PER_DAG))\s*="
+            r"|\bpool\s*="
         ),
     ),
     (
@@ -332,6 +335,10 @@ def _is_silver_or_gold_transform_path(path: str) -> bool:
     norm = _norm_path(path)
     if norm.startswith(("dags/dag_transform_", "dags/sql/", "transform/")):
         return True
+    if norm.startswith("dags/utils/") and norm.endswith(".py"):
+        lower_name = Path(norm).name.lower()
+        if "silver" in lower_name or "gold" in lower_name:
+            return True
     return False
 
 
