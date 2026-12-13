@@ -83,7 +83,7 @@ WITH manager_match_log AS (
         -- prevents lexical '2026' < '2526' bug on single-year tournaments.
         CASE
             WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}-[0-9]{4}$')
-                THEN CAST(SUBSTR(m.source_season_id, 1, 4) AS INTEGER)
+                THEN TRY_CAST(SUBSTR(m.source_season_id, 1, 4) AS INTEGER)
             WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}$')
                  AND SUBSTR(m.source_season_id, 1, 2) IN ('19', '20')
                  AND (
@@ -93,19 +93,19 @@ WITH manager_match_log AS (
                          'INT-Africa Cup of Nations',
                          'INT-Copa America'
                      )
-                     OR CAST(SUBSTR(m.source_season_id, 3, 2) AS INTEGER)
-                        <> MOD(CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) + 1, 100)
+                     OR TRY_CAST(SUBSTR(m.source_season_id, 3, 2) AS INTEGER)
+                        <> MOD(TRY_CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) + 1, 100)
                  )
-                THEN CAST(m.source_season_id AS INTEGER)
+                THEN TRY_CAST(m.source_season_id AS INTEGER)
             WHEN m.season IS NOT NULL AND m.season >= 1900
-                THEN CAST(m.season AS INTEGER)
+                THEN TRY_CAST(m.season AS INTEGER)
             WHEN REGEXP_LIKE(COALESCE(m.source_season_id, ''), '^[0-9]{4}$')
                 THEN CASE
-                    WHEN CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) >= 70
-                        THEN CAST('19' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
-                    ELSE CAST('20' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
+                    WHEN TRY_CAST(SUBSTR(m.source_season_id, 1, 2) AS INTEGER) >= 70
+                        THEN TRY_CAST('19' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
+                    ELSE TRY_CAST('20' || SUBSTR(m.source_season_id, 1, 2) AS INTEGER)
                 END
-            ELSE CAST(EXTRACT(YEAR FROM s.date) AS INTEGER)
+            ELSE TRY_CAST(EXTRACT(YEAR FROM s.date) AS INTEGER)
         END  AS season_chron_year,
         CASE WHEN m.league LIKE 'INT-%' THEN 'INT' ELSE 'CLUB' END AS comp_family,
         s.date                                            AS match_date,

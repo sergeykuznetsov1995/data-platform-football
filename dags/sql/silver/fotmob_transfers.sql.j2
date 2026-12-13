@@ -122,6 +122,12 @@ FROM (
             CASE WHEN cardinality(v.bad_competition_ids) > 0
                  THEN CAST(ROW('source_competition_ids', array_join(v.bad_competition_ids, ','),
                                'not an integer competition id')
+                           AS ROW("column" VARCHAR, raw VARCHAR, reason VARCHAR)) END,
+            CASE WHEN v.fee_value IS NOT NULL AND TRY_CAST(v.fee_value AS DECIMAL(38,8)) IS NULL
+                 THEN CAST(ROW('fee_value', CAST(v.fee_value AS VARCHAR), 'not a DECIMAL(38,8)')
+                           AS ROW("column" VARCHAR, raw VARCHAR, reason VARCHAR)) END,
+            CASE WHEN v.market_value IS NOT NULL AND TRY_CAST(v.market_value AS DECIMAL(38,8)) IS NULL
+                 THEN CAST(ROW('market_value', CAST(v.market_value AS VARCHAR), 'not a DECIMAL(38,8)')
                            AS ROW("column" VARCHAR, raw VARCHAR, reason VARCHAR)) END
         ], x -> x IS NOT NULL) AS issues
     FROM conv v

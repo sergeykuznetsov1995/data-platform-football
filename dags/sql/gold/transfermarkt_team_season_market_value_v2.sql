@@ -9,12 +9,19 @@ WITH edition_bounds AS (
         COALESCE(
             end_date,
             CASE
-                WHEN season_format = 'single_year' THEN CAST(
+                WHEN season_format = 'single_year' THEN TRY_CAST(
                     CONCAT(canonical_season, '-12-31') AS date
                 )
-                WHEN season_format = 'split_year' THEN CAST(
-                    CONCAT('20', SUBSTR(canonical_season, 3, 2), '-06-30')
-                    AS date
+                WHEN season_format = 'split_year' THEN TRY_CAST(
+                    CONCAT(
+                        CASE
+                            WHEN TRY_CAST(SUBSTR(canonical_season, 3, 2) AS INTEGER) >= 70
+                                THEN '19'
+                            ELSE '20'
+                        END,
+                        SUBSTR(canonical_season, 3, 2),
+                        '-06-30'
+                    ) AS date
                 )
             END
         ) AS edition_end_date

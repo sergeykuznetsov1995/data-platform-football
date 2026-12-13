@@ -19,9 +19,9 @@ WITH canonicalized AS (
                 NULLIF(
                     TRIM(BOTH '_' FROM REGEXP_REPLACE(
                         translate(
-                            replace(replace(LOWER(TRIM(t.from_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+                            replace(replace(replace(LOWER(TRIM(t.from_club_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
                             'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-                            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                            'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
                         ),
                         '[^a-z0-9]+',
                         '_'
@@ -38,9 +38,9 @@ WITH canonicalized AS (
                 NULLIF(
                     TRIM(BOTH '_' FROM REGEXP_REPLACE(
                         translate(
-                            replace(replace(LOWER(TRIM(t.to_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+                            replace(replace(replace(LOWER(TRIM(t.to_club_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
                             'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-                            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                            'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
                         ),
                         '[^a-z0-9]+',
                         '_'

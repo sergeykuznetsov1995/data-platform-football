@@ -523,6 +523,25 @@ ws_only AS (
         AND k.away_team_id = w.bridge_away_team_id
     WHERE f.match_id   IS NULL      -- no match_id twin
       AND k.match_date IS NULL      -- no physical-identity twin (#459)
+      AND w.league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              w.league = 'INT-World Cup'
+              AND LENGTH(w.season) = 4
+              AND SUBSTR(w.season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(w.season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(w.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              w.league <> 'INT-World Cup'
+              AND LENGTH(w.season) = 4
+              AND TRY_CAST(SUBSTR(w.season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(w.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 unified AS (

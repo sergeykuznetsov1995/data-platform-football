@@ -363,6 +363,25 @@ espn_resolved AS (
       AND lpad(CAST(el.season AS varchar), 4, '0') IN (
           SELECT season FROM iceberg.gold.dim_season
       )
+      AND el.league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              el.league = 'INT-World Cup'
+              AND LENGTH(lpad(CAST(el.season AS varchar), 4, '0')) = 4
+              AND SUBSTR(lpad(CAST(el.season AS varchar), 4, '0'), 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(lpad(CAST(el.season AS varchar), 4, '0'), 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(lpad(CAST(el.season AS varchar), 4, '0'), 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              el.league <> 'INT-World Cup'
+              AND LENGTH(lpad(CAST(el.season AS varchar), 4, '0')) = 4
+              AND TRY_CAST(SUBSTR(lpad(CAST(el.season AS varchar), 4, '0'), 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(lpad(CAST(el.season AS varchar), 4, '0'), 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 -- ============================================================================
@@ -418,6 +437,25 @@ sofascore_resolved AS (
        AND xp.season      = spa.season
     WHERE spa.league IN (SELECT league FROM iceberg.gold.dim_competition)
       AND spa.season IN (SELECT season FROM iceberg.gold.dim_season)
+      AND spa.league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              spa.league = 'INT-World Cup'
+              AND LENGTH(spa.season) = 4
+              AND SUBSTR(spa.season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(spa.season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(spa.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              spa.league <> 'INT-World Cup'
+              AND LENGTH(spa.season) = 4
+              AND TRY_CAST(SUBSTR(spa.season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(spa.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 -- ============================================================================
@@ -467,6 +505,25 @@ whoscored_resolved AS (
        AND xp.season      = wl.season
     WHERE wl.league IN (SELECT league FROM iceberg.gold.dim_competition)
       AND wl.season IN (SELECT season FROM iceberg.gold.dim_season)
+      AND wl.league IN (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      AND (
+          (
+              wl.league = 'INT-World Cup'
+              AND LENGTH(wl.season) = 4
+              AND SUBSTR(wl.season, 1, 2) IN ('19', '20')
+              AND TRY_CAST(SUBSTR(wl.season, 3, 2) AS INTEGER)
+                  <> MOD(TRY_CAST(SUBSTR(wl.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+          OR (
+              wl.league <> 'INT-World Cup'
+              AND LENGTH(wl.season) = 4
+              AND TRY_CAST(SUBSTR(wl.season, 3, 2) AS INTEGER)
+                  = MOD(TRY_CAST(SUBSTR(wl.season, 1, 2) AS INTEGER) + 1, 100)
+          )
+      )
 ),
 
 -- ============================================================================

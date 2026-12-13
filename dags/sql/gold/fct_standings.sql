@@ -122,6 +122,25 @@ resolved as (
     from ss_raw
     where league in (select league from iceberg.gold.dim_competition)
       and season in (select season from iceberg.gold.dim_season)
+      and league in (
+          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+          'ITA-Serie A', 'FRA-Ligue 1', 'INT-World Cup'
+      )
+      and (
+          (
+              league = 'INT-World Cup'
+              and length(season) = 4
+              and substr(season, 1, 2) in ('19', '20')
+              and try_cast(substr(season, 3, 2) as integer)
+                  <> mod(try_cast(substr(season, 1, 2) as integer) + 1, 100)
+          )
+          or (
+              league <> 'INT-World Cup'
+              and length(season) = 4
+              and try_cast(substr(season, 3, 2) as integer)
+                  = mod(try_cast(substr(season, 1, 2) as integer) + 1, 100)
+          )
+      )
 )
 
 select

@@ -37,12 +37,9 @@
 --   * xref_team.season is slug '2526' for all sources after #404; dim_match.season
 --     is slug too — bridge JOINs are slug = slug (no LPAD/MOD conversion needed).
 --   * silver.whoscored_team_match.team_id is NUMERIC varchar ('16'), xref source_id
---     is NAME ('Liverpool'). Bridge via bronze.whoscored_schedule (numeric+name pair)
---     is populated only for season='2021' — WS block is intentionally NULL for current
---     seasons until issue #120 lands canonical resolution in Silver.
---   * FotMob xref_team/xref_match.season is slug '2526' after #404 (bronze.fotmob_schedule
---     season is still bigint year-start), matching silver.fotmob_team_match.season —
---     bridge JOINs are slug = slug.
+--     is NAME ('Liverpool'). Bridge via bronze.whoscored_schedule (numeric+name pair).
+--     R5 (2026-07-03): schedule заполнен для всех сезонов 1617–2526 — WS-блок живой
+--     (~100% заполненность ws-only метрик в gold); старое «only season='2021'» неактуально.
 -- =============================================================================
 
 WITH
@@ -54,81 +51,69 @@ WITH
 -- xref_match for FBref is identity (canonical_id == fbref_match_id == dim_match.match_id),
 -- so the FBref match bridge CTE is also omitted.
 
-xref_team_us AS (
-    SELECT
-        canonical_id,
-        MAX(source_id) AS us_team_name,
-        league,
-        season         AS season_slug
-    FROM iceberg.silver.xref_team
-    WHERE source = 'understat'
-      AND confidence <> 'orphan'
-    GROUP BY canonical_id, league, season
-),
-
 xref_match_us AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id  AS match_id_canonical,
-        source_id     AS us_match_id,
+        MAX(source_id) AS us_match_id,
         league,
         season        AS season_slug
     FROM iceberg.silver.xref_match
     WHERE source = 'understat'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_team_ws AS (
     SELECT
-        canonical_id,
-        MAX(source_id) AS ws_team_name,
+        source_id         AS ws_team_name,
         league,
-        season         AS season_slug
+        season            AS season_slug,
+        MIN(canonical_id) AS canonical_id
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
-    GROUP BY canonical_id, league, season
+    GROUP BY source_id, league, season
 ),
 
 xref_match_ws AS (
-    SELECT DISTINCT
-        canonical_id  AS match_id_canonical,
-        source_id     AS ws_match_id,
+    SELECT
+        canonical_id   AS match_id_canonical,
+        MAX(source_id) AS ws_match_id,
         league,
-        season        AS season_slug
+        season         AS season_slug
     FROM iceberg.silver.xref_match
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_team_ss AS (
     SELECT
-        canonical_id,
-        MAX(source_id) AS ss_team_name,
+        source_id         AS ss_team_name,
+        league,
+        season            AS season_slug,
+        MIN(canonical_id) AS canonical_id
+    FROM iceberg.silver.xref_team
+    WHERE source = 'sofascore'
+      AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
+),
+
+xref_match_ss AS (
+    SELECT
+        canonical_id   AS match_id_canonical,
+        MAX(source_id) AS ss_match_id,
         league,
         season         AS season_slug
-    FROM iceberg.silver.xref_team
+    FROM iceberg.silver.xref_match
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
     GROUP BY canonical_id, league, season
 ),
 
-xref_match_ss AS (
-    SELECT DISTINCT
-        canonical_id  AS match_id_canonical,
-        source_id     AS ss_match_id,
-        league,
-        season        AS season_slug
-    FROM iceberg.silver.xref_match
-    WHERE source = 'sofascore'
-      AND confidence <> 'orphan'
-),
-
 -- ===== WS team_id NUMERIC ↔ NAME bridge =====
 -- silver.whoscored_team_match.team_id is numeric ('16'); xref_team.source_id is
--- name ('Liverpool'). bronze.whoscored_schedule has both fields per row but is
--- populated only for season='2021'. For other seasons this CTE returns 0 rows
--- and the LEFT JOIN below leaves the WS block as NULL — acceptable per #95
--- decision (see CLAUDE.md / feedback_whoscored_team_id_numeric_vs_xref_name.md).
+-- name ('Liverpool'). bronze.whoscored_schedule has both fields per row.
 ws_team_name_bridge AS (
     SELECT DISTINCT
         CAST(CAST(home_team_id AS BIGINT) AS varchar) AS ws_team_id_numeric,
@@ -147,6 +132,40 @@ ws_team_name_bridge AS (
         season
     FROM iceberg.bronze.whoscored_schedule_current
     WHERE away_team_id IS NOT NULL
+),
+
+-- Forward join ws_team_name_bridge -> xref_team_ws so multiple raw spellings
+-- of the same club in one season all resolve to canonical_id without fan-out.
+ws_canonical_bridge AS (
+    SELECT
+        xtw.canonical_id,
+        wsb.league,
+        wsb.season                  AS season_slug,
+        MAX(wsb.ws_team_id_numeric) AS ws_team_id_numeric
+    FROM ws_team_name_bridge wsb
+    INNER JOIN xref_team_ws xtw
+        ON  xtw.ws_team_name = wsb.ws_team_name
+        AND xtw.league       = wsb.league
+        AND xtw.season_slug  = wsb.season
+    GROUP BY xtw.canonical_id, wsb.league, wsb.season
+),
+
+-- Forward join sofascore_team_match -> xref_team_ss per match so every raw
+-- spelling in a season resolves to canonical_id without dropping matches or
+-- fanning out.
+ss_match_team_bridge AS (
+    SELECT
+        stm.match_id,
+        xts.canonical_id,
+        stm.league,
+        stm.season            AS season_slug,
+        MAX(stm.team_id)      AS ss_team_name
+    FROM iceberg.silver.sofascore_team_match stm
+    INNER JOIN xref_team_ss xts
+        ON  xts.ss_team_name = stm.team_id
+        AND xts.league       = stm.league
+        AND xts.season_slug  = stm.season
+    GROUP BY stm.match_id, xts.canonical_id, stm.league, stm.season
 ),
 
 -- ===== v1 spine — FBref home + away (preserved as-is) =====
@@ -204,6 +223,7 @@ unioned AS (
 
 -- #404: dim_match.season is slug now ('2425'), so season_slug is just a
 -- passthrough alias — kept so the cross-source bridge JOINs below read unchanged.
+-- #913 Phase 3: is_knockout from dim_match used to NULL points for WC knockout.
 unioned_with_slug AS (
     SELECT
         u.*,
@@ -247,11 +267,11 @@ SELECT
     CAST(NULL AS integer)                                         AS shots_in_box,  -- FotMob-only, NULL since #1590
     CAST(NULL AS integer)                                         AS big_chances,   -- FotMob-only, NULL since #1590
 
-    -- ===== Expected metrics (Understat primary per RX2; FotMob then SS fallback) =====
-    ROUND(COALESCE(us.xg,          ss.expected_goals),  4)        AS xg,
-    ROUND(us.npxg, 4)                                             AS npxg,
-    -- FotMob does not expose team-grain xGA at match grain → COALESCE stays us → ss.
-    ROUND(COALESCE(us.xg_against,  ss.expected_goals_against), 4) AS xga,
+    -- ===== Expected metrics (Understat primary per RX2; SS fallback) =====
+    -- #437: xg/npxg/xga COALESCE priority rendered from source_priority.yaml.
+    ROUND(COALESCE(us.xg, ss.expected_goals), 4) AS xg,
+    ROUND(us.npxg, 4) AS npxg,
+    ROUND(COALESCE(us.xg_against, ss.expected_goals_against), 4) AS xga,
     -- xgot / xa: FotMob was the ONLY source (#97) — typed NULL since #1590.
     CAST(NULL AS double)                                          AS xgot,
     CAST(NULL AS double)                                          AS xa,
@@ -260,17 +280,16 @@ SELECT
     u.possession                                                  AS possession_pct,
     -- SofaScore official match stats primary; WhoScored SPADL aggregate fallback
     -- (WS block is NULL for current seasons until #120).
-    COALESCE(ss.total_passes,        ws.pass_total)               AS passes,
-    COALESCE(ss.accurate_passes_pct, ws.pass_pct)                 AS pass_accuracy_pct,
+    COALESCE(ss.total_passes, ws.pass_total) AS passes,
+    COALESCE(ss.accurate_passes_pct, ws.pass_pct) AS pass_accuracy_pct,
     -- touches_in_box: WhoScored (the FotMob fallback was removed in #1590).
-    ws.touches_in_box                                             AS touches_in_box,
-
+    ws.touches_in_box AS touches_in_box,
     us.deep_completions,
 
     -- ===== Pressing / defence =====
     us.ppda,
-    COALESCE(ss.total_tackles,  ws.tackle_att)                    AS tackles,
-    COALESCE(ss.interceptions,  ws.interceptions)                 AS interceptions,
+    COALESCE(ss.total_tackles, ws.tackle_att) AS tackles,
+    COALESCE(ss.interceptions, ws.interceptions) AS interceptions,
     CAST(NULL AS integer)                                         AS clearances,  -- FotMob-only, NULL since #1590
     ws.ball_recoveries,
 
@@ -317,42 +336,45 @@ LEFT JOIN iceberg.silver.understat_team_match us
     AND us.league            = u.league
     AND us.season            = u.season_slug
 
--- ===== WhoScored bridge (LEFT, fail-soft via ws_team_name_bridge) =====
-LEFT JOIN xref_team_ws xtw
-    ON  xtw.canonical_id = u.team_id
-    AND xtw.league       = u.league
-    AND xtw.season_slug  = u.season_slug
-LEFT JOIN ws_team_name_bridge wsb
-    ON  wsb.ws_team_name = xtw.ws_team_name
-    AND wsb.league       = u.league
-    AND wsb.season       = u.season_slug
+-- ===== WhoScored bridge (LEFT, fail-soft via ws_canonical_bridge) =====
+LEFT JOIN ws_canonical_bridge wcb
+    ON  wcb.canonical_id = u.team_id
+    AND wcb.league       = u.league
+    AND wcb.season_slug  = u.season_slug
 LEFT JOIN xref_match_ws xmw
     ON  xmw.match_id_canonical = u.match_id
     AND xmw.league             = u.league
     AND xmw.season_slug        = u.season_slug
 LEFT JOIN iceberg.silver.whoscored_team_match ws
     ON  ws.match_id = xmw.ws_match_id
-    AND ws.team_id  = wsb.ws_team_id_numeric
+    AND ws.team_id  = wcb.ws_team_id_numeric
     AND ws.league   = u.league
     AND ws.season   = u.season_slug
 
--- ===== SofaScore bridge (LEFT) =====
--- silver.sofascore_team_match.team_id is the team NAME, so we JOIN xref_team
--- directly (source_id = name).
-LEFT JOIN xref_team_ss xts
-    ON  xts.canonical_id = u.team_id
-    AND xts.league       = u.league
-    AND xts.season_slug  = u.season_slug
+-- ===== SofaScore bridge (LEFT, forward-resolved via ss_match_team_bridge) =====
 LEFT JOIN xref_match_ss xms
     ON  xms.match_id_canonical = u.match_id
     AND xms.league             = u.league
     AND xms.season_slug        = u.season_slug
+LEFT JOIN ss_match_team_bridge smtb
+    ON  smtb.match_id     = xms.ss_match_id
+    AND smtb.canonical_id = u.team_id
+    AND smtb.league       = u.league
+    AND smtb.season_slug  = u.season_slug
 LEFT JOIN iceberg.silver.sofascore_team_match ss
     ON  ss.match_id = xms.ss_match_id
-    AND ss.team_id  = xts.ss_team_name
+    AND ss.team_id  = smtb.ss_team_name
     AND ss.league   = u.league
     AND ss.season   = u.season_slug
 
+-- #867: opponent_id must be filtered SYMMETRICALLY with team_id. Both come from
+-- the same dim_match pair (home_team_id / away_team_id), mirrored per side; a
+-- xref_team miss on ONE team leaves that side NULL. Filtering team_id alone drops
+-- the row where the miss lands in team_id but KEEPS its twin with a NULL
+-- opponent_id — the match then carries 1 row instead of 2, breaking
+-- star_grain[fct_team_match=2rows/match] and no_nulls(opponent_id) at once.
+-- Dropping the match whole keeps "exactly 2 rows per match" true by construction;
+-- star_coverage[dim_match->fct_team_match] surfaces the dropped matches.
 WHERE u.match_id    IS NOT NULL
   AND u.team_id     IS NOT NULL
   AND u.opponent_id IS NOT NULL

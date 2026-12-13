@@ -94,8 +94,21 @@ SELECT
     COUNT_IF(action_canonical = 'foul' AND NOT COALESCE(outcome_success, FALSE)) AS fouls_committed,
 
     -- ========= Spatial =========
-    COUNT_IF(x >= 83 AND y BETWEEN 21 AND 79
-             AND action_canonical IN ('pass', 'cross', 'freekick_short', 'take_on', 'shot', 'shot_penalty', 'shot_freekick', 'dribble', 'bad_touch')) AS touches_in_box,
+    COUNT_IF(
+        x >= 83 AND y BETWEEN 21 AND 79
+        AND (
+            action_canonical IN (
+                'pass', 'cross', 'freekick_short', 'freekick_crossed',
+                'take_on', 'shot', 'shot_penalty', 'shot_freekick',
+                'dribble', 'bad_touch', 'interception', 'clearance',
+                'ball_recovery'
+            )
+            OR (
+                action_canonical = 'tackle'
+                AND COALESCE(_action_source_note, '') <> 'aerial_paired:Aerial'
+            )
+        )
+    )                                                                         AS touches_in_box,
     COUNT_IF((action_canonical IN ('tackle', 'interception', 'clearance', 'ball_recovery')
               OR (action_canonical = 'foul' AND NOT COALESCE(outcome_success, FALSE)))
              AND x < 33.33)                                                   AS defensive_actions_third,

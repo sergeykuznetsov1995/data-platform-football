@@ -109,7 +109,7 @@ WITH mh AS (
         -- match_date is raw football-data 'DD/MM/YYYY' varchar in results
         -- (legacy games stored it pre-parsed as timestamp) → parse explicitly.
         CASE
-            WHEN LENGTH(SPLIT_PART(TRIM(match_date), '/', 3)) = 2
+            WHEN REGEXP_LIKE(TRIM(match_date), '^\d{1,2}/\d{1,2}/\d{2}$')
                 THEN TRY(CAST(date_parse(TRIM(match_date), '%d/%m/%y') AS DATE))
             ELSE COALESCE(
                 TRY(CAST(date_parse(TRIM(match_date), '%d/%m/%Y') AS DATE)),

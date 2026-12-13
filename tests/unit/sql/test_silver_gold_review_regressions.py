@@ -309,7 +309,13 @@ def test_whoscored_spadl_rollups_pass_family_fouls_touches_and_grain_collapse():
             ('100', '13', '555', 'cross',            'Pass', True,  ?,    88.0, 40.0, 'ENG-Premier League', '2526'),
             ('100', '13', '556', 'corner_crossed',   'Pass', False, ?,    99.0, 22.0, 'ENG-Premier League', '2526'),
             ('100', '13', '556', 'freekick_short',   'Pass', True,  NULL, 85.0, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '556', 'freekick_crossed', 'Pass', True,  NULL, 86.0, 48.0, 'ENG-Premier League', '2526'),
             ('100', '13', '556', 'shot_penalty',     'Goal', True,  NULL, 88.5, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '555', 'interception',     'Interception', True, NULL, 89.0, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '555', 'clearance',        'Clearance',    True, NULL, 90.0, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '555', 'ball_recovery',    'BallRecovery', True, NULL, 91.0, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '555', 'tackle',           'Tackle',       True, NULL, 92.0, 50.0, 'ENG-Premier League', '2526'),
+            ('100', '13', '555', 'tackle',           'aerial_paired:Aerial', True, NULL, 92.0, 50.0, 'ENG-Premier League', '2526'),
             ('100', '13', '555', 'foul',             'Foul', False, NULL, 20.0, 50.0, 'ENG-Premier League', '2526'),
             ('100', '13', '555', 'foul',             'Foul', True,  NULL, 20.0, 50.0, 'ENG-Premier League', '2526')
         """,
@@ -333,13 +339,15 @@ def test_whoscored_spadl_rollups_pass_family_fouls_touches_and_grain_collapse():
     )
     cur = con.execute(tm_sql)
     tm_row = dict(zip([d[0] for d in cur.description], cur.fetchone()))
-    assert tm_row["pass_total"] == 4
-    assert tm_row["pass_ok"] == 3
+    assert tm_row["pass_total"] == 5
+    assert tm_row["pass_ok"] == 4
     assert tm_row["key_passes_ws"] == 2
     assert tm_row["fouls_committed"] == 1
     assert tm_row["defensive_actions_third"] == 1
-    # cross (88,40), freekick_short (85,50), shot_penalty (88.5,50) are in box; corner_crossed is not in touches_in_box
-    assert tm_row["touches_in_box"] == 3
+    # In-box touches: cross, freekick_short, freekick_crossed, shot_penalty,
+    # interception, clearance, ball_recovery, ground tackle (8 total);
+    # corner_crossed and aerial_paired:Aerial tackle are excluded.
+    assert tm_row["touches_in_box"] == 8
 
     ps_sql = (SILVER_DIR / "whoscored_player_season_aggregate.sql").read_text(
         encoding="utf-8"
@@ -354,10 +362,10 @@ def test_whoscored_spadl_rollups_pass_family_fouls_touches_and_grain_collapse():
     ps_rows = [dict(zip([d[0] for d in cur2.description], r)) for r in cur2.fetchall()]
     assert len(ps_rows) == 1
     assert ps_rows[0]["canonical_id"] == "fb_canon1"
-    assert ps_rows[0]["pass_total"] == 4
-    assert ps_rows[0]["pass_ok"] == 3
+    assert ps_rows[0]["pass_total"] == 5
+    assert ps_rows[0]["pass_ok"] == 4
     assert ps_rows[0]["fouls_committed"] == 1
-    assert ps_rows[0]["touches_in_box"] == 3
+    assert ps_rows[0]["touches_in_box"] == 8
 
 
 def test_fct_player_match_audit_penalty_diffs_use_penalty_goals():
@@ -609,6 +617,7 @@ def test_matchhistory_two_digit_year_bad_date_wide_odds_and_euro_slug():
     sql = _collapse_call(_collapse_call(raw_sql, "to_utf8"), "to_hex")
     sql = re.sub(r"\bxxhash64\b", "md5", sql, flags=re.IGNORECASE)
     sql = re.sub(r"\bdate_parse\b", "strptime", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bregexp_like\s*\(", "regexp_matches(", sql, flags=re.IGNORECASE)
     sql = sql.replace("iceberg.bronze.", "bronze.").replace("iceberg.silver.", "silver.")
     cur = con.execute(sql)
     rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
@@ -882,12 +891,17 @@ def test_transfermarkt_transfers_diacritics_null_unknown_and_v2_dedup():
         )
         """
     )
-    # Same transfer scraped in two different (league, season) partitions + accented club + NULL club
+    # 1) Same career transfer scraped in two (league, season) partitions -> 1 row in Silver (C2)
+    # 2) Two raw rows for same player+date whose to_club_name (NULL vs '-') both canonicalize to 'tm_unknown' -> 1 row in Gold fct_transfer (C2)
+    # 3) Polish/Czech/German diacritics: Wisła Kraków, Viktoria Plzeň, Preußen Münster (I2)
     con.execute(
         """
         INSERT INTO bronze.transfermarkt_transfers VALUES
-            ('p1', DATE '2025-07-01', '2526', '13', 'Atletico Madrid', NULL, NULL, 'free transfer', NULL, 10000000, FALSE, 'ENG-Premier League', TIMESTAMP '2026-06-01 00:00:00'),
-            ('p1', DATE '2025-07-01', '2425', '13', 'Atletico Madrid', NULL, NULL, 'free transfer', NULL, 10000000, FALSE, 'ESP-La Liga',        TIMESTAMP '2026-06-01 00:00:00')
+            ('p1', DATE '2025-07-01', '2526', '13', 'Atletico Madrid', NULL, NULL, 'free transfer', NULL, 10000000, FALSE, 'ENG-Premier League', TIMESTAMP '2026-06-02 00:00:00'),
+            ('p1', DATE '2025-07-01', '2425', '13', 'Atletico Madrid', NULL, NULL, 'free transfer', NULL, 10000000, FALSE, 'ESP-La Liga',        TIMESTAMP '2026-06-01 00:00:00'),
+            ('p1', DATE '2025-07-01', '2526', '13', 'Atletico Madrid', '',   '-',  'free transfer', NULL, 9000000,  FALSE, 'ENG-Premier League', TIMESTAMP '2026-06-01 00:00:00'),
+            ('p2', DATE '2025-07-10', '2526', '101', 'Wisła Kraków',    '102', 'Viktoria Plzeň',  '€1.0m', 1000000, 1200000, FALSE, 'GER-Bundesliga', TIMESTAMP '2026-06-02 00:00:00'),
+            ('p3', DATE '2025-07-11', '2526', '103', 'Preußen Münster', '13',  'Atletico Madrid', 'loan',  NULL,    800000,  FALSE, 'GER-Bundesliga', TIMESTAMP '2026-06-02 00:00:00')
         """
     )
     rendered = render_sql_template(
@@ -896,22 +910,40 @@ def test_transfermarkt_transfers_diacritics_null_unknown_and_v2_dedup():
     )
     silver_sql = _transpile_iceberg(rendered)
     con.execute(f"CREATE TABLE silver.transfermarkt_transfers AS {silver_sql}")
-    s_rows = con.execute("SELECT from_club_id_canonical, league, season FROM silver.transfermarkt_transfers").fetchall()
-    assert len(s_rows) == 2
-    assert {r[0] for r in s_rows} == {"atletico_madrid"}
+    s_rows = con.execute(
+        """
+        SELECT player_id, from_club_name, to_club_name, from_club_id_canonical, league, season
+        FROM silver.transfermarkt_transfers
+        ORDER BY player_id, COALESCE(to_club_name, '')
+        """
+    ).fetchall()
+    # Career duplicate across ('ENG-Premier League','2526') & ('ESP-La Liga','2425') collapsed to 1 row
+    p1_null_rows = [r for r in s_rows if r[0] == "p1" and r[2] is None]
+    assert len(p1_null_rows) == 1
+    assert p1_null_rows[0][3] == "atletico_madrid"
+    assert p1_null_rows[0][4:] == ("ENG-Premier League", "2526")
 
-    # Legacy Gold fct_transfer: NULL to_club_name -> 'tm_unknown' (never NULL)
+    # Legacy Gold fct_transfer: post-canonicalization dedup + diacritic slugs + 'tm_unknown'
     gold_legacy_sql = _transpile_iceberg(
         (GOLD_DIR / "fct_transfer.sql").read_text(encoding="utf-8")
     )
     g_rows = con.execute(gold_legacy_sql).fetchall()
     g_cols = [d[0] for d in con.description]
-    assert len(g_rows) == 2
+    by_player = {}
     for gr in (dict(zip(g_cols, r)) for r in g_rows):
-        assert gr["from_team_id"] == "atletico_madrid"
-        assert gr["to_team_id"] == "tm_unknown"
+        pk = (gr["player_id"], gr["transfer_date"], gr["from_team_id"], gr["to_team_id"])
+        assert pk not in by_player, f"Duplicate PK in fct_transfer: {pk}"
+        by_player[gr["player_id"]] = gr
+    assert len(by_player) == 3
+    assert by_player["tm_p1"]["from_team_id"] == "atletico_madrid"
+    assert by_player["tm_p1"]["to_team_id"] == "tm_unknown"
+    assert by_player["tm_p1"]["market_value_at_transfer_eur"] == 10000000
+    assert by_player["tm_p2"]["from_team_id"] == "tm_wisla_krakow"
+    assert by_player["tm_p2"]["to_team_id"] == "tm_viktoria_plzen"
+    assert by_player["tm_p3"]["from_team_id"] == "tm_preussen_munster"
+    assert by_player["tm_p3"]["to_team_id"] == "atletico_madrid"
 
-    # V2 Gold fct_transfer_v2: NULL club fallback + post-canonicalization dedup
+    # V2 Gold fct_transfer_v2: NULL club fallback + post-canonicalization dedup + diacritic parity
     con.execute(
         """
         CREATE TABLE silver.transfermarkt_transfer_events_v2 (
@@ -928,7 +960,9 @@ def test_transfermarkt_transfers_diacritics_null_unknown_and_v2_dedup():
         """
         INSERT INTO silver.transfermarkt_transfer_events_v2 VALUES
             ('tr_1', 'fb_p1', '10', DATE '2025-07-01', '2526', 'arsenal', '11', 'Arsenal', NULL, NULL, NULL, 100, 200, FALSE, FALSE, TIMESTAMP '2026-06-01 00:00:00'),
-            ('tr_2', 'fb_p1', '10', DATE '2025-07-01', '2526', 'arsenal', '99', 'Arsenal FC', NULL, '', '-', 150, 200, FALSE, FALSE, TIMESTAMP '2026-06-02 00:00:00')
+            ('tr_2', 'fb_p1', '10', DATE '2025-07-01', '2526', 'arsenal', '99', 'Arsenal FC', NULL, '', '-', 150, 200, FALSE, FALSE, TIMESTAMP '2026-06-02 00:00:00'),
+            ('tr_3', 'fb_p2', '20', DATE '2025-07-10', '2526', NULL, NULL, 'Wisła Kraków', NULL, NULL, 'Viktoria Plzeň', 500, 600, FALSE, FALSE, TIMESTAMP '2026-06-02 00:00:00'),
+            ('tr_4', 'fb_p3', '30', DATE '2025-07-11', '2526', NULL, '',   'Preußen Münster', 'arsenal', '11', 'Arsenal', NULL, 400, TRUE, FALSE, TIMESTAMP '2026-06-02 00:00:00')
         """
     )
     v2_sql = _transpile_iceberg(
@@ -936,33 +970,307 @@ def test_transfermarkt_transfers_diacritics_null_unknown_and_v2_dedup():
     )
     v2_rows = con.execute(v2_sql).fetchall()
     v2_cols = [d[0] for d in con.description]
-    assert len(v2_rows) == 1
-    v2_row = dict(zip(v2_cols, v2_rows[0]))
-    assert v2_row["transfer_id"] == "tr_2"
-    assert v2_row["to_team_id"] == "tm_unknown"
+    v2_by_id = {
+        r["transfer_id"]: r for r in (dict(zip(v2_cols, row)) for row in v2_rows)
+    }
+    assert set(v2_by_id) == {"tr_2", "tr_3", "tr_4"}
+    assert v2_by_id["tr_2"]["to_team_id"] == "tm_unknown"
+    assert v2_by_id["tr_3"]["from_team_id"] == "tm_wisla_krakow"
+    assert v2_by_id["tr_3"]["to_team_id"] == "tm_viktoria_plzen"
+    assert v2_by_id["tr_4"]["from_team_id"] == "tm_preussen_munster"
 
 
-def test_reverse_xref_team_ctes_are_grouped_to_prevent_fanout():
+def test_gold_facts_in_scope_and_season_format_pairing_gate():
+    """I1: out-of-scope dim_competition rows (e.g. RUS-Premier League) and
+    cross-product (league, season) pairs ('ENG-Premier League'+'2026',
+    'INT-World Cup'+'2526') are excluded while valid club split-years
+    ('1920', '2021', '2526') and World Cup single-year ('2026') survive."""
+    con = duckdb.connect()
+    con.execute("CREATE SCHEMA silver")
+    con.execute("CREATE SCHEMA gold")
+    con.execute("CREATE TABLE gold.dim_competition (league VARCHAR)")
+    con.execute(
+        """
+        INSERT INTO gold.dim_competition VALUES
+            ('ENG-Premier League'),
+            ('INT-World Cup'),
+            ('RUS-Premier League'),
+            ('NED-Eredivisie')
+        """
+    )
+    con.execute("CREATE TABLE gold.dim_season (season VARCHAR)")
+    con.execute(
+        """
+        INSERT INTO gold.dim_season VALUES
+            ('1920'), ('2021'), ('2526'), ('2026')
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.capology_player_salaries (
+            canonical_id VARCHAR, player_slug VARCHAR, player_name VARCHAR,
+            club_name VARCHAR, club_slug VARCHAR, league VARCHAR, season VARCHAR,
+            position VARCHAR, age BIGINT, status VARCHAR, active BOOLEAN,
+            is_loan BOOLEAN, currency VARCHAR, weekly_gross_gbp BIGINT,
+            annual_gross_gbp BIGINT, weekly_gross_eur BIGINT, annual_gross_eur BIGINT,
+            weekly_gross_usd BIGINT, annual_gross_usd BIGINT, verified BOOLEAN,
+            _bronze_ingested_at TIMESTAMP
+        )
+        """
+    )
+    for idx, (lg, sn) in enumerate(
+        [
+            ("ENG-Premier League", "1920"),  # valid split-year starting with '19'
+            ("ENG-Premier League", "2021"),  # valid split-year starting with '20'
+            ("ENG-Premier League", "2526"),  # valid split-year
+            ("INT-World Cup", "2026"),       # valid single-year
+            ("RUS-Premier League", "2526"),  # in dim_competition, but in_scope: false -> EXCLUDED
+            ("ENG-Premier League", "2026"),  # cross-product club + single-year -> EXCLUDED
+            ("INT-World Cup", "2526"),       # cross-product WC + split-year -> EXCLUDED
+            ("INT-World Cup", "2021"),       # split-year pattern on WC -> EXCLUDED
+        ]
+    ):
+        con.execute(
+            """
+            INSERT INTO silver.capology_player_salaries VALUES
+                (NULL, ?, 'Player', 'Arsenal', 'arsenal', ?, ?, 'FW', 24, 'Active',
+                 TRUE, FALSE, 'GBP', 10000, 520000, 12000, 624000, 13000, 676000,
+                 TRUE, TIMESTAMP '2026-06-01 00:00:00')
+            """,
+            [f"slug-{idx}", lg, sn],
+        )
+
+    sal_sql = _transpile_iceberg(
+        (GOLD_DIR / "fct_player_salary.sql").read_text(encoding="utf-8")
+    )
+    surviving = {
+        (r[0], r[1])
+        for r in con.execute(
+            f"SELECT league, season FROM ({sal_sql}) q"
+        ).fetchall()
+    }
+    assert surviving == {
+        ("ENG-Premier League", "1920"),
+        ("ENG-Premier League", "2021"),
+        ("ENG-Premier League", "2526"),
+        ("INT-World Cup", "2026"),
+    }
+
+
+def test_forward_xref_team_joins_sum_dual_spellings_without_fanout():
+    """I3: when a club has two raw spellings in SofaScore/Capology within one
+    season ('Wolves' and 'Wolverhampton'), forward xref_team joins aggregate
+    BOTH spellings into one canonical row instead of dropping one via MAX(source_id)."""
     from utils.medallion_config import render_fact_sql
 
-    tm_sql = _strip_comments(
-        render_fact_sql(GOLD_DIR / "fct_team_match.sql.j2", "fct_team_match")
+    rendered = render_fact_sql(
+        GOLD_DIR / "fct_team_season_stats.sql.j2", "fct_team_season_stats"
     )
-    tm_audit_sql = _strip_comments(
-        (GOLD_DIR / "fct_team_match_audit.sql").read_text(encoding="utf-8")
+    sql = _transpile_iceberg(
+        re.sub(r"\bregexp_like\s*\(", "regexp_matches(", rendered, flags=re.IGNORECASE)
     )
-    ts_sql = _strip_comments(
-        render_fact_sql(
-            GOLD_DIR / "fct_team_season_stats.sql.j2", "fct_team_season_stats"
+
+    con = duckdb.connect()
+    for sch in ("bronze", "silver", "gold"):
+        con.execute(f"CREATE SCHEMA {sch}")
+    con.execute("CREATE TABLE gold.dim_competition (league VARCHAR)")
+    con.execute("INSERT INTO gold.dim_competition VALUES ('ENG-Premier League')")
+    con.execute("CREATE TABLE gold.dim_season (season VARCHAR)")
+    con.execute("INSERT INTO gold.dim_season VALUES ('2526')")
+    con.execute(
+        """
+        CREATE TABLE silver.xref_team (
+            source VARCHAR, source_id VARCHAR, canonical_id VARCHAR,
+            league VARCHAR, season VARCHAR, confidence VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO silver.xref_team VALUES
+            ('fbref',     'Wolves',        'wolverhampton_wanderers', 'ENG-Premier League', '2526', 'exact'),
+            ('sofascore', 'Wolves',        'wolverhampton_wanderers', 'ENG-Premier League', '2526', 'name_alias'),
+            ('sofascore', 'Wolverhampton', 'wolverhampton_wanderers', 'ENG-Premier League', '2526', 'name_alias'),
+            ('capology',  'Wolves',        'wolverhampton_wanderers', 'ENG-Premier League', '2526', 'name_alias'),
+            ('capology',  'Wolverhampton', 'wolverhampton_wanderers', 'ENG-Premier League', '2526', 'name_alias')
+        """
+    )
+
+    # Auto-build minimal typed tables from the parsed AST for all referenced tables,
+    # then populate fbref_team_season_profile, sofascore_team_match, and capology_player_salaries.
+    ast = sqlglot.parse_one(rendered, read="trino")
+    cte_names = {c.alias_or_name.lower() for c in ast.find_all(sqlglot.exp.CTE)}
+    alias_to_table: dict[str, str] = {}
+    table_cols: dict[str, set[str]] = {}
+    for tbl in ast.find_all(sqlglot.exp.Table):
+        if not tbl.db:
+            continue
+        key = f"{tbl.db}.{tbl.name}"
+        if tbl.name.lower() in cte_names:
+            continue
+        table_cols.setdefault(key, set())
+        alias = (tbl.alias_or_name or tbl.name).lower()
+        alias_to_table[alias] = key
+    for col in ast.find_all(sqlglot.exp.Column):
+        t_alias = (col.table or "").lower()
+        if t_alias in alias_to_table:
+            table_cols[alias_to_table[t_alias]].add(col.name)
+    # Unqualified columns inside single-table CTEs
+    for cte in ast.find_all(sqlglot.exp.CTE):
+        cte_tbls = {
+            f"{t.db}.{t.name}"
+            for t in cte.find_all(sqlglot.exp.Table)
+            if t.db and t.name.lower() not in cte_names
+        }
+        if len(cte_tbls) == 1:
+            only_tbl = next(iter(cte_tbls))
+            for col in cte.find_all(sqlglot.exp.Column):
+                if not col.table:
+                    table_cols[only_tbl].add(col.name)
+
+    str_cols = {
+        "team", "team_id", "team_id_canonical", "team_id_raw", "canonical_id",
+        "league", "season", "source", "source_id", "confidence", "club_name",
+        "home_team", "away_team", "_action_source_note", "qualifiers_raw",
+    }
+    for full_tbl, cols in table_cols.items():
+        if full_tbl in ("gold.dim_competition", "gold.dim_season", "silver.xref_team"):
+            continue
+        col_defs = ", ".join(
+            f'"{c}" VARCHAR' if c in str_cols else f'"{c}" DOUBLE'
+            for c in sorted(cols)
+        )
+        con.execute(f"CREATE TABLE {full_tbl} ({col_defs})")
+
+    con.execute(
+        """
+        INSERT INTO silver.fbref_team_season_profile (team, league, season)
+        VALUES ('Wolves', 'ENG-Premier League', '2526')
+        """
+    )
+    # 2 matches spelled 'Wolves' (100 passes each) + 3 matches spelled 'Wolverhampton' (100 passes each)
+    for _ in range(2):
+        con.execute(
+            """
+            INSERT INTO silver.sofascore_team_match (team_id, league, season, total_passes, accurate_passes, corner_kicks)
+            VALUES ('Wolves', 'ENG-Premier League', '2526', 100, 80, 4)
+            """
+        )
+    for _ in range(3):
+        con.execute(
+            """
+            INSERT INTO silver.sofascore_team_match (team_id, league, season, total_passes, accurate_passes, corner_kicks)
+            VALUES ('Wolverhampton', 'ENG-Premier League', '2526', 100, 85, 6)
+            """
+        )
+    # Capology wages split across both spellings
+    con.execute(
+        """
+        INSERT INTO silver.capology_player_salaries (club_name, league, season, annual_gross_gbp, annual_gross_eur)
+        VALUES
+            ('Wolves',        'ENG-Premier League', '2526', 1000000, 1200000),
+            ('Wolverhampton', 'ENG-Premier League', '2526', 2500000, 3000000)
+        """
+    )
+
+    cur = con.execute(sql)
+    rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+    assert len(rows) == 1
+    assert rows[0]["team_id"] == "wolverhampton_wanderers"
+    assert rows[0]["matches"] == 5
+    assert rows[0]["total_passes"] == 500
+    assert rows[0]["corner_kicks"] == 26
+    assert rows[0]["total_wage_bill_gbp"] == 3500000
+    assert rows[0]["total_wage_bill_eur"] == 4200000
+
+
+def test_transfermarkt_team_season_market_value_v2_9899_century_cutoff():
+    """I4: split_year '9899' with NULL end_date resolves cutoff DATE '1999-06-30'
+    (70-pivot century rule) instead of DATE '2099-06-30'."""
+    con = duckdb.connect()
+    con.execute("CREATE SCHEMA silver")
+    con.execute(
+        """
+        CREATE TABLE silver.transfermarkt_competition_editions_v2 (
+            competition_id VARCHAR, edition_id VARCHAR, end_date DATE,
+            season_format VARCHAR, canonical_season VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO silver.transfermarkt_competition_editions_v2 VALUES
+            ('GB1', '1998', NULL, 'split_year', '9899')
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.xref_team (
+            source VARCHAR, source_id VARCHAR, canonical_id VARCHAR,
+            league VARCHAR, season VARCHAR, confidence VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.transfermarkt_player_team_season_assignment_v2 (
+            competition_id VARCHAR, edition_id VARCHAR, player_id VARCHAR,
+            canonical_id VARCHAR, club_id VARCHAR, team_id VARCHAR,
+            club_name VARCHAR, membership_count BIGINT, assignment_status VARCHAR,
+            latest_transfer_date DATE, league VARCHAR, season VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO silver.transfermarkt_player_team_season_assignment_v2 VALUES
+            ('GB1', '1998', 'p98', 'fb_p98', '11', 'arsenal', 'Arsenal',
+             1, 'single_membership', NULL, 'ENG-Premier League', '9899')
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.transfermarkt_squad_memberships_v2 (
+            competition_id VARCHAR, edition_id VARCHAR, club_id VARCHAR,
+            club_name VARCHAR, player_id VARCHAR, league VARCHAR, season VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.transfermarkt_market_value_points_v2 (
+            player_id VARCHAR, mv_date DATE, value_eur BIGINT,
+            _bronze_ingested_at TIMESTAMP, _batch_id VARCHAR, source_body_hash VARCHAR
+        )
+        """
+    )
+    con.execute(
+        """
+        INSERT INTO silver.transfermarkt_market_value_points_v2 VALUES
+            ('p98', DATE '1999-05-15', 15000000, TIMESTAMP '2026-01-01 00:00:00', 'b1', 'h1'),
+            ('p98', DATE '2005-01-01', 99000000, TIMESTAMP '2026-01-01 00:00:00', 'b2', 'h2')
+        """
+    )
+    con.execute(
+        """
+        CREATE TABLE silver.transfermarkt_player_attribute_observations_v2 (
+            competition_id VARCHAR, edition_id VARCHAR, club_id VARCHAR,
+            player_id VARCHAR, market_value_eur BIGINT, observed_at TIMESTAMP,
+            _bronze_ingested_at TIMESTAMP, _batch_id VARCHAR, source_body_hash VARCHAR
+        )
+        """
+    )
+    sql = _transpile_iceberg(
+        (GOLD_DIR / "transfermarkt_team_season_market_value_v2.sql").read_text(
+            encoding="utf-8"
         )
     )
-    ts_audit_sql = _strip_comments(
-        (GOLD_DIR / "fct_team_season_stats_audit.sql").read_text(encoding="utf-8")
-    )
-    for body in (tm_sql, tm_audit_sql):
-        assert body.count("GROUP BY canonical_id, league, season") >= 3
-    assert ts_sql.count("GROUP BY canonical_id, league, season") >= 3
-    assert ts_audit_sql.count("GROUP BY canonical_id, league, season") >= 2
+    cur = con.execute(sql)
+    rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
+    assert len(rows) == 1
+    assert rows[0]["team_id"] == "arsenal"
+    assert rows[0]["season"] == "9899"
+    assert rows[0]["squad_market_value_eur"] == 15000000
 
 
 def test_whoscored_spadl_and_fotmob_id_and_decimal_guards():

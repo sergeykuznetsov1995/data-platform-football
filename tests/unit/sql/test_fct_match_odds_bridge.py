@@ -104,6 +104,7 @@ def _translate(sql: str) -> str:
     sql = _collapse_call(sql, "to_utf8")
     sql = _collapse_call(sql, "to_hex")
     sql = re.sub(r"\bxxhash64\b", "md5", sql, flags=re.IGNORECASE)
+    sql = re.sub(r"\bregexp_like\s*\(", "regexp_matches(", sql, flags=re.IGNORECASE)
     # Trino date_parse(x, fmt) → DuckDB strptime(x, fmt) (same %d/%m/%Y codes).
     sql = re.sub(r"\bdate_parse\b", "strptime", sql, flags=re.IGNORECASE)
     sql = sql.replace("timestamp(6)", "timestamp")

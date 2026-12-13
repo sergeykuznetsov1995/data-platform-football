@@ -48,9 +48,9 @@ WITH aliases AS (
     SELECT
         REGEXP_REPLACE(
             translate(
-                replace(replace(LOWER(TRIM(raw_name)), 'æ', 'ae'), 'œ', 'oe'),
+                replace(replace(replace(LOWER(TRIM(raw_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
                 'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-                'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
             ),
             '\s+',
             ' '
@@ -71,16 +71,16 @@ bronze_dedup AS (
             b.*,
             ROW_NUMBER() OVER (
                 PARTITION BY
-                    league,
-                    season,
                     player_id,
                     transfer_date,
-                    COALESCE(NULLIF(TRIM(from_club_id), ''), COALESCE(TRIM(from_club_name), '')),
-                    COALESCE(NULLIF(TRIM(to_club_id), ''), COALESCE(TRIM(to_club_name), ''))
+                    COALESCE(from_club_name, ''),
+                    COALESCE(to_club_name, '')
                 ORDER BY
                     _ingested_at DESC,
-                    COALESCE(fee_eur, -1) DESC,
-                    COALESCE(fee_text, '') DESC
+                    season DESC,
+                    league ASC,
+                    COALESCE(from_club_id, '') DESC,
+                    COALESCE(to_club_id, '') DESC
             ) AS rn
         FROM iceberg.bronze.transfermarkt_transfers b
         WHERE player_id IS NOT NULL
@@ -109,9 +109,9 @@ SELECT
          THEN NULLIF(
              TRIM(BOTH '_' FROM REGEXP_REPLACE(
                  translate(
-                     replace(replace(LOWER(TRIM(a_from.canonical_name)), 'æ', 'ae'), 'œ', 'oe'),
+                     replace(replace(replace(LOWER(TRIM(a_from.canonical_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
                      'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-                     'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                     'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
                  ),
                  '[^a-z0-9]+',
                  '_'
@@ -123,9 +123,9 @@ SELECT
          THEN NULLIF(
              TRIM(BOTH '_' FROM REGEXP_REPLACE(
                  translate(
-                     replace(replace(LOWER(TRIM(a_to.canonical_name)), 'æ', 'ae'), 'œ', 'oe'),
+                     replace(replace(replace(LOWER(TRIM(a_to.canonical_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
                      'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-                     'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                     'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
                  ),
                  '[^a-z0-9]+',
                  '_'
@@ -160,9 +160,9 @@ LEFT JOIN xp
 LEFT JOIN aliases a_from
     ON a_from.norm_raw_name = REGEXP_REPLACE(
         translate(
-            replace(replace(LOWER(TRIM(b.from_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+            replace(replace(replace(LOWER(TRIM(b.from_club_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
             'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+            'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
         ),
         '\s+',
         ' '
@@ -170,9 +170,9 @@ LEFT JOIN aliases a_from
 LEFT JOIN aliases a_to
     ON a_to.norm_raw_name = REGEXP_REPLACE(
         translate(
-            replace(replace(LOWER(TRIM(b.to_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+            replace(replace(replace(LOWER(TRIM(b.to_club_name)), 'æ', 'ae'), 'œ', 'oe'), 'ß', 'ss'),
             'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
-            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+            'aaaaaaaaacccddeeeeeeeeegghiiiiiilmnnnoooooooorrsssttuuuuuuuuuwxyyzzz'
         ),
         '\s+',
         ' '
