@@ -13,6 +13,7 @@ and no normalized table may omit a grain or natural key.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -183,6 +184,15 @@ class DQQuery:
     sql: str
     expected_value: float | int
     comparator: str = "eq"
+
+
+@dataclass(frozen=True)
+class BatchedDQQuery:
+    """One Trino SQL query returning one scalar column per logical DQQuery (#2127)."""
+
+    name: str
+    sql: str
+    checks: tuple[DQQuery, ...]
 
 
 @dataclass(frozen=True)
@@ -2049,6 +2059,396 @@ def build_bronze_partition_dq_queries(
     return queries
 
 
+def _natural_key_sql_parts(
+    doc: Mapping[str, Any], table_name: str
+) -> tuple[str, str]:
+    """Return ``(key_sql, null_predicate)`` for one league/season Bronze table."""
+
+    spec = doc["tables"][table_name]
+    if spec.get("partition_columns") != ["league", "season"]:
+        raise SofaScoreContractError(
+            "committed-state duplicate table is not league/season "
+            f"partitioned: {table_name}"
+        )
+    compatibility = doc.get("bronze_compatibility_columns", {})
+    if table_name.startswith("bronze."):
+        compatibility = compatibility.get(table_name.rsplit(".", 1)[-1], [])
+    else:
+        compatibility = []
+    fallbacks = [
+        pair
+        for pair in compatibility
+        if len(pair) == 2 and pair[0] in spec["natural_key"]
+    ]
+    if len(fallbacks) > 1:
+        raise SofaScoreContractError(
+            "natural key has multiple compatibility fallbacks: "
+            f"{table_name}"
+        )
+    if fallbacks:
+        id_column, fallback_column = fallbacks[0]
+        coalesce = f'COALESCE("{id_column}", "{fallback_column}")'
+        key_sql = ", ".join(
+            coalesce if column == id_column else f'"{column}"'
+            for column in spec["natural_key"]
+        )
+        null_predicate = f"{coalesce} IS NULL OR trim({coalesce}) = ''"
+    else:
+        key_sql = ", ".join(f'"{column}"' for column in spec["natural_key"])
+        null_predicate = " OR ".join(
+            f'"{column}" IS NULL OR trim(CAST("{column}" AS varchar)) = \'\''
+            for column in spec["natural_key"]
+        )
+    return key_sql, null_predicate
+
+
+def build_batched_bronze_partition_dq_queries(
+    league: str,
+    season: str,
+    source_tournament_id: str | int,
+    source_season_id: str | int,
+    *,
+    contract: Mapping[str, Any] | None = None,
+    require_complete: bool = True,
+    require_player_universe: bool = True,
+    verify_unstarted_season: bool = False,
+    shared_source_season_ids: Sequence[str | int] = (),
+) -> list[BatchedDQQuery]:
+    """Consolidate Bronze DQ gates into minimal single-scan queries (#2127).
+
+    Returns the exact same logical checks and scalar expectations as
+    ``build_bronze_partition_dq_queries`` while collapsing multiple per-table
+    scans (e.g. 10 scans of ``bronze.sofascore_schedule`` -> 2 scans, 2 scans
+    of ``ops.sofascore_capture_manifest`` -> 1 scan, 3-4 scans of every other
+    Bronze table -> 1-2 scans) so SofaScore stays well below the 1,440
+    scans/day Trino norm without weakening any DQ check.
+    """
+
+    doc = contract or load_coverage_contract()
+    canonical_queries = build_bronze_partition_dq_queries(
+        league,
+        season,
+        source_tournament_id,
+        source_season_id,
+        contract=doc,
+        require_complete=require_complete,
+        require_player_universe=require_player_universe,
+        verify_unstarted_season=verify_unstarted_season,
+        shared_source_season_ids=shared_source_season_ids,
+    )
+    by_name = {query.name: query for query in canonical_queries}
+    allowed_source_seasons = _allowed_source_seasons(
+        source_season_id, shared_source_season_ids
+    )
+    parts = _required_endpoint_completeness_parts(
+        doc, league, season, source_tournament_id, source_season_id
+    )
+    league_sql = parts["league_sql"]
+    season_sql = parts["season_sql"]
+    scope = f"league = {league_sql} AND season = {season_sql}"
+
+    schedule_season_mismatch = _source_id_outside_set(
+        "season_id", allowed_source_seasons
+    )
+    event_lineage_season_mismatch = _source_id_outside_set(
+        "source_season_id", allowed_source_seasons
+    )
+    event_payload_season_mismatch = _source_id_outside_set(
+        "season_id", allowed_source_seasons
+    )
+    event_season_disagreement = (
+        ""
+        if len(allowed_source_seasons) == 1
+        else " OR (TRY_CAST(source_season_id AS double) <> TRY_CAST(season_id AS double))"
+    )
+    unknown_source_season_pred = (
+        "source_season_id IS NOT NULL "
+        "AND trim(CAST(source_season_id AS varchar)) <> '' "
+        f"AND ({_source_id_outside_set('source_season_id', allowed_source_seasons)})"
+    )
+    skeleton_schedule_pred = (
+        "game_id IS NULL OR "
+        "COALESCE(NULLIF(TRIM(CAST(home_team_name AS varchar)), ''), "
+        "NULLIF(TRIM(CAST(home_team AS varchar)), '')) IS NULL OR "
+        "COALESCE(NULLIF(TRIM(CAST(away_team_name AS varchar)), ''), "
+        "NULLIF(TRIM(CAST(away_team AS varchar)), '')) IS NULL OR "
+        "(start_timestamp IS NULL AND date IS NULL) OR "
+        "COALESCE(NULLIF(TRIM(CAST(home_team_name AS varchar)), ''), "
+        "NULLIF(TRIM(CAST(home_team AS varchar)), '')) = "
+        "COALESCE(NULLIF(TRIM(CAST(away_team_name AS varchar)), ''), "
+        "NULLIF(TRIM(CAST(away_team AS varchar)), ''))"
+    )
+    lineage_set = set(SOURCE_SEASON_LINEAGE_TABLES)
+    batches: list[BatchedDQQuery] = []
+
+    for table_name in doc["committed_state_dq"]["duplicate_tables"]:
+        if not table_name.startswith("bronze."):
+            continue
+        key_sql, null_predicate = _natural_key_sql_parts(doc, table_name)
+
+        if table_name == "bronze.sofascore_schedule":
+            # One league-scoped scan covers all single-table schedule checks
+            # plus the cross-season game_id conflict check.
+            sched_cols = [
+                "league",
+                "season",
+                "game_id",
+                "season_id",
+                "home_team_name",
+                "home_team",
+                "away_team_name",
+                "away_team",
+                "start_timestamp",
+                "date",
+            ]
+            if verify_unstarted_season:
+                sched_cols.append("status_type")
+            sched_select_sql = ", ".join(f's."{c}"' for c in dict.fromkeys(sched_cols))
+            checks: list[DQQuery] = [
+                by_name["duplicate_natural_key[bronze.sofascore_schedule]"],
+                by_name["null_natural_key[bronze.sofascore_schedule]"],
+                by_name["skeleton_schedule_rows"],
+                by_name["schedule_season_mismatches"],
+                by_name["schedule_game_id_season_conflicts"],
+            ]
+            exprs = [
+                f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND sub._nk_rn = 2 THEN 1 ELSE 0 END), 0)",
+                f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND ({null_predicate}) THEN 1 ELSE 0 END), 0)",
+                f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND ({skeleton_schedule_pred}) THEN 1 ELSE 0 END), 0)",
+                f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND ({schedule_season_mismatch}) THEN 1 ELSE 0 END), 0)",
+                "COALESCE(SUM(CASE WHEN sub._gid_rn = 1 AND sub._gid_min_season <> sub._gid_max_season THEN 1 ELSE 0 END), 0)",
+            ]
+            inner_extra = ""
+            if verify_unstarted_season:
+                checks.append(by_name["unstarted_season_has_no_finished_matches"])
+                inner_extra = (
+                    ", CASE WHEN LOWER(COALESCE(s.status_type, '')) = 'finished' "
+                    f"AND ({parts['own_schedule_rows']}) THEN 1 ELSE 0 END AS _own_fin"
+                )
+                exprs.append(
+                    f"COALESCE(SUM(CASE WHEN sub.season = {season_sql} AND sub._own_fin = 1 THEN 1 ELSE 0 END), 0)"
+                )
+            sql = (
+                f"SELECT {', '.join(exprs)} FROM ("
+                f"SELECT {sched_select_sql}, "
+                f"ROW_NUMBER() OVER (PARTITION BY {key_sql} ORDER BY 1) AS _nk_rn, "
+                "ROW_NUMBER() OVER (PARTITION BY s.league, s.game_id ORDER BY 1) AS _gid_rn, "
+                "MIN(s.season) OVER (PARTITION BY s.league, s.game_id) AS _gid_min_season, "
+                "MAX(s.season) OVER (PARTITION BY s.league, s.game_id) AS _gid_max_season"
+                f"{inner_extra} "
+                f"FROM iceberg.bronze.sofascore_schedule s WHERE s.league = {league_sql}"
+                ") sub"
+            )
+            batches.append(
+                BatchedDQQuery(
+                    name="batch[bronze.sofascore_schedule]",
+                    sql=sql,
+                    checks=tuple(checks),
+                )
+            )
+            continue
+
+        spec = doc["tables"][table_name]
+        compat = doc.get("bronze_compatibility_columns", {}).get(
+            table_name.rsplit(".", 1)[-1], []
+        )
+        proj_cols = list(spec["natural_key"])
+        for pair in compat:
+            if len(pair) == 2 and pair[0] in spec["natural_key"]:
+                proj_cols.append(pair[1])
+        checks = [
+            by_name[f"duplicate_natural_key[{table_name}]"],
+            by_name[f"null_natural_key[{table_name}]"],
+        ]
+        exprs = [
+            "COALESCE(SUM(CASE WHEN sub._nk_rn = 2 THEN 1 ELSE 0 END), 0)",
+            f"COALESCE(SUM(CASE WHEN ({null_predicate}) THEN 1 ELSE 0 END), 0)",
+        ]
+        if table_name == "bronze.sofascore_event_participants":
+            proj_cols.append("gender")
+            checks.append(by_name["adult_men_gender_tripwire"])
+            exprs.append(
+                "COALESCE(SUM(CASE WHEN sub.gender IS NOT NULL "
+                "AND TRIM(CAST(sub.gender AS varchar)) <> 'M' THEN 1 ELSE 0 END), 0)"
+            )
+        if table_name == "bronze.sofascore_events":
+            proj_cols.extend(("source_season_id", "season_id"))
+            checks.append(by_name["event_season_mismatches"])
+            exprs.append(
+                f"COALESCE(SUM(CASE WHEN (({event_lineage_season_mismatch}) OR "
+                f"({event_payload_season_mismatch}){event_season_disagreement}) "
+                "THEN 1 ELSE 0 END), 0)"
+            )
+        if table_name in lineage_set:
+            proj_cols.append("source_season_id")
+            checks.append(by_name[f"unknown_source_season_rows[{table_name}]"])
+            exprs.append(
+                f"COALESCE(SUM(CASE WHEN ({unknown_source_season_pred}) THEN 1 ELSE 0 END), 0)"
+            )
+        if table_name == "bronze.sofascore_player_universe" and require_player_universe:
+            proj_cols.append("player_id")
+            checks.append(by_name["player_profile_expected_universe_nonempty"])
+            exprs.append("COUNT(DISTINCT sub.player_id)")
+
+        proj_select_sql = ", ".join(f't."{c}"' for c in dict.fromkeys(proj_cols))
+        sql = (
+            f"SELECT {', '.join(exprs)} FROM ("
+            f"SELECT {proj_select_sql}, ROW_NUMBER() OVER (PARTITION BY {key_sql} ORDER BY 1) AS _nk_rn "
+            f"FROM iceberg.{table_name} t WHERE {scope}"
+            ") sub"
+        )
+        batches.append(
+            BatchedDQQuery(
+                name=f"batch[{table_name}]",
+                sql=sql,
+                checks=tuple(checks),
+            )
+        )
+
+    child_tables = (
+        ("player_ratings", "sofascore_player_ratings"),
+        ("event_player_stats", "sofascore_event_player_stats"),
+        ("match_stats", "sofascore_match_stats"),
+        ("event_shotmap", "sofascore_event_shotmap"),
+    )
+    children_union = " UNION ALL ".join(
+        f"SELECT '{label}' AS tbl, CAST(match_id AS varchar) AS match_id "
+        f"FROM iceberg.bronze.{tbl} WHERE league = {league_sql} AND season = {season_sql}"
+        for label, tbl in child_tables
+    )
+    children_cte = (
+        "children AS ("
+        "SELECT match_id, "
+        + ", ".join(
+            f"COALESCE(SUM(CASE WHEN tbl = '{label}' THEN 1 ELSE 0 END), 0) AS {label}_cnt"
+            for label, _ in child_tables
+        )
+        + f" FROM ({children_union}) u GROUP BY match_id)"
+    )
+
+    if require_complete:
+        manifest_table = doc["manifest"]["table"]
+        manifest_key_cols = tuple(doc["manifest"]["natural_key"])
+        manifest_key_sql = ", ".join(f'"{col}"' for col in manifest_key_cols)
+        manifest_select_cols = tuple(
+            dict.fromkeys(
+                (
+                    *manifest_key_cols,
+                    "source_tournament_id",
+                    "source_season_id",
+                    "target_type",
+                    "target_id",
+                    "endpoint",
+                    "freshness_key",
+                    "status",
+                )
+            )
+        )
+        manifest_select_sql = ", ".join(f'"{col}"' for col in manifest_select_cols)
+        in_scope_manifest = (
+            f"m.source_tournament_id = {parts['source_tournament_sql']} "
+            f"AND m.source_season_id = {parts['source_season_sql']} "
+            "AND m.target_type = 'event' AND m.freshness_key = 'final' "
+            f"AND m.endpoint IN ({parts['endpoint_names']})"
+        )
+        required_endpoint_count = len(
+            set(doc["committed_state_dq"]["required_event_endpoints"])
+        )
+        cross_sql = (
+            "WITH sched AS ("
+            "SELECT CAST(s.game_id AS varchar) AS game_id, 1 AS _s_present, "
+            "MAX(CASE WHEN s.status_type = 'finished' "
+            f"AND ({parts['own_schedule_rows']}) THEN 1 ELSE 0 END) AS is_own_finished "
+            f"FROM iceberg.bronze.sofascore_schedule s WHERE {parts['schedule_scope']} "
+            "GROUP BY CAST(s.game_id AS varchar)), "
+            f"{children_cte}, "
+            "rejected_matches AS ("
+            f"SELECT DISTINCT json_extract_scalar({_REJECTED_ROW_JSON_SQL}, '$.match_id') AS match_id "
+            f"FROM iceberg.bronze.sofascore_rejected_rows r "
+            f"WHERE r.league = {league_sql} AND r.season = {season_sql}), "
+            "manifest_grouped AS ("
+            f"SELECT CASE WHEN {in_scope_manifest} THEN CAST(m.target_id AS varchar) ELSE NULL END AS target_id, "
+            "COALESCE(SUM(CASE WHEN m._nk_rn = 2 THEN 1 ELSE 0 END), 0) AS dup_nk_cnt, "
+            f"COALESCE(SUM(CASE WHEN m._nk_rn = 1 AND {in_scope_manifest} AND ("
+            f"m.status IN ({parts['accepted_states']}) "
+            "OR (m.status = 'schema_error' AND r.match_id IS NOT NULL)"
+            ") THEN 1 ELSE 0 END), 0) AS satisfied_cnt "
+            "FROM ("
+            f"SELECT {manifest_select_sql}, "
+            f"ROW_NUMBER() OVER (PARTITION BY {manifest_key_sql} "
+            "ORDER BY updated_at DESC, attempts DESC) AS _nk_rn "
+            f"FROM {manifest_table}"
+            ") m LEFT JOIN rejected_matches r ON r.match_id = CAST(m.target_id AS varchar) "
+            "GROUP BY 1) "
+            "SELECT "
+            "COALESCE(SUM(mg.dup_nk_cnt), 0), "
+            + ", ".join(
+                f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
+                for label, _ in child_tables
+            )
+            + ", "
+            f"COALESCE(SUM(CASE WHEN COALESCE(sc.is_own_finished, 0) = 1 "
+            f"THEN {required_endpoint_count} - COALESCE(mg.satisfied_cnt, 0) ELSE 0 END), 0) "
+            "FROM sched sc "
+            "FULL OUTER JOIN children ch ON ch.match_id = sc.game_id "
+            "FULL OUTER JOIN manifest_grouped mg ON mg.target_id = COALESCE(sc.game_id, ch.match_id)"
+        )
+        batches.append(
+            BatchedDQQuery(
+                name="batch[cross_table_schedule_children_manifest]",
+                sql=cross_sql,
+                checks=(
+                    by_name["duplicate_natural_key[ops.sofascore_capture_manifest]"],
+                    *(by_name[f"{label}_season_mismatches"] for label, _ in child_tables),
+                    by_name["required_endpoint_completeness"],
+                ),
+            )
+        )
+    else:
+        manifest_q = by_name["duplicate_natural_key[ops.sofascore_capture_manifest]"]
+        batches.append(
+            BatchedDQQuery(
+                name="batch[ops.sofascore_capture_manifest]",
+                sql=manifest_q.sql,
+                checks=(manifest_q,),
+            )
+        )
+        child_sql = (
+            "WITH sched AS ("
+            "SELECT DISTINCT CAST(game_id AS varchar) AS game_id, 1 AS _s_present "
+            "FROM iceberg.bronze.sofascore_schedule "
+            f"WHERE league = {league_sql} AND season = {season_sql}), "
+            f"{children_cte} "
+            "SELECT "
+            + ", ".join(
+                f"COALESCE(SUM(CASE WHEN sc._s_present IS NULL THEN ch.{label}_cnt ELSE 0 END), 0)"
+                for label, _ in child_tables
+            )
+            + " FROM children ch LEFT JOIN sched sc ON sc.game_id = ch.match_id"
+        )
+        batches.append(
+            BatchedDQQuery(
+                name="batch[cross_table_schedule_children]",
+                sql=child_sql,
+                checks=tuple(
+                    by_name[f"{label}_season_mismatches"] for label, _ in child_tables
+                ),
+            )
+        )
+
+    batched_names = [check.name for batch in batches for check in batch.checks]
+    canonical_names = [query.name for query in canonical_queries]
+    if len(batched_names) != len(set(batched_names)) or set(batched_names) != set(
+        canonical_names
+    ):
+        raise SofaScoreContractError(
+            "batched Bronze DQ check set drifted from canonical checks: "
+            f"missing={sorted(set(canonical_names) - set(batched_names))} "
+            f"extra={sorted(set(batched_names) - set(canonical_names))}"
+        )
+    return batches
+
+
 def _dq_query_passed(query: DQQuery, observed: Any) -> bool:
     if observed is None or isinstance(observed, bool):
         return False
@@ -2158,6 +2558,7 @@ def run_bronze_partition_dq(
     require_complete: bool = True,
     require_player_universe: bool = True,
     verify_unstarted_season: bool = False,
+    batched: bool = False,
 ) -> dict[str, Any]:
     """Execute the Bronze-only gates for one partition and report, not raise.
 
@@ -2166,7 +2567,9 @@ def run_bronze_partition_dq(
     a complete picture.  A SQL exception still stops the remaining queries
     because their results could no longer be trusted, while scalar
     mismatches keep accumulating for the full report.  The allowed source
-    seasons of #2468 travel inside ``partition``.
+    seasons of #2468 travel inside ``partition``.  Setting ``batched=True``
+    (#2127) executes consolidated single-scan queries while returning the
+    exact same logical check results and ordering.
     """
 
     if not isinstance(partition, ActiveRegistryPartition):
@@ -2185,41 +2588,117 @@ def run_bronze_partition_dq(
     results: list[dict[str, Any]] = []
     violations: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    for query in queries:
-        cursor = connection.cursor()
-        try:
-            cursor.execute(query.sql)
-            row = cursor.fetchone()
-        except Exception as exc:
-            errors.append(
-                {
-                    "league": partition.league,
-                    "season": partition.season,
-                    "source_tournament_id": partition.source_tournament_id,
-                    "source_season_id": partition.source_season_id,
-                    "query": query.name,
-                    "error": str(exc),
-                    "message": (
-                        f"{partition.league}/{partition.season} {query.name} "
-                        f"query failed: {exc}"
-                    ),
+    if batched:
+        batches = build_batched_bronze_partition_dq_queries(
+            partition.league,
+            partition.season,
+            partition.source_tournament_id,
+            partition.source_season_id,
+            contract=contract,
+            require_complete=require_complete,
+            require_player_universe=require_player_universe,
+            verify_unstarted_season=verify_unstarted_season,
+            shared_source_season_ids=partition.shared_source_season_ids,
+        )
+        results_by_name: dict[str, dict[str, Any]] = {}
+        for batch in batches:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(batch.sql)
+                if hasattr(cursor, "fetchall"):
+                    rows = cursor.fetchall()
+                    row = rows[0] if rows else None
+                else:
+                    row = cursor.fetchone()
+            except Exception as exc:
+                errors.append(
+                    {
+                        "league": partition.league,
+                        "season": partition.season,
+                        "source_tournament_id": partition.source_tournament_id,
+                        "source_season_id": partition.source_season_id,
+                        "query": batch.name,
+                        "error": str(exc),
+                        "message": (
+                            f"{partition.league}/{partition.season} {batch.name} "
+                            f"query failed: {exc}"
+                        ),
+                    }
+                )
+                break
+            finally:
+                cursor.close()
+            if row is None or len(row) != len(batch.checks):
+                errors.append(
+                    {
+                        "league": partition.league,
+                        "season": partition.season,
+                        "source_tournament_id": partition.source_tournament_id,
+                        "source_season_id": partition.source_season_id,
+                        "query": batch.name,
+                        "error": (
+                            f"expected {len(batch.checks)} scalar columns, "
+                            f"got {0 if row is None else len(row)}"
+                        ),
+                        "message": (
+                            f"{partition.league}/{partition.season} {batch.name} "
+                            "returned unexpected column count"
+                        ),
+                    }
+                )
+                break
+            for query, observed in zip(batch.checks, row):
+                passed = _dq_query_passed(query, observed)
+                results_by_name[query.name] = {
+                    "name": query.name,
+                    "observed": _json_safe_scalar(observed),
+                    "expected": query.expected_value,
+                    "comparator": query.comparator,
+                    "passed": passed,
                 }
-            )
-            break
-        finally:
-            cursor.close()
-        observed = row[0] if row else None
-        passed = _dq_query_passed(query, observed)
-        result = {
-            "name": query.name,
-            "observed": _json_safe_scalar(observed),
-            "expected": query.expected_value,
-            "comparator": query.comparator,
-            "passed": passed,
-        }
-        results.append(result)
-        if not passed:
-            violations.append(result)
+        for query in queries:
+            result = results_by_name.get(query.name)
+            if result is None:
+                continue
+            results.append(result)
+            if not result["passed"]:
+                violations.append(result)
+    else:
+        for query in queries:
+            cursor = connection.cursor()
+            try:
+                cursor.execute(query.sql)
+                row = cursor.fetchone()
+            except Exception as exc:
+                errors.append(
+                    {
+                        "league": partition.league,
+                        "season": partition.season,
+                        "source_tournament_id": partition.source_tournament_id,
+                        "source_season_id": partition.source_season_id,
+                        "query": query.name,
+                        "error": str(exc),
+                        "message": (
+                            f"{partition.league}/{partition.season} {query.name} "
+                            f"query failed: {exc}"
+                        ),
+                    }
+                )
+                break
+            finally:
+                cursor.close()
+            observed = row[0] if row else None
+            passed = _dq_query_passed(query, observed)
+            result = {
+                "name": query.name,
+                "observed": _json_safe_scalar(observed),
+                "expected": query.expected_value,
+                "comparator": query.comparator,
+                "passed": passed,
+            }
+            results.append(result)
+            if not passed:
+                violations.append(result)
     return {
         "league": partition.league,
         "season": partition.season,
@@ -2621,6 +3100,8 @@ def run_scope_bronze_dq(
         }
         if unstarted_players:
             dq_kwargs["verify_unstarted_season"] = True
+        if "batched" in inspect.signature(run_bronze_partition_dq).parameters:
+            dq_kwargs["batched"] = True
         partition_report = run_bronze_partition_dq(
             partition,
             connection,
@@ -2714,6 +3195,7 @@ __all__ = [
     "OPTIONAL_ACCEPTABLE_STATES",
     "RETRYABLE_HTTP_STATUSES",
     "ActiveRegistryPartition",
+    "BatchedDQQuery",
     "CaptureExpectation",
     "DQFinding",
     "DQQuery",
@@ -2721,6 +3203,7 @@ __all__ = [
     "SofaScoreContractError",
     "SofaScoreDQViolation",
     "active_registry_partitions",
+    "build_batched_bronze_partition_dq_queries",
     "build_bronze_partition_dq_queries",
     "build_partition_dq_queries",
     "compare_schema_fingerprints",

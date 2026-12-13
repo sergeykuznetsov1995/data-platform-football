@@ -120,12 +120,13 @@ def build_manifest_store(manifest_backend: Optional[str] = None) -> ManifestStor
     if backend == 'trino':
         from scrapers.base.trino_manager import TrinoTableManager
 
-        # Batching bounds Iceberg snapshot growth to O(flushes) (#1003);
-        # SOFASCORE_MANIFEST_BATCH_SIZE=1 restores record-at-a-time commits.
+        # Batching bounds Iceberg snapshot growth and Trino MERGE scans to
+        # O(flushes) (#1003, #2127); 2000 covers a typical full season in one
+        # MERGE.  SOFASCORE_MANIFEST_BATCH_SIZE=1 restores record-at-a-time.
         store = BatchingManifestStore(
             TrinoManifestStore(TrinoTableManager()),
             max_pending=max(
-                1, int(os.environ.get('SOFASCORE_MANIFEST_BATCH_SIZE', '200'))
+                1, int(os.environ.get('SOFASCORE_MANIFEST_BATCH_SIZE', '2000'))
             ),
         )
     elif backend == 'json':
