@@ -7,6 +7,7 @@
 # =============================================================================
 
 import os
+import re as _re
 from typing import Any
 from cachelib.redis import RedisCache
 from celery.schedules import crontab  # noqa: F401  (kept for users who add scheduled jobs)
@@ -133,9 +134,6 @@ SQLLAB_ASYNC_TIME_LIMIT_SEC = 600
 # -----------------------------------------------------------------------------
 ENABLE_TIME_ROTATE = True
 LOG_LEVEL = os.environ.get("SUPERSET_LOG_LEVEL", "INFO")
-
-
-import re as _re
 
 _FALSY_FORCE_STRINGS = frozenset(
     {"", "0", "false", "f", "no", "n", "off", "null", "none"}
