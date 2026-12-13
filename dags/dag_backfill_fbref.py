@@ -91,6 +91,7 @@ with DAG(
     schedule=None,
     start_date=datetime(2026, 7, 11),
     catchup=False,
+    is_paused_upon_creation=True,
     max_active_runs=1,
     max_active_tasks=1,
     dagrun_timeout=timedelta(hours=18),

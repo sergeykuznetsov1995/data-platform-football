@@ -457,11 +457,13 @@ def validate_fbref_production_readiness(
     from scrapers.fbref.raw_store import RawPageStore
     from scrapers.fbref.readiness import (
         check_raw_store_roundtrip,
+        check_trino_read_access,
         check_trino_roundtrip,
         validate_camoufox_runtime,
         validate_fbref_proxy_meter,
         validate_raw_store_uri,
     )
+    from scrapers.fbref.settings import strict_binary_flag
 
     limits = validate_fbref_runtime_limits(
         run_type=run_type,
@@ -492,9 +494,17 @@ def validate_fbref_production_readiness(
     migrations = _control_store().validate_migrations()
     raw_store = RawPageStore.from_uri(raw_uri)
     raw_health = check_raw_store_roundtrip(raw_store)
+    ddl_preflight = strict_binary_flag(
+        "FBREF_TRINO_DDL_PREFLIGHT",
+        default="0",
+    )
     manager = TrinoTableManager()
     try:
-        trino_health = check_trino_roundtrip(manager)
+        trino_health = (
+            check_trino_roundtrip(manager)
+            if ddl_preflight
+            else check_trino_read_access(manager)
+        )
     finally:
         _close_trino_manager(manager)
     proxy = {}
@@ -3268,7 +3278,17 @@ def fbref_dag_failure_callback(context: dict) -> None:
             error_class="AirflowDagFailure",
             error_message=f"Airflow DAG failed after task {task_id}",
         )
-        if task_id not in {"release_publication_lock", "unknown"}:
+        release_failed = task_id == "release_publication_lock"
+        if not release_failed and hasattr(dag_run, "get_task_instances"):
+            try:
+                release_failed = any(
+                    getattr(ti, "task_id", None) == "release_publication_lock"
+                    and getattr(ti, "state", None) == "failed"
+                    for ti in (dag_run.get_task_instances() or ())
+                )
+            except Exception:  # noqa: BLE001 - best-effort inspection
+                release_failed = False
+        if not release_failed:
             try:
                 release_fbref_publication_lock(
                     airflow_run_id=str(airflow_run_id),

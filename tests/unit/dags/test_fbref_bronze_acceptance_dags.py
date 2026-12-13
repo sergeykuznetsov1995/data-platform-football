@@ -39,6 +39,11 @@ def test_acceptance_dag_is_manual_nonpublishing_and_fixed_profile(
     module, tasks = acceptance_dag
     assert module.dag.dag_id == "dag_accept_fbref_bronze"
     assert module.dag.schedule is None
+    assert module.dag._dag_kwargs["is_paused_upon_creation"] is True
+    assert (
+        module.dag._dag_kwargs["dagrun_timeout"].total_seconds()
+        == 6 * 60 * 60
+    )
     assert set(tasks) == {
         "validate_production_readiness",
         "initialize_run",
@@ -106,6 +111,11 @@ def test_replay_dag_has_required_source_and_no_network_tasks(replay_dag):
     module, tasks = replay_dag
     assert module.dag.dag_id == "dag_replay_fbref_bronze"
     assert module.dag.schedule is None
+    assert module.dag._dag_kwargs["is_paused_upon_creation"] is True
+    assert (
+        module.dag._dag_kwargs["dagrun_timeout"].total_seconds()
+        == 6 * 60 * 60
+    )
     assert set(tasks) == {
         "validate_production_readiness",
         "initialize_run",

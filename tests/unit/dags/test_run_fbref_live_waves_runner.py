@@ -958,3 +958,32 @@ time.sleep(60)
             runner.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
+
+
+def test_runner_closes_pipeline_trino_managers_on_exit(monkeypatch, capsys):
+    closed = []
+
+    class FakeManager:
+        def __init__(self, label):
+            self.label = label
+
+        def close(self):
+            closed.append(self.label)
+
+    shared_mgr = FakeManager("shared")
+    extra_mgr = FakeManager("typed")
+    args = _live_run_environment(
+        monkeypatch,
+        run_live_waves=lambda *_a, **_kw: SimpleNamespace(
+            as_dict=lambda: {"batches": 1}
+        ),
+    )
+    pipeline = runner.FBrefPipeline.from_env()
+    pipeline.generic_writer = SimpleNamespace(manager=shared_mgr)
+    pipeline.typed_adapter = SimpleNamespace(
+        writer=SimpleNamespace(manager=extra_mgr)
+    )
+
+    assert runner._run(args) == 0
+    capsys.readouterr()
+    assert closed == ["shared", "typed"]

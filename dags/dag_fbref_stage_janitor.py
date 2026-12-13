@@ -48,7 +48,9 @@ with DAG(
     schedule="30 5 * * *",  # 05:30 UTC, after the 03:00–05:00 UTC window
     start_date=datetime(2026, 5, 1),
     catchup=False,
+    is_paused_upon_creation=True,
     max_active_runs=1,
+    dagrun_timeout=timedelta(minutes=55),
     tags=["maintenance", "iceberg", "fbref", "cleanup"],
     doc_md=__doc__,
 ) as dag:

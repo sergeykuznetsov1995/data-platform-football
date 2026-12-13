@@ -323,6 +323,7 @@ def test_trino_health_roundtrip_always_drops_table():
 
     assert result == {"status": "passed", "cleanup_verified": True}
     assert manager.dropped
+    assert "__stg_" in manager.dropped[0][1]
 
 
 def test_trino_read_probe_uses_select_only_and_requires_bronze():
