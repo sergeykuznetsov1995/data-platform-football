@@ -1126,3 +1126,103 @@ def test_prune_stale_compaction_checkpoints_preserves_budget_and_newest_keys(mon
     assert f"bronze_compaction_{3:064x}" in remaining_keys
     assert f"bronze_compaction_{4:064x}" in remaining_keys
     assert f"bronze_compaction_{5:064x}" in remaining_keys
+
+
+def test_publication_fence_yields_to_active_lock_or_backfill_waiter_without_creating_run(
+    monkeypatch,
+):
+    from scrapers.fbref.control import ControlStore, StateConflict
+
+    created = []
+
+    class BusyControl:
+        def __init__(self, *, active=False, waiter=False):
+            self.active = active
+            self.waiter = waiter
+
+        def get_publication_lock(self, source="fbref"):
+            return {"active": self.active}
+
+        @contextmanager
+        def _transaction(self):
+            class Cur:
+                def __init__(self, has_waiter):
+                    self.has_waiter = has_waiter
+
+                def execute(self, _sql):
+                    pass
+
+                def fetchone(self):
+                    return (1,) if self.has_waiter else None
+
+            yield Cur(self.waiter)
+
+        def create_run(self, *_a, **_kw):
+            created.append(True)
+            return "maintenance"
+
+    monkeypatch.setattr(
+        ControlStore, "from_env", lambda **kw: BusyControl(active=True)
+    )
+    with pytest.raises(StateConflict, match="locked by another control run"):
+        with compaction._publication_fence(True):
+            pass
+
+    monkeypatch.setattr(
+        ControlStore, "from_env", lambda **kw: BusyControl(active=False, waiter=True)
+    )
+    with pytest.raises(StateConflict, match="locked by another control run"):
+        with compaction._publication_fence(True):
+            pass
+
+    assert created == []
+
+
+def test_compact_nightly_closes_existing_checkpoint_cleanly_at_window_end(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from airflow.models import Variable
+
+    stored = {}
+    monkeypatch.setattr(
+        Variable,
+        "get",
+        classmethod(
+            lambda cls, key, default_var=None, deserialize_json=False: stored.get(
+                key, default_var
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        Variable,
+        "set",
+        classmethod(
+            lambda cls, key, val, serialize_json=False: stored.__setitem__(key, val)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        compaction, "_prune_stale_compaction_checkpoints", lambda **kw: 0
+    )
+
+    ctx = {
+        "dag": SimpleNamespace(dag_id="dag_iceberg_maintenance_daily"),
+        "run_id": "scheduled__2026-12-13T03:00:00+00:00",
+        "task": SimpleNamespace(task_id="compact_bronze"),
+    }
+    key = compaction._checkpoint_key_for_context(ctx)
+    stored[key] = {
+        "portions": 12,
+        "failures": [],
+        "stop_reason": "busy",
+        "deadline": "2026-12-13T05:00:00+00:00",
+    }
+
+    def expired_window():
+        raise TimeoutError("Nightly maintenance is permitted only at 03:00-05:00 UTC")
+
+    monkeypatch.setattr(compaction, "nightly_deadline", expired_window)
+    res = compaction.compact_nightly(reschedule_on_busy=True, **ctx)
+    assert res["stop_reason"] == "window_closed"
+    assert res["portions"] == 12

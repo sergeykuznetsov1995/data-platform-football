@@ -244,6 +244,43 @@ class _DeadlineConnection:
         return Cursor()
 
 
+def _raise_if_fbref_publication_busy_or_waiting(control) -> None:
+    """Fast read-only check before creating a maintenance `crawl_run` row.
+
+    Prevents polluting `fbref_control.crawl_run` while FBref holds
+    `publication_lock` and yields to any running waiter in
+    `fbref_control.publication_waiter` (both `current` and `backfill`, e.g.
+    04:30 UTC `dag_fbref_history_controller`).
+    """
+    from scrapers.fbref.control import StateConflict
+
+    get_lock = getattr(control, "get_publication_lock", None)
+    if callable(get_lock):
+        lock = get_lock(source="fbref")
+        if isinstance(lock, dict) and bool(lock.get("active")):
+            raise StateConflict(
+                "FBref publication is locked by another control run"
+            )
+    tx = getattr(control, "_transaction", None)
+    if callable(tx):
+        with tx() as cursor:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM fbref_control.publication_waiter waiter
+                JOIN fbref_control.crawl_run queued_run
+                  ON queued_run.run_id = waiter.run_id
+                WHERE waiter.source = 'fbref'
+                  AND queued_run.status = 'running'
+                LIMIT 1
+                """
+            )
+            if cursor.fetchone() is not None:
+                raise StateConflict(
+                    "FBref publication is locked by another control run"
+                )
+
+
 @contextmanager
 def _publication_fence(enabled, deadline=None):
     if not enabled:
@@ -275,6 +312,7 @@ def _publication_fence(enabled, deadline=None):
         return max(60, math.ceil(remaining) + 60)
 
     control = ControlStore.from_env(connection_factory=connect)
+    _raise_if_fbref_publication_busy_or_waiting(control)
     run_id = control.create_run(
         "maintenance",
         request_limit=0,
@@ -405,8 +443,9 @@ def run_compaction(
 ):
     """Re-read metadata for each portion; never replay paths or run retention.
 
-    The caller must hold fbref_scraper_pool when selecting FBref tables.
-    Each FBref portion owns a generation, renewed/fenced during Trino queries.
+    Each FBref portion owns a generation on `fbref_control.publication_lock`,
+    renewed/fenced during Trino queries and yielding to active FBref runs or
+    queued waiters without stalling other Bronze sources.
     A per-run Airflow Variable retains the queue across reschedules, never paths.
     The caller reserves the shared nightly budget before any rewrite.
     """
@@ -457,6 +496,7 @@ def run_compaction(
             partition_cursors if partition_cursors is not None
             else result["partition_cursors"]
         )
+        fbref_busy_since_portion = False
         while queue:
             conn.check()
             if (
@@ -479,6 +519,12 @@ def run_compaction(
                 result["stop_reason"] = "budget"
                 break
             table = queue.popleft()
+            if table in FBREF_TABLES and fbref_busy_since_portion:
+                queue.append(table)
+                if any(t not in FBREF_TABLES for t in queue):
+                    continue
+                result["stop_reason"] = "busy"
+                break
             try:
                 with _publication_fence(table in FBREF_TABLES, deadline) as fence:
                     conn = _DeadlineConnection(raw, deadline, stop, fence)
@@ -538,6 +584,7 @@ def run_compaction(
                         result["targets"][table] = "pending"
                         stats = None
                     result["portions"] += 1
+                    fbref_busy_since_portion = False
                     result["input_bytes"] += portion_bytes
                     result["selected_files"] += portion_files
                     before = after = None
@@ -637,6 +684,7 @@ def run_compaction(
                     if str(exc) == "FBref publication is locked by another control run":
                         # A locked FBref publication must not stall the other
                         # sources; stop only when nothing but FBref remains.
+                        fbref_busy_since_portion = True
                         queue.append(table)
                         if any(t not in FBREF_TABLES for t in queue):
                             continue
@@ -704,22 +752,27 @@ def _prune_stale_compaction_checkpoints(
         return deleted
 
 
+def _checkpoint_key_for_context(context) -> str | None:
+    if context.get("run_id") and context.get("task") and context.get("dag"):
+        identity = "\0".join(
+            (context["dag"].dag_id, context["run_id"], context["task"].task_id)
+        )
+        return "bronze_compaction_" + hashlib.sha256(identity.encode()).hexdigest()
+    return None
+
+
 def compaction_step(*, context, tables, deadline, **kwargs):
     """One portion per sensor poke releases the pool between rewrites."""
     checkpoint_key = None
     checkpoint = None
-    if context.get("run_id") and context.get("task") and not kwargs.get("dry_run", False):
-        from airflow.models import Variable
+    if not kwargs.get("dry_run", False):
+        checkpoint_key = _checkpoint_key_for_context(context)
+        if checkpoint_key is not None:
+            from airflow.models import Variable
 
-        identity = "\0".join(
-            (context["dag"].dag_id, context["run_id"], context["task"].task_id)
-        )
-        checkpoint_key = (
-            "bronze_compaction_" + hashlib.sha256(identity.encode()).hexdigest()
-        )
-        checkpoint = Variable.get(
-            checkpoint_key, default_var=None, deserialize_json=True
-        )
+            checkpoint = Variable.get(
+                checkpoint_key, default_var=None, deserialize_json=True
+            )
     if checkpoint:
         deadline = datetime.fromisoformat(checkpoint["deadline"])
     shared = _shared_budget(deadline) if not kwargs.get("dry_run", False) else None
@@ -741,6 +794,8 @@ def compaction_step(*, context, tables, deadline, **kwargs):
     )
     result["deadline"] = deadline.isoformat()
     if checkpoint_key:
+        from airflow.models import Variable
+
         Variable.set(checkpoint_key, result, serialize_json=True)
         if result["stop_reason"] not in {"busy", "yield"}:
             try:
@@ -751,12 +806,59 @@ def compaction_step(*, context, tables, deadline, **kwargs):
 
 
 def compact_nightly(*, reschedule_on_busy=False, **context):
+    checkpoint_key = _checkpoint_key_for_context(context)
+    now = datetime.now(timezone.utc)
+    try:
+        deadline = nightly_deadline()
+    except TimeoutError:
+        if checkpoint_key is None:
+            raise
+        from airflow.models import Variable
+
+        checkpoint = Variable.get(
+            checkpoint_key, default_var=None, deserialize_json=True
+        )
+        if not isinstance(checkpoint, dict):
+            raise
+        closed = {**checkpoint, "stop_reason": "window_closed"}
+        Variable.set(checkpoint_key, closed, serialize_json=True)
+        try:
+            _prune_stale_compaction_checkpoints(current_key=checkpoint_key)
+        except Exception:
+            logger.warning("Failed to prune stale compaction checkpoints", exc_info=True)
+        return closed
+
+    if checkpoint_key is not None and deadline is not None:
+        from airflow.models import Variable
+
+        existing = Variable.get(
+            checkpoint_key, default_var=None, deserialize_json=True
+        )
+        if isinstance(existing, dict) and isinstance(existing.get("deadline"), str):
+            stored_deadline = datetime.fromisoformat(existing["deadline"])
+            if now >= stored_deadline:
+                closed = {**existing, "stop_reason": "window_closed"}
+                Variable.set(checkpoint_key, closed, serialize_json=True)
+                return closed
+
     result = compaction_step(
         context=context,
         tables=scheduled_compaction_tables(),
-        deadline=nightly_deadline(),
-        rotation=datetime.now(timezone.utc).date().toordinal(),
+        deadline=deadline,
+        rotation=now.date().toordinal(),
     )
     if reschedule_on_busy and result["stop_reason"] in {"busy", "yield"}:
+        deadline_iso = result.get("deadline")
+        if isinstance(deadline_iso, str):
+            remaining = (
+                datetime.fromisoformat(deadline_iso) - datetime.now(timezone.utc)
+            ).total_seconds()
+            if remaining <= 30:
+                closed = {**result, "stop_reason": "window_closed"}
+                if checkpoint_key is not None:
+                    from airflow.models import Variable
+
+                    Variable.set(checkpoint_key, closed, serialize_json=True)
+                return closed
         return False
     return result

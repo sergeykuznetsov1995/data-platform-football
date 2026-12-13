@@ -157,7 +157,7 @@ with DAG(
         retries=0,
         python_callable=_compact_bronze,
         mode="reschedule",
-        poke_interval=5,
+        poke_interval=15,
         timeout=3 * 60 * 60,
         execution_timeout=timedelta(hours=3),
         # FBref table safety is enforced by `_publication_fence` on
