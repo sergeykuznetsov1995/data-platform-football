@@ -44,7 +44,7 @@ SELECT
     source,
     COUNT(*) AS rows_total,
     COUNT_IF(confidence = 'orphan') AS orphan_rows,
-    CAST(ROUND(100.0 * COUNT_IF(confidence='orphan') / COUNT(*), 2) AS double)
+    CAST(ROUND(100.0 * COUNT_IF(confidence='orphan') / NULLIF(COUNT(*), 0), 2) AS double)
         AS rejection_pct
 FROM iceberg.silver.xref_player
 GROUP BY source

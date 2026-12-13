@@ -107,9 +107,9 @@ league_map (competition_id, league) AS (
 --    Правило season-ключа:
 --      * season_year = TRY_CAST(substr(source_season_key, 1, 4) AS integer) —
 --        корректно для обеих форм ключа ('2025/2026' -> 2025, '2025' -> 2025);
---      * слаг — СУЩЕСТВУЮЩИЙ legacy-CASE по league, НИКОГДА не по форме ключа
---        (single-year ключ AFCON обязан дать '2526', а не '2025' — иначе
---        битовое расхождение с legacy silver и разрыв JOIN'ов xref);
+--      * слаг — CASE по league, НИКОГДА не по форме ключа: все 4 турнира
+--        single_year (ЧМ, Евро, КАН, Кубок Америки) дают 4-значный год
+--        ('2026'/'2027'/'2028'), а split-year клубные лиги дают 'YYyy';
 --      * is_current_season = is_selected OR is_latest (то, что источник сейчас
 --        показывает по умолчанию; live: comp 47 -> '2026/2027').
 season_axis AS (
@@ -118,7 +118,7 @@ season_axis AS (
         cs.source_season_key,
         lm.league,
         TRY_CAST(substr(cs.source_season_key, 1, 4) AS integer) AS season_year,
-        CASE WHEN lm.league = 'INT-World Cup'
+        CASE WHEN lm.league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
              THEN LPAD(CAST(TRY_CAST(substr(cs.source_season_key, 1, 4) AS integer)
                             AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(TRY_CAST(substr(cs.source_season_key, 1, 4) AS integer),
@@ -272,14 +272,16 @@ fbref_spine AS (
             REGEXP_REPLACE(NORMALIZE(manager_name, NFD), '\p{Mn}+', ''),
             '[^a-zA-Z0-9]+', '_'))                              AS canonical_id,
         league,
-        -- #913 Phase 2
-        CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-             THEN source_season_id
-             WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-             THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+        -- #913 Phase 2 + YYYY-YY + full single_year tournament set
+        CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+             THEN TRIM(source_season_id)
+             WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+             THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+             WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+             THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
              WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
              THEN TRIM(source_season_id)
-             WHEN league = 'INT-World Cup'
+             WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
              THEN LPAD(CAST(season AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
                   || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
@@ -332,7 +334,14 @@ fotmob_coach AS (
             cs.season,
             ROW_NUMBER() OVER (
                 PARTITION BY sq.member_id, cs.league, cs.season
-                ORDER BY sq._observed_at DESC, sq._target_batch_id DESC
+                ORDER BY sq._observed_at DESC, sq._target_batch_id DESC,
+                         CAST(cs.team_id AS varchar) DESC,
+                         COALESCE(
+                             NULLIF(TRIM(sq.member_name), ''),
+                             NULLIF(TRIM(ps.name), ''),
+                             ''
+                         ) DESC,
+                         CAST(sq.member_id AS varchar) DESC
             ) AS rn
         FROM coach_scope cs
         JOIN iceberg.bronze.fotmob_squad_snapshots_current sq
@@ -361,7 +370,9 @@ tm_profile AS (
             name,
             ROW_NUMBER() OVER (
                 PARTITION BY CAST(coach_id AS varchar)
-                ORDER BY _ingested_at DESC, _batch_id DESC
+                ORDER BY _ingested_at DESC, _batch_id DESC,
+                         COALESCE(name, '') DESC,
+                         CAST(coach_id AS varchar) DESC
             )                                                   AS rn
         FROM iceberg.bronze.transfermarkt_coach_profiles
         WHERE coach_id IS NOT NULL
@@ -444,7 +455,11 @@ tm_coach AS (
                 '[^a-zA-Z0-9]+', '_'))                          AS norm,
             ROW_NUMBER() OVER (
                 PARTITION BY s.coach_id, m.league, m.season
-                ORDER BY s._ingested_at DESC, s._batch_id DESC
+                ORDER BY s._ingested_at DESC, s._batch_id DESC,
+                         COALESCE(CAST(s.appointed_date AS varchar), '') DESC,
+                         CAST(s.club_id AS varchar) DESC,
+                         COALESCE(s.name, p.name, '') DESC,
+                         CAST(s.coach_id AS varchar) DESC
             )                                                   AS rn
         FROM iceberg.bronze.transfermarkt_coach_stints s
         JOIN (
@@ -526,14 +541,16 @@ SELECT
     manager_name                                                AS display_name,
     league,
     -- season → slug ('2425'); bronze fbref_match_managers is year-start bigint (#404).
-    -- #913 Phase 2
-    CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-         THEN source_season_id
-         WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-         THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+    -- #913 Phase 2 + YYYY-YY + full single_year tournament set
+    CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+         THEN TRIM(source_season_id)
+         WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+         THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+         WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+         THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
          WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
          THEN TRIM(source_season_id)
-         WHEN league = 'INT-World Cup'
+         WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
          THEN LPAD(CAST(season AS varchar), 4, '0')
          ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
               || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')

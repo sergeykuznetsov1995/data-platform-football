@@ -779,10 +779,9 @@ competitions:
     competition_format: group_knockout
     is_international: true
     seasons:
-      # Хозяин/даты/формат розыгрыша-2028 НЕ объявлены (CONMEBOL). start/end
-      # сознательно отсутствуют: get_active_single_year_season пропускает
-      # бездатные сезоны -> перманентный no-op до анонса. Даты НЕ выдумывать —
-      # фиктивное окно может открыть live-scrape (класс инцидента 2026-07-09).
+      # Хозяин/точные даты розыгрыша-2028 официально TBA (CONMEBOL); указано
+      # провизорное летнее окно (по образцу 2024), чтобы включение in_scope не
+      # ломало dim_season. Турнир остаётся in_scope: false и вне LEAGUES до анонса.
       - id: 2028
         season_format: single_year
         format: group_knockout
@@ -790,8 +789,10 @@ competitions:
         # уточнить при активации вместе с датами.
         team_count: 16
         match_count: 32
+        start: "2028-06-15"
+        end: "2028-07-16"
     sources:
       primary: ["fbref", "fotmob", "sofascore", "espn", "whoscored"]
       fallback: []
     in_scope: false
-    notes: "Copa América 2028 (#920 Phase 3, provisional). Хозяин TBA (Эквадор по ротации / США / ARG-PAR-URU). Активация = заполнить start/end + team/match_count по анонсу, добавить в LEAGUES, flip in_scope."
+    notes: "Copa América 2028 (#920 Phase 3, provisional). Хозяин TBA (Эквадор по ротации / США / ARG-PAR-URU). Активация = уточнить start/end + team/match_count по анонсу, добавить в LEAGUES, flip in_scope."

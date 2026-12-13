@@ -1258,6 +1258,160 @@ class TestDedupCanonicalPerSeason:
         assert out[0]['confidence'] == 'orphan'
         assert removed == {'transfermarkt': 1}
 
+    @pytest.mark.parametrize(
+        'source, prefix',
+        [
+            ('understat', 'us'),
+            ('whoscored', 'ws'),
+            ('sofascore', 'ss'),
+            ('capology', 'cap'),
+            ('sofifa', 'sf'),
+            ('espn', 'es'),
+        ],
+    )
+    def test_universal_pk_dedup_multi_stint_orphans_collapse_to_one(
+        self, source, prefix
+    ):
+        # SGR-P0-04: every source must enforce Pass-1 PK uniqueness on
+        # (source, source_id, league, season), including multi-stint orphans.
+        sid = 'John Doe|Arsenal' if source == 'espn' else '7777'
+        a = {
+            **_xrow(
+                f'{prefix}_{sid}',
+                source,
+                sid,
+                confidence='orphan',
+                bronze_signal=10.0,
+                season='2425',
+            ),
+            'raw_team_name': 'Arsenal',
+            'canonical_team': 'Arsenal',
+        }
+        b = {
+            **_xrow(
+                f'{prefix}_{sid}',
+                source,
+                sid,
+                confidence='orphan',
+                bronze_signal=90.0,
+                season='2425',
+            ),
+            'raw_team_name': 'Chelsea',
+            'canonical_team': 'Chelsea',
+        }
+        out, removed = xpr._dedup_canonical_per_season([a, b])
+        assert len(out) == 1
+        assert out[0]['source'] == source
+        assert out[0]['source_id'] == sid
+        assert out[0]['confidence'] == 'orphan'
+        assert out[0]['canonical_team'] == 'Chelsea'
+        assert removed == {source: 1}
+
+    @pytest.mark.parametrize(
+        'source, prefix',
+        [
+            ('understat', 'us'),
+            ('whoscored', 'ws'),
+            ('sofascore', 'ss'),
+            ('capology', 'cap'),
+            ('sofifa', 'sf'),
+            ('espn', 'es'),
+        ],
+    )
+    def test_universal_pk_dedup_resolved_beats_orphan_stint(
+        self, source, prefix
+    ):
+        # SGR-P0-04: when one club-stint resolves and another club-stint of the
+        # same (source, source_id, league, season) orphans, Pass 1 keeps only
+        # the resolved stint even if the orphan had higher bronze_signal.
+        sid = 'Cole Palmer|Chelsea' if source == 'espn' else '4242'
+        orphan_stint = {
+            **_xrow(
+                f'{prefix}_{sid}',
+                source,
+                sid,
+                confidence='orphan',
+                bronze_signal=9999.0,
+                season='2324',
+            ),
+            'raw_team_name': 'Manchester City',
+            'canonical_team': 'Manchester City',
+        }
+        resolved_stint = {
+            **_xrow(
+                'fb_palmer',
+                source,
+                sid,
+                confidence='name_team_surname',
+                bronze_signal=100.0,
+                season='2324',
+            ),
+            'raw_team_name': 'Chelsea',
+            'canonical_team': 'Chelsea',
+        }
+        out, removed = xpr._dedup_canonical_per_season(
+            [orphan_stint, resolved_stint]
+        )
+        assert len(out) == 1
+        assert out[0]['canonical_id'] == 'fb_palmer'
+        assert out[0]['confidence'] == 'name_team_surname'
+        assert removed == {source: 1}
+
+    def test_universal_pk_dedup_two_resolved_stints_on_different_canonicals(self):
+        # SGR-P0-04: one Understat player_id across two clubs resolves to two
+        # different fb_* canonicals (stronger tier at new club vs weak surname
+        # false match at old club). Pass 1 collapses to 1 PK row, preferring
+        # strongest _TIER_RANK.
+        weak_stint = {
+            **_xrow(
+                'fb_wrong',
+                'understat',
+                '8888',
+                confidence='name_team_surname',
+                bronze_signal=1800.0,
+                season='2425',
+            ),
+            'canonical_team': 'Fulham',
+        }
+        strong_stint = {
+            **_xrow(
+                'fb_right',
+                'understat',
+                '8888',
+                confidence='name_team',
+                bronze_signal=400.0,
+                season='2425',
+            ),
+            'canonical_team': 'Arsenal',
+        }
+        out, removed = xpr._dedup_canonical_per_season(
+            [weak_stint, strong_stint]
+        )
+        assert len(out) == 1
+        assert out[0]['canonical_id'] == 'fb_right'
+        assert out[0]['confidence'] == 'name_team'
+        assert removed == {'understat': 1}
+
+    def test_espn_duplicate_source_id_multi_club_collapses_deterministically(self):
+        # SGR-P0-04: if ESPN emits multiple club-stint rows sharing the SAME
+        # source_id in one (league, season), Pass 1 collapses them to 1 PK row
+        # with a deterministic canonical_team tie-breaker regardless of order.
+        stint_a = {
+            **_xrow('fb_palmer', 'espn', 'espn_101', confidence='name_team'),
+            'raw_team_name': 'Arsenal',
+            'canonical_team': 'Arsenal',
+        }
+        stint_b = {
+            **_xrow('fb_palmer', 'espn', 'espn_101', confidence='name_team'),
+            'raw_team_name': 'Chelsea',
+            'canonical_team': 'Chelsea',
+        }
+        out_ab, removed_ab = xpr._dedup_canonical_per_season([stint_a, stint_b])
+        out_ba, removed_ba = xpr._dedup_canonical_per_season([stint_b, stint_a])
+        assert len(out_ab) == 1 and len(out_ba) == 1
+        assert out_ab[0]['canonical_team'] == out_ba[0]['canonical_team'] == 'Chelsea'
+        assert removed_ab == removed_ba == {'espn': 1}
+
 
 # ---------------------------------------------------------------------------
 # Silver lineage column (_silver_created_at) — charter §4 / S1 (issue #374)

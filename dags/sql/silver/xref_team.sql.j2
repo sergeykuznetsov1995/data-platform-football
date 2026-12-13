@@ -160,16 +160,16 @@ league_map (competition_id, league) AS (
 fotmob_matches AS (
     -- #930 cutover: native replacement for the retired legacy schedule table.
     -- season: source_season_key is the EXACT source string ('2025/2026' club,
-    -- '2026' single-year) — year-start = substr(key, 1, 4), then the existing
-    -- legacy slug CASE (#404 + #913): WC → 4-digit year, everything else
-    -- (incl. Euro/AFCON/Copa — bit-compatible with legacy) → 'YYyy'. NOT
-    -- derived from the key's shape (AFCON single-year key would drift).
+    -- '2026' single-year) — year-start = substr(key, 1, 4), then the unified
+    -- league CASE (#404 + #913 + SGR-P1-11): all 4 single_year international
+    -- tournaments (WC, Euro, AFCON, Copa America) → 4-digit year, while
+    -- split-year club leagues → 'YYyy' (derived by league, not key shape).
     -- Same expression as xref_match.sql — the two must stay in lock-step.
     SELECT
         home_team_name,
         away_team_name,
         league,
-        CASE WHEN league = 'INT-World Cup'
+        CASE WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
              THEN LPAD(CAST(season_year AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(season_year, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season_year + 1, 100) AS varchar), 2, '0')
         END AS season
@@ -187,29 +187,33 @@ fotmob_matches AS (
 raw_teams AS (
     -- ===== fbref (home/away from schedule) =====
     SELECT 'fbref' AS source, home AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-     THEN source_season_id
-     WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-     THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+     THEN TRIM(source_season_id)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
      WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
      THEN TRIM(source_season_id)
-     WHEN league = 'INT-World Cup'
+     WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.fbref_schedule WHERE home IS NOT NULL
     UNION
     SELECT 'fbref' AS source, away AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-     THEN source_season_id
-     WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-     THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+     THEN TRIM(source_season_id)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
      WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
      THEN TRIM(source_season_id)
-     WHEN league = 'INT-World Cup'
+     WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.fbref_schedule WHERE away IS NOT NULL
 
     UNION
@@ -222,29 +226,33 @@ END AS season  -- year-start / WC direct → slug (#404 + #913)
     -- canonical→fbref-name bridges must aggregate (see the GROUP BY guards in
     -- fct_match_timeline.ws_match_bridge / fct_lineup.espn_match_bridge).
     SELECT 'fbref' AS source, team AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-     THEN source_season_id
-     WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-     THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+     THEN TRIM(source_season_id)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
      WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
      THEN TRIM(source_season_id)
-     WHEN league = 'INT-World Cup'
+     WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.fbref_match_player_stats WHERE team IS NOT NULL
     UNION
     SELECT 'fbref' AS source, team AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-     THEN source_season_id
-     WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-     THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
+CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+     THEN TRIM(source_season_id)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
      WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
      THEN TRIM(source_season_id)
-     WHEN league = 'INT-World Cup'
+     WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.fbref_match_events WHERE team IS NOT NULL
 
     UNION
@@ -288,17 +296,17 @@ END AS season  -- year-start / WC direct → slug (#404 + #913)
     UNION
     -- ===== matchhistory (#307: cols renamed home_team/away_team via COLUMN_MAPPING) =====
     SELECT 'matchhistory' AS source, home_team AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN league = 'INT-World Cup'
+CASE WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.matchhistory_results WHERE home_team IS NOT NULL
     UNION
     SELECT 'matchhistory' AS source, away_team AS source_id, league, -- #913 Phase 2: single_year support
-CASE WHEN league = 'INT-World Cup'
+CASE WHEN league IN ('INT-World Cup', 'INT-European Championship', 'INT-Africa Cup of Nations', 'INT-Copa America')
      THEN LPAD(CAST(season AS varchar), 4, '0')
      ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0') || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-END AS season  -- year-start / WC direct → slug (#404 + #913)
+END AS season  -- year-start / single_year direct → slug (#404 + #913)
       FROM iceberg.bronze.matchhistory_results WHERE away_team IS NOT NULL
 
     UNION
@@ -352,12 +360,11 @@ END AS season  -- year-start / WC direct → slug (#404 + #913)
 
     UNION
     -- ===== sofifa (team universe = FIFA-edition team listing; issue #601) =====
-    -- No `season` column — derive the slug from fifa_edition ('FC 26' -> '2526'),
-    -- the SAME expression sofifa_team_profile.sql uses so the canonical_id JOIN
-    -- aligns on season.
+    -- No `season` column — derive the slug from fifa_edition ('FC 26' -> '2526',
+    -- 'FIFA 2024' -> '2324', 'FIFA 00' -> '9900') safely via TRY_CAST + MOD 100.
     SELECT 'sofifa' AS source, team AS source_id, league,
-           LPAD(CAST(CAST(regexp_extract(fifa_edition, '(\d+)', 1) AS INTEGER) - 1 AS varchar), 2, '0')
-           || LPAD(regexp_extract(fifa_edition, '(\d+)', 1), 2, '0') AS season
+           LPAD(CAST(MOD(MOD(TRY_CAST(regexp_extract(fifa_edition, '(\d+)', 1) AS INTEGER), 100) + 99, 100) AS varchar), 2, '0')
+           || LPAD(CAST(MOD(TRY_CAST(regexp_extract(fifa_edition, '(\d+)', 1) AS INTEGER), 100) AS varchar), 2, '0') AS season
       FROM iceberg.bronze.sofifa_teams WHERE team IS NOT NULL
 ),
 

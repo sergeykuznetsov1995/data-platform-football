@@ -91,7 +91,8 @@ def _bootstrap(con) -> None:
     con.execute(f"""
         INSERT INTO bronze.fbref_schedule VALUES
         ('Michael Oliver', '{LEAGUE}', 2025, NULL),
-        ('Joe Orphan',     '{LEAGUE}', 2025, NULL)
+        ('Joe Orphan',     '{LEAGUE}', 2025, '2025-26'),
+        ('Euro Referee',   'INT-European Championship', 2028, NULL)
     """)
 
     con.execute("""
@@ -240,7 +241,13 @@ class TestXrefRefereeExistingContract:
 
     def test_season_slug_format(self, xref_rows):
         """Club season → slug '2526' from BOTH legacy forms (fbref/mh
-        year-start BIGINT 2025) and the native form (fotmob
+        year-start BIGINT 2025), FBref '2025-26', and the native form (fotmob
         source_season_key '2025/2026') — #404 idiom, single expression."""
         club = {r["season"] for r in xref_rows if r["league"] == LEAGUE}
         assert club == {"2526"}
+
+    def test_euro_single_year_season_slug(self, xref_rows):
+        euro = [r for r in xref_rows if r["source_id"] == "Euro Referee"]
+        assert len(euro) == 1
+        assert euro[0]["league"] == "INT-European Championship"
+        assert euro[0]["season"] == "2028"

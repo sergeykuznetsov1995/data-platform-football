@@ -1261,9 +1261,8 @@ competitions:
 
 
 def test_real_config_onboarded_tournaments(real_config_dir):
-    # #920 Phase 3: Euro 2028 / AFCON 2027 onboarded with confirmed windows;
-    # Copa América 2028 deliberately dateless (host TBA) -> the window can
-    # never open by accident (out-of-window no-op is the safe state).
+    # #920 Phase 3 + SGR-P1-11: Euro 2028 / AFCON 2027 / Copa América 2028
+    # onboarded with windows so flipping in_scope never lacks start/end dates.
     import datetime
     assert real_config_dir.get_active_season(
         'INT-European Championship', today=datetime.date(2028, 6, 15)) == 2028
@@ -1272,7 +1271,9 @@ def test_real_config_onboarded_tournaments(real_config_dir):
     assert real_config_dir.get_active_season(
         'INT-Africa Cup of Nations', today=datetime.date(2027, 7, 1)) == 2027
     assert real_config_dir.get_active_season(
-        'INT-Copa America', today=datetime.date(2028, 6, 15)) is None
+        'INT-Copa America', today=datetime.date(2028, 6, 15)) == 2028
+    assert real_config_dir.get_active_season(
+        'INT-Copa America', today=datetime.date(2026, 7, 10)) is None
     # Phase 2 floors are derivable for the new blocks (match_count present).
     assert real_config_dir.get_competition_floor_basis(
         'INT-European Championship') == (51, 24)
@@ -1292,3 +1293,188 @@ def test_real_config_floor_basis_smoke(real_config_dir):
         "INT-World Cup") == (104, 48)
     assert real_config_dir.get_competition_floor_basis(
         "GER-Bundesliga") == (306, 18)
+
+
+class TestCompetitionFormatUnificationAndSeasonDateGuards:
+    """SGR-P1-11 / SGR-P2-04: unified format mapping & in_scope season date guards."""
+
+    def test_in_scope_season_missing_start_or_end_rejected_at_load(
+        self, tmp_path, monkeypatch
+    ):
+        mod = _write_competitions(
+            tmp_path,
+            monkeypatch,
+            """\
+competitions:
+  - id: "ENG-Premier League"
+    name: "English Premier League"
+    country: "England"
+    tier: 1
+    seasons:
+      - id: 2526
+        format: "league_round_robin"
+        team_count: 20
+        start: "2025-08-15"
+    sources: {primary: [], fallback: []}
+    in_scope: true
+""",
+        )
+        with pytest.raises(
+            mod.MedallionConfigError,
+            match="ENG-Premier League.*2526.*in_scope=true.*'end'",
+        ):
+            mod.load_competitions()
+
+    def test_out_of_scope_season_allows_missing_dates_but_rejects_inverted_dates(
+        self, tmp_path, monkeypatch
+    ):
+        mod = _write_competitions(
+            tmp_path,
+            monkeypatch,
+            """\
+competitions:
+  - id: "INT-Future Cup"
+    name: "Future Cup"
+    country: "World"
+    tier: 1
+    competition_format: group_knockout
+    seasons:
+      - id: 2032
+        season_format: single_year
+        format: "group_knockout"
+        team_count: 16
+        match_count: 31
+    sources: {primary: [], fallback: []}
+    in_scope: false
+""",
+        )
+        doc = mod.load_competitions()
+        assert doc["competitions"][0]["id"] == "INT-Future Cup"
+
+        mod_bad = _write_competitions(
+            tmp_path,
+            monkeypatch,
+            """\
+competitions:
+  - id: "INT-Future Cup"
+    name: "Future Cup"
+    country: "World"
+    tier: 1
+    competition_format: group_knockout
+    seasons:
+      - id: 2032
+        season_format: single_year
+        format: "group_knockout"
+        team_count: 16
+        match_count: 31
+        start: "2032-07-20"
+        end: "2032-06-10"
+    sources: {primary: [], fallback: []}
+    in_scope: false
+""",
+        )
+        with pytest.raises(mod_bad.MedallionConfigError, match="start > end"):
+            mod_bad.load_competitions()
+
+    def test_format_mapping_agrees_between_medallion_config_and_dim_loaders(
+        self, tmp_path, monkeypatch
+    ):
+        from utils import dim_loaders
+
+        mod = _write_competitions(
+            tmp_path,
+            monkeypatch,
+            """\
+competitions:
+  - id: "ENG-Premier League"
+    name: "English Premier League"
+    country: "England"
+    tier: 1
+    competition_format: league
+    seasons:
+      - id: 2526
+        format: "league"
+        team_count: 20
+        start: "2025-08-15"
+        end: "2026-05-24"
+    sources: {primary: [], fallback: []}
+    in_scope: true
+  - id: "ESP-La Liga"
+    name: "Spanish La Liga"
+    country: "Spain"
+    tier: 1
+    competition_format: league_round_robin
+    seasons:
+      - id: 2526
+        format: "league_round_robin"
+        team_count: 20
+        start: "2025-08-15"
+        end: "2026-05-24"
+    sources: {primary: [], fallback: []}
+    in_scope: true
+  - id: "INT-World Cup"
+    name: "FIFA World Cup"
+    country: "World"
+    tier: 1
+    competition_format: group_knockout
+    is_international: true
+    seasons:
+      - id: 2026
+        season_format: single_year
+        format: "group_knockout"
+        team_count: 48
+        match_count: 104
+        start: "2026-06-11"
+        end: "2026-07-19"
+    sources: {primary: [], fallback: []}
+    in_scope: true
+""",
+        )
+        assert mod.get_competition_format("ENG-Premier League") == "league"
+        assert mod.get_competition_format("ESP-La Liga") == "league"
+        assert mod.get_competition_format("INT-World Cup") == "group_knockout"
+        assert mod.get_competition_floor_basis("ENG-Premier League") == (380, 20)
+
+        comp_tpl = PROJECT_ROOT / "dags" / "sql" / "gold" / "dim_competition.sql.j2"
+        out_sql = tmp_path / "dim_competition.sql"
+        dim_loaders.render_dim_competition_sql(str(comp_tpl), str(out_sql))
+        rendered = out_sql.read_text(encoding="utf-8")
+        assert (
+            "('ENG-Premier League', 'English Premier League', 'England', 1, "
+            "'league_round_robin', false)"
+        ) in rendered
+        assert (
+            "('ESP-La Liga', 'Spanish La Liga', 'Spain', 1, "
+            "'league_round_robin', false)"
+        ) in rendered
+        assert (
+            "('INT-World Cup', 'FIFA World Cup', 'World', 1, "
+            "'group_knockout', true)"
+        ) in rendered
+
+    def test_render_dim_season_sql_raises_descriptive_value_error_on_missing_dates(
+        self, tmp_path, monkeypatch
+    ):
+        from utils import dim_loaders, medallion_config as mc
+
+        monkeypatch.setattr(
+            mc,
+            "load_competitions",
+            lambda: {
+                "competitions": [
+                    {
+                        "id": "INT-Copa America",
+                        "in_scope": True,
+                        "seasons": [{"id": 2028, "season_format": "single_year"}],
+                    }
+                ]
+            },
+        )
+        season_tpl = PROJECT_ROOT / "dags" / "sql" / "gold" / "dim_season.sql.j2"
+        with pytest.raises(
+            ValueError,
+            match="INT-Copa America.*2028.*missing required 'start', 'end'",
+        ):
+            dim_loaders.render_dim_season_sql(
+                str(season_tpl), str(tmp_path / "dim_season.sql")
+            )

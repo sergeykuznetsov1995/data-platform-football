@@ -81,36 +81,67 @@ WITH understat_manifest_latest AS (
 derived AS (
     -- Same regex/`fut_<xxhash64>` derivation as the previous xref_match.sql
     -- and as fbref_match_enriched.sql — kept in sync so xref_match joins
-    -- match_enriched 1:1 on canonical_id. Also project the canonical fields
-    -- needed for downstream cascade joins (date + home/away).
+    -- match_enriched 1:1 on canonical_id. Deduplicate by (match_id, league,
+    -- season) ordered by _ingested_at DESC so pre-postponement dates do not
+    -- survive alongside rescheduled fixtures.
     SELECT
-        COALESCE(
-            NULLIF(REGEXP_EXTRACT(match_url, '/matches/([a-f0-9]+)/', 1), ''),
-            'fut_' || LOWER(TO_HEX(XXHASH64(TO_UTF8(
-                COALESCE(NULLIF(CAST(wk   AS varchar), ''), CAST(date AS varchar))
-                || '|' || COALESCE(CAST(season AS varchar), '')
-                || '|' || COALESCE(CAST(home   AS varchar), '')
-                || '|' || COALESCE(CAST(away   AS varchar), '')
-            ))))
-        )                                    AS match_id,
-        TRY_CAST(date AS date)               AS match_date,
+        match_id,
+        match_date,
         home,
         away,
         league,
-        -- season → slug ('2425'); the match_id hash above keeps year-start (ids stable).
-        -- #913 Phase 2
-        CASE WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}$')
-             THEN source_season_id
-             WHEN REGEXP_LIKE(COALESCE(source_season_id, ''), '^\d{4}-\d{4}$')
-             THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
-             WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
-             THEN TRIM(source_season_id)
-             WHEN league = 'INT-World Cup'
-             THEN LPAD(CAST(season AS varchar), 4, '0')
-             ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
-                  || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
-        END  AS season
-    FROM iceberg.bronze.fbref_schedule
+        season
+    FROM (
+        SELECT
+            raw.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY raw.match_id, raw.league, raw.season
+                ORDER BY raw._ingested_at DESC NULLS LAST,
+                         raw.match_date DESC NULLS LAST,
+                         raw.home DESC,
+                         raw.away DESC
+            ) AS _src_rn
+        FROM (
+            SELECT
+                COALESCE(
+                    NULLIF(REGEXP_EXTRACT(match_url, '/matches/([a-f0-9]+)/', 1), ''),
+                    'fut_' || LOWER(TO_HEX(XXHASH64(TO_UTF8(
+                        COALESCE(NULLIF(CAST(wk   AS varchar), ''), CAST(date AS varchar))
+                        || '|' || COALESCE(CAST(season AS varchar), '')
+                        || '|' || COALESCE(CAST(home   AS varchar), '')
+                        || '|' || COALESCE(CAST(away   AS varchar), '')
+                    ))))
+                )                                    AS match_id,
+                TRY_CAST(date AS date)               AS match_date,
+                home,
+                away,
+                league,
+                -- season → slug ('2425'); the match_id hash above keeps year-start (ids stable).
+                -- #913 Phase 2 + YYYY-YY + full single_year tournament set
+                CASE WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}$')
+                     THEN TRIM(source_season_id)
+                     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{4}$')
+                     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 8, 2)
+                     WHEN REGEXP_LIKE(TRIM(COALESCE(source_season_id, '')), '^\d{4}-\d{2}$')
+                     THEN SUBSTR(TRIM(source_season_id), 3, 2) || SUBSTR(TRIM(source_season_id), 6, 2)
+                     WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
+                     THEN TRIM(source_season_id)
+                     WHEN league IN (
+                         'INT-World Cup',
+                         'INT-European Championship',
+                         'INT-Africa Cup of Nations',
+                         'INT-Copa America'
+                     )
+                     THEN LPAD(CAST(season AS varchar), 4, '0')
+                     ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
+                          || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
+                END  AS season,
+                _ingested_at
+            FROM iceberg.bronze.fbref_schedule
+        ) raw
+        WHERE raw.match_id IS NOT NULL
+    )
+    WHERE _src_rn = 1
 ),
 
 fbref_base AS (
@@ -142,92 +173,144 @@ fbref_base AS (
 ),
 
 ws_resolved AS (
-    -- WhoScored: game_id is BIGINT in schedule (DOUBLE in events); we read
-    -- from schedule, so a single BIGINT cast is sufficient.
+    -- WhoScored: game_id is BIGINT in schedule (DOUBLE in events); dedup by
+    -- (source_id, league, season) ordered by _ingested_at DESC before bridging.
     SELECT
-        CAST(s.game_id AS varchar)                                     AS source_id,
-        TRY_CAST(s.date AS date)                                       AS match_date,
+        s.source_id,
+        s.match_date,
         s.league,
-        CAST(s.season AS varchar)                                      AS season,
+        s.season,
         xt_h.canonical_id                                              AS home_canonical_id,
         xt_a.canonical_id                                              AS away_canonical_id,
         CONCAT(s.home_team, ' vs ', s.away_team)                       AS display_name
-    FROM iceberg.bronze.whoscored_schedule_current s
+    FROM (
+        SELECT
+            CAST(game_id AS varchar)                                   AS source_id,
+            TRY_CAST(date AS date)                                     AS match_date,
+            league,
+            CAST(season AS varchar)                                    AS season,
+            home_team,
+            away_team,
+            ROW_NUMBER() OVER (
+                PARTITION BY CAST(game_id AS varchar), league, CAST(season AS varchar)
+                ORDER BY _ingested_at DESC NULLS LAST,
+                         TRY_CAST(date AS date) DESC NULLS LAST,
+                         home_team DESC,
+                         away_team DESC
+            ) AS _src_rn
+        FROM iceberg.bronze.whoscored_schedule_current
+        WHERE game_id IS NOT NULL
+    ) s
     LEFT JOIN iceberg.silver.xref_team xt_h
            ON xt_h.source    = 'whoscored'
           AND xt_h.source_id = s.home_team
           AND xt_h.league    = s.league
-          AND xt_h.season    = CAST(s.season AS varchar)
+          AND xt_h.season    = s.season
     LEFT JOIN iceberg.silver.xref_team xt_a
            ON xt_a.source    = 'whoscored'
           AND xt_a.source_id = s.away_team
           AND xt_a.league    = s.league
-          AND xt_a.season    = CAST(s.season AS varchar)
-    WHERE s.game_id IS NOT NULL
+          AND xt_a.season    = s.season
+    WHERE s._src_rn = 1
 ),
 
 us_resolved AS (
     SELECT
-        CAST(s.game_id AS varchar)                                     AS source_id,
-        TRY_CAST(s.date AS date)                                       AS match_date,
+        s.source_id,
+        s.match_date,
         s.league,
-        CAST(s.season AS varchar)                                      AS season,
+        s.season,
         xt_h.canonical_id                                              AS home_canonical_id,
         xt_a.canonical_id                                              AS away_canonical_id,
         CONCAT(s.home_team, ' vs ', s.away_team)                       AS display_name
-    FROM iceberg.bronze.understat_schedule s
-    LEFT JOIN understat_manifest_latest m
-      ON m.league = s.league
-     AND m.season = CAST(s.season AS varchar)
+    FROM (
+        SELECT
+            CAST(s.game_id AS varchar)                                 AS source_id,
+            TRY_CAST(s.date AS date)                                   AS match_date,
+            s.league,
+            CAST(s.season AS varchar)                                  AS season,
+            s.home_team,
+            s.away_team,
+            ROW_NUMBER() OVER (
+                PARTITION BY CAST(s.game_id AS varchar), s.league, CAST(s.season AS varchar)
+                ORDER BY s._ingested_at DESC NULLS LAST,
+                         TRY_CAST(s.date AS date) DESC NULLS LAST,
+                         s.home_team DESC,
+                         s.away_team DESC
+            ) AS _src_rn
+        FROM iceberg.bronze.understat_schedule s
+        LEFT JOIN understat_manifest_latest m
+          ON m.league = s.league
+         AND m.season = CAST(s.season AS varchar)
+        WHERE s.game_id IS NOT NULL
+          AND s.league IN (
+              'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
+              'ITA-Serie A', 'FRA-Ligue 1'
+          )
+          AND (
+              m.league IS NULL
+              OR (m.status = 'complete' AND s._batch_id = m.batch_id)
+          )
+    ) s
     LEFT JOIN iceberg.silver.xref_team xt_h
            ON xt_h.source    = 'understat'
           AND xt_h.source_id = s.home_team
           AND xt_h.league    = s.league
-          AND xt_h.season    = CAST(s.season AS varchar)
+          AND xt_h.season    = s.season
     LEFT JOIN iceberg.silver.xref_team xt_a
            ON xt_a.source    = 'understat'
           AND xt_a.source_id = s.away_team
           AND xt_a.league    = s.league
-          AND xt_a.season    = CAST(s.season AS varchar)
-    WHERE s.game_id IS NOT NULL
-      AND s.league IN (
-          'ENG-Premier League', 'ESP-La Liga', 'GER-Bundesliga',
-          'ITA-Serie A', 'FRA-Ligue 1'
-      )
-      AND (
-          m.league IS NULL
-          OR (m.status = 'complete' AND s._batch_id = m.batch_id)
-      )
+          AND xt_a.season    = s.season
+    WHERE s._src_rn = 1
 ),
 
 ss_resolved AS (
     SELECT
-        CAST(s.game_id AS varchar)                                     AS source_id,
-        -- #840: Bronze auto-passthrough. date is now raw epoch start_timestamp;
-        -- derive here (old TIMESTAMP `date` bridged via COALESCE). home_team ->
-        -- home_team_name; VALUES unchanged so xref_team join is identical.
-        COALESCE(
-            TRY_CAST(s.date AS date),
-            CAST(from_unixtime(s.start_timestamp) AS date)
-        )                                                              AS match_date,
+        s.source_id,
+        s.match_date,
         s.league,
-        CAST(s.season AS varchar)                                      AS season,
+        s.season,
         xt_h.canonical_id                                              AS home_canonical_id,
         xt_a.canonical_id                                              AS away_canonical_id,
-        CONCAT(COALESCE(s.home_team, s.home_team_name), ' vs ',
-               COALESCE(s.away_team, s.away_team_name))                AS display_name
-    FROM iceberg.bronze.sofascore_schedule s
+        CONCAT(s.home_team, ' vs ', s.away_team)                       AS display_name
+    FROM (
+        SELECT
+            CAST(game_id AS varchar)                                   AS source_id,
+            -- #840: Bronze auto-passthrough. date is now raw epoch start_timestamp;
+            -- derive here (old TIMESTAMP `date` bridged via COALESCE).
+            COALESCE(
+                TRY_CAST(date AS date),
+                CAST(from_unixtime(start_timestamp) AS date)
+            )                                                          AS match_date,
+            league,
+            CAST(season AS varchar)                                    AS season,
+            COALESCE(home_team, home_team_name)                        AS home_team,
+            COALESCE(away_team, away_team_name)                        AS away_team,
+            ROW_NUMBER() OVER (
+                PARTITION BY CAST(game_id AS varchar), league, CAST(season AS varchar)
+                ORDER BY _ingested_at DESC NULLS LAST,
+                         COALESCE(
+                             TRY_CAST(date AS date),
+                             CAST(from_unixtime(start_timestamp) AS date)
+                         ) DESC NULLS LAST,
+                         COALESCE(home_team, home_team_name) DESC,
+                         COALESCE(away_team, away_team_name) DESC
+            ) AS _src_rn
+        FROM iceberg.bronze.sofascore_schedule
+        WHERE game_id IS NOT NULL
+    ) s
     LEFT JOIN iceberg.silver.xref_team xt_h
            ON xt_h.source    = 'sofascore'
-          AND xt_h.source_id = COALESCE(s.home_team, s.home_team_name)
+          AND xt_h.source_id = s.home_team
           AND xt_h.league    = s.league
-          AND xt_h.season    = CAST(s.season AS varchar)
+          AND xt_h.season    = s.season
     LEFT JOIN iceberg.silver.xref_team xt_a
            ON xt_a.source    = 'sofascore'
-          AND xt_a.source_id = COALESCE(s.away_team, s.away_team_name)
+          AND xt_a.source_id = s.away_team
           AND xt_a.league    = s.league
-          AND xt_a.season    = CAST(s.season AS varchar)
-    WHERE s.game_id IS NOT NULL
+          AND xt_a.season    = s.season
+    WHERE s._src_rn = 1
 ),
 
 fotmob_league_map (competition_id, league) AS (
@@ -241,47 +324,66 @@ fotmob_league_map (competition_id, league) AS (
 ),
 
 fm_native AS (
-    -- FotMob (#930 cutover): the retired legacy schedule source → native
-    -- fotmob_matches_current. match_id is BIGINT in native (was varchar) →
-    -- CAST to varchar so source_id stays the exact same string. utc_time is
-    -- the same ISO-8601 `status.utcTime` legacy `date` carried; Trino's
-    -- TRY_CAST(varchar AS date) only handles 'YYYY-MM-DD' so we slice the
-    -- leading 10 chars before the cast. home/away_team_name are the same
-    -- source `home.name`/`away.name` strings legacy home_team/away_team had,
-    -- so the xref_team JOIN and canonical ids are unchanged. season: native
-    -- source_season_key is a source string ('2025/2026' club, '2025'
-    -- single-year) — year-start = substr(key, 1, 4) (NEVER derive the slug
-    -- from the key shape: AFCON single-year keys must still yield '2526'),
-    -- then the SAME legacy CASE (#913 Phase 2) so slugs stay bit-compatible
-    -- with the xref_team fotmob branch (single shared expression, §2.2).
+    -- FotMob (#930 cutover): native fotmob_matches_current. Deduplicate after
+    -- mapping source_season_key → season slug so stage-scoped keys in the same
+    -- competition/season collapse to the freshest (source_id, league, season).
     SELECT
-        CAST(match_id AS varchar)                      AS source_id,
-        TRY_CAST(SUBSTR(utc_time, 1, 10) AS date)      AS match_date,
+        source_id,
+        match_date,
         league,
-        CASE WHEN league = 'INT-World Cup'
-             THEN LPAD(CAST(season_year AS varchar), 4, '0')
-             ELSE LPAD(CAST(MOD(season_year, 100) AS varchar), 2, '0')
-                  || LPAD(CAST(MOD(season_year + 1, 100) AS varchar), 2, '0')
-        END                                            AS season,
-        home_team_name                                 AS home_team,
-        away_team_name                                 AS away_team
+        season,
+        home_team,
+        away_team
     FROM (
-        SELECT m.match_id,
-               m.utc_time,
-               m.home_team_name,
-               m.away_team_name,
-               lm.league,
-               TRY_CAST(SUBSTR(m.source_season_key, 1, 4) AS integer) AS season_year
-        FROM iceberg.bronze.fotmob_matches_current m
-        JOIN fotmob_league_map lm
-          ON lm.competition_id = m.competition_id
+        SELECT
+            raw.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY raw.source_id, raw.league, raw.season
+                ORDER BY raw._observed_at DESC NULLS LAST,
+                         raw._ingested_at DESC NULLS LAST,
+                         raw.match_date DESC NULLS LAST,
+                         raw.home_team DESC,
+                         raw.away_team DESC
+            ) AS _src_rn
+        FROM (
+            SELECT
+                CAST(match_id AS varchar)                      AS source_id,
+                TRY_CAST(SUBSTR(utc_time, 1, 10) AS date)      AS match_date,
+                league,
+                CASE WHEN league IN (
+                         'INT-World Cup',
+                         'INT-European Championship',
+                         'INT-Africa Cup of Nations',
+                         'INT-Copa America'
+                     )
+                     THEN LPAD(CAST(season_year AS varchar), 4, '0')
+                     ELSE LPAD(CAST(MOD(season_year, 100) AS varchar), 2, '0')
+                          || LPAD(CAST(MOD(season_year + 1, 100) AS varchar), 2, '0')
+                END                                            AS season,
+                home_team_name                                 AS home_team,
+                away_team_name                                 AS away_team,
+                _observed_at,
+                _ingested_at
+            FROM (
+                SELECT m.match_id,
+                       m.utc_time,
+                       m.home_team_name,
+                       m.away_team_name,
+                       m._observed_at,
+                       m._ingested_at,
+                       lm.league,
+                       TRY_CAST(SUBSTR(m.source_season_key, 1, 4) AS integer) AS season_year
+                FROM iceberg.bronze.fotmob_matches_current m
+                JOIN fotmob_league_map lm
+                  ON lm.competition_id = m.competition_id
+            )
+            WHERE match_id IS NOT NULL
+        ) raw
     )
-    WHERE match_id IS NOT NULL
+    WHERE _src_rn = 1
 ),
 
 fm_resolved AS (
-    -- No dedup needed on top of `_current`: the view already collapses to one
-    -- row per natural key (competition_id, source_season_key, match_id).
     SELECT
         s.source_id,
         s.match_date,
@@ -306,83 +408,124 @@ fm_resolved AS (
 mh_resolved AS (
     -- MatchHistory has NO native match_id. We synthesise a deterministic
     -- 'mh_<xxhash64>' source_id (mirrors fbref's 'fut_' fallback) keyed on
-    -- (match_date|home_team|away_team|league|season) — the (league, season)
-    -- terms prevent same-day-different-league collisions.
-    -- NB: home_team/away_team VALUES are single-token (matchhistory specific —
-    -- e.g. 'Arsenal' not 'Arsenal FC'; see xref_team.sql.j2).
-    -- #307: source switched matchhistory_games → matchhistory_results.
-    -- COLUMN_MAPPING renamed date→match_date, hometeam→home_team,
-    -- awayteam→away_team; team-string VALUES are identical so xref_team JOIN holds.
+    -- (match_date|home_team|away_team|league|season). Safe date_parse handles
+    -- both 'DD/MM/YYYY' and 'DD/MM/YY' without failing on malformed rows.
     SELECT
-        -- match_date is raw 'DD/MM/YYYY' varchar in results → parse to ISO date
-        -- so the synthetic hash key and the output column are both well-formed.
-        'mh_' || LOWER(TO_HEX(XXHASH64(TO_UTF8(
-            CAST(CAST(date_parse(s.match_date, '%d/%m/%Y') AS date) AS varchar)
-            || '|' || COALESCE(LOWER(CAST(s.home_team AS varchar)), '')
-            || '|' || COALESCE(LOWER(CAST(s.away_team AS varchar)), '')
-            || '|' || s.league
-            || '|' || CAST(s.season AS varchar)
-        ))))                                                           AS source_id,
-        CAST(date_parse(s.match_date, '%d/%m/%Y') AS date)             AS match_date,
+        s.source_id,
+        s.match_date,
         s.league,
-        -- season → slug ('2425'); bronze matchhistory is year-start bigint.
-        -- (The source_id hash above keeps year-start so ids stay stable.)
-        -- #913 Phase 2
-        CASE WHEN s.league = 'INT-World Cup'
-             THEN LPAD(CAST(s.season AS varchar), 4, '0')
-             ELSE LPAD(CAST(MOD(s.season, 100) AS varchar), 2, '0')
-                  || LPAD(CAST(MOD(s.season + 1, 100) AS varchar), 2, '0')
-        END   AS season,
+        s.season,
         xt_h.canonical_id                                              AS home_canonical_id,
         xt_a.canonical_id                                              AS away_canonical_id,
-        CONCAT(CAST(s.home_team AS varchar), ' vs ',
-               CAST(s.away_team AS varchar))                           AS display_name
-    FROM iceberg.bronze.matchhistory_results s
+        s.display_name
+    FROM (
+        SELECT
+            raw.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY raw.source_id, raw.league, raw.season
+                ORDER BY raw._ingested_at DESC NULLS LAST,
+                         raw.display_name DESC
+            ) AS _src_rn
+        FROM (
+            SELECT
+                'mh_' || LOWER(TO_HEX(XXHASH64(TO_UTF8(
+                    CAST(parsed.parsed_match_date AS varchar)
+                    || '|' || COALESCE(LOWER(CAST(parsed.home_team AS varchar)), '')
+                    || '|' || COALESCE(LOWER(CAST(parsed.away_team AS varchar)), '')
+                    || '|' || parsed.league
+                    || '|' || CAST(parsed.season_raw AS varchar)
+                ))))                                                   AS source_id,
+                parsed.parsed_match_date                               AS match_date,
+                parsed.league,
+                parsed.season,
+                parsed.home_team_str,
+                parsed.away_team_str,
+                CONCAT(parsed.home_team_str, ' vs ', parsed.away_team_str) AS display_name,
+                parsed._ingested_at
+            FROM (
+                SELECT
+                    CASE
+                        WHEN REGEXP_LIKE(TRIM(s.match_date), '^\d{1,2}/\d{1,2}/\d{2}$')
+                        THEN TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%y') AS date))
+                        ELSE COALESCE(TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%Y') AS date)), TRY(CAST(date_parse(TRIM(s.match_date), '%d/%m/%y') AS date)))
+                    END                                                AS parsed_match_date,
+                    s.home_team,
+                    s.away_team,
+                    CAST(s.home_team AS varchar)                       AS home_team_str,
+                    CAST(s.away_team AS varchar)                       AS away_team_str,
+                    s.league,
+                    s.season                                           AS season_raw,
+                    CASE WHEN s.league IN (
+                             'INT-World Cup',
+                             'INT-European Championship',
+                             'INT-Africa Cup of Nations',
+                             'INT-Copa America'
+                         )
+                         THEN LPAD(CAST(s.season AS varchar), 4, '0')
+                         ELSE LPAD(CAST(MOD(s.season, 100) AS varchar), 2, '0')
+                              || LPAD(CAST(MOD(s.season + 1, 100) AS varchar), 2, '0')
+                    END                                                AS season,
+                    s._ingested_at
+                FROM iceberg.bronze.matchhistory_results s
+                WHERE s.match_date IS NOT NULL
+            ) parsed
+            WHERE parsed.parsed_match_date IS NOT NULL
+        ) raw
+    ) s
     LEFT JOIN iceberg.silver.xref_team xt_h
            ON xt_h.source    = 'matchhistory'
-          AND xt_h.source_id = CAST(s.home_team AS varchar)
+          AND xt_h.source_id = s.home_team_str
           AND xt_h.league    = s.league
-          AND xt_h.season    = CASE WHEN s.league = 'INT-World Cup'
-                                     THEN LPAD(CAST(s.season AS varchar), 4, '0')
-                                     ELSE LPAD(CAST(MOD(s.season, 100) AS varchar), 2, '0')
-                                          || LPAD(CAST(MOD(s.season + 1, 100) AS varchar), 2, '0')
-                               END
+          AND xt_h.season    = s.season
     LEFT JOIN iceberg.silver.xref_team xt_a
            ON xt_a.source    = 'matchhistory'
-          AND xt_a.source_id = CAST(s.away_team AS varchar)
+          AND xt_a.source_id = s.away_team_str
           AND xt_a.league    = s.league
-          AND xt_a.season    = CASE WHEN s.league = 'INT-World Cup'
-                                     THEN LPAD(CAST(s.season AS varchar), 4, '0')
-                                     ELSE LPAD(CAST(MOD(s.season, 100) AS varchar), 2, '0')
-                                          || LPAD(CAST(MOD(s.season + 1, 100) AS varchar), 2, '0')
-                               END
-    WHERE s.match_date IS NOT NULL
+          AND xt_a.season    = s.season
+    WHERE s._src_rn = 1
 ),
 
 es_resolved AS (
     -- ESPN: NO `date` column in espn_schedule. The match date is prefixed
     -- in the `game` column (format: 'YYYY-MM-DD <Home>-<Away>').
-    -- Extract the leading 10-char date prefix and TRY_CAST to date.
+    -- Dedup by (source_id, league, season) ordered by _ingested_at DESC.
     SELECT
-        CAST(s.game_id AS varchar)                                     AS source_id,
-        TRY_CAST(SUBSTR(s.game, 1, 10) AS date)                        AS match_date,
+        s.source_id,
+        s.match_date,
         s.league,
-        CAST(s.season AS varchar)                                      AS season,
+        s.season,
         xt_h.canonical_id                                              AS home_canonical_id,
         xt_a.canonical_id                                              AS away_canonical_id,
         CONCAT(s.home_team, ' vs ', s.away_team)                       AS display_name
-    FROM iceberg.bronze.espn_schedule s
+    FROM (
+        SELECT
+            CAST(game_id AS varchar)                                   AS source_id,
+            TRY_CAST(SUBSTR(game, 1, 10) AS date)                      AS match_date,
+            league,
+            CAST(season AS varchar)                                    AS season,
+            home_team,
+            away_team,
+            ROW_NUMBER() OVER (
+                PARTITION BY CAST(game_id AS varchar), league, CAST(season AS varchar)
+                ORDER BY _ingested_at DESC NULLS LAST,
+                         TRY_CAST(SUBSTR(game, 1, 10) AS date) DESC NULLS LAST,
+                         home_team DESC,
+                         away_team DESC
+            ) AS _src_rn
+        FROM iceberg.bronze.espn_schedule
+        WHERE game_id IS NOT NULL
+    ) s
     LEFT JOIN iceberg.silver.xref_team xt_h
            ON xt_h.source    = 'espn'
           AND xt_h.source_id = s.home_team
           AND xt_h.league    = s.league
-          AND xt_h.season    = CAST(s.season AS varchar)
+          AND xt_h.season    = s.season
     LEFT JOIN iceberg.silver.xref_team xt_a
            ON xt_a.source    = 'espn'
           AND xt_a.source_id = s.away_team
           AND xt_a.league    = s.league
-          AND xt_a.season    = CAST(s.season AS varchar)
-    WHERE s.game_id IS NOT NULL
+          AND xt_a.season    = s.season
+    WHERE s._src_rn = 1
 ),
 
 -- =============================================================================
@@ -568,18 +711,18 @@ GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
 ),  -- end unioned
 
 -- =============================================================================
--- Dedup to the PK (canonical_id, source) — #809
+-- Two-pass PK dedup (#809 + SGR-P0-04)
 -- =============================================================================
--- The cascade bridges to the FBref spine on (date, teams, league) WITHOUT
--- season (#404), emitting each source row's OWN season. When a source's bronze
--- schedule carries one physical match under two season labels (ESPN '2021' is a
--- byte-for-byte copy of '1920'), that source emits two rows sharing one
--- canonical_id — violating the declared PK. Keep exactly one row per
--- (canonical_id, source), preferring the row whose season matches the FBref
--- spine's season for that canonical (the ground truth), so the bogus duplicate
--- season is dropped rather than the real one. Single-row groups (the normal
--- case, and all orphans which carry a unique source-prefixed canonical_id) keep
--- rn=1 unchanged — behaviour-stable except for the intended dedup.
+-- Guarantee BOTH:
+--   1. 1 row per (source, source_id, league, season) — `source_pk_dedup`
+--      collapses any multi-spine-row fan-out (e.g. a played match + residual
+--      `fut_%` fixture on the same date/teams), preferring bridged over orphan,
+--      real FBref hex over `fut_%`, highest match_score, FBref season match,
+--      and deterministic canonical_id.
+--   2. 1 row per (canonical_id, source) — final SELECT collapses cross-season
+--      copies (e.g. ESPN '2021' duplicating '1920') or dual-game_id collisions
+--      onto a single deterministic winner while preserving the Pass-1 unique
+--      (source, source_id, league, season) invariant.
 fbref_season AS (
     -- One season per canonical from the FBref spine. MIN()+GROUP BY guarantees
     -- a single row per canonical so the LEFT JOIN below cannot fan out.
@@ -587,6 +730,39 @@ fbref_season AS (
     FROM unioned
     WHERE source = 'fbref'
     GROUP BY canonical_id
+),
+
+source_pk_dedup AS (
+    SELECT
+        canonical_id,
+        source,
+        source_id,
+        display_name,
+        league,
+        season,
+        confidence,
+        match_score
+    FROM (
+        SELECT
+            u.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY u.source, u.source_id, u.league, u.season
+                ORDER BY
+                    CASE u.confidence
+                        WHEN 'exact' THEN 0
+                        WHEN 'date_team_match' THEN 1
+                        ELSE 2
+                    END,
+                    CASE WHEN u.canonical_id LIKE 'fut_%' THEN 1 ELSE 0 END,
+                    COALESCE(u.match_score, -1.0) DESC,
+                    CASE WHEN u.season = fs.fb_season THEN 0 ELSE 1 END,
+                    u.canonical_id,
+                    u.display_name
+            ) AS _src_pk_rn
+        FROM unioned u
+        LEFT JOIN fbref_season fs ON fs.canonical_id = u.canonical_id
+    )
+    WHERE _src_pk_rn = 1
 )
 SELECT
     canonical_id,
@@ -602,9 +778,20 @@ FROM (
         u.*,
         ROW_NUMBER() OVER (
             PARTITION BY u.canonical_id, u.source
-            ORDER BY CASE WHEN u.season = fs.fb_season THEN 0 ELSE 1 END, u.season
+            ORDER BY
+                CASE u.confidence
+                    WHEN 'exact' THEN 0
+                    WHEN 'date_team_match' THEN 1
+                    ELSE 2
+                END,
+                COALESCE(u.match_score, -1.0) DESC,
+                CASE WHEN u.season = fs.fb_season THEN 0 ELSE 1 END,
+                u.season,
+                u.source_id,
+                u.league,
+                u.display_name
         ) AS _rn
-    FROM unioned u
+    FROM source_pk_dedup u
     LEFT JOIN fbref_season fs ON fs.canonical_id = u.canonical_id
 )
 WHERE _rn = 1
