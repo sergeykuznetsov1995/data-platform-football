@@ -579,6 +579,37 @@ def build_dag_error_copy(
     return redact_secrets(one_liner), redact_secrets("\n".join(lines))
 
 
+def _load_backup_health_module() -> Any:
+    try:
+        from deploy.watchdog import backup_health as bh
+
+        return bh
+    except ImportError:
+        try:
+            import backup_health as bh  # type: ignore[no-redef]
+
+            return bh
+        except ImportError:
+            return None
+
+
+_REQUIRED_BACKUP_SECTIONS = (
+    "pg_main",
+    "key_backup",
+    "pg_isolated",
+    "seaweedfs_filer",
+    "iceberg_metadata",
+    "configs",
+)
+_REQUIRED_DRILL_CHECKS = (
+    "manifest_and_key",
+    "pg_restore",
+    "lakekeeper_boot",
+    "iceberg_readback",
+    "filer_unpack",
+)
+
+
 def collect_storage_hygiene_signals(
     now: datetime,
     backup_dir: Path = Path("/root/backups/platform"),
@@ -588,6 +619,7 @@ def collect_storage_hygiene_signals(
     red: list[str] = []
     yellow: list[str] = []
     meta: list[str] = []
+    bh = _load_backup_health_module()
 
     # 1. Full platform backup (last.json)
     last_path = backup_dir / "last.json"
@@ -603,18 +635,49 @@ def collect_storage_hygiene_signals(
         b_rc = bdata.get("rc")
         b_date = str(bdata.get("date") or "?")
         finished_dt = parse_iso_utc(bdata.get("finished_at"))
-        offsite_st = str((bdata.get("offsite_sync") or {}).get("status") or "")
+        offsite_raw = bdata.get("offsite_sync")
+        offsite_st = str(offsite_raw.get("status") or "") if isinstance(offsite_raw, dict) else ""
+
+        bad_sections: list[str] = []
+        if "sections" in bdata:
+            if bh is not None:
+                bh_res = bh.evaluate_platform_backup_health(bdata, now_utc=now, max_age_hours=30.0)
+                bad_sections = [
+                    r.split(":", 1)[1]
+                    for r in bh_res.get("reasons", [])
+                    if isinstance(r, str) and r.startswith("section_not_ok:")
+                ]
+                if "missing_sections" in bh_res.get("reasons", []):
+                    bad_sections = ["missing_sections"]
+            else:
+                sections = bdata.get("sections")
+                if not isinstance(sections, dict):
+                    bad_sections = ["missing_sections"]
+                else:
+                    req_secs = getattr(bh, "REQUIRED_BACKUP_SECTIONS", _REQUIRED_BACKUP_SECTIONS)
+                    bad_sections = [
+                        name
+                        for name in req_secs
+                        if not isinstance(sections.get(name), dict) or sections[name].get("ok") is not True
+                    ]
+
         if b_rc != 0:
             red.append(f"Сбой полного бэкапа платформы (rc={b_rc})")
             meta.append("Бэкап: сбой")
+        elif bad_sections:
+            red.append(f"Сбой секций полного бэкапа ({', '.join(bad_sections)})")
+            meta.append("Бэкап: сбой секций")
         elif finished_dt is None or (now - finished_dt) > timedelta(hours=30):
             red.append("Полный бэкап платформы устарел (>30ч)")
             meta.append("Бэкап: устарел")
+        elif offsite_st == "failed":
+            red.append("Сбой внешней отправки бэкапа (offsite)")
+            meta.append(f"Бэкап: локально ({b_date}, сбой offsite)")
+        elif offsite_st != "ok":
+            yellow.append("Бэкап только локальный (offsite не настроен)")
+            meta.append(f"Бэкап: локально ({b_date}, без offsite)")
         else:
-            if offsite_st == "failed":
-                yellow.append("Сбой внешней отправки бэкапа")
-            mode = "offsite" if offsite_st == "ok" else "локально"
-            meta.append(f"Бэкап: ОК ({b_date}, {mode})")
+            meta.append(f"Бэкап: ОК ({b_date}, offsite)")
 
     # 2. Isolated restore drill (restore_drill_last.json)
     drill_path = backup_dir / "restore_drill_last.json"
@@ -630,8 +693,34 @@ def collect_storage_hygiene_signals(
         d_rc = ddata.get("rc")
         d_date = str(ddata.get("date") or "?")
         d_finished = parse_iso_utc(ddata.get("finished_at"))
+        bad_checks: list[str] = []
+        if "checks" in ddata:
+            if bh is not None:
+                dr_res = bh.evaluate_restore_drill_health(ddata, now_utc=now, max_age_days=9.0)
+                bad_checks = [
+                    r.split(":", 1)[1]
+                    for r in dr_res.get("reasons", [])
+                    if isinstance(r, str) and r.startswith("check_not_ok:")
+                ]
+                if "missing_checks" in dr_res.get("reasons", []):
+                    bad_checks = ["missing_checks"]
+            else:
+                checks = ddata.get("checks")
+                if not isinstance(checks, dict):
+                    bad_checks = ["missing_checks"]
+                else:
+                    req_chks = getattr(bh, "REQUIRED_DRILL_CHECKS", _REQUIRED_DRILL_CHECKS)
+                    bad_checks = [
+                        name
+                        for name in req_chks
+                        if not isinstance(checks.get(name), dict) or checks[name].get("ok") is not True
+                    ]
+
         if d_rc != 0:
             red.append("Сбой проверки восстановления бэкапа (DR)")
+            meta.append("DR-тест: сбой")
+        elif bad_checks:
+            red.append(f"Сбой проверки восстановления бэкапа (DR: {', '.join(bad_checks)})")
             meta.append("DR-тест: сбой")
         elif d_finished is None or (now - d_finished) > timedelta(days=9):
             yellow.append("Проверка восстановления старше 9 дн.")
@@ -644,14 +733,16 @@ def collect_storage_hygiene_signals(
         def _default_fetch() -> list[list[str]] | None:
             return psql_rows(
                 "postgres",
-                "SELECT DISTINCT ON (dag_id) dag_id, state, "
-                "coalesce(to_char(coalesce(end_date, start_date) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '') "
-                "FROM dag_run "
-                "WHERE dag_id IN ("
+                "SELECT DISTINCT ON (dr.dag_id) dr.dag_id, dr.state, "
+                "coalesce(to_char(coalesce(dr.end_date, dr.start_date) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), ''), "
+                "CASE WHEN coalesce(d.is_paused, false) THEN 't' ELSE 'f' END "
+                "FROM dag_run dr "
+                "LEFT JOIN dag d ON d.dag_id = dr.dag_id "
+                "WHERE dr.dag_id IN ("
                 "  'dag_iceberg_maintenance_daily', 'dag_iceberg_maintenance', "
                 "  'dag_e3_backfill', 'dag_ingest_matchhistory', 'dag_proxy_traffic_report'"
-                ") AND state IN ('success', 'failed') "
-                "ORDER BY dag_id, start_date DESC NULLS LAST;",
+                ") AND dr.state IN ('success', 'failed') "
+                "ORDER BY dr.dag_id, dr.start_date DESC NULLS LAST;",
             )
         fetch_maint_runs = _default_fetch
 
@@ -660,9 +751,13 @@ def collect_storage_hygiene_signals(
         states = {r[0]: r[1] for r in maint_rows if len(r) >= 2}
         has_ts_col = {r[0] for r in maint_rows if len(r) >= 3}
         ts_map = {r[0]: parse_iso_utc(r[2]) for r in maint_rows if len(r) >= 3 and r[2]}
+        paused_map = {r[0]: (r[3] == "t") for r in maint_rows if len(r) >= 4}
         daily_st = states.get("dag_iceberg_maintenance_daily")
         weekly_st = states.get("dag_iceberg_maintenance")
         maint_bad = False
+        if paused_map.get("dag_iceberg_maintenance_daily"):
+            yellow.append("dag_iceberg_maintenance_daily на паузе")
+            maint_bad = True
         if daily_st is None:
             yellow.append("Нет завершённых прогонов dag_iceberg_maintenance_daily")
             maint_bad = True
@@ -678,6 +773,8 @@ def collect_storage_hygiene_signals(
             yellow.append("Последний еженедельный dag_iceberg_maintenance упал")
             maint_bad = True
         for util_dag in ("dag_e3_backfill", "dag_ingest_matchhistory", "dag_proxy_traffic_report"):
+            if paused_map.get(util_dag):
+                continue
             if states.get(util_dag) == "failed":
                 yellow.append(f"Последний завершённый {util_dag} упал")
         meta.append("Iceberg уборка: сбой" if maint_bad else "Iceberg уборка: ОК")

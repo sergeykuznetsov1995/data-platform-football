@@ -474,6 +474,7 @@ class StatusPageUnitTests(unittest.TestCase):
         now = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as tmp:
             bdir = Path(tmp)
+            # Local-only backup (offsite not_configured) must surface YELLOW, while paused utility DAGs do not false-yellow
             (bdir / "last.json").write_text(
                 '{"date":"2026-12-09","finished_at":"2026-12-09T05:21:16Z","rc":0,"offsite_sync":{"status":"not_configured"}}',
                 encoding="utf-8",
@@ -486,15 +487,57 @@ class StatusPageUnitTests(unittest.TestCase):
                 now,
                 backup_dir=bdir,
                 fetch_maint_runs=lambda: [
-                    ["dag_iceberg_maintenance_daily", "success", "2026-12-09T04:00:00Z"],
-                    ["dag_iceberg_maintenance", "success", "2026-12-07T04:00:00Z"],
+                    ["dag_iceberg_maintenance_daily", "success", "2026-12-09T04:00:00Z", "f"],
+                    ["dag_iceberg_maintenance", "success", "2026-12-07T04:00:00Z", "f"],
+                    ["dag_ingest_matchhistory", "failed", "2026-12-08T04:00:00Z", "t"],
+                    ["dag_e3_backfill", "failed", "2026-12-01T04:00:00Z", "t"],
                 ],
             )
             self.assertEqual(red, [])
-            self.assertEqual(yellow, [])
-            self.assertIn("Бэкап: ОК (2026-12-09, локально)", meta)
+            self.assertEqual(yellow, ["Бэкап только локальный (offsite не настроен)"])
+            self.assertIn("Бэкап: локально (2026-12-09, без offsite)", meta)
             self.assertIn("DR-тест: ОК (2026-12-09)", meta)
             self.assertIn("Iceberg уборка: ОК", meta)
+
+            # Full offsite=ok + all sections/checks ok -> completely GREEN (red=[], yellow=[])
+            all_secs = ",".join(f'"{s}":{{"ok":true}}' for s in status_page._REQUIRED_BACKUP_SECTIONS)
+            all_chks = ",".join(f'"{c}":{{"ok":true}}' for c in status_page._REQUIRED_DRILL_CHECKS)
+            (bdir / "last.json").write_text(
+                f'{{"date":"2026-12-09","finished_at":"2026-12-09T05:21:16Z","rc":0,'
+                f'"offsite_sync":{{"status":"ok"}},"sections":{{{all_secs}}}}}',
+                encoding="utf-8",
+            )
+            (bdir / "restore_drill_last.json").write_text(
+                f'{{"date":"2026-12-09","finished_at":"2026-12-09T06:25:03Z","rc":0,"checks":{{{all_chks}}}}}',
+                encoding="utf-8",
+            )
+            red_ok, yellow_ok, meta_ok = status_page.collect_storage_hygiene_signals(
+                now,
+                backup_dir=bdir,
+                fetch_maint_runs=lambda: [
+                    ["dag_iceberg_maintenance_daily", "success", "2026-12-09T04:00:00Z", "f"],
+                ],
+            )
+            self.assertEqual(red_ok, [])
+            self.assertEqual(yellow_ok, [])
+            self.assertIn("Бэкап: ОК (2026-12-09, offsite)", meta_ok)
+
+            # Failed sub-section despite rc=0 + failed drill check despite rc=0 -> RED
+            (bdir / "last.json").write_text(
+                '{"date":"2026-12-09","finished_at":"2026-12-09T05:21:16Z","rc":0,'
+                '"offsite_sync":{"status":"ok"},"sections":{"pg_main":{"ok":false}}}',
+                encoding="utf-8",
+            )
+            (bdir / "restore_drill_last.json").write_text(
+                '{"date":"2026-12-09","finished_at":"2026-12-09T06:25:03Z","rc":0,'
+                '"checks":{"iceberg_readback":{"ok":false}}}',
+                encoding="utf-8",
+            )
+            red_sec, _, _ = status_page.collect_storage_hygiene_signals(
+                now, backup_dir=bdir, fetch_maint_runs=lambda: [["dag_iceberg_maintenance_daily", "success", "2026-12-09T04:00:00Z", "f"]],
+            )
+            self.assertTrue(any("Сбой секций полного бэкапа" in r for r in red_sec))
+            self.assertTrue(any("DR:" in r for r in red_sec))
 
             # Stale backup (>30h) + failed DR + stale daily maintenance (>36h) + failed weekly & utility DAG
             (bdir / "last.json").write_text(
