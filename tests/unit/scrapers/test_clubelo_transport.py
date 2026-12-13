@@ -716,3 +716,55 @@ def test_transport_close_clears_proxies_and_rejects_oversized_response(monkeypat
         with pytest.raises(ClubEloFetchError, match="exceeded"):
             t.get("/Ranking")
     assert session.proxies == {}
+
+
+def test_bootstrap_releases_flaresolverr_immediately_and_bounds_decompressed_gzip(
+    bootstrap, monkeypatch
+):
+    import trino as trino_pkg
+    from scrapers.clubelo import transport as ce_transport
+    from scrapers.clubelo import trino_auth
+
+    events, _Lease, _Solver = bootstrap
+    session = _challenge_session(
+        {"/Ranking": [_challenge(), FakeResponse(200, b"HTTP RAW")]}
+    )
+    t = _transport(session, retries=0)
+    try:
+        assert t.get("/Ranking").body == b"HTTP RAW"
+        # Solver session destroyed and solver client closed BEFORE transport.close(),
+        # while the proxy lease remains active for subsequent HTTP fetches.
+        assert "destroy" in events and "solver-close" in events
+        assert "release" not in events
+    finally:
+        t.close()
+    assert events.count("destroy") == 1
+    assert events.count("solver-close") == 1
+    assert events.count("release") == 1
+
+    # Decompressed gzip bomb fails closed with ClubEloFetchError.
+    compressed_big = gzip.compress(b"A" * 256)
+    with pytest.raises(ValueError, match="exceeds limit"):
+        ce_transport.safe_gzip_decompress(compressed_big, max_bytes=64)
+    monkeypatch.setattr(ce_transport, "MAX_DECOMPRESSED_GZIP_BYTES", 64)
+    with pytest.raises(ClubEloFetchError, match="exceeds limit"):
+        ce_transport._page(
+            "/Ranking",
+            200,
+            {"content-encoding": "gzip"},
+            gzip.compress(b"B" * 256),
+        )
+
+    # trino_auth.connect sets request_timeout=300.0 and disables dynamic filtering.
+    monkeypatch.setenv("TRINO_SRC_CLUBELO_PASSWORD", "clubelo-pw")
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        trino_pkg.dbapi,
+        "connect",
+        lambda **kw: (captured.update(kw), object())[1],
+    )
+    trino_auth.connect()
+    assert captured["request_timeout"] == 300.0
+    assert captured["session_properties"] == {
+        "enable_dynamic_filtering": "false"
+    }

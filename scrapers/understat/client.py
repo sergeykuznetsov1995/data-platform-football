@@ -451,7 +451,7 @@ class UnderstatClient:
                 raise
             except Exception as exc:
                 last_error = exc
-                if attempt == self.max_attempts:
+                if not is_retryable_error(exc) or attempt == self.max_attempts:
                     raise
                 delay = self._backoff_delay(attempt)
                 logger.warning("Understat retry: reason=%s attempt=%s/%s delay=%s",

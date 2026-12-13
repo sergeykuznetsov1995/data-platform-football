@@ -6,6 +6,7 @@ check freshness and publish the outbox; no measurement writes target Bronze.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -570,25 +571,28 @@ class Controller:
         try:
             while self.state['status'] != 'complete' and not self.cancel.is_set():
                 try:
-                    for _, _, failure in bounded_fetch(
-                        self._items(), lambda client, event_id: client.fetch_json(
-                            urls.summary('eng.1', event_id).url, 'summary',
-                            urls.summary('eng.1', event_id).params, force_refresh=True),
-                        limit=lambda: WORKERS[self.gate.snapshot()['step']], check=self.check,
-                        client_factory=self._worker, tick=self.tick,
-                    ):
-                        if isinstance(failure, MeasurementStopped):
-                            raise failure
-                        # Actual transport failures remain recorded in the attempt spool.
-                        if failure is not None and not isinstance(failure, (LaneClosed, AllOriginsBlocked)):
-                            if not isinstance(failure, _STATUS_ERRORS):
+                    with closing(
+                        bounded_fetch(
+                            self._items(), lambda client, event_id: client.fetch_json(
+                                urls.summary('eng.1', event_id).url, 'summary',
+                                urls.summary('eng.1', event_id).params, force_refresh=True),
+                            limit=lambda: WORKERS[self.gate.snapshot()['step']], check=self.check,
+                            client_factory=self._worker, tick=self.tick,
+                        )
+                    ) as fetched:
+                        for _, _, failure in fetched:
+                            if isinstance(failure, MeasurementStopped):
                                 raise failure
-                            diagnostics = {name: getattr(failure, name, None) for name in (
-                                'attempt_id', 'error_type', 'error_phase',
-                            )}
-                            self.store.record('request_error', self.now().timestamp(),
-                                error=type(failure).__name__,
-                                **{name: value for name, value in diagnostics.items() if value is not None})
+                            # Actual transport failures remain recorded in the attempt spool.
+                            if failure is not None and not isinstance(failure, (LaneClosed, AllOriginsBlocked)):
+                                if not isinstance(failure, _STATUS_ERRORS):
+                                    raise failure
+                                diagnostics = {name: getattr(failure, name, None) for name in (
+                                    'attempt_id', 'error_type', 'error_phase',
+                                )}
+                                self.store.record('request_error', self.now().timestamp(),
+                                    error=type(failure).__name__,
+                                    **{name: value for name, value in diagnostics.items() if value is not None})
                 except (LaneClosed, AllOriginsBlocked):
                     if self.stop_file.exists() or self.cancel.is_set():
                         break

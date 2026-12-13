@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -69,7 +70,34 @@ BLOCK_STATUSES = frozenset({403, 429})
 BOOTSTRAP_ATTEMPTS = 3
 BOOTSTRAP_RETRY_PAUSE = 10.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_DECOMPRESSED_GZIP_BYTES = 64 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
+
+
+def safe_gzip_decompress(
+    data: bytes,
+    *,
+    max_bytes: Optional[int] = None,
+    chunk_size: int = _READ_CHUNK_BYTES,
+) -> bytes:
+    """Bounded streaming gzip decompression without external module dependencies."""
+    limit = MAX_DECOMPRESSED_GZIP_BYTES if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {limit!r}")
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+        while True:
+            chunk = stream.read(min(chunk_size, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(
+                    f"Decompressed gzip payload exceeds limit of {limit} bytes"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
 # #2246: one parseable, credential-free JSON record per bootstrap attempt,
 # logged as ``BOOTSTRAP_LOG_PREFIX + " " + json.dumps(record)``.
 BOOTSTRAP_LOG_PREFIX = "clubelo_bootstrap_attempt"
@@ -176,6 +204,7 @@ class ClubEloTransport:
         self._lease = None
         self._solver = None
         self._solver_session = None
+        self._solver_closed = False
         self._closed = False
         self.min_interval = min_interval
         self.timeout = timeout
@@ -210,8 +239,8 @@ class ClubEloTransport:
         except Exception:
             logger.warning("ClubElo transport cleanup failed: http session")
 
-    def _release_bootstrap(self):
-        """Release solver session, solver and lease; keep the HTTP session."""
+    def _release_solver(self, *, clear_ref: bool = True):
+        """Destroy headless Chromium session and close FlareSolverr HTTP client."""
         # Calls stay ``self._solver.<method>(...)``: the delivery
         # compatibility check (deploy/clubelo) inspects exactly that form.
         actions = []
@@ -219,15 +248,29 @@ class ClubEloTransport:
             if self._solver_session is not None:
                 actions.append(("solver session",
                                 lambda: self._solver.destroy_session(self._solver_session)))
-            actions.append(("solver", lambda: self._solver.close()))
-        if self._lease is not None:
-            actions.append(("lease", self._lease.close))
+            if not self._solver_closed:
+                actions.append(("solver", lambda: self._solver.close()))
         for name, action in actions:
             try:
                 action()
             except Exception:
                 logger.warning("ClubElo transport cleanup failed: %s", name)
-        self._solver = self._solver_session = self._lease = None
+        self._solver_session = None
+        if self._solver is not None:
+            self._solver_closed = True
+        if clear_ref:
+            self._solver = None
+            self._solver_closed = False
+
+    def _release_bootstrap(self):
+        """Release solver session, solver and lease; keep the HTTP session."""
+        self._release_solver(clear_ref=True)
+        if self._lease is not None:
+            try:
+                self._lease.close()
+            except Exception:
+                logger.warning("ClubElo transport cleanup failed: lease")
+        self._lease = None
 
     def _bootstrap(self):
         self._bootstrap_attempted = True
@@ -274,6 +317,7 @@ class ClubEloTransport:
                                     outcome="lease_refusal" if _is_lease_refusal(exc)
                                     else "lease_error") from None
         try:
+            self._solver_closed = False
             self._solver = FlareSolverrClient(
                 url=os.environ.get("CLUBELO_FLARESOLVERR_URL", "http://flaresolverr:8191"),
                 default_timeout=120, default_max_timeout_ms=90000,
@@ -330,6 +374,9 @@ class ClubEloTransport:
                                      domain="clubelo.com", path="/", secure=True)
         self.session.headers["User-Agent"] = ua
         self.session.proxies = {"https": self._lease.proxy_url}
+        # Headless Chromium is no longer needed once cookies/UA are copied into
+        # requests.Session; release it early while retaining the proxy lease.
+        self._release_solver(clear_ref=False)
 
     def _log_bootstrap_attempt(self, attempt: int, outcome: str, retry: bool,
                                predicate: Optional[str], started: float) -> None:
@@ -553,7 +600,11 @@ def _sanitize_fingerprint(value: object) -> Optional[str]:
 def _page(path: str, status: int, headers, wire: bytes) -> Page:
     encoding = (headers.get("content-encoding") or "").strip().lower()
     if encoding == "gzip":
-        body, body_gz, gzip_by = gzip.decompress(wire), wire, "wire"
+        try:
+            body = safe_gzip_decompress(wire)
+        except ValueError as exc:
+            raise ClubEloFetchError(f"{path}: {exc}") from exc
+        body_gz, gzip_by = wire, "wire"
     elif encoding in ("", "identity"):
         body, gzip_by = wire, "us"
         body_gz = gzip.compress(wire, mtime=0)

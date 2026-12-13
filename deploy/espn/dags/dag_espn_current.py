@@ -174,9 +174,10 @@ def plan_wave(**context: Any) -> list[dict[str, Any]]:
     except ValueError as exc:
         raise AirflowFailException(f"ESPN catch-up window: {exc}") from exc
     trino = _trino()
-    client = _client()
+    client = None
     failure: BaseException | None = None
     try:
+        client = _client()
         plan = wave.plan_wave(
             client=client,
             trino=trino,
@@ -202,20 +203,22 @@ def plan_wave(**context: Any) -> list[dict[str, Any]]:
         raise
     finally:
         try:
-            try:
-                wave.finish_requests(
-                    client,
-                    trino.connection,
-                    run_id=str(context.get("run_id") or "manual"),
-                    task_id=PLAN_TASK_ID,
-                )
-            except Exception:
-                if failure is None:
-                    raise
-                logger.exception("ESPN plan request journal not written")
+            if client is not None:
+                try:
+                    wave.finish_requests(
+                        client,
+                        trino.connection,
+                        run_id=str(context.get("run_id") or "manual"),
+                        task_id=PLAN_TASK_ID,
+                    )
+                except Exception:
+                    if failure is None:
+                        raise
+                    logger.exception("ESPN plan request journal not written")
         finally:
             try:
-                _close_resource(client)
+                if client is not None:
+                    _close_resource(client)
             finally:
                 _close_resource(trino)
     try:

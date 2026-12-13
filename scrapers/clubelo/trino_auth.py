@@ -25,4 +25,6 @@ def connect(*, host=None, port=None, catalog="iceberg"):
         http_scheme="https",
         verify=False,
         auth=BasicAuthentication("src_clubelo", password),
+        request_timeout=300.0,
+        session_properties={"enable_dynamic_filtering": "false"},
     )

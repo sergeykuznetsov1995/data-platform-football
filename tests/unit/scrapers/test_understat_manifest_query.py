@@ -24,7 +24,13 @@ def test_unbound_query_has_no_ping_and_closes_resources(trino_connection):
     connect, connection, cursor = trino_connection
 
     assert UnderstatManifestQuery().execute_query("SELECT manifest") == [(1,)]
-    connect.assert_called_once_with(host="trino", port=8080, user="airflow", catalog="iceberg")
+    connect.assert_called_once_with(
+        host="trino",
+        port=8080,
+        user="airflow",
+        catalog="iceberg",
+        request_timeout=120.0,
+    )
     cursor.execute.assert_called_once_with("SELECT manifest")
     cursor.close.assert_called_once_with()
     connection.close.assert_called_once_with()
@@ -46,6 +52,7 @@ def test_authenticated_connection_matches_writer_defaults(monkeypatch, trino_con
     assert options["port"] == (int(explicit_port) if explicit_port else 8443)
     assert options["user"] == "airflow"
     assert options["catalog"] == "test_catalog"
+    assert options["request_timeout"] == 120.0
     assert options["http_scheme"] == "https"
     assert options["verify"] is False
     assert options["auth"] == BasicAuthentication("airflow", "fixture-password")

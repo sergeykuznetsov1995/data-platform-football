@@ -28,7 +28,6 @@ non-zero exit so the Airflow task goes red (R-01).
 
 from __future__ import annotations
 
-import gzip
 import html
 import logging
 import math
@@ -48,6 +47,7 @@ from scrapers.clubelo.transport import (
     ClubEloTransport,
     Page,
     get_source,
+    safe_gzip_decompress,
 )
 
 logger = logging.getLogger(__name__)
@@ -369,7 +369,9 @@ class _Run:
             raise ClubEloFetchError(f"/Ranking: HTTP {page.status}")
         raw = self._raw_row(page)
         self.store.append(RAW_TABLE, [raw])
-        self.rating_date, slugs = parse_ranking_slugs(gzip.decompress(raw["body"]).decode("utf-8"))
+        self.rating_date, slugs = parse_ranking_slugs(
+            safe_gzip_decompress(raw["body"]).decode("utf-8")
+        )
         if len(slugs) < MIN_QUEUE:
             raise LayoutChanged(f"/Ranking links {len(slugs)} club pages, expected >= {MIN_QUEUE}")
         self.result["rating_date"] = self.rating_date.isoformat()
@@ -407,7 +409,9 @@ class _Run:
         raw = self._raw_row(page)
         self.buffers[RAW_TABLE].append(raw)
         try:
-            club = parse_club_page(gzip.decompress(raw["body"]).decode("utf-8"), slug)
+            club = parse_club_page(
+                safe_gzip_decompress(raw["body"]).decode("utf-8"), slug
+            )
         except Exception as exc:  # any parse crash fails this page, not the queue
             self._fail(
                 slug,
