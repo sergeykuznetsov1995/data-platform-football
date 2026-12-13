@@ -644,3 +644,33 @@ def test_classify_user_canceled_readonly_counts_scan_without_uncertain():
         failure_info={"errorCode": {"code": 65536, "name": "USER_CANCELED", "type": "USER_ERROR"}},
     )
     assert meter.classify(ev_canceled_write, None)["uncertain"] is True
+
+
+def test_classify_iceberg_metadata_partition_delete_without_inputs():
+    # Iceberg partition-level metadata DELETE commits output without scanning data files
+    ev_del = _event(
+        query="DELETE FROM iceberg.bronze.sofascore_rounds WHERE (league = 'SS-171' AND season = '2627')",
+        inputs=[],
+        output=_io("bronze", "sofascore_rounds"),
+    )
+    facts = meter.classify(ev_del, None)
+    assert facts is not None
+    assert facts["uncertain"] is False
+    assert facts["outputs"] == ["bronze.sofascore_rounds"]
+    assert dict(facts["reads"]) == {}
+
+    # DELETE with a subquery reading another table STILL requires that read in inputs
+    ev_del_sub = _event(
+        query="DELETE FROM iceberg.bronze.sofascore_rounds WHERE round_id IN (SELECT round_id FROM iceberg.bronze.sofascore_schedule)",
+        inputs=[],
+        output=_io("bronze", "sofascore_rounds"),
+    )
+    assert meter.classify(ev_del_sub, None)["uncertain"] is True
+
+    # DELETE missing output stays uncertain (fail-closed)
+    ev_del_no_out = _event(
+        query="DELETE FROM iceberg.bronze.sofascore_rounds WHERE league = 'SS-171'",
+        inputs=[],
+        output=None,
+    )
+    assert meter.classify(ev_del_no_out, None)["uncertain"] is True
