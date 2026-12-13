@@ -1,28 +1,37 @@
 # fail2ban для публичного ingress Caddy (деплой: cp в /etc/fail2ban/,
 # фильтры — в /etc/fail2ban/filter.d/; см. docs/ANALYST_ONBOARDING.md).
 # Трафик к docker-published портам идёт через FORWARD, а не INPUT —
-# баны обязаны вставляться в цепочку DOCKER-USER, иначе не работают.
+# баны для Caddy обязаны вставляться в цепочку DOCKER-USER, иначе не работают.
+# ВАЖНО:
+#   1) В Ubuntu 24.04 /etc/fail2ban/jail.d/defaults-debian.conf задаёт
+#      [DEFAULT] backend = systemd — без явного `backend = auto` в каждом
+#      файловом jail fail2ban игнорирует logpath и слушает journald (0 банов).
+#   2) `banaction` задаётся локально внутри [caddy-*], чтобы не перезаписывать
+#      штатный banaction для хостового [sshd] (цепочка INPUT / nftables).
 [DEFAULT]
-# 172.16/12 — docker bridge: OIDC-backchannel контейнеров ходит на
-# auth.<домен> через caddy-alias с этих адресов — банить нельзя.
+# 172.16/12 и 192.168/16 — docker bridge пулы: OIDC-backchannel контейнеров
+# ходит на auth.<домен> через caddy-alias с этих адресов — банить нельзя.
 # Публичный IP самой VM (hairpin-проверки) в репозитории не хранится:
 # на сервере он добавляется в неотслеживаемом /etc/fail2ban/jail.d/zz-local.local
-# с ПОЛНЫМ списком:  [DEFAULT]  ignoreip = 127.0.0.1/8 ::1 172.16.0.0/12 <PUBLIC_IP>
-ignoreip = 127.0.0.1/8 ::1 172.16.0.0/12
-banaction = iptables-allports[chain="DOCKER-USER"]
+# с ПОЛНЫМ списком:  [DEFAULT]  ignoreip = 127.0.0.1/8 ::1 172.16.0.0/12 192.168.0.0/16 <PUBLIC_IP>
+ignoreip = 127.0.0.1/8 ::1 172.16.0.0/12 192.168.0.0/16
 
 [caddy-4xx]
-enabled  = true
-logpath  = /var/log/caddy/access.log
-filter   = caddy-4xx
-maxretry = 15
-findtime = 120
-bantime  = 3600
+enabled   = true
+backend   = auto
+banaction = iptables-allports[chain="DOCKER-USER"]
+logpath   = /var/log/caddy/access.log
+filter    = caddy-4xx
+maxretry  = 15
+findtime  = 120
+bantime   = 3600
 
 [caddy-kc-login]
-enabled  = true
-logpath  = /var/log/caddy/access.log
-filter   = caddy-kc-login
-maxretry = 12
-findtime = 300
-bantime  = 7200
+enabled   = true
+backend   = auto
+banaction = iptables-allports[chain="DOCKER-USER"]
+logpath   = /var/log/caddy/access.log
+filter    = caddy-kc-login
+maxretry  = 12
+findtime  = 300
+bantime   = 7200
