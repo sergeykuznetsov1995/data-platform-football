@@ -109,6 +109,7 @@ def _run_transform(sql_file: str, table_name: str,
             sql_file=SOFIFA_FALLBACK_SQL,
             table_name=table_name,
             schema='silver',
+            is_empty_fallback=True,
         )
         result['fallback'] = True
         result['fallback_reason'] = f"missing bronze table: {SOFIFA_REQUIRE_BRONZE}"
@@ -355,13 +356,13 @@ with DAG(
     validate_silver = PythonOperator(
         task_id='validate_silver',
         python_callable=_validate_silver,
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
     validate_quality = PythonOperator(
         task_id='validate_silver_quality',
         python_callable=_validate_silver_quality,
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
     # NB: iterate with single `>>` (task >> task) rather than `list >> task`.

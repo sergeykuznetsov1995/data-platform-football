@@ -377,7 +377,7 @@ with DAG(
     validate_silver = PythonOperator(
         task_id='validate_silver',
         python_callable=_validate_silver,
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
     # =========================================================================
@@ -386,7 +386,7 @@ with DAG(
     validate_quality = PythonOperator(
         task_id='validate_silver_quality',
         python_callable=_validate_silver_quality,
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
     transforms_group >> validate_silver >> validate_quality

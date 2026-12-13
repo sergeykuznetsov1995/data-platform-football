@@ -420,6 +420,7 @@ def _run_silver_e3(
     """
     from utils.silver_tasks import check_bronze_table_exists, run_silver_transform
 
+    used_empty_fallback = False
     if require_bronze and fallback_sql_file:
         missing = [
             t for t in require_bronze
@@ -432,6 +433,7 @@ def _run_silver_e3(
                 table_name, missing, fallback_sql_file,
             )
             sql_file = fallback_sql_file
+            used_empty_fallback = True
 
     if partition_source_table:
         from utils.silver_tasks import run_silver_transform_partition_staged
@@ -447,6 +449,13 @@ def _run_silver_e3(
             source_table=partition_source_table,
             source_version_sql=source_version_sql,
             schema='silver',
+        )
+    elif used_empty_fallback:
+        result = run_silver_transform(
+            sql_file=sql_file,
+            table_name=table_name,
+            schema='silver',
+            is_empty_fallback=True,
         )
     else:
         result = run_silver_transform(
@@ -566,11 +575,11 @@ def _validate_e3(**context) -> Dict[str, Any]:
         parity_result = parity_check_event_counts()
         report.results.append(parity_result)
     except Exception as e:
-        logger.exception("parity_check_event_counts crashed; recording WARNING")
+        logger.exception("parity_check_event_counts crashed; recording ERROR")
         report.results.append(CheckResult(
             name='parity_check_event_counts',
             kind='custom',
-            severity='WARNING',
+            severity='ERROR',
             passed=False,
             error=str(e),
         ))
@@ -581,11 +590,11 @@ def _validate_e3(**context) -> Dict[str, Any]:
         completeness_result = completeness_check_events()
         report.results.append(completeness_result)
     except Exception as e:
-        logger.exception("completeness_check_events crashed; recording WARNING")
+        logger.exception("completeness_check_events crashed; recording ERROR")
         report.results.append(CheckResult(
             name='completeness_check_events',
             kind='custom',
-            severity='WARNING',
+            severity='ERROR',
             passed=False,
             error=str(e),
         ))

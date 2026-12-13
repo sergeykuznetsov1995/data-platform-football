@@ -13,8 +13,31 @@ from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
 
 from utils import fotmob_silver_build as build
-from utils.fotmob_silver_admission import AdmittedCursor
+from utils.fotmob_silver_admission import AdmittedCursor as _BaseAdmittedCursor
 from utils.default_args import SILVER_ARGS
+
+
+class AdmittedCursor(_BaseAdmittedCursor):
+    """DB-API cursor wrapper delegating close() and context management."""
+
+    def close(self):
+        close_fn = getattr(self._cursor, "close", None)
+        if callable(close_fn):
+            return close_fn()
+        return None
+
+    def __enter__(self):
+        enter_fn = getattr(self._cursor, "__enter__", None)
+        if callable(enter_fn):
+            enter_fn()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        exit_fn = getattr(self._cursor, "__exit__", None)
+        if callable(exit_fn):
+            return exit_fn(exc_type, exc, tb)
+        self.close()
+        return False
 
 SQL_DIR = Path(__file__).resolve().parent / "sql" / "silver"
 BUILD_TASKS = {
@@ -64,7 +87,8 @@ def _cursor():
         session_properties={**_PARTITION_STAGED_SESSION_PROPERTIES, **build.SESSION_PROPERTIES}
     )
     try:
-        yield AdmittedCursor(conn.cursor())
+        with AdmittedCursor(conn.cursor()) as admitted:
+            yield admitted
     finally:
         conn.close()
 

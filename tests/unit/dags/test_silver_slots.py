@@ -277,6 +277,18 @@ def test_revision_conflicts():
     assert cur.kinds() == ['SELECT', 'EXISTS', 'UPDATE', 'SELECT']
 
 
+def test_cas_postcheck_rejects_foreign_actor_at_next_revision():
+    def foreign_race(cur, sql):
+        if sql.startswith('UPDATE'):
+            # Concurrent actor wins the exact revision+1 + slot transition first;
+            # our UPDATE matches 0 rows, so updated_by remains 'foreign-run'.
+            cur.rows[0] = ['b', 2, 'foreign-run']
+
+    cur = FakeCursor([['a', 1, 'run-0']], hook=foreign_race)
+    with pytest.raises(slots.RevisionConflict, match='CAS failed'):
+        slots.advance(cur, SPEC, expected_revision=1, actor='our-run')
+
+
 def test_exact_sql():
     assert SPEC.state_table == 'iceberg.ops.fotmob_reader_state'
     assert slots.reader_view_sql(SPEC, 'match', 'b') == """

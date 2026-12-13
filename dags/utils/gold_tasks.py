@@ -13,6 +13,8 @@ heavyweight ``scrapers/__init__.py`` in Airflow workers (~1.5 GB RAM).
 from __future__ import annotations
 
 import logging
+import os
+import uuid
 from typing import Any, Dict, List, Optional
 
 from utils.silver_tasks import (
@@ -54,12 +56,13 @@ def run_gold_transform(
     require_silver: Optional[List[str]] = None,
     add_timestamp: bool = True,
     fbref_control_run_id: Optional[str] = None,
+    allow_empty_overwrite: bool = False,
 ) -> Dict[str, Any]:
     """Run a Gold-layer CTAS.
 
     Delegates to ``run_silver_transform`` with ``schema='gold'``. Same atomic
     ``CREATE OR REPLACE`` CTAS engine (which auto-heals positional schema drift
-    via DROP + rebuild, #741), same connection settings, same partitioning API.
+    via staged swap, #741), same connection settings, same partitioning API.
 
     Optional graceful-degrade mode for transforms that depend on optional
     Silver tables (e.g. ``fct_player_unavailable`` requires
@@ -74,6 +77,8 @@ def run_gold_transform(
             ``sql_file`` reads from. If any is absent in ``iceberg.silver``,
             ``fallback_sql_file`` is used instead. ``None`` (default) skips
             the existence check entirely.
+        allow_empty_overwrite: When False (default), fallback to an empty SQL
+            refuses to overwrite an already-populated Gold table (> 0 rows).
 
     Returns:
         Same dict as ``run_silver_transform``. When fallback fires, the dict
@@ -93,41 +98,57 @@ def run_gold_transform(
 
     # #437: fct_*.sql.j2 templates render their cross-source COALESCE columns
     # from configs/medallion/source_priority.yaml. Resolve + render to a tempfile
-    # before the CTAS engine (run_silver_transform), which expects a .sql path.
+    # before the CTAS engine (run_silver_transform), which expects a .sql path,
+    # and always unlink the tempfile on exit.
+    rendered_temp_path: Optional[str] = None
     if str(sql_file).endswith('.sql.j2'):
-        sql_file = _render_source_priority(sql_file, table_name)
+        rendered_temp_path = _render_source_priority(sql_file, table_name)
+        sql_file = rendered_temp_path
 
-    if fallback_sql_file and require_silver:
-        missing = [
-            t for t in require_silver
-            if not check_bronze_table_exists(table_name=t, schema='silver')
-        ]
-        if missing:
-            logger.warning(
-                "Gold transform '%s': required Silver table(s) %s not found — "
-                "falling back to '%s' (NULL placeholders for downstream contract).",
-                table_name, missing, fallback_sql_file,
-            )
-            result = run_silver_transform(
-                sql_file=fallback_sql_file,
-                table_name=table_name,
-                schema='gold',
-                partition_columns=partition_columns,
-                add_timestamp=add_timestamp,
-                fbref_control_run_id=fbref_control_run_id,
-            )
-            result['fallback'] = True
-            result['fallback_reason'] = f"missing silver tables: {missing}"
-            return result
+    try:
+        if fallback_sql_file and require_silver:
+            missing = [
+                t for t in require_silver
+                if not check_bronze_table_exists(table_name=t, schema='silver')
+            ]
+            if missing:
+                logger.warning(
+                    "Gold transform '%s': required Silver table(s) %s not found — "
+                    "falling back to '%s' (NULL placeholders for downstream contract).",
+                    table_name, missing, fallback_sql_file,
+                )
+                result = run_silver_transform(
+                    sql_file=fallback_sql_file,
+                    table_name=table_name,
+                    schema='gold',
+                    partition_columns=partition_columns,
+                    add_timestamp=add_timestamp,
+                    fbref_control_run_id=fbref_control_run_id,
+                    allow_empty_overwrite=allow_empty_overwrite,
+                    is_empty_fallback=True,
+                )
+                result['fallback'] = True
+                result['fallback_reason'] = f"missing silver tables: {missing}"
+                return result
 
-    return run_silver_transform(
-        sql_file=sql_file,
-        table_name=table_name,
-        schema='gold',
-        partition_columns=partition_columns,
-        add_timestamp=add_timestamp,
-        fbref_control_run_id=fbref_control_run_id,
-    )
+        return run_silver_transform(
+            sql_file=sql_file,
+            table_name=table_name,
+            schema='gold',
+            partition_columns=partition_columns,
+            add_timestamp=add_timestamp,
+            fbref_control_run_id=fbref_control_run_id,
+        )
+    finally:
+        if rendered_temp_path is not None:
+            try:
+                os.unlink(rendered_temp_path)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove rendered Gold SQL tempfile %s: %s",
+                    rendered_temp_path,
+                    exc,
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -152,6 +173,7 @@ def run_gold_partition_insert_wrapped(
     catalog: str = 'iceberg',
     schema: str = 'gold',
     add_timestamp: bool = True,
+    require_silver: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Idempotent per-partition INSERT for a Gold table (wrapper-style).
 
@@ -165,26 +187,19 @@ def run_gold_partition_insert_wrapped(
 
     Flow:
       1. CREATE SCHEMA IF NOT EXISTS — idempotent.
-      2. If target table doesn't exist, bootstrap via a partition-scoped
+      2. Verify ``require_silver`` tables exist (if provided).
+      3. If target table doesn't exist, bootstrap via a partition-scoped
          CTAS so the runner always has a target to INSERT into.
-      3. DELETE FROM <table> WHERE <partition_filter>  — idempotency.
-      4. INSERT INTO <table>
-           SELECT *, CURRENT_TIMESTAMP AS _silver_created_at
-             FROM (<orig SELECT>) AS __src
-            WHERE <partition_filter>
+      4. Stage the partition rows into a run-scoped staging table BEFORE
+         executing ``DELETE FROM <table> WHERE <partition_filter>`` +
+         ``INSERT INTO <table> SELECT * FROM <stage>``, so missing upstream
+         tables or mid-query errors never wipe live Gold partitions.
       5. Return row count for the partition.
-
-    Idempotency
-    -----------
-    Re-running this function for the same (league, season) tuple produces
-    the same final state (DELETE-then-INSERT). Failure mid-flight leaves
-    the partition in an unknown state — caller is expected to retry the
-    same task.
 
     Parameters
     ----------
     sql_file : str
-        Path to the SELECT-only SQL file.
+        Path to the SELECT-only SQL file (or ``.sql.j2`` template).
     table_name : str
         Target Gold table (e.g. 'fct_event').
     partition_values : Dict[str, str]
@@ -197,6 +212,8 @@ def run_gold_partition_insert_wrapped(
     add_timestamp : bool
         Append ``CURRENT_TIMESTAMP AS _silver_created_at`` to the wrapped
         SELECT (default True — matches the production E3 behaviour).
+    require_silver : Optional[List[str]]
+        Required upstream Silver tables verified before modifying the target.
     """
     from utils.silver_tasks import (
         _build_silver_partition_filter,
@@ -213,6 +230,9 @@ def run_gold_partition_insert_wrapped(
     _validate_identifier(table_name, "table")
     for pc in partition_columns:
         _validate_identifier(pc, "partition column")
+    if require_silver:
+        for req_tbl in require_silver:
+            _validate_identifier(req_tbl, "required silver table")
 
     if set(partition_values.keys()) != set(partition_columns):
         raise ValueError(
@@ -229,111 +249,171 @@ def run_gold_partition_insert_wrapped(
         f"{k}={v!r}" for k, v in zip(keys_ordered, values_ordered)
     )
 
-    # Read SELECT body
-    sql_path = _resolve_sql_path(sql_file)
-    select_sql = sql_path.read_text(encoding='utf-8').strip()
-    if not select_sql:
-        raise ValueError(f"SQL file is empty: {sql_path}")
-    if select_sql.endswith(';'):
-        select_sql = select_sql[:-1].rstrip()
+    rendered_temp_path: Optional[str] = None
+    if str(sql_file).endswith('.sql.j2'):
+        rendered_temp_path = _render_source_priority(sql_file, table_name)
+        sql_file = rendered_temp_path
 
-    result: Dict[str, Any] = {
-        'table': full_table,
-        'partition': dict(partition_values),
-        'rows_inserted': 0,
-        'status': 'pending',
-        'bootstrap': False,
-    }
-
-    conn = _get_trino_connection(catalog=catalog)
     try:
-        _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
+        # Read SELECT body
+        sql_path = _resolve_sql_path(sql_file)
+        select_sql = sql_path.read_text(encoding='utf-8').strip()
+        if not select_sql:
+            raise ValueError(f"SQL file is empty: {sql_path}")
+        if select_sql.endswith(';'):
+            select_sql = select_sql[:-1].rstrip()
 
-        exists_rows = _execute(
-            conn,
-            f"SHOW TABLES FROM {catalog}.{schema} LIKE '{table_name}'",
-            fetch=True,
-        )
-        target_exists = bool(exists_rows and len(exists_rows) > 0)
-
-        if not target_exists:
-            logger.warning(
-                "%s does not exist — bootstrapping via partition-scoped CTAS (%s).",
-                full_table, partition_label,
-            )
-            wrapped = (
-                f"SELECT * FROM (\n{select_sql}\n) AS __src\n"
-                f"WHERE {partition_filter}"
-            )
-            partition_clause = ''
-            if partition_columns:
-                cols = ", ".join(f"'{c}'" for c in partition_columns)
-                partition_clause = f"WITH (partitioning = ARRAY[{cols}])\n"
-            if add_timestamp:
-                ctas_sql = (
-                    f"CREATE TABLE {full_table}\n"
-                    f"{partition_clause}"
-                    f"AS\n"
-                    f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at\n"
-                    f"FROM (\n{wrapped}\n)"
+        if require_silver:
+            missing_silver = [
+                req_tbl
+                for req_tbl in require_silver
+                if not check_bronze_table_exists(
+                    table_name=req_tbl,
+                    schema='silver',
+                    catalog=catalog,
                 )
+            ]
+            if missing_silver:
+                raise RuntimeError(
+                    f"Gold partition INSERT refused for {full_table} "
+                    f"[{partition_label}]: missing required Silver table(s) "
+                    f"{missing_silver}"
+                )
+
+        result: Dict[str, Any] = {
+            'table': full_table,
+            'partition': dict(partition_values),
+            'rows_inserted': 0,
+            'status': 'pending',
+            'bootstrap': False,
+        }
+
+        conn = _get_trino_connection(catalog=catalog)
+        try:
+            _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
+
+            exists_rows = _execute(
+                conn,
+                f"SHOW TABLES FROM {catalog}.{schema} LIKE '{table_name}'",
+                fetch=True,
+            )
+            target_exists = bool(exists_rows and len(exists_rows) > 0)
+
+            if not target_exists:
+                logger.warning(
+                    "%s does not exist — bootstrapping via partition-scoped CTAS (%s).",
+                    full_table, partition_label,
+                )
+                wrapped = (
+                    f"SELECT * FROM (\n{select_sql}\n) AS __src\n"
+                    f"WHERE {partition_filter}"
+                )
+                partition_clause = ''
+                if partition_columns:
+                    cols = ", ".join(f"'{c}'" for c in partition_columns)
+                    partition_clause = f"WITH (partitioning = ARRAY[{cols}])\n"
+                if add_timestamp:
+                    ctas_sql = (
+                        f"CREATE TABLE {full_table}\n"
+                        f"{partition_clause}"
+                        f"AS\n"
+                        f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at\n"
+                        f"FROM (\n{wrapped}\n)"
+                    )
+                else:
+                    ctas_sql = (
+                        f"CREATE TABLE {full_table}\n"
+                        f"{partition_clause}"
+                        f"AS\n"
+                        f"{wrapped}"
+                    )
+                logger.info("Bootstrap CTAS for %s [%s]", full_table, partition_label)
+                _execute(conn, ctas_sql)
+                result['bootstrap'] = True
             else:
-                ctas_sql = (
-                    f"CREATE TABLE {full_table}\n"
-                    f"{partition_clause}"
-                    f"AS\n"
-                    f"{wrapped}"
+                wrapped = (
+                    f"SELECT * FROM (\n{select_sql}\n) AS __src\n"
+                    f"WHERE {partition_filter}"
                 )
-            logger.info("Bootstrap CTAS for %s [%s]", full_table, partition_label)
-            _execute(conn, ctas_sql)
-            result['bootstrap'] = True
-        else:
-            delete_sql = f"DELETE FROM {full_table} WHERE {partition_filter}"
-            logger.info("DELETE (idempotency): %s", delete_sql)
-            _execute(conn, delete_sql)
+                if add_timestamp:
+                    insert_select = (
+                        f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at "
+                        f"FROM (\n{wrapped}\n) AS __src_ts"
+                    )
+                else:
+                    insert_select = wrapped
+                stage_name = f"{table_name}__stage_{uuid.uuid4().hex[:8]}"
+                _validate_identifier(stage_name, "staging table")
+                stage_table = f"{catalog}.{schema}.{stage_name}"
+                stage_created = True
+                try:
+                    logger.info(
+                        "Staging Gold partition into %s for %s",
+                        stage_table,
+                        partition_label,
+                    )
+                    _execute(conn, f"CREATE TABLE {stage_table}\nAS\n{insert_select}")
 
-            wrapped = (
-                f"SELECT * FROM (\n{select_sql}\n) AS __src\n"
-                f"WHERE {partition_filter}"
+                    delete_sql = f"DELETE FROM {full_table} WHERE {partition_filter}"
+                    logger.info("DELETE (idempotency): %s", delete_sql)
+                    _execute(conn, delete_sql)
+
+                    insert_sql = f"INSERT INTO {full_table}\nSELECT * FROM {stage_table}"
+                    logger.info(
+                        "INSERT into %s from %s for %s",
+                        full_table,
+                        stage_table,
+                        partition_label,
+                    )
+                    _execute(conn, insert_sql)
+                finally:
+                    if stage_created:
+                        try:
+                            _execute(conn, f"DROP TABLE IF EXISTS {stage_table}")
+                        except Exception as cleanup_exc:
+                            logger.warning(
+                                "Failed to drop Gold partition staging table %s: %s",
+                                stage_table,
+                                cleanup_exc,
+                            )
+
+            cnt_rows = _execute(
+                conn,
+                f"SELECT COUNT(*) FROM {full_table} WHERE {partition_filter}",
+                fetch=True,
             )
-            if add_timestamp:
-                insert_select = (
-                    f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at "
-                    f"FROM (\n{wrapped}\n) AS __src_ts"
-                )
-            else:
-                insert_select = wrapped
-            insert_sql = f"INSERT INTO {full_table}\n{insert_select}"
-            logger.info("INSERT into %s for %s", full_table, partition_label)
-            _execute(conn, insert_sql)
+            rows_inserted = cnt_rows[0][0] if cnt_rows else 0
+            result['rows_inserted'] = int(rows_inserted)
+            result['status'] = 'success'
+            logger.info(
+                "Gold partition INSERT done: %s [%s] => %d rows",
+                full_table, partition_label, rows_inserted,
+            )
 
-        cnt_rows = _execute(
-            conn,
-            f"SELECT COUNT(*) FROM {full_table} WHERE {partition_filter}",
-            fetch=True,
-        )
-        rows_inserted = cnt_rows[0][0] if cnt_rows else 0
-        result['rows_inserted'] = int(rows_inserted)
-        result['status'] = 'success'
-        logger.info(
-            "Gold partition INSERT done: %s [%s] => %d rows",
-            full_table, partition_label, rows_inserted,
-        )
+        except Exception as e:
+            result['status'] = 'failed'
+            result['error'] = str(e)
+            logger.error(
+                "Gold partition INSERT FAILED for %s [%s]: %s",
+                full_table, partition_label, e,
+            )
+            raise RuntimeError(
+                f"Gold partition INSERT failed for {full_table} [{partition_label}]: {e}"
+            ) from e
+        finally:
+            conn.close()
 
-    except Exception as e:
-        result['status'] = 'failed'
-        result['error'] = str(e)
-        logger.error(
-            "Gold partition INSERT FAILED for %s [%s]: %s",
-            full_table, partition_label, e,
-        )
-        raise RuntimeError(
-            f"Gold partition INSERT failed for {full_table} [{partition_label}]: {e}"
-        ) from e
+        return result
     finally:
-        conn.close()
-
-    return result
+        if rendered_temp_path is not None:
+            try:
+                os.unlink(rendered_temp_path)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to remove rendered Gold partition SQL tempfile %s: %s",
+                    rendered_temp_path,
+                    exc,
+                )
 
 
 def _append_fct_standings_coverage_check(report) -> None:

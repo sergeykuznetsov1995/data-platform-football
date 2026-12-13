@@ -1043,6 +1043,44 @@ def test_night_window_interruption_keeps_completed_batches_and_resumes(monkeypat
     assert raw.reader[:2] == [None, 0]
 
 
+def test_admission_cutoff_between_delete_and_insert_invalidates_stale_state(monkeypatch):
+    from datetime import datetime
+    from utils.fotmob_silver_admission import AdmittedCursor, AdmissionClosed, LOAD_SQL, MSK
+
+    raw = _match_cursor()
+    answer = raw._answer
+    monkeypatch.setattr(raw, '_answer', lambda sql: [(0,)] if sql == LOAD_SQL else
+                        [] if sql.startswith('SET SESSION') else answer(sql))
+    clock = [datetime(2026, 11, 6, 1, 0, tzinfo=MSK)]
+    cur = AdmittedCursor(raw, now=lambda: clock[0])
+    cfg = _cfg(max_partitions_per_batch=1)
+
+    # First run completes and records build-state for both partitions.
+    build.prepare_run(cur, cfg)
+    assert build.build_family(cur, cfg, 'match', 'a', 'night-1', expected_revision=0) == 2
+    assert raw.state_keys('fotmob_matches') == [(47, '2025/2026'), (47, '2026/2027')]
+
+    # Signal changes for 2026/2027, then admission closes right AFTER DELETE FROM
+    # and BEFORE INSERT INTO. Even if Bronze later reverts to TS1/100, the emptied
+    # partition must NOT remain marked up-to-date in fotmob_silver_build_state.
+    raw.signals[PAYLOADS][(47, '2026/2027')] = (TS2, 105)
+
+    def cutoff_after_relation_delete(_cur, sql):
+        if sql.startswith('DELETE FROM iceberg.silver.fotmob_matches_a'):
+            clock[0] = datetime(2026, 11, 6, 2, 45, tzinfo=MSK)
+
+    raw.hook = cutoff_after_relation_delete
+    with pytest.raises(AdmissionClosed):
+        build.build_family(cur, cfg, 'match', 'a', 'night-2', expected_revision=0)
+
+    assert raw.state_keys('fotmob_matches') == [(47, '2025/2026')]
+    raw.hook = None
+    raw.signals[PAYLOADS][(47, '2026/2027')] = (TS1, 100)
+    clock[0] = datetime(2026, 11, 7, 0, 30, tzinfo=MSK)
+    assert build.build_family(cur, cfg, 'match', 'a', 'night-3', expected_revision=0) == 1
+    assert raw.state_keys('fotmob_matches') == [(47, '2025/2026'), (47, '2026/2027')]
+
+
 # standalone path import (shared scheduler) ------------------------------------------
 
 STANDALONE_PATHS = {

@@ -138,16 +138,21 @@ def _get_trino_connection(
     port: int = None,
     catalog: str = 'iceberg',
     session_properties: Optional[Dict[str, str]] = None,
+    user: Optional[str] = None,
+    password: Optional[str] = None,
+    source: Optional[str] = None,
 ) -> trino_lib.dbapi.Connection:
     """Create a Trino DBAPI connection.
 
-    Supports two modes based on environment:
-    - TRINO_PASSWORD set: HTTPS with basic auth (production)
-    - TRINO_PASSWORD not set: HTTP without auth (development/no certs)
+    Supports two modes based on credentials/environment:
+    - password / TRINO_PASSWORD set: HTTPS with basic auth (production)
+    - password / TRINO_PASSWORD not set: HTTP without auth (development/no certs)
     """
     host = host or os.environ.get('TRINO_HOST', 'trino')
-    user = os.environ.get('TRINO_USER', 'airflow')
-    password = os.environ.get('TRINO_PASSWORD')
+    user = user or os.environ.get('TRINO_USER', 'airflow')
+    effective_password = (
+        os.environ.get('TRINO_PASSWORD') if password is None else password
+    )
 
     # Disable Trino dynamic filtering for all pipeline transforms. Iceberg's
     # manifest Evaluator throws NullPointerException in CharSequenceSet.contains
@@ -160,7 +165,11 @@ def _get_trino_connection(
     if session_properties:
         effective_session_properties.update(session_properties)
 
-    if password:
+    extra_kwargs: Dict[str, Any] = {}
+    if source is not None:
+        extra_kwargs['source'] = source
+
+    if effective_password:
         port = port or int(os.environ.get('TRINO_PORT', 8443))
         return trino_lib.dbapi.connect(
             host=host,
@@ -168,9 +177,10 @@ def _get_trino_connection(
             user=user,
             catalog=catalog,
             http_scheme='https',
-            auth=trino_lib.auth.BasicAuthentication(user, password),
+            auth=trino_lib.auth.BasicAuthentication(user, effective_password),
             verify=False,
             session_properties=effective_session_properties,
+            **extra_kwargs,
         )
 
     port = port or int(os.environ.get('TRINO_PORT', 8080))
@@ -181,6 +191,7 @@ def _get_trino_connection(
         user=user,
         catalog=catalog,
         session_properties=effective_session_properties,
+        **extra_kwargs,
     )
 
 
@@ -228,6 +239,13 @@ def run_silver_transform(
     trino_port: int = None,
     add_timestamp: bool = True,
     fbref_control_run_id: Optional[str] = None,
+    fallback_sql_file: Optional[str] = None,
+    require_bronze: Optional[List[str]] = None,
+    allow_empty_overwrite: bool = False,
+    is_empty_fallback: bool = False,
+    trino_user: Optional[str] = None,
+    trino_password: Optional[str] = None,
+    trino_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Execute a Silver-layer transformation via an atomic ``CREATE OR REPLACE`` (#265).
@@ -257,7 +275,8 @@ def run_silver_transform(
     one exception is positional schema drift (#741): when the SQL added/removed/
     reordered columns vs the existing partitioned table, Trino's positional
     commit fails with ``ICEBERG_COMMIT_ERROR`` — that single case is auto-healed
-    by a DROP + rebuild (brief, schema-change-only non-atomic window).
+    by staging into a uniquely suffixed table first, then DROP + RENAME so a
+    retry timeout cannot leave the live table missing.
 
     Args:
         sql_file: Path to SQL file containing the SELECT query.
@@ -289,8 +308,33 @@ def run_silver_transform(
     for pc in partition_columns:
         _validate_identifier(pc, "partition column")
 
+    use_fallback = False
+    missing_bronze: List[str] = []
+    if fallback_sql_file and require_bronze:
+        missing_bronze = [
+            t for t in require_bronze
+            if not check_bronze_table_exists(
+                table_name=t,
+                schema='bronze',
+                catalog=catalog,
+                trino_host=trino_host,
+                trino_port=trino_port,
+                trino_user=trino_user,
+                trino_password=trino_password,
+                trino_source=trino_source,
+            )
+        ]
+        if missing_bronze:
+            logger.warning(
+                "Silver transform '%s': required Bronze table(s) %s not found — "
+                "falling back to '%s'.",
+                table_name, missing_bronze, fallback_sql_file,
+            )
+            sql_file = fallback_sql_file
+            use_fallback = True
+
     full_table = f"{catalog}.{schema}.{table_name}"
-    result = {
+    result: Dict[str, Any] = {
         'table': full_table,
         'rows': 0,
         'status': 'pending',
@@ -317,26 +361,60 @@ def run_silver_transform(
         select_sql, control_run_id=fbref_control_run_id
     )
 
+    effective_empty_fallback = (
+        use_fallback
+        or is_empty_fallback
+        or sql_path.name.endswith('_empty.sql')
+    )
+
     # --- 2. Connect to Trino ---
-    conn = _get_trino_connection(host=trino_host, port=trino_port, catalog=catalog)
+    conn = _get_trino_connection(
+        host=trino_host,
+        port=trino_port,
+        catalog=catalog,
+        user=trino_user,
+        password=trino_password,
+        source=trino_source,
+    )
 
     try:
         # --- 3. Ensure schema exists ---
         _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {catalog}.{schema}")
         logger.info(f"Schema ensured: {catalog}.{schema}")
 
+        if effective_empty_fallback and not allow_empty_overwrite:
+            exists_rows = _execute(
+                conn,
+                f"SHOW TABLES FROM {catalog}.{schema} LIKE '{table_name}'",
+                fetch=True,
+            )
+            if exists_rows:
+                existing_cnt_rows = _execute(
+                    conn,
+                    f"SELECT COUNT(*) FROM {full_table}",
+                    fetch=True,
+                )
+                existing_rows = (
+                    int(existing_cnt_rows[0][0]) if existing_cnt_rows else 0
+                )
+                if existing_rows > 0:
+                    raise RuntimeError(
+                        f"Refusing empty fallback overwrite of populated table "
+                        f"{full_table} ({existing_rows} rows); pass "
+                        f"allow_empty_overwrite=True to force."
+                    )
+
         # --- 4. Atomic rebuild via CREATE OR REPLACE TABLE (#265) ---
         # A single statement commits the new schema + data in one metastore
-        # transaction. There is no staging table and no DROP-then-RENAME window,
-        # so the TABLE_NOT_FOUND visibility flake and the post-DROP data-loss
-        # window of the #191 swap are both gone.
+        # transaction.
         #
         # Caveat (#741): for an EXISTING partitioned Iceberg table, Trino matches
         # the new SELECT against the old schema POSITIONALLY — it does NOT write a
         # fresh schema wholesale. If the SQL added/removed/reordered columns vs the
         # physical table, the commit fails with ICEBERG_COMMIT_ERROR ("... in their
-        # respective positions"). That case is auto-healed below (DROP + rebuild on
-        # empty ground); every other failure leaves the live table intact.
+        # respective positions"). That case is auto-healed below by staging into
+        # {full_table}__stage_{token} first, then DROP + RENAME so a retry
+        # failure cannot leave TABLE_NOT_FOUND.
         partition_clause = ''
         if partition_columns:
             cols = ", ".join(f"'{c}'" for c in partition_columns)
@@ -346,44 +424,58 @@ def run_silver_transform(
         # (via m.*) would raise DUPLICATE_COLUMN_NAME on re-add. Such callers
         # pass add_timestamp=False.
         if add_timestamp:
-            ctas_sql = (
-                f"CREATE OR REPLACE TABLE {full_table}\n"
-                f"{partition_clause}"
-                f"AS\n"
+            ctas_body_sql = (
                 f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at\n"
                 f"FROM (\n"
                 f"{select_sql}\n"
                 f")"
             )
         else:
-            ctas_sql = (
-                f"CREATE OR REPLACE TABLE {full_table}\n"
-                f"{partition_clause}"
-                f"AS\n"
-                f"{select_sql}"
-            )
+            ctas_body_sql = select_sql
+
+        ctas_sql = (
+            f"CREATE OR REPLACE TABLE {full_table}\n"
+            f"{partition_clause}"
+            f"AS\n"
+            f"{ctas_body_sql}"
+        )
 
         logger.info(f"Executing CREATE OR REPLACE TABLE {full_table} ...")
         try:
             _execute(conn, ctas_sql)
         except Exception as e:
-            # #741: positional schema drift — the SQL added/reordered columns vs
-            # the stale physical table. Auto-heal: DROP the table and re-run the
-            # SAME CTAS on empty ground, where there is no old schema to match
-            # positionally. The original CTAS already passed planning/execution
-            # (the error is raised at commit time), so the retry is near-certain
-            # to succeed. This briefly drops the table (small, rare, schema-change
-            # -only window); all NON-positional failures re-raise untouched so the
-            # live table stays intact (#265 atomicity preserved for those).
             if not _is_positional_schema_drift(e):
                 raise
+            stage_name = f"{table_name}__stage_{uuid.uuid4().hex[:8]}"
+            _validate_identifier(stage_name, "staging table")
+            stage_fq = f"{catalog}.{schema}.{stage_name}"
             logger.warning(
-                "Schema drift on %s (positional ICEBERG_COMMIT_ERROR) — auto-healing: "
-                "DROP TABLE + rebuild from scratch (#741). Original error: %s",
-                full_table, e,
+                "Schema drift on %s (positional ICEBERG_COMMIT_ERROR) — auto-healing "
+                "via staged swap %s (#741). Original error: %s",
+                full_table, stage_fq, e,
             )
-            _execute(conn, f"DROP TABLE IF EXISTS {full_table}")
-            _execute(conn, ctas_sql)
+            stage_ctas_sql = (
+                f"CREATE TABLE {stage_fq}\n"
+                f"{partition_clause}"
+                f"AS\n"
+                f"{ctas_body_sql}"
+            )
+            stage_swapped = False
+            try:
+                _execute(conn, stage_ctas_sql)
+                _execute(conn, f"DROP TABLE IF EXISTS {full_table}")
+                _execute(conn, f"ALTER TABLE {stage_fq} RENAME TO {full_table}")
+                stage_swapped = True
+            finally:
+                if not stage_swapped:
+                    try:
+                        _execute(conn, f"DROP TABLE IF EXISTS {stage_fq}")
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "Failed to drop schema-drift staging table %s: %s",
+                            stage_fq,
+                            cleanup_exc,
+                        )
 
         # --- 5. Count rows ---
         count_result = _execute(
@@ -395,6 +487,9 @@ def run_silver_transform(
 
         result['rows'] = row_count
         result['status'] = 'success'
+        if use_fallback:
+            result['fallback'] = True
+            result['fallback_reason'] = f"missing bronze tables: {missing_bronze}"
         logger.info(f"Silver transform complete: {full_table} => {row_count} rows")
 
     except Exception as e:
@@ -511,7 +606,7 @@ def run_silver_transform_partition_staged(
         select_sql = select_sql[:-1].rstrip()
 
     full_table = f"{catalog}.{schema}.{table_name}"
-    staging_name = f"{table_name}_stage"
+    staging_name = f"{table_name}__stage_{uuid.uuid4().hex[:8]}"
     _validate_identifier(staging_name, "staging table")
     staging_table = f"{catalog}.{schema}.{staging_name}"
     partition_clause = ''
@@ -961,12 +1056,8 @@ def run_silver_partition_insert(
             _execute(conn, ctas_sql)
             result['bootstrap'] = True
         else:
-            # 3. Idempotency DELETE — wipe any prior rows for this partition.
-            delete_sql = f"DELETE FROM {full_table} WHERE {partition_filter}"
-            logger.info("DELETE (idempotency): %s", delete_sql)
-            _execute(conn, delete_sql)
-
-            # 4. INSERT INTO ... SELECT, wrapped + filtered.
+            # 3. Stage the partition slice BEFORE deleting live rows so an
+            # upstream error/timeout cannot leave an emptied live partition.
             wrapped = (
                 f"SELECT * FROM (\n{select_sql}\n) AS __src\n"
                 f"WHERE {partition_filter}"
@@ -978,9 +1069,31 @@ def run_silver_partition_insert(
                 )
             else:
                 insert_select = wrapped
-            insert_sql = f"INSERT INTO {full_table}\n{insert_select}"
-            logger.info("INSERT into %s for %s", full_table, partition_label)
-            _execute(conn, insert_sql)
+            stage_name = f"{table_name}__stage_{uuid.uuid4().hex[:8]}"
+            _validate_identifier(stage_name, "staging table")
+            stage_table = f"{catalog}.{schema}.{stage_name}"
+            stage_created = True
+            try:
+                logger.info("Staging partition into %s for %s", stage_table, partition_label)
+                _execute(conn, f"CREATE TABLE {stage_table}\nAS\n{insert_select}")
+
+                delete_sql = f"DELETE FROM {full_table} WHERE {partition_filter}"
+                logger.info("DELETE (idempotency): %s", delete_sql)
+                _execute(conn, delete_sql)
+
+                insert_sql = f"INSERT INTO {full_table}\nSELECT * FROM {stage_table}"
+                logger.info("INSERT into %s from %s for %s", full_table, stage_table, partition_label)
+                _execute(conn, insert_sql)
+            finally:
+                if stage_created:
+                    try:
+                        _execute(conn, f"DROP TABLE IF EXISTS {stage_table}")
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "Failed to drop partition staging table %s: %s",
+                            stage_table,
+                            cleanup_exc,
+                        )
 
         # 5. Row count for THIS partition (observability).
         cnt_rows = _execute(
@@ -1018,20 +1131,31 @@ def check_bronze_table_exists(
     catalog: str = 'iceberg',
     trino_host: str = None,
     trino_port: int = None,
+    trino_user: Optional[str] = None,
+    trino_password: Optional[str] = None,
+    trino_source: Optional[str] = None,
 ) -> bool:
-    """Check if a Bronze table exists before attempting a Silver transform.
+    """Check if a table exists before attempting a downstream transform.
 
-    Used for optional Bronze tables (e.g. fbref_shot_events) that may not
+    Used for optional upstream tables (e.g. fbref_shot_events) that may not
     have been populated yet by the ingestion pipeline.
 
-    Returns:
-        True if the table exists, False otherwise.
+    Only returns False when ``SHOW TABLES`` executes cleanly and returns no
+    matching row. Connection, timeout, auth, or Trino errors propagate so
+    Airflow fails closed and retries rather than routing CTAS to ``*_empty.sql``.
     """
     _validate_identifier(catalog, "catalog")
     _validate_identifier(schema, "schema")
     _validate_identifier(table_name, "table")
 
-    conn = _get_trino_connection(host=trino_host, port=trino_port, catalog=catalog)
+    conn = _get_trino_connection(
+        host=trino_host,
+        port=trino_port,
+        catalog=catalog,
+        user=trino_user,
+        password=trino_password,
+        source=trino_source,
+    )
     try:
         result = _execute(
             conn,
@@ -1044,9 +1168,6 @@ def check_bronze_table_exists(
             f"{'exists' if exists else 'NOT FOUND'}"
         )
         return exists
-    except Exception as e:
-        logger.warning(f"Bronze table check failed for {table_name}: {e}")
-        return False
     finally:
         conn.close()
 
@@ -1125,7 +1246,9 @@ def validate_silver_tables(
                 row_count = count_result[0][0] if count_result else 0
                 validation['details'][table_name] = row_count
 
-                effective_threshold = threshold if threshold > 0 else min_rows
+                effective_threshold = (
+                    threshold if threshold is not None and threshold >= 0 else min_rows
+                )
                 if row_count < effective_threshold:
                     warning = (
                         f"{table_name}: {row_count} rows "

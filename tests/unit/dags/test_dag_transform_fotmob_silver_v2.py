@@ -183,3 +183,48 @@ def test_cursor_requires_fotmob_source_password(monkeypatch):
     with pytest.raises(RuntimeError, match="TRINO_SRC_FOTMOB_PASSWORD"):
         with module._cursor():
             pass
+
+
+def test_admitted_cursor_delegates_close_and_context_manager(monkeypatch):
+    module = _reload()
+    import trino
+
+    events = []
+
+    class InnerCursor:
+        def __enter__(self):
+            events.append("inner_enter")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(("inner_exit", exc_type))
+            self.close()
+            return False
+
+        def close(self):
+            events.append("inner_close")
+
+    inner = InnerCursor()
+    connection = SimpleNamespace(
+        cursor=lambda: inner,
+        close=lambda: events.append("conn_close"),
+    )
+    monkeypatch.setenv("TRINO_SRC_FOTMOB_PASSWORD", "synthetic-source")
+    monkeypatch.setattr(trino.auth, "BasicAuthentication", lambda u, p: ("basic", u, p))
+    monkeypatch.setattr(trino.dbapi, "connect", lambda **kw: connection)
+
+    with module._cursor() as admitted:
+        assert isinstance(admitted, module.AdmittedCursor)
+        assert admitted._cursor is inner
+
+    assert events == [
+        "inner_enter",
+        ("inner_exit", None),
+        "inner_close",
+        "conn_close",
+    ]
+
+    events.clear()
+    direct = module.AdmittedCursor(SimpleNamespace(close=lambda: events.append("direct_close")))
+    direct.close()
+    assert events == ["direct_close"]

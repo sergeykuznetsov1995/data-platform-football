@@ -532,6 +532,10 @@ def _build_batch(cur, cfg: BuildConfig, table: str, slot: str, comp: int, batch:
                  parts: dict, run_id: str, log: Callable[[str], Any]) -> int:
     relation = _relation(cfg, table, slot)
     try:
+        # Invalidate any prior build-state rows BEFORE deleting partition data
+        # so an admission cutoff (02:45 MSK) between DELETE and INSERT can
+        # never leave an emptied partition marked up-to-date.
+        _delete_state(cur, cfg, slot, [table], comp, batch)
         _run(cur, f'DELETE FROM {relation}\nWHERE {_partition_where(comp, batch)}')
         _run(cur, f'INSERT INTO {relation}\n{_batch_sql(cfg, table, comp, batch, parts)}')
     except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
@@ -588,6 +592,7 @@ def build_global_table(cur, cfg: BuildConfig, table: str, slot: str, run_id: str
         season_scope = f'competition_id IN ({", ".join(_int(c) for c in cfg.competitions)})'
     relation = _relation(cfg, table, slot)
     buckets = cfg.buckets(table)
+    _delete_state(cur, cfg, slot, [table])
     _run(cur, f'DELETE FROM {relation}')
     for bucket in range(buckets):
         entity_scope = f'mod({BUCKET_KEY[table]}, {buckets}) = {bucket}' if buckets > 1 else 'TRUE'

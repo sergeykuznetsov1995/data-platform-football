@@ -1127,6 +1127,16 @@ class _DeletePartitionCandidate:
 _PARTITION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
+def _is_transient_staging_table(table: str) -> bool:
+    """Return True for ephemeral Bronze/Silver/Gold/TM staging tables."""
+    return (
+        "__stg_" in table
+        or "__stage_" in table
+        or "__publish_" in table
+        or table.endswith("_stage")
+    )
+
+
 def _is_table_not_found_error(exc: BaseException) -> bool:
     text = str(exc)
     return "TABLE_NOT_FOUND" in text or "does not exist" in text
@@ -1948,7 +1958,7 @@ def maintain_iceberg_tables(
             for table in tables:
                 if filter_set is not None and table not in filter_set:
                     continue
-                if filter_set is None and "__stg_" in table:
+                if filter_set is None and _is_transient_staging_table(table):
                     skipped_staging_tables += 1
                     continue
                 display_name = f"iceberg.{schema}.{table}"
@@ -1982,7 +1992,7 @@ def maintain_iceberg_tables(
                     reconnect()
                     continue
                 except Exception as e:
-                    if "__stg_" in table and _is_table_not_found_error(e):
+                    if _is_transient_staging_table(table) and _is_table_not_found_error(e):
                         logger.info("Skipping vanished staging table during probe: %s", display_name)
                         continue
                     logger.error("Compaction probe failed on %s: %s", display_name, e)
@@ -2073,7 +2083,7 @@ def maintain_iceberg_tables(
                 retention_errors.append(str(e))
                 reconnect()
             except Exception as e:
-                if "__stg_" in _table and _is_table_not_found_error(e):
+                if _is_transient_staging_table(_table) and _is_table_not_found_error(e):
                     logger.info("Skipping vanished staging table during retention: %s", display_name)
                     continue
                 logger.error("Maintenance failed on %s: %s", display_name, e)
