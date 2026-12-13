@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,27 @@ from urllib.parse import urlsplit
 
 
 STAGING_MARKERS = ("__stg_", "__stage_", "__publish_", "_stage_", "_tmp_")
+MAX_METADATA_JSON_BYTES = 128 * 1024 * 1024
+
+
+def _bounded_gzip_decompress(data: bytes, max_bytes: int = MAX_METADATA_JSON_BYTES) -> bytes:
+    try:
+        from scrapers.base.safe_raw import safe_gzip_decompress
+
+        return safe_gzip_decompress(data, max_bytes=max_bytes)
+    except ImportError:
+        chunks: list[bytes] = []
+        total = 0
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            while True:
+                chunk = stream.read(min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Decompressed gzip metadata exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+        return b"".join(chunks)
 
 
 def is_staging_table(table_name: str) -> bool:
@@ -167,7 +189,7 @@ def copy_table(location, s3, staging, index, max_snapshots=1):
 
     data = save(location).read_bytes()
     # Decode for traversal only; the archived metadata retains its gzip bytes.
-    metadata = json.loads(gzip.decompress(data) if data.startswith(b"\x1f\x8b") else data)
+    metadata = json.loads(_bounded_gzip_decompress(data) if data.startswith(b"\x1f\x8b") else data)
     for snapshot in select_snapshots(metadata, max_snapshots=max_snapshots):
         manifest_list_loc = snapshot.get("manifest-list")
         if not manifest_list_loc:

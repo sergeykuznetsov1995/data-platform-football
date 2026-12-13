@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,28 @@ import tempfile
 
 LEVELDB_BLOCK_SIZE = 32768
 LEVELDB_HEADER_SIZE = 7
+MAX_METADATA_JSON_BYTES = 128 * 1024 * 1024
 _REC_FULL = 1
+
+
+def _bounded_gzip_decompress(data: bytes, max_bytes: int = MAX_METADATA_JSON_BYTES) -> bytes:
+    try:
+        from scrapers.base.safe_raw import safe_gzip_decompress
+
+        return safe_gzip_decompress(data, max_bytes=max_bytes)
+    except ImportError:
+        chunks: list[bytes] = []
+        total = 0
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            while True:
+                chunk = stream.read(min(65536, max_bytes - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"Decompressed gzip metadata exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+        return b"".join(chunks)
 _REC_FIRST = 2
 _REC_MIDDLE = 3
 _REC_LAST = 4
@@ -113,7 +135,7 @@ def select_namespace_samples(
             candidates = sorted(by_ns.get(ns, []))
             for _, tbl_name, member in candidates:
                 raw = tf.extractfile(member).read()
-                plain = gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw
+                plain = _bounded_gzip_decompress(raw) if raw.startswith(b"\x1f\x8b") else raw
                 meta = json.loads(plain)
                 snap_id = meta.get("current-snapshot-id")
                 if snap_id is None or snap_id < 0:
