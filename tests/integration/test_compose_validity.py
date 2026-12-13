@@ -893,18 +893,19 @@ class TestOpenMetadataAuthEnv:
             keys = services[name]["environment"]["AUTHENTICATION_PUBLIC_KEYS"]
             assert "api/v1/system/config/jwks" in keys, f"{name}: {keys!r}"
 
-    def test_jwt_key_paths_default_to_image_bundled_keys(self):
-        # Пустой .env = ключи образа (dev-стек поднимается без подготовки);
-        # прод обязан переопределить OM_RSA_* (см. gen_om_jwt_keys.sh).
+    def test_jwt_key_paths_default_to_generated_jwtkeys_mount(self):
+        # Fail-closed: дефолт указывает в /etc/openmetadata/jwtkeys (make gen-om-jwt-keys),
+        # а НЕ на публично известный ./conf/private_key.der + kid Gb389a-… из образа.
         services = self._services()
         for name in self.OM_SERVICES:
             env = services[name]["environment"]
             assert env["RSA_PUBLIC_KEY_FILE_PATH"] == (
-                "${OM_RSA_PUBLIC_KEY_FILE_PATH:-./conf/public_key.der}"
+                "${OM_RSA_PUBLIC_KEY_FILE_PATH:-/etc/openmetadata/jwtkeys/public_key.der}"
             )
             assert env["RSA_PRIVATE_KEY_FILE_PATH"] == (
-                "${OM_RSA_PRIVATE_KEY_FILE_PATH:-./conf/private_key.der}"
+                "${OM_RSA_PRIVATE_KEY_FILE_PATH:-/etc/openmetadata/jwtkeys/private_key.der}"
             )
+            assert "Gb389a-9f76-gdjs-a92j-0242bk94356" not in env["JWT_KEY_ID"]
 
     def test_jwtkeys_volume_mounted_read_only_in_both_services(self):
         # migrate парсит тот же openmetadata.yaml → ключи нужны обоим.

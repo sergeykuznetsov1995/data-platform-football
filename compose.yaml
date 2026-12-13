@@ -973,10 +973,32 @@ services:
     <<: *airflow-common
     container_name: airflow-webserver
     command: webserver
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=docker-default
+      - seccomp=builtin
+    cap_add: []
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     ports:
       - "127.0.0.1:8081:8080"
+    networks:
+      - frontend
+      - backend
     environment:
-      <<: *airflow-common-env
+      AIRFLOW__CORE__EXECUTOR: ${AIRFLOW__CORE__EXECUTOR}
+      AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY}
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: ${AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION}
+      AIRFLOW__CORE__LOAD_EXAMPLES: ${AIRFLOW__CORE__LOAD_EXAMPLES}
+      AIRFLOW__CORE__PLUGINS_FOLDER: /opt/airflow/dags/plugins
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: ${AIRFLOW__DATABASE__SQL_ALCHEMY_CONN}
+      AIRFLOW__CELERY__RESULT_BACKEND: ${AIRFLOW__CELERY__RESULT_BACKEND}
+      AIRFLOW__CELERY__BROKER_URL: ${AIRFLOW__CELERY__BROKER_URL}
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY}
+      AIRFLOW__WEBSERVER__EXPOSE_CONFIG: ${AIRFLOW__WEBSERVER__EXPOSE_CONFIG}
       AIRFLOW__WEBSERVER__WORKERS: "2"
       # SSO через Keycloak (webserver_config.py); false = обычная форма логина
       AIRFLOW_OAUTH_ENABLED: ${AIRFLOW_OAUTH_ENABLED:-false}
@@ -984,8 +1006,25 @@ services:
       OIDC_ISSUER: ${OIDC_ISSUER:?}
       # За Caddy: доверять X-Forwarded-* (иначе redirect_uri будет http://)
       AIRFLOW__WEBSERVER__ENABLE_PROXY_FIX: "true"
+      FBREF_CONTROL_DB_URI: ${FBREF_CONTROL_DB_URI:?set shared production FBref/FotMob control DB URI}
+      FOTMOB_DEPLOY_GIT_SHA: ${FOTMOB_DEPLOY_GIT_SHA:?set exact deployed Git SHA}
+      FOTMOB_SHARED_DEPLOYMENT_REPORT_PATH: ${FOTMOB_SHARED_DEPLOYMENT_REPORT_PATH:?set exact report path under /opt/airflow/fotmob-admission}
+      SOFASCORE_REGISTRY_PATH: /opt/airflow/configs/sofascore/tournaments.json
+      ALERT_ENV: ${ALERT_ENV:-dev}
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
       # 2 gunicorn-воркера по ~550MB RSS (с SSO) — в 1G ловили memcg-OOM
       # (тихий kill воркеров, 502 за Caddy; паттерн #847). Лимит ниже — 2G.
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - ./logs:/opt/airflow/logs
+      - ./configs/medallion:/opt/airflow/configs/medallion:ro
+      - ./configs/fotmob:/opt/airflow/configs/fotmob:ro
+      - ./configs/soccerdata:/opt/airflow/configs/soccerdata:ro
+      - ./configs/sofascore:/opt/airflow/configs/sofascore:ro
+      - ./configs/airflow/webserver_config.py:/opt/airflow/webserver_config.py:ro
+      - ./scrapers:/opt/airflow/scrapers:ro
+      - ./scripts:/opt/airflow/scripts:ro
+      - ./transform:/opt/airflow/transform:ro
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -1000,6 +1039,7 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 4096
         reservations:
           memory: 512M
     memswap_limit: 2G
@@ -1089,15 +1129,16 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
       trino:
         condition: service_started
     networks:
@@ -1143,8 +1184,10 @@ services:
       resources:
         limits:
           memory: 3G
+          pids: 4096
         reservations:
           memory: 512M
+    memswap_limit: 3G
 
   superset-worker:
     profiles: ["heavy"]
@@ -1155,12 +1198,15 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["celery", "--app=superset.tasks.celery_app:app", "worker", "--pool=prefork", "-O", "fair", "-c", "4"]
     depends_on:
+      redis:
+        condition: service_healthy
       superset:
         condition: service_healthy
     networks:
@@ -1187,9 +1233,11 @@ services:
     deploy:
       resources:
         limits:
-          memory: 500M
+          memory: 1536M
+          pids: 4096
         reservations:
           memory: 256M
+    memswap_limit: 1536M
 
   superset-beat:
     profiles: ["heavy"]
@@ -1200,10 +1248,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["celery", "--app=superset.tasks.celery_app:app", "beat", "--pidfile", "/tmp/celerybeat.pid", "-f", "/tmp/celery_beat.log"]
     depends_on:
       superset-worker:
@@ -1232,8 +1281,10 @@ services:
       resources:
         limits:
           memory: 200M
+          pids: 1024
         reservations:
           memory: 64M
+    memswap_limit: 200M
 
   # ===========================================================================
   # OpenSearch - search backend for OpenMetadata (replaces Elasticsearch).
@@ -1248,11 +1299,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
-      - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     environment:
       - cluster.name=opensearch-cluster
       - node.name=opensearch-node1
@@ -1273,7 +1324,7 @@ services:
     volumes:
       - opensearch_data:/usr/share/opensearch/data
     networks:
-      - backend
+      - openmetadata-search
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health | grep -q -E '\"status\":\"(yellow|green)\"'"]
       interval: 30s
@@ -1285,8 +1336,10 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 4096
         reservations:
           memory: 1G
+    memswap_limit: 2G
 
   # ===========================================================================
   # OpenMetadata - Data Catalog & Lineage
@@ -1298,6 +1351,15 @@ services:
     profiles: ["heavy"]
     image: openmetadata/server:1.13.1@sha256:eaa318584c52d4a492a2c56c95818b5564c6ea28b2e9695ac532c856b2c61bc9
     container_name: openmetadata-migrate
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     command: ["./bootstrap/openmetadata-ops.sh", "migrate"]
     depends_on:
       postgres:
@@ -1306,6 +1368,7 @@ services:
         condition: service_healthy
     networks:
       - backend
+      - openmetadata-search
     environment: &openmetadata-env
       # Database (Postgres)
       DB_DRIVER_CLASS: org.postgresql.Driver
@@ -1344,7 +1407,7 @@ services:
       # confidential-клиент обязан ходить authorization-code flow: при дефолтном
       # id_token сырой JWT прилетает в адресную строку, и Chrome Safe Browsing
       # помечает страницу входа как фишинг («Опасный сайт»).
-      AUTHENTICATION_RESPONSE_TYPE: ${OM_AUTH_RESPONSE_TYPE:-id_token}
+      AUTHENTICATION_RESPONSE_TYPE: ${OM_AUTH_RESPONSE_TYPE:-code}
       # В SSO-режиме список ОБЯЗАН содержать и собственный JWKS OM
       # (http://localhost:8585/api/v1/system/config/jwks) — иначе бот-JWT
       # ingestion-контура перестанут валидироваться и каталог замрёт.
@@ -1352,10 +1415,10 @@ services:
       # false = входят только заведённые админом юзеры. В Keycloak открыта
       # саморегистрация (defaultGroup viewers) — «есть KC-аккаунт» не должно
       # означать «допущен в каталог».
-      AUTHENTICATION_ENABLE_SELF_SIGNUP: ${OM_AUTH_ENABLE_SELF_SIGNUP:-true}
+      AUTHENTICATION_ENABLE_SELF_SIGNUP: ${OM_AUTH_ENABLE_SELF_SIGNUP:-false}
       # preferred_username первым: principal = KC-username (иначе local-part
       # email, и OM_ADMIN_PRINCIPALS не совпадёт с юзером).
-      AUTHENTICATION_JWT_PRINCIPAL_CLAIMS: "${OM_AUTH_PRINCIPAL_CLAIMS:-[email,preferred_username,sub]}"
+      AUTHENTICATION_JWT_PRINCIPAL_CLAIMS: "${OM_AUTH_PRINCIPAL_CLAIMS:-[preferred_username,email,sub]}"
       CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME: ${OM_AUTH_PROVIDER_NAME:-}
       # oidcConfiguration — confidential client (authorization-code flow)
       OIDC_CLIENT_ID: ${OM_AUTH_CLIENT_ID:-}
@@ -1376,14 +1439,13 @@ services:
       AUTHORIZER_INGESTION_PRINCIPALS: "[ingestion-bot]"
       AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN: "false"
       AUTHORIZER_ENABLE_SECURE_SOCKET_CONNECTION: "false"
-      # Ключи подписи бот-JWT. Дефолт = keypair, зашитый в образ и публично
-      # известный (kid Gb389a-…) — годится только для локалки. Перед публикацией
-      # meta наружу: make gen-om-jwt-keys + OM_RSA_*/OM_JWT_* в .env.
-      # Ротация ключей инвалидирует ВСЕ бот-токены (OM_JWT_TOKEN перевыпустить).
-      RSA_PUBLIC_KEY_FILE_PATH: ${OM_RSA_PUBLIC_KEY_FILE_PATH:-./conf/public_key.der}
-      RSA_PRIVATE_KEY_FILE_PATH: ${OM_RSA_PRIVATE_KEY_FILE_PATH:-./conf/private_key.der}
+      # Ключи подписи бот-JWT. Fail-closed: указываем в /etc/openmetadata/jwtkeys
+      # (make gen-om-jwt-keys), чтобы сервер никогда не стартовал молча на публично
+      # известной паре ./conf/private_key.der + kid Gb389a-… из образа.
+      RSA_PUBLIC_KEY_FILE_PATH: ${OM_RSA_PUBLIC_KEY_FILE_PATH:-/etc/openmetadata/jwtkeys/public_key.der}
+      RSA_PRIVATE_KEY_FILE_PATH: ${OM_RSA_PRIVATE_KEY_FILE_PATH:-/etc/openmetadata/jwtkeys/private_key.der}
       JWT_ISSUER: ${OM_JWT_ISSUER:-open-metadata.org}
-      JWT_KEY_ID: ${OM_JWT_KEY_ID:-Gb389a-9f76-gdjs-a92j-0242bk94356}
+      JWT_KEY_ID: ${OM_JWT_KEY_ID:-local-jwtkeys-required}
       # Server
       OPENMETADATA_CLUSTER_NAME: openmetadata
       SERVER_PORT: 8585
@@ -1396,6 +1458,12 @@ services:
       # безвреден, пока OM_RSA_* в .env не указывают внутрь него.
       - ./configs/openmetadata/jwtkeys:/etc/openmetadata/jwtkeys:ro
     restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          pids: 4096
+    memswap_limit: 1G
 
   openmetadata-server:
     profiles: ["heavy"]
@@ -1406,11 +1474,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
-      - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
@@ -1421,6 +1489,7 @@ services:
     networks:
       - frontend
       - backend
+      - openmetadata-search
     ports:
       - "127.0.0.1:8585:8585"
       - "127.0.0.1:8586:8586"
@@ -1440,8 +1509,10 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 4096
         reservations:
           memory: 1G
+    memswap_limit: 2G
 
   openmetadata-ingestion:
     profiles: ["heavy"]
@@ -1452,11 +1523,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
-      - DAC_OVERRIDE
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       openmetadata-server:
         condition: service_started
@@ -1483,8 +1554,10 @@ services:
       resources:
         limits:
           memory: 800M
+          pids: 2048
         reservations:
           memory: 256M
+    memswap_limit: 800M
 
   # ===========================================================================
   # FlareSolverr - Cloudflare challenge solver (proxy over Chromium)
@@ -1747,12 +1820,26 @@ services:
     image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
     container_name: caddy
     hostname: caddy
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=0700,uid=65534,gid=65534
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=80
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    # /usr/bin/caddy carries file capability xattr cap_net_bind_service=ep;
+    # Linux bprm_caps_from_vfs_caps() returns -EPERM on execve if fP is absent
+    # from cap_bset (even before no-new-privileges clears CapEff for UID 65534).
     cap_add:
       - NET_BIND_SERVICE
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     networks:
       frontend:
         aliases:
@@ -1792,8 +1879,10 @@ services:
       resources:
         limits:
           memory: 256M
+          pids: 4096
         reservations:
           memory: 64M
+    memswap_limit: 256M
 
   # ---------------------------------------------------------------------------
   # Keycloak: единый вход (SSO) для аналитиков (docs/design/analyst-access.md).
@@ -1801,8 +1890,8 @@ services:
   # от Keycloak НЕ зависят — его падение не трогает пайплайны.
   # База keycloak в общем postgres: на живом проде создать scripts/create_keycloak_db.sh
   # (init-databases.sh выполняется только на свежем томе).
-  # Перед первым запуском: make render-keycloak-realm (иначе docker создаст
-  # ПАПКУ вместо файла realm-football.json и импорт сломается).
+  # Перед первым запуском: make render-keycloak-realm (bind create_host_path=false
+  # не даст Docker молча создать пустую папку вместо realm-football.json).
   # ---------------------------------------------------------------------------
   keycloak:
     image: quay.io/keycloak/keycloak:26.3@sha256:357829ec7c4693397533035092ad13b0644bcc95ded311f33a3738c4d9e9bdba
@@ -1813,6 +1902,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
@@ -1839,7 +1933,12 @@ services:
       # JVM-готча проекта: heap ≤ 50-70% cgroup-лимита, иначе тихий OOM-kill
       JAVA_OPTS_KC_HEAP: "-Xms256m -Xmx512m"
     volumes:
-      - ./configs/keycloak/realm-football.json:/opt/keycloak/data/import/realm-football.json:ro
+      - type: bind
+        source: ./configs/keycloak/realm-football.json
+        target: /opt/keycloak/data/import/realm-football.json
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
     healthcheck:
       # в образе нет curl/wget; health-эндпоинты на management-порту 9000
@@ -1852,14 +1951,81 @@ services:
       resources:
         limits:
           memory: 1G
+          pids: 4096
         reservations:
           memory: 256M
+    memswap_limit: 1G
+
+  # ---------------------------------------------------------------------------
+  # L7 Docker API proxy для JupyterHub DockerSpawner: изолирует docker.sock от
+  # публично проксируемого jupyterhub и пропускает только jupyter-* контейнеры
+  # на образе data-platform/jupyter-singleuser:latest в сети dp-analyst без
+  # Privileged, host-bind маунтов, exec/archive/commit и чужих контейнеров.
+  # ---------------------------------------------------------------------------
+  jupyterhub-docker-proxy:
+    image: quay.io/jupyterhub/jupyterhub:5.3@sha256:bc6fe7c7f2c9be15dab47cefc49b4ce42b17f2a1f7132b9a61c44feadf754ad9
+    container_name: jupyterhub-docker-proxy
+    hostname: jupyterhub-docker-proxy
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+      - apparmor=docker-default
+      - seccomp=builtin
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    networks:
+      - jupyter-docker
+    command:
+      - python3
+      - /usr/local/bin/jupyterhub_docker_proxy.py
+      - --listen
+      - 0.0.0.0:2375
+      - --unix-socket
+      - /var/run/docker.sock
+      - --allowed-image
+      - data-platform/jupyter-singleuser:latest
+      - --allowed-network
+      - dp-analyst
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./scripts/jupyterhub_docker_proxy.py
+        target: /usr/local/bin/jupyterhub_docker_proxy.py
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:2375/_ping', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          pids: 256
+        reservations:
+          memory: 32M
+    memswap_limit: 128M
 
   # ---------------------------------------------------------------------------
   # JupyterHub: ноутбуки аналитиков (docs/design/analyst-access.md, фаза 5).
-  # Вход через Keycloak; на юзера — свой контейнер (2G/2cpu) в сети dp-analyst,
-  # из которой видны только hub и Caddy (не postgres/lakekeeper/seaweedfs).
-  # docker.sock нужен DockerSpawner'у (осознанный риск v1, см. риск-регистр).
+  # Вход через Keycloak; на юзера — свой контейнер (1G/1cpu) в internal-сети
+  # dp-analyst, из которой видны только hub и Caddy (не postgres/lakekeeper/S3).
+  # Прямого /var/run/docker.sock у хаба нет: спавнер ходит через L7-фильтр
+  # jupyterhub-docker-proxy в приватной internal-сети dp-jupyter-docker.
   # ---------------------------------------------------------------------------
   jupyterhub:
     image: data-platform/jupyterhub:5.3
@@ -1870,12 +2036,24 @@ services:
     hostname: jupyterhub
     security_opt:
       - no-new-privileges:true
+      - apparmor=docker-default
+      - seccomp=builtin
     cap_drop:
       - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "3"
+    depends_on:
+      jupyterhub-docker-proxy:
+        condition: service_healthy
     networks:
       - frontend
       - analyst
+      - jupyter-docker
     environment:
+      DOCKER_HOST: tcp://jupyterhub-docker-proxy:2375
       OIDC_ISSUER: ${OIDC_ISSUER:?}
       JUPYTERHUB_OIDC_CLIENT_SECRET: ${JUPYTERHUB_OIDC_CLIENT_SECRET:?}
       TRINO_ANALYST_SVC_PASSWORD: ${TRINO_ANALYST_SVC_PASSWORD:?}
@@ -1886,7 +2064,6 @@ services:
     command: ["jupyterhub", "-f", "/srv/jupyterhub/jupyterhub_config.py"]
     volumes:
       - ./configs/jupyterhub/jupyterhub_config.py:/srv/jupyterhub/jupyterhub_config.py:ro
-      - /var/run/docker.sock:/var/run/docker.sock
       - jupyterhub_data:/srv/jupyterhub
     restart: unless-stopped
     healthcheck:
@@ -1899,8 +2076,10 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 4096
         reservations:
           memory: 128M
+    memswap_limit: 512M
 
 # =============================================================================
 # Networks
@@ -1926,11 +2105,24 @@ networks:
     driver: bridge
     internal: true
     name: dp-seaweedfs-control
-  # Analyst: JupyterHub + юзер-контейнеры + Caddy (alias). Изолирована от
-  # postgres/redis/lakekeeper/seaweedfs — ноутбуки ходят только через Caddy.
+  # Analyst: JupyterHub + юзер-контейнеры + Caddy (alias). Internal-сеть без
+  # прямого NAT наружу и без доступа к postgres/redis/lakekeeper/seaweedfs.
   analyst:
     driver: bridge
+    internal: true
     name: dp-analyst
+  # OpenMetadata <-> OpenSearch dedicated internal network: keeps unauthenticated
+  # OpenSearch (:9200, DISABLE_SECURITY_PLUGIN=true) unreachable from dp-backend.
+  openmetadata-search:
+    driver: bridge
+    internal: true
+    name: dp-openmetadata-search
+  # JupyterHub <-> jupyterhub-docker-proxy dedicated internal network: notebooks
+  # on dp-analyst and UI containers on dp-frontend cannot reach the proxy.
+  jupyter-docker:
+    driver: bridge
+    internal: true
+    name: dp-jupyter-docker
   # Scheduler <-> L7 gateway only.  No proxy or browser capability is visible.
   whoscored-paid-api:
     name: dp-whoscored-paid-api

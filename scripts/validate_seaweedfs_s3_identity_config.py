@@ -20,10 +20,9 @@ from typing import Any, NoReturn
 
 
 CONFIG_TARGET = "/etc/seaweedfs/s3.config.json"
-EXPECTED_AIRFLOW_SERVICES = (
+EXPECTED_S3_AIRFLOW_SERVICES = (
     "airflow-init",
     "airflow-scheduler",
-    "airflow-webserver",
 )
 SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
@@ -265,8 +264,9 @@ def main() -> None:
     validate_private_file(path)
 
     airflow_envs = {
-        name: rendered_environment(services, name) for name in EXPECTED_AIRFLOW_SERVICES
+        name: rendered_environment(services, name) for name in EXPECTED_S3_AIRFLOW_SERVICES
     }
+    webserver = rendered_environment(services, "airflow-webserver")
     scheduler = airflow_envs["airflow-scheduler"]
     admin_pair = (
         required_value(scheduler, "S3_ACCESS_KEY", "airflow-scheduler"),
@@ -282,6 +282,16 @@ def main() -> None:
         ) != admin_pair or required_value(
             environment, "ICEBERG_WAREHOUSE", service_name
         ) != bucket:
+            fail("rendered Airflow services disagree on active S3 identity")
+    webserver_admin_pair = optional_pair(
+        webserver, "S3_ACCESS_KEY", "S3_SECRET_KEY", "airflow-webserver"
+    )
+    if webserver_admin_pair is not None:
+        if webserver_admin_pair != admin_pair or (
+            webserver.get("ICEBERG_WAREHOUSE")
+            and required_value(webserver, "ICEBERG_WAREHOUSE", "airflow-webserver")
+            != bucket
+        ):
             fail("rendered Airflow services disagree on active S3 identity")
     trino = rendered_environment(services, "trino")
     if (
@@ -310,6 +320,24 @@ def main() -> None:
             service_name,
         ) != raw_pair:
             fail("rendered Airflow services disagree on WhoScored raw identity")
+    webserver_raw_pair = optional_pair(
+        webserver,
+        "WHOSCORED_RAW_S3_ACCESS_KEY",
+        "WHOSCORED_RAW_S3_SECRET_KEY",
+        "airflow-webserver",
+    )
+    if webserver_raw_pair is not None and webserver_raw_pair != raw_pair:
+        fail("rendered Airflow services disagree on WhoScored raw identity")
+    if (
+        optional_pair(
+            webserver,
+            "WHOSCORED_BACKUP_SOURCE_S3_ACCESS_KEY",
+            "WHOSCORED_BACKUP_SOURCE_S3_SECRET_KEY",
+            "airflow-webserver",
+        )
+        is not None
+    ):
+        fail("airflow-webserver must not carry WhoScored backup S3 credentials")
 
     validate_identities(
         path,
