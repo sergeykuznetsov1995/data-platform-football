@@ -25,6 +25,7 @@ from airflow.exceptions import AirflowException
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
+from scrapers.base.dag_env import safe_dag_env
 from utils.bronze_validation import validate_table
 from utils.config import (
     LEAGUES,
@@ -138,14 +139,17 @@ def validate_data(**context) -> Dict[str, Any]:
     if validation['warnings']:
         logger.warning(f"Warnings: {validation['warnings']}")
 
-    if validation['status'] == 'failed':
+    if validation['status'] in ('failed', 'partial_success'):
         raise AirflowException(f"Validation failed: {validation.get('warnings', [])}")
 
     return validation
 
 
-# Build arguments for bash command
-leagues_str = ','.join(LEAGUES)
+# Build arguments for bash command (SoFIFA covers club leagues only, never INT-*)
+SOFIFA_CLUB_LEAGUES = [lg for lg in LEAGUES if not lg.startswith('INT-')] or list(
+    NON_INTERNATIONAL_LEAGUES
+)
+leagues_str = ','.join(SOFIFA_CLUB_LEAGUES)
 versions_str = SOFIFA_VERSIONS  # "latest", "all", or comma-separated IDs
 
 # DAG definition
@@ -156,10 +160,12 @@ with DAG(
     schedule=SCHEDULES.get('dag_ingest_sofifa', '0 6 * * 0'),  # Sunday 6 AM UTC
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    is_paused_upon_creation=True,
+    dagrun_timeout=timedelta(hours=13),
     tags=DAG_TAGS.get('sofifa', ['scraping', 'sofifa', 'bronze', 'fifa']),
     max_active_runs=1,
     params={
-        'leagues': LEAGUES,
+        'leagues': SOFIFA_CLUB_LEAGUES,
         'versions': SOFIFA_VERSIONS,
     },
     doc_md="""
@@ -205,17 +211,19 @@ with DAG(
     scrape_data_task = BashOperator(
         task_id='scrape_sofifa_data',
         bash_command=f"""
+set -euo pipefail
 cd /opt/airflow && \\
+rm -f /tmp/sofifa_result.json && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/run_sofifa_scraper.py \\
     --leagues "{leagues_str}" \\
     --versions "{versions_str}" \\
     --output /tmp/sofifa_result.json
 """,
-        env={
+        env=safe_dag_env({
             'PYTHONPATH': '/opt/airflow:/opt/airflow/dags',
             'PATH': '/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin',
             'HOME': '/home/airflow',
-        },
+        }),
         # Inherit container env (TRINO_PASSWORD/TRINO_PORT) so the Iceberg writer
         # connects via HTTPS:8443 with auth instead of falling back to HTTP:8080.
         append_env=True,
@@ -230,13 +238,12 @@ cd /opt/airflow && \\
     validate_data_task = PythonOperator(
         task_id='validate_data',
         python_callable=validate_data,
-
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
-    # Issue #466: hard Trino COUNT(*) floors — run even if the scrape task
-    # failed (trigger_rule='all_done'), so an empty/wiped Bronze table can
-    # never pass silently. #920 Phase 2: per-league floors over the club
+    # Issue #466: hard Trino COUNT(*) floors — fail closed after a successful
+    # scrape (`trigger_rule='all_success'` prevents stale tables from turning a
+    # crashed scrape task green). #920 Phase 2: per-league floors over the club
     # leagues (sofifa never covers INT-*); sofifa_versions and
     # sofifa_player_ratings have no league column in bronze — they opt out
     # of the per-league scope EXPLICITLY (validate_table refuses a silent
@@ -251,7 +258,7 @@ cd /opt/airflow && \\
                 NON_INTERNATIONAL_LEAGUES
                 if table in PER_LEAGUE_FLOOR_BASES else None,
             ],
-            trigger_rule='all_done',
+            trigger_rule='all_success',
         )
         for table in SOFIFA_BRONZE_TABLES
     ]

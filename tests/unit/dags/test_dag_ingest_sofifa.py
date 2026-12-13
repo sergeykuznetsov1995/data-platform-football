@@ -148,3 +148,26 @@ class TestSofifaValidateData:
         result = dag_module.validate_data()
         assert result["status"] == "success"
         assert result["warnings"] == []
+
+    @pytest.mark.unit
+    def test_partial_errors_raise_and_dag_is_paused_and_all_success(
+        self, dag_module, write_result
+    ):
+        from airflow.exceptions import AirflowException
+
+        assert dag_module.dag._dag_kwargs["is_paused_upon_creation"] is True
+        assert "INT-" not in dag_module.leagues_str
+        assert "rm -f /tmp/sofifa_result.json" in dag_module.scrape_data_task.bash_command
+        assert dag_module.validate_data_task._init_kwargs["trigger_rule"] == "all_success"
+        for task in dag_module.validate_bronze_tasks:
+            assert task._init_kwargs["trigger_rule"] == "all_success"
+
+        write_result({
+            "tables": ["iceberg.bronze.sofifa_players"],
+            "errors": ["Player ratings scraping failed: Turnstile"],
+            "players_rows": 546,
+            "teams_rows": 20,
+            "player_ratings_rows": 0,
+        })
+        with pytest.raises(AirflowException, match="Validation failed"):
+            dag_module.validate_data()

@@ -469,3 +469,19 @@ class TestSofifaReplaceGuard:
         kwargs = scraper.save_to_iceberg.call_args.kwargs
         assert kwargs["replace_partitions"] is None
         assert kwargs["min_replace_ratio"] is None
+
+
+@pytest.mark.unit
+def test_bronze_up_to_date_closes_cursor_and_connection_on_error(monkeypatch):
+    sys.modules.pop("dags.scripts.run_sofifa_scraper", None)
+    mod = importlib.import_module("dags.scripts.run_sofifa_scraper")
+
+    cur = MagicMock()
+    cur.execute.side_effect = RuntimeError("trino query timeout")
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+    monkeypatch.setattr(mod, "_trino_connect", lambda: conn)
+
+    assert mod._bronze_up_to_date(260035, "FC 26", "Jun 24, 2026") is False
+    cur.close.assert_called_once()
+    conn.close.assert_called_once()

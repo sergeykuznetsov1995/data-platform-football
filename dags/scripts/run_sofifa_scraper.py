@@ -13,6 +13,8 @@ import logging
 import os
 import sys
 
+from scrapers.base.atomic_state import atomic_write_json
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
@@ -46,21 +48,24 @@ def _trino_connect():
 
     user = os.environ.get('TRINO_USER', 'airflow')
     password = os.environ.get('TRINO_PASSWORD')
+    common_kwargs = {
+        'host': os.environ.get('TRINO_HOST', 'trino'),
+        'user': user,
+        'catalog': 'iceberg',
+        'request_timeout': 60,
+        'session_properties': {'enable_dynamic_filtering': 'false'},
+    }
     if password:
         return trino.dbapi.connect(
-            host=os.environ.get('TRINO_HOST', 'trino'),
             port=int(os.environ.get('TRINO_PORT', 8443)),
-            user=user,
-            catalog='iceberg',
             http_scheme='https',
             auth=trino_auth.BasicAuthentication(user, password),
             verify=False,
+            **common_kwargs,
         )
     return trino.dbapi.connect(
-        host=os.environ.get('TRINO_HOST', 'trino'),
         port=int(os.environ.get('TRINO_PORT', 8080)),
-        user=user,
-        catalog='iceberg',
+        **common_kwargs,
     )
 
 
@@ -81,6 +86,7 @@ def _bronze_up_to_date(latest_vid: int, fifa_edition: str, update: str) -> bool:
     conn = _trino_connect()
     if conn is None:
         return False
+    cur = None
     try:
         cur = conn.cursor()
         cur.execute(
@@ -102,6 +108,16 @@ def _bronze_up_to_date(latest_vid: int, fifa_edition: str, update: str) -> bool:
             "incremental probe on Bronze failed (%s) — running full scrape", e
         )
         return False
+    finally:
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def main():
@@ -392,13 +408,11 @@ def main():
     except Exception as e:
         logger.error(f"Scraper failed: {e}", exc_info=True)
         results['errors'].append(str(e))
-        with open(args.output, 'w') as f:
-            json.dump(results, f)
+        atomic_write_json(args.output, results)
         sys.exit(1)
 
-    # Write results
-    with open(args.output, 'w') as f:
-        json.dump(results, f)
+    # Write results atomically
+    atomic_write_json(args.output, results)
 
     total_rows = (
         results['players_rows']

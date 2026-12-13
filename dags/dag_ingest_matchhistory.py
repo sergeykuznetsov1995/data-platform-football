@@ -17,7 +17,8 @@ Data collected:
 All data is written to Iceberg Bronze layer tables (via Parquet fallback).
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
+import os
 from typing import Any, Dict
 
 from airflow import DAG
@@ -100,7 +101,7 @@ def validate_data(**context) -> Dict[str, Any]:
     if validation['warnings']:
         logger.warning(f"Warnings: {validation['warnings']}")
 
-    if validation['status'] == 'failed':
+    if validation['status'] in ('failed', 'partial_success'):
         raise AirflowException(f"Validation failed: {validation.get('warnings', [])}")
 
     return validation
@@ -150,9 +151,11 @@ with DAG(
     dag_id='dag_ingest_matchhistory',
     default_args=SELENIUM_ARGS,
     description='Ingest historical match data from football-data.co.uk',
-    schedule=SCHEDULES.get('dag_ingest_matchhistory', '0 8 * * *'),
+    schedule=os.environ.get('MATCHHISTORY_INGEST_SCHEDULE', '45 11 * * *'),
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    is_paused_upon_creation=True,
+    dagrun_timeout=timedelta(minutes=45),
     tags=DAG_TAGS.get('matchhistory', ['scraping', 'matchhistory', 'bronze', 'football', 'odds']),
     max_active_runs=1,
     params={
@@ -208,12 +211,12 @@ with DAG(
         bash_command=f"""
 set -euo pipefail
 cd /opt/airflow && \\
+rm -f /tmp/matchhistory_result.json && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/run_matchhistory_scraper.py \\
     --leagues "{leagues_str}" \\
     --season "$MATCHHISTORY_SEASON" \\
     --output /tmp/matchhistory_result.json \\
-    --headless \\
-    --use-xvfb
+    --headless
 """,
         # append_env=True: merge these vars INTO the container env instead of
         # replacing it. Without it the subprocess loses TRINO_HOST/PORT/PASSWORD/
@@ -224,23 +227,22 @@ cd /opt/airflow && \\
             'PYTHONPATH': '/opt/airflow:/opt/airflow/dags',
             'PATH': '/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin',
             'HOME': '/home/airflow',
-            'DISPLAY': ':99',
             'MATCHHISTORY_SEASON': '{{ params.season }}',
         }),
         append_env=True,
+        execution_timeout=timedelta(minutes=30),
     )
 
     validate_data_task = PythonOperator(
         task_id='validate_data',
         python_callable=validate_data,
-        
-        trigger_rule='all_done',
+        trigger_rule='all_success',
     )
 
     generate_report_task = PythonOperator(
         task_id='generate_stats_report',
         python_callable=generate_stats_report,
-        
+        trigger_rule='all_success',
     )
 
     scrape_data_task >> validate_data_task >> generate_report_task

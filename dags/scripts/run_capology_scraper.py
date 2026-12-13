@@ -30,6 +30,8 @@ import sys
 import warnings
 from typing import Optional
 
+from scrapers.base.atomic_state import atomic_write_json
+
 warnings.filterwarnings('ignore', category=DeprecationWarning)
 
 logging.basicConfig(
@@ -89,8 +91,8 @@ REPLACE_GUARD_MARKER = 'CAPOLOGY_REPLACE_GUARD'
 
 def _write_results(path: str, payload: dict) -> None:
     try:
-        with open(path, 'w') as f:
-            json.dump(payload, f, default=str)
+        serializable = json.loads(json.dumps(payload, default=str))
+        atomic_write_json(path, serializable)
     except Exception as e:
         logger.warning("Could not write results to %s: %s", path, e)
     try:

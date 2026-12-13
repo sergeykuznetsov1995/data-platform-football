@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Union
 import pandas as pd
 import requests
 
+from scrapers.base.atomic_state import atomic_write_json
 from scrapers.base.base_scraper import SeleniumScraper
 from scrapers.base.browser import CloudflareBypass
 
@@ -235,9 +236,7 @@ class MatchHistoryScraper(SeleniumScraper):
         meta = self._load_http_meta()
         meta.update(self._pending_http_meta)
         try:
-            self._http_meta_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._http_meta_path, 'w') as f:
-                json.dump(meta, f, indent=0)
+            atomic_write_json(self._http_meta_path, meta, indent=0)
             logger.info(
                 f"Committed HTTP meta for {len(self._pending_http_meta)} URL(s) "
                 f"to {self._http_meta_path}"
@@ -330,11 +329,16 @@ class MatchHistoryScraper(SeleniumScraper):
                 except UnicodeDecodeError:
                     text = response.content.decode('latin-1')
 
-                # Parse CSV
+                # Parse CSV and reject HTML error/challenge pages disguised as 200 OK
                 df = pd.read_csv(
                     StringIO(text),
                     on_bad_lines='skip',
                 )
+                if not self._is_valid_csv_dataframe(df):
+                    logger.warning(
+                        f"Rejected non-CSV response body (columns={list(df.columns)[:5]}): {url}"
+                    )
+                    return None
 
                 validators = {}
                 if response.headers.get('ETag'):
@@ -406,12 +410,18 @@ class MatchHistoryScraper(SeleniumScraper):
                 import html
                 content = html.unescape(content)
 
-            # Parse CSV
+            # Parse CSV and reject HTML challenge/error pages
             df = pd.read_csv(
                 StringIO(content),
                 encoding='utf-8',
                 on_bad_lines='skip',
             )
+            if not self._is_valid_csv_dataframe(df):
+                logger.warning(
+                    f"Selenium fallback returned non-CSV body (columns={list(df.columns)[:5]}): {url}"
+                )
+                self._stats['failures'] += 1
+                return None
 
             self._stats['successes'] += 1
             return df
@@ -442,6 +452,19 @@ class MatchHistoryScraper(SeleniumScraper):
         df = df.rename(columns=rename_cols)
 
         return df
+
+    @classmethod
+    def _is_valid_csv_dataframe(cls, df: Optional[pd.DataFrame]) -> bool:
+        """Verify parsed CSV columns match football-data.co.uk schema, not HTML."""
+        if df is None or df.empty:
+            return False
+        cleaned = [str(cls._strip_bom(c)).strip() for c in df.columns]
+        if any(col.startswith('<') or '<html' in col.casefold() for col in cleaned):
+            return False
+        col_set = set(cleaned)
+        return 'HomeTeam' in col_set and bool(
+            col_set & {'Date', 'Div', 'AwayTeam'}
+        )
 
     @staticmethod
     def _strip_bom(col):
@@ -490,9 +513,15 @@ class MatchHistoryScraper(SeleniumScraper):
             logger.info(f"CSV not modified for {league} {season} — skipping")
             return NOT_MODIFIED
 
-        # Fallback to Selenium if requests failed
-        if df is None:
-            logger.info("Requests failed, trying Selenium fallback")
+        # Fallback to Selenium only when explicitly permitted; inside shared
+        # Airflow scheduler containers unpooled Xvfb+Chromium spikes RAM.
+        allow_selenium = getattr(self, 'allow_selenium_fallback', None)
+        if allow_selenium is None:
+            allow_selenium = os.environ.get('MATCHHISTORY_ALLOW_SELENIUM', '0').strip() in {
+                '1', 'true', 'yes',
+            }
+        if df is None and allow_selenium:
+            logger.info("Requests failed, trying explicit Selenium fallback")
             df = self._fetch_csv_with_selenium(url)
 
         if df is None or df.empty:
