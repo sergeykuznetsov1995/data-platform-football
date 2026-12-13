@@ -552,3 +552,95 @@ def test_receiver_releases_clubelo_pending_before_sofascore_capture(tmp_path):
     assert sum(observed["sofascore_pending_during_sofascore"].values()) == 1
     assert rec._clubelo_pending == {}
     assert rec._sofascore_pending == {}
+
+
+def test_classify_live_dq_replace_scalar_function_not_treated_as_write():
+    dq_sql = (
+        "WITH rejected_matches AS ("
+        "SELECT DISTINCT json_extract_scalar(replace(r.row_json, ': NaN,', ': null,'), '$.match_id') AS match_id "
+        "FROM iceberg.bronze.sofascore_rejected_rows r) "
+        "SELECT COUNT(*) FROM iceberg.bronze.sofascore_schedule s "
+        "LEFT JOIN iceberg.ops.sofascore_capture_manifest m ON m.target_id = CAST(s.game_id AS varchar) "
+        "WHERE EXISTS (SELECT 1 FROM rejected_matches r WHERE r.match_id = CAST(s.game_id AS varchar))"
+    )
+    ev = _event(
+        query=dq_sql,
+        inputs=[
+            _io("bronze", "sofascore_rejected_rows"),
+            _io("bronze", "sofascore_schedule"),
+            _io("ops", "sofascore_capture_manifest"),
+        ],
+    )
+    facts = meter.classify(ev, None)
+    assert facts is not None
+    assert facts["uncertain"] is False
+    assert dict(facts["reads"]) == {
+        "bronze.sofascore_rejected_rows": 1,
+        "bronze.sofascore_schedule": 1,
+        "ops.sofascore_capture_manifest": 1,
+    }
+
+
+def test_classify_execute_immediate_probe_and_shared_ops_proxy_traffic_runs():
+    assert meter.classify(_event(query="EXECUTE IMMEDIATE 'SELECT 1'"), None) is None
+    # Non-probe EXECUTE IMMEDIATE stays fail-closed (uncertain)
+    bad_exec = meter.classify(_event(query="EXECUTE IMMEDIATE 'DELETE FROM iceberg.bronze.sofascore_events'"), None)
+    assert bad_exec is not None and bad_exec["uncertain"] is True
+
+    # Shared ops.proxy_traffic_runs telemetry (DDL + INSERT) under src_sofascore -> ignored
+    for ev in (
+        _event(
+            query="CREATE TABLE IF NOT EXISTS iceberg.ops.proxy_traffic_runs (run_ts timestamp(6), total_mb double) WITH (format = 'PARQUET')"
+        ),
+        _event(
+            query="ALTER TABLE iceberg.ops.proxy_traffic_runs ADD COLUMN IF NOT EXISTS wire_mb double"
+        ),
+        _event(
+            query="INSERT INTO iceberg.ops.proxy_traffic_runs (source, total_mb) VALUES ('sofascore', 1.2)",
+            output=_io("ops", "proxy_traffic_runs"),
+        ),
+    ):
+        assert meter.classify(ev, None) is None
+
+    # Query reading a SofaScore table AND writing proxy_traffic_runs IS still counted!
+    mixed = _event(
+        query="INSERT INTO iceberg.ops.proxy_traffic_runs SELECT count(*) FROM iceberg.bronze.sofascore_schedule",
+        inputs=[_io("bronze", "sofascore_schedule")],
+        output=_io("ops", "proxy_traffic_runs"),
+    )
+    facts_mixed = meter.classify(mixed, None)
+    assert facts_mixed is not None
+    assert dict(facts_mixed["reads"]) == {"bronze.sofascore_schedule": 1}
+
+
+def test_classify_user_canceled_readonly_counts_scan_without_uncertain():
+    ev_canceled_read = _event(
+        state="FAILED",
+        query="SELECT COUNT(*) FROM iceberg.bronze.sofascore_schedule WHERE league = 'SS-52' AND season = '2627'",
+        inputs=[_io("bronze", "sofascore_schedule")],
+        failure_info={"errorCode": {"code": 65536, "name": "USER_CANCELED", "type": "USER_ERROR"}},
+    )
+    facts = meter.classify(ev_canceled_read, None)
+    assert facts is not None
+    assert facts["finished"] is False
+    assert facts["uncertain"] is False
+    assert dict(facts["reads"]) == {"bronze.sofascore_schedule": 1}
+
+    # Non-USER_CANCELED failure stays uncertain (fail-closed)
+    ev_other_err = _event(
+        state="FAILED",
+        query="SELECT COUNT(*) FROM iceberg.bronze.sofascore_schedule",
+        inputs=[_io("bronze", "sofascore_schedule")],
+        failure_info={"errorCode": {"code": 1, "name": "GENERIC_INTERNAL_ERROR", "type": "INTERNAL_ERROR"}},
+    )
+    assert meter.classify(ev_other_err, None)["uncertain"] is True
+
+    # USER_CANCELED on a write statement stays uncertain (fail-closed)
+    ev_canceled_write = _event(
+        state="FAILED",
+        query="INSERT INTO iceberg.bronze.sofascore_events SELECT * FROM iceberg.bronze.sofascore_schedule",
+        inputs=[_io("bronze", "sofascore_schedule")],
+        output=_io("bronze", "sofascore_events"),
+        failure_info={"errorCode": {"code": 65536, "name": "USER_CANCELED", "type": "USER_ERROR"}},
+    )
+    assert meter.classify(ev_canceled_write, None)["uncertain"] is True
