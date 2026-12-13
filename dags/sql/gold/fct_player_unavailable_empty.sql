@@ -26,7 +26,7 @@ SELECT
     -- Type does not need to match the non-fallback timestamp(3 with tz)
     -- variant: table is rebuilt every run (DROP + CTAS) and downstream
     -- consumers never read this column.
-    CAST(NULL AS TIMESTAMP)            AS _silver_ingested_at,
+    CAST(NULL AS TIMESTAMP(6))         AS _silver_ingested_at,
 
     league,
     -- season — varchar slug ('2425'); dim_match.season is slug now (#404).

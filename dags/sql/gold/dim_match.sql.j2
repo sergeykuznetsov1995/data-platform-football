@@ -90,14 +90,19 @@ managers_dedup AS (
              THEN SUBSTR(source_season_id, 3, 2) || SUBSTR(source_season_id, 8, 2)
              WHEN NULLIF(TRIM(source_season_id), '') IS NOT NULL
                  THEN TRIM(source_season_id)
-             WHEN league = 'INT-World Cup'
+             WHEN league IN (
+                 'INT-World Cup',
+                 'INT-European Championship',
+                 'INT-Africa Cup of Nations',
+                 'INT-Copa America'
+             )
              THEN LPAD(CAST(season AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
                   || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
         END AS season,
         ROW_NUMBER() OVER (
             PARTITION BY match_id, side
-            ORDER BY manager_name
+            ORDER BY _ingested_at DESC, manager_name ASC
         ) AS rn
     FROM iceberg.bronze.fbref_match_managers
     WHERE manager_name IS NOT NULL
@@ -144,7 +149,12 @@ SELECT
     m.gameweek,
     m.stage,  -- #913 Phase 3 (FBref round for WC stages; may be league name for clubs)
     CASE
-        WHEN m.league = 'INT-World Cup' AND m.stage IS NOT NULL AND m.stage NOT LIKE 'Group%' THEN true
+        WHEN m.league IN (
+            'INT-World Cup',
+            'INT-European Championship',
+            'INT-Africa Cup of Nations',
+            'INT-Copa America'
+        ) AND m.stage IS NOT NULL AND m.stage NOT LIKE 'Group%' THEN true
         -- lower() LIKE, not ILIKE: Trino has no ILIKE (DuckDB in unit tests does).
         WHEN lower(m.stage) LIKE '%final%' OR lower(m.stage) LIKE '%quarter%' OR lower(m.stage) LIKE '%semi%' OR lower(m.stage) LIKE '%round of %' THEN true
         ELSE false

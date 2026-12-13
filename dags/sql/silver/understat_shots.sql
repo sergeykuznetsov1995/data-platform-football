@@ -95,8 +95,8 @@ understat_manifest_latest AS (
 shots_dedup AS (
     SELECT s.*,
            ROW_NUMBER() OVER (
-               PARTITION BY s.shot_id
-               ORDER BY s._ingested_at DESC
+               PARTITION BY s.shot_id, s.league, CAST(s.season AS varchar)
+               ORDER BY s._ingested_at DESC, s._batch_id DESC
            ) AS rn
     FROM iceberg.bronze.understat_shots s
     LEFT JOIN understat_manifest_latest m

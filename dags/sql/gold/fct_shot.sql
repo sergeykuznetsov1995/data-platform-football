@@ -176,8 +176,8 @@ us_sched AS (
             s.league,
             CAST(s.season AS varchar)       AS season,
             ROW_NUMBER() OVER (
-                PARTITION BY s.game_id
-                ORDER BY s._ingested_at DESC
+                PARTITION BY s.game_id, s.league, CAST(s.season AS varchar)
+                ORDER BY s._ingested_at DESC, s._batch_id DESC
             ) AS rn
         FROM iceberg.bronze.understat_schedule s
         LEFT JOIN understat_manifest_latest m
@@ -217,13 +217,11 @@ us_sched_resolved AS (
 
 fb_sched_resolved AS (
     -- Resolve fbref home/away (raw FBref names) → canonical team_id via
-    -- xref_team. We intentionally do NOT join xref_team on league/season here:
-    -- fbref_match_enriched does not carry a stable varchar season column and
-    -- (source, source_id) is unique enough for APL where team aliases are
-    -- season-stable. If multi-league bridging is added in Phase B, revisit.
+    -- xref_team scoped by fb.league to prevent cross-league fan-out.
     SELECT
         fb.match_id                    AS fbref_match_id,
         fb.date                        AS match_date,
+        fb.league                      AS league,
         xt_home.canonical_id           AS home_canonical_id,
         xt_away.canonical_id           AS away_canonical_id
     FROM iceberg.silver.fbref_match_enriched fb
@@ -232,23 +230,28 @@ fb_sched_resolved AS (
     LEFT JOIN xref_team_dedup xt_home
            ON xt_home.source    = 'fbref'
           AND xt_home.source_id = fb.home
+          AND xt_home.league    = fb.league
     LEFT JOIN xref_team_dedup xt_away
            ON xt_away.source    = 'fbref'
           AND xt_away.source_id = fb.away
+          AND xt_away.league    = fb.league
 ),
 
 match_bridge AS (
-    -- One row per understat game_id mapped to fbref match_id.
+    -- One row per (understat game_id, league) mapped to fbref match_id.
     SELECT
-        us.game_id            AS understat_game_id,
-        fb.fbref_match_id     AS match_id_canonical
+        us.game_id                 AS understat_game_id,
+        us.league                  AS league,
+        MIN(fb.fbref_match_id)     AS match_id_canonical
     FROM us_sched_resolved us
     INNER JOIN fb_sched_resolved fb
            ON fb.match_date          = us.match_date
+          AND fb.league              = us.league
           AND fb.home_canonical_id   = us.home_canonical_id
           AND fb.away_canonical_id   = us.away_canonical_id
     WHERE us.home_canonical_id IS NOT NULL
       AND us.away_canonical_id IS NOT NULL
+    GROUP BY us.game_id, us.league
 ),
 
 -- 2) Understat branch (primary, source_priority=1) ---------------------------
@@ -298,6 +301,7 @@ understat_final AS (
     -- Strict bridge — drops shots whose game_id can't be mapped to fbref match_id.
     INNER JOIN match_bridge mb
            ON mb.understat_game_id = sn.understat_game_id
+          AND mb.league            = sn.league
 ),
 
 -- 3) SofaScore branch (fallback, source_priority=2) --------------------------

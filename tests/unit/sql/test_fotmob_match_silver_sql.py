@@ -426,7 +426,9 @@ def _row(table: str, b: dict, ctx: dict, derived: dict, issues: list | None = No
             continue
         assert not str(col['from']).startswith('derived'), f'{table}.{name} needs a derived rule'
         value = convert(resolve(col['from'], ctx), col['type'])
-        if 'id 0' in str(col.get('rule', '')) and value == 0:
+        if ('id 0' in str(col.get('rule', '')) or name in (
+            'player_of_the_match_id', 'assist_player_id', 'keeper_id'
+        )) and value == 0:
             value = None
         out[name] = value
     for col in spec.get('raw_json', []):

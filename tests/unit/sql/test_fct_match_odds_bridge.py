@@ -93,6 +93,8 @@ _ICEBERG_TO_LOCAL = {
     "iceberg.bronze.matchhistory_results":    "bronze_matchhistory_results",
     "iceberg.silver.xref_match":              "silver_xref_match",
     "iceberg.silver.matchhistory_match_odds": "silver_matchhistory_match_odds",
+    "iceberg.gold.dim_competition":           "gold_dim_competition",
+    "iceberg.gold.dim_season":                "gold_dim_season",
 }
 
 
@@ -188,10 +190,16 @@ def _reset_schemas(duck_conn):
         "bronze_matchhistory_results",
         "silver_xref_match",
         "silver_matchhistory_match_odds",
+        "gold_dim_competition",
+        "gold_dim_season",
     ):
         duck_conn.execute(f"DROP TABLE IF EXISTS {tbl}")
 
     _create_mh_table(duck_conn)
+    duck_conn.execute("CREATE TABLE gold_dim_competition (league VARCHAR)")
+    duck_conn.execute("INSERT INTO gold_dim_competition VALUES ('ENG-Premier League')")
+    duck_conn.execute("CREATE TABLE gold_dim_season (season VARCHAR)")
+    duck_conn.execute("INSERT INTO gold_dim_season VALUES ('2425')")
     # silver.xref_match — frozen E1.5 schema (see silver/xref_match.sql L22-32).
     duck_conn.execute(
         """

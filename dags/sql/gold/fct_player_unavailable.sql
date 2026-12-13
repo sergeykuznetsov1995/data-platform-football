@@ -36,28 +36,66 @@
 -- PK (logical): (match_id, player_id)
 -- =============================================================================
 
-WITH u AS (
-    -- Compute the canonical team slug once — same algorithm that produces the
-    -- FBref-canonical dim_match team_id (`silver.xref_team` canonical_id), so the
-    -- match-bridge join below aligns slug universes.
+WITH xt_ws AS (
     SELECT
-        match_date,
+        source_id,
         league,
         season,
-        team_name,
-        ws_player_id,
-        player_name,
-        reason,
-        _bronze_ingested_at,
-        -- Strip diacritics before slugging (issue #215) so the slug universe
-        -- aligns with dim_match (`silver.xref_team` canonical slugs) regardless
-        -- of accent spelling.
+        MIN(canonical_id) AS canonical_id
+    FROM iceberg.silver.xref_team
+    WHERE source = 'whoscored'
+      AND confidence <> 'orphan'
+    GROUP BY source_id, league, season
+),
+
+xp_ws AS (
+    SELECT
+        source_id,
+        league,
+        season,
+        MIN(canonical_id) AS canonical_id
+    FROM iceberg.silver.xref_player
+    WHERE source = 'whoscored'
+      AND COALESCE(confidence, 'exact') <> 'orphan'
+    GROUP BY source_id, league, season
+),
+
+u AS (
+    -- Resolve WhoScored team_name through silver.xref_team (non-orphan) first,
+    -- falling back to the diacritic-stripped canonical slug (issue #215).
+    -- Also normalise ws_player_id through BIGINT so float-encoded IDs
+    -- (95408.0 / '95408.0') never emit 'ws_95408.0'.
+    SELECT
+        wpu.match_date,
+        wpu.league,
+        wpu.season,
+        wpu.team_name,
+        wpu.ws_player_id,
+        COALESCE(
+            CAST(TRY_CAST(wpu.ws_player_id AS BIGINT) AS VARCHAR),
+            CAST(TRY_CAST(TRY_CAST(wpu.ws_player_id AS DOUBLE) AS BIGINT) AS VARCHAR),
+            CAST(wpu.ws_player_id AS VARCHAR)
+        ) AS ws_player_id_clean,
+        wpu.player_name,
+        wpu.reason,
+        wpu._bronze_ingested_at,
+        xt.canonical_id AS xt_team_id,
         LOWER(REGEXP_REPLACE(
-            REGEXP_REPLACE(NORMALIZE(team_name, NFD), '\p{Mn}+', ''),
-            '[^a-zA-Z0-9]+', '_')) AS team_slug
-    FROM iceberg.silver.whoscored_player_unavailable
-    WHERE match_id   IS NOT NULL
-      AND match_date IS NOT NULL
+            REGEXP_REPLACE(NORMALIZE(wpu.team_name, NFD), '\p{Mn}+', ''),
+            '[^a-zA-Z0-9]+', '_')) AS team_slug,
+        COALESCE(
+            xt.canonical_id,
+            LOWER(REGEXP_REPLACE(
+                REGEXP_REPLACE(NORMALIZE(wpu.team_name, NFD), '\p{Mn}+', ''),
+                '[^a-zA-Z0-9]+', '_'))
+        ) AS team_key
+    FROM iceberg.silver.whoscored_player_unavailable wpu
+    LEFT JOIN xt_ws xt
+        ON  xt.source_id = wpu.team_name
+        AND xt.league    = wpu.league
+        AND xt.season    = wpu.season
+    WHERE wpu.match_id   IS NOT NULL
+      AND wpu.match_date IS NOT NULL
 ),
 
 u_resolved AS (
@@ -67,17 +105,18 @@ u_resolved AS (
     FROM u
     LEFT JOIN iceberg.gold.dim_match dm
         ON  dm.match_date = u.match_date  -- #425: dim_match renamed date->match_date
-        AND dm.league  = u.league
+        AND dm.league     = u.league
         -- #404: dim_match.season is slug now → direct season equality.
-        AND dm.season = u.season
-        AND (dm.home_team_id = u.team_slug OR dm.away_team_id = u.team_slug)
+        AND dm.season     = u.season
+        AND (
+            dm.home_team_id = u.team_key
+            OR dm.away_team_id = u.team_key
+            OR dm.home_team_id = u.team_slug
+            OR dm.away_team_id = u.team_slug
+        )
 ),
 
--- A name can map to multiple player_ids (rare); MIN() picks a deterministic
--- one. Conflicts surface via DQ. #425: dim_player is one row per player —
--- the lookup is cross-season now (same-name collisions across seasons were
--- already collapsed by MIN within a season; the blast radius is unchanged
--- in practice and the resolution is replaced by xref in #426).
+-- Fallback name lookup when silver.xref_player has no resolved row.
 dp_lookup AS (
     SELECT
         player_name,
@@ -86,39 +125,65 @@ dp_lookup AS (
     WHERE player_name IS NOT NULL
       AND player_id   IS NOT NULL
     GROUP BY player_name
+),
+
+projected AS (
+    SELECT
+        ur.fbref_match_id                                       AS match_id,
+        COALESCE(dt.team_id, ur.xt_team_id)                     AS team_id,
+        -- Orphan-safe player resolution (D4) — xref_player first, then dim_player,
+        -- then synthetic 'ws_<clean_id>' fallback (never NULL).
+        COALESCE(
+            xp.canonical_id,
+            dp.player_id,
+            'ws_' || ur.ws_player_id_clean
+        )                                                       AS player_id,
+        -- reason — enum per star design §4.6. Raw WhoScored labels observed
+        -- (#426 step 0): injured, suspended, other, unfit, ineligible.
+        CASE
+            WHEN LOWER(ur.reason) IN ('injured', 'unfit', 'injury') THEN 'injury'
+            WHEN LOWER(ur.reason) IN ('suspended', 'suspension')    THEN 'suspension'
+            WHEN ur.reason IS NULL                                  THEN NULL
+            ELSE 'other'
+        END                                                     AS reason,
+        -- detail — raw source label, provenance for the enum above.
+        ur.reason                                               AS detail,
+        ur._bronze_ingested_at                                  AS _silver_ingested_at,
+        ur.league,
+        -- season — varchar slug ('2526'); all dim JOINs above are now slug = slug (#404).
+        ur.season
+    FROM u_resolved ur
+    -- #425: dim_team is one row per club — league/season left the grain.
+    LEFT JOIN iceberg.gold.dim_team dt
+        ON  dt.team_id = ur.team_key
+    LEFT JOIN xp_ws xp
+        ON  xp.source_id = ur.ws_player_id_clean
+        AND xp.league    = ur.league
+        AND xp.season    = ur.season
+    LEFT JOIN dp_lookup dp
+        ON  dp.player_name = ur.player_name
+    -- Drop rows where the cross-source bridge failed; keeps ref_integrity on match_id.
+    WHERE ur.fbref_match_id IS NOT NULL
+),
+
+dedup AS (
+    SELECT
+        projected.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY match_id, player_id
+            ORDER BY _silver_ingested_at DESC NULLS LAST, detail ASC NULLS LAST
+        ) AS rn
+    FROM projected
 )
 
 SELECT
-    ur.fbref_match_id                                       AS match_id,
-
-    dt.team_id                                              AS team_id,
-
-    -- Orphan-safe player resolution (D4) — never NULL.
-    COALESCE(dp.player_id, 'ws_' || CAST(ur.ws_player_id AS VARCHAR))
-                                                            AS player_id,
-
-    -- reason — enum per star design §4.6. Raw WhoScored labels observed
-    -- (#426 step 0): injured, suspended, other, unfit, ineligible.
-    CASE
-        WHEN ur.reason IN ('injured', 'unfit') THEN 'injury'
-        WHEN ur.reason = 'suspended'           THEN 'suspension'
-        WHEN ur.reason IS NULL                 THEN NULL
-        ELSE 'other'
-    END                                                     AS reason,
-    -- detail — raw source label, provenance for the enum above.
-    ur.reason                                               AS detail,
-
-    ur._bronze_ingested_at                                  AS _silver_ingested_at,
-
-    ur.league,
-    -- season — varchar slug ('2526'); all dim JOINs above are now slug = slug (#404).
-    ur.season
-
-FROM u_resolved ur
--- #425: dim_team is one row per club — league/season left the grain.
-LEFT JOIN iceberg.gold.dim_team dt
-    ON  dt.team_id = ur.team_slug
-LEFT JOIN dp_lookup dp
-    ON  dp.player_name = ur.player_name
--- Drop rows where the cross-source bridge failed; keeps ref_integrity on match_id.
-WHERE ur.fbref_match_id IS NOT NULL
+    match_id,
+    team_id,
+    player_id,
+    reason,
+    detail,
+    _silver_ingested_at,
+    league,
+    season
+FROM dedup
+WHERE rn = 1

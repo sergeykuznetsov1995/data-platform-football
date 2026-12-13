@@ -45,11 +45,23 @@ WITH aliases AS (
     -- (raw, canonical, canonical_id) tuple — so one raw_name can reach this
     -- CTE twice (worldwide namesake clubs). A non-unique raw_name would fan
     -- out BOTH club JOINs below (a_from / a_to).
-    SELECT raw_name, MAX(canonical_name) AS canonical_name
+    SELECT
+        REGEXP_REPLACE(
+            translate(
+                replace(replace(LOWER(TRIM(raw_name)), 'æ', 'ae'), 'œ', 'oe'),
+                'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+                'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+            ),
+            '\s+',
+            ' '
+        ) AS norm_raw_name,
+        MAX(canonical_name) AS canonical_name
     FROM (VALUES
         {{ team_aliases_values_sql }}
     ) AS t(raw_name, canonical_name)
-    GROUP BY raw_name
+    WHERE raw_name IS NOT NULL
+      AND TRIM(raw_name) <> ''
+    GROUP BY 1
 ),
 
 bronze_dedup AS (
@@ -58,8 +70,17 @@ bronze_dedup AS (
         SELECT
             b.*,
             ROW_NUMBER() OVER (
-                PARTITION BY player_id, transfer_date, from_club_id, to_club_id
-                ORDER BY _ingested_at DESC
+                PARTITION BY
+                    league,
+                    season,
+                    player_id,
+                    transfer_date,
+                    COALESCE(NULLIF(TRIM(from_club_id), ''), COALESCE(TRIM(from_club_name), '')),
+                    COALESCE(NULLIF(TRIM(to_club_id), ''), COALESCE(TRIM(to_club_name), ''))
+                ORDER BY
+                    _ingested_at DESC,
+                    COALESCE(fee_eur, -1) DESC,
+                    COALESCE(fee_text, '') DESC
             ) AS rn
         FROM iceberg.bronze.transfermarkt_transfers b
         WHERE player_id IS NOT NULL
@@ -85,10 +106,32 @@ SELECT
     b.transfer_date,
 
     CASE WHEN a_from.canonical_name IS NOT NULL
-         THEN LOWER(REGEXP_REPLACE(a_from.canonical_name, '[^a-zA-Z0-9]+', '_'))
+         THEN NULLIF(
+             TRIM(BOTH '_' FROM REGEXP_REPLACE(
+                 translate(
+                     replace(replace(LOWER(TRIM(a_from.canonical_name)), 'æ', 'ae'), 'œ', 'oe'),
+                     'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+                     'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                 ),
+                 '[^a-z0-9]+',
+                 '_'
+             )),
+             ''
+         )
     END                                                AS from_club_id_canonical,
     CASE WHEN a_to.canonical_name IS NOT NULL
-         THEN LOWER(REGEXP_REPLACE(a_to.canonical_name, '[^a-zA-Z0-9]+', '_'))
+         THEN NULLIF(
+             TRIM(BOTH '_' FROM REGEXP_REPLACE(
+                 translate(
+                     replace(replace(LOWER(TRIM(a_to.canonical_name)), 'æ', 'ae'), 'œ', 'oe'),
+                     'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+                     'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                 ),
+                 '[^a-z0-9]+',
+                 '_'
+             )),
+             ''
+         )
     END                                                AS to_club_id_canonical,
 
     b.from_club_name,
@@ -115,6 +158,22 @@ LEFT JOIN xp
    AND xp.league    = b.league
    AND xp.season    = b.season
 LEFT JOIN aliases a_from
-    ON a_from.raw_name = b.from_club_name
+    ON a_from.norm_raw_name = REGEXP_REPLACE(
+        translate(
+            replace(replace(LOWER(TRIM(b.from_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+            'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+        ),
+        '\s+',
+        ' '
+    )
 LEFT JOIN aliases a_to
-    ON a_to.raw_name = b.to_club_name
+    ON a_to.norm_raw_name = REGEXP_REPLACE(
+        translate(
+            replace(replace(LOWER(TRIM(b.to_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+            'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+            'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+        ),
+        '\s+',
+        ' '
+    )

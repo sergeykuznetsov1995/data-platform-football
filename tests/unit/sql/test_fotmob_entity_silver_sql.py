@@ -542,6 +542,7 @@ def oracle(table: str, bronze: Bronze) -> list[dict]:
             if bad.get(event):
                 issues.append({'column': 'source_competition_ids', 'raw': ','.join(sorted(bad[event]))})
             out.append(_row(table, {view: r}, {
+                'player_id': None if r['player_id'] == 0 else r['player_id'],
                 'transfer_at_utc': at_utc,
                 'from_team_id': None if r['from_club_id'] == FREE_AGENT_ID else r['from_club_id'],
                 'to_team_id': None if r['to_club_id'] == FREE_AGENT_ID else r['to_club_id'],

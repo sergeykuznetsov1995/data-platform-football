@@ -155,8 +155,8 @@ SELECT
     (CAST(fb.offsides         AS DOUBLE) - CAST(ss.offsides         AS DOUBLE)) AS offsides_diff_ss,
     (CAST(fb.tackles_won      AS DOUBLE) - CAST(ss.tackles_won      AS DOUBLE)) AS tackles_won_diff_ss,
     (CAST(fb.interceptions    AS DOUBLE) - CAST(ss.interceptions    AS DOUBLE)) AS interceptions_diff_ss,
-    (CAST(fb.penalty_goals    AS DOUBLE) - CAST(ss.penalties_won    AS DOUBLE)) AS penalty_goals_diff_ss,
-    (CAST(fb.penalty_attempts AS DOUBLE) - CAST(ss.penalties_missed AS DOUBLE)) AS penalty_attempts_diff_ss,
+    (CAST(fb.penalty_goals    AS DOUBLE) - CAST(ss.penalty_goals                                 AS DOUBLE)) AS penalty_goals_diff_ss,
+    (CAST(fb.penalty_attempts AS DOUBLE) - CAST(COALESCE(ss.penalties_missed, 0) + ss.penalty_goals AS DOUBLE)) AS penalty_attempts_diff_ss,
     (CAST(fb.penalties_won      AS DOUBLE) - CAST(ss.penalties_won      AS DOUBLE)) AS penalties_won_diff_ss,
     (CAST(fb.penalties_conceded AS DOUBLE) - CAST(ss.penalties_conceded AS DOUBLE)) AS penalties_conceded_diff_ss,
 

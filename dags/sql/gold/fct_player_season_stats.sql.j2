@@ -57,6 +57,8 @@ xref_fbref AS (
     FROM iceberg.silver.xref_player
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
 ),
 
 -- Team FK bridge (#428 §5.2): fb.squad (FBref squad NAME) → canonical team_id.

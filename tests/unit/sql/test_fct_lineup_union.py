@@ -677,6 +677,8 @@ _ICEBERG_TO_LOCAL = {
     "iceberg.silver.sofascore_player_match_aggregate":
         "silver_sofascore_player_match_aggregate",
     "iceberg.silver.whoscored_lineup":       "silver_whoscored_lineup",
+    "iceberg.gold.dim_competition":          "gold_dim_competition",
+    "iceberg.gold.dim_season":               "gold_dim_season",
 }
 
 
@@ -787,7 +789,16 @@ def bridge_conn(duck_conn):
     duck_conn.execute(
         "CREATE TABLE silver_xref_player (source VARCHAR, source_id VARCHAR, "
         "canonical_id VARCHAR, league VARCHAR, season VARCHAR, "
-        "display_name VARCHAR, raw_team_name VARCHAR)"
+        "display_name VARCHAR, raw_team_name VARCHAR, "
+        "confidence VARCHAR DEFAULT 'exact')"
+    )
+    duck_conn.execute("CREATE TABLE gold_dim_competition (league VARCHAR)")
+    duck_conn.execute(
+        "INSERT INTO gold_dim_competition VALUES ('ENG-Premier League')"
+    )
+    duck_conn.execute("CREATE TABLE gold_dim_season (season VARCHAR)")
+    duck_conn.execute(
+        "INSERT INTO gold_dim_season VALUES ('1617'), ('2425'), ('2526')"
     )
     yield duck_conn
 
@@ -1124,8 +1135,9 @@ class TestEspnPlayerResolution:
         # Column order: source, source_id, canonical_id, league, season,
         # display_name, raw_team_name.
         bridge_conn.execute(
-            "INSERT INTO silver_xref_player VALUES "
-            "('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, ?, "
+            "INSERT INTO silver_xref_player "
+            "(source, source_id, canonical_id, league, season, display_name, raw_team_name) "
+            "VALUES ('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, ?, "
             "'ESPN Player A', 'Liverpool')",
             [_LEAGUE, _SEASON],
         )
@@ -1156,8 +1168,9 @@ class TestEspnPlayerResolution:
         _seed_espn_corpus(bridge_conn)
         # xref_player row for a DIFFERENT season → must not join.
         bridge_conn.execute(
-            "INSERT INTO silver_xref_player VALUES "
-            "('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, '2425', "
+            "INSERT INTO silver_xref_player "
+            "(source, source_id, canonical_id, league, season, display_name, raw_team_name) "
+            "VALUES ('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, '2425', "
             "'ESPN Player A', 'Liverpool')",
             [_LEAGUE],
         )

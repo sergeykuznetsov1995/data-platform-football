@@ -79,28 +79,32 @@ xref_fbref AS (
     FROM iceberg.silver.xref_team
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
 ),
 
 xref_ws AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id,
-        source_id                                         AS ws_team_name,
+        MAX(source_id)                                    AS ws_team_name,
         league,
         season                                            AS season_slug
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_ss AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id,
-        source_id                                         AS ss_team_name,
+        MAX(source_id)                                    AS ss_team_name,
         league,
         season                                            AS season_slug
     FROM iceberg.silver.xref_team
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 

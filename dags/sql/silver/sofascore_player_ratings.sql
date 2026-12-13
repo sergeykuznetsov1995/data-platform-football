@@ -97,7 +97,7 @@ WITH ss AS (
         season,
         _ingested_at,
         ROW_NUMBER() OVER (
-            PARTITION BY match_id, player_id
+            PARTITION BY match_id, player_id, league, season
             ORDER BY _ingested_at DESC
         ) AS rn
     FROM iceberg.bronze.sofascore_player_ratings

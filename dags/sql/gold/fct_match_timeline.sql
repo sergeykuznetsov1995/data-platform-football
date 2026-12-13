@@ -193,6 +193,7 @@ fb_resolved AS (
        AND xt.source_id = fb.team_name_raw
        AND xt.league    = fb.league
        AND xt.season    = fb.season
+       AND xt.confidence <> 'orphan'
     LEFT JOIN iceberg.silver.xref_player xp_actor
         ON xp_actor.source    = 'fbref'
        AND xp_actor.source_id = fb.actor_raw
@@ -249,7 +250,7 @@ ws_schedule_dedup AS (
         league,
         season,
         ROW_NUMBER() OVER (
-            PARTITION BY game_id
+            PARTITION BY game_id, league, season
             ORDER BY _ingested_at DESC
         ) AS rn
     FROM iceberg.bronze.whoscored_schedule_current
@@ -272,6 +273,7 @@ xref_team_canonical AS (
     SELECT DISTINCT source, source_id, canonical_id, league, season
     FROM iceberg.silver.xref_team
     WHERE canonical_id IS NOT NULL
+      AND confidence <> 'orphan'
 ),
 
 -- WhoScored → FBref match bridge, extended vs the former fct_card.sql
@@ -448,6 +450,7 @@ ws_resolved AS (
        AND xt.source_id = wc.team_name_raw
        AND xt.league    = wc.league
        AND xt.season    = wc.season
+       AND xt.confidence <> 'orphan'
     LEFT JOIN iceberg.silver.xref_player xp_actor
         ON xp_actor.source    = 'whoscored'
        AND xp_actor.source_id = wc.actor_raw
@@ -506,6 +509,10 @@ fb_match_keys AS (
 ws_only AS (
     SELECT w.*
     FROM ws_resolved w
+    INNER JOIN iceberg.gold.dim_competition dc
+        ON dc.league = w.league
+    INNER JOIN iceberg.gold.dim_season ds
+        ON ds.season = w.season
     LEFT JOIN fb_match_ids f
         ON f.match_id = w.match_id
     LEFT JOIN fb_match_keys k

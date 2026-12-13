@@ -142,13 +142,39 @@ WITH
 -- (date, home_canonical, away_canonical) JOIN against fbref_match_enriched —
 -- and the #445/#461 xref_team fan-out guards it needed — are gone with it.
 --
--- Collapse silver.xref_player (PK source, source_id, season) to one row per
--- (source, source_id) so the FBref player JOIN below stays 1:1 — see the
--- rationale on that JOIN. Mirrors the fix pattern in fct_shot.sql (#204).
-xref_player_dedup AS (
-    SELECT source, source_id, ARBITRARY(canonical_id) AS canonical_id
+-- Seasonal player resolution: collapse silver.xref_player to one row per
+-- (source, source_id, league, season), preferring non-orphan canonicals over
+-- orphans so cross-season collisions/orphans cannot leak across seasons.
+xref_player_seasonal AS (
+    SELECT source, source_id, league, season, canonical_id
+    FROM (
+        SELECT
+            source,
+            source_id,
+            league,
+            season,
+            canonical_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY source, source_id, league, season
+                ORDER BY
+                    CASE WHEN COALESCE(confidence, 'exact') <> 'orphan' THEN 0 ELSE 1 END ASC,
+                    canonical_id ASC
+            ) AS rn
+        FROM iceberg.silver.xref_player
+    )
+    WHERE rn = 1
+),
+-- FBref-only cross-season fallback: FBref canonical_id ('fb_' || player_id) is
+-- season-independent, so an in-scope FBref lineup row whose player only
+-- resolved in another season still keeps its canonical assignment.
+xref_player_fbref_fallback AS (
+    SELECT
+        source_id,
+        MIN(canonical_id) AS canonical_id
     FROM iceberg.silver.xref_player
-    GROUP BY source, source_id
+    WHERE source = 'fbref'
+      AND COALESCE(confidence, 'exact') <> 'orphan'
+    GROUP BY source_id
 ),
 -- #729: Collapse silver.xref_team (PK source, source_id, league, season) to one
 -- row per (source, source_id, league) so the FBref team JOIN below stays
@@ -223,7 +249,7 @@ fbref_resolved AS (
         -- to the raw match_id so the row is preserved.
         COALESCE(xm.canonical_id, fl.match_id)         AS match_id_canonical,
         xt.canonical_id                                AS team_id_canonical,
-        xp.canonical_id                                AS player_id_canonical,
+        COALESCE(xp.canonical_id, xp_fb.canonical_id)  AS player_id_canonical,
         fl.player                                      AS player_name,
         fl.is_starter                                  AS is_starter,
         fl.position                                    AS position_canonical,
@@ -265,9 +291,13 @@ fbref_resolved AS (
     -- rows for seasons outside resolver scope. The dedup CTE collapses to one
     -- row per (source, source_id) via ARBITRARY (safe: 0 FBref source_id maps
     -- to >1 canonical_id), eliminating the fan-out while preserving coverage.
-    LEFT JOIN xref_player_dedup xp
+    LEFT JOIN xref_player_seasonal xp
         ON xp.source    = 'fbref'
        AND xp.source_id = fl.player_id
+       AND xp.league    = fl.league
+       AND xp.season    = fl.season
+    LEFT JOIN xref_player_fbref_fallback xp_fb
+        ON xp_fb.source_id = fl.player_id
 ),
 
 -- ============================================================================
@@ -329,6 +359,10 @@ espn_resolved AS (
        AND xp.raw_team_name = el.team
        AND xp.league        = el.league
        AND xp.season        = el.season
+    WHERE el.league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND lpad(CAST(el.season AS varchar), 4, '0') IN (
+          SELECT season FROM iceberg.gold.dim_season
+      )
 ),
 
 -- ============================================================================
@@ -377,9 +411,13 @@ sofascore_resolved AS (
        AND xt.league      = spa.league
        AND xt.season      = spa.season
        AND xt.confidence <> 'orphan'
-    LEFT JOIN xref_player_dedup xp
+    LEFT JOIN xref_player_seasonal xp
         ON  xp.source     = 'sofascore'
        AND xp.source_id   = spa.player_id
+       AND xp.league      = spa.league
+       AND xp.season      = spa.season
+    WHERE spa.league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND spa.season IN (SELECT season FROM iceberg.gold.dim_season)
 ),
 
 -- ============================================================================
@@ -422,9 +460,13 @@ whoscored_resolved AS (
        AND xt.league      = wl.league
        AND xt.season      = wl.season
        AND xt.confidence <> 'orphan'
-    LEFT JOIN xref_player_dedup xp
+    LEFT JOIN xref_player_seasonal xp
         ON  xp.source     = 'whoscored'
        AND xp.source_id   = wl.player_id
+       AND xp.league      = wl.league
+       AND xp.season      = wl.season
+    WHERE wl.league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND wl.season IN (SELECT season FROM iceberg.gold.dim_season)
 ),
 
 -- ============================================================================
@@ -503,7 +545,7 @@ sofascore_captain AS (
        AND xm.league     = spa.league
        AND xm.season     = spa.season
        AND xm.confidence <> 'orphan'
-    JOIN iceberg.silver.xref_player xp
+    JOIN xref_player_seasonal xp
         ON xp.source     = 'sofascore'
        AND xp.source_id  = spa.player_id
        AND xp.league     = spa.league

@@ -44,6 +44,8 @@ xref_fbref AS (
     FROM iceberg.silver.xref_player
     WHERE source = 'fbref'
       AND confidence <> 'orphan'
+      AND league IN (SELECT league FROM iceberg.gold.dim_competition)
+      AND season IN (SELECT season FROM iceberg.gold.dim_season)
 ),
 
 -- #463/#515: silver-профиль per-(player, squad) — счётчики СУММИРУЮТСЯ по клубам

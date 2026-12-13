@@ -83,7 +83,7 @@ shots_dedup AS (
         SELECT
             s.*,
             ROW_NUMBER() OVER (
-                PARTITION BY s.shot_id
+                PARTITION BY s.shot_id, s.league, CAST(s.season AS varchar)
                 ORDER BY _ingested_at DESC, _batch_id DESC
             ) AS rn
         FROM iceberg.bronze.understat_shots s
@@ -107,7 +107,9 @@ shot_penalty_aggr AS (
     SELECT
         game_id,
         player_id,
-        SUM(xg)        AS penalty_xg,
+        league,
+        CAST(season AS varchar) AS season,
+        SUM(xg)                 AS penalty_xg,
         COUNT(*) FILTER (WHERE result = 'Goal') AS penalty_goals
     FROM shots_dedup
     WHERE game_id   IS NOT NULL
@@ -116,7 +118,7 @@ shot_penalty_aggr AS (
           situation = 'Penalty'       -- native parser
           OR (situation IS NULL AND xg > 0.7) -- pre-native migration fallback
       )
-    GROUP BY 1, 2
+    GROUP BY 1, 2, 3, 4
 )
 
 SELECT
@@ -157,3 +159,5 @@ FROM bronze_dedup b
 LEFT JOIN shot_penalty_aggr spa
        ON spa.game_id   = b.game_id
       AND spa.player_id = b.player_id
+      AND spa.league    = b.league
+      AND spa.season    = CAST(b.season AS varchar)

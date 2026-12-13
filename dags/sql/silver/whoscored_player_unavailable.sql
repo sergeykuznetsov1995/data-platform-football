@@ -35,7 +35,7 @@ WITH mp_dedup AS (
         mp.status,
         mp._ingested_at,
         ROW_NUMBER() OVER (
-            PARTITION BY mp.game, mp.team, mp.player_id
+            PARTITION BY mp.league, mp.season, mp.game, mp.team, mp.player_id
             ORDER BY mp._ingested_at DESC
         ) AS rn
     FROM iceberg.bronze.whoscored_missing_players_current mp

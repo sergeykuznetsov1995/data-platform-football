@@ -108,7 +108,14 @@ WITH mh AS (
         -- ~400 lines of downstream UNION ALL stay untouched.
         -- match_date is raw football-data 'DD/MM/YYYY' varchar in results
         -- (legacy games stored it pre-parsed as timestamp) → parse explicitly.
-        CAST(date_parse(match_date, '%d/%m/%Y') AS DATE) AS match_date,
+        CASE
+            WHEN LENGTH(SPLIT_PART(TRIM(match_date), '/', 3)) = 2
+                THEN TRY(CAST(date_parse(TRIM(match_date), '%d/%m/%y') AS DATE))
+            ELSE COALESCE(
+                TRY(CAST(date_parse(TRIM(match_date), '%d/%m/%Y') AS DATE)),
+                TRY(CAST(date_parse(TRIM(match_date), '%d/%m/%y') AS DATE))
+            )
+        END                            AS match_date,
         home_team                      AS hometeam,
         away_team                      AS awayteam,
         league,
@@ -119,8 +126,13 @@ WITH mh AS (
         -- season → slug ('2425'); matchhistory bronze stores year-start bigint.
         -- Converted here so the xref_match bridge JOIN (slug after #404) and
         -- the final projection are both slug.
-        -- #913 Phase 2
-        CASE WHEN league = 'INT-World Cup'
+        -- #913 Phase 2: all single_year international tournaments keep 4-digit year.
+        CASE WHEN league IN (
+                 'INT-World Cup',
+                 'INT-European Championship',
+                 'INT-Africa Cup of Nations',
+                 'INT-Copa America'
+             )
              THEN LPAD(CAST(season AS varchar), 4, '0')
              ELSE LPAD(CAST(MOD(season, 100) AS varchar), 2, '0')
                   || LPAD(CAST(MOD(season + 1, 100) AS varchar), 2, '0')
@@ -212,6 +224,7 @@ mh_keyed AS (
             || '|' || CAST(mh.season_year AS varchar)
         )))) AS mh_source_id
     FROM mh
+    WHERE mh.match_date IS NOT NULL
 ),
 
 -- =============================================================================
@@ -406,29 +419,48 @@ mh_unfolded AS (
     SELECT match_id_canonical, 'MAX', 'ou_2_5',
            maxc_o25, NULL, maxc_u25, NULL, 2.5, TRUE,
            league, season, _ingested_at FROM mh_bridged
-)
+),
 
 -- =============================================================================
 -- typed: cast DOUBLE→DECIMAL + drop empty bookmaker rows + final projection.
 -- A row is dropped iff ALL three odds are NULL (= bookmaker not present this
 -- season). Partial NULLs (e.g. odds_d NULL in market='ah') are preserved.
 -- =============================================================================
+typed AS (
+    SELECT
+        match_id_canonical,
+        bookmaker_code,
+        market,
+        TRY_CAST(odds_h      AS decimal(10,3)) AS odds_h,
+        TRY_CAST(odds_d      AS decimal(10,3)) AS odds_d,
+        TRY_CAST(odds_a      AS decimal(10,3)) AS odds_a,
+        TRY_CAST(ah_handicap AS decimal(4,2))  AS ah_handicap,
+        TRY_CAST(ou_line     AS decimal(4,2))  AS ou_line,
+        closing_flag,
+        CAST('matchhistory' AS varchar)        AS source,
+        CAST('v1'           AS varchar)        AS source_version,
+        league,
+        season,
+        _ingested_at
+    FROM mh_unfolded
+)
+
 SELECT
     match_id_canonical,
     bookmaker_code,
     market,
-    CAST(odds_h      AS decimal(6,3))     AS odds_h,
-    CAST(odds_d      AS decimal(6,3))     AS odds_d,
-    CAST(odds_a      AS decimal(6,3))     AS odds_a,
-    CAST(ah_handicap AS decimal(4,2))     AS ah_handicap,
-    CAST(ou_line     AS decimal(4,2))     AS ou_line,
+    odds_h,
+    odds_d,
+    odds_a,
+    ah_handicap,
+    ou_line,
     closing_flag,
-    CAST('matchhistory' AS varchar)       AS source,
-    CAST('v1'           AS varchar)       AS source_version,
+    source,
+    source_version,
     league,
     season,
     _ingested_at
-FROM mh_unfolded
+FROM typed
 WHERE NOT (odds_h IS NULL AND odds_d IS NULL AND odds_a IS NULL)
   -- Source-data sanitisation: drop rows where any present odd is non-positive
   -- (e.g. CSV holds 0.000 for missing/voided OU markets). Decimal odds must

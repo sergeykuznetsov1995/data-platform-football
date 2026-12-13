@@ -53,6 +53,8 @@ _ICEBERG_TO_LOCAL = {
     "iceberg.silver.whoscored_player_season_aggregate": "silver_whoscored_player_season_aggregate",
     "iceberg.silver.understat_player_season_aggregate": "silver_understat_player_season_aggregate",
     "iceberg.silver.sofascore_player_season_aggregate": "silver_sofascore_player_season_aggregate",
+    "iceberg.gold.dim_competition":                     "gold_dim_competition",
+    "iceberg.gold.dim_season":                          "gold_dim_season",
 }
 
 
@@ -132,6 +134,8 @@ _TABLES = {
     "silver_whoscored_player_season_aggregate": _WS_COLS,
     "silver_understat_player_season_aggregate": _US_COLS,
     "silver_sofascore_player_season_aggregate": _SS_COLS,
+    "gold_dim_competition":                     ["league"],
+    "gold_dim_season":                          ["season"],
 }
 
 LEAGUE = "ENG-Premier League"
@@ -144,6 +148,8 @@ def duck_conn():
     con = duckdb.connect()
     for table, cols in _TABLES.items():
         con.execute(_ddl(table, cols))
+    con.execute("INSERT INTO gold_dim_competition VALUES (?)", [LEAGUE])
+    con.execute("INSERT INTO gold_dim_season VALUES (?)", [SEASON])
     # xref spine: Danny Ings, FBref id 07802f7f → canonical fb_07802f7f
     con.execute(
         "INSERT INTO silver_xref_player VALUES "

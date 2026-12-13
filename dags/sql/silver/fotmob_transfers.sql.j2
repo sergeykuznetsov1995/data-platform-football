@@ -80,7 +80,7 @@ conv AS (
 )
 SELECT
     c.transfer_event_id,
-    c.player_id,
+    NULLIF(c.player_id, 0) AS player_id,
     c.player_name,
     c.position_label,
     c.position_key,
@@ -95,8 +95,8 @@ SELECT
     c.to_club_full_name AS to_team_full_name,
     c.fee_text,
     c.localized_fee_text,
-    CAST(c.fee_value AS DECIMAL(38,8)) AS fee_value,
-    CAST(c.market_value AS DECIMAL(38,8)) AS market_value,
+    TRY_CAST(c.fee_value AS DECIMAL(38,8)) AS fee_value,
+    TRY_CAST(c.market_value AS DECIMAL(38,8)) AS market_value,
     CAST(NULL AS VARCHAR) AS money_currency,
     c.on_loan AS is_on_loan,
     c.transfer_type_key,

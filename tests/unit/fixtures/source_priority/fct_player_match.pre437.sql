@@ -205,7 +205,7 @@ SELECT
     CAST(COALESCE(fb.tackles_won, ss.tackles_won, ws.tackles_won) AS BIGINT) AS tackles_won,
     CAST(COALESCE(fb.own_goals, ss.own_goals, us.own_goals) AS BIGINT) AS own_goals,
     CAST(COALESCE(fb.penalty_goals, ss.penalty_goals) AS BIGINT) AS penalty_goals,
-    CAST(COALESCE(fb.penalty_attempts, ss.penalties_missed + ss.penalty_goals) AS BIGINT) AS penalty_attempts,
+    CAST(COALESCE(fb.penalty_attempts, COALESCE(ss.penalties_missed, 0) + ss.penalty_goals) AS BIGINT) AS penalty_attempts,
     CAST(COALESCE(fb.penalties_won, ss.penalties_won) AS BIGINT) AS penalties_won,
     CAST(COALESCE(fb.penalties_conceded, ss.penalties_conceded) AS BIGINT) AS penalties_conceded,
     -- Additive goalkeeper-only block.  Outfield rows remain NULL; using the

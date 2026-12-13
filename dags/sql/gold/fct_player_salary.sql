@@ -43,3 +43,5 @@ SELECT
     s.league,
     s.season
 FROM iceberg.silver.capology_player_salaries s
+WHERE s.league IN (SELECT league FROM iceberg.gold.dim_competition)
+  AND s.season IN (SELECT season FROM iceberg.gold.dim_season)

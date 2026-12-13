@@ -85,7 +85,7 @@ stats_dedup AS (
         SELECT
             b.*,
             ROW_NUMBER() OVER (
-                PARTITION BY match_id, period, stat_key
+                PARTITION BY match_id, period, stat_key, league, season
                 ORDER BY _ingested_at DESC
             ) AS rn
         FROM src b
@@ -193,7 +193,7 @@ schedule_dim AS (
     FROM (
         SELECT *,
                ROW_NUMBER() OVER (
-                   PARTITION BY game_id
+                   PARTITION BY game_id, league, season
                    ORDER BY _ingested_at DESC, _batch_id DESC
                ) AS rn
         FROM iceberg.bronze.sofascore_schedule

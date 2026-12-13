@@ -79,3 +79,5 @@ SELECT
     s.season,
     s._ingested_at
 FROM iceberg.silver.matchhistory_match_odds s
+WHERE s.league IN (SELECT league FROM iceberg.gold.dim_competition)
+  AND s.season IN (SELECT season FROM iceberg.gold.dim_season)

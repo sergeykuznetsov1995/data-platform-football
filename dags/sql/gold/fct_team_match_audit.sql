@@ -106,14 +106,15 @@ xref_team_fbref AS (
 ),
 
 xref_team_us AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id,
-        source_id                                            AS us_team_name,
+        MAX(source_id)                                       AS us_team_name,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_team
     WHERE source = 'understat'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_match_us AS (
@@ -128,14 +129,15 @@ xref_match_us AS (
 ),
 
 xref_team_ws AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id,
-        source_id                                            AS ws_team_name,
+        MAX(source_id)                                       AS ws_team_name,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_team
     WHERE source = 'whoscored'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_match_ws AS (
@@ -150,14 +152,15 @@ xref_match_ws AS (
 ),
 
 xref_team_ss AS (
-    SELECT DISTINCT
+    SELECT
         canonical_id,
-        source_id                                            AS ss_team_name,
+        MAX(source_id)                                       AS ss_team_name,
         league,
         season                                               AS season_slug
     FROM iceberg.silver.xref_team
     WHERE source = 'sofascore'
       AND confidence <> 'orphan'
+    GROUP BY canonical_id, league, season
 ),
 
 xref_match_ss AS (

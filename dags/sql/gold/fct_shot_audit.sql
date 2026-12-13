@@ -51,6 +51,7 @@ us_agg AS (
         CAST(SUM(CASE WHEN result IN ('goal', 'saved') THEN 1 ELSE 0 END) AS bigint) AS us_sot
     FROM iceberg.gold.fct_shot
     WHERE team_id IS NOT NULL
+      AND shot_source = 'understat_v1'
     GROUP BY match_id, team_id, league, season
 ),
 

@@ -36,12 +36,40 @@ SELECT
     COALESCE(t.canonical_id, 'tm_' || t.player_id)        AS player_id,
     t.transfer_date,
     COALESCE(
-        t.from_club_id_canonical,
-        'tm_' || LOWER(REGEXP_REPLACE(t.from_club_name, '[^a-zA-Z0-9]+', '_'))
+        NULLIF(t.from_club_id_canonical, ''),
+        'tm_' || COALESCE(
+            NULLIF(
+                TRIM(BOTH '_' FROM REGEXP_REPLACE(
+                    translate(
+                        replace(replace(LOWER(TRIM(t.from_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+                        'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+                        'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                    ),
+                    '[^a-z0-9]+',
+                    '_'
+                )),
+                ''
+            ),
+            'unknown'
+        )
     )                                                     AS from_team_id,
     COALESCE(
-        t.to_club_id_canonical,
-        'tm_' || LOWER(REGEXP_REPLACE(t.to_club_name, '[^a-zA-Z0-9]+', '_'))
+        NULLIF(t.to_club_id_canonical, ''),
+        'tm_' || COALESCE(
+            NULLIF(
+                TRIM(BOTH '_' FROM REGEXP_REPLACE(
+                    translate(
+                        replace(replace(LOWER(TRIM(t.to_club_name)), 'æ', 'ae'), 'œ', 'oe'),
+                        'àáâãäåāăąçćčďđèéêëēĕėęěğǵḧîïíīįìłḿñńňôöòóøōŏőŕřśšşťțûüùúūŭůűųẃẍÿýžźż',
+                        'aaaaaaaaacccddeeeeeeeeegghiiiiilmnnnooooooooorrsssttuuuuuuuuuwxyyzzz'
+                    ),
+                    '[^a-z0-9]+',
+                    '_'
+                )),
+                ''
+            ),
+            'unknown'
+        )
     )                                                     AS to_team_id,
     t.from_club_name,
     t.to_club_name,

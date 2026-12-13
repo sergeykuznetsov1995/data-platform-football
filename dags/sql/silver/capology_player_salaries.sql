@@ -66,18 +66,6 @@ WITH bronze_dedup AS (
         WHERE player_slug IS NOT NULL
           AND currency = 'GBP'
           AND (active = true OR loan = true)
-          -- issue #632: scope to current season only. Bronze копит исторические
-          -- партиции (backfill); без этого фильтра CTAS промоутил все ~13 APL
-          -- сезонов (7121 строк) → coverage 67%, 600 undisclosed-NULL.
-          -- MAX(season) считается PER LEAGUE (GROUP BY): глобальный MAX молча
-          -- выкидывал бы лигу, у которой ещё нет строк текущего сезона
-          -- (разная глубина бэкфилла при мультилиговом ingest).
-          AND (b.league, b.season) IN (
-              SELECT league, MAX(season)
-              FROM iceberg.bronze.capology_player_salaries
-              WHERE currency = 'GBP'
-              GROUP BY league
-          )
     )
     WHERE rn = 1
 ),

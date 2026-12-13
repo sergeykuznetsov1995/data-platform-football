@@ -60,6 +60,8 @@ _ICEBERG_TO_LOCAL = {
     "iceberg.silver.xref_match":             "silver_xref_match",
     "iceberg.silver.xref_team":              "silver_xref_team",
     "iceberg.silver.xref_player":            "silver_xref_player",
+    "iceberg.gold.dim_competition":          "gold_dim_competition",
+    "iceberg.gold.dim_season":               "gold_dim_season",
 }
 
 
@@ -94,6 +96,7 @@ def _reset_schemas(duck_conn):
         "silver_fbref_match_events", "silver_whoscored_events_spadl",
         "bronze_whoscored_schedule", "silver_fbref_match_enriched",
         "silver_xref_match", "silver_xref_team", "silver_xref_player",
+        "gold_dim_competition", "gold_dim_season",
     ):
         duck_conn.execute(f"DROP TABLE IF EXISTS {tbl}")
 
@@ -188,10 +191,15 @@ def _reset_schemas(duck_conn):
             source_id     VARCHAR,
             canonical_id  VARCHAR,
             league        VARCHAR,
-            season        VARCHAR
+            season        VARCHAR,
+            confidence    VARCHAR DEFAULT 'name_alias'
         )
         """
     )
+    duck_conn.execute("CREATE TABLE gold_dim_competition (league VARCHAR)")
+    duck_conn.execute("INSERT INTO gold_dim_competition VALUES ('ENG-Premier League')")
+    duck_conn.execute("CREATE TABLE gold_dim_season (season VARCHAR)")
+    duck_conn.execute("INSERT INTO gold_dim_season VALUES ('2324'), ('2425'), ('2526')")
     duck_conn.execute(
         """
         CREATE TABLE silver_xref_player (
@@ -309,7 +317,7 @@ def _seed_corpus(duck_conn) -> None:
     # xref_team — both sources resolve to the same canonical slug.
     duck_conn.execute(
         f"""
-        INSERT INTO silver_xref_team VALUES
+        INSERT INTO silver_xref_team (source, source_id, canonical_id, league, season) VALUES
           ('fbref',     'Liverpool', 'liverpool', '{_LG}', '2425'),
           ('fbref',     'Arsenal',   'arsenal',   '{_LG}', '2425'),
           ('fbref',     'Chelsea',   'chelsea',   '{_LG}', '2425'),
@@ -598,7 +606,7 @@ class TestSeasonScopedBridgeAndIdentityGate:
         every event must come out ONCE under the FBref hex id."""
         duck_conn.execute(
             f"""
-            INSERT INTO silver_xref_team VALUES
+            INSERT INTO silver_xref_team (source, source_id, canonical_id, league, season) VALUES
               ('fbref',     'Newcastle Utd',    'newcastle', '{_LG}', '2324'),
               ('fbref',     'Newcastle United', 'newcastle', '{_LG}', '2425'),
               ('fbref',     'Liverpool',        'liverpool', '{_LG}', '2425'),
@@ -650,7 +658,7 @@ class TestSeasonScopedBridgeAndIdentityGate:
         bridge itself must collapse the variant fan-out to one row per game."""
         duck_conn.execute(
             f"""
-            INSERT INTO silver_xref_team VALUES
+            INSERT INTO silver_xref_team (source, source_id, canonical_id, league, season) VALUES
               ('fbref',     'Wolves',                  'wolves',    '{_LG}', '2425'),
               ('fbref',     'Wolverhampton Wanderers', 'wolves',    '{_LG}', '2425'),
               ('fbref',     'Liverpool',               'liverpool', '{_LG}', '2425'),
@@ -703,7 +711,7 @@ class TestSeasonScopedBridgeAndIdentityGate:
         events."""
         duck_conn.execute(
             f"""
-            INSERT INTO silver_xref_team VALUES
+            INSERT INTO silver_xref_team (source, source_id, canonical_id, league, season) VALUES
               ('fbref',     'Newcastle Utd',    'newcastle', '{_LG}', '2425'),
               ('fbref',     'Newcastle United', 'newcastle', '{_LG}', '2425'),
               ('fbref',     'Liverpool',        'liverpool', '{_LG}', '2425'),

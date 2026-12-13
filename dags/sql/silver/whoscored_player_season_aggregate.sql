@@ -76,17 +76,17 @@ joined AS (
 
 SELECT
     canonical_id,
-    player_id_raw,
+    MIN(player_id_raw)                                                      AS player_id_raw,
 
     -- ========= Volume =========
     COUNT(DISTINCT match_id)                                                AS matches_seen,
     COUNT(*)                                                                 AS total_events,
 
     -- ========= Possession / on-ball =========
-    COUNT_IF(action_canonical = 'pass')                                      AS pass_total,
-    COUNT_IF(action_canonical = 'pass' AND outcome_success)                  AS pass_ok,
-    ROUND(100.0 * COUNT_IF(action_canonical = 'pass' AND outcome_success)
-          / NULLIF(COUNT_IF(action_canonical = 'pass'), 0), 2)               AS pass_pct,
+    COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short')) AS pass_total,
+    COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short') AND outcome_success) AS pass_ok,
+    ROUND(100.0 * COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short') AND outcome_success)
+          / NULLIF(COUNT_IF(action_canonical IN ('pass', 'cross', 'corner_crossed', 'corner_short', 'freekick_crossed', 'freekick_short')), 0), 2) AS pass_pct,
     COUNT_IF(action_canonical = 'take_on')                                   AS takeon_att,
     COUNT_IF(action_canonical = 'take_on' AND outcome_success)               AS takeon_won,
     ROUND(100.0 * COUNT_IF(action_canonical = 'take_on' AND outcome_success)
@@ -115,7 +115,7 @@ SELECT
     COUNT_IF(action_canonical = 'clearance')                                 AS clearances,
 
     -- ========= Discipline =========
-    COUNT_IF(action_canonical = 'foul')                                      AS fouls_committed,
+    COUNT_IF(action_canonical = 'foul' AND NOT COALESCE(outcome_success, FALSE)) AS fouls_committed,
 
     -- ========= Goalkeeper (mostly NULL for outfield players) =========
     COUNT_IF(action_canonical = 'keeper_save')                               AS keeper_saves,
@@ -128,11 +128,11 @@ SELECT
     ROUND(AVG(CASE WHEN action_canonical IN ('pass','take_on','shot','dribble')
                    THEN y END), 2)                                           AS avg_y,
     COUNT_IF(x >= 83 AND y BETWEEN 21 AND 79
-             AND action_canonical IN ('pass','take_on','shot','dribble','bad_touch')) AS touches_in_box,
+             AND action_canonical IN ('pass', 'cross', 'freekick_short', 'take_on', 'shot', 'shot_penalty', 'shot_freekick', 'dribble', 'bad_touch')) AS touches_in_box,
 
     -- ========= Partition keys =========
     league,
     season
 
 FROM joined
-GROUP BY canonical_id, player_id_raw, league, season
+GROUP BY canonical_id, league, season

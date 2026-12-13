@@ -100,7 +100,8 @@ _TABLES: Dict[str, str] = {
         match_id VARCHAR,
         date     DATE,
         home     VARCHAR,
-        away     VARCHAR
+        away     VARCHAR,
+        league   VARCHAR
     """,
     "silver_xref_team": """
         source       VARCHAR,
@@ -179,7 +180,7 @@ def _base_fixtures() -> Dict[str, List[Dict[str, Any]]]:
         ],
         "silver_fbref_match_enriched": [
             {"match_id": "m_livbou", "date": "2025-08-15", "home": "Liverpool",
-             "away": "Bournemouth"},
+             "away": "Bournemouth", "league": _LEAGUE},
         ],
         "silver_xref_team": [
             {"source": "understat", "source_id": "Liverpool", "league": _LEAGUE,
