@@ -651,9 +651,9 @@ class FlareSolverrSoFIFAReader(sd.SoFIFA):
             body = html.encode("utf-8")
 
         if not self.no_store and filepath is not None:
-            filepath.parent.mkdir(parents=True, exist_ok=True)
-            with filepath.open(mode="wb") as fh:
-                fh.write(body)
+            from scrapers.base.atomic_state import atomic_write_bytes
+
+            atomic_write_bytes(filepath, body)
 
         self._request_count += 1
         return io.BytesIO(body)

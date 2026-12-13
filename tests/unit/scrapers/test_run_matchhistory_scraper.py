@@ -216,3 +216,21 @@ class TestMatchHistoryNotModifiedSkip:
         assert payload["skipped_not_modified"] == ["ENG-Premier League"]
         assert payload["league_details"] == {"ESP-La Liga": 10}
         assert payload.get("status") != "no_op"
+
+    @pytest.mark.unit
+    def test_partial_league_error_exits_1(self, temp_output):
+        """One league succeeds, one fails -> non-empty errors MUST exit 1."""
+        scraper = _build_guard_scraper()
+        fetched_df = scraper.calculate_odds_stats.return_value
+        scraper.read_games.side_effect = [fetched_df, None]
+
+        rc = _run_main(
+            ["--leagues", "ENG-Premier League,ESP-La Liga", "--season", "2024",
+             "--output", temp_output],
+            MagicMock(return_value=scraper),
+        )
+
+        assert rc == 1
+        with open(temp_output) as f:
+            payload = json.load(f)
+        assert len(payload["errors"]) == 1

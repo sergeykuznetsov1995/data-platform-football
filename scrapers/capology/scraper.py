@@ -32,7 +32,7 @@ import html
 import logging
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -763,7 +763,7 @@ class CapologyScraper(BaseScraper):
         df['season'] = season_short
         df['_source'] = self.SOURCE_NAME
         df['_entity_type'] = 'player_salaries'
-        df['_ingested_at'] = datetime.utcnow()
+        df['_ingested_at'] = datetime.now(timezone.utc).replace(tzinfo=None)
         df['_batch_id'] = self._batch_id
 
         logger.info(
@@ -831,7 +831,7 @@ class CapologyScraper(BaseScraper):
         df['season'] = season_short
         df['_source'] = self.SOURCE_NAME
         df['_entity_type'] = entity_type
-        df['_ingested_at'] = datetime.utcnow()
+        df['_ingested_at'] = datetime.now(timezone.utc).replace(tzinfo=None)
         df['_batch_id'] = self._batch_id
 
         logger.info(

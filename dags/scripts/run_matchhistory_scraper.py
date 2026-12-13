@@ -14,6 +14,8 @@ import json
 import logging
 import sys
 
+from scrapers.base.atomic_state import atomic_write_json
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(name)s: %(message)s',
@@ -151,8 +153,7 @@ def main():
                     msg = f"{REPLACE_GUARD_MARKER}: {e}"
                     logger.error(msg)
                     results['errors'].append(msg)
-                    with open(args.output, 'w') as f:
-                        json.dump(results, f)
+                    atomic_write_json(args.output, results)
                     return 3
             elif results['skipped_not_modified'] and not results['errors']:
                 # Every league answered 304 — clean no-op, nothing to write.
@@ -165,17 +166,15 @@ def main():
     except Exception as e:
         logger.error(f"Scraper failed: {e}", exc_info=True)
         results['errors'].append(str(e))
-        with open(args.output, 'w') as f:
-            json.dump(results, f)
+        atomic_write_json(args.output, results)
         sys.exit(1)
 
-    # Write results
-    with open(args.output, 'w') as f:
-        json.dump(results, f)
+    # Write results atomically
+    atomic_write_json(args.output, results)
 
     logger.info(f"Scraper complete: {results['rows']} total rows")
     print(json.dumps(results))
-    return 0
+    return 1 if results.get('errors') else 0
 
 
 if __name__ == '__main__':

@@ -82,7 +82,13 @@ class TestMultiLeagueScope:
         assert "\npython dags/scripts/run_matchhistory_scraper.py" not in task.bash_command
         assert "{{" not in task.bash_command
         assert '--season "$MATCHHISTORY_SEASON"' in task.bash_command
+        assert 'rm -f /tmp/matchhistory_result.json' in task.bash_command
+        assert '--use-xvfb' not in task.bash_command
         assert task._init_kwargs["env"]["MATCHHISTORY_SEASON"] == "{{ params.season }}"
+        assert dag_module.dag._dag_kwargs["is_paused_upon_creation"] is True
+        assert dag_module.dag._dag_kwargs["schedule"] == "45 11 * * *"
+        assert dag_module.validate_data_task._init_kwargs["trigger_rule"] == "all_success"
+        assert dag_module.generate_report_task._init_kwargs["trigger_rule"] == "all_success"
 
     @pytest.mark.unit
     def test_scope_covers_top5(self):
@@ -149,3 +155,18 @@ class TestValidateDataSkipAware:
 
         assert validation['status'] == 'success'
         assert any('Low total row count' in w for w in validation['warnings'])
+
+    @pytest.mark.unit
+    def test_partial_errors_raise_airflow_exception(self, dag_module, result_file):
+        from airflow.exceptions import AirflowException
+
+        result_file({
+            'rows': 380,
+            'errors': ['No data for ESP-La Liga'],
+            'league_details': {'ENG-Premier League': 380},
+            'tables': ['t'],
+            'skipped_not_modified': [],
+        })
+
+        with pytest.raises(AirflowException, match="Validation failed"):
+            dag_module.validate_data()

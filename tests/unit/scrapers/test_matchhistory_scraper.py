@@ -520,3 +520,26 @@ def test_matchhistory_session_disables_ambient_env_proxy():
             assert scraper._get_session().trust_env is False
         finally:
             scraper.close()
+
+
+def test_matchhistory_rejects_html_body_and_skips_unpooled_selenium(monkeypatch):
+    from scrapers.matchhistory import MatchHistoryScraper
+
+    monkeypatch.delenv("MATCHHISTORY_ALLOW_SELENIUM", raising=False)
+    with patch.object(MatchHistoryScraper, "_get_browser"):
+        scraper = MatchHistoryScraper(leagues=["ENG-Premier League"], seasons=[2024])
+        try:
+            scraper._session = MagicMock()
+            html_resp = MagicMock()
+            html_resp.status_code = 200
+            html_resp.content = b"<html><head><title>Just a moment...</title></head><body>challenge</body></html>"
+            html_resp.headers = {}
+            scraper._session.get.return_value = html_resp
+
+            with patch.object(scraper, "_fetch_csv_with_selenium") as mock_sel:
+                result = scraper.read_games("ENG-Premier League", 2024)
+
+            assert result is None
+            mock_sel.assert_not_called()
+        finally:
+            scraper.close()
