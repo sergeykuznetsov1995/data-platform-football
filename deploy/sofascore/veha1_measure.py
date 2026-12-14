@@ -59,6 +59,7 @@ except ImportError:  # прямой запуск скриптом: deploy/sofasc
     )
 
 TRINO = "/root/.claude/bin/trino-ro.sh"
+TRINO_IDENTITY = "src_sofascore"
 SS_ENV = "/etc/data-platform/sofascore.env"
 TOOLS = Path(__file__).resolve().parent
 STATE = Path("/root/watchdog/state/sofascore_veha1")
@@ -97,8 +98,9 @@ def trino_rows(sql: str, ncols: int) -> list[list[str | None]]:
     """Строки ответа без сентинела; "" → None. Любое отклонение формата — MeasureError."""
     if len(sql.encode()) > 120_000:
         raise MeasureError("SQL длиннее 120 КБ (MAX_ARG_STRLEN)")
+    cmd = [TRINO, "--identity", TRINO_IDENTITY, sql.lstrip()] if TRINO_IDENTITY else [TRINO, sql.lstrip()]
     try:
-        r = subprocess.run([TRINO, sql.lstrip()], capture_output=True, text=True, timeout=600)  # 30.10: trino-ro.sh смотрит первую строку — ведущий перевод строки ронял запрос
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)  # 30.10: trino-ro.sh смотрит первую строку — ведущий перевод строки ронял запрос
     except subprocess.TimeoutExpired:
         raise MeasureError("trino: таймаут 600 с") from None
     if r.returncode != 0:

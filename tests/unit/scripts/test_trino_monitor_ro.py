@@ -453,3 +453,78 @@ def test_extract_fotmob_read_operations_matches_load_meter_edge_cases():
         parsed = meter.parse_sql(query, ())
         assert parsed.unparsed is True, query
         assert client._extract_fotmob_read_operations(query) == (), query
+
+
+def test_sofascore_identity_routes_to_sofascore_scheduler_and_keeps_gate(monkeypatch, capsys, tmp_path):
+    def run(command, **kwargs):
+        assert command[:4] == ["docker", "exec", "--workdir", "/tmp"]
+        assert command[4:8] == [
+            "--env", "TRINO_MONITOR_IDENTITY=src_sofascore",
+            "--env", "TRINO_MONITOR_PASSWORD_ENV=TRINO_PASSWORD",
+        ]
+        assert command[8:] == [
+            "sofascore-airflow-scheduler", "python", "-B", "-W", "ignore", "-c",
+            client.REMOTE_SCRIPT, "SELECT 1",
+        ]
+        return SimpleNamespace(returncode=0, stdout='"1"\n', stderr="")
+
+    monkeypatch.setenv("TRINO_MONITOR_RECEIPT_ROOTS", str(tmp_path))
+    monkeypatch.setenv("TRINO_MONITOR_RECEIPT_JOB", "morning_report")
+    monkeypatch.setattr(client.subprocess, "run", run)
+    assert client.main(["--identity", "src_sofascore", "SELECT 1"]) == 0
+    assert capsys.readouterr().out == '"1"\n'
+    assert not (tmp_path / "maintenance-receipts").exists()
+
+    monkeypatch.setattr(client.subprocess, "run", lambda *a, **k: pytest.fail("transport invoked"))
+    assert client.main(["--identity", "src_sofascore", "DELETE FROM iceberg.bronze.sofascore_schedule"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("variables, fails", [
+    ({"TRINO_MONITOR_IDENTITY": "src_sofascore",
+      "TRINO_MONITOR_PASSWORD_ENV": "TRINO_PASSWORD",
+      "TRINO_USER": "src_sofascore",
+      "TRINO_PASSWORD": "SS_SECRET"}, False),
+    ({"TRINO_MONITOR_IDENTITY": "src_sofascore",
+      "TRINO_MONITOR_PASSWORD_ENV": "TRINO_PASSWORD",
+      "TRINO_USER": "airflow",
+      "TRINO_PASSWORD": "SHARED_SECRET"}, True),
+    ({"TRINO_MONITOR_IDENTITY": "src_sofascore",
+      "TRINO_MONITOR_PASSWORD_ENV": "TRINO_PASSWORD",
+      "TRINO_PASSWORD": "SHARED_SECRET"}, True),
+    ({"TRINO_MONITOR_IDENTITY": "src_sofascore",
+      "TRINO_MONITOR_PASSWORD_ENV": "TRINO_PASSWORD",
+      "TRINO_USER": "src_sofascore",
+      "TRINO_PASSWORD": ""}, True),
+])
+def test_remote_sofascore_identity_requires_matching_trino_user(monkeypatch, capsys, variables, fails):
+    seen = {}
+
+    def connect(**kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(
+            cursor=lambda: SimpleNamespace(
+                execute=lambda sql: None, fetchall=lambda: [("ok",)], close=lambda: None
+            ),
+            close=lambda: None,
+        )
+
+    monkeypatch.setitem(sys.modules, "trino", SimpleNamespace(
+        dbapi=SimpleNamespace(connect=connect),
+        auth=SimpleNamespace(BasicAuthentication=lambda user, password: (user, password)),
+    ))
+    for key in ("TRINO_USER", "TRINO_PASSWORD", "TRINO_MONITOR_IDENTITY", "TRINO_MONITOR_PASSWORD_ENV"):
+        monkeypatch.delenv(key, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sys, "argv", ["-c", "SELECT 1"])
+    if fails:
+        with pytest.raises(SystemExit) as error:
+            exec(client.REMOTE_SCRIPT, {})
+        assert error.value.code == 1
+        err = capsys.readouterr().err
+        assert seen == {} and "SHARED_SECRET" not in err and "SS_SECRET" not in err
+        return
+    exec(client.REMOTE_SCRIPT, {})
+    assert seen["user"] == "src_sofascore" and seen["auth"] == ("src_sofascore", "SS_SECRET")
+    assert seen["http_scheme"] == "https" and capsys.readouterr().out == '"ok"\n'
