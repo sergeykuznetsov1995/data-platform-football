@@ -14,10 +14,17 @@ import tempfile
 
 TIMEOUT_SECONDS = 870
 # A source watchdog reads with its own account instead of the shared airflow
-# principal, so the source's Trino meter can attribute that traffic (#2132).
+# principal, so the source's Trino meter can attribute that traffic (#2132, #2127).
 # Only the name of the password variable crosses the host boundary; the value
-# is read inside the scheduler container, exactly like TRINO_PASSWORD.
-IDENTITIES = {"src_clubelo": "TRINO_SRC_CLUBELO_PASSWORD"}
+# is read inside the target scheduler container, exactly like TRINO_PASSWORD.
+IDENTITIES = {
+    "src_clubelo": "TRINO_SRC_CLUBELO_PASSWORD",
+    "src_sofascore": "TRINO_PASSWORD",
+}
+IDENTITY_CONTAINERS = {
+    "src_sofascore": "sofascore-airflow-scheduler",
+}
+DEFAULT_CONTAINER = "airflow-scheduler"
 RECEIPT_JOBS = frozenset({"compaction", "janitor", "morning_report"})
 RECEIPT_ROOTS_ENV = "TRINO_MONITOR_RECEIPT_ROOTS"
 RECEIPT_JOB_ENV = "TRINO_MONITOR_RECEIPT_JOB"
@@ -37,7 +44,10 @@ import trino
 try:
     user = os.environ.get("TRINO_MONITOR_IDENTITY")
     if user:
-        password = os.environ.get(os.environ["TRINO_MONITOR_PASSWORD_ENV"])
+        password_env = os.environ["TRINO_MONITOR_PASSWORD_ENV"]
+        if password_env == "TRINO_PASSWORD" and os.environ.get("TRINO_USER") != user:
+            raise ValueError("source credential mismatch")
+        password = os.environ.get(password_env)
         if not password:
             raise ValueError("source credential unavailable")
     else:
@@ -376,9 +386,10 @@ def main(argv=None):
                 "--env", "TRINO_MONITOR_PASSWORD_ENV=" + IDENTITIES[identity]])
     if receipt_roots and receipt_job:
         options.extend(["--env", "TRINO_MONITOR_EMIT_META=1"])
+    container = IDENTITY_CONTAINERS.get(identity, DEFAULT_CONTAINER) if identity is not None else DEFAULT_CONTAINER
     try:
         result = subprocess.run(
-            ["docker", "exec", "--workdir", "/tmp", *options, "airflow-scheduler",
+            ["docker", "exec", "--workdir", "/tmp", *options, container,
              "python", "-B", "-W", "ignore", "-c", REMOTE_SCRIPT, argv[0]],
             capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False,
         )

@@ -354,3 +354,22 @@ def test_report_revalidates_legacy_closures_without_rewriting_published_days(tmp
     assert result["late"]["endpoint_journal_closed_at"] == old + 90000
     assert measure._report_locked(*args) == line
     assert measure.read_daily() == history
+
+
+def test_trino_rows_uses_src_sofascore_identity_and_parses_sentinel(monkeypatch):
+    from types import SimpleNamespace
+    from scripts.ops import trino_monitor_ro
+
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        trino_monitor_ro.validate_sql(cmd[-1])
+        return SimpleNamespace(returncode=0, stdout='"a",""\n"__sentinel__",""\n', stderr="")
+
+    monkeypatch.setattr(measure.subprocess, "run", fake_run)
+    rows = measure.trino_rows("\n  SELECT 'a', CAST(NULL AS varchar) UNION ALL SELECT '__sentinel__', NULL", 2)
+    assert seen["cmd"][:3] == [measure.TRINO, "--identity", "src_sofascore"]
+    assert seen["cmd"][3].startswith("SELECT ")
+    assert rows == [["a", None]]
