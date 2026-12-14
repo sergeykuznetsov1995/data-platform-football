@@ -59,9 +59,9 @@ def current_window_reservations(now: datetime):
 # entry_end + HISTORY_RUN_TIMEOUT (75 min) <= the next current slot (:00).
 # Already-running slices that finish preflight/recovery past :45 may still
 # re-admit live waves up to 45 minutes (:30-:15), leaving >= 20 min for the
-# post-wave tail before the 15-minute safety margin (:45). Pages per slice are
-# bounded by the measured projection against the next reservation (#1958);
-# growth needs a PR.
+# post-wave tail before the 15-minute safety margin (:45). Batched slices run
+# up to HISTORY_MAX_BATCHES live batches of up to HISTORY_MAX_SHARD_SIZE pages,
+# bounded by measured batch duration against the next reservation (#1958).
 HISTORY_SLICE_HOURS_UTC = (4, 10, 22)
 HISTORY_SLICE_START_MINUTE = 30
 HISTORY_SLICE_ADMISSION_MINUTES = 15
@@ -71,12 +71,13 @@ HISTORY_SCHEDULE = (
     + ",".join(map(str, HISTORY_SLICE_HOURS_UTC))
     + " * * *"
 )
-HISTORY_MAX_BATCHES = 12
+HISTORY_DEFAULT_SHARD_SIZE = 20
+HISTORY_MAX_SHARD_SIZE = 20
+HISTORY_MAX_BATCHES = 2
 HISTORY_WAVE_DEADLINE_SECONDS = 35 * 60
 # History slices run one bounded recovery batch before live waves (if
-# history_slice: break). Keeping live shard_size=1 while letting recovery drain
-# up to one 4-page Trino write group within 10 min clears lane SLA debt without
-# repeating per-wave cohort/reconcile overhead or crowding the 60-min slice.
+# history_slice: break), draining up to one 4-page Trino write group within
+# 10 min so recovery clears lane SLA debt without crowding the 75-min slice.
 HISTORY_RECOVERY_SHARD_SIZE = 4
 HISTORY_RECOVERY_DEADLINE_SECONDS = 10 * 60
 # Raw recovery runs before every live wave; a parser-version bump turns the
