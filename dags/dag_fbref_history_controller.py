@@ -18,7 +18,9 @@ from scrapers.fbref.settings import (
 
 from utils.default_args import DEFAULT_ARGS
 from utils.fbref_current_windows import (
+    HISTORY_DEFAULT_SHARD_SIZE,
     HISTORY_MAX_BATCHES,
+    HISTORY_MAX_SHARD_SIZE,
     HISTORY_RECOVERY_DEADLINE_SECONDS,
     HISTORY_RECOVERY_SHARD_SIZE,
     HISTORY_SCHEDULE,
@@ -66,8 +68,8 @@ BACKFILL_PAGE_KINDS = (
 )
 BACKFILL_REQUEST_LIMIT = FBREF_PRODUCTION_REQUEST_LIMIT
 BACKFILL_BYTE_LIMIT_MB = FBREF_PRODUCTION_BYTE_LIMIT_MB
-DEFAULT_SHARD_SIZE = 1
-MAX_SHARD_SIZE = 1
+DEFAULT_SHARD_SIZE = HISTORY_DEFAULT_SHARD_SIZE
+MAX_SHARD_SIZE = HISTORY_MAX_SHARD_SIZE
 BACKFILL_MAX_BATCHES = HISTORY_MAX_BATCHES
 # One limit for the run, its lock TTL and the lock wait: a 04:30/10:30/22:30
 # start ends by the 15-minute margin (05:45/11:45/23:45 UTC) before the next
@@ -164,8 +166,9 @@ with DAG(
     One new controller, initially paused and disabled by FBREF_HISTORY_CONTROLLER_ENABLED.
     No launch before accepted current prerequisites and explicit authorization.
     UTC slices at 04:30, 10:30 and 22:30 (entry admission until :45; post-setup
-    wave re-admission until :15) advance one season with up to twelve live pages
-    plus one bounded recovery batch (up to four pages within 10 min) per slice;
+    wave re-admission until :15) advance one season with up to two live batches
+    of up to twenty pages each (canary runs capped at one page per batch) plus
+    one bounded recovery batch (up to four pages within 10 min) per slice;
     growth needs a PR.
     Start-year order: 2026 through 2017 across the full adult men's registry,
     then deeper. Missing and current-owned seasons remain
@@ -213,7 +216,7 @@ with DAG(
     assert_history_window = PythonOperator(
         task_id="assert_history_window",
         python_callable=guard_fbref_history_slice,
-        op_kwargs={"max_batches": MAX_BATCHES},
+        op_kwargs={"max_batches": MAX_BATCHES, "shard_size": SHARD_SIZE},
         trigger_rule="all_success",
     )
 
@@ -241,6 +244,7 @@ with DAG(
             "airflow_run_id": AIRFLOW_RUN_ID,
             "dag_id": DAG_ID,
             "ttl_seconds": int(HISTORY_RUN_TIMEOUT.total_seconds()),
+            "shard_size": SHARD_SIZE,
         },
         retries=0,
         trigger_rule="all_success",
