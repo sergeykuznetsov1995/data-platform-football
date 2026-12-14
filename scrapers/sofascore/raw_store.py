@@ -319,6 +319,71 @@ class RawPayloadStore:
             )
         return body
 
+    def load_blob_bytes(
+        self,
+        blob_key: str,
+        *,
+        expected_hash: Optional[str] = None,
+    ) -> bytes:
+        """Read and verify an immutable content-addressed gzip blob directly."""
+        if not isinstance(blob_key, str) or not blob_key.startswith("blobs/sha256/"):
+            raise RawPayloadCorrupt(f"Invalid raw blob key: {blob_key!r}")
+        parts = blob_key.split("/")
+        if (
+            len(parts) != 4
+            or parts[0] != "blobs"
+            or parts[1] != "sha256"
+            or not parts[3].endswith(".json.gz")
+        ):
+            raise RawPayloadCorrupt(f"Invalid raw blob key: {blob_key!r}")
+        key_hash = parts[3][: -len(".json.gz")]
+        if (
+            _SHA256_HEX_RE.fullmatch(key_hash) is None
+            or parts[2] != key_hash[:2]
+            or blob_key != self.blob_key(key_hash)
+        ):
+            raise RawPayloadCorrupt(f"Invalid raw blob key: {blob_key!r}")
+        if expected_hash is not None:
+            if (
+                not isinstance(expected_hash, str)
+                or _SHA256_HEX_RE.fullmatch(expected_hash) is None
+                or expected_hash != key_hash
+            ):
+                raise RawPayloadCorrupt(
+                    f"Blob key/hash mismatch: key={blob_key!r}, expected_hash={expected_hash!r}"
+                )
+        compressed = self._read_bytes(blob_key)
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb") as gz:
+                body = gz.read(MAX_RAW_DECODED_BYTES + 1)
+        except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
+            raise RawPayloadCorrupt(f"Invalid gzip blob: {blob_key}") from exc
+        if len(body) > MAX_RAW_DECODED_BYTES:
+            raise RawPayloadCorrupt(
+                f"Decompressed blob exceeds maximum size ({MAX_RAW_DECODED_BYTES}B): "
+                f"{blob_key}"
+            )
+        actual_hash = hashlib.sha256(body).hexdigest()
+        if actual_hash != key_hash:
+            raise RawPayloadCorrupt(
+                f"Content mismatch: expected={key_hash}, actual={actual_hash}"
+            )
+        return body
+
+    def load_blob_json(
+        self,
+        blob_key: str,
+        *,
+        expected_hash: Optional[str] = None,
+    ) -> object:
+        body = self.load_blob_bytes(blob_key, expected_hash=expected_hash)
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RawPayloadSchemaError(
+                f"Blob {blob_key} is not valid UTF-8 JSON"
+            ) from exc
+
     def load_bytes(self, target: PayloadTarget) -> tuple[bytes, RawPayloadRecord]:
         key = self.target_pointer_key(target)
         if not self._exists(key):
