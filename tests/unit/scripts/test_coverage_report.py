@@ -110,7 +110,7 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
     })
     snapshot = cr.collect_snapshot(run=run, tm_targets={("GB1", "2025"), ("GB1", "2024")},
                                    sofascore_snapshot=snapshot_file, git_sha="abc123",
-                                   now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc))
+                                   now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc), include_fotmob=True)
     assert snapshot["main"]["WhoScored"]["error"] == "Access Denied: boom"
     assert snapshot["main"]["Transfermarkt"]["parsed"] == 1
     assert snapshot["sofascore_seasons"] == {"snapshot": 2, "with_schedule": 1}
@@ -134,3 +134,32 @@ def test_main_renders_saved_snapshot(tmp_path, capsys):
     assert out.read_text().startswith("# Покрытие Bronze — 2026-12-14 12:00 UTC")
     assert cr.main(["--print-sql"]) == 0
     assert "sofascore_capture_manifest" in capsys.readouterr().out
+
+
+def _counting_run(seen):
+    def run(sql, columns):
+        seen.append(sql)
+        if "transfermarkt_core_pages_v1" in sql:
+            return []
+        if columns == ("proxy",):
+            return [{"proxy": None}]
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+    return run
+
+
+def test_fotmob_is_not_queried_by_default_n5_load_meter():
+    seen = []
+    snapshot = cr.collect_snapshot(run=_counting_run(seen), tm_targets=set(), sofascore_snapshot=None)
+    assert not any("fotmob" in sql for sql in seen)
+    assert "skipped" in snapshot["main"]["FotMob"]
+    assert "| FotMob | завершённый матч | пропущено: чтение под airflow нарушает норму N5" in cr.render_markdown(snapshot)
+
+
+def test_include_fotmob_opts_in():
+    seen = []
+    snapshot = cr.collect_snapshot(run=_counting_run(seen), tm_targets=set(), sofascore_snapshot=None,
+                                   include_fotmob=True)
+    assert any("fotmob_ingest_manifest" in sql for sql in seen)
+    assert snapshot["main"]["FotMob"]["denominator"] == 1
