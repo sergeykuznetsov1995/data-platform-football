@@ -1,0 +1,136 @@
+import json
+import re
+from datetime import datetime, timezone
+
+import pytest
+
+from scripts import coverage_report as cr
+
+
+FORBIDDEN = re.compile(r"\b(insert|update|delete|merge|drop|create|alter|truncate|grant|call)\b", re.I)
+
+
+def test_every_statement_is_a_single_select():
+    for sql in cr.all_sql():
+        assert re.match(r"^\s*(select|with)\b", sql, re.I), sql[:60]
+        assert ";" not in sql
+        assert not FORBIDDEN.search(sql), sql[:120]
+
+
+def test_marked_columns_are_aliased_in_sql():
+    # mark_query selects q.<column>; an unaliased aggregate fails in Trino.
+    assert " AS proxy " in cr._proxy_runs("transfermarkt")
+    for column in cr.SECONDARY_COLUMNS:
+        assert f" AS {column}" in cr.secondary_sql(cr.SECONDARY_SOURCES[0])
+    for source in cr.MAIN_SOURCES:
+        for column in cr.MAIN_COLUMNS:
+            assert f"AS {column}" in source.sql
+
+
+def test_bigint_seasons_are_cast_before_concatenation():
+    for source in cr.SECONDARY_SOURCES:
+        if "season" in source.scope_expr:
+            assert "CAST(season AS varchar)" in source.scope_expr
+
+
+def test_marked_csv_round_trip_and_empty_result():
+    columns = ("a", "b")
+    stdout = '"coverage_data","1","NULL"\n"coverage_data","2",""\n"coverage_end","coverage_end","coverage_end"\n'
+    assert cr.parse_marked_csv(stdout, columns) == [{"a": "1", "b": None}, {"a": "2", "b": None}]
+    assert cr.parse_marked_csv('"coverage_end","coverage_end","coverage_end"\n', columns) == []
+
+
+@pytest.mark.parametrize("stdout", [
+    "",
+    '"coverage_data","1","2"\n',
+    '"coverage_data","1"\n"coverage_end","coverage_end","coverage_end"\n',
+])
+def test_marked_csv_rejects_truncated_output(stdout):
+    with pytest.raises(ValueError):
+        cr.parse_marked_csv(stdout, ("a", "b"))
+
+
+def test_transfermarkt_counts_only_target_editions():
+    targets = {("GB1", "2025"), ("GB1", "2024"), ("ES1", "2025")}
+    rows = [
+        {"competition_id": "GB1", "edition_id": "2025", "has_raw": "1", "has_parsed": "1",
+         "recent_raw": "1", "older_raw": "1"},
+        {"competition_id": "GB1", "edition_id": "2024", "has_raw": "1", "has_parsed": "0",
+         "recent_raw": "1", "older_raw": "0"},
+        {"competition_id": "XX9", "edition_id": "2025", "has_raw": "1", "has_parsed": "1",
+         "recent_raw": "1", "older_raw": "0"},
+    ]
+    assert cr.transfermarkt_counts(targets, rows) == {
+        "denominator": 3, "raw": 2, "parsed": 1, "new_raw_7d": 1,
+    }
+
+
+def test_transfermarkt_targets_from_versioned_tsv():
+    targets = cr.transfermarkt_targets()
+    assert ("GB1", next(e for c, e in targets if c == "GB1")) in targets
+    assert all(edition.isdigit() for _, edition in targets)
+    assert len(targets) > 547  # every live core competition has at least its current edition
+
+
+def test_sofascore_snapshot_seasons(tmp_path):
+    path = tmp_path / "snapshot.json"
+    path.write_text(json.dumps({"tournaments": [
+        {"capture_key": "a", "seasons": [{"source_season_id": 1}, {"source_season_id": 2}]},
+        {"capture_key": "b", "seasons": []},
+    ]}))
+    assert cr.sofascore_snapshot_seasons(path) == {"1", "2"}
+
+
+def fake_run(results):
+    def run(sql, columns):
+        for marker, value in results.items():
+            if marker in sql:
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        raise AssertionError(f"unexpected sql {sql[:80]}")
+    return run
+
+
+def test_collect_and_render_isolates_failing_source(tmp_path):
+    main_row = [{"denominator": "1000", "raw": "900", "parsed": "850", "new_raw_7d": "12",
+                 "proxy_bytes_7d": str(2 * 2**30)}]
+    snapshot_file = tmp_path / "s.json"
+    snapshot_file.write_text(json.dumps({"tournaments": [{"seasons": [{"source_season_id": 7},
+                                                                      {"source_season_id": 8}]}]}))
+    run = fake_run({
+        "sofascore_capture_manifest": main_row,
+        "CAST(CAST(season_id": [{"season_id": "7"}],
+        "fotmob_ingest_manifest": main_row,
+        "whoscored_match_ingest_manifest": RuntimeError("Access Denied: boom"),
+        "transfermarkt_core_pages_v1": [{"competition_id": "GB1", "edition_id": "2025", "has_raw": "1",
+                                         "has_parsed": "1", "recent_raw": "0", "older_raw": "1"}],
+        "source = 'transfermarkt'": [{"proxy": None}],
+        "FROM iceberg.bronze.": [{"rows": "10", "scopes": "2", "last_ingested_at": "2026-12-14 01:00"}],
+    })
+    snapshot = cr.collect_snapshot(run=run, tm_targets={("GB1", "2025"), ("GB1", "2024")},
+                                   sofascore_snapshot=snapshot_file, git_sha="abc123",
+                                   now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc))
+    assert snapshot["main"]["WhoScored"]["error"] == "Access Denied: boom"
+    assert snapshot["main"]["Transfermarkt"]["parsed"] == 1
+    assert snapshot["sofascore_seasons"] == {"snapshot": 2, "with_schedule": 1}
+
+    markdown = cr.render_markdown(snapshot)
+    assert "# Покрытие Bronze — 2026-12-14 12:00 UTC" in markdown
+    assert "`abc123`" in markdown
+    assert "| SofaScore | завершённый матч | 1 000 | 900 | 90.0% | 850 | 85.0% | 12 | 2.00 GiB (≈$8) |" in markdown
+    assert "| WhoScored | завершённый матч | ошибка: Access Denied: boom |" in markdown
+    assert "| Transfermarkt | издание соревнования (live core) | 2 | 1 | 50.0% | 1 | 50.0% | 0 | нет данных |" in markdown
+    assert "1 из 2 (50.0%)" in markdown
+    assert "| ClubElo | `bronze.clubelo_ratings` | 10 | 2 дат рейтинга | 2026-12-14 01:00 |" in markdown
+
+
+def test_main_renders_saved_snapshot(tmp_path, capsys):
+    snapshot = {"generated_at": "2026-12-14 12:00 UTC", "git_sha": None, "main": {}, "secondary": {}}
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(snapshot))
+    out = tmp_path / "r.md"
+    assert cr.main(["--input", str(path), "--output", str(out)]) == 0
+    assert out.read_text().startswith("# Покрытие Bronze — 2026-12-14 12:00 UTC")
+    assert cr.main(["--print-sql"]) == 0
+    assert "sofascore_capture_manifest" in capsys.readouterr().out
