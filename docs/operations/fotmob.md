@@ -1,0 +1,115 @@
+# FotMob: страница источника
+
+Главный источник по решению ревью 14.12.2026 (#2678). Живое состояние —
+`/root/handoffs/fotmob-latest.md`; эта страница его не заменяет.
+
+## Что собираем
+
+- Единица покрытия — завершённый неотменённый матч из `iceberg.bronze.fotmob_matches_current`;
+  собран, если в `iceberg.bronze.fotmob_ingest_manifest` есть строка `target_type='match'` со
+  статусом `success` или `not_modified`.
+- Основные таблицы Bronze: `fotmob_matches`/`fotmob_matches_current` (календарь),
+  `fotmob_match_payloads_current` (карточки матчей), `fotmob_ingest_manifest` (журнал волн),
+  `fotmob_competition_scope_observations`, `fotmob_squad_snapshots`, `fotmob_transfer_events`,
+  `fotmob_c1_inputs`, heatmap `fotmob_heatmap_assets`/`fotmob_heatmap_points`. Связь календаря и
+  карточек — [текущий контракт](fotmob-current-contract.md); типизированные поля —
+  [матрица проекций](fotmob-field-projection-matrix.md).
+- Сырьё: `s3://${ICEBERG_WAREHOUSE}/raw/fotmob` (`FOTMOB_RAW_STORE_URI`), по хэшу, байт в байт
+  ([raw_store.py](../../scrapers/fotmob/raw_store.py)). Транспорт только прямой, прокси нет.
+
+## Как устроено
+
+- Изолированный контур: compose-проект `fotmob-airflow` со своей метабазой
+  (`fotmob-airflow-scheduler`, `fotmob-airflow-metadb`); с платформой общая только сеть `dp-storage`.
+  Рецепт — [isolated.compose.yaml](../../deploy/fotmob/isolated.compose.yaml). Код монтируется
+  read-only из `${FOTMOB_RELEASE_ROOT}`; чужие DAG скрывает
+  [isolated.airflowignore](../../deploy/fotmob/isolated.airflowignore) (хостовая копия вне дерева).
+- DAG контура:
+  - [dag_orchestrate_fotmob](../../dags/dag_orchestrate_fotmob.py) — `*/5 * * * *`, единственный
+    автоматический владелец полос `daily`, `refresh`, `backfill`, `transfers`; создаётся только при
+    `FOTMOB_ISOLATED_STACK=1`.
+  - [dag_ingest_fotmob](../../dags/dag_ingest_fotmob.py) — без расписания, волны сбора по вызову оркестратора.
+  - [dag_refresh_fotmob_c1](../../dags/dag_refresh_fotmob_c1.py) — `15 * * * *`, обновляет
+    `fotmob_c1_inputs` без HTTP ([C1](../../deploy/fotmob/c1-inputs-1896.md)).
+  - Legacy, всегда на паузе: [dag_trigger_fotmob_daily](../../dags/dag_trigger_fotmob_daily.py),
+    [dag_refresh_fotmob](../../dags/dag_refresh_fotmob.py), [dag_backfill_fotmob](../../dags/dag_backfill_fotmob.py),
+    [dag_collect_fotmob_players](../../dags/dag_collect_fotmob_players.py).
+- Окна оркестратора (UTC): трансферы 00:00–02:00; `refresh`/`backfill` стартуют до 11:45 (мягкий
+  дедлайн 13:15); `daily` — 14:00–19:00 (дедлайн 21:00); после 19:00 новые волны не стартуют.
+  После красной волны оркестратор ждёт 30 минут.
+- Доставка автоматическая, без пересоздания контейнеров: cron `*/5` вызывает
+  [auto_deliver.sh](../../deploy/fotmob/auto_deliver.sh); в окне 19:45–23:20 UTC (одна попытка за ночь)
+  он запускает [b6_deliver.sh](../../deploy/fotmob/b6_deliver.sh) `apply`: барьер
+  [delivery_barrier.sh](../../deploy/fotmob/delivery_barrier.sh) → `git checkout` дерева → проверка по
+  метабазе и тестам → откат при провале. Цель и откат — из неизменяемого пакета выката (образец
+  [release-1292.env](../../deploy/fotmob/release-1292.env)). Пути машины —
+  [fotmob.env.example](../../deploy/fotmob/fotmob.env.example) (`/etc/data-platform/fotmob.env`).
+  Общие правила — [контракт автодоставки](../../deploy/shared/auto_deliver_contract.md).
+
+## Как запустить и остановить
+
+- Штатный сбор идёт автоматически; оркестратор принимает только `run_type='scheduled'`.
+- Ручной ingest, история и heatmap-порции — только в разрешённой владельцем задаче, при
+  отсутствии активного `dag_ingest_fotmob` и пустом `pgrep run_fotmob_scraper`; перед тяжёлым
+  прогоном `free -g` (нужно ≥ 8 ГБ свободно).
+- Остановить новые волны (**требует разрешения владельца**; идущую волну не останавливает):
+  `docker exec fotmob-airflow-scheduler airflow dags pause dag_orchestrate_fotmob`.
+- Остановить живую волну (**требует разрешения владельца**; сначала процесс, потом метабаза):
+  ```bash
+  docker exec fotmob-airflow-scheduler airflow dags pause dag_ingest_fotmob
+  docker exec fotmob-airflow-scheduler pkill -f run_fotmob_scraper.py || true
+  docker exec fotmob-airflow-scheduler pgrep -af run_fotmob_scraper.py   # ждать пусто
+  ```
+  Полный порядок отката R0–R4 — в [runbook](fotmob-isolated-ceremony-free.md).
+- Выключатель доставки `fotmob-auto-deliver.off` в `$FOTMOB_STATE_DIR` и `state/STOP` кампании
+  истории ставит и снимает только владелец.
+- После `unpause` проверяй `is_paused` по метабазе: `airflow dags unpause` возвращает 0 даже без
+  строки DAG.
+
+## Как проверить состояние
+
+Только чтение. Таблицы FotMob читай только как `src_fotmob`: SELECT от `airflow` (в том числе через
+`/root/.claude/bin/trino-ro.sh`) измеритель нагрузки считает блокирующей операцией нормы N5
+([fotmob-load-meter.md](fotmob-load-meter.md)). Без квитанции такие запросы не выполняй.
+
+```bash
+docker exec fotmob-airflow-scheduler pgrep -af run_fotmob_scraper.py
+docker exec fotmob-airflow-metadb psql -U airflow -d airflow -c \
+  "SELECT dag_id, is_paused, has_import_errors, last_parsed_time FROM dag WHERE dag_id LIKE '%fotmob%' ORDER BY 1"
+docker exec fotmob-airflow-metadb psql -U airflow -d airflow -At -c "SELECT count(*) FROM import_error"
+```
+
+- Рост манифеста и долг «матч сыгран, карточки нет» показывают хостовые сигналы:
+  `fotmob_idle()` в `/root/watchdog/morning_report.py` (возраст последней записи, порог 3 ч) и
+  `/root/watchdog/fotmob_red_wave_watch.py` (Telegram при красной волне).
+- Лог скрапера фильтруй `grep -av 'InsecureRequestWarning\|warnings.warn'`; путь — в
+  [runbook](fotmob-isolated-ceremony-free.md).
+- `python scripts/coverage_report.py --host-read-only` по умолчанию FotMob не опрашивает (норма N5).
+
+## Что нельзя
+
+- Включать DAG FotMob в общем scheduler, задавать там `FOTMOB_ISOLATED_STACK=1`, переключать
+  метабазу контура на общий postgres.
+- Включать legacy-DAG (исключение — шаг R4 утверждённого отката).
+- Запускать `b6_deliver.sh apply` руками, править пины или пакет выката без решения владельца.
+- Менять боевое дерево иначе как `git checkout` автомата; `rsync`, `mv`, `rm -rf` запрещены, как и
+  смена дерева при активном ингесте.
+- Запускать ручную историю или ingest при активном `dag_ingest_fotmob`, поднимать вторую копию раннера.
+- Выполнять Trino-SELECT по таблицам FotMob от пользователя `airflow` без квитанции (норма N5).
+- `docker compose` — только `-p fotmob-airflow -f deploy/fotmob/isolated.compose.yaml ... --no-deps <сервис>`.
+- Менять хостовую копию блок-листа иначе как `>>` или `cp` поверх.
+- Удалять ветки `deploy/*`, state и маркеры автомата, журнал барьера, `fotmob-transfers.sqlite3`,
+  контрольный раздел C1; снимать исходные паузы владельца.
+- Silver/Gold FotMob заморожены (#2676).
+
+## Подробности (справка)
+
+- [fotmob-isolated-ceremony-free.md](fotmob-isolated-ceremony-free.md) — runbook контура: установка,
+  доставка, приёмка по метабазе, расписание, откат.
+- [fotmob-current-contract.md](fotmob-current-contract.md) — контракт `*_current`.
+- [fotmob-field-projection-matrix.md](fotmob-field-projection-matrix.md) — типизированные пути JSON.
+- [fotmob-heatmap-bronze.md](fotmob-heatmap-bronze.md) — контракт heatmap.
+- [fotmob-transfers.md](fotmob-transfers.md), [fotmob-transfer-page-batches.md](fotmob-transfer-page-batches.md) — полоса трансферов.
+- [fotmob-load-meter.md](fotmob-load-meter.md) — измеритель нагрузки на Trino, нормы N1–N5.
+- [catalog_contract.py](../../scrapers/fotmob/catalog_contract.py) — контракт плана каталога.
+- [fotmob-silver-2021.md](fotmob-silver-2021.md) — Silver, заморожено (#2676).
