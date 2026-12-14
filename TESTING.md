@@ -1,5 +1,20 @@
 # Проверки из отдельной рабочей копии
 
+## Какие тесты писать
+
+Решение ревью 14.12.2026 (#2678):
+
+- **Основа — golden-fixture тест парсера:** настоящая сохранённая страница или ответ API
+  (`tests/fixtures/<source>/`) на входе → ожидаемые строки Bronze на выходе. Такой тест
+  ловит реальные поломки и переживает рефакторинг.
+- **Несколько сквозных проверок записи** на источник: идемпотентный повтор пачки,
+  completeness guard при замене партиции, natural-key дедупликация.
+- **Не пиши новые** тесты, которые проверяют порядок вызовов на моках («A вызвала B»),
+  текст исходника (`read_text()`/`inspect.getsource`) или внутреннюю структуру. Если такой
+  тест мешает правке, удали его в том же PR и замени golden-fixture тестом поведения.
+  Массовую чистку старых тестов не проводи.
+- Тест изменённого поведения обязателен для любой правки кода.
+
 Все команды ниже выполняются из корня своей копии репозитория, не из смонтированного
 production-дерева. Для smoke не нужны Docker, Airflow, `.env`, токены или доступ к
 источникам. Установка пакетов требует package index или заранее подготовленного
@@ -53,7 +68,7 @@ no:cacheprovider ...`.
 как общие `tests/fixtures/bronze_schemas.json`, общие `configs/**` (`configs/medallion/**`,
 `configs/seaweedfs/**` и т.п.), `deploy/shared_writer/**` и `deploy/shared_dependencies/**`
 дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
-запускай только для high-risk общего кода или проверок host-only пломб WhoScored;
+запускай для изменений высокого риска (определение — в `AGENTS.md`) и проверок host-only пломб WhoScored;
 если переменные боевого окружения хоста мешают тестам, очищай среду через
 `env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root`. Обязательный CI `unit-suite`
 использует тот же selector: маленькая изолированная правка получает focused tests, а не
@@ -170,7 +185,7 @@ PostgreSQL/S3 semantics, Compose render и реальные Airflow imports ос
 При изменении Silver SQL дополнительно выполни статический аудит в test-venv:
 
 ```bash
-.venv-test/bin/python scripts/audit_silver_charter.py --check
+${DPF_TEST_PYTHON:-/root/.venvs/dpf-test/bin/python} scripts/audit_silver_charter.py --check
 ```
 
 Сохраняй SHA, версии runtime, точные команды, exit code и число passed/failed/skipped.
