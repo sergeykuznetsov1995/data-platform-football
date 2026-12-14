@@ -119,7 +119,7 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
     assert "# Покрытие Bronze — 2026-12-14 12:00 UTC" in markdown
     assert "`abc123`" in markdown
     assert "| SofaScore | завершённый матч | 1 000 | 900 | 90.0% | 850 | 85.0% | 12 | 2.00 GiB (≈$8) |" in markdown
-    assert "| WhoScored | завершённый матч | ошибка: Access Denied: boom |" in markdown
+    assert "| WhoScored | завершённый матч турнира класса A | ошибка: Access Denied: boom |" in markdown
     assert "| Transfermarkt | издание соревнования (live core) | 2 | 1 | 50.0% | 1 | 50.0% | 0 | нет данных |" in markdown
     assert "1 из 2 (50.0%)" in markdown
     assert "| ClubElo | `bronze.clubelo_ratings` | 10 | 2 дат рейтинга | 2026-12-14 01:00 |" in markdown
@@ -163,3 +163,12 @@ def test_include_fotmob_opts_in():
                                    include_fotmob=True)
     assert any("fotmob_ingest_manifest" in sql for sql in seen)
     assert snapshot["main"]["FotMob"]["denominator"] == 1
+
+
+def test_whoscored_denominator_is_class_a_and_parsed_counts_legacy_events():
+    from scrapers.whoscored.catalog import CLASS_A_TOURNAMENT_IDS
+
+    sql = next(s.sql for s in cr.MAIN_SOURCES if s.name == "WhoScored")
+    ids = re.search(r"tournament_id IN \(([^)]*)\)", sql).group(1)
+    assert {int(x) for x in ids.split(",")} == set(CLASS_A_TOURNAMENT_IDS)
+    assert "FROM iceberg.bronze.whoscored_events" in sql

@@ -70,6 +70,13 @@ def _proxy_runs(source: str) -> str:
             f"WHERE source = '{source}' AND run_date >= current_date - INTERVAL '7' DAY")
 
 
+def _whoscored_class_a_sql() -> str:
+    """Class-A tournaments: the only ones whose match pages carry Opta events."""
+    from scrapers.whoscored.catalog import CLASS_A_TOURNAMENT_IDS
+
+    return ", ".join(str(tid) for tid in sorted(CLASS_A_TOURNAMENT_IDS))
+
+
 @dataclass(frozen=True)
 class MainSource:
     name: str
@@ -107,14 +114,15 @@ MAIN_SOURCES = (
         ),
     ),
     MainSource(
-        "WhoScored", "завершённый матч",
+        "WhoScored", "завершённый матч турнира класса A",
         _main_sql(
             "SELECT DISTINCT CAST(game_id AS varchar) AS id FROM iceberg.bronze.whoscored_schedule "
-            "WHERE CAST(status AS varchar) = '6'",
+            f"WHERE CAST(status AS varchar) = '6' AND tournament_id IN ({_whoscored_class_a_sql()})",
             "SELECT CAST(game_id AS varchar) AS id, min(fetched_at) AS first_at "
             "FROM iceberg.bronze.whoscored_match_ingest_manifest WHERE raw_uri IS NOT NULL GROUP BY 1",
-            "SELECT DISTINCT CAST(game_id AS varchar) AS id FROM iceberg.bronze.whoscored_match_ingest_manifest "
-            "WHERE state = 'success' AND raw_uri IS NOT NULL AND events_count > 0",
+            # Typed events of any batch: legacy top-5 history (before the raw
+            # store) is published Bronze too, though it has no raw to replay.
+            "SELECT DISTINCT CAST(game_id AS varchar) AS id FROM iceberg.bronze.whoscored_events",
             "SELECT sum(paid_bytes) FROM iceberg.bronze.whoscored_match_ingest_manifest "
             f"WHERE fetched_at >= {WEEK}",
         ),
