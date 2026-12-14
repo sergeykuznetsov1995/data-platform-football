@@ -13,6 +13,11 @@ Definitions (main sources):
   parsed   - target units published to typed Bronze;
   new 7d   - target units whose first raw response was saved in the last 7 days;
   proxy 7d - paid proxy bytes in the last 7 days.
+
+FotMob is skipped by default: the FotMob Trino load meter counts any SELECT on
+FotMob tables by the ``airflow`` principal (which trino-ro.sh uses) as a blocking
+operation of norm N5 (docs/operations/fotmob-load-meter.md). ``--include-fotmob``
+opts in explicitly, e.g. with the owner's consent for that UTC day.
 """
 
 from __future__ import annotations
@@ -32,6 +37,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 TRINO_RO = "/root/.claude/bin/trino-ro.sh"
+# Sources whose Trino reads are metered against the reader principal (norm N5).
+N5_METERED_SOURCES = frozenset({"FotMob"})
+N5_SKIP_NOTE = "пропущено: чтение под airflow нарушает норму N5 измерителя FotMob (--include-fotmob)"
 SOFASCORE_SNAPSHOT = Path("/root/sofascore-runtime/all-men/snapshot.json")
 USD_PER_GIB = 4.0  # same estimate as /root/watchdog/status_page.py
 MARK_DATA = "coverage_data"
@@ -273,6 +281,9 @@ def render_markdown(snapshot: dict) -> str:
         if "error" in item:
             lines.append(f"| {name} | {item.get('unit', '')} | ошибка: {item['error']} | | | | | | |")
             continue
+        if "skipped" in item:
+            lines.append(f"| {name} | {item.get('unit', '')} | {item['skipped']} | | | | | | |")
+            continue
         d, r, p = item["denominator"], item["raw"], item["parsed"]
         lines.append(
             f"| {name} | {item['unit']} | {fmt_int(d)} | {fmt_int(r)} | {pct(r, d)} | "
@@ -307,11 +318,15 @@ def _error(exc: Exception) -> str:
 
 
 def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path | None = SOFASCORE_SNAPSHOT,
-                     git_sha: str | None = None, now: datetime | None = None) -> dict:
+                     git_sha: str | None = None, now: datetime | None = None,
+                     include_fotmob: bool = False) -> dict:
     now = now or datetime.now(timezone.utc)
     snapshot = {"generated_at": now.strftime("%Y-%m-%d %H:%M UTC"), "git_sha": git_sha,
                 "main": {}, "secondary": {}}
     for source in MAIN_SOURCES:
+        if source.name in N5_METERED_SOURCES and not include_fotmob:
+            snapshot["main"][source.name] = {"unit": source.unit, "skipped": N5_SKIP_NOTE}
+            continue
         try:
             row = run(source.sql, MAIN_COLUMNS)[0]
             snapshot["main"][source.name] = {"unit": source.unit, **{k: _int(row[k]) for k in MAIN_COLUMNS}}
@@ -360,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshot-out", type=Path, help="write the collected snapshot JSON here")
     parser.add_argument("--output", type=Path, help="write markdown here instead of stdout")
     parser.add_argument("--print-sql", action="store_true", help="print the SELECT statements and exit")
+    parser.add_argument("--include-fotmob", action="store_true",
+                        help="also query FotMob tables (counts against FotMob load-meter norm N5)")
     args = parser.parse_args(argv)
 
     if args.print_sql:
@@ -370,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.input:
         snapshot = json.loads(args.input.read_text())
     else:
-        snapshot = collect_snapshot(git_sha=_git_sha())
+        snapshot = collect_snapshot(git_sha=_git_sha(), include_fotmob=args.include_fotmob)
         if args.snapshot_out:
             args.snapshot_out.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     markdown = render_markdown(snapshot)
