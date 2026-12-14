@@ -37,7 +37,8 @@ def _connection():
         CREATE TABLE iceberg.bronze.whoscored_match_ingest_manifest (
             league VARCHAR, season VARCHAR, game_id BIGINT, state VARCHAR,
             batch_id VARCHAR, raw_uri VARCHAR, events_count BIGINT,
-            lineups_count BIGINT, fetched_at TIMESTAMP, completed_at TIMESTAMP
+            lineups_count BIGINT, fetched_at TIMESTAMP, completed_at TIMESTAMP,
+            failure_code VARCHAR
         )
         """
     )
@@ -95,19 +96,23 @@ def _attempt(
     events=100,
     lineups=22,
     league="ENG-Premier League",
+    failure_code=None,
+    raw_uri="s3://raw/x",
 ):
     con.execute(
         "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
-        "(?, '2627', ?, ?, ?, 's3://raw/x', ?, ?, ?, ?)",
+        "(?, '2627', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             league,
             game_id,
             state,
             f"ws2-{game_id}-{state}-{at.isoformat()}",
+            raw_uri,
             events,
             lineups,
             at,
             at,
+            failure_code,
         ],
     )
 
@@ -349,3 +354,108 @@ def test_sql_constants_carry_the_class_a_list_and_placeholders():
         assert "status NOT IN (2, 5, 7)" in sql
     with pytest.raises(ValueError):
         criterion.render_daily_criterion_sql(datetime.now().astimezone())
+
+
+@pytest.mark.unit
+def test_terminal_truncated_after_three_raw_verdicts_counts_as_ceiling():
+    """#2473 / #1484: upstream-truncated match (e.g. WS-252-9=2627 #1990298 with
+    only 1st-half events on WhoScored) becomes ceiling only after 3 raw-backed
+    truncated fetches and terminal/truncated state."""
+    from scrapers.whoscored.repository import TRUNCATED_MAX_ATTEMPTS
+
+    assert criterion.TRUNCATED_MAX_ATTEMPTS == TRUNCATED_MAX_ATTEMPTS
+
+    con = _connection()
+    query = _query(con)
+
+    # Normal collected game in League Two (tournament_id=9 -> Class A).
+    _game(con, 1990301, league="WS-252-9", tournament_id=9, stage_id=25590)
+    _attempt(
+        con, 1990301, "success", KICKOFF + timedelta(hours=4), league="WS-252-9"
+    )
+
+    # Game 1990298: 2 retryable + 1 terminal raw-backed truncated fetches -> ceiling!
+    _game(con, 1990298, league="WS-252-9", tournament_id=9, stage_id=25590)
+    _attempt(
+        con,
+        1990298,
+        "retryable",
+        KICKOFF + timedelta(hours=3),
+        events=0,
+        lineups=0,
+        league="WS-252-9",
+        failure_code="truncated",
+    )
+    _attempt(
+        con,
+        1990298,
+        "retryable",
+        KICKOFF + timedelta(hours=9),
+        events=0,
+        lineups=0,
+        league="WS-252-9",
+        failure_code="truncated",
+    )
+    _attempt(
+        con,
+        1990298,
+        "terminal",
+        KICKOFF + timedelta(hours=21),
+        events=0,
+        lineups=0,
+        league="WS-252-9",
+        failure_code="truncated",
+    )
+
+    days = criterion.day_results(query(criterion.render_daily_criterion_sql(NOW)))
+    assert [(d.due, d.ok, d.late, d.missing, d.ceiling) for d in days] == [
+        (2, 1, 0, 0, 1)
+    ]
+    assert days[0].pct == Decimal("100.0")
+    assert days[0].meets_target is True
+    assert query(criterion.render_missed_sql(NOW)) == []
+    assert query(criterion.render_overdue_sql(NOW)) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "case",
+    [
+        "still_retryable_two_truncated",
+        "terminal_non_truncated_parse_error",
+        "terminal_truncated_without_raw_uri",
+        "terminal_truncated_only_one_verdict",
+    ],
+)
+def test_unproven_or_non_truncated_failures_stay_overdue(case):
+    """Fail-closed: active retries, parser bugs, missing raw_uri, or <3 truncated
+    verdicts must never be hidden as ceiling."""
+    con = _connection()
+    query = _query(con)
+    _game(con, 500)
+
+    if case == "still_retryable_two_truncated":
+        _attempt(con, 500, "retryable", KICKOFF + timedelta(hours=3), events=0, failure_code="truncated")
+        _attempt(con, 500, "retryable", KICKOFF + timedelta(hours=9), events=0, failure_code="truncated")
+    elif case == "terminal_non_truncated_parse_error":
+        for h in (3, 9, 15):
+            _attempt(con, 500, "parse_failed", KICKOFF + timedelta(hours=h), events=0, failure_code="parse")
+    elif case == "terminal_truncated_without_raw_uri":
+        for h, st in ((3, "retryable"), (9, "retryable"), (15, "terminal")):
+            _attempt(
+                con,
+                500,
+                st,
+                KICKOFF + timedelta(hours=h),
+                events=0,
+                failure_code="truncated",
+                raw_uri=None,
+            )
+    elif case == "terminal_truncated_only_one_verdict":
+        _attempt(con, 500, "retryable", KICKOFF + timedelta(hours=3), events=0, failure_code="browser")
+        _attempt(con, 500, "terminal", KICKOFF + timedelta(hours=9), events=0, failure_code="truncated")
+
+    days = criterion.day_results(query(criterion.render_daily_criterion_sql(NOW)))
+    assert [(d.due, d.missing, d.ceiling) for d in days] == [(1, 1, 0)]
+    assert [row[2] for row in query(criterion.render_overdue_sql(NOW))] == [500]
+    assert [row[3] for row in query(criterion.render_missed_sql(NOW))] == [500]
