@@ -200,9 +200,10 @@ def build_fbref_current_dag(*, bootstrap_only: bool) -> DAG:
         doc_md = """
         ## FBref current refresh
 
-        UTC windows run at 00/06/12/18. The UTC hour of data_interval_end
-        selects 12:00's 20 batches / 16200 seconds, or 9 batches / 10800 seconds
-        otherwise, even when a task starts late. Manual runs without an interval
+        UTC windows run at 06/18 (twice daily, within the 24h freshness SLA).
+        The UTC hour of data_interval_end selects 12:00's 20 batches / 16200
+        seconds when overridden, or 9 batches / 10800 seconds otherwise, even
+        when a task starts late. Manual runs without an interval
         use the small profile. Null max_batches/wave_deadline_seconds params
         select automatically; explicit conf overrides remain supported (0
         disables the wave budget). Budgets stop new batches, not running ones.

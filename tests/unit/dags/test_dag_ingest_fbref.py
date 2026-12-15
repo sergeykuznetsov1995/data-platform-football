@@ -35,10 +35,10 @@ def loaded_dag(request):
 
 @pytest.mark.unit
 class TestFBrefCurrentTopology:
-    def test_four_windows_source_discovered_scope(self, loaded_dag):
+    def test_two_windows_source_discovered_scope(self, loaded_dag):
         module, _ = loaded_dag
         assert module.dag.dag_id == "dag_ingest_fbref"
-        assert module.dag.schedule == "0 0,6,12,18 * * *"
+        assert module.dag.schedule == "0 6,18 * * *"
         assert module.dag._dag_kwargs["max_active_runs"] == 1
         assert module.dag._dag_kwargs["max_active_tasks"] == 1
         assert module.dag._dag_kwargs["dagrun_timeout"].total_seconds() == (

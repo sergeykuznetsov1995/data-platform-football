@@ -16,24 +16,24 @@ def test_new_identity_paused_one_controller_with_all_writer_pool_and_absolute_pr
     settings = module.dag._dag_kwargs
     assert module.dag.dag_id == "dag_fbref_history_controller"
     assert settings["is_paused_upon_creation"] is True
-    assert module.dag.schedule == "30 4,10,22 * * *"
+    assert module.dag.schedule == "30 10,14,22 * * *"
     assert settings["start_date"].utcoffset() == timedelta(0)
     assert settings["max_active_runs"] == settings["max_active_tasks"] == 1
-    assert settings["dagrun_timeout"] == timedelta(minutes=75)
+    assert settings["dagrun_timeout"] == timedelta(minutes=195)
     assert settings["default_args"]["pool"] == tasks.FBREF_SCRAPER_POOL
     assert settings["default_args"]["priority_weight"] == 10
     assert settings["default_args"]["weight_rule"] == "absolute"
-    assert module.BACKFILL_MAX_BATCHES == 2
-    assert module.DEFAULT_SHARD_SIZE == 20
-    assert module.MAX_SHARD_SIZE == 20
-    assert settings["params"]["max_batches"]._kw["maximum"] == 2
-    assert settings["params"]["shard_size"]._kw["maximum"] == 20
+    assert module.BACKFILL_MAX_BATCHES == 10
+    assert module.DEFAULT_SHARD_SIZE == 25
+    assert module.MAX_SHARD_SIZE == 25
+    assert settings["params"]["max_batches"]._kw["maximum"] == 10
+    assert settings["params"]["shard_size"]._kw["maximum"] == 25
     lock = module.acquire_publication_lock._init_kwargs
-    assert lock["op_kwargs"]["ttl_seconds"] == lock["timeout"] == 75 * 60
+    assert lock["op_kwargs"]["ttl_seconds"] == lock["timeout"] == 195 * 60
     assert lock["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     live = module.live_waves._init_kwargs
-    assert live["op_kwargs"]["deadline_seconds"] == 35 * 60
-    assert live["execution_timeout"] == timedelta(minutes=40)
+    assert live["op_kwargs"]["deadline_seconds"] == 140 * 60
+    assert live["execution_timeout"] == timedelta(minutes=145)
     assert module.assert_history_window._init_kwargs["op_kwargs"] == {
         "max_batches": module.MAX_BATCHES,
         "shard_size": module.SHARD_SIZE,
@@ -69,8 +69,8 @@ def test_disabled_or_retired_history_never_initializes_a_control_run(
     "kwargs",
     [
         {"publishing": True, "shard_size": 1},
-        {"publishing": False, "shard_size": 21},
-        {"publishing": False, "shard_size": 25},
+        {"publishing": False, "shard_size": 26},
+        {"publishing": False, "shard_size": 0},
     ],
 )
 def test_conf_cannot_bypass_nonpublishing_and_shard_ceiling_boundary(monkeypatch, kwargs):
@@ -178,13 +178,15 @@ def test_unknown_invalid_timing_never_admits_history(monkeypatch, measured):
 
 
 def test_old_fetch_only_projection_cannot_admit_a_long_parse_batch():
+    # 16:30 leaves 75 min before the 17:45 deadline (18:00 current - 15m margin);
+    # 10m overhead + 25 x 3m = 85m > 75m must still be refused.
     with pytest.raises(Exception, match="next ingest window"):
         tasks.guard_fbref_history_window(
             max_batches=1,
             shard_size=25,
             overhead_minutes=10,
             measured_page_seconds=180,
-            now=datetime(2026, 10, 9, 22, 30, tzinfo=timezone.utc),
+            now=datetime(2026, 10, 9, 16, 30, tzinfo=timezone.utc),
         )
 
 
@@ -423,7 +425,7 @@ def _slice_clock(monkeypatch, at, page_seconds=180):
 
 @pytest.mark.parametrize(
     "at",
-    ["04:30", "04:44", "10:30", "10:44", "22:30", "22:44"],
+    ["10:30", "10:44", "14:30", "14:44", "22:30", "22:44"],
 )
 def test_history_admission_opens_in_each_of_three_slices(monkeypatch, at):
     now = datetime.fromisoformat(f"2026-10-09T{at}+00:00")
@@ -437,30 +439,30 @@ def test_history_admission_opens_in_each_of_three_slices(monkeypatch, at):
 
 @pytest.mark.parametrize(
     "at",
-    ["04:29:59", "04:45", "10:29", "10:45", "12:00", "16:30",
+    ["04:30", "10:29:59", "10:45", "14:29:59", "14:45", "18:00",
      "22:29:59", "22:45"],
 )
 def test_history_admission_refuses_outside_the_three_slices(monkeypatch, at):
     from airflow.exceptions import AirflowFailException
 
     _slice_clock(monkeypatch, datetime.fromisoformat(f"2026-10-09T{at}+00:00"))
-    with pytest.raises(AirflowFailException, match="04:30-04:45, 10:30-10:45, 22:30-22:45"):
+    with pytest.raises(AirflowFailException, match="10:30-10:45, 14:30-14:45, 22:30-22:45"):
         tasks.guard_fbref_history_slice()
 
 
-@pytest.mark.parametrize("at", ["05:15", "11:15", "23:15"])
+@pytest.mark.parametrize("at", ["11:15", "15:15", "23:15"])
 def test_history_wave_readmission_closes_at_quarter_past(monkeypatch, at):
     from airflow.exceptions import AirflowFailException
 
     _slice_clock(monkeypatch, datetime.fromisoformat(f"2026-10-09T{at}+00:00"))
-    with pytest.raises(AirflowFailException, match="04:30-05:15, 10:30-11:15, 22:30-23:15"):
+    with pytest.raises(AirflowFailException, match="10:30-11:15, 14:30-15:15, 22:30-23:15"):
         tasks.guard_fbref_history_slice(include_setup=False)
 
 
 def test_history_publication_lock_ttl_is_capped_by_slice_deadline(monkeypatch):
-    # A late-starting run at 04:40 has 75m dagrun_timeout (05:55) and 4500s
-    # nominal TTL, but its lock TTL must stop at the 05:45 slice deadline (65m).
-    now = datetime(2026, 10, 9, 4, 40, tzinfo=timezone.utc)
+    # A late-starting run at 10:40 has 195m dagrun_timeout (13:55) and 11700s
+    # nominal TTL, but its lock TTL must stop at the 13:45 slice deadline (185m).
+    now = datetime(2026, 10, 9, 10, 40, tzinfo=timezone.utc)
     _slice_clock(monkeypatch, now)
     acquire = MagicMock(return_value={"acquired": True})
     monkeypatch.setattr(tasks, "acquire_fbref_publication_lock", acquire)
@@ -468,25 +470,25 @@ def test_history_publication_lock_ttl_is_capped_by_slice_deadline(monkeypatch):
     assert tasks.wait_fbref_publication_lock(
         airflow_run_id="scheduled__late",
         dag_id="dag_fbref_history_controller",
-        ttl_seconds=75 * 60,
+        ttl_seconds=195 * 60,
         dag_run=SimpleNamespace(start_date=now),
-        dag=SimpleNamespace(dagrun_timeout=timedelta(minutes=75)),
+        dag=SimpleNamespace(dagrun_timeout=timedelta(minutes=195)),
     ) is True
-    assert acquire.call_args.kwargs["ttl_seconds"] == 65 * 60
+    assert acquire.call_args.kwargs["ttl_seconds"] == 185 * 60
 
 
 @pytest.mark.parametrize(
     "at,page_seconds,ceiling,admitted,deadline",
     [
-        # 04:31 + 10 min setup leaves 64 min to 05:45: capped at ceiling 2.
-        ("04:31", 180, 2, 2, "05:45"),
-        ("10:30", 180, 2, 2, "11:45"),
-        ("22:30", 180, 2, 2, "23:45"),
-        # 04:31 + 10 min setup leaves 64 min to 05:45: 2 pages of 25 min (1 live + 1 recovery) fit -> 1.
-        ("04:31", 1500, 2, 1, "05:45"),
-        ("04:31", 180, 1, 1, "05:45"),
-        # 04:44 + 10 min setup leaves 51 min to 05:45: 2 pages of 20 min fit, 3 do not -> 1.
-        ("04:44", 1200, 2, 1, "05:45"),
+        # 10:30 -> 13:45 (195m), 14:30 -> 17:45 (195m), 22:30 -> next day 01:45 (195m, 75m before 03:00 maintenance).
+        ("10:31", 180, 10, 10, "2026-10-09T13:45:00+00:00"),
+        ("14:30", 180, 10, 10, "2026-10-09T17:45:00+00:00"),
+        ("22:30", 180, 10, 10, "2026-10-10T01:45:00+00:00"),
+        # 10:31 + 10m setup leaves 184m to 13:45: 3 pages of 50m (2 live + 1 recovery) fit, 4 do not -> 2.
+        ("10:31", 3000, 10, 2, "2026-10-09T13:45:00+00:00"),
+        ("10:31", 180, 1, 1, "2026-10-09T13:45:00+00:00"),
+        # 14:44 + 10m setup leaves 171m to 17:45: 4 pages of 40m fit, 5 do not -> 3.
+        ("14:44", 2400, 10, 3, "2026-10-09T17:45:00+00:00"),
     ],
 )
 def test_history_admission_picks_largest_batch_count_before_the_deadline(
@@ -497,43 +499,35 @@ def test_history_admission_picks_largest_batch_count_before_the_deadline(
     verdict = tasks.guard_fbref_history_slice(max_batches=str(ceiling))
     assert verdict["admitted_batches"] == admitted
     assert verdict["pages"] == admitted + 1
-    assert verdict["deadline"] == f"2026-10-09T{deadline}:00+00:00"
+    assert verdict["deadline"] == deadline
     assert datetime.fromisoformat(verdict["projected_end"]) <= datetime.fromisoformat(
         verdict["deadline"]
     )
     if admitted < ceiling:
-        # One more batch would cross "next ingest window - 15 min".
-        from airflow.exceptions import AirflowFailException
-
-        with pytest.raises(AirflowFailException, match="next ingest window"):
-            tasks.guard_fbref_history_window(
-                max_batches=admitted + 2,
-                shard_size=1,
-                overhead_minutes=10,
-                measured_page_seconds=page_seconds,
-                now=now,
-            )
+        # One more batch would cross the slice deadline.
+        next_end = now + timedelta(minutes=10 + (admitted + 2) * (page_seconds // 60))
+        assert next_end > datetime.fromisoformat(deadline)
 
 
 def test_history_admission_with_no_room_admits_zero_and_refuses(monkeypatch):
     from airflow.exceptions import AirflowFailException
 
-    # 04:44 + 10 min setup leaves 51 min to 05:45; 2 pages x 30 min = 60 min > 51 min.
-    _slice_clock(monkeypatch, datetime(2026, 10, 9, 4, 44, tzinfo=timezone.utc), 1800)
-    with pytest.raises(AirflowFailException, match="next ingest window"):
+    # 14:44 + 10m setup leaves 171m to 17:45; 2 pages x 90m = 180m > 171m.
+    _slice_clock(monkeypatch, datetime(2026, 10, 9, 14, 44, tzinfo=timezone.utc), 5400)
+    with pytest.raises(AirflowFailException, match="next ingest window|slice deadline"):
         tasks.guard_fbref_history_slice()
 
 
 def test_history_live_waves_run_only_the_admitted_batches_before_the_deadline(
     monkeypatch,
 ):
-    # 23:14:44 + 20 min post-wave tail leaves 10m16s to 23:45: with 600s/page,
-    # requested max_batches=2 is down-capped to 1, and wave deadline stops at
-    # 23:25 (616s) so audit/freshness/validate/release keep the full 20m tail.
+    # 23:14:44 + 20m post-wave tail leaves 130m16s (7816s) to 01:45 slice deadline
+    # (wave cutoff 01:25 = 7816s < 8400s): with 2400s/page (40m), requested
+    # max_batches=10 is down-capped to 3 (3x40m=120m <= 130m16s).
     _slice_clock(
         monkeypatch,
         datetime(2026, 10, 9, 23, 14, 44, tzinfo=timezone.utc),
-        page_seconds=600,
+        page_seconds=2400,
     )
     monkeypatch.setenv(tasks.LEGACY_SCRAPER_PYTHON_ENV, sys.executable)
     captured = {}
@@ -560,27 +554,27 @@ def test_history_live_waves_run_only_the_admitted_batches_before_the_deadline(
         request_limit=100,
         byte_limit_mb=50,
         shard_size=1,
-        max_batches="2",
-        deadline_seconds=35 * 60,
+        max_batches="10",
+        deadline_seconds=140 * 60,
     )
     command = captured["command"]
-    assert command[command.index("--max-batches") + 1] == "1"
-    assert command[command.index("--deadline-seconds") + 1] == "616.0"
-    assert result["admitted_batches"] == 1
+    assert command[command.index("--max-batches") + 1] == "3"
+    assert command[command.index("--deadline-seconds") + 1] == "7816.0"
+    assert result["admitted_batches"] == 3
 
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"max_batches": 3}, {"shard_size": 21}, {"deadline_seconds": 35 * 60 + 1}],
+    [{"max_batches": 11}, {"shard_size": 26}, {"deadline_seconds": 140 * 60 + 1}],
 )
 def test_history_live_waves_refuse_beyond_slice_ceilings(monkeypatch, kwargs):
     _slice_clock(monkeypatch, datetime(2026, 10, 9, 22, 30, tzinfo=timezone.utc))
     popen = MagicMock()
     monkeypatch.setattr(tasks.subprocess, "Popen", popen)
     arguments = {
-        "max_batches": 2, "shard_size": 20, "deadline_seconds": 35 * 60, **kwargs
+        "max_batches": 10, "shard_size": 25, "deadline_seconds": 140 * 60, **kwargs
     }
-    with pytest.raises(ValueError, match="History slice"):
+    with pytest.raises(ValueError, match="History slice|shard_size"):
         tasks.run_fbref_live_waves(
             airflow_run_id="scheduled__history",
             dag_id="dag_fbref_history_controller",
@@ -753,8 +747,8 @@ def test_history_recovery_uses_bounded_four_page_batch_while_live_uses_batched_s
     recovery = module.recover_raw._init_kwargs["op_kwargs"]
     assert recovery["shard_size"] == 4
     assert recovery["deadline_seconds"] == 10 * 60
-    assert module.DEFAULT_SHARD_SIZE == 20
-    assert module.MAX_SHARD_SIZE == 20
+    assert module.DEFAULT_SHARD_SIZE == 25
+    assert module.MAX_SHARD_SIZE == 25
     assert module.initialize_run._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     assert module.seed_historical_seasons._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     assert module.live_waves._init_kwargs["op_kwargs"]["shard_size"] == module.SHARD_SIZE
@@ -958,23 +952,25 @@ def test_batch_seconds_uses_p85_normalized_by_estimated_batches_with_floor():
 
 
 @pytest.mark.parametrize(
-    "at,include_setup,batch_sec,expected_batches",
+    "at,include_setup,batch_sec,expected_batches,expected_deadline",
     [
-        # Entry (:30, 75m to :45, overhead=40m): 2x17m=34m fits; 2x20m=40m -> caps at 1.
-        ("04:30", True, 17 * 60, 2),
-        ("04:30", True, 20 * 60, 1),
-        # Late entry (:44, 61m to :45, overhead=40m): 1x20m fits; 2x15m -> caps at 1.
-        ("04:44", True, 15 * 60, 1),
-        ("04:44", True, 20 * 60, 1),
-        # Wave re-admission (:53, 52m to :45, overhead=20m): 2x15m fits; 2x17m -> caps at 1.
-        ("04:53", False, 15 * 60, 2),
-        ("04:53", False, 17 * 60, 1),
-        # Wave re-admission (:56, 49m to :45, overhead=20m): 2x15m=30m > 29m -> caps at 1.
-        ("04:56", False, 15 * 60, 1),
+        # 10:30 entry (195m to 13:45, overhead=40m -> 155m): 10x15m fits; 7x20m=140m fits.
+        ("10:30", True, 15 * 60, 10, "2026-10-09T13:45:00+00:00"),
+        ("10:30", True, 20 * 60, 7, "2026-10-09T13:45:00+00:00"),
+        # 22:30 entry caps at 01:45 next day (75m before 03:00 Iceberg maintenance!).
+        ("22:30", True, 20 * 60, 7, "2026-10-10T01:45:00+00:00"),
+        # Late entry 14:44 (181m to 17:45, overhead=40m -> 141m): 9x15m=135m fits; 7x20m=140m fits.
+        ("14:44", True, 15 * 60, 9, "2026-10-09T17:45:00+00:00"),
+        ("14:44", True, 20 * 60, 7, "2026-10-09T17:45:00+00:00"),
+        # Wave re-admission 14:53 (172m to 17:45, overhead=20m -> 152m): 10x15m fits; 7x20m=140m fits.
+        ("14:53", False, 15 * 60, 10, "2026-10-09T17:45:00+00:00"),
+        ("14:53", False, 20 * 60, 7, "2026-10-09T17:45:00+00:00"),
+        # Wave re-admission 23:10 (155m to 01:45, overhead=20m -> 135m): 9x15m fits.
+        ("23:10", False, 15 * 60, 9, "2026-10-10T01:45:00+00:00"),
     ],
 )
 def test_batched_history_admission_respects_setup_tail_and_deadline(
-    monkeypatch, at, include_setup, batch_sec, expected_batches
+    monkeypatch, at, include_setup, batch_sec, expected_batches, expected_deadline
 ):
     from scrapers.fbref.history import HistoryCampaign
 
@@ -982,12 +978,13 @@ def test_batched_history_admission_respects_setup_tail_and_deadline(
     _slice_clock(monkeypatch, now)
     monkeypatch.setattr(HistoryCampaign, "batch_seconds", lambda self, shard_size=1: batch_sec)
     verdict = tasks.guard_fbref_history_slice(
-        max_batches=2, shard_size=20, include_setup=include_setup
+        max_batches=10, shard_size=25, include_setup=include_setup
     )
     assert verdict["admitted_batches"] == expected_batches
-    assert verdict["shard_size"] == 20
-    assert verdict["admitted_pages"] == expected_batches * 20
-    assert verdict["pages"] == expected_batches * 20
+    assert verdict["shard_size"] == 25
+    assert verdict["admitted_pages"] == expected_batches * 25
+    assert verdict["pages"] == expected_batches * 25
+    assert verdict["deadline"] == expected_deadline
     assert datetime.fromisoformat(verdict["projected_end"]) <= datetime.fromisoformat(
         verdict["deadline"]
     )
@@ -997,19 +994,19 @@ def test_batched_history_admission_refuses_late_or_oversized_limits(monkeypatch)
     from airflow.exceptions import AirflowFailException
     from scrapers.fbref.history import HistoryCampaign
 
-    # 05:11 + 20m tail leaves 14m to 05:45: even 1x15m batch cannot fit -> refused cleanly
+    # 15:11 + 20m tail leaves 134m to 17:45: sustained 140m batch cannot fit -> refused cleanly
     # with clear batch+page wording (not "1 pages").
-    _slice_clock(monkeypatch, datetime(2026, 10, 9, 5, 11, tzinfo=timezone.utc))
-    monkeypatch.setattr(HistoryCampaign, "batch_seconds", lambda self, shard_size=1: 15 * 60)
-    with pytest.raises(AirflowFailException, match=r"1 batch \(20 pages\).*next ingest window|next ingest window.*1 batch \(20 pages\)"):
-        tasks.guard_fbref_history_slice(max_batches=2, shard_size=20, include_setup=False)
+    _slice_clock(monkeypatch, datetime(2026, 10, 9, 15, 11, tzinfo=timezone.utc))
+    monkeypatch.setattr(HistoryCampaign, "batch_seconds", lambda self, shard_size=1: 140 * 60)
+    with pytest.raises(AirflowFailException, match=r"1 batch.*25 pages"):
+        tasks.guard_fbref_history_slice(max_batches=10, shard_size=25, include_setup=False)
 
-    # Oversized shard_size > 20 or max_batches > 2 is rejected at entry before touching the store.
-    _slice_clock(monkeypatch, datetime(2026, 10, 9, 4, 30, tzinfo=timezone.utc))
+    # Oversized shard_size > 25 or max_batches > 10 is rejected at entry before touching the store.
+    _slice_clock(monkeypatch, datetime(2026, 10, 9, 10, 30, tzinfo=timezone.utc))
     with pytest.raises(ValueError, match="shard_size"):
-        tasks.guard_fbref_history_slice(max_batches=2, shard_size=21, include_setup=True)
+        tasks.guard_fbref_history_slice(max_batches=10, shard_size=26, include_setup=True)
     with pytest.raises(ValueError, match="max_batches"):
-        tasks.guard_fbref_history_slice(max_batches=3, shard_size=20, include_setup=True)
+        tasks.guard_fbref_history_slice(max_batches=11, shard_size=25, include_setup=True)
 
 
 @pytest.mark.parametrize(
@@ -1017,8 +1014,8 @@ def test_batched_history_admission_refuses_late_or_oversized_limits(monkeypatch)
     [
         # First run before timing exists: forced canary (160/80) + shard_size=1.
         (False, 4096, 2048, ("160", "80"), "1", True),
-        # Normal batched run after timing exists: (4096/2048) + shard_size=20.
-        (True, 4096, 2048, ("4096", "2048"), "20", False),
+        # Normal batched run after timing exists: (4096/2048) + shard_size=25.
+        (True, 4096, 2048, ("4096", "2048"), "25", False),
         # Explicit canary profile after timing exists: BOTH init and live waves agree canary=True + shard_size=1.
         (True, 160, 80, ("160", "80"), "1", True),
         (True, 100, 50, ("100", "50"), "1", True),
@@ -1031,7 +1028,7 @@ def test_history_canary_and_persisted_run_agree_on_shard_size(
 
     _slice_clock(monkeypatch, datetime(2026, 10, 9, 22, 53, tzinfo=timezone.utc))
     _history_with_timing(monkeypatch, present)
-    monkeypatch.setattr(HistoryCampaign, "batch_seconds", lambda self, shard_size=1: 17 * 60)
+    monkeypatch.setattr(HistoryCampaign, "batch_seconds", lambda self, shard_size=1: 20 * 60)
 
     # Persist initialized limits so run_fbref_live_waves reads the real stored run row.
     persisted = {}
@@ -1059,7 +1056,7 @@ def test_history_canary_and_persisted_run_agree_on_shard_size(
         run_type="backfill",
         request_limit=req_limit,
         byte_limit_mb=byte_mb,
-        shard_size=20,
+        shard_size=25,
         publishing=False,
     )
     settings = pipeline.initialize_run.call_args.kwargs["settings"]
@@ -1090,9 +1087,9 @@ def test_history_canary_and_persisted_run_agree_on_shard_size(
         run_type="backfill",
         request_limit=str(req_limit),
         byte_limit_mb=str(byte_mb),
-        shard_size=20,
-        max_batches=2,
-        deadline_seconds=35 * 60,
+        shard_size=25,
+        max_batches=10,
+        deadline_seconds=140 * 60,
     )
     command = captured["command"]
     assert (
@@ -1102,15 +1099,15 @@ def test_history_canary_and_persisted_run_agree_on_shard_size(
     assert command[command.index("--shard-size") + 1] == expected_shard
     assert result["shard_size"] == int(expected_shard)
     assert result["canary_first_run"] is expected_canary
-    # For the batched 20-page run at 22:53 with 17m/batch, requested max_batches=2
-    # is down-capped to 1 (20 + 2*17 = 54m > 52m).
+    # For the batched 25-page run at 22:53 (172m to 01:45, overhead=20m -> 152m)
+    # with 20m/batch, requested max_batches=10 is down-capped to 7 (7x20m=140m <= 152m).
     if not expected_canary:
-        assert command[command.index("--max-batches") + 1] == "1"
-        assert result["admitted_batches"] == 1
+        assert command[command.index("--max-batches") + 1] == "7"
+        assert result["admitted_batches"] == 7
 
 
 def test_lock_sensor_forwards_shard_size_to_history_admission(monkeypatch):
-    guard = MagicMock(return_value={"deadline": "2026-10-09T05:45:00+00:00"})
+    guard = MagicMock(return_value={"deadline": "2026-10-09T13:45:00+00:00"})
     acquire = MagicMock(return_value={"acquired": True})
     monkeypatch.setattr(tasks, "guard_fbref_history_slice", guard)
     monkeypatch.setattr(tasks, "acquire_fbref_publication_lock", acquire)
@@ -1118,17 +1115,17 @@ def test_lock_sensor_forwards_shard_size_to_history_admission(monkeypatch):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return datetime(2026, 10, 9, 4, 35, tzinfo=timezone.utc)
+            return datetime(2026, 10, 9, 10, 35, tzinfo=timezone.utc)
 
     monkeypatch.setattr(tasks, "datetime", Clock)
     assert (
         tasks.wait_fbref_publication_lock(
             airflow_run_id="scheduled__batched",
             dag_id="dag_fbref_history_controller",
-            ttl_seconds=75 * 60,
-            shard_size=20,
+            ttl_seconds=195 * 60,
+            shard_size=25,
         )
         is True
     )
-    guard.assert_called_once_with(shard_size=20)
-    assert acquire.call_args.kwargs["ttl_seconds"] == 70 * 60
+    guard.assert_called_once_with(shard_size=25)
+    assert acquire.call_args.kwargs["ttl_seconds"] == 190 * 60

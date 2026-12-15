@@ -39,15 +39,18 @@ from scrapers.fbref.settings import (
 )
 
 from utils.fbref_current_windows import (
+    CURRENT_RESERVATION_HEADROOM_SECONDS,
     HISTORY_MAX_BATCHES,
     HISTORY_MAX_SHARD_SIZE,
     HISTORY_RECOVERY_DEADLINE_SECONDS,
     HISTORY_SLICE_ADMISSION_MINUTES,
+    HISTORY_SLICE_DURATION_MINUTES,
     HISTORY_SLICE_HOURS_UTC,
     HISTORY_SLICE_START_MINUTE,
     HISTORY_SLICE_WAVE_ADMISSION_MINUTES,
     HISTORY_WAVE_DEADLINE_SECONDS,
     RECOVERY_WAVE_DEADLINE_SECONDS,
+    SMALL_WAVE_DEADLINE_SECONDS,
     current_window_reservations,
     history_slice_window,
 )
@@ -2900,13 +2903,30 @@ def fbref_reparse_stop_at(
     if history_slice_window(at) is not None:
         return at
     max_seconds = FBREF_REPARSE_MAX_SECONDS
-    current_starts = []
-    for start, end in current_window_reservations(at):
-        if night_slot and start.hour == FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC:
-            if night_max_seconds and start - timedelta(
-                seconds=night_max_seconds + FBREF_REPARSE_STOP_MARGIN_SECONDS
-            ) <= at < end:
+    midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    if night_slot and night_max_seconds:
+        for day in (-1, 0, 1):
+            night_start = midnight + timedelta(
+                days=day, hours=FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC
+            )
+            night_end = night_start + timedelta(
+                seconds=SMALL_WAVE_DEADLINE_SECONDS
+                + CURRENT_RESERVATION_HEADROOM_SECONDS
+            )
+            if (
+                night_start
+                - timedelta(
+                    seconds=int(night_max_seconds)
+                    + FBREF_REPARSE_STOP_MARGIN_SECONDS
+                )
+                <= at
+                < night_end
+            ):
                 max_seconds = max(max_seconds, int(night_max_seconds))
+                break
+    current_starts = []
+    for start, _end in current_window_reservations(at):
+        if night_slot and start.hour == FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC:
             continue
         current_starts.append(start)
     for start in current_starts:
@@ -2914,7 +2934,6 @@ def fbref_reparse_stop_at(
             seconds=FBREF_REPARSE_CURRENT_START_GRACE_SECONDS
         ):
             return at
-    midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
     history_starts = [
         midnight + timedelta(
             days=day, hours=hour, minutes=HISTORY_SLICE_START_MINUTE
@@ -3396,9 +3415,12 @@ def guard_fbref_history_slice(
         if include_setup
         else HISTORY_SLICE_WAVE_ADMISSION_MINUTES
     )
-    if history_slice_window(now, admission_minutes=admission_minutes) is None:
+    window = history_slice_window(now, admission_minutes=admission_minutes)
+    if window is None:
         windows = _format_history_slice_windows(admission_minutes)
         raise AirflowFailException(f"FBref history admission is restricted to UTC windows {windows}")
+    slice_start, _ = window
+    slice_deadline = slice_start + timedelta(minutes=HISTORY_SLICE_DURATION_MINUTES)
     ceiling = _normalize_live_batch_count(max_batches)
     if ceiling > HISTORY_MAX_BATCHES:
         raise ValueError(
@@ -3441,8 +3463,24 @@ def guard_fbref_history_slice(
         except AirflowFailException as exc:
             refusal = exc
             continue
+        current_deadline = datetime.fromisoformat(verdict["deadline"])
+        effective_deadline = min(current_deadline, slice_deadline)
+        projected_end = datetime.fromisoformat(verdict["projected_end"])
+        if projected_end > effective_deadline:
+            work_label = (
+                f"{admitted} batch(es) ({admitted * normalized_shard} pages)"
+                if normalized_shard > 1
+                else f"{admitted + extra_recovery_pages} pages"
+            )
+            refusal = AirflowFailException(
+                "FBref historical run would exceed its slice deadline: "
+                f"{work_label} ≈ {verdict['projected_minutes']} min, ends "
+                f"{projected_end.isoformat()} > {effective_deadline.isoformat()}"
+            )
+            continue
         result = {
             **verdict,
+            "deadline": effective_deadline.isoformat(),
             "admitted_batches": admitted,
             "shard_size": normalized_shard,
             "admitted_pages": admitted * normalized_shard,
