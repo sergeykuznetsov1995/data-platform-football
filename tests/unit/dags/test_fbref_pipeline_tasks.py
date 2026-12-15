@@ -3924,7 +3924,8 @@ def test_history_window_guard_passes_a_small_evening_run():
     assert verdict["pages"] == 4
     # Fetch + parse: 30 минут накладных + 4 × 180 секунд.
     assert verdict["projected_minutes"] == 42
-    assert verdict["deadline"] == "2026-08-12T23:45:00+00:00"
+    # Next current window after 22:30 UTC is 06:00 UTC next day (-15m -> 05:45 UTC).
+    assert verdict["deadline"] == "2026-08-13T05:45:00+00:00"
 
 
 @pytest.mark.unit
@@ -4079,7 +4080,7 @@ def test_finalizer_keeps_a_nonpublishing_run_red_when_validation_failed(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour", [0, 6, 12, 18])
+@pytest.mark.parametrize("hour", [6, 18])
 @pytest.mark.parametrize("offset_seconds", [0, 60, 10800, 16199])
 def test_history_guard_blocks_active_reserved_windows(hour, offset_seconds):
     from datetime import timedelta
@@ -4094,7 +4095,7 @@ def test_history_guard_blocks_active_reserved_windows(hour, offset_seconds):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour", [0, 6, 18])
+@pytest.mark.parametrize("hour", [6, 18])
 def test_history_guard_opens_at_small_reservation_end(hour):
     from datetime import timedelta
 
@@ -4103,13 +4104,13 @@ def test_history_guard_opens_at_small_reservation_end(hour):
         max_batches=1, shard_size=1, overhead_minutes=0,
         now=start + timedelta(hours=4, minutes=30),
     )
-    assert verdict["ingest_window_start"] == (start + timedelta(hours=6)).isoformat()
-    assert verdict["deadline"] == (start + timedelta(hours=5, minutes=45)).isoformat()
+    assert verdict["ingest_window_start"] == (start + timedelta(hours=12)).isoformat()
+    assert verdict["deadline"] == (start + timedelta(hours=11, minutes=45)).isoformat()
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("at", ["2026-10-01T17:59:59+00:00", "2026-10-01T18:00:00+00:00"])
-def test_history_guard_large_reservation_joins_evening_window(at):
+@pytest.mark.parametrize("at", ["2026-10-01T18:00:00+00:00", "2026-10-01T22:29:59+00:00"])
+def test_history_guard_blocks_evening_window_boundaries(at):
     from airflow.exceptions import AirflowFailException
 
     with pytest.raises(AirflowFailException, match="reserved ingest window"):
@@ -4120,13 +4121,13 @@ def test_history_guard_large_reservation_joins_evening_window(at):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("hour", [0, 6, 18])
+@pytest.mark.parametrize("hour", [6, 18])
 def test_history_guard_next_window_deadline_exact_boundary(hour):
     from datetime import timedelta
     from airflow.exceptions import AirflowFailException
 
     start = datetime(2026, 10, 1, hour, tzinfo=timezone.utc)
-    last_start = start + timedelta(hours=5, minutes=42)
+    last_start = start + timedelta(hours=11, minutes=42)
     kwargs = dict(max_batches=1, shard_size=1, overhead_minutes=0)
     verdict = fbref_pipeline_tasks.guard_fbref_history_window(now=last_start, **kwargs)
     assert verdict["projected_end"] == verdict["deadline"]
@@ -4142,8 +4143,8 @@ def test_history_guard_normalizes_utc_and_rolls_day():
         max_batches=1, shard_size=1, overhead_minutes=0,
         now=datetime.fromisoformat("2026-10-02T00:30:00+02:00"),
     )
-    assert verdict["ingest_window_start"] == "2026-10-02T00:00:00+00:00"
-    assert verdict["deadline"] == "2026-10-01T23:45:00+00:00"
+    assert verdict["ingest_window_start"] == "2026-10-02T06:00:00+00:00"
+    assert verdict["deadline"] == "2026-10-02T05:45:00+00:00"
 
 
 @pytest.mark.unit
@@ -4312,19 +4313,19 @@ def test_reparse_drain_does_nothing_when_no_window_remains(monkeypatch):
 @pytest.mark.parametrize(
     ("now", "stop"),
     [
-        # Current at 00:00 queues first: no work in its first 30 minutes.
-        ("00:10", "00:10"),
-        # After current: capped at 2 h.
+        # Current at 06:00 queues first: no work in its first 30 minutes.
+        ("06:10", "06:10"),
+        # Night gap (01:00): capped at 2 h before 06:00 current.
         ("01:00", "03:00"),
-        # Stops 45 min before the 04:30 history slice.
-        ("02:30", "03:45"),
-        # Inside the history admission window.
-        ("04:40", "04:40"),
+        # Stops 45 min before the 14:30 history slice.
+        ("12:30", "13:45"),
+        # Inside the 14:30 history admission window.
+        ("14:40", "14:40"),
         # Stops 45 min before the 06:00 current window.
         ("05:00", "05:15"),
         ("05:30", "05:30"),
-        # Late evening: 45 min before the next day's 00:00 current.
-        ("23:00", "23:15"),
+        # Evening before 22:30 history slice: 45 min margin -> 21:45.
+        ("21:00", "21:45"),
     ],
 )
 def test_reparse_stop_yields_to_current_and_history_windows(now, stop):
@@ -4538,22 +4539,22 @@ def test_current_slot_collects_unless_every_condition_holds(
 
 
 @pytest.mark.unit
-def test_reparse_stop_ignores_the_handed_over_night_current_start():
+def test_reparse_stop_respects_night_slot_and_current_boundaries():
     day = datetime(2026, 11, 3, tzinfo=timezone.utc)
     stop = fbref_pipeline_tasks.fbref_reparse_stop_at
 
-    # 00:10 is a current start grace, unless the slot is re-parse's.
-    assert stop(day + timedelta(minutes=10)) == day + timedelta(minutes=10)
+    # 06:10 is a current start grace, even with night_slot=True.
+    assert stop(day + timedelta(hours=6, minutes=10)) == day + timedelta(hours=6, minutes=10)
+    # 00:10 with night_slot=True gets the full 2h cap (or night_max_seconds when provided).
     assert stop(day + timedelta(minutes=10), night_slot=True) == (
         day + timedelta(hours=2, minutes=10)
     )
-    # 23:00: next boundary is the 04:30 history slice, capped at 2 h.
+    assert stop(day + timedelta(minutes=10), night_slot=True, night_max_seconds=9900) == (
+        day + timedelta(minutes=10, seconds=9900)
+    )
+    # 23:00: next boundary is 06:00 current (-45m -> 05:15), capped at 2 h.
     assert stop(day + timedelta(hours=23), night_slot=True) == (
         day + timedelta(days=1, hours=1)
-    )
-    # 03:00: history 04:30 minus 45 min stays a boundary.
-    assert stop(day + timedelta(hours=3), night_slot=True) == (
-        day + timedelta(hours=3, minutes=45)
     )
     # The 06:00 current window stays a boundary too.
     assert stop(day + timedelta(hours=5), night_slot=True) == (
@@ -4593,7 +4594,7 @@ def test_handed_over_night_is_used_whole_by_chained_reparse_runs(monkeypatch):
     import dag_reparse_fbref as reparse_dag
 
     start = datetime(2026, 11, 5, 22, 55, tzinfo=timezone.utc)
-    stop = datetime(2026, 11, 6, 3, 45, tzinfo=timezone.utc)
+    stop = datetime(2026, 11, 6, 5, 15, tzinfo=timezone.utc)
     clock = {"now": start}
 
     class FakeDatetime(datetime):
@@ -4674,7 +4675,7 @@ def test_handed_over_night_is_used_whole_by_chained_reparse_runs(monkeypatch):
             runs[-1].append(current)
         else:
             runs.append([current])
-    assert len(runs) == 2
+    assert len(runs) == 3
     assert all(
         run[-1][1] - run[0][0] <= timedelta(seconds=ttl - 15 * 60)
         for run in runs
@@ -4697,7 +4698,7 @@ def test_reparse_lock_wait_is_unchanged_without_the_night_slot(monkeypatch):
     # Off the night slot the 2 h cap stays even with a TTL given.
     assert fbref_pipeline_tasks.fbref_reparse_stop_at(
         day + timedelta(hours=23), night_max_seconds=9900
-    ) == day + timedelta(hours=23, minutes=15)
+    ) == day + timedelta(days=1, hours=1)
     assert fbref_pipeline_tasks.fbref_reparse_stop_at(
         day + timedelta(hours=1), night_max_seconds=9900
     ) == day + timedelta(hours=3)
