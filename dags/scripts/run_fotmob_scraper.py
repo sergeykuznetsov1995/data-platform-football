@@ -1084,6 +1084,9 @@ def _build_native_service(args, run_id: str):
     )
     # fotmob.com rejects unsigned /api/data/* requests since 2026-12-01 (#2514).
     transport.enable_request_signature()
+    # fotmob.com answers /api/data/* without a browser-issued Turnstile pass
+    # with 403 TURNSTILE_SILENT since 2026-12-15 (#2689).
+    transport.enable_turnstile_pass()
     repository = FotMobRepository(
         # Тот же IcebergWriter, но соединение подписано полосой и раном:
         # без этого запросы обеих полос неотличимы в очереди Trino (#1284).

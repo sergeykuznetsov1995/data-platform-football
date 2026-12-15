@@ -264,6 +264,7 @@ class TestRunnerWiring:
 
         captured: dict = {}
         signature_enabled: list[bool] = []
+        pass_enabled: list[bool] = []
 
         class _Repository:
             def __init__(self, **kwargs):
@@ -274,7 +275,9 @@ class TestRunnerWiring:
             transport_mod,
             "FotMobTransport",
             lambda **kwargs: SimpleNamespace(
-                enable_request_signature=lambda: signature_enabled.append(True), **kwargs
+                enable_request_signature=lambda: signature_enabled.append(True),
+                enable_turnstile_pass=lambda: pass_enabled.append(True),
+                **kwargs,
             ),
         )
         monkeypatch.setattr(
@@ -308,8 +311,10 @@ class TestRunnerWiring:
         assert isinstance(writer, FotMobIcebergWriter)
         assert writer.run_id == "run-from-parameter"
         assert captured["write_guard"] is mod._writer_lock
-        # /api/data/* is rejected without the x-mas signature (#2514).
+        # /api/data/* is rejected without the x-mas signature (#2514) and,
+        # since 2026-12-15, without the browser-issued Turnstile pass (#2689).
         assert signature_enabled == [True]
+        assert pass_enabled == [True]
 
 class _Authority:
     def __init__(self):
