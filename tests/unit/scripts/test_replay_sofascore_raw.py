@@ -1870,3 +1870,253 @@ def test_universe_key_keeps_scope_key_when_nothing_passes(monkeypatch):
 
     assert key == "week-2026-W30"
     assert tried == ["week-2026-W30", "day-2026-07-17"]
+
+
+def test_run_replay_scope_preloads_manifest_scope_once(tmp_path, monkeypatch):
+    from dags.scripts.replay_sofascore_raw import run_replay_scope
+    from scrapers.sofascore.adapters import (
+        MANIFEST_COLUMNS,
+        TrinoManifestStore,
+        manifest_to_row,
+    )
+    from scrapers.sofascore.manifest import BatchingManifestStore
+    from scrapers.sofascore.pipeline import CaptureRuntime, DeferredCaptureSink
+    from tests.unit.scrapers.test_sofascore_season_pipeline import _engine
+
+    seed, records = _seed_replay_scope(
+        tmp_path,
+        mode="drain",
+        include_match=False,
+        include_players=False,
+    )
+    select_calls = []
+    upserted_frames = []
+
+    class _CountingManager:
+        catalog = "iceberg"
+
+        def create_schema(self, schema):
+            return None
+
+        def _execute(self, sql, fetch=False, params=None):
+            if fetch and sql.lstrip().upper().startswith("SELECT"):
+                select_calls.append((sql, params))
+                rows = [
+                    tuple(manifest_to_row(rec)[col] for col in MANIFEST_COLUMNS)
+                    for rec in records
+                ]
+                return rows
+            return []
+
+        def insert_dataframe_atomic(self, schema, table, frame, merge_keys=None):
+            upserted_frames.append(frame)
+
+    trino_store = TrinoManifestStore(
+        _CountingManager(), ensure_table=False
+    )
+    batched_store = BatchingManifestStore(trino_store, max_pending=200)
+    engine, transport = _engine(
+        tmp_path,
+        raw_store=seed.raw_store,
+        manifest_store=batched_store,
+        sink=DeferredCaptureSink(),
+    )
+    runtime = CaptureRuntime(engine, batched_store, seed.raw_store)
+    _patch_replay_writers(monkeypatch)
+
+    result = run_replay_scope(
+        ("17", "76986", "final"),
+        mode="drain",
+        capture_runtime=runtime,
+        records=records,
+    )
+
+    assert result["errors"] == []
+    assert (
+        result["status_counts"]["success"]
+        + result["status_counts"]["legitimate_empty"]
+        == len(records)
+    )
+    assert result["status_counts"]["deferred"] == 0
+    assert result["source_request_count"] == 0
+    assert transport.calls == 0
+    # One scope-wide preload SELECT serves replay, finalize and status counts.
+    assert len(select_calls) == 1
+    assert select_calls[0][1] == ("17", "76986")
+    assert len(upserted_frames) == 1
+
+
+def test_drain_commits_complete_matches_and_defers_incomplete_match(
+    tmp_path, monkeypatch
+):
+    from dags.scripts.replay_sofascore_raw import run_replay_scope
+    from scrapers.sofascore.pipeline import (
+        build_event_spec,
+        ingest_prefetched_records,
+    )
+    from tests.unit.scrapers.test_sofascore_pipeline import (
+        _match_batch_runtime,
+        _record as _event_record,
+    )
+
+    # Seed one complete match ("14023925") with all 5 endpoints deferred.
+    seed, _, _ = _match_batch_runtime(tmp_path, ["14023925"], None)
+    # Seed a second match ("14023926") missing statistics/shotmap/incidents.
+    partial_specs = {
+        ("14023926", ep): build_event_spec(
+            source_tournament_id=17,
+            source_season_id=76986,
+            target_id=14023926,
+            endpoint=ep,
+            freshness_key="final",
+            paid_proxy=False,
+        )
+        for ep in ("event", "lineups")
+    }
+    ingest_prefetched_records(
+        seed,
+        specs=partial_specs,
+        records={
+            "14023926:event": {**_event_record("event"), "match_id": 14023926},
+            "14023926:lineups": {
+                **_event_record("lineups"),
+                "match_id": 14023926,
+            },
+        },
+    )
+    records = seed.manifest_store.list_for_scope("17", "76986")
+    runtime, transport = _fresh_replay_runtime(seed, tmp_path)
+    _, saved = _patch_replay_writers(monkeypatch)
+
+    result = run_replay_scope(
+        ("17", "76986", "final"),
+        mode="drain",
+        capture_runtime=runtime,
+        records=records,
+    )
+
+    assert result["phases"]["matches"]["ran"] is True
+    assert result["phases"]["matches"]["targets"] == ["14023925"]
+    assert result["phases"]["matches"]["incomplete_targets"] == ["14023926"]
+    assert "sofascore_events" in saved
+    assert "sofascore_lineups" in saved
+    assert result["status_counts"]["success"] == 5
+    assert result["status_counts"]["deferred"] == 2
+    # Fail closed: incomplete match still surfaces an explicit error.
+    assert any("14023926" in err for err in result["errors"])
+    assert result["source_request_count"] == 0
+    assert transport.calls == 0
+
+
+def test_drain_all_incomplete_matches_skips_runner_fail_closed(
+    tmp_path, monkeypatch
+):
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.scripts.replay_sofascore_raw import run_replay_scope
+    from scrapers.sofascore.pipeline import ingest_prefetched_records
+    from tests.unit.scrapers.test_sofascore_pipeline import (
+        _record as _event_record,
+        _runtime,
+        _spec,
+    )
+
+    seed, _ = _runtime(tmp_path)
+    spec = _spec("lineups")
+    ingest_prefetched_records(
+        seed,
+        specs={("14023925", "lineups"): spec},
+        records={"14023925:lineups": _event_record("lineups")},
+    )
+    records = seed.manifest_store.list_for_scope("17", "76986")
+    runtime, transport = _fresh_replay_runtime(seed, tmp_path)
+    _patch_replay_writers(monkeypatch)
+    called = []
+    monkeypatch.setattr(
+        runner, "_run_match_capture", lambda *a, **kw: called.append((a, kw))
+    )
+
+    result = run_replay_scope(
+        ("17", "76986", "final"),
+        mode="drain",
+        capture_runtime=runtime,
+        records=records,
+    )
+
+    assert called == []
+    assert result["phases"]["matches"]["ran"] is False
+    assert result["phases"]["matches"]["reason"] == "incomplete_match_raw"
+    assert result["phases"]["matches"]["incomplete_targets"] == ["14023925"]
+    assert result["status_counts"]["deferred"] == 1
+    assert any("14023925" in err for err in result["errors"])
+    assert result["source_request_count"] == 0
+    assert transport.calls == 0
+
+
+def test_drain_commits_complete_players_and_defers_incomplete_player(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from dags.scripts.replay_sofascore_raw import run_replay_scope
+    from scrapers.sofascore.pipeline import (
+        build_player_spec,
+        ingest_prefetched_records,
+    )
+    from tests.unit.scrapers.test_sofascore_pipeline import _player_records_for
+    from tests.unit.scrapers.test_sofascore_season_pipeline import (
+        PLAYER_EVIDENCE_CASES,
+        _payload,
+    )
+
+    seed, _ = _seed_replay_scope(
+        tmp_path,
+        mode="drain",
+        include_match=False,
+        include_players=True,
+        payload_overrides={
+            "participants": json.dumps(
+                _payload(PLAYER_EVIDENCE_CASES)["full_participants"]
+            ).encode()
+        },
+    )
+    # Add a second player ("22222") with only player_profile (missing stats).
+    partial_spec = build_player_spec(
+        source_tournament_id=17,
+        source_season_id=76986,
+        target_id=22222,
+        endpoint="player_profile",
+        freshness_key="final",
+        paid_proxy=False,
+    )
+    ingest_prefetched_records(
+        seed,
+        specs={("22222", "player_profile"): partial_spec},
+        records={
+            "22222:player_profile": _player_records_for("22222")[
+                "22222:player_profile"
+            ]
+        },
+    )
+    records = seed.manifest_store.list_for_scope("17", "76986")
+    runtime, transport = _fresh_replay_runtime(seed, tmp_path)
+    _, saved = _patch_replay_writers(monkeypatch)
+
+    result = run_replay_scope(
+        ("17", "76986", "final"),
+        mode="drain",
+        capture_runtime=runtime,
+        records=records,
+    )
+
+    assert result["phases"]["players"]["ran"] is True
+    assert result["phases"]["players"]["targets"] == ["11111"]
+    assert result["phases"]["players"]["incomplete_targets"] == ["22222"]
+    assert "sofascore_player_profile" in saved
+    assert "sofascore_player_season_stats" in saved
+    assert runtime.manifest_store.get(partial_spec.key).status == (
+        ManifestStatus.RETRYABLE_FAILURE
+    )
+    assert result["status_counts"]["deferred"] == 1
+    assert any("22222" in err for err in result["errors"])
+    assert result["source_request_count"] == 0
+    assert transport.calls == 0
