@@ -16,10 +16,15 @@ text below verbatim, so change it only together with that copy):
 * Collected: first V2 success (``state = 'success'``, ``batch_id LIKE
   'ws2-%'``, ``raw_uri IS NOT NULL`` - the ``*_latest_success`` filter) with
   ``events_count > 0`` and ``lineups_count > 0``; its ``completed_at``.
-* Ceiling ("not at the source"): no such success and the latest manifest
-  state is ``not_available`` after its last re-probe (>= 2 verdicts), or in a
-  stage that is not yet ``available`` (its re-probe is the 30-day stage
-  probe).  Counted apart and removed from the percentage base.
+* Ceiling ("not at the source"): no such success and either:
+  - the latest manifest state is ``not_available`` after its last re-probe
+    (>= 2 verdicts), or in a stage that is not yet ``available`` (its re-probe
+    is the 30-day stage probe); or
+  - the latest manifest state is ``terminal`` with ``failure_code =
+    'truncated'`` and ``raw_uri IS NOT NULL`` after at least
+    ``TRUNCATED_MAX_ATTEMPTS`` raw-backed truncated fetches (#1484 / #2473:
+    the source page itself omits part of the match, e.g. only 1st-half events).
+  Counted apart and removed from the percentage base.
 * ok = collected by the deadline; late = collected after it; missing = not
   collected and not ceiling.  pct = ok / (due - ceiling).
 """
@@ -39,6 +44,7 @@ DEADLINE_HOURS = 26
 SCHEDULE_MAX_AGE_HOURS = 48
 CONTENT_MAX_AGE_HOURS = 48
 MISSED_LIMIT = 10
+TRUNCATED_MAX_ATTEMPTS = 3
 
 _CLASS_A_SQL = ", ".join(str(value) for value in sorted(CLASS_A_TOURNAMENT_IDS))
 
@@ -59,7 +65,7 @@ sched AS (
     WHERE rn = 1 AND game_id IS NOT NULL
 ),
 latest AS (
-    SELECT league, season, game_id, state
+    SELECT league, season, game_id, state, failure_code, raw_uri
     FROM iceberg.bronze.whoscored_match_ingest_latest
 ),
 stage_availability AS (
@@ -89,16 +95,34 @@ na_verdicts AS (
     WHERE state = 'not_available'
     GROUP BY league, season, game_id
 ),
+trunc_verdicts AS (
+    SELECT league, season, game_id, COUNT(*) AS verdicts
+    FROM iceberg.bronze.whoscored_match_ingest_manifest
+    WHERE failure_code = 'truncated' AND raw_uri IS NOT NULL
+    GROUP BY league, season, game_id
+),
 due AS (
     SELECT s.league, s.season, s.game_id, s.game, s.region_name,
            s.tournament_name,
            s.date + INTERVAL '26' HOUR AS deadline,
            f.collected_at,
            f.collected_at IS NULL
-               AND COALESCE(l.state = 'not_available', FALSE)
                AND (
-                   COALESCE(n.verdicts, 0) >= 2
-                   OR COALESCE(st.availability, 'unknown') <> 'available'
+                   (
+                       COALESCE(l.state = 'not_available', FALSE)
+                       AND (
+                           COALESCE(n.verdicts, 0) >= 2
+                           OR COALESCE(st.availability, 'unknown') <> 'available'
+                       )
+                   )
+                   OR (
+                       COALESCE(l.state = 'terminal', FALSE)
+                       AND COALESCE(l.failure_code = 'truncated', FALSE)
+                       AND l.raw_uri IS NOT NULL
+                       AND COALESCE(t.verdicts, 0) >= """
+    + str(TRUNCATED_MAX_ATTEMPTS)
+    + """
+                   )
                ) AS ceiling
     FROM sched s
     LEFT JOIN stage_availability st
@@ -110,6 +134,8 @@ due AS (
       ON f.league = s.league AND f.season = s.season AND f.game_id = s.game_id
     LEFT JOIN na_verdicts n
       ON n.league = s.league AND n.season = s.season AND n.game_id = s.game_id
+    LEFT JOIN trunc_verdicts t
+      ON t.league = s.league AND t.season = s.season AND t.game_id = s.game_id
     WHERE s.status NOT IN (2, 5, 7)
       AND COALESCE(st.availability, 'unknown') <> 'unavailable'
       AND s.date + INTERVAL '26' HOUR <= TIMESTAMP '{now}'
