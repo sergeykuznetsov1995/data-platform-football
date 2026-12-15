@@ -34,7 +34,7 @@ UTC = timezone.utc
 DAY = timedelta(days=1)
 MINUTE = timedelta(minutes=1)
 RECEIPT_MINUTES = 3
-RECEIVE_DB_TIMEOUT = 0.25
+RECEIVE_DB_TIMEOUT = 5.0
 RETENTION = 8
 LIMIT = 1440
 MAX_REPORT_BYTES = 4 * 1024 * 1024
@@ -161,6 +161,7 @@ def database(root, create=False, *, timeout=5):
         timeout=timeout,
     )
     try:
+        db.execute(f"PRAGMA busy_timeout = {max(0, int(round(timeout * 1000)))}")
         with db:
             yield db
     finally:
@@ -468,6 +469,7 @@ def classify(event, monitor_user):
 
 def initialize(root):
     with database(root, create=True) as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.executescript(
             """
             CREATE TABLE IF NOT EXISTS store(id INTEGER PRIMARY KEY, token TEXT NOT NULL);
@@ -493,6 +495,7 @@ class Sink:
         self.monitor_user = monitor_user
         self.token = initialize(root)
         self._lock = Lock()
+        self._db_lock = Lock()
         self.ready = True
         self.pruned = None
         self.activate()
@@ -569,7 +572,8 @@ class Sink:
     def gap(self, received_at):
         received = timestamp(received_at)
         try:
-            with database(self.root, timeout=RECEIVE_DB_TIMEOUT) as db:
+            with self._db_lock, database(self.root, timeout=RECEIVE_DB_TIMEOUT) as db:
+                db.execute("BEGIN IMMEDIATE")
                 unknown_day(db, received)
         except sqlite3.Error:
             record_loss(self.root, received.date(), ("unknown_day",))
@@ -598,7 +602,7 @@ class Sink:
         day = end.date()
         meta = event.get("metadata")
         query_id = meta.get("queryId") if isinstance(meta, dict) else None
-        with database(self.root, timeout=RECEIVE_DB_TIMEOUT) as db:
+        with self._db_lock, database(self.root, timeout=RECEIVE_DB_TIMEOUT) as db:
             db.execute("BEGIN IMMEDIATE")
             if self.token != identity(db):
                 raise ValueError("store changed")
@@ -698,13 +702,21 @@ def heartbeat(root, end, status, url):
     start = stop - MINUTE
     if stop > now_utc() or start.date() < now_utc().date() - RETENTION * DAY:
         raise ValueError("heartbeat time")
+    health = None
+    checked = None
+    now = None
+    if status == "ok":
+        try:
+            health = receipt(url)
+            now = now_utc()
+            checked = timestamp(health["checked"])
+        except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError, OverflowError):
+            health = None
     with database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
         ok = False
-        if status == "ok":
+        if health is not None and checked is not None and now is not None:
             try:
-                health = receipt(url)
-                now = now_utc()
-                checked = timestamp(health["checked"])
                 minutes = health["event_minutes"]
                 latest = int(checked.replace(second=0, microsecond=0).timestamp())
                 uptime = health["uptime"]
@@ -726,7 +738,7 @@ def heartbeat(root, end, status, url):
                     )
                     and int(start.timestamp()) in minutes
                 )
-            except (OSError, http.client.HTTPException, KeyError, TypeError, ValueError, OverflowError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 pass
         db.execute(
             """INSERT INTO minutes VALUES (?,?) ON CONFLICT(start)
