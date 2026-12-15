@@ -45,6 +45,16 @@
   [release-1292.env](../../deploy/fotmob/release-1292.env)). Пути машины —
   [fotmob.env.example](../../deploy/fotmob/fotmob.env.example) (`/etc/data-platform/fotmob.env`).
   Общие правила — [контракт автодоставки](../../deploy/shared/auto_deliver_contract.md).
+- Пропуск Turnstile ([#2689](https://github.com/sergeykuznetsov1995/data-platform-football/issues/2689)):
+  с `15.12.2026` `/api/data/*` без cookie `turnstile_verified` получает с edge-функции CloudFront
+  `403 {"code":"TURNSTILE_SILENT"}`. Пропуск подписан сайтом, его один раз получает браузер Camoufox
+  (движок SofaScore и FBref, рецепт [camoufox_fetch.py](../../scrapers/fbref/camoufox_fetch.py));
+  волны только показывают его. Хранится в `/tmp/fotmob-turnstile-pass/pass.json` (`0600`, общий для
+  всех процессов контура; путь — `FOTMOB_TURNSTILE_STATE_PATH`) примерно `7` суток. Браузер запускается
+  один на контур (`flock`), не запускается при `MemAvailable < 6 ГБ` и `15 минут` после неудачи;
+  волна без пропуска останавливается как раньше — серия `403` → `ban`. Код —
+  [turnstile_pass.py](../../scrapers/fotmob/turnstile_pass.py); в статистике транспорта
+  `turnstile_rejections`, `turnstile_refreshes`, `turnstile_refresh_failures`, `turnstile_last_error`.
 
 ## Как запустить и остановить
 
@@ -77,6 +87,9 @@ docker exec fotmob-airflow-scheduler pgrep -af run_fotmob_scraper.py
 docker exec fotmob-airflow-metadb psql -U airflow -d airflow -c \
   "SELECT dag_id, is_paused, has_import_errors, last_parsed_time FROM dag WHERE dag_id LIKE '%fotmob%' ORDER BY 1"
 docker exec fotmob-airflow-metadb psql -U airflow -d airflow -At -c "SELECT count(*) FROM import_error"
+docker exec fotmob-airflow-scheduler python -c \
+  "import json; s = json.load(open('/tmp/fotmob-turnstile-pass/pass.json')); \
+print({k: s.get(k) for k in ('expires_at', 'last_failure_at', 'last_error')})"  # без значения
 ```
 
 - Рост манифеста и долг «матч сыгран, карточки нет» показывают хостовые сигналы:
