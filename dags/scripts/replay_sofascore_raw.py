@@ -36,6 +36,7 @@ from scrapers.sofascore.manifest import (
     JsonFileManifestStore,
     ManifestKey,
     ManifestStatus,
+    preload_manifest_scope,
 )
 from scrapers.sofascore.raw_replay import (
     MODES,
@@ -88,6 +89,88 @@ _MATCH_ENDPOINTS = (
     "shotmap",
     "incidents",
 )
+
+_MATCH_ENDPOINT_SPECS: tuple[tuple[str, str], ...] = tuple(
+    ("event", endpoint) for endpoint in _MATCH_ENDPOINTS
+)
+
+_PLAYER_ENDPOINT_SPECS: tuple[tuple[str, str], ...] = (
+    ("player", "player_profile"),
+    ("season_player", "player_season_statistics"),
+)
+
+
+def _is_offline_ready_record(record: Optional[EndpointManifest]) -> bool:
+    """True when one manifest record can be replayed offline without network."""
+    if record is None:
+        return False
+    if record.status in (
+        ManifestStatus.NOT_SUPPORTED,
+        ManifestStatus.LEGITIMATE_EMPTY,
+    ):
+        return True
+    if record.status not in (
+        ManifestStatus.SUCCESS,
+        ManifestStatus.RETRYABLE_FAILURE,
+    ):
+        return False
+    status_code = record.http_status
+    if (
+        isinstance(status_code, bool)
+        or not isinstance(status_code, int)
+        or status_code < 200
+        or status_code >= 300
+        or status_code == 204
+    ):
+        return False
+    return bool(
+        (record.raw_content_hash or "").strip()
+        and (record.raw_blob_key or "").strip()
+    )
+
+
+def _partition_offline_ready_targets(
+    store: object,
+    *,
+    source_tournament_id: str,
+    source_season_id: str,
+    target_ids: Sequence[str],
+    endpoint_specs: Sequence[tuple[str, str]],
+    freshness_key: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split target IDs into offline-complete and missing-endpoint targets.
+
+    Preloads the scope manifest index once when supported so checking all
+    endpoint keys uses memory instead of per-endpoint Trino point SELECTs.
+    Returns ``(tuple(target_ids), ())`` when ``store`` does not expose
+    ``get`` so stub runtimes without a manifest store keep their existing
+    behavior unchanged.
+    """
+    getter = getattr(store, "get", None)
+    if not callable(getter):
+        return tuple(target_ids), ()
+    preload_manifest_scope(store, source_tournament_id, source_season_id)
+    ready: list[str] = []
+    incomplete: list[str] = []
+    for target_id in target_ids:
+        complete = True
+        for target_type, endpoint in endpoint_specs:
+            key = ManifestKey(
+                source_tournament_id=source_tournament_id,
+                source_season_id=source_season_id,
+                target_type=target_type,
+                target_id=target_id,
+                endpoint=endpoint,
+                freshness_key=freshness_key,
+            )
+            if not _is_offline_ready_record(getter(key)):
+                complete = False
+                break
+        if complete:
+            ready.append(target_id)
+        else:
+            incomplete.append(target_id)
+    return tuple(ready), tuple(incomplete)
 
 
 class ReplayScopeError(ValueError):
@@ -902,6 +985,36 @@ def _matches_phase(
             "targets": [],
             "errors": [],
         }
+    incomplete_ids: tuple[str, ...] = ()
+    store = getattr(capture_runtime, "manifest_store", None)
+    if mode == "drain" and callable(getattr(store, "get", None)):
+        source_tournament_id = getattr(
+            resolved, "source_tournament_id", None
+        ) or (records[0].key.source_tournament_id if records else "")
+        source_season_id = getattr(resolved, "source_season_id", None) or (
+            records[0].key.source_season_id if records else ""
+        )
+        if source_tournament_id and source_season_id:
+            ids, incomplete_ids = _partition_offline_ready_targets(
+                store,
+                source_tournament_id=source_tournament_id,
+                source_season_id=source_season_id,
+                target_ids=ids,
+                endpoint_specs=_MATCH_ENDPOINT_SPECS,
+                freshness_key=freshness,
+            )
+            if not ids:
+                return {
+                    "ran": False,
+                    "reason": "incomplete_match_raw",
+                    "targets": [],
+                    "incomplete_targets": list(incomplete_ids),
+                    "errors": [
+                        "matches: skipped "
+                        f"{len(incomplete_ids)} incomplete match target(s) "
+                        f"missing raw endpoints: {list(incomplete_ids)}"
+                    ],
+                }
     _assert_replay_season_label(resolved, season_format)
     from dags.scripts import run_sofascore_scraper as runner
 
@@ -949,13 +1062,22 @@ def _matches_phase(
                 report = dict(loaded)
         except (OSError, ValueError):
             report = {}
-    return {
+    errors = list(report.get("errors", []))
+    phase_result: dict[str, Any] = {
         "ran": True,
         "exit_code": exit_code,
         "targets": list(ids),
         "report": report,
-        "errors": report.get("errors", []),
+        "errors": errors,
     }
+    if incomplete_ids:
+        phase_result["incomplete_targets"] = list(incomplete_ids)
+        phase_result["errors"].append(
+            "matches: skipped "
+            f"{len(incomplete_ids)} incomplete match target(s) "
+            f"missing raw endpoints: {list(incomplete_ids)}"
+        )
+    return phase_result
 
 
 def _player_universe_freshness_key(
@@ -1090,6 +1212,40 @@ def _players_phase(
         )
     if freshness is None and records:
         freshness = records[0].key.freshness_key
+    incomplete_ids: tuple[str, ...] = ()
+    store = getattr(capture_runtime, "manifest_store", None)
+    if (
+        mode == "drain"
+        and freshness is not None
+        and callable(getattr(store, "get", None))
+    ):
+        source_tournament_id = getattr(
+            resolved, "source_tournament_id", None
+        ) or (records[0].key.source_tournament_id if records else "")
+        source_season_id = getattr(resolved, "source_season_id", None) or (
+            records[0].key.source_season_id if records else ""
+        )
+        if source_tournament_id and source_season_id:
+            ids, incomplete_ids = _partition_offline_ready_targets(
+                store,
+                source_tournament_id=source_tournament_id,
+                source_season_id=source_season_id,
+                target_ids=ids,
+                endpoint_specs=_PLAYER_ENDPOINT_SPECS,
+                freshness_key=freshness,
+            )
+            if not ids:
+                return {
+                    "ran": False,
+                    "reason": "incomplete_player_raw",
+                    "targets": [],
+                    "incomplete_targets": list(incomplete_ids),
+                    "errors": [
+                        "players: skipped "
+                        f"{len(incomplete_ids)} incomplete player target(s) "
+                        f"missing raw endpoints: {list(incomplete_ids)}"
+                    ],
+                }
     _assert_replay_season_label(resolved, season_format)
     from dags.scripts import run_sofascore_scraper as runner
 
@@ -1140,7 +1296,8 @@ def _players_phase(
                 report = dict(loaded)
         except (OSError, ValueError):
             report = {}
-    return {
+    errors = list(report.get("errors", []))
+    phase_result: dict[str, Any] = {
         "ran": True,
         "exit_code": exit_code,
         "targets": list(ids),
@@ -1148,8 +1305,16 @@ def _players_phase(
         "player_freshness_key": freshness,
         "universe_freshness_key": universe_key,
         "universe_candidates": universe_candidates,
-        "errors": report.get("errors", []),
+        "errors": errors,
     }
+    if incomplete_ids:
+        phase_result["incomplete_targets"] = list(incomplete_ids)
+        phase_result["errors"].append(
+            "players: skipped "
+            f"{len(incomplete_ids)} incomplete player target(s) "
+            f"missing raw endpoints: {list(incomplete_ids)}"
+        )
+    return phase_result
 
 
 def _season_phase(
@@ -1207,6 +1372,11 @@ def _season_phase(
         "errors": [],
     }
     try:
+        preload_manifest_scope(
+            getattr(capture_runtime, "manifest_store", None),
+            resolved.source_tournament_id,
+            resolved.source_season_id,
+        )
         plan = _season_plan(season_records, scope)
         report["planned_endpoints"] = len(plan.specs)
         replayed = replay_season_specs(capture_runtime.engine, plan.specs)
@@ -1428,6 +1598,11 @@ def run_replay_scope(
     else:
         plan_records = tuple(plan.records)
         selected_records = plan_records
+        preload_manifest_scope(
+            getattr(capture_runtime, "manifest_store", None),
+            scope_key.source_tournament_id,
+            scope_key.source_season_id,
+        )
         results["skipped"] = max(0, provided - len(plan_records))
         targets: set[str] = set()
         for record in plan_records:
