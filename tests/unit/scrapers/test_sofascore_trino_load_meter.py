@@ -674,3 +674,83 @@ def test_classify_iceberg_metadata_partition_delete_without_inputs():
         output=None,
     )
     assert meter.classify(ev_del_no_out, None)["uncertain"] is True
+
+
+def test_initialize_enables_wal_and_busy_timeout(tmp_path):
+    root = tmp_path / "wal"
+    meter.initialize(root)
+    with meter.database(root, timeout=meter.RECEIVE_DB_TIMEOUT) as db:
+        mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        busy = db.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert mode.lower() == "wal"
+    assert busy == 5000
+    assert meter.RECEIVE_DB_TIMEOUT >= 5.0
+
+
+def test_concurrent_sink_capture_threads_do_not_drop_events(tmp_path):
+    root = tmp_path / "concurrent"
+    sink = meter.Sink(root)
+    now = meter.now_utc()
+    now_iso = now.isoformat()
+    errors = []
+
+    def worker(tid):
+        try:
+            for i in range(8):
+                ev = _event(
+                    query_id=f"20261215_171200_{tid:02d}{i:02d}_ss",
+                    end_time=now_iso,
+                )
+                sink.capture(ev, now_iso)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(tid,)) for tid in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert list(meter.loss_markers(root)) == []
+    with meter.database(root) as db:
+        count = db.execute("SELECT count(*) FROM events").fetchone()[0]
+    assert count == 64
+
+
+def test_heartbeat_fetches_receipt_before_opening_database(tmp_path, monkeypatch):
+    root = tmp_path / "hb"
+    token = meter.initialize(root)
+    now = meter.now_utc().replace(second=10, microsecond=0)
+    stop = now.replace(second=0, microsecond=0)
+    start = stop - meter.MINUTE
+    order = []
+
+    def fake_receipt(url):
+        order.append("receipt")
+        return {
+            "enabled": True,
+            "ready": True,
+            "store": token,
+            "started": (start - meter.MINUTE).isoformat(),
+            "checked": now.isoformat(),
+            "uptime": 120.0,
+            "event_minutes": [int(start.timestamp())],
+        }
+
+    orig_database = meter.database
+
+    def tracked_database(*args, **kwargs):
+        order.append("database")
+        return orig_database(*args, **kwargs)
+
+    monkeypatch.setattr(meter, "receipt", fake_receipt)
+    monkeypatch.setattr(meter, "database", tracked_database)
+    monkeypatch.setattr(meter, "now_utc", lambda: now)
+
+    meter.heartbeat(root, stop, "ok", "http://127.0.0.1:18084/sofascore-healthz")
+
+    assert order == ["receipt", "database"]
+    with orig_database(root) as db:
+        row = db.execute("SELECT ok FROM minutes WHERE start = ?", (int(start.timestamp()),)).fetchone()
+    assert row == (1,)
