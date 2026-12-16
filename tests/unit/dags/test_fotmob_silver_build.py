@@ -399,7 +399,7 @@ def test_rollback_mode_uses_rollback():
     assert result['to_slot'] == 'a' and result['revision'] == 5
     assert cur.reader == ['a', 5, 'run-9']
     views = [s for s in cur.sql if 'VIEW' in s]
-    assert len(views) == 22 and all('UNION ALL' in s for s in views)
+    assert len(views) == 24 and all('UNION ALL' in s for s in views)
 
 
 def test_unknown_mode_is_rejected():
@@ -552,9 +552,9 @@ def test_all_tables_match_schema_yaml_and_sql_files():
     tables = schema['tables']
     files = {p.name[:-len('.sql.j2')] for p in SQL_DIR.glob('fotmob_*.sql.j2')}
     assert set(build.ALL_TABLES) == set(tables) == files
-    assert len(build.ALL_TABLES) == 22
+    assert len(build.ALL_TABLES) == 24
     context = {t for t, spec in tables.items() if spec['scope'] == 'context'}
-    assert context == set(build.MATCH_TABLES) | set(build.SEASON_CONTEXT_TABLES)
+    assert context == set(build.MATCH_TABLES) | set(build.HEATMAP_TABLES) | set(build.SEASON_CONTEXT_TABLES)
     assert set(build.GLOBAL_TABLES) == set(tables) - context
     for table in context:
         assert tables[table]['partitioning'] == list(build.PARTITION_COLUMNS)
@@ -566,16 +566,167 @@ def test_all_tables_match_schema_yaml_and_sql_files():
 def test_every_template_renders_with_private_scopes(table):
     sql = build.render_scoped_sql(
         table, SQL_DIR, calendar_scope='CAL_SCOPE', payload_scope='PAY_SCOPE',
-        season_scope='SEASON_SCOPE', entity_scope='ENTITY_SCOPE',
+        heatmap_scope='HEATMAP_SCOPE', season_scope='SEASON_SCOPE', entity_scope='ENTITY_SCOPE',
     )
     assert '{{' not in sql and not sql.endswith(';')
-    used = {s for s in ('CAL_SCOPE', 'PAY_SCOPE', 'SEASON_SCOPE', 'ENTITY_SCOPE') if s in sql}
+    used = {
+        s for s in ('CAL_SCOPE', 'PAY_SCOPE', 'HEATMAP_SCOPE', 'SEASON_SCOPE', 'ENTITY_SCOPE')
+        if s in sql
+    }
     if table in build.MATCH_TABLES:
         assert used == {'CAL_SCOPE', 'PAY_SCOPE'}
+    elif table == 'fotmob_match_heatmaps':
+        assert used == {'CAL_SCOPE', 'HEATMAP_SCOPE'}
+    elif table == 'fotmob_match_heatmap_points':
+        assert used == {'CAL_SCOPE', 'PAY_SCOPE', 'HEATMAP_SCOPE'}
     elif table in build.SEASON_CONTEXT_TABLES or table in build.SEASON_GLOBAL_TABLES:
         assert used == {'SEASON_SCOPE'}
     else:
         assert used == {'ENTITY_SCOPE'}
+
+
+def test_heatmap_family_uses_bigint_heatmap_scope_and_skips_seasons_without_heatmaps():
+    cur = FakeCursor(
+        calendar={
+            (47, '2011/2012'): {'2011/2012'},
+            (112, '2026'): {'2026'},
+            (112, '2026 - Apertura'): {'2026', '2026 - Apertura'},
+        },
+        signals={
+            CALENDAR: {
+                (47, '2011/2012'): (TS1, 380),
+                (112, '2026'): (TS1, 100),
+                (112, '2026 - Apertura'): (TS1, 50),
+            },
+            PAYLOADS: {(112, '2026'): (TS1, 100)},
+            build.HEATMAP_ASSETS_VIEW: {(112, '2026'): (TS1, 40)},
+            build.HEATMAP_POINTS_VIEW: {(112, '2026'): (TS1, 50000)},
+            build.HEATMAP_IDENTITIES_VIEW: {(112, '2026'): (TS1, 1200)},
+        },
+    )
+    cfg = _cfg(build.HEATMAP_TABLES)
+    _, rebuilt = _run_family(cur, cfg, 'heatmap')
+    assert rebuilt == 4  # 2 partitions ('2026', '2026 - Apertura') x 2 tables; 2011/2012 skipped
+    assert cur.state_keys('fotmob_match_heatmaps') == [(112, '2026'), (112, '2026 - Apertura')]
+    assert cur.state_keys('fotmob_match_heatmap_points') == [(112, '2026'), (112, '2026 - Apertura')]
+    pts_insert, = [s for s in cur.writes('fotmob_match_heatmap_points') if s.startswith('INSERT')]
+    assert "competition_id = 112 AND source_season_key IN ('2026', '2026 - Apertura')" in pts_insert
+    assert "competition_id = '112' AND source_season_key IN ('2026', '2026 - Apertura')" in pts_insert
+
+
+def test_season_prefixes_build_current_season_and_preserve_older_partitions():
+    cur = FakeCursor(
+        calendar={
+            (47, '2025/2026'): {'2025/2026'},
+            (47, '2026/2027'): {'2026/2027'},
+            (112, '2026 - Apertura'): {'2026', '2026 - Apertura'},
+        },
+        signals={
+            CALENDAR: {
+                (47, '2025/2026'): (TS1, 380),
+                (47, '2026/2027'): (TS1, 150),
+                (112, '2026 - Apertura'): (TS1, 60),
+            },
+            PAYLOADS: {
+                (47, '2025/2026'): (TS1, 380),
+                (47, '2026/2027'): (TS1, 150),
+                (112, '2026'): (TS1, 60),
+            },
+        },
+    )
+    cfg_2026 = build.BuildConfig(
+        sql_dir=SQL_DIR, tables=('fotmob_matches',), season_prefixes=('2026',),
+    )
+    _, rebuilt = _run_family(cur, cfg_2026, 'match')
+    assert rebuilt == 3
+    assert cur.state_keys('fotmob_matches') == [
+        (47, '2026/2027'), (112, '2026'), (112, '2026 - Apertura'),
+    ]
+
+    # Expanding to all seasons builds only 2025/2026 without redoing 2026*.
+    cur.sql.clear()
+    cfg_all = build.BuildConfig(sql_dir=SQL_DIR, tables=('fotmob_matches',))
+    assert build.build_family(cur, cfg_all, 'match', 'a', 'run-2', expected_revision=0) == 1
+    assert cur.state_keys('fotmob_matches') == [
+        (47, '2025/2026'), (47, '2026/2027'), (112, '2026'), (112, '2026 - Apertura'),
+    ]
+
+    # Running again with season_prefixes=('2026',) must NOT delete 2025/2026.
+    cur.sql.clear()
+    assert build.build_family(cur, cfg_2026, 'match', 'a', 'run-3', expected_revision=0) == 0
+    assert cur.writes('fotmob_matches') == []
+    assert (47, '2025/2026') in cur.state_keys('fotmob_matches')
+
+
+def test_season_prefixes_rejects_empty_prefix():
+    with pytest.raises(ValueError, match='season_prefixes'):
+        build.BuildConfig(sql_dir=SQL_DIR, season_prefixes=('',))
+
+
+def test_season_prefixes_allows_ab_switch_when_active_has_only_in_scope_partitions():
+    cur = FakeCursor(
+        calendar={(47, '2025/2026'): {'2025/2026'}, (47, '2026/2027'): {'2026/2027'}},
+        signals={
+            CALENDAR: {(47, '2025/2026'): (TS1, 380), (47, '2026/2027'): (TS1, 150)},
+            PAYLOADS: {(47, '2025/2026'): (TS1, 380), (47, '2026/2027'): (TS1, 150)},
+        },
+    )
+    cfg_2026 = build.BuildConfig(sql_dir=SQL_DIR, tables=('fotmob_matches',), season_prefixes=('2026',))
+    full_2026 = build.BuildConfig(sql_dir=SQL_DIR, season_prefixes=('2026',))
+    _run_family(cur, cfg_2026, 'match', run_id='run-a')
+    cur.tables |= {f'{t}_{s}' for t in build.ALL_TABLES for s in ('a', 'b')}
+    for table in build.ALL_TABLES:
+        cur.views.setdefault(table, reader_view_sql(build.slot_spec(full_2026), table, 'a').split(' AS\n', 1)[1])
+    res_a = build.switch_reader(cur, full_2026, mode='build', expected_revision=0, actor='run-a')
+    assert res_a['to_slot'] == 'a'
+
+    # Second run builds into slot b while active slot a only has 2026/2027 -> allowed.
+    run_b, rebuilt_b = _run_family(cur, cfg_2026, 'match', run_id='run-b')
+    assert run_b['build_slot'] == 'b' and rebuilt_b == 1
+    res_b = build.switch_reader(cur, full_2026, mode='build', expected_revision=1, actor='run-b')
+    assert res_b['to_slot'] == 'b'
+    # Idempotent retry after CAS already landed still succeeds cleanly.
+    retry_b = build.switch_reader(cur, full_2026, mode='build', expected_revision=1, actor='run-b')
+    assert retry_b['switched'] is False and retry_b['to_slot'] == 'b'
+
+
+def test_season_prefixes_refused_if_build_slot_would_drop_active_older_seasons():
+    cur = FakeCursor(
+        calendar={(47, '2025/2026'): {'2025/2026'}, (47, '2026/2027'): {'2026/2027'}},
+        signals={
+            CALENDAR: {(47, '2025/2026'): (TS1, 380), (47, '2026/2027'): (TS1, 150)},
+            PAYLOADS: {(47, '2025/2026'): (TS1, 380), (47, '2026/2027'): (TS1, 150)},
+        },
+    )
+    # Full build into slot a -> switch to a (slot b has NO 2025/2026).
+    _run_family(cur, _cfg(), 'match', run_id='full-a')
+    _switch(cur, 0, 'full-a', 'a')
+
+    # Narrowed season_prefixes=('2026',) targeting empty slot b MUST be refused in prepare_run & switch_reader.
+    cfg_2026 = build.BuildConfig(sql_dir=SQL_DIR, tables=('fotmob_matches',), season_prefixes=('2026',))
+    full_2026 = build.BuildConfig(sql_dir=SQL_DIR, season_prefixes=('2026',))
+    with pytest.raises(RuntimeError, match='season_prefixes refused'):
+        build.prepare_run(cur, cfg_2026)
+    with pytest.raises(RuntimeError, match='season_prefixes refused'):
+        build.switch_reader(cur, full_2026, mode='build', expected_revision=1, actor='bad-b')
+
+    # Once slot b also has full history matching slot a, season_prefixes=('2026',) is safe again,
+    # except when full_rebuild=True or template sha drifted on slot b.
+    run_b, _ = _run_family(cur, _cfg(), 'match', run_id='full-b')
+    assert run_b['build_slot'] == 'b'
+    build.prepare_run(cur, cfg_2026)
+    with pytest.raises(RuntimeError, match='full_rebuild'):
+        build.prepare_run(
+            cur, build.BuildConfig(
+                sql_dir=SQL_DIR, tables=('fotmob_matches',),
+                season_prefixes=('2026',), full_rebuild=True,
+            ),
+        )
+    for row in cur.state:
+        if row['slot'] == 'b' and row['table_name'] == 'fotmob_matches':
+            row['sql_sha'] = 'stale-template-sha'
+    with pytest.raises(RuntimeError, match='template changed'):
+        build.prepare_run(cur, cfg_2026)
 
 
 @pytest.mark.parametrize('table', ['fotmob_competitions', 'fotmob_competition_season_history'])
@@ -681,7 +832,7 @@ def test_switch_refuses_partial_table_set(mode):
     _run_family(cur, _cfg(), 'match')
     cur.tables |= {f'{t}_a' for t in build.ALL_TABLES}
     cur.sql.clear()
-    with pytest.raises(ValueError, match='all 22'):
+    with pytest.raises(ValueError, match='all 24'):
         build.switch_reader(cur, _cfg(), mode=mode, expected_revision=0, actor='run-1')
     assert cur.sql == [] and cur.reader == [None, 0, 'bootstrap']
 

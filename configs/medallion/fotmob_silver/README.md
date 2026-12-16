@@ -6,10 +6,10 @@
 
 | файл | что |
 |---|---|
-| `core_schema.yaml` | 22 таблицы ядра: ключ, партиции, источник, колонки с типом и происхождением, колонки сырого остатка (`raw_json`) |
+| `core_schema.yaml` | 24 таблицы ядра (22 исходных + 2 тепловых карт #2694): ключ, партиции, источник, колонки с типом и происхождением, колонки сырого остатка (`raw_json`) |
 | `field_assignment.tsv` | все 4 929 полей реестра модели 1.1 → `column` (колонка ядра), `raw` (колонка сырого остатка) или `excluded` (с причиной) |
 
-Кто читает: SQL `dags/sql/silver/fotmob_*.sql.j2` (#2017 матчевое семейство, #2018 сезоны/таблицы/рейтинги/плей-офф,
+Кто читает: SQL `dags/sql/silver/fotmob_*.sql.j2` (#2017 матчевое семейство, #2694 тепловые карты, #2018 сезоны/таблицы/рейтинги/плей-офф,
 #2019 игроки/команды/карьера/стоимость/составы/трансферы) и аудит Charter `scripts/audit_silver_charter.py`.
 Тест структуры: `tests/unit/configs/test_fotmob_silver_core_schema.py`.
 
@@ -89,6 +89,11 @@ FotMob отдаёт часть турниров двумя ключами сра
 - в составе — `'<side>:<role>:<index>'` (`home|away`, `starter|sub`, номер в массиве с 1);
 - в статистике игроков — ключ строки состава, найденной по `id` (или по `optaId`, если id нет/0); если
   игрока нет в составе — `'stats:' || <ключ словаря playerStats>`.
+- в точках тепловых карт (`fotmob_match_heatmap_points`, #2694): `player_id` берётся из
+  `fotmob_heatmap_player_identities_current.fotmob_player_id` только при `identity_status = 'matched'`,
+  `points._target_batch_id = identity.heatmap_batch_id` и равенстве
+  `identity.parent_content_hash = parent._payload_sha256` (из `fotmob_match_payloads_current`).
+  В остальных случаях `player_id = NULL`, исходная точка сохраняется.
 
 ## Сопоставление с моделью 1.1 (`field_assignment.tsv`)
 

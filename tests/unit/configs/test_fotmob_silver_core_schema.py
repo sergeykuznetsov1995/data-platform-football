@@ -65,7 +65,7 @@ def test_top_level(schema):
 
 
 def test_table_count_and_names(tables):
-    assert 15 <= len(tables) <= 22
+    assert 15 <= len(tables) <= 24
     assert all(name.startswith('fotmob_') for name in tables)
 
 
@@ -77,7 +77,7 @@ def test_tables_have_required_keys(tables, key):
 
 def test_task_and_scope_values(tables):
     for name, t in tables.items():
-        assert t['task'] in {2017, 2018, 2019}, name
+        assert t['task'] in {2017, 2018, 2019, 2694}, name
         assert t['scope'] in {'context', 'global'}, name
         assert t['sources'] and all(s.startswith('fotmob_') and s.endswith('_current') for s in t['sources']), name
 
@@ -175,7 +175,7 @@ def test_match_family_takes_season_from_calendar_not_payload(tables):
     # Apertura/Clausura. Every match table must take the key from the calendar
     # mapping, and the payload joins without source_season_key (review #2016 D1).
     for name, t in tables.items():
-        if t['task'] != 2017:
+        if t['task'] not in {2017, 2694}:
             continue
         frm = _columns(t)['source_season_key']['from']
         assert frm.startswith('derived:') and 'календар' in frm, name

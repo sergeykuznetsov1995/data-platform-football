@@ -5,13 +5,13 @@ imports: every step takes a DB-API cursor and emits plain Trino SQL, so the DAG
 ``dag_transform_fotmob_silver_v2``, a host-side pilot and the unit tests share
 one contract.
 
-* The 22 core tables (``dags/sql/silver/fotmob_*.sql.j2``) are built into
+* The 24 core tables (``dags/sql/silver/fotmob_*.sql.j2``) are built into
   ``<table>_<slot>`` of the slot readers do not see
   (:func:`silver_slots.inactive_slot`); :func:`switch_reader` publishes one
   state pointer used by permanent views. Separate SQL queries may select
   different versions. Reader barriers drain older transactions before slot
   reuse and publication; writers must be serialized.
-* Context tables (13, partitioned by ``competition_id, source_season_key``) are
+* Context tables (15, partitioned by ``competition_id, source_season_key``) are
   rebuilt per partition with ``DELETE`` + ``INSERT``, in batches of one
   competition.  A partition is rebuilt when its change signal (max
   ``_observed_at``, max ``_ingested_at`` and row count of its bronze
@@ -72,6 +72,9 @@ MATCH_TABLES = (
     'fotmob_match_lineups', 'fotmob_match_player_stats', 'fotmob_match_events',
     'fotmob_shots', 'fotmob_match_momentum',
 )
+HEATMAP_TABLES = (
+    'fotmob_match_heatmaps', 'fotmob_match_heatmap_points',
+)
 SEASON_CONTEXT_TABLES = (
     'fotmob_season_stages', 'fotmob_standings', 'fotmob_season_teams',
     'fotmob_leaderboards', 'fotmob_playoff_brackets',
@@ -82,15 +85,31 @@ GLOBAL_TABLES = (
     'fotmob_player_market_values', 'fotmob_teams', 'fotmob_team_squads',
     'fotmob_transfers',
 )
-ALL_TABLES = MATCH_TABLES + SEASON_CONTEXT_TABLES + GLOBAL_TABLES
-FAMILIES = {'match': MATCH_TABLES, 'season': SEASON_CONTEXT_TABLES, 'global': GLOBAL_TABLES}
+ALL_TABLES = MATCH_TABLES + HEATMAP_TABLES + SEASON_CONTEXT_TABLES + GLOBAL_TABLES
+FAMILIES = {
+    'match': MATCH_TABLES,
+    'heatmap': HEATMAP_TABLES,
+    'season': SEASON_CONTEXT_TABLES,
+    'global': GLOBAL_TABLES,
+}
 PARTITION_COLUMNS = ('competition_id', 'source_season_key')
 
 CALENDAR_VIEW = 'fotmob_matches_current'
 PAYLOAD_VIEW = 'fotmob_match_payloads_current'
+HEATMAP_ASSETS_VIEW = 'fotmob_heatmap_assets_current'
+HEATMAP_POINTS_VIEW = 'fotmob_heatmap_points_current'
+HEATMAP_IDENTITIES_VIEW = 'fotmob_heatmap_player_identities_current'
+HEATMAP_PRIMARY_VIEW = {
+    'fotmob_match_heatmaps': HEATMAP_ASSETS_VIEW,
+    'fotmob_match_heatmap_points': HEATMAP_POINTS_VIEW,
+}
 # Bronze views read by each table; their max(_observed_at)/count(*) is the change signal.
 SIGNAL_SOURCES = {
     **{table: (PAYLOAD_VIEW, CALENDAR_VIEW) for table in MATCH_TABLES},
+    'fotmob_match_heatmaps': (HEATMAP_ASSETS_VIEW, CALENDAR_VIEW),
+    'fotmob_match_heatmap_points': (
+        HEATMAP_POINTS_VIEW, HEATMAP_IDENTITIES_VIEW, PAYLOAD_VIEW, CALENDAR_VIEW,
+    ),
     'fotmob_season_stages': ('fotmob_season_stages_current',),
     'fotmob_standings': ('fotmob_standings_current',),
     'fotmob_season_teams': ('fotmob_season_teams_current',),
@@ -155,6 +174,7 @@ class BuildConfig:
     build_state_table: str = 'iceberg.ops.fotmob_silver_build_state'
     sql_dir: Path = Path('/opt/airflow/dags/sql/silver')
     competitions: tuple[int, ...] = ()
+    season_prefixes: tuple[str, ...] = ()
     tables: tuple[str, ...] = ALL_TABLES
     max_partitions_per_batch: int = 10
     entity_buckets: dict[str, int] | None = None
@@ -168,6 +188,11 @@ class BuildConfig:
                 raise ValueError(f'state table must be <catalog>.<schema>.<table>, got {name!r}')
         object.__setattr__(self, 'sql_dir', Path(self.sql_dir))
         object.__setattr__(self, 'competitions', tuple(int(c) for c in self.competitions))
+        raw_prefixes = tuple(self.season_prefixes)
+        prefixes = tuple(str(p).strip() for p in raw_prefixes)
+        if any(not p for p in prefixes):
+            raise ValueError('season_prefixes must contain non-empty strings')
+        object.__setattr__(self, 'season_prefixes', prefixes)
         tables = tuple(self.tables)
         if not tables:
             raise ValueError('tables must name at least one FotMob Silver table')
@@ -185,6 +210,11 @@ class BuildConfig:
 
     def buckets(self, table: str) -> int:
         return int((self.entity_buckets or {}).get(table, DEFAULT_BUCKETS.get(table, 1)))
+
+    def season_in_scope(self, season_key: str) -> bool:
+        if not self.season_prefixes:
+            return True
+        return any(season_key.startswith(prefix) for prefix in self.season_prefixes)
 
 
 def slot_spec(cfg: BuildConfig) -> SlotSpec:
@@ -224,6 +254,7 @@ def render_scoped_sql(
     *,
     calendar_scope: str = 'TRUE',
     payload_scope: str = 'TRUE',
+    heatmap_scope: str = 'TRUE',
     season_scope: str = 'TRUE',
     entity_scope: str = 'TRUE',
 ) -> str:
@@ -237,6 +268,7 @@ def render_scoped_sql(
         Path(sql_dir) / f'{table}.sql.j2',
         fotmob_calendar_scope=calendar_scope,
         fotmob_payload_scope=payload_scope,
+        fotmob_heatmap_scope=heatmap_scope,
         fotmob_season_scope=season_scope,
         fotmob_entity_scope=entity_scope,
     )
@@ -389,6 +421,22 @@ def context_targets(cur, cfg: BuildConfig, table: str, cache: dict | None = None
         plan = {comp: dict(parts) for comp, parts in cache['plan'].items()}
         for comp, key in signals:  # cards without a calendar row: output under their own key
             plan.setdefault(comp, {}).setdefault(key, frozenset({key}))
+    elif table in HEATMAP_TABLES:
+        if 'plan' not in cache:
+            cache['plan'] = plan_competitions(cur, cfg.competitions)
+        primary_view = HEATMAP_PRIMARY_VIEW[table]
+        primary_key = ('signal', primary_view, True, tuple(cfg.competitions))
+        primary_parts = set(cache.get(primary_key, ()))
+        plan = {}
+        for comp, parts in cache['plan'].items():
+            matched = {
+                key: keys for key, keys in parts.items()
+                if any((comp, k) in primary_parts for k in keys)
+            }
+            if matched:
+                plan[comp] = matched
+        for comp, key in primary_parts:  # heatmap without a calendar row: output under its own key
+            plan.setdefault(comp, {}).setdefault(key, frozenset({key}))
     else:
         plan = {}
         for comp, key in signals:
@@ -501,7 +549,7 @@ def ensure_slot_table(cur, cfg: BuildConfig, table: str, slot: str) -> bool:
     _delete_state(cur, cfg, slot, [table])
     sql = render_scoped_sql(
         table, cfg.sql_dir, calendar_scope='FALSE', payload_scope='FALSE',
-        season_scope='FALSE', entity_scope='FALSE',
+        heatmap_scope='FALSE', season_scope='FALSE', entity_scope='FALSE',
     )
     properties = "format = 'PARQUET'"
     if table not in GLOBAL_TABLES:
@@ -522,6 +570,14 @@ def _batch_sql(cfg: BuildConfig, table: str, comp: int, batch: list, parts: dict
             table, cfg.sql_dir,
             calendar_scope=f'competition_id = {_int(comp)}',
             payload_scope=_partition_where(comp, card_keys, text_competition=True),
+        )
+    elif table in HEATMAP_TABLES:
+        card_keys = set().union(*(parts[key][0] for key in batch))
+        sql = render_scoped_sql(
+            table, cfg.sql_dir,
+            calendar_scope=f'competition_id = {_int(comp)}',
+            payload_scope=_partition_where(comp, card_keys, text_competition=True),
+            heatmap_scope=_partition_where(comp, card_keys, text_competition=False),
         )
     else:
         sql = render_scoped_sql(table, cfg.sql_dir, season_scope=_partition_where(comp, batch))
@@ -557,8 +613,14 @@ def build_context_table(cur, cfg: BuildConfig, table: str, slot: str, run_id: st
     in_scope = (lambda c: c in cfg.competitions) if cfg.competitions else (lambda c: True)
     rebuilt = 0
     for comp in sorted(set(targets) | {c for c, _ in state if c is not None and in_scope(c)}):
-        parts = targets.get(comp, {})
-        gone = sorted(key for c, key in state if c == comp and key not in parts)
+        parts = {
+            key: value for key, value in targets.get(comp, {}).items()
+            if cfg.season_in_scope(key)
+        }
+        gone = sorted(
+            key for c, key in state
+            if c == comp and cfg.season_in_scope(key) and key not in parts
+        )
         if gone:
             log(f'{table} {comp}: dropping vanished partitions {gone}')
             _run(cur, f'DELETE FROM {_relation(cfg, table, slot)}\n'
@@ -663,7 +725,7 @@ def validate_template_schemas(cur, cfg: BuildConfig) -> None:
     for table in cfg.tables:
         sql = wrap_select(render_scoped_sql(
             table, cfg.sql_dir, calendar_scope='FALSE', payload_scope='FALSE',
-            season_scope='FALSE', entity_scope='FALSE',
+            heatmap_scope='FALSE', season_scope='FALSE', entity_scope='FALSE',
         ), 'FALSE')
         output = [(r[0], stored_type(r[4])) for r in _run(cur, f'DESCRIBE OUTPUT ({sql})')]
         for slot in ('a', 'b'):
@@ -685,6 +747,49 @@ def clear_slot(cur, cfg: BuildConfig, slot: str) -> None:
         _run(cur, f'DELETE FROM {_relation(cfg, table, slot)}')
 
 
+def _assert_season_prefix_safe(
+    cur, cfg: BuildConfig, active_slot: str | None, build_slot: str,
+    *, will_clear_build_slot: bool = False,
+) -> None:
+    """Refuse a narrowed ``season_prefixes`` run if switching would drop or regress
+    out-of-scope partitions already published in ``active_slot``."""
+    if not cfg.season_prefixes or active_slot is None:
+        return
+    context_tables = [t for t in cfg.tables if t not in GLOBAL_TABLES]
+    for table in context_tables:
+        active_state, _ = read_build_state(cur, cfg, active_slot, table)
+        out_of_scope = {
+            part: sig for part, sig in active_state.items()
+            if part[1] is not None and not cfg.season_in_scope(part[1])
+        }
+        if not out_of_scope:
+            continue
+        if will_clear_build_slot:
+            raise RuntimeError(
+                f'season_prefixes refused: full_rebuild on slot {build_slot} would drop '
+                f'{len(out_of_scope)} out-of-scope partition(s) of {table} present in active '
+                f'slot {active_slot}; run without season_prefixes to rebuild full history'
+            )
+        build_state, build_shas = read_build_state(cur, cfg, build_slot, table)
+        expected_sha = template_sha(cfg, table)
+        if build_shas - {expected_sha}:
+            raise RuntimeError(
+                f'season_prefixes refused: {table} template changed since slot {build_slot} '
+                f'was built, so slot {build_slot} would drop {len(out_of_scope)} out-of-scope '
+                f'partition(s) present in active slot {active_slot}; run without season_prefixes'
+            )
+        mismatched = [
+            part for part, sig in out_of_scope.items()
+            if build_state.get(part) != sig
+        ]
+        if mismatched:
+            raise RuntimeError(
+                f'season_prefixes refused: slot {build_slot} is missing or behind active slot '
+                f'{active_slot} on {len(mismatched)} out-of-scope partition(s) of {table}; '
+                'run without season_prefixes to sync full history'
+            )
+
+
 def prepare_run(cur, cfg: BuildConfig) -> dict:
     """Ensure both physical schemas and safe readers before any rebuild writes."""
     spec = slot_spec(cfg)
@@ -704,6 +809,9 @@ def prepare_run(cur, cfg: BuildConfig) -> dict:
     for table in cfg.tables:
         for physical_slot in ('a', 'b'):
             ensure_slot_table(cur, cfg, table, physical_slot)
+    _assert_season_prefix_safe(
+        cur, cfg, state.active_slot, slot, will_clear_build_slot=cfg.full_rebuild,
+    )
     prepare_reader_views(cur, spec, expected_revision=state.revision)
     validate_template_schemas(cur, cfg)
     drain_readers(cur)
@@ -749,7 +857,7 @@ def switch_reader(cur, cfg: BuildConfig, *, mode: str, expected_revision: int,
         raise ValueError(f'mode must be build or rollback, got {mode!r}')
     if set(cfg.tables) != set(ALL_TABLES):
         raise ValueError(
-            'switch refused: a switch needs all 22 FotMob Silver tables, '
+            f'switch refused: a switch needs all {len(ALL_TABLES)} FotMob Silver tables, '
             f'this run built {len(cfg.tables)}: {", ".join(cfg.tables)}'
         )
     spec = slot_spec(cfg)
@@ -775,4 +883,8 @@ def switch_reader(cur, cfg: BuildConfig, *, mode: str, expected_revision: int,
             f'WHERE slot = {_str(other_slot(result["to_slot"]))}'
         ))
         return result
+    if cfg.season_prefixes:
+        state = read_reader_state(cur, spec, allow_missing=False)
+        if state.revision == int(expected_revision):
+            _assert_season_prefix_safe(cur, cfg, state.active_slot, inactive_slot(state))
     return advance(cur, spec, expected_revision=expected_revision, actor=actor)

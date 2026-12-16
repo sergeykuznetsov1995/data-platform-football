@@ -113,7 +113,7 @@ print({k: s.get(k) for k in ('expires_at', 'last_failure_at', 'last_error')})"  
 - Менять хостовую копию блок-листа иначе как `>>` или `cp` поверх.
 - Удалять ветки `deploy/*`, state и маркеры автомата, журнал барьера, `fotmob-transfers.sqlite3`,
   контрольный раздел C1; снимать исходные паузы владельца.
-- Silver/Gold FotMob заморожены (#2676).
+- Gold и остальные Silver заморожены (#2676); **FotMob Silver v2** разморожен по решению владельца 16.12.2026 (#2694, 24 таблицы включая тепловые карты; `dag_transform_fotmob_silver_v2` живёт в общем `airflow-scheduler`, `schedule=None`).
 
 ## Подробности (справка)
 
@@ -125,4 +125,4 @@ print({k: s.get(k) for k in ('expires_at', 'last_failure_at', 'last_error')})"  
 - [fotmob-transfers.md](fotmob-transfers.md), [fotmob-transfer-page-batches.md](fotmob-transfer-page-batches.md) — полоса трансферов.
 - [fotmob-load-meter.md](fotmob-load-meter.md) — измеритель нагрузки на Trino, нормы N1–N5.
 - [catalog_contract.py](../../scrapers/fotmob/catalog_contract.py) — контракт плана каталога.
-- [fotmob-silver-2021.md](fotmob-silver-2021.md) — Silver, заморожено (#2676).
+- [fotmob-silver-2021.md](fotmob-silver-2021.md) — Silver v2 (24 таблицы включая тепловые карты, разморожен 16.12.2026 по #2694).
