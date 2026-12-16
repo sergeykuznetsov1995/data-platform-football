@@ -1,0 +1,129 @@
+-- silver.fotmob_match_heatmaps — паспорт тепловой карты матча FotMob (#2694, эпик #1677).
+-- Схема-истина: configs/medallion/fotmob_silver/core_schema.yaml (tables.fotmob_match_heatmaps).
+-- Ключ сезона берётся из календаря (fotmob_matches_current) по правилу самого точного сезона
+-- (Apertura/Clausura вместо родителя); матч без календаря сохраняется под собственным ключом.
+-- Pure SELECT; заполнители: fotmob_calendar_scope, fotmob_heatmap_scope.
+WITH
+cal AS (
+    SELECT
+        competition_id,
+        source_season_key,
+        match_id
+    FROM (
+        SELECT
+            c.competition_id,
+            c.source_season_key,
+            c.match_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.competition_id, c.source_season_key, c.match_id
+                ORDER BY c._observed_at DESC, c._ingested_at DESC
+            ) AS cal_rn
+        FROM iceberg.bronze.fotmob_matches_current c
+        WHERE
+            {{ fotmob_calendar_scope }}
+    ) d
+    WHERE cal_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+      AND source_season_key IS NOT NULL
+      AND source_season_key <> ''
+),
+cal_key AS (
+    SELECT
+        c.competition_id,
+        c.source_season_key,
+        c.match_id,
+        CASE WHEN p.source_season_key IS NOT NULL THEN 1 ELSE 0 END AS is_child_key
+    FROM cal c
+    LEFT JOIN cal p
+      ON p.competition_id = c.competition_id
+     AND p.match_id = c.match_id
+     AND p.source_season_key = regexp_extract(c.source_season_key, '^(.+?) - (.+)$', 1)
+),
+match_key AS (
+    SELECT
+        competition_id,
+        source_season_key,
+        match_id
+    FROM (
+        SELECT
+            k.competition_id,
+            k.source_season_key,
+            k.match_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY k.competition_id, k.match_id
+                ORDER BY k.is_child_key DESC, length(k.source_season_key) DESC, k.source_season_key DESC
+            ) AS key_rn
+        FROM cal_key k
+    ) r
+    WHERE key_rn = 1
+),
+assets AS (
+    SELECT *
+    FROM (
+        SELECT
+            a.competition_id,
+            a.source_season_key,
+            a.match_id,
+            a.outcome,
+            a.view_box,
+            a.min_x,
+            a.min_y,
+            a.width,
+            a.height,
+            a.player_count,
+            a.circle_count,
+            a.coordinate_system,
+            a.orientation,
+            a.radius_semantics,
+            a.heatmap_url,
+            a.source_last_modified,
+            a.content_hash,
+            a._target_batch_id,
+            a._observed_at,
+            a._ingested_at,
+            a._parser_version,
+            ROW_NUMBER() OVER (
+                PARTITION BY a.competition_id, a.match_id
+                ORDER BY a._observed_at DESC, a._ingested_at DESC, a._target_batch_id DESC
+            ) AS asset_rn
+        FROM iceberg.bronze.fotmob_heatmap_assets_current a
+        WHERE
+            {{ fotmob_heatmap_scope }}
+    ) d
+    WHERE asset_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+)
+SELECT *
+FROM (
+    SELECT
+        a.competition_id,
+        COALESCE(mk.source_season_key, a.source_season_key) AS source_season_key,
+        a.match_id,
+        a.outcome,
+        a.view_box,
+        a.min_x,
+        a.min_y,
+        a.width,
+        a.height,
+        a.player_count,
+        a.circle_count,
+        a.coordinate_system,
+        a.orientation,
+        a.radius_semantics,
+        a.heatmap_url,
+        a.source_last_modified,
+        a.content_hash AS asset_content_hash,
+        a._target_batch_id AS _bronze_batch_id,
+        a._observed_at AS _bronze_observed_at,
+        a._ingested_at AS _bronze_ingested_at,
+        a._parser_version,
+        CAST(NULL AS VARCHAR) AS _conform_issues_json
+    FROM assets a
+    LEFT JOIN match_key mk
+      ON mk.competition_id = a.competition_id
+     AND mk.match_id = a.match_id
+) h
+WHERE h.source_season_key IS NOT NULL
+  AND h.source_season_key <> ''

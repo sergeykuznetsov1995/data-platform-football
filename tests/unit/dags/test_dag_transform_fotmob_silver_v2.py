@@ -39,14 +39,16 @@ class _TI:
         return self.xcoms.get(task_ids)
 
 
-def _context(mode="build", rebuilt=(0, 0, 0)):
+def _context(mode="build", rebuilt=(0, 0, 0, 0)):
     run = {"active_slot": "a", "revision": 3, "build_slot": "b"}
     xcoms = {"bootstrap_reader": run, **dict(zip(
-        ["build_match_tables", "build_season_tables", "build_global_tables"], rebuilt))}
+        ["build_match_tables", "build_heatmap_tables", "build_season_tables", "build_global_tables"],
+        rebuilt,
+    ))}
     return {"params": {"mode": mode}, "ti": _TI(xcoms), "run_id": "manual__1"}
 
 
-def test_trigger_only_dag_runs_five_tasks_in_order():
+def test_trigger_only_dag_runs_six_tasks_in_order():
     module = _reload()
     tasks = _tasks()
     kwargs = module.dag._dag_kwargs
@@ -56,11 +58,18 @@ def test_trigger_only_dag_runs_five_tasks_in_order():
     assert kwargs["max_active_runs"] == 1
     assert kwargs["max_active_tasks"] == 1
     assert set(kwargs["params"]) == {
-        "max_partitions_per_batch", "entity_buckets", "full_rebuild", "mode",
+        "max_partitions_per_batch", "season_prefixes", "entity_buckets", "full_rebuild", "mode",
     }
     assert kwargs["params"]["mode"].default == "build"
-    order = ["bootstrap_reader", "build_match_tables", "build_season_tables",
-             "build_global_tables", "switch_reader"]
+    assert kwargs["params"]["season_prefixes"].default == []
+    order = [
+        "bootstrap_reader",
+        "build_match_tables",
+        "build_heatmap_tables",
+        "build_season_tables",
+        "build_global_tables",
+        "switch_reader",
+    ]
     assert set(tasks) == set(order)
     for upstream, downstream in zip(order, order[1:]):
         assert tasks[upstream].downstream_task_ids == {downstream}
@@ -73,12 +82,19 @@ def test_trigger_only_dag_runs_five_tasks_in_order():
 def test_config_always_builds_all_competitions_and_tables():
     module = _reload()
     cfg = module._config({"competitions": [47], "tables": ["fotmob_matches"], "entity_buckets": {},
-                          "full_rebuild": True, "mode": "rollback"})
+                          "season_prefixes": ["2026"], "full_rebuild": True, "mode": "rollback"})
     assert cfg.competitions == ()
     assert cfg.tables == module.build.ALL_TABLES
+    assert cfg.season_prefixes == ("2026",)
     assert module.build.slot_spec(cfg).state_selected is True
     assert cfg.entity_buckets is None and cfg.full_rebuild is False
     assert cfg.sql_dir.is_dir()
+
+
+def test_config_rejects_string_season_prefixes():
+    module = _reload()
+    with pytest.raises(ValueError, match="season_prefixes"):
+        module._config({"season_prefixes": "2026"})
 
 
 def _patch_cursor(monkeypatch, module, calls):
@@ -98,7 +114,7 @@ def test_switch_advances_on_empty_input(monkeypatch):
     module = _reload()
     calls = []
     _patch_cursor(monkeypatch, module, calls)
-    module._switch_reader(**_context(rebuilt=(0, None, 0)))
+    module._switch_reader(**_context(rebuilt=(0, 0, None, 0)))
     assert calls == [("advance", {"expected_revision": 3, "actor": "manual__1"})]
 
 
@@ -106,7 +122,7 @@ def test_switch_advances_with_run_id_actor(monkeypatch):
     module = _reload()
     calls = []
     _patch_cursor(monkeypatch, module, calls)
-    module._switch_reader(**_context(rebuilt=(2, 0, 1)))
+    module._switch_reader(**_context(rebuilt=(2, 1, 0, 1)))
     assert calls == [("advance", {"expected_revision": 3, "actor": "manual__1"})]
 
 

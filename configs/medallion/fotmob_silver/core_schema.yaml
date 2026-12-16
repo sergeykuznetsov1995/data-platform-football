@@ -343,6 +343,59 @@ tables:
       - {name: momentum_value, type: INTEGER, nullable: true, from: "fotmob_match_payloads_current.momentum_json:$.main.data[*].value", registry: [M0679]}
       - {name: model_title, type: VARCHAR, nullable: true, from: "fotmob_match_payloads_current.momentum_json:$.main.debugTitle", registry: [M0680]}
     raw_json: []
+  fotmob_match_heatmaps:
+    scope: context
+    task: 2694
+    grain: "один паспорт тепловой карты матча FotMob (в самом точном сезоне календаря)"
+    natural_key: [competition_id, source_season_key, match_id]
+    partitioning: [competition_id, source_season_key]
+    sources: [fotmob_matches_current, fotmob_heatmap_assets_current]
+    dedup_order: ["_observed_at DESC", "_ingested_at DESC", "_target_batch_id DESC"]
+    row_source: "fotmob_heatmap_assets_current (дедуп по competition_id, match_id) LEFT JOIN самый точный ключ сезона из fotmob_matches_current БЕЗ source_season_key; матч без календаря сохраняется под собственным ключом"
+    columns:
+      - {name: competition_id, type: BIGINT, nullable: false, from: "fotmob_heatmap_assets_current.competition_id"}
+      - {name: source_season_key, type: VARCHAR, nullable: false, from: "derived: ключ матча = самый точный ключ календаря из fotmob_matches_current (как у fotmob_matches); если матча нет в календаре — ключ из fotmob_heatmap_assets_current"}
+      - {name: match_id, type: BIGINT, nullable: false, from: "fotmob_heatmap_assets_current.match_id"}
+      - {name: outcome, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.outcome"}
+      - {name: view_box, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.view_box"}
+      - {name: min_x, type: DOUBLE, nullable: true, from: "fotmob_heatmap_assets_current.min_x"}
+      - {name: min_y, type: DOUBLE, nullable: true, from: "fotmob_heatmap_assets_current.min_y"}
+      - {name: width, type: DOUBLE, nullable: true, from: "fotmob_heatmap_assets_current.width"}
+      - {name: height, type: DOUBLE, nullable: true, from: "fotmob_heatmap_assets_current.height"}
+      - {name: player_count, type: BIGINT, nullable: true, from: "fotmob_heatmap_assets_current.player_count"}
+      - {name: circle_count, type: BIGINT, nullable: true, from: "fotmob_heatmap_assets_current.circle_count"}
+      - {name: coordinate_system, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.coordinate_system"}
+      - {name: orientation, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.orientation"}
+      - {name: radius_semantics, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.radius_semantics"}
+      - {name: heatmap_url, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.heatmap_url"}
+      - {name: source_last_modified, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.source_last_modified"}
+      - {name: asset_content_hash, type: VARCHAR, nullable: true, from: "fotmob_heatmap_assets_current.content_hash"}
+    raw_json: []
+  fotmob_match_heatmap_points:
+    scope: context
+    task: 2694
+    grain: "одна точка тепловой карты игрока в матче с проверенной привязкой к player_id"
+    natural_key: [competition_id, source_season_key, match_id, player_key, point_index]
+    partitioning: [competition_id, source_season_key]
+    sources: [fotmob_matches_current, fotmob_match_payloads_current, fotmob_heatmap_points_current, fotmob_heatmap_player_identities_current]
+    dedup_order: ["_observed_at DESC", "_ingested_at DESC", "_target_batch_id DESC"]
+    row_source: "fotmob_heatmap_points_current LEFT JOIN fotmob_heatmap_player_identities_current строго по (competition_id, match_id, player_key, points._target_batch_id = identity.heatmap_batch_id) и равенству identity.parent_content_hash = parent._payload_sha256 из fotmob_match_payloads_current (контракт #2367); ключ сезона — самый точный из календаря fotmob_matches_current"
+    columns:
+      - {name: competition_id, type: BIGINT, nullable: false, from: "fotmob_heatmap_points_current.competition_id"}
+      - {name: source_season_key, type: VARCHAR, nullable: false, from: "derived: ключ матча = самый точный ключ календаря из fotmob_matches_current (как у fotmob_matches); если матча нет в календаре — ключ из fotmob_heatmap_points_current"}
+      - {name: match_id, type: BIGINT, nullable: false, from: "fotmob_heatmap_points_current.match_id"}
+      - {name: player_key, type: VARCHAR, nullable: false, from: "fotmob_heatmap_points_current.player_key"}
+      - {name: point_index, type: BIGINT, nullable: false, from: "fotmob_heatmap_points_current.point_index"}
+      - {name: player_id, type: BIGINT, nullable: true, from: "derived: fotmob_heatmap_player_identities_current.fotmob_player_id только при identity_status = 'matched', совпадении heatmap_batch_id = points._target_batch_id и parent_content_hash = parent._payload_sha256; иначе NULL (точка сохраняется)"}
+      - {name: identity_status, type: VARCHAR, nullable: true, from: "fotmob_heatmap_player_identities_current.identity_status"}
+      - {name: match_status, type: VARCHAR, nullable: true, from: "fotmob_heatmap_player_identities_current.match_status"}
+      - {name: cx, type: DOUBLE, nullable: true, from: "fotmob_heatmap_points_current.cx"}
+      - {name: cy, type: DOUBLE, nullable: true, from: "fotmob_heatmap_points_current.cy"}
+      - {name: r, type: DOUBLE, nullable: true, from: "fotmob_heatmap_points_current.r"}
+      - {name: view_box, type: VARCHAR, nullable: true, from: "fotmob_heatmap_points_current.view_box"}
+      - {name: coordinate_system, type: VARCHAR, nullable: true, from: "fotmob_heatmap_points_current.coordinate_system"}
+      - {name: asset_content_hash, type: VARCHAR, nullable: true, from: "fotmob_heatmap_points_current.asset_content_hash"}
+    raw_json: []
   fotmob_competitions:
     scope: global
     context_as_key: true
