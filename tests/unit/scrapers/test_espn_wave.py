@@ -1399,3 +1399,87 @@ def test_finish_requests_never_waits_for_the_attempt_publish_lock(monkeypatch):
     monkeypatch.setattr(wave, "flush_journal", lambda conn, rows: 0)
     wave.finish_requests(client, object(), run_id="r", task_id="run_tournament[1]")
     assert calls == [dict(blocking=False)]
+
+
+@pytest.mark.unit
+def test_stale_postponed_match_from_closed_historical_season_is_skipped(tmp_path) -> None:
+    """Closed past-season POSTPONED rows written by history must not fail current's stale wave."""
+    client, trino, _, _ = _wave1(tmp_path)
+    later = NOW + timedelta(days=5)
+    # Simulate a historical 2025 season row (open edition in cache is 2026) left STATUS_POSTPONED.
+    closed_row = dict(next(r for r in trino.tables["espn_match"] if r["event_id"] == 900002))
+    closed_row.update({
+        "event_id": 754543,
+        "season_year": 2025,
+        "kickoff": datetime(2025, 8, 22, 18, 0),
+        "status": "STATUS_POSTPONED",
+        "terminal": False,
+        "disposition": None,
+        "first_published_at": None,
+    })
+    trino.tables["espn_match"].append(closed_row)
+    # Remove any open-edition stale row so only the closed historical row is returned by bronze_stale.
+    for row in trino.tables["espn_match"]:
+        if row["event_id"] == 900002:
+            row["terminal"] = True
+            row["status"] = "STATUS_FULL_TIME"
+    client.responses.update({
+        _req_key(urls.all_scoreboard_day(later.date() - timedelta(days=1))): _day(),
+        _req_key(urls.all_scoreboard_day(later.date())): _day(),
+    })
+    for slug in SLUGS:
+        client.responses[_req_key(urls.league_detail(slug))] = HttpStatusError(503, "busy")
+
+    before_calls = len(client.calls)
+    plan = _plan(client, trino, tmp_path, now=later, check_stale=True)
+
+    assert plan.works == ()
+    assert not any("754543" in key for key, _ in client.calls[before_calls:])
+
+
+@pytest.mark.unit
+def test_unresolved_moved_match_from_closed_historical_season_is_skipped(tmp_path) -> None:
+    """Closed past-season MOVED rows (even if cached open=False) must not fail current planning."""
+    client, trino, _, _ = _wave1(tmp_path)
+    later = NOW + timedelta(days=5)
+    # Add an explicit open=False 2025 edition to editions.json to verify open_of (not edition) is used.
+    state_file = tmp_path / "editions.json"
+    snap = json.loads(state_file.read_text(encoding="utf-8"))
+    snap["editions"].append({
+        "slug": "eng.1",
+        "year": 2025,
+        "display_name": "2025-26 English Premier League",
+        "start": "2025-08-01",
+        "end": "2026-05-31",
+        "open": False,
+        "types": [],
+    })
+    state_file.write_text(json.dumps(snap), encoding="utf-8")
+
+    closed_moved = dict(next(r for r in trino.tables["espn_match"] if r["event_id"] == 900002))
+    closed_moved.update({
+        "event_id": 754544,
+        "season_year": 2025,
+        "kickoff": datetime(2025, 9, 14, 18, 0),
+        "status": "STATUS_POSTPONED",
+        "terminal": False,
+        "disposition": wave.MOVED,
+        "first_published_at": None,
+    })
+    trino.tables["espn_match"].append(closed_moved)
+    for row in trino.tables["espn_match"]:
+        if row["event_id"] == 900002:
+            row["terminal"] = True
+            row["status"] = "STATUS_FULL_TIME"
+    client.responses.update({
+        _req_key(urls.all_scoreboard_day(later.date() - timedelta(days=1))): _day(),
+        _req_key(urls.all_scoreboard_day(later.date())): _day(),
+    })
+    for slug in SLUGS:
+        client.responses[_req_key(urls.league_detail(slug))] = HttpStatusError(503, "busy")
+
+    before_calls = len(client.calls)
+    plan = _plan(client, trino, tmp_path, now=later, check_stale=False)
+
+    assert plan.works == ()
+    assert not any("754544" in key for key, _ in client.calls[before_calls:])
