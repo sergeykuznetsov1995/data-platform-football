@@ -95,6 +95,7 @@ def load_silver_sql(sql_path: Path) -> str:
             clubelo_in_scope_leagues=clubelo_leagues,
             fotmob_calendar_scope="TRUE",
             fotmob_payload_scope="TRUE",
+            fotmob_heatmap_scope="TRUE",
             fotmob_season_scope="TRUE",
             fotmob_entity_scope="TRUE",
         )
