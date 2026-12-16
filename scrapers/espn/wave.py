@@ -1004,6 +1004,12 @@ def plan_wave(
             presence[event_id] = MOVED
         add(row.competition_slug, row.source_season_year, event_id)
 
+    open_editions = {
+        (slug, state.year)
+        for slug in usable
+        for state in snapshot.open_of(slug)
+    }
+
     absent = [
         match
         for match in stored.values()
@@ -1016,7 +1022,11 @@ def plan_wave(
                 not match.terminal
                 and (
                     espn_day(match.kickoff) in days
-                    or (window is None and match.disposition == MOVED)
+                    or (
+                        window is None
+                        and match.disposition == MOVED
+                        and (match.competition_slug, match.season_year) in open_editions
+                    )
                 )
             )
         )
@@ -1027,7 +1037,8 @@ def plan_wave(
         stale = {
             match.event_id: match
             for match in bronze_stale(trino, now)
-            if match.competition_slug in usable and match.disposition != WITHDRAWN
+            if (match.competition_slug, match.season_year) in open_editions
+            and match.disposition != WITHDRAWN
         }
         stale_ids = set(stale_open_events(stale.values(), now, STALE_AFTER))
         absent.extend(
