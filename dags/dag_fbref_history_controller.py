@@ -169,11 +169,12 @@ with DAG(
     No launch before accepted current prerequisites and explicit authorization.
     UTC slices at 10:30, 14:30 and 22:30 (195 min each, ending by 13:45, 17:45
     and 01:45 UTC; entry admission until :45; post-setup wave re-admission until
-    :15) advance one season with up to ten live batches of up to twenty-five
-    pages each (canary runs capped at one page per batch) plus one bounded
+    :15) advance one season with up to forty-eight live fetch batches of up to
+    twenty-five pages each (decoupled raw bursts flushed to Bronze in large
+    groups; canary runs capped at one page per batch) plus one bounded
     recovery batch (up to four pages within 10 min) per slice; growth needs a PR.
-    Start-year order: 2026 through 2017 across the full adult men's registry,
-    then deeper. Missing and current-owned seasons remain
+    Start-year order: prioritized top leagues (2026 through 2017, then remaining
+    adult men's registry, then deeper). Missing and current-owned seasons remain
     visible; current refresh owns its pages. Never launch the old driver alongside
     this DAG. Retries retain pinned membership and recover committed raw.
     Every writer shares the one-slot FBref pool. Current tasks and lock waiters

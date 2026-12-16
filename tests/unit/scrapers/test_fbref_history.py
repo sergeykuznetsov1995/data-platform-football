@@ -136,3 +136,56 @@ def test_proven_superseded_alias_does_not_create_duplicate_campaign_debt(current
     assert (
         next(row for row in unknown if row["season_id"] == "2026")["state"] == "missing"
     )
+
+
+def test_history_campaign_select_prioritizes_tier1_then_tier2_within_window_barrier():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from scrapers.fbref.history import (
+        CAMPAIGN_ID,
+        HISTORY_PRIORITY_TIER_1_COMPETITIONS,
+        HISTORY_PRIORITY_TIER_2_COMPETITIONS,
+        LAST_PRIORITY_YEAR,
+        HistoryCampaign,
+    )
+
+    executed = []
+
+    class Cursor:
+        def execute(self, sql, params=()):
+            executed.append((" ".join(sql.split()), params))
+            self.sql = sql
+
+        def fetchone(self):
+            if "SELECT metadata FROM fbref_control.crawl_run" in self.sql:
+                return {"metadata": {}}
+            return None
+
+        def fetchall(self):
+            return [
+                {
+                    "competition_id": "9",
+                    "season_id": "2025-2026",
+                    "canonical_url": "https://fbref.com/en/comps/9/2025-2026",
+                    "direct_match_only": False,
+                }
+            ]
+
+    @contextmanager
+    def transaction():
+        yield Cursor()
+
+    selected = HistoryCampaign(SimpleNamespace(_transaction=transaction)).select("run-1")
+    assert selected[0]["competition_id"] == "9"
+    select_sql, select_params = next(
+        (sql, params) for sql, params in executed if "WITH ranked AS (" in sql
+    )
+    assert "active_bucket AS (" in select_sql
+    assert "barrier AS (" in select_sql
+    assert "ORDER BY window_rank, tier_rank" in select_sql
+    assert select_params == (
+        LAST_PRIORITY_YEAR,
+        list(HISTORY_PRIORITY_TIER_1_COMPETITIONS),
+        list(HISTORY_PRIORITY_TIER_2_COMPETITIONS),
+        CAMPAIGN_ID,
+    )

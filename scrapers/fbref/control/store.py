@@ -165,6 +165,31 @@ _FRONTIER_SCOPE_CTE = _FRONTIER_SCOPE_CTE_TEMPLATE.format(
     edge_candidate_join="",
 )
 
+_SUMMARY_SCOPE_DECLARED_SQL = """
+    WITH declared_scope AS (
+        SELECT frontier.target_id, frontier.source,
+               frontier.source_ids ->> 'competition_id' AS competition_id,
+               frontier.source_ids ->> 'season_id' AS season_id
+        FROM fbref_control.page_frontier AS frontier
+        WHERE frontier.source_ids ? 'competition_id'
+        UNION ALL
+        SELECT summary.target_id, child.source,
+               raw ->> 'competition_id' AS competition_id,
+               raw ->> 'season_id' AS season_id
+        FROM fbref_control.page_scope_summary AS summary
+        JOIN fbref_control.page_frontier AS child
+          ON child.target_id = summary.target_id
+        CROSS JOIN LATERAL jsonb_array_elements(summary.provenance_scopes) AS raw
+        WHERE summary.is_complete
+          AND raw ->> 'competition_id' IS NOT NULL
+    ),
+"""
+_FRONTIER_SUMMARY_SCOPE_CTE = (
+    _SUMMARY_SCOPE_DECLARED_SQL
+    + "    canonical_scope AS ("
+    + _FRONTIER_SCOPE_CTE_TEMPLATE.split("    canonical_scope AS (", 1)[1]
+)
+
 
 def _frontier_scope_cte_for_candidates(candidate_sql: str) -> str:
     """Return the shared scope rollup restricted to ``candidate_sql`` targets.
@@ -6376,7 +6401,7 @@ class ControlStore:
         )
         with self._transaction() as cursor:
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
+                self._full_frontier_scope_cte(cursor)
                 + """
                 SELECT frontier.*, scope.scope_count
                 FROM fbref_control.page_frontier AS frontier
@@ -6410,6 +6435,28 @@ class ControlStore:
             )
             return _fetchall(cursor)
 
+    def _full_frontier_scope_cte(self, cursor: Any) -> str:
+        """Use complete page_scope_summary instead of scanning frontier_provenance."""
+        cursor.execute(
+            """
+            SELECT
+                NOT EXISTS (
+                    SELECT 1
+                    FROM fbref_control.page_frontier AS frontier
+                    LEFT JOIN fbref_control.page_scope_summary AS summary
+                      USING (target_id)
+                    WHERE NOT COALESCE(summary.is_complete, false)
+                )
+                AND EXISTS (
+                    SELECT 1 FROM fbref_control.page_scope_summary
+                ) AS summary_scope_ready
+            """
+        )
+        row = _fetchone(cursor)
+        if row and bool(row.get("summary_scope_ready")):
+            return _FRONTIER_SUMMARY_SCOPE_CTE
+        return _FRONTIER_SCOPE_CTE
+
     def reconcile_frontier_scope(
         self,
         *,
@@ -6427,7 +6474,7 @@ class ControlStore:
         empty sequence changes nothing and runs no SQL.
         """
         normalized_source = _text(source, "source")
-        cte_sql = _FRONTIER_SCOPE_CTE
+        cte_sql: Optional[str] = None
         target_filter_sql = ""
         params: tuple[object, ...] = (normalized_source,)
         if target_ids is not None:
@@ -6447,6 +6494,8 @@ class ControlStore:
             )
             params = (normalized_targets, normalized_source, normalized_targets)
         with self._transaction() as cursor:
+            if cte_sql is None:
+                cte_sql = self._full_frontier_scope_cte(cursor)
             cursor.execute(
                 cte_sql
                 + f"""
@@ -8894,8 +8943,9 @@ class ControlStore:
                     bucket["oldest_due_at"] = observed_oldest
             summary["frontier_sla_by_page_kind"] = frontier_sla
 
+            full_scope_cte = self._full_frontier_scope_cte(cursor)
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
+                full_scope_cte
                 + f"""
                 , sla(page_kind, sla_seconds) AS (
                     VALUES {_PAGE_KIND_SLA_VALUES}
@@ -9341,7 +9391,7 @@ class ControlStore:
             )
 
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
+                full_scope_cte
                 + """
                 SELECT
                     CASE
@@ -10652,8 +10702,8 @@ class ControlStore:
         """
         run = _uuid(run_id, "run_id")
         normalized_limit = int(limit)
-        if not 1 <= normalized_limit <= 25:
-            raise ValueError("limit must be between 1 and 25")
+        if not 1 <= normalized_limit <= 400:
+            raise ValueError("limit must be between 1 and 400")
         kinds = None
         if page_kinds is not None:
             kinds = sorted({_text(kind, "page_kind") for kind in page_kinds})

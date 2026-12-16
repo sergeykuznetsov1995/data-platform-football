@@ -42,6 +42,8 @@ from utils.fbref_current_windows import (
     CURRENT_RESERVATION_HEADROOM_SECONDS,
     HISTORY_MAX_BATCHES,
     HISTORY_MAX_SHARD_SIZE,
+    HISTORY_PARSE_EVERY_N_BATCHES,
+    HISTORY_PARSE_GROUP_PAGES,
     HISTORY_RECOVERY_DEADLINE_SECONDS,
     HISTORY_SLICE_ADMISSION_MINUTES,
     HISTORY_SLICE_DURATION_MINUTES,
@@ -2417,6 +2419,15 @@ def run_fbref_live_waves(
         "--deadline-seconds",
         str(float(deadline_seconds)),
     ]
+    if run_type == "backfill" and not canary:
+        command.extend(
+            [
+                "--parse-every-n-batches",
+                str(HISTORY_PARSE_EVERY_N_BATCHES),
+                "--parse-group-pages",
+                str(HISTORY_PARSE_GROUP_PAGES),
+            ]
+        )
     lifecycle = _LiveRunnerLifecycle()
     stdout = ""
     stderr = ""
