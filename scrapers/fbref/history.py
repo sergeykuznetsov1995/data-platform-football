@@ -15,9 +15,21 @@ from scrapers.fbref.control.store import _fetchall, _fetchone, _FRONTIER_SCOPE_C
 CAMPAIGN_ID = "adult-men-2026-v1"
 FIRST_YEAR = 2026
 LAST_PRIORITY_YEAR = 2017
+HISTORY_PRIORITY_TIER_1_COMPETITIONS = ("9", "12", "11", "20", "13", "8", "19")
+HISTORY_PRIORITY_TIER_2_COMPETITIONS = (
+    "10",
+    "23",
+    "32",
+    "22",
+    "24",
+    "21",
+    "26",
+    "37",
+    "40",
+)
 HISTORY_SLICE_SECONDS = 20 * 60
 HISTORY_PAGE_SECONDS_FLOOR = 180
-HISTORY_BATCH_SECONDS_FLOOR = 15 * 60
+HISTORY_BATCH_SECONDS_FLOOR = 4 * 60
 HISTORY_BATCH_COLD_START_CAP_SECONDS = 30 * 60
 HISTORY_SETUP_SECONDS = 10 * 60
 HISTORY_PAGE_KINDS = (
@@ -263,8 +275,14 @@ class HistoryCampaign:
             """,
                 (CAMPAIGN_ID,),
             )
+            scope_cte_fn = getattr(self.control, "_full_frontier_scope_cte", None)
+            full_scope_cte = (
+                scope_cte_fn(cursor)
+                if callable(scope_cte_fn)
+                else _FRONTIER_SCOPE_CTE
+            )
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
+                full_scope_cte
                 + """
                 , health AS (
                   SELECT campaign.competition_id,campaign.season_id,
@@ -343,14 +361,49 @@ class HistoryCampaign:
                 return pinned
             cursor.execute(
                 """
-                SELECT competition_id,season_id,canonical_url,direct_match_only FROM fbref_control.history_campaign_season
-                WHERE campaign_id=%s AND state IN ('pending','in_progress')
-                  AND canonical_url IS NOT NULL
-                  AND year=(SELECT max(year) FROM fbref_control.history_campaign_season barrier
-                    WHERE barrier.campaign_id=%s AND barrier.state IN ('pending','in_progress','missing'))
-                ORDER BY year DESC,competition_id,season_id LIMIT 1
+                WITH ranked AS (
+                    SELECT competition_id, season_id, canonical_url, direct_match_only, year, state,
+                           CASE WHEN year >= %s THEN 0 ELSE 1 END AS window_rank,
+                           CASE
+                             WHEN competition_id = ANY(%s) THEN 0
+                             WHEN competition_id = ANY(%s) THEN 1
+                             ELSE 2
+                           END AS tier_rank
+                    FROM fbref_control.history_campaign_season
+                    WHERE campaign_id = %s
+                ),
+                active_bucket AS (
+                    SELECT window_rank, tier_rank
+                    FROM ranked
+                    WHERE state IN ('pending', 'in_progress')
+                      AND canonical_url IS NOT NULL
+                    ORDER BY window_rank, tier_rank
+                    LIMIT 1
+                ),
+                barrier AS (
+                    SELECT max(r.year) AS barrier_year
+                    FROM ranked r
+                    JOIN active_bucket b
+                      ON r.window_rank = b.window_rank AND r.tier_rank = b.tier_rank
+                    WHERE r.state IN ('pending', 'in_progress', 'missing')
+                )
+                SELECT r.competition_id, r.season_id, r.canonical_url, r.direct_match_only
+                FROM ranked r
+                JOIN active_bucket b
+                  ON r.window_rank = b.window_rank AND r.tier_rank = b.tier_rank
+                JOIN barrier
+                  ON r.year = barrier.barrier_year
+                WHERE r.state IN ('pending', 'in_progress')
+                  AND r.canonical_url IS NOT NULL
+                ORDER BY r.year DESC, r.competition_id, r.season_id
+                LIMIT 1
             """,
-                (CAMPAIGN_ID, CAMPAIGN_ID),
+                (
+                    LAST_PRIORITY_YEAR,
+                    list(HISTORY_PRIORITY_TIER_1_COMPETITIONS),
+                    list(HISTORY_PRIORITY_TIER_2_COMPETITIONS),
+                    CAMPAIGN_ID,
+                ),
             )
             selected = _fetchall(cursor)
             from psycopg2.extras import Json
@@ -443,7 +496,7 @@ class HistoryCampaign:
                 LEFT JOIN fbref_control.crawl_run cr ON cr.run_id = ht.run_id
                 WHERE ht.pages > 0
                 ORDER BY ht.observed_at DESC
-                LIMIT 100"""
+                LIMIT 12"""
             )
             rows = _fetchall(cursor)
         if not rows:

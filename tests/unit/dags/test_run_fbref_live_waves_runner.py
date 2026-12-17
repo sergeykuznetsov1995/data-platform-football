@@ -958,3 +958,51 @@ time.sleep(60)
             runner.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
+
+
+def test_parser_accepts_decoupled_parse_options_and_forwards_to_pipeline(
+    monkeypatch, capsys
+):
+    seen = {}
+
+    def run_live_waves(*_args, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(as_dict=lambda: {"batches": 4})
+
+    args = _live_run_environment(monkeypatch, run_live_waves=run_live_waves)
+    parsed = runner.build_parser().parse_args(
+        [
+            "--control-run-id",
+            args.control_run_id,
+            "--parent-pid",
+            "123",
+            "--worker-id",
+            args.worker_id,
+            "--page-kinds",
+            args.page_kinds,
+            "--run-type",
+            args.run_type,
+            "--request-limit",
+            str(args.request_limit),
+            "--byte-limit-mb",
+            str(args.byte_limit_mb),
+            "--shard-size",
+            str(args.shard_size),
+            "--reservation-mb",
+            str(args.reservation_mb),
+            "--domain-interval-seconds",
+            str(args.domain_interval_seconds),
+            "--max-batches",
+            str(args.max_batches),
+            "--parse-every-n-batches",
+            "4",
+            "--parse-group-pages",
+            "100",
+        ]
+    )
+    assert parsed.parse_every_n_batches == 4
+    assert parsed.parse_group_pages == 100
+    assert runner._run(parsed) == 0
+    assert seen["parse_every_n_batches"] == 4
+    assert seen["parse_group_pages"] == 100
+    assert '"batches": 4' in capsys.readouterr().out

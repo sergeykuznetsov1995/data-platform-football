@@ -23,17 +23,17 @@ def test_new_identity_paused_one_controller_with_all_writer_pool_and_absolute_pr
     assert settings["default_args"]["pool"] == tasks.FBREF_SCRAPER_POOL
     assert settings["default_args"]["priority_weight"] == 10
     assert settings["default_args"]["weight_rule"] == "absolute"
-    assert module.BACKFILL_MAX_BATCHES == 10
+    assert module.BACKFILL_MAX_BATCHES == 48
     assert module.DEFAULT_SHARD_SIZE == 25
     assert module.MAX_SHARD_SIZE == 25
-    assert settings["params"]["max_batches"]._kw["maximum"] == 10
+    assert settings["params"]["max_batches"]._kw["maximum"] == 48
     assert settings["params"]["shard_size"]._kw["maximum"] == 25
     lock = module.acquire_publication_lock._init_kwargs
     assert lock["op_kwargs"]["ttl_seconds"] == lock["timeout"] == 195 * 60
     assert lock["op_kwargs"]["shard_size"] == module.SHARD_SIZE
     live = module.live_waves._init_kwargs
-    assert live["op_kwargs"]["deadline_seconds"] == 140 * 60
-    assert live["execution_timeout"] == timedelta(minutes=145)
+    assert live["op_kwargs"]["deadline_seconds"] == 160 * 60
+    assert live["execution_timeout"] == timedelta(minutes=165)
     assert module.assert_history_window._init_kwargs["op_kwargs"] == {
         "max_batches": module.MAX_BATCHES,
         "shard_size": module.SHARD_SIZE,
@@ -565,14 +565,14 @@ def test_history_live_waves_run_only_the_admitted_batches_before_the_deadline(
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"max_batches": 11}, {"shard_size": 26}, {"deadline_seconds": 140 * 60 + 1}],
+    [{"max_batches": 49}, {"shard_size": 26}, {"deadline_seconds": 160 * 60 + 1}],
 )
 def test_history_live_waves_refuse_beyond_slice_ceilings(monkeypatch, kwargs):
     _slice_clock(monkeypatch, datetime(2026, 10, 9, 22, 30, tzinfo=timezone.utc))
     popen = MagicMock()
     monkeypatch.setattr(tasks.subprocess, "Popen", popen)
     arguments = {
-        "max_batches": 10, "shard_size": 25, "deadline_seconds": 140 * 60, **kwargs
+        "max_batches": 48, "shard_size": 25, "deadline_seconds": 160 * 60, **kwargs
     }
     with pytest.raises(ValueError, match="History slice|shard_size"):
         tasks.run_fbref_live_waves(
@@ -923,24 +923,25 @@ def test_batch_seconds_uses_p85_normalized_by_estimated_batches_with_floor():
         insert_run(f"open{idx}", 21, 28, f"2026-12-1{idx}T00:00:00Z", shard_size=20)
     assert campaign.batch_seconds(shard_size=20) == 1600
 
-    # 16 normal batched runs (10-18m) + 1 huge 45m CF-storm outlier + legacy rows:
-    # legacy rows are ignored once batched rows exist, and p85 ignores the single outlier.
+    # 11 normal batched runs (12-18m) + 1 huge 45m CF-storm outlier + legacy rows:
+    # legacy rows are ignored once batched rows exist, and p85 of the latest 12
+    # batched rows ignores the single outlier.
     db.execute("DELETE FROM fbref_control.history_timing")
     db.execute("DELETE FROM fbref_control.crawl_run")
     insert_run("old-legacy", 1, 25, "2026-12-01T00:00:00Z", shard_size=1)
-    durations_min = [10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 18, 18, 45]
+    durations_min = [12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 18, 45]
     for idx, mins in enumerate(durations_min):
         insert_run(f"r{idx}", 20, mins, f"2026-12-{idx + 2:02d}T00:00:00Z", shard_size=20)
     # shard_size=1 delegates to page_seconds() (max per-page = 25m / 1 = 1500s).
     assert campaign.batch_seconds(shard_size=1) == 25 * 60
-    # shard_size=20 ignores old-legacy and takes p85 of the 17 batched rows (17m = 1020s).
-    assert campaign.batch_seconds(shard_size=20) == 17 * 60
+    # shard_size=20 ignores old-legacy and takes p85 of the 12 batched rows (16m = 960s).
+    assert campaign.batch_seconds(shard_size=20) == 16 * 60
 
-    # Two-batch runs (40 pages in 28m -> 14m/batch) normalize per batch and respect the 15m floor.
+    # Two-batch runs (40 pages in 6m -> 3m/batch) normalize per batch and respect the 4m floor.
     db.execute("DELETE FROM fbref_control.history_timing")
     db.execute("DELETE FROM fbref_control.crawl_run")
     for idx in range(10):
-        insert_run(f"b{idx}", 40, 28, f"2026-12-{idx + 1:02d}T00:00:00Z", shard_size=20)
+        insert_run(f"b{idx}", 40, 6, f"2026-12-{idx + 1:02d}T00:00:00Z", shard_size=20)
     assert campaign.batch_seconds(shard_size=20) == HISTORY_BATCH_SECONDS_FLOOR
 
     # Sustained slowdown (3+ batches taking 38m) lifts the cold-start cap and returns 38m.
@@ -1001,12 +1002,12 @@ def test_batched_history_admission_refuses_late_or_oversized_limits(monkeypatch)
     with pytest.raises(AirflowFailException, match=r"1 batch.*25 pages"):
         tasks.guard_fbref_history_slice(max_batches=10, shard_size=25, include_setup=False)
 
-    # Oversized shard_size > 25 or max_batches > 10 is rejected at entry before touching the store.
+    # Oversized shard_size > 25 or max_batches > 48 is rejected at entry before touching the store.
     _slice_clock(monkeypatch, datetime(2026, 10, 9, 10, 30, tzinfo=timezone.utc))
     with pytest.raises(ValueError, match="shard_size"):
-        tasks.guard_fbref_history_slice(max_batches=10, shard_size=26, include_setup=True)
+        tasks.guard_fbref_history_slice(max_batches=48, shard_size=26, include_setup=True)
     with pytest.raises(ValueError, match="max_batches"):
-        tasks.guard_fbref_history_slice(max_batches=11, shard_size=25, include_setup=True)
+        tasks.guard_fbref_history_slice(max_batches=49, shard_size=25, include_setup=True)
 
 
 @pytest.mark.parametrize(
@@ -1104,6 +1105,11 @@ def test_history_canary_and_persisted_run_agree_on_shard_size(
     if not expected_canary:
         assert command[command.index("--max-batches") + 1] == "7"
         assert result["admitted_batches"] == 7
+        assert command[command.index("--parse-every-n-batches") + 1] == "4"
+        assert command[command.index("--parse-group-pages") + 1] == "100"
+    else:
+        assert "--parse-every-n-batches" not in command
+        assert "--parse-group-pages" not in command
 
 
 def test_lock_sensor_forwards_shard_size_to_history_admission(monkeypatch):

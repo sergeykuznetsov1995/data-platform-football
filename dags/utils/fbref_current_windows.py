@@ -74,8 +74,10 @@ HISTORY_SCHEDULE = (
 )
 HISTORY_DEFAULT_SHARD_SIZE = 25
 HISTORY_MAX_SHARD_SIZE = 25
-HISTORY_MAX_BATCHES = 10
-HISTORY_WAVE_DEADLINE_SECONDS = 140 * 60
+HISTORY_MAX_BATCHES = 48
+HISTORY_WAVE_DEADLINE_SECONDS = 160 * 60
+HISTORY_PARSE_EVERY_N_BATCHES = 4
+HISTORY_PARSE_GROUP_PAGES = 100
 # History slices run one bounded recovery batch before live waves (if
 # history_slice: break), draining up to one 4-page Trino write group within
 # 10 min so recovery clears lane SLA debt without crowding the slice.

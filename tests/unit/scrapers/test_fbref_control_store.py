@@ -3227,6 +3227,8 @@ def test_schedule_recovery_parked_class_is_outside_reconcile_backfill_and_claim(
 
 def _scope_reconcile_probe(seen):
     def handler(sql, params):
+        if "AS summary_scope_ready" in sql:
+            return [{"summary_scope_ready": False}], 1
         seen.append((sql, params))
         if "SET state = 'queued'" in sql:
             return [{"target_id": "player:1"}], 1
@@ -3418,3 +3420,37 @@ def test_control_store_default_connect_injects_bounded_connect_timeout(monkeypat
     assert calls == [
         ("postgresql://airflow:pw@postgres/airflow?connect_timeout=25", {})
     ]
+
+
+def test_summary_scope_cte_used_when_summary_is_complete_and_list_run_fetches_400():
+    from scrapers.fbref.history import HistoryCampaign
+
+    run_id = str(uuid.uuid4())
+    seen = []
+
+    def handler(sql, params):
+        seen.append(sql)
+        if "AS summary_scope_ready" in sql:
+            return [{"summary_scope_ready": True}], 1
+        if "SELECT * FROM fbref_control.crawl_run" in sql:
+            return [{"run_id": run_id, "run_type": "backfill"}], 1
+        if ") AS missing" in sql:
+            return [{"count": 0}], 1
+        return [], 0
+
+    store = ControlStore(
+        "postgresql://test/db", connection_factory=FakeFactory(handler)
+    )
+    store.reconcile_frontier_scope()
+    store.get_run_summary(run_id)
+    HistoryCampaign(store).reconcile()
+
+    scope_queries = [sql for sql in seen if "scope_rollup" in sql or ", health AS (" in sql]
+    assert len(scope_queries) == 5
+    for sql in scope_queries:
+        assert "FROM fbref_control.page_scope_summary AS summary" in sql
+        assert "FROM fbref_control.frontier_provenance" not in sql
+
+    assert store.list_run_fetches(run_id, limit=400) == []
+    with pytest.raises(ValueError, match="between 1 and 400"):
+        store.list_run_fetches(run_id, limit=401)

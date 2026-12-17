@@ -429,3 +429,54 @@ def test_tfoot_cells_persist_with_total_flag_after_additive_schema_evolution():
     manager.add_column.assert_called_once_with(
         "bronze", TABLE_CELLS_TABLE, "is_total", "BOOLEAN"
     )
+
+
+def test_persist_pages_prunes_merge_by_page_kind_and_excludes_from_update():
+    manager = _manager()
+    squad = parse_page_document(
+        """
+        <table id="stats_standard">
+          <thead><tr><th data-stat="squad">Squad</th></tr></thead>
+          <tbody><tr><td data-stat="squad">Alpha</td></tr></tbody>
+        </table>
+        """,
+        target_id="fbref:squad:1",
+        page_kind="squad",
+    )
+    schedule = parse_page_document(
+        """
+        <table id="sched">
+          <thead><tr><th data-stat="team">Team</th></tr></thead>
+          <tbody><tr><td data-stat="team">Alpha</td></tr></tbody>
+        </table>
+        """,
+        target_id="fbref:schedule:1",
+        page_kind="schedule",
+    )
+
+    FBrefGenericBronzeWriter(manager).persist_pages(
+        [
+            GenericPagePersistItem(
+                page=squad,
+                canonical_url="https://fbref.com/en/squads/1",
+                run_id="run-1",
+                staging_identity="lr-1",
+            ),
+            GenericPagePersistItem(
+                page=schedule,
+                canonical_url="https://fbref.com/en/comps/9/schedule",
+                run_id="run-1",
+                staging_identity="lr-2",
+            ),
+        ]
+    )
+
+    merges = _merge_sql(manager)
+    assert len(merges) == 3
+    for sql in merges:
+        on_part, update_part = sql.split("WHEN MATCHED THEN UPDATE SET", 1)
+        assert 't."page_kind" = s."page_kind"' in on_part
+        assert "t.\"page_kind\" IN ('schedule', 'squad')" in on_part
+        assert '"page_kind" = s."page_kind"' not in update_part.split(
+            "WHEN NOT MATCHED", 1
+        )[0]

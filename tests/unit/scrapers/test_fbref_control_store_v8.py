@@ -2523,6 +2523,8 @@ def test_scope_reconciliation_reopens_only_its_own_quarantine_and_keeps_evidence
     statements = []
 
     def handler(sql, _params):
+        if "AS summary_scope_ready" in sql:
+            return [{"summary_scope_ready": False}], 1
         statements.append(sql)
         if "SET state = 'queued'" in sql:
             return [{"target_id": "player:1"}, {"target_id": "player:2"}], 2

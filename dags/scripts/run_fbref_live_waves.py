@@ -270,6 +270,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Absolute wall-clock budget for the batch loop; 0 disables it",
     )
+    parser.add_argument(
+        "--parse-every-n-batches",
+        type=int,
+        choices=range(1, 21),
+        default=1,
+        help="Flush parse_wave after this many fetch batches; 1 parses every batch",
+    )
+    parser.add_argument(
+        "--parse-group-pages",
+        type=int,
+        default=0,
+        help="Override Trino batch persistence group size; 0 keeps default",
+    )
     return parser
 
 
@@ -483,6 +496,17 @@ def _run(args: argparse.Namespace) -> int:
                 persistent_http_session=persistent_http_session,
             )
         )
+        parse_every_n_batches = int(getattr(args, "parse_every_n_batches", 1))
+        parse_group_pages_raw = int(getattr(args, "parse_group_pages", 0))
+        if not 1 <= parse_every_n_batches <= 20:
+            raise ValueError("parse_every_n_batches must be between 1 and 20")
+        if parse_group_pages_raw < 0 or parse_group_pages_raw > 400:
+            raise ValueError("parse_group_pages must be between 0 and 400")
+        extra_wave_kwargs = {}
+        if parse_every_n_batches != 1:
+            extra_wave_kwargs["parse_every_n_batches"] = parse_every_n_batches
+        if parse_group_pages_raw > 0:
+            extra_wave_kwargs["parse_group_pages"] = parse_group_pages_raw
         result = pipeline.run_live_waves(
             args.control_run_id,
             worker_id=args.worker_id,
@@ -493,6 +517,7 @@ def _run(args: argparse.Namespace) -> int:
                 started + args.deadline_seconds if args.deadline_seconds else None
             ),
             on_batch=_print_progress,
+            **extra_wave_kwargs,
         ).as_dict()
     print(f"{RESULT_PREFIX}{json.dumps(result, sort_keys=True)}", flush=True)
     return 0
