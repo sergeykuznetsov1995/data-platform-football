@@ -26,6 +26,7 @@ import argparse
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 from pathlib import Path
@@ -82,6 +83,7 @@ class MainSource:
     name: str
     unit: str
     sql: str
+    identity: str | None = None
 
 
 MAIN_SOURCES = (
@@ -98,6 +100,7 @@ MAIN_SOURCES = (
             _proxy_runs("sofascore"),
             week=WEEK_ISO,
         ),
+        identity="src_sofascore",
     ),
     MainSource(
         "FotMob", "завершённый матч",
@@ -160,13 +163,15 @@ class SecondarySource:
     table: str
     scope_label: str
     scope_expr: str
+    identity: str | None = None
 
 
 SECONDARY_SOURCES = (
     SecondarySource("FBref", "fbref_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("ESPN", "espn_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("Understat", "understat_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
-    SecondarySource("ClubElo", "clubelo_ratings", "дат рейтинга", "CAST(rating_date AS varchar)"),
+    SecondarySource("ClubElo", "clubelo_ratings", "дат рейтинга", "CAST(rating_date AS varchar)",
+                    identity="src_clubelo"),
     SecondarySource("Capology", "capology_player_salaries", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("SoFIFA", "sofifa_player_ratings", "изданий FIFA", "CAST(fifa_edition AS varchar)"),
     SecondarySource("MatchHistory", "matchhistory_results", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
@@ -212,10 +217,24 @@ def parse_marked_csv(stdout: str, columns: tuple[str, ...]) -> list[dict[str, st
     return output
 
 
-def host_trino(query: str, columns: tuple[str, ...]) -> list[dict[str, str | None]]:
-    result = subprocess.run([TRINO_RO, mark_query(query, columns)],
-                            capture_output=True, text=True, timeout=600, check=True)
+def host_trino(query: str, columns: tuple[str, ...], *, identity: str | None = None) -> list[dict[str, str | None]]:
+    cmd = [TRINO_RO]
+    if identity is not None:
+        cmd.extend(["--identity", identity])
+    cmd.append(mark_query(query, columns))
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True)
     return parse_marked_csv(result.stdout, columns)
+
+
+def _run_trino(run, query: str, columns: tuple[str, ...], *, identity: str | None = None) -> list[dict[str, str | None]]:
+    """Invoke ``run`` with ``identity`` when it accepts that keyword argument."""
+    params = inspect.signature(run).parameters
+    accepts_identity = "identity" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_identity:
+        return run(query, columns, identity=identity)
+    return run(query, columns)
 
 
 # --------------------------------------------------------------------------- pure logic
@@ -336,29 +355,32 @@ def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path |
             snapshot["main"][source.name] = {"unit": source.unit, "skipped": N5_SKIP_NOTE}
             continue
         try:
-            row = run(source.sql, MAIN_COLUMNS)[0]
+            row = _run_trino(run, source.sql, MAIN_COLUMNS, identity=source.identity)[0]
             snapshot["main"][source.name] = {"unit": source.unit, **{k: _int(row[k]) for k in MAIN_COLUMNS}}
         except Exception as exc:  # noqa: BLE001 - one source must not hide the rest
             snapshot["main"][source.name] = {"unit": source.unit, "error": _error(exc)}
         if source.name == "SofaScore" and sofascore_snapshot and sofascore_snapshot.exists():
             try:
                 expected = sofascore_snapshot_seasons(sofascore_snapshot)
-                seen = {row["season_id"] for row in run(SOFASCORE_SEASONS_SQL, ("season_id",))}
+                seen = {
+                    row["season_id"]
+                    for row in _run_trino(run, SOFASCORE_SEASONS_SQL, ("season_id",), identity=source.identity)
+                }
                 snapshot["sofascore_seasons"] = {"snapshot": len(expected),
                                                  "with_schedule": len(expected & seen)}
             except Exception as exc:  # noqa: BLE001
                 snapshot["sofascore_seasons_error"] = _error(exc)
     try:
         targets = tm_targets if tm_targets is not None else transfermarkt_targets()
-        counts = transfermarkt_counts(targets, run(TM_PAGES_SQL, TM_PAGES_COLUMNS))
-        proxy = run(_proxy_runs("transfermarkt"), ("proxy",))[0]["proxy"]
+        counts = transfermarkt_counts(targets, _run_trino(run, TM_PAGES_SQL, TM_PAGES_COLUMNS))
+        proxy = _run_trino(run, _proxy_runs("transfermarkt"), ("proxy",))[0]["proxy"]
         snapshot["main"]["Transfermarkt"] = {"unit": TM_UNIT, **counts, "proxy_bytes_7d": _int(proxy)}
     except Exception as exc:  # noqa: BLE001
         snapshot["main"]["Transfermarkt"] = {"unit": TM_UNIT, "error": _error(exc)}
     for source in SECONDARY_SOURCES:
         base = {"table": f"bronze.{source.table}", "scope_label": source.scope_label}
         try:
-            row = run(secondary_sql(source), SECONDARY_COLUMNS)[0]
+            row = _run_trino(run, secondary_sql(source), SECONDARY_COLUMNS, identity=source.identity)[0]
             snapshot["secondary"][source.name] = {**base, "rows": _int(row["rows"]),
                                                   "scopes": _int(row["scopes"]),
                                                   "last_ingested_at": row["last_ingested_at"]}

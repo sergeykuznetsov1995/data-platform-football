@@ -74,7 +74,7 @@
 Только чтение, около 2 минут:
 
 ```bash
-/root/.claude/bin/trino-ro.sh "SELECT reason_code, cast(count(*) AS varchar) FROM iceberg.bronze.sofascore_rejected_rows GROUP BY 1 UNION ALL SELECT '__sentinel__','0'"
+/root/.claude/bin/trino-ro.sh --identity src_sofascore "SELECT reason_code, cast(count(*) AS varchar) FROM iceberg.bronze.sofascore_rejected_rows GROUP BY 1 UNION ALL SELECT '__sentinel__','0'"
 tail -n 30 /root/data-platform-football/.local/runtime/sofascore-pipeline-watchdog/watchdog.log
 grep -E 'ИТОГ ПОПЫТКИ|ИТОГ ОКНА|автомат сверен|обновлён' "$SOFASCORE_AUTO_LOG" | tail
 python3 deploy/sofascore/daily_parity.py --start YYYY-MM-DD --days 7      # паритет daily/all-men
