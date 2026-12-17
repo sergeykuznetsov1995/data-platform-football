@@ -890,7 +890,7 @@ class TestFotmobNativeRunner:
         )
         repository = MemoryFotMobRepository()
 
-        def run(run_id, *, retryable=False, deadline_at=None):
+        def run(run_id, *, retryable=False, deadline_at=None, sync_season=None):
             service = FotMobIngestService(
                 transport=StubTransport(dict(responses)),
                 repository=repository,
@@ -902,7 +902,9 @@ class TestFotmobNativeRunner:
                 run_id=run_id,
                 max_workers=2,
             )
-            if retryable:
+            if sync_season is not None:
+                service.sync_season = sync_season
+            elif retryable:
                 service.sync_season = MagicMock(
                     return_value=(
                         OperationResult(
@@ -1163,6 +1165,68 @@ class TestFotmobNativeRunner:
         assert "planned=1" in metrics and "success=0" in metrics
         assert "deferred=1" in metrics
         assert f"lane_idle_h={stalled_hours}" in metrics
+
+    @pytest.mark.unit
+    def test_calendar_recheck_does_not_hide_a_stalled_history_lane(self):
+        """Перепроверка сезона без календаря (#2700) — не работа полосы.
+
+        Полоса стоит дольше порога, в плане один известный сезон без календаря.
+        Послабление цвета не должно выключить барьер простоя (#1227): волна,
+        не закрывшая ни одного скоупа, остаётся красной.
+        """
+
+        from scrapers.fotmob.planner import ScopeAttemptState
+        from scrapers.fotmob.service import OperationResult
+
+        mod = self._module()
+        repository, run = self._history_lane(mod)
+        first_rc, first_report = run("calendar-stall-1")
+        assert first_rc == 0, first_report["errors"]
+        stalled_hours = int(mod.LANE_STALL_AFTER.total_seconds() // 3600) + 4
+        self._age_lane_journal(repository, first_report, hours_ago=stalled_hours)
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        scope = "47=2023/2024"
+        unavailable = MagicMock(
+            return_value=(
+                OperationResult(
+                    "season_bundle",
+                    attempted=1,
+                    retryable=[
+                        f"source_calendar_unavailable: {scope}; "
+                        "source publishes season metadata only"
+                    ],
+                    metadata={
+                        "competition_id": 47,
+                        "source_season_key": "2023/2024",
+                        "calendar_unavailability": {
+                            "reason": "source_calendar_unavailable"
+                        },
+                    },
+                ),
+                None,
+            )
+        )
+        repository.scope_attempt_states = lambda *args, **kwargs: {
+            (47, "2023/2024"): ScopeAttemptState(
+                47, "2023/2024", "journal", 3,
+                now - timedelta(hours=25), now - timedelta(hours=1),
+                "retryable", "source_calendar_unavailable", ("old-1", "old-2", "old-3"),
+            )
+        }
+
+        rc, report = run("calendar-stall-2", sync_season=unavailable)
+
+        assert report["selection"]["calendar_recheck_scopes"] == [scope]
+        assert report["selection"]["scope_outcome_counts"] == {"retryable": 1}
+        assert rc == 1
+        assert report["status"] == "incomplete"
+        stall = [
+            error
+            for error in self._season_work_plan(report)["errors"]
+            if error.startswith("no_progress:")
+        ]
+        assert stall, self._season_work_plan(report)["errors"]
 
     @pytest.mark.unit
     def test_lane_stall_threshold_is_pinned_at_thirty_six_hours(self):
