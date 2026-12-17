@@ -1367,7 +1367,8 @@ class TestFotmobNativeRunner:
             "obligation=5066 already_complete=589 pending=4477 success=0 "
             "source_gap=0 retryable=0 terminal=0 deferred=0 rows_total=6075 "
             "requests=450 not_modified=367 encoded_bytes=3438525 "
-            "gap_candidate=n/a calendar_unavailable=n/a lane_idle_h=n/a budget_requests_left=19550"
+            "gap_candidate=n/a source_parked=n/a calendar_unavailable=n/a "
+            "lane_idle_h=n/a budget_requests_left=19550"
         )
 
     @pytest.mark.unit
@@ -1398,6 +1399,7 @@ class TestFotmobNativeRunner:
             "not_modified",
             "encoded_bytes",
             "gap_candidate",
+            "source_parked",
             "calendar_unavailable",
             "lane_idle_h",
             "budget_requests_left",
@@ -2292,6 +2294,482 @@ class TestFotmobNativeRunner:
         assert rc == 1
         assert report["status"] == "incomplete"
         assert report["complete"] is False
+
+    @staticmethod
+    def _season_server_error_fetch(competition_id, source_season_key, status=502):
+        """Точная страница сезона, которую источник отдаёт с HTTP 5xx."""
+
+        from scrapers.fotmob.transport import (
+            FetchOutcome,
+            FetchResult,
+            canonicalize_target,
+        )
+
+        season = canonicalize_target(
+            "leagues", {"id": competition_id, "season": source_season_key}
+        )
+        return FetchResult(
+            outcome=FetchOutcome.RETRYABLE_FAILURE,
+            target_key=season.target_key,
+            url=season.canonical_url,
+            http_status=status,
+            json_data=None,
+            body=None,
+            attempts=4,
+            retries=3,
+            cache_hit=False,
+            stale=False,
+            terminal=False,
+            etag=None,
+            last_modified=None,
+            raw_uri=None,
+            content_hash=None,
+            fetched_at="2026-12-16T06:27:07+00:00",
+            encoded_bytes=0,
+            decoded_bytes=0,
+            direct_bytes=0,
+            proxy_bytes=0,
+            error=f"FotMob returned retryable HTTP {status}",
+        )
+
+    @staticmethod
+    def _season_server_error_wave(
+        mod, monkeypatch, repository, *, run_id, competitions=(47,), shift_days=0,
+        before_run=None,
+    ):
+        """Волна refresh: у перечисленных лиг источник отдаёт сезон 2025/2026 с 502.
+
+        `shift_days` сдвигает часы планера, `before_run(repository)` сидит
+        журнал попыток до рана. Возвращает `(rc, report)`.
+        """
+
+        from scrapers.fotmob import planner
+        from scrapers.fotmob.planner import RunMode, TransportBudget
+        from scrapers.fotmob.service import FotMobIngestService
+        from scrapers.fotmob.transport import canonicalize_target
+        from tests.unit.scrapers.test_fotmob_service import (
+            StubTransport,
+            _competition_payload,
+        )
+
+        responses = {
+            canonicalize_target("allLeagues").canonical_url: {
+                "countries": [
+                    {
+                        "leagues": [
+                            {"id": competition_id, "name": f"League {competition_id}"}
+                            for competition_id in competitions
+                        ]
+                    }
+                ]
+            },
+            **{
+                canonicalize_target("leagues", {"id": competition_id}).canonical_url: (
+                    _competition_payload(competition_id, f"League {competition_id}")
+                )
+                for competition_id in competitions
+            },
+            **{
+                fetch.url: fetch
+                for fetch in (
+                    TestFotmobNativeRunner._season_server_error_fetch(
+                        competition_id, "2025/2026"
+                    )
+                    for competition_id in competitions
+                )
+            },
+        }
+        real_datetime = datetime
+
+        class ShiftedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + timedelta(days=shift_days)
+
+        monkeypatch.setattr(planner, "datetime", ShiftedDatetime)
+        if before_run is not None:
+            before_run(repository)
+        service = FotMobIngestService(
+            transport=StubTransport(responses),
+            repository=repository,
+            mode=RunMode.DAILY,
+            budget=TransportBudget(max_requests=100, max_direct_bytes=10_000_000),
+            run_id=run_id,
+            max_workers=2,
+        )
+        # Discovery получает сезон из `leagues?id=`; волна обязана идти за точной
+        # страницей сезона — её источник и отказывает.
+        sync_season = service.sync_season
+
+        def failing_sync_season(competition_id, source_season_key, **kwargs):
+            kwargs.pop("prefetched", None)
+            return sync_season(competition_id, source_season_key, **kwargs)
+
+        service.sync_season = failing_sync_season
+        args = mod._argument_parser().parse_args(
+            [
+                "--mode",
+                "refresh",
+                "--catalog-contract",
+                "fotmob-catalog-v1",
+                "--entities",
+                "season",
+                "--run-id",
+                run_id,
+            ]
+        )
+        return _run_native_admitted(mod, args, service=service)
+
+    @staticmethod
+    def _scope_attempt_report(report, competition_id):
+        """Попытка скоупа лиги и её задержка повтора (`next_retry_at - last_attempt_at`)."""
+
+        attempt = dict(
+            next(
+                entry
+                for entry in report["selection"]["scope_attempts"]
+                if entry["competition_id"] == competition_id
+            )
+        )
+        attempt["delay"] = (
+            datetime.fromisoformat(attempt["next_retry_at"])
+            - datetime.fromisoformat(attempt["last_attempt_at"])
+        )
+        return attempt
+
+    @pytest.mark.unit
+    def test_season_http_5xx_is_parked_after_repeated_failures(self, monkeypatch):
+        """#2697: стойкий HTTP 5xx по одному сезону не красит волны бесконечно.
+
+        Живой случай: лига 9138, сезоны 2013/2014–2016/2017, сайт три недели
+        отвечает 502, а общий потолок повтора 24 ч возвращал сезон каждый день —
+        по красной волне backfill на сезон. Первые четыре отказа видны как
+        раньше, с пятого сезон отложен: повтор через 3 сут, волна жёлтая.
+        """
+
+        mod = self._module()
+        repository = MemoryFotMobRepository()
+        runs = []
+        for index, shift_days in enumerate((0, 30, 60, 90, 120, 150)):
+            rc, report = self._season_server_error_wave(
+                mod, monkeypatch, repository,
+                run_id=f"server-error-{index}", shift_days=shift_days,
+            )
+            runs.append((rc, report, self._scope_attempt_report(report, 47)))
+
+        expected = (
+            timedelta(minutes=15), timedelta(hours=1), timedelta(hours=6),
+            timedelta(hours=24), timedelta(days=3), timedelta(days=3),
+        )
+        for (_, _, attempt), delay in zip(runs, expected):
+            # Срок отсчитывается от начала работы над скоупом, а штамп попытки
+            # ставится в её конце — расхождение в доли секунды.
+            assert delay - timedelta(seconds=5) <= attempt["delay"] <= delay
+        assert [rc for rc, _, _ in runs] == [1, 1, 1, 1, 0, 0]
+        assert [report["status"] for _, report, _ in runs] == (
+            ["incomplete"] * 4 + ["partial_success"] * 2
+        )
+        assert [attempt["reason"] for _, _, attempt in runs] == [
+            f"source_server_error: 47=2025/2026; HTTP 502; streak={streak}"
+            for streak in (1, 2, 3, 4, 5, 6)
+        ]
+        assert [attempt["outcome"] for _, _, attempt in runs] == ["retryable"] * 6
+        assert [len(attempt["attempt_identities"]) for _, _, attempt in runs] == [
+            1, 2, 3, 4, 5, 6,
+        ]
+        assert [report["selection"]["source_parked_scopes"] for _, report, _ in runs] == (
+            [[]] * 4 + [["47=2025/2026"]] * 2
+        )
+        # Первая неудача остаётся видной как раньше; отложенная оставляет в
+        # отчёте только адрес, который источник снова отказал.
+        assert any("has no season bundle" in error for error in runs[0][1]["errors"])
+        assert runs[4][1]["errors"] == [
+            "retryable: https://www.fotmob.com/api/data/leagues?id=47&season=2025%2F2026"
+        ]
+        assert runs[4][1]["complete"] is False
+        assert "source_parked=1" in mod._wave_metrics_line(runs[4][1], 0)
+        season_operation = next(
+            operation
+            for operation in runs[4][1]["operations"]
+            if operation["entity"] == "season_bundle"
+        )
+        assert season_operation["metadata"]["season_fetch"] == {
+            "http_status": 502,
+            "outcome": "retryable_failure",
+            "error": "FotMob returned retryable HTTP 502",
+        }
+
+        from scripts.fotmob_catalog_acceptance import validate_report
+
+        continuous = validate_report(runs[4][1], require_full_completion=False)
+        assert continuous.ok is True, continuous.errors
+
+    @pytest.mark.unit
+    def test_legacy_502_chain_parks_the_season_on_the_first_new_wave(self, monkeypatch):
+        """До #2697 отказ записывался общей причиной; его цепочка считается.
+
+        Иначе после доставки уже отказанные 12 раз сезоны начали бы отсчёт
+        заново: ещё четыре красные волны, прежде чем сезон отложат.
+        """
+
+        mod = self._module()
+        repository = MemoryFotMobRepository()
+        self._season_server_error_wave(mod, monkeypatch, repository, run_id="before")
+
+        def seed_legacy_chain(repository):
+            signature = {
+                commit.entity_id
+                for commit in repository.commits
+                if commit.target_type == "scope_attempt"
+            }.pop()
+            assert (47, "2025/2026") in repository.scope_attempt_states(signature)
+            now = datetime.now(timezone.utc)
+            repository.record_scope_attempt(
+                run_id="legacy-502",
+                competition_id=47,
+                source_season_key="2025/2026",
+                plan_signature=signature,
+                outcome="retryable",
+                reason="scope 47=2025/2026 incomplete; outstanding={'season_bundle': 1}",
+                last_attempt_at=now,
+                next_retry_at=now + timedelta(hours=1),
+                attempt_identities=tuple(
+                    f"old-{index}:47=2025/2026" for index in range(12)
+                ),
+            )
+
+        rc, report = self._season_server_error_wave(
+            mod, monkeypatch, repository, run_id="after",
+            shift_days=30, before_run=seed_legacy_chain,
+        )
+        attempt = self._scope_attempt_report(report, 47)
+
+        assert attempt["outcome"] == "retryable"
+        assert attempt["reason"] == "source_server_error: 47=2025/2026; HTTP 502; streak=13"
+        assert attempt["delay"] > timedelta(days=29, hours=23)
+        assert report["selection"]["source_parked_scopes"] == ["47=2025/2026"]
+        assert report["errors"] == [
+            "retryable: https://www.fotmob.com/api/data/leagues?id=47&season=2025%2F2026"
+        ]
+        assert rc == 0
+        assert report["status"] == "partial_success"
+
+    @pytest.mark.unit
+    def test_parked_season_does_not_shield_a_dead_source_in_the_same_wave(
+        self, monkeypatch
+    ):
+        """Послабление для отложенного сезона не прикрывает мёртвый источник.
+
+        Рядом с ним лига 48 отказана впервые — это настоящий отказ рана, и волна
+        без единого закрытия обязана остаться красной (#1227).
+        """
+
+        mod = self._module()
+        repository = MemoryFotMobRepository()
+        self._season_server_error_wave(
+            mod, monkeypatch, repository, run_id="before", competitions=(47, 48),
+        )
+
+        def seed_legacy_chain(repository):
+            signature = {
+                commit.entity_id
+                for commit in repository.commits
+                if commit.target_type == "scope_attempt"
+            }.pop()
+            now = datetime.now(timezone.utc)
+            repository.record_scope_attempt(
+                run_id="legacy-502",
+                competition_id=47,
+                source_season_key="2025/2026",
+                plan_signature=signature,
+                outcome="retryable",
+                reason="scope 47=2025/2026 incomplete; outstanding={'season_bundle': 1}",
+                last_attempt_at=now,
+                next_retry_at=now + timedelta(hours=1),
+                attempt_identities=tuple(
+                    f"old-{index}:47=2025/2026" for index in range(12)
+                ),
+            )
+
+        rc, report = self._season_server_error_wave(
+            mod, monkeypatch, repository, run_id="after", competitions=(47, 48),
+            shift_days=30, before_run=seed_legacy_chain,
+        )
+
+        assert report["selection"]["source_parked_scopes"] == ["47=2025/2026"]
+        assert self._scope_attempt_report(report, 48)["outcome"] == "retryable"
+        assert rc == 1
+        assert report["status"] == "incomplete"
+        assert report["complete"] is False
+
+    @pytest.mark.unit
+    def test_source_server_error_backoff_counts_consecutive_failures(self):
+        """Лестница повтора — по подряд идущим отказам, а не по всем попыткам."""
+
+        from scrapers.fotmob.planner import SOURCE_GAP_REVIEW_AFTER, ScopeAttemptState
+
+        mod = self._module()
+        now = datetime(2026, 12, 17, 6, 27)
+        fresh = [
+            mod._source_server_error_retry_due(streak, streak - 1, now) - now
+            for streak in (1, 2, 3, 4, 5, 7, 8, 11, 12, 13, 40)
+        ]
+        assert fresh == [
+            timedelta(minutes=15), timedelta(hours=1), timedelta(hours=6),
+            timedelta(hours=24), timedelta(days=3), timedelta(days=3),
+            timedelta(days=7), timedelta(days=7), timedelta(days=30),
+            timedelta(days=30), timedelta(days=30),
+        ]
+        # Потолок — тот же срок пересмотра, что у признанной дыры источника.
+        assert fresh[-1] == SOURCE_GAP_REVIEW_AFTER
+        # До отложения ступени общие: сезон с историей после первого отказа
+        # ждёт столько же, сколько ждал до #2697, а не 3 сут.
+        assert (
+            mod._source_server_error_retry_due(4, 30, now) - now
+            == timedelta(hours=24)
+        )
+        assert (
+            mod._source_server_error_retry_due(5, 30, now) - now == timedelta(days=3)
+        )
+
+        scope = "9138=2016/2017"
+
+        def previous(outcome, reason, identities):
+            return ScopeAttemptState(
+                competition_id=9138,
+                source_season_key="2016/2017",
+                plan_signature="journal",
+                attempt_count=30,
+                last_attempt_at=now,
+                next_retry_at=now,
+                outcome=outcome,
+                reason=reason,
+                attempt_identities=tuple(
+                    f"run-{index}:{scope}" for index in range(identities)
+                ),
+            )
+
+        # Успех обнуляет счётчик.
+        assert mod._consecutive_source_server_errors(None, scope) == 1
+        assert mod._consecutive_source_server_errors(
+            previous("success", "scope completion committed", 1), scope
+        ) == 1
+        assert mod._consecutive_source_server_errors(
+            previous("retryable", mod._source_server_error_reason(scope, 502, 4), 5),
+            scope,
+        ) == 5
+        # До #2697 отказ записывался общей причиной: цепочка оценивается по
+        # числу её попыток.
+        assert mod._consecutive_source_server_errors(
+            previous(
+                "retryable",
+                f"scope {scope} incomplete; outstanding={{'season_bundle': 1}}",
+                12,
+            ),
+            scope,
+        ) == 13
+        # Другой класс отказа — и отказ другого сезона — цепочку не продолжает.
+        for reason in (
+            "source_calendar_unavailable",
+            "source-advertised finished match payloads absent",
+            mod._source_server_error_reason("9138=2015/2016", 502, 9),
+        ):
+            assert mod._consecutive_source_server_errors(
+                previous("retryable", reason, 20), scope
+            ) == 1
+
+    @pytest.mark.unit
+    def test_only_season_bundle_http_5xx_is_a_source_server_error(self):
+        from scrapers.fotmob.planner import ScopeAttemptState
+        from scrapers.fotmob.service import OperationResult
+
+        mod = self._module()
+        scope = "9138=2016/2017"
+        now = datetime(2026, 12, 17, 6, 27)
+
+        def operation(entity, http_status=None, outcome="retryable_failure"):
+            metadata = (
+                {"season_fetch": {"http_status": http_status, "outcome": outcome}}
+                if http_status is not None or outcome != "retryable_failure"
+                else {}
+            )
+            return OperationResult(
+                entity,
+                attempted=1,
+                retryable=["https://www.fotmob.com/api/data/leagues?id=9138"],
+                metadata=metadata,
+            )
+
+        def chain(streak):
+            return ScopeAttemptState(
+                competition_id=9138,
+                source_season_key="2016/2017",
+                plan_signature="journal",
+                attempt_count=30,
+                last_attempt_at=now,
+                next_retry_at=now,
+                outcome="retryable",
+                reason=mod._source_server_error_reason(scope, 502, streak),
+                attempt_identities=tuple(f"run-{index}:{scope}" for index in range(streak)),
+            )
+
+        assert mod._season_server_error_status([operation("season_bundle", 502)]) == 502
+        assert (
+            mod._season_server_error_status(
+                [operation("season_bundle_dependency", 503)]
+            )
+            == 503
+        )
+        for not_server_error in (
+            operation("season_bundle"),  # так отказ выглядел до #2697
+            operation("season_bundle", 403),
+            operation("season_bundle", 429),
+            operation("match_payloads", 502),
+            operation("season_bundle", 502, outcome="terminal_failure"),
+        ):
+            assert mod._season_server_error_status([not_server_error]) is None
+            assert not mod._is_parked_source_error(
+                chain(12), scope, [not_server_error]
+            )
+        assert mod._is_parked_source_error(chain(4), scope, [operation("season_bundle", 502)])
+        assert not mod._is_parked_source_error(
+            chain(3), scope, [operation("season_bundle", 502)]
+        )
+
+    @pytest.mark.unit
+    def test_season_fetch_failure_keeps_http_status_for_scope_scheduling(self):
+        from scrapers.fotmob.planner import RunMode, TransportBudget
+        from scrapers.fotmob.service import FotMobIngestService
+        from scrapers.fotmob.transport import canonicalize_target
+        from tests.unit.scrapers.test_fotmob_service import StubTransport
+
+        season = canonicalize_target("leagues", {"id": 9138, "season": "2016/2017"})
+        service = FotMobIngestService(
+            transport=StubTransport(
+                {
+                    season.canonical_url: (
+                        TestFotmobNativeRunner._season_server_error_fetch(
+                            9138, "2016/2017"
+                        )
+                    )
+                }
+            ),
+            repository=MemoryFotMobRepository(),
+            mode=RunMode.BACKFILL,
+            budget=TransportBudget(max_requests=10, max_direct_bytes=1_000_000),
+            run_id="season-502",
+        )
+
+        result, bundle = service.sync_season(9138, "2016/2017")
+
+        assert bundle is None
+        assert result.retryable == [season.canonical_url]
+        assert result.errors == [] and result.terminal == []
+        assert result.metadata["season_fetch"] == {
+            "http_status": 502,
+            "outcome": "retryable_failure",
+            "error": "FotMob returned retryable HTTP 502",
+        }
 
     @pytest.mark.unit
     def test_schedule_cooldown_returns_after_the_next_kickoff_not_in_two_days(self):

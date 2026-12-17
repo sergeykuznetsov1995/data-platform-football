@@ -115,6 +115,21 @@ _SOURCE_GAP_RETRY_REASON = "source-advertised finished match payloads absent"
 _SOURCE_GAP_REASON = (
     "two successful fetches lacked source-advertised finished match payloads"
 )
+# Стойкая ошибка источника по одному сезону (#2697): сайт неделями отвечает
+# HTTP 5xx на season bundle (лига 9138, сезоны 2013/2014–2016/2017, с 27.11),
+# а общий потолок повтора 24 ч возвращал сезон каждый день — по красной волне
+# backfill на сезон. Первые ошибки идут по общим ступеням повтора; с 5-й подряд
+# сезон отложен: повтор редкий, а отказ на плановой перепроверке отложенного
+# сезона волны не красит. Успех обнуляет счётчик.
+_SOURCE_SERVER_ERROR_REASON = "source_server_error"
+_SOURCE_SERVER_ERROR_PARK_AFTER = 5
+# Задержка отложенного сезона по номеру ошибки начиная с PARK_AFTER; последняя
+# равна `planner.SOURCE_GAP_REVIEW_AFTER`.
+_SOURCE_SERVER_ERROR_DELAYS = (
+    timedelta(days=3), timedelta(days=3), timedelta(days=3),
+    timedelta(days=7), timedelta(days=7), timedelta(days=7), timedelta(days=7),
+    timedelta(days=30),
+)
 _CAMPAIGN_SCOPE_ENTITIES = frozenset({"season", "matches"})
 # Порог простоя полосы истории: сколько полоса может не закрывать НИ ОДНОГО
 # скоупа, прежде чем волна признаётся красной. 24 ч — максимальный штатный
@@ -865,6 +880,76 @@ def _scope_retry_due(attempt_count: int, observed_at: datetime) -> datetime:
     return observed_at + delays[min(max(int(attempt_count), 1), len(delays)) - 1]
 
 
+def _season_server_error_status(scope_operations) -> int | None:
+    """HTTP 5xx источника на season bundle, либо None."""
+
+    for operation in scope_operations:
+        fetch = operation.metadata.get("season_fetch") or {}
+        if (
+            operation.entity in {"season_bundle", "season_bundle_dependency"}
+            and fetch.get("outcome") == "retryable_failure"
+            and isinstance(fetch.get("http_status"), int)
+            and 500 <= fetch["http_status"] <= 599
+        ):
+            return fetch["http_status"]
+    return None
+
+
+def _source_server_error_reason(scope_key: str, http_status: int, streak: int) -> str:
+    return (
+        f"{_SOURCE_SERVER_ERROR_REASON}: {scope_key}; "
+        f"HTTP {http_status}; streak={streak}"
+    )
+
+
+def _consecutive_source_server_errors(previous, scope_key: str) -> int:
+    """Номер подряд идущей ошибки season bundle, включая текущую.
+
+    Журнал хранит только последнюю попытку, поэтому номер предыдущей ошибки
+    читается из её причины (`streak=N`), а не из attempt_count: тот считает и
+    прошлые успехи. До #2697 отказ записывался общей причиной «scope …
+    incomplete»; для такой цепочки номер оценивается по числу её попыток —
+    иначе уже отказанные сезоны после доставки начали бы отсчёт заново.
+    """
+
+    if previous is None or previous.outcome != "retryable":
+        return 1
+    streak = re.search(
+        rf"^{re.escape(_SOURCE_SERVER_ERROR_REASON)}: {re.escape(scope_key)}; "
+        r"HTTP \d{3}; streak=(\d+)$",
+        previous.reason,
+    )
+    if streak is not None:
+        return int(streak.group(1)) + 1
+    if previous.reason.startswith(f"scope {scope_key} incomplete; outstanding="):
+        return len(set(previous.attempt_identities)) + 1
+    return 1
+
+
+def _source_server_error_retry_due(
+    streak: int, attempt_count: int, observed_at: datetime
+) -> datetime:
+    """До отложения — общая лестница повтора, дальше — редкие перепроверки."""
+
+    if streak < _SOURCE_SERVER_ERROR_PARK_AFTER:
+        return _scope_retry_due(attempt_count + 1, observed_at)
+    index = min(
+        streak - _SOURCE_SERVER_ERROR_PARK_AFTER, len(_SOURCE_SERVER_ERROR_DELAYS) - 1
+    )
+    return observed_at + _SOURCE_SERVER_ERROR_DELAYS[index]
+
+
+def _is_parked_source_error(previous, scope_key: str, scope_operations) -> bool:
+    """Отложенный источник снова отказал на плановой перепроверке сезона."""
+
+    if _season_server_error_status(scope_operations) is None:
+        return False
+    return (
+        _consecutive_source_server_errors(previous, scope_key)
+        >= _SOURCE_SERVER_ERROR_PARK_AFTER
+    )
+
+
 def _is_budget_deferral_error(value: Any) -> bool:
     text = str(value).casefold()
     return "budget" in text and ("request" in text or "byte" in text)
@@ -939,6 +1024,7 @@ def _wave_metrics_line(payload: Mapping[str, Any], rc: Any = None) -> str:
         ("not_modified", transport.get("not_modified")),
         ("encoded_bytes", transport.get("encoded_bytes")),
         ("gap_candidate", _count(metadata.get("source_gap_candidate_scopes"))),
+        ("source_parked", _count(metadata.get("source_parked_scopes"))),
         ("calendar_unavailable", _count(selection.get("calendar_unavailable_scopes"))),
         ("lane_idle_h", metadata.get("lane_idle_hours")),
         ("budget_requests_left", requests_left),
@@ -2575,6 +2661,9 @@ def _run_native_wave(
     # наблюдения ещё нет. До #1255 такой скоуп шёл в work_plan.retryable и красил
     # первую попытку, хотя источник честно ответил «матчей нет».
     source_gap_candidates: list[str] = []
+    # Отложенные источником сезоны (#2697), чья плановая перепроверка снова
+    # получила отказ: исход ожидаемый, поэтому для цвета волны это не отказ.
+    source_parked_scopes: list[str] = []
     calendar_unavailable_scopes: list[str] = []
     replay_gap_entries: list[dict[str, Any]] = []
 
@@ -2847,6 +2936,19 @@ def _run_native_wave(
                 work_plan.succeeded += 1
             else:
                 source_gap_candidate = source_gap_evidence and not hard_failure
+                server_error_status = _season_server_error_status(scope_operations)
+                server_error_failures = (
+                    None
+                    if server_error_status is None
+                    else _consecutive_source_server_errors(previous_attempt, scope_key)
+                )
+                scope_parked = (
+                    automatic_catalog
+                    and server_error_failures is not None
+                    and server_error_failures >= _SOURCE_SERVER_ERROR_PARK_AFTER
+                )
+                if scope_parked:
+                    source_parked_scopes.append(scope_key)
                 if source_gap_candidate:
                     # Признак класса сохраняется в отчёте (метаданные плана и
                     # selection), но не как строка ошибки: иначе кандидат
@@ -2855,11 +2957,23 @@ def _run_native_wave(
                     work_plan.metadata.setdefault(
                         "source_gap_candidate_scopes", []
                     ).append(scope_key)
+                elif scope_parked:
+                    # То же для отложенного источником сезона (#2697): отказ
+                    # ожидаем, в журнале попытка остаётся retryable.
+                    pass
                 elif not hard_failure or not automatic_catalog:
                     work_plan.retryable.append(work_plan_retryable)
-                next_due = _scope_retry_due(
-                    (previous_attempt.attempt_count + 1 if previous_attempt else 1),
-                    observed_at,
+                next_due = (
+                    _source_server_error_retry_due(
+                        server_error_failures,
+                        previous_attempt.attempt_count if previous_attempt else 0,
+                        observed_at,
+                    )
+                    if server_error_failures is not None
+                    else _scope_retry_due(
+                        (previous_attempt.attempt_count + 1 if previous_attempt else 1),
+                        observed_at,
+                    )
                 )
                 # attempt_count includes successful historical runs. A transient
                 # outage must not inherit their 24-hour backoff tier (C1 5991933).
@@ -2867,21 +2981,22 @@ def _run_native_wave(
                     next_due = min(next_due, _scope_retry_due(1, observed_at))
                 if gap_retry_due is not None:
                     next_due = min(next_due, gap_retry_due)
+                if hard_failure:
+                    failure_reason = "schema or entity processing failure"
+                elif source_missing_matches and not outstanding:
+                    failure_reason = _SOURCE_GAP_RETRY_REASON
+                elif calendar_unavailable:
+                    failure_reason = "source_calendar_unavailable"
+                elif server_error_status is not None:
+                    failure_reason = _source_server_error_reason(
+                        scope_key, server_error_status, server_error_failures
+                    )
+                else:
+                    failure_reason = work_plan_retryable
                 record_automatic_attempt(
                     item,
                     outcome="terminal" if hard_failure else "retryable",
-                    reason=(
-                        "schema or entity processing failure"
-                        if hard_failure
-                        else (
-                            _SOURCE_GAP_RETRY_REASON
-                            if source_missing_matches and not outstanding
-                            else (
-                                "source_calendar_unavailable"
-                                if calendar_unavailable else work_plan_retryable
-                            )
-                        )
-                    ),
+                    reason=failure_reason,
                     next_retry_at=None if hard_failure else next_due,
                     attempt_identities=tuple(
                         dict.fromkeys((*prior_identities, attempt_identity))
@@ -3039,7 +3154,16 @@ def _run_native_wave(
                 if calendar_unavailable:
                     calendar_unavailable_scopes.append(scope_key)
                 if bundle is None:
-                    work_plan.retryable.append(f"scope {scope_key} has no season bundle")
+                    # Отказ на перепроверке отложенного источником сезона
+                    # (#2697) остаётся в метаданных плана и selection, но не
+                    # строкой ошибки: иначе он красит волну.
+                    if not (
+                        automatic_catalog
+                        and _is_parked_source_error(
+                            previous_attempt, scope_key, scope_operations
+                        )
+                    ):
+                        work_plan.retryable.append(f"scope {scope_key} has no season bundle")
                 else:
                     if "leaderboards" in entities:
                         leaderboard_operation = service.sync_leaderboards(bundle)
@@ -3432,6 +3556,7 @@ def _run_native_wave(
         work_plan.metadata["source_gap_candidate_scopes"] = list(
             source_gap_candidates
         )
+        work_plan.metadata["source_parked_scopes"] = list(source_parked_scopes)
     if automatic_catalog and mode == RunMode.BACKFILL:
         lane_closed_now = sum(
             1
@@ -3562,13 +3687,15 @@ def _run_native_wave(
         # цвета волны это не отказ: источник ответил, и ответил «матчей нет».
         # Красить первую попытку было ложной краснотой (#1255, волна 51dc3d2a
         # 06.09: planned=1, retryable=1, rc=1 при исправном источнике).
-        gap_candidate_scopes = set(source_gap_candidates)
+        # То же для перепроверки сезона, отложенного источником (#2697): отказ
+        # ожидаем и говорит о сезоне, а не о ране.
+        expected_retry_scopes = set(source_gap_candidates) | set(source_parked_scopes)
         retryable_attempts = any(
             str(entry.get("outcome")) == "retryable"
             and format_scope_token(
                 entry.get("competition_id"), entry.get("source_season_key")
             )
-            not in gap_candidate_scopes
+            not in expected_retry_scopes
             for entry in run_outcome_entries
         )
         terminal_attempts = "terminal" in run_outcomes
@@ -3590,9 +3717,21 @@ def _run_native_wave(
         payload["selection"]["source_gap_candidate_scopes"] = list(
             source_gap_candidates
         )
+        payload["selection"]["source_parked_scopes"] = list(source_parked_scopes)
+        parked_attempts = set(source_parked_scopes)
         unauthorized_operation_retries = any(
             not _is_budget_deferral_error(reason)
             for operation in operations
+            # Отказ отложенного сезона (#2697) — не доказательство неисправности
+            # рана: его операция выпадает из этой проверки целиком.
+            if not (
+                operation.entity in {"season_bundle", "season_bundle_dependency"}
+                and format_scope_token(
+                    operation.metadata.get("competition_id"),
+                    operation.metadata.get("source_season_key"),
+                )
+                in parked_attempts
+            )
             for reason in operation.retryable
         )
         hard_failures = any(
@@ -3633,6 +3772,7 @@ def _run_native_wave(
             or unauthorized_operation_retries
             or automatic_deferrals
             or source_gap_candidates
+            or source_parked_scopes
         ):
             payload["status"] = "partial_success"
             payload["complete"] = False
