@@ -138,8 +138,12 @@ def test_proven_superseded_alias_does_not_create_duplicate_campaign_debt(current
     )
 
 
-def test_history_campaign_select_prioritizes_tier1_then_tier2_within_window_barrier():
+def test_history_campaign_select_prioritizes_tier1_then_tier2_within_window_barrier(
+    monkeypatch,
+):
     from contextlib import contextmanager
+    import sys
+    import types
     from types import SimpleNamespace
     from scrapers.fbref.history import (
         CAMPAIGN_ID,
@@ -148,6 +152,14 @@ def test_history_campaign_select_prioritizes_tier1_then_tier2_within_window_barr
         LAST_PRIORITY_YEAR,
         HistoryCampaign,
     )
+
+    psycopg2_stub = types.ModuleType("psycopg2")
+    psycopg2_stub.__path__ = []
+    extras_stub = types.ModuleType("psycopg2.extras")
+    extras_stub.Json = lambda value: value
+    psycopg2_stub.extras = extras_stub
+    monkeypatch.setitem(sys.modules, "psycopg2", psycopg2_stub)
+    monkeypatch.setitem(sys.modules, "psycopg2.extras", extras_stub)
 
     executed = []
 
