@@ -22,7 +22,7 @@
 Рецепт контура включает ровно семь DAG: `dag_ingest_sofascore` (расписания не имеет, #1370:
 триггеры дейли и её хвоста выведены — прогон запускается вручную или полосой актуалки),
 `dag_backfill_sofascore_all_mens`, `dag_refresh_sofascore_all_mens`,
-`dag_players_sofascore_all_mens` (создаётся на паузе; расписание 07:00, 12:00, 17:00 и 22:00 UTC),
+`dag_players_sofascore_all_mens` (создаётся на паузе; расписание `5 6,7,9,11,13,15,17 * * *` UTC),
 `dag_sofascore_schedule_maintenance` (03:00 UTC), `dag_sofascore_manifest_maintenance`
 (воскресенье 05:00 UTC) и ручной `dag_replay_sofascore_raw` (`schedule=None`,
 создаётся на паузе; [offline raw replay](sofascore-raw-replay.md)). Остальные

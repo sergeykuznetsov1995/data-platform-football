@@ -135,7 +135,7 @@ class PlayersLaneOnRealAirflow(unittest.TestCase):
         self.assertEqual(self.dag.max_active_runs, 1)
         self.assertEqual(self.dag.max_active_tasks, 1)
         self.assertEqual(self.dag.dagrun_timeout, timedelta(hours=4, minutes=30))
-        self.assertEqual(self.dag.schedule_interval, "0 7,12,17,22 * * *")
+        self.assertEqual(self.dag.schedule_interval, "5 6,7,9,11,13,15,17 * * *")
         run = self.dag.get_task("run_players_scope")
         self.assertIsInstance(run, MappedOperator)
         self.assertEqual(run.pool, POOL)
