@@ -172,3 +172,54 @@ def test_whoscored_denominator_is_class_a_and_parsed_counts_legacy_events():
     ids = re.search(r"tournament_id IN \(([^)]*)\)", sql).group(1)
     assert {int(x) for x in ids.split(",")} == set(CLASS_A_TOURNAMENT_IDS)
     assert "FROM iceberg.bronze.whoscored_events" in sql
+
+
+def test_host_trino_passes_identity_flag_only_when_requested(monkeypatch):
+    calls = []
+
+    class DummyResult:
+        stdout = '"coverage_data","42"\n"coverage_end","coverage_end"\n'
+
+    def fake_subprocess_run(cmd, **kwargs):
+        calls.append(cmd)
+        return DummyResult()
+
+    monkeypatch.setattr(cr.subprocess, "run", fake_subprocess_run)
+
+    assert cr.host_trino("SELECT 42 AS n", ("n",)) == [{"n": "42"}]
+    assert calls[-1][:1] == [cr.TRINO_RO]
+    assert "--identity" not in calls[-1]
+
+    assert cr.host_trino("SELECT 42 AS n", ("n",), identity="src_sofascore") == [{"n": "42"}]
+    assert calls[-1][:3] == [cr.TRINO_RO, "--identity", "src_sofascore"]
+
+
+def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
+    snapshot_file = tmp_path / "snapshot.json"
+    snapshot_file.write_text(json.dumps({"tournaments": [{"seasons": [{"source_season_id": 7}]}]}))
+    seen = []
+
+    def run(sql, columns, *, identity=None):
+        seen.append((sql, identity))
+        if "transfermarkt_core_pages_v1" in sql:
+            return []
+        if columns == ("proxy",):
+            return [{"proxy": None}]
+        if columns == ("season_id",):
+            return [{"season_id": "7"}]
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+
+    cr.collect_snapshot(run=run, tm_targets=set(), sofascore_snapshot=snapshot_file)
+
+    sofascore_identities = [ident for sql, ident in seen if "sofascore_" in sql]
+    assert sofascore_identities == ["src_sofascore", "src_sofascore"]
+
+    clubelo_identities = [ident for sql, ident in seen if "clubelo_ratings" in sql]
+    assert clubelo_identities == ["src_clubelo"]
+
+    other_identities = [
+        ident for sql, ident in seen if "sofascore_" not in sql and "clubelo_ratings" not in sql
+    ]
+    assert other_identities and all(ident is None for ident in other_identities)
