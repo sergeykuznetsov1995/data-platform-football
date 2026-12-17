@@ -122,7 +122,9 @@ def _add_unique_objects(store: WhoScoredRawStore, count: int) -> None:
 
 
 def test_versioned_recovery_reference_gates_backup_enablement():
-    runbook = (ROOT / "docs" / "operations" / "whoscored-production.md").read_text(
+    runbook = (
+        ROOT / "docs" / "operations" / "whoscored-production-954-retired.md"
+    ).read_text(
         encoding="utf-8"
     )
 

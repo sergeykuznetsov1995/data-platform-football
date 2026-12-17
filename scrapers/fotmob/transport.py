@@ -40,6 +40,11 @@ from scrapers.fotmob.request_signature import (
     params_from_bundle,
     relative_request_url,
 )
+from scrapers.fotmob.turnstile_pass import (
+    TurnstilePass,
+    TurnstilePassProvider,
+    is_turnstile_rejection,
+)
 
 
 FOTMOB_API_BASE = "https://www.fotmob.com/api/data"
@@ -140,6 +145,10 @@ class TransportStats:
     mas_rejections: Mapping[str, int] = field(default_factory=dict)
     mas_discovery_failures: int = 0
     mas_last_error: Optional[str] = None
+    turnstile_rejections: int = 0
+    turnstile_refreshes: int = 0
+    turnstile_refresh_failures: int = 0
+    turnstile_last_error: Optional[str] = None
 
 
 def _iter_params(params: Optional[Params]) -> list[tuple[str, str]]:
@@ -314,6 +323,7 @@ class FotMobTransport:
         jitter_seconds: float = 0.25,
         max_retry_delay: float = 60.0,
         request_signer: Optional[MasRequestSigner] = None,
+        turnstile_provider: Optional[TurnstilePassProvider] = None,
     ) -> None:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -354,6 +364,7 @@ class FotMobTransport:
         self._thread_attempts = threading.local()
         self._cancelled = threading.Event()
         self.request_signer = request_signer
+        self.turnstile_provider = turnstile_provider
         self._stats: dict[str, Any] = {}
         self.reset_stats()
 
@@ -453,6 +464,14 @@ class FotMobTransport:
     def enable_request_signature(self) -> None:
         """Attach the ``x-mas`` web client signature (#2514) to ``/api/*`` requests."""
         self.request_signer = MasRequestSigner(load_params=self._discover_mas_params)
+
+    def enable_turnstile_pass(
+        self, provider: Optional[TurnstilePassProvider] = None
+    ) -> None:
+        """Send the browser-issued Turnstile pass (#2689) with JSON requests."""
+        self.turnstile_provider = (
+            provider if provider is not None else TurnstilePassProvider.from_env()
+        )
 
     def cancel(self) -> None:
         """Interrupt retry/rate-limit waits and close pooled connections."""
@@ -606,6 +625,9 @@ class FotMobTransport:
                 "not_modified": 0,
                 "mas_signed": 0,
                 "mas_rejections": {},
+                "turnstile_rejections": 0,
+                "turnstile_refreshes": 0,
+                "turnstile_refresh_failures": 0,
             }
 
     def snapshot_stats(self) -> TransportStats:
@@ -619,6 +641,8 @@ class FotMobTransport:
                 values["mas_discovery_failures"],
                 values["mas_last_error"],
             ) = self.request_signer.diagnostics()
+        if self.turnstile_provider is not None:
+            values["turnstile_last_error"] = self.turnstile_provider.diagnostics()[1]
         return TransportStats(**values)
 
     def thread_attempt_stats(self, *, reset: bool = False) -> dict[str, int]:
@@ -730,6 +754,34 @@ class FotMobTransport:
             rejections = self._stats["mas_rejections"]
             rejections[reason] = rejections.get(reason, 0) + 1
         return reason
+
+    def _turnstile_rejected(self, response, encoded: bytes) -> bool:
+        """Count and recognise the edge's answer to a missing or refused pass."""
+        if self.turnstile_provider is None:
+            return False
+        try:
+            body = _decode_wire_body(encoded, response.headers.get("Content-Encoding"))
+        except (OSError, EOFError, zlib.error, ValueError):
+            return False
+        if not is_turnstile_rejection(body):
+            return False
+        with self._stats_lock:
+            self._stats["turnstile_rejections"] += 1
+        return True
+
+    def _replace_turnstile_pass(self, stale: Optional[TurnstilePass], *, retry: bool) -> bool:
+        """Whether a pass other than ``stale`` is ready for the corrected attempt."""
+        if not retry:
+            return False
+        outcome = self.turnstile_provider.refresh(
+            stale, cancel_check=lambda: self._cancelled.is_set()
+        )
+        with self._stats_lock:
+            if outcome.attempted and outcome.issued is not None:
+                self._stats["turnstile_refreshes"] += 1
+            if outcome.issued is None and not outcome.cancelled:
+                self._stats["turnstile_refresh_failures"] += 1
+        return outcome.issued is not None
 
     @staticmethod
     def _json(body: bytes) -> Any:
@@ -1310,6 +1362,8 @@ class FotMobTransport:
         signer = self.request_signer
         mas_applicable = signer is not None and mas_applies(target.canonical_url)
         mas_retry_available = mas_applicable
+        turnstile_provider = self.turnstile_provider
+        turnstile_retry_available = turnstile_provider is not None
         while attempts < attempt_limit:
             paused = self._paused_result(target, attempts, network_bytes)
             if paused is not None:
@@ -1318,6 +1372,12 @@ class FotMobTransport:
             # happens before this target takes a rate-limit token; the request
             # itself is then signed without any I/O.
             mas_params = signer.prepare() if mas_applicable else None
+            # The stored pass is read here for the same reason: the browser runs
+            # only once the source has rejected it, and never while this target
+            # holds the token.
+            turnstile_pass = (
+                turnstile_provider.current() if turnstile_provider is not None else None
+            )
             if not self._acquire_rate_limit():
                 continue
             paused = self._paused_result(target, attempts, network_bytes)
@@ -1335,9 +1395,14 @@ class FotMobTransport:
             request_headers: Mapping[str, str] = headers
             mas_signed: Optional[MasSignature] = None
             try:
+                if turnstile_pass is not None:
+                    request_headers = {
+                        **headers,
+                        "Cookie": turnstile_pass.cookie_header,
+                    }
                 if mas_params is not None:
                     request_headers, mas_signed = self._sign_request(
-                        signer, target, headers, mas_params
+                        signer, target, request_headers, mas_params
                     )
                 checked_session, checked_gen = self._acquire_session()
                 response = checked_session.get(
@@ -1374,10 +1439,31 @@ class FotMobTransport:
                 last_status = int(response.status_code)
                 self._record_attempt(last_status, 0)
                 recorded = True
-                self._observe_response(target, response)
-                encoded = _read_encoded_response(response)
-                network_bytes += len(encoded)
-                self._record_response_bytes(len(encoded))
+                if last_status != 403:
+                    self._observe_response(target, response)
+                    encoded = _read_encoded_response(response)
+                    network_bytes += len(encoded)
+                    self._record_response_bytes(len(encoded))
+                else:
+                    # A missing pass and a real ban share the status; only the
+                    # body tells them apart, and a pass the transport is about
+                    # to replace must not count towards the ban series.
+                    try:
+                        encoded = _read_encoded_response(response)
+                    except (requests.RequestException, Urllib3HTTPError, OSError):
+                        self._observe_response(target, response)
+                        raise
+                    network_bytes += len(encoded)
+                    self._record_response_bytes(len(encoded))
+                    if self._turnstile_rejected(response, encoded) and self._replace_turnstile_pass(
+                        turnstile_pass,
+                        retry=turnstile_retry_available and attempts < attempt_limit,
+                    ):
+                        # One corrected attempt per target; a second refusal
+                        # takes the ban path below.
+                        turnstile_retry_available = False
+                        continue
+                    self._observe_response(target, response)
 
                 if mas_applicable:
                     mas_rejection = self._mas_rejection(response)

@@ -451,7 +451,7 @@ def _validate_competitions_schema(doc: Dict) -> None:
                     f"must be a mapping with 'id'"
                 )
             sid = s['id']
-            if not isinstance(sid, int) or sid <= 0:
+            if isinstance(sid, bool) or not isinstance(sid, int) or sid <= 0:
                 raise MedallionConfigError(
                     f"competitions.yaml: competitions[{i}].seasons[{j}].id "
                     f"must be positive int (got {sid!r})"
@@ -1541,6 +1541,30 @@ def get_competition_floor_basis(competition_id: str) -> Tuple[int, int]:
     )
 
 
+def _season_id_matches(
+    configured_id: object,
+    token: str,
+    *,
+    season_format: str = "split_year",
+) -> bool:
+    """Match a positive integer ``competitions.yaml`` season id against a
+    canonical season token, including zero-padded 4-digit ``split_year`` labels
+    such as ``'0809'`` (stored as integer ``809``) or ``'0001'`` (``1``)."""
+    if isinstance(configured_id, bool) or not isinstance(configured_id, int) or configured_id <= 0:
+        return False
+    if str(configured_id) == token:
+        return True
+    if (
+        season_format == "split_year"
+        and len(token) == 4
+        and token.isascii()
+        and token.isdigit()
+        and configured_id < 1000
+    ):
+        return f"{configured_id:04d}" == token
+    return False
+
+
 def get_season_team_count(competition_id: str, canonical_season) -> int:
     """team_count of ONE configured season (#946: SofaScore workload band).
 
@@ -1550,12 +1574,13 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
     over all seasons (get_competition_floor_basis).
 
     ``canonical_season`` is the Bronze partition label ('2526' for club leagues,
-    '2026' for single_year tournaments) and is matched against the season ids in
-    competitions.yaml. Fail-closed: an unknown competition or a season that is
-    not configured raises MedallionConfigError — guessing a band would authorize
-    paid traffic against an unmeasured workload class. ``team_count`` itself is
-    a load-time invariant (validate_competitions above rejects a season without
-    a positive team_count).
+    '2026' for single_year tournaments, '0809' for 2008/09 split-year seasons)
+    and is matched against the season ids in competitions.yaml. Fail-closed: an
+    unknown competition or a season that is not configured raises
+    MedallionConfigError — guessing a band would authorize paid traffic against
+    an unmeasured workload class. ``team_count`` itself is a load-time
+    invariant (validate_competitions above rejects a season without a positive
+    team_count).
     """
     doc = load_competitions()
     token = str(canonical_season).strip()
@@ -1563,7 +1588,11 @@ def get_season_team_count(competition_id: str, canonical_season) -> int:
         if c['id'] != competition_id:
             continue
         for s in (c.get('seasons') or []):
-            if str(s['id']) == token:
+            if _season_id_matches(
+                s['id'],
+                token,
+                season_format=s.get('season_format') or 'split_year',
+            ):
                 if s.get('team_count_pending') is True:
                     raise MedallionConfigError("season team_count evidence is pending")
                 return int(s['team_count'])

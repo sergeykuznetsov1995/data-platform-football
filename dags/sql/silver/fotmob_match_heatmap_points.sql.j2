@@ -1,0 +1,220 @@
+-- silver.fotmob_match_heatmap_points — точки тепловой карты игрока в матче (#2694, эпик #1677).
+-- Схема-истина: configs/medallion/fotmob_silver/core_schema.yaml (tables.fotmob_match_heatmap_points).
+-- Контракт identity (#2367, docs/operations/fotmob-heatmap-bronze.md):
+--   player_id заполняется из fotmob_heatmap_player_identities_current.fotmob_player_id ТОЛЬКО при:
+--   (1) identity_status = 'matched', (2) points._target_batch_id = identity.heatmap_batch_id,
+--   (3) identity.parent_content_hash = parent._payload_sha256 (лёгкие метаданные карточки без JSON).
+--   В остальных случаях player_id = NULL, точка сохраняется.
+-- Pure SELECT; заполнители: fotmob_calendar_scope, fotmob_payload_scope, fotmob_heatmap_scope.
+WITH
+cal AS (
+    SELECT
+        competition_id,
+        source_season_key,
+        match_id
+    FROM (
+        SELECT
+            c.competition_id,
+            c.source_season_key,
+            c.match_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.competition_id, c.source_season_key, c.match_id
+                ORDER BY c._observed_at DESC, c._ingested_at DESC
+            ) AS cal_rn
+        FROM iceberg.bronze.fotmob_matches_current c
+        WHERE
+            {{ fotmob_calendar_scope }}
+    ) d
+    WHERE cal_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+      AND source_season_key IS NOT NULL
+      AND source_season_key <> ''
+),
+cal_key AS (
+    SELECT
+        c.competition_id,
+        c.source_season_key,
+        c.match_id,
+        CASE WHEN p.source_season_key IS NOT NULL THEN 1 ELSE 0 END AS is_child_key
+    FROM cal c
+    LEFT JOIN cal p
+      ON p.competition_id = c.competition_id
+     AND p.match_id = c.match_id
+     AND p.source_season_key = regexp_extract(c.source_season_key, '^(.+?) - (.+)$', 1)
+),
+match_key AS (
+    SELECT
+        competition_id,
+        source_season_key,
+        match_id
+    FROM (
+        SELECT
+            k.competition_id,
+            k.source_season_key,
+            k.match_id,
+            ROW_NUMBER() OVER (
+                PARTITION BY k.competition_id, k.match_id
+                ORDER BY k.is_child_key DESC, length(k.source_season_key) DESC, k.source_season_key DESC
+            ) AS key_rn
+        FROM cal_key k
+    ) r
+    WHERE key_rn = 1
+),
+parent_hash AS (
+    SELECT
+        competition_id,
+        match_id,
+        _payload_sha256
+    FROM (
+        SELECT
+            TRY_CAST(p.competition_id AS BIGINT) AS competition_id,
+            p.match_id,
+            p._payload_sha256,
+            ROW_NUMBER() OVER (
+                PARTITION BY TRY_CAST(p.competition_id AS BIGINT), p.match_id
+                ORDER BY p._observed_at DESC, p._ingested_at DESC, p._target_batch_id DESC
+            ) AS card_rn
+        FROM iceberg.bronze.fotmob_match_payloads_current p
+        WHERE
+            {{ fotmob_payload_scope }}
+    ) d
+    WHERE card_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+),
+points_raw AS (
+    SELECT
+        p.competition_id,
+        p.source_season_key,
+        p.match_id,
+        p.player_key,
+        p.point_index,
+        p.cx,
+        p.cy,
+        p.r,
+        p.view_box,
+        p.coordinate_system,
+        p.asset_content_hash,
+        p._target_batch_id,
+        p._observed_at,
+        p._ingested_at,
+        p._parser_version
+    FROM iceberg.bronze.fotmob_heatmap_points_current p
+    WHERE
+        {{ fotmob_heatmap_scope }}
+),
+point_batch_pick AS (
+    SELECT
+        competition_id,
+        match_id,
+        batch_key
+    FROM (
+        SELECT
+            b.competition_id,
+            b.match_id,
+            b.batch_key,
+            ROW_NUMBER() OVER (
+                PARTITION BY b.competition_id, b.match_id
+                ORDER BY b._observed_at DESC, b._ingested_at DESC, b.batch_key DESC
+            ) AS batch_rn
+        FROM (
+            SELECT DISTINCT
+                competition_id,
+                match_id,
+                COALESCE(_target_batch_id, '') AS batch_key,
+                _observed_at,
+                _ingested_at
+            FROM points_raw
+            WHERE competition_id IS NOT NULL
+              AND match_id IS NOT NULL
+        ) b
+    ) r
+    WHERE batch_rn = 1
+),
+points AS (
+    SELECT *
+    FROM (
+        SELECT
+            pr.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY pr.competition_id, pr.match_id, pr.player_key, pr.point_index
+                ORDER BY pr._observed_at DESC, pr._ingested_at DESC, COALESCE(pr._target_batch_id, '') DESC
+            ) AS pt_rn
+        FROM points_raw pr
+        JOIN point_batch_pick pb
+          ON pb.competition_id = pr.competition_id
+         AND pb.match_id = pr.match_id
+         AND pb.batch_key = COALESCE(pr._target_batch_id, '')
+    ) d
+    WHERE pt_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+      AND player_key IS NOT NULL
+      AND player_key <> ''
+      AND point_index IS NOT NULL
+),
+identities AS (
+    SELECT *
+    FROM (
+        SELECT
+            i.competition_id,
+            i.match_id,
+            i.player_key,
+            i.fotmob_player_id,
+            i.identity_status,
+            i.match_status,
+            i.heatmap_batch_id,
+            i.parent_content_hash,
+            ROW_NUMBER() OVER (
+                PARTITION BY i.competition_id, i.match_id, i.player_key, i.heatmap_batch_id, i.parent_content_hash
+                ORDER BY i._observed_at DESC, i._ingested_at DESC, i._target_batch_id DESC
+            ) AS id_rn
+        FROM iceberg.bronze.fotmob_heatmap_player_identities_current i
+        WHERE
+            {{ fotmob_heatmap_scope }}
+    ) d
+    WHERE id_rn = 1
+      AND competition_id IS NOT NULL
+      AND match_id IS NOT NULL
+      AND player_key IS NOT NULL
+      AND player_key <> ''
+)
+SELECT *
+FROM (
+    SELECT
+        p.competition_id,
+        COALESCE(mk.source_season_key, p.source_season_key) AS source_season_key,
+        p.match_id,
+        p.player_key,
+        p.point_index,
+        CASE WHEN i.identity_status = 'matched' THEN i.fotmob_player_id ELSE NULL END AS player_id,
+        i.identity_status,
+        i.match_status,
+        p.cx,
+        p.cy,
+        p.r,
+        p.view_box,
+        p.coordinate_system,
+        p.asset_content_hash,
+        p._target_batch_id AS _bronze_batch_id,
+        p._observed_at AS _bronze_observed_at,
+        p._ingested_at AS _bronze_ingested_at,
+        p._parser_version,
+        CAST(NULL AS VARCHAR) AS _conform_issues_json
+    FROM points p
+    LEFT JOIN match_key mk
+      ON mk.competition_id = p.competition_id
+     AND mk.match_id = p.match_id
+    LEFT JOIN parent_hash ph
+      ON ph.competition_id = p.competition_id
+     AND ph.match_id = p.match_id
+    LEFT JOIN identities i
+      ON i.competition_id = p.competition_id
+     AND i.match_id = p.match_id
+     AND i.player_key = p.player_key
+     AND i.heatmap_batch_id = p._target_batch_id
+     AND i.parent_content_hash = ph._payload_sha256
+) pts
+WHERE pts.source_season_key IS NOT NULL
+  AND pts.source_season_key <> ''

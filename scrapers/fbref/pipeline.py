@@ -4804,6 +4804,8 @@ class FBrefPipeline:
         max_batches: int = 80,
         deadline_monotonic: Optional[float] = None,
         on_batch: Optional[Callable[[dict], None]] = None,
+        parse_every_n_batches: int = 1,
+        parse_group_pages: Optional[int] = None,
     ) -> LiveRunResult:
         """Fetch raw and parse offline in one warm, bounded process.
 
@@ -4815,6 +4817,13 @@ class FBrefPipeline:
         if settings.run_type == "replay":
             raise PipelineError("Replay mode cannot execute live waves")
         normalized_batches = _normalize_live_batch_count(max_batches)
+        parse_cadence = int(parse_every_n_batches)
+        if not 1 <= parse_cadence <= 20:
+            raise ValueError("parse_every_n_batches must be between 1 and 20")
+        if parse_group_pages is not None:
+            parse_group_pages = int(parse_group_pages)
+            if not 1 <= parse_group_pages <= 400:
+                raise ValueError("parse_group_pages must be between 1 and 400")
 
         run = self.control.get_run(run_id)
         self._assert_persistent_profile(run_id, settings)
@@ -4840,81 +4849,24 @@ class FBrefPipeline:
         self._defer_transient_parse = True
         try:
             # Each claim independently evaluates _FRONTIER_SCOPE_CTE while
-            # holding its frontier lock, so current discovery cannot lease an
-            # ineligible target while this state-repair sweep is deferred.
-            # Keep history's cadence unchanged; its historical_once reopen
-            # semantics remain isolated from the current runner optimization.
+            # holding its frontier lock, so discovery cannot lease an
+            # ineligible target while this state-repair sweep is deferred across
+            # batches in either current or history runs.
             reconcile_context = (
                 self._deferred_scope_reconcile()
-                if settings.run_type == "current"
+                if settings.run_type in {"current", "backfill"}
                 else nullcontext()
             )
             with reconcile_context as reconciliation:
                 batch_started = None
                 longest_batch = 0.0
-                for batch in range(1, normalized_batches + 1):
-                    if deadline_monotonic is not None:
-                        now = self.monotonic()
-                        if batch_started is not None:
-                            longest_batch = max(
-                                longest_batch, now - batch_started
-                            )
-                        batch_started = now
-                    if deadline_monotonic is not None and (
-                        now >= deadline_monotonic
-                        # One batch can outlast the task timeout once begun:
-                        # start it only if the slowest so far still fits
-                        # (#2151).
-                        or deadline_monotonic - now < longest_batch
-                    ):
-                        # Stop between batches, before spending a paid lease on
-                        # work the task timeout would kill mid-flight.  The run
-                        # still unwinds through the finally below and publishes
-                        # its aggregate.
-                        aggregate.deadline_reached = True
-                        break
-                    fetch_failure = None
-                    with self._profiled_wave() as fetch_ms:
-                        try:
-                            fetched = self.fetch_wave(
-                                run_id,
-                                worker_id=f"{worker_id}:batch-{batch:02d}",
-                                page_kinds=page_kinds,
-                                settings=settings,
-                                _live_session=live_session,
-                            )
-                        except FetchWaveError as wave_error:
-                            if wave_error.result is None:
-                                raise
-                            fetch_failure = wave_error
-                            fetched = wave_error.result
-                    self._apply_stage_ms(fetched, fetch_ms)
-                    if fetch_failure is not None:
-                        aggregate.batches = batch
-                        self._merge_wave_result(aggregate.fetch, fetched)
-                        if on_batch is not None:
-                            try:
-                                on_batch(aggregate.as_dict())
-                            except Exception:  # noqa: BLE001
-                                logger.warning(
-                                    "FBref live waves batch callback failed",
-                                    exc_info=True,
-                                )
-                        raise fetch_failure
-                    live_session.rollover_if_due(
-                        self.control,
-                        within_seconds=PERSISTENT_PARSE_GUARD_SECONDS,
-                    )
-                    with self._profiled_wave() as parse_ms:
-                        parsed = self.parse_wave(
-                            run_id,
-                            page_kinds=page_kinds,
-                            settings=settings,
-                        )
-                    self._apply_stage_ms(parsed, parse_ms)
-                    aggregate.batches = batch
-                    self._merge_wave_result(aggregate.fetch, fetched)
-                    self._merge_wave_result(aggregate.parse, parsed)
+                longest_fetch = 0.0
+                longest_parse = 0.0
+                pending_unparsed_batches = 0
+                pending_unparsed_pages = 0
+                timing_sampled_in_run = False
+
+                def _emit_progress() -> None:
                     if on_batch is not None:
                         try:
                             on_batch(aggregate.as_dict())
@@ -4924,6 +4876,7 @@ class FBrefPipeline:
                                 exc_info=True,
                             )
 
+                def _check_run_fetch_guards() -> None:
                     if _is_run_mass_redirect(aggregate.fetch):
                         raise FetchWaveError(
                             f"mass_redirect_run={aggregate.fetch.moved_pages_skipped}"
@@ -4951,21 +4904,208 @@ class FBrefPipeline:
                             "mass_target_failures_run="
                             f"{len(aggregate.fetch.deferred_target_failures)}"
                         )
-                    if _is_run_mass_deferred_parse_failures(aggregate.parse):
-                        raise ParseWaveError(
-                            "mass_parse_deferrals_run="
-                            f"{len(aggregate.parse.deferred_parse_failures)}"
-                        )
 
+                def _flush_pending_parse() -> WaveResult:
+                    nonlocal longest_parse
+                    nonlocal pending_unparsed_batches
+                    nonlocal pending_unparsed_pages
+                    nonlocal timing_sampled_in_run
+                    last_parsed = WaveResult()
+                    remaining_to_drain = pending_unparsed_pages
+                    while True:
+                        live_session.rollover_if_due(
+                            self.control,
+                            within_seconds=PERSISTENT_PARSE_GUARD_SECONDS,
+                        )
+                        if parse_cadence == 1 and parse_group_pages is None:
+                            with self._profiled_wave() as parse_ms:
+                                parsed = self.parse_wave(
+                                    run_id,
+                                    page_kinds=page_kinds,
+                                    settings=settings,
+                                )
+                            draining = False
+                        else:
+                            batch_limit = min(
+                                400,
+                                max(
+                                    settings.shard_size,
+                                    remaining_to_drain or settings.shard_size,
+                                ),
+                            )
+                            sample_timing_arg = (
+                                False
+                                if (
+                                    parse_group_pages is not None
+                                    or timing_sampled_in_run
+                                )
+                                else None
+                            )
+                            with self._profiled_wave() as parse_ms:
+                                parsed = self.parse_wave(
+                                    run_id,
+                                    page_kinds=page_kinds,
+                                    settings=settings,
+                                    _batch_limit=batch_limit,
+                                    _group_pages=parse_group_pages,
+                                    _sample_timing=sample_timing_arg,
+                                )
+                            remaining_to_drain = max(
+                                0, remaining_to_drain - parsed.parsed
+                            )
+                            draining = (
+                                remaining_to_drain > 0
+                                and parsed.cohort_size >= batch_limit
+                                and parsed.parsed > 0
+                            )
+                        self._apply_stage_ms(parsed, parse_ms)
+                        longest_parse = max(
+                            longest_parse,
+                            float(parse_ms.get("wall_ms") or 0) / 1000.0,
+                        )
+                        if parsed.cohort_size > 1:
+                            timing_sampled_in_run = True
+                        self._merge_wave_result(aggregate.parse, parsed)
+                        last_parsed = parsed
+                        if _is_run_mass_deferred_parse_failures(aggregate.parse):
+                            raise ParseWaveError(
+                                "mass_parse_deferrals_run="
+                                f"{len(aggregate.parse.deferred_parse_failures)}"
+                            )
+                        if not draining:
+                            break
+                    pending_unparsed_batches = 0
+                    pending_unparsed_pages = 0
+                    return last_parsed
+
+                for batch in range(1, normalized_batches + 1):
+                    now = None
+                    if deadline_monotonic is not None:
+                        now = self.monotonic()
+                        if batch_started is not None:
+                            longest_batch = max(
+                                longest_batch, now - batch_started
+                            )
+                        batch_started = now
+                    required_headroom = (
+                        longest_batch
+                        if parse_cadence == 1 and parse_group_pages is None
+                        else longest_fetch + longest_parse
+                    )
+                    if deadline_monotonic is not None and (
+                        now >= deadline_monotonic
+                        # One batch can outlast the task timeout once begun:
+                        # start it only if the slowest so far still fits
+                        # (#2151).
+                        or deadline_monotonic - now < required_headroom
+                    ):
+                        if pending_unparsed_pages > 0:
+                            _flush_pending_parse()
+                            _emit_progress()
+                        # Stop between batches, before spending a paid lease on
+                        # work the task timeout would kill mid-flight.  The run
+                        # still unwinds through the finally below and publishes
+                        # its aggregate.
+                        aggregate.deadline_reached = True
+                        break
+                    fetch_failure = None
+                    with self._profiled_wave() as fetch_ms:
+                        try:
+                            fetched = self.fetch_wave(
+                                run_id,
+                                worker_id=f"{worker_id}:batch-{batch:02d}",
+                                page_kinds=page_kinds,
+                                settings=settings,
+                                _live_session=live_session,
+                            )
+                        except FetchWaveError as wave_error:
+                            if wave_error.result is None:
+                                raise
+                            fetch_failure = wave_error
+                            fetched = wave_error.result
+                    self._apply_stage_ms(fetched, fetch_ms)
+                    fetch_seconds = float(fetch_ms.get("wall_ms") or 0) / 1000.0
+                    longest_fetch = max(longest_fetch, fetch_seconds)
+                    if fetch_failure is not None:
+                        aggregate.batches = batch
+                        self._merge_wave_result(aggregate.fetch, fetched)
+                        if pending_unparsed_pages > 0:
+                            try:
+                                _flush_pending_parse()
+                            except Exception:  # noqa: BLE001 - preserve primary FetchWaveError
+                                logger.warning(
+                                    "FBref decoupled parse flush after fetch failure failed",
+                                    exc_info=True,
+                                )
+                        _emit_progress()
+                        raise fetch_failure
+
+                    aggregate.batches = batch
+                    self._merge_wave_result(aggregate.fetch, fetched)
+                    pending_unparsed_batches += 1
+                    pending_unparsed_pages += fetched.fetched
+
+                    if parse_cadence == 1 and parse_group_pages is None:
+                        parsed = _flush_pending_parse()
+                        _emit_progress()
+                        _check_run_fetch_guards()
+                        if fetched.budget_exhausted:
+                            break
+                        if (
+                            fetched.claimed == 0
+                            and parsed.cohort_size == 0
+                            and fetched.enrichment_handed_back == 0
+                        ):
+                            aggregate.frontier_closed = True
+                            break
+                        continue
+
+                    try:
+                        _check_run_fetch_guards()
+                    except FetchWaveError:
+                        if pending_unparsed_pages > 0:
+                            try:
+                                _flush_pending_parse()
+                            except Exception:  # noqa: BLE001 - preserve primary FetchWaveError
+                                logger.warning(
+                                    "FBref decoupled parse flush after fetch guard failed",
+                                    exc_info=True,
+                                )
+                        _emit_progress()
+                        raise
+
+                    should_flush_parse = (
+                        pending_unparsed_batches >= parse_cadence
+                        or fetched.claimed < settings.shard_size
+                        or fetched.budget_exhausted
+                        or batch == normalized_batches
+                        or (
+                            deadline_monotonic is not None
+                            and now is not None
+                            and (deadline_monotonic - now - fetch_seconds)
+                            <= max(
+                                longest_parse * 1.25,
+                                longest_fetch + longest_parse,
+                            )
+                        )
+                    )
+                    parsed: Optional[WaveResult] = None
+                    if should_flush_parse:
+                        parsed = _flush_pending_parse()
+                    _emit_progress()
                     if fetched.budget_exhausted:
                         break
                     if (
-                        fetched.claimed == 0
+                        parsed is not None
+                        and fetched.claimed == 0
                         and parsed.cohort_size == 0
                         and fetched.enrichment_handed_back == 0
                     ):
                         aggregate.frontier_closed = True
                         break
+                if pending_unparsed_pages > 0:
+                    _flush_pending_parse()
+                    _emit_progress()
                 if (
                     self._parse_deferrals_pending
                     and not aggregate.frontier_closed
@@ -5124,6 +5264,10 @@ class FBrefPipeline:
         prepared_targets: dict[str, FrontierTarget] = {}
         provenance_edges: list[FrontierProvenance] = []
 
+        parent_is_squad = (
+            parent_record is not None
+            and str(parent_record.page_kind or "").casefold() == "squad"
+        )
         parent_scopes: set[tuple[Optional[str], Optional[str]]] = set()
         if parent_record is not None:
             parent_competition = parent_record.source_ids.get(
@@ -5135,7 +5279,7 @@ class FBrefPipeline:
                     str(parent_competition),
                     None if parent_season is None else str(parent_season),
                 ))
-            else:
+            elif not parent_is_squad:
                 list_provenance = getattr(
                     self.control, "list_frontier_provenance", None
                 )
@@ -5158,6 +5302,13 @@ class FBrefPipeline:
         for candidate in candidates:
             link = candidate.link
             dropped_reason = _out_of_scope_seed_reason(link)
+            if (
+                dropped_reason is None
+                and parent_is_squad
+                and link.page_kind in {"squad", "match"}
+                and link.source_ids.get("competition_id") is None
+            ):
+                dropped_reason = "squad_transitive"
             if dropped_reason is not None:
                 dropped_out_of_scope[dropped_reason] = (
                     dropped_out_of_scope.get(dropped_reason, 0) + 1
@@ -7114,6 +7265,7 @@ class FBrefPipeline:
         items: Sequence[_ClaimedMatchObservation],
         *,
         group_pages: Optional[int] = None,
+        max_cells: Optional[int] = None,
     ) -> list[_ProcessedObservation]:
         materialized = tuple(items)
         if not materialized:
@@ -7126,6 +7278,9 @@ class FBrefPipeline:
         outcomes: list[_ProcessedObservation] = []
         cohort: list[_ClaimedMatchObservation] = []
         cohort_cells = 0
+        effective_max_cells = (
+            max_cells if max_cells is not None else self.batch_persist_max_cells
+        )
 
         def flush_cohort() -> None:
             nonlocal cohort, cohort_cells
@@ -7157,7 +7312,7 @@ class FBrefPipeline:
             if cohort and (
                 len(cohort) == (group_pages or self.batch_persist_matches)
                 or cohort_cells + item_cells
-                > self.batch_persist_max_cells
+                > effective_max_cells
             ):
                 flush_cohort()
             cohort.append(item)
@@ -7174,6 +7329,7 @@ class FBrefPipeline:
         items: Sequence[_ClaimedGenericObservation],
         *,
         group_pages: Optional[int] = None,
+        max_cells: Optional[int] = None,
     ) -> list[_ProcessedObservation]:
         """Cohort non-match pages the way matches are already cohorted.
 
@@ -7198,6 +7354,9 @@ class FBrefPipeline:
         outcomes: list[_ProcessedObservation] = []
         cohort: list[_ClaimedGenericObservation] = []
         cohort_cells = 0
+        effective_max_cells = (
+            max_cells if max_cells is not None else self.batch_persist_max_cells
+        )
 
         def flush_cohort() -> None:
             nonlocal cohort, cohort_cells
@@ -7225,7 +7384,7 @@ class FBrefPipeline:
                 continue
             if cohort and (
                 len(cohort) == (group_pages or self.batch_persist_matches)
-                or cohort_cells + item_cells > self.batch_persist_max_cells
+                or cohort_cells + item_cells > effective_max_cells
             ):
                 flush_cohort()
             cohort.append(item)
@@ -7967,6 +8126,9 @@ class FBrefPipeline:
         _recover_cross_run: bool = False,
         _reparse_lag: bool = False,
         _deadline: Optional[float] = None,
+        _batch_limit: Optional[int] = None,
+        _group_pages: Optional[int] = None,
+        _sample_timing: Optional[bool] = None,
     ) -> WaveResult:
         """Parse raw under a database-held publication-generation fence."""
 
@@ -7981,6 +8143,9 @@ class FBrefPipeline:
                 _recover_cross_run=_recover_cross_run,
                 _reparse_lag=_reparse_lag,
                 _deadline=_deadline,
+                _batch_limit=_batch_limit,
+                _group_pages=_group_pages,
+                _sample_timing=_sample_timing,
             )
 
     def _parse_wave_under_publication_guard(
@@ -7994,6 +8159,9 @@ class FBrefPipeline:
         _recover_cross_run: bool = False,
         _reparse_lag: bool = False,
         _deadline: Optional[float] = None,
+        _batch_limit: Optional[int] = None,
+        _group_pages: Optional[int] = None,
+        _sample_timing: Optional[bool] = None,
     ) -> WaveResult:
         """Parse and persist a bounded handoff using raw storage only."""
 
@@ -8069,6 +8237,11 @@ class FBrefPipeline:
                 limit=settings.shard_size,
             )
         else:
+            effective_limit = (
+                int(_batch_limit)
+                if _batch_limit is not None
+                else settings.shard_size
+            )
             fetches = self.control.list_run_fetches(
                 run_id,
                 page_kinds=page_kinds,
@@ -8077,7 +8250,7 @@ class FBrefPipeline:
                 typed_parser_version=TYPED_BRONZE_PARSER_VERSION,
                 stateful_parser_version=DISCOVERY_PARSER_VERSION,
                 include_quarantined=False,
-                limit=settings.shard_size,
+                limit=effective_limit,
             )
             # SQL selection skips retired targets before the cohort limit. This
             # guard still protects against a retirement racing selection.
@@ -8143,14 +8316,29 @@ class FBrefPipeline:
 
         # Re-parse writes whole groups: a lone timing-sample write would cost
         # as much as the group itself (#1332).
-        timing_sampled = _reparse_lag
-        group_pages = FBREF_REPARSE_GROUP_PAGES if _reparse_lag else None
+        timing_sampled = (
+            _reparse_lag
+            if _sample_timing is None
+            else (not bool(_sample_timing))
+        )
+        group_pages = (
+            FBREF_REPARSE_GROUP_PAGES if _reparse_lag else _group_pages
+        )
+        effective_max_cells = (
+            max(self.batch_persist_max_cells, 400_000)
+            if group_pages is not None and not _reparse_lag
+            else None
+        )
 
         def process_prepared_items(prepared, process_batch):
             nonlocal timing_sampled
             outcomes = self._process_prepared_observations(
                 prepared,
-                partial(process_batch, group_pages=group_pages),
+                partial(
+                    process_batch,
+                    group_pages=group_pages,
+                    max_cells=effective_max_cells,
+                ),
                 sample_timing=not timing_sampled and self.batch_persist_matches > 1,
             )
             if len(prepared) > 1:

@@ -1,0 +1,33 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_player_characteristics
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_characteristics
+  description: |
+    Append-only таблица игровых характеристик футболистов WhoScored (`strengths`,
+    `weaknesses`, `style of play`), извлекаемая parser v9 (`#1483`) со страницы
+    профиля игрока. Актуальный снимок по каждому `player_id` публикуется через
+    `whoscored_player_characteristics_current` по `whoscored_profile_ingest_manifest` (`wspr2-*`).
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored (bigint).
+  - name: kind
+    description: Раздел характеристики (`strength`, `weakness`, `style`).
+  - name: name
+    description: Название характеристики в источнике (например `Through balls`, `Finishing`).
+  - name: category
+    description: Группа/аспект игры (атака, оборона, дисциплина), если указана источником.
+  - name: level
+    description: Текстовая оценка выраженности сильной/слабой стороны (`Very Strong`, `Strong`, `Weak`).
+  - name: level_class
+    description: CSS/кодовый класс уровня выраженности из разметки профиля WhoScored.
+  - name: position
+    description: Порядковый номер характеристики внутри раздела карточки игрока (bigint).
+  - name: _profile_batch_id
+    description: Идентификатор V2-батча профиля игрока (`wspr2-*`).
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

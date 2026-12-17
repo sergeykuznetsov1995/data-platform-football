@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static AST guardrails for scrapers/ and dags/ (Wave 2A bug-class prevention).
+"""Static AST guardrails for scrapers/, dags/, deploy/, and scripts/ (Wave 2A/4).
 
 Supports fast whole-file scanning (``--files``) and CI diff-ratchet mode
 (``--base REF --head REF``) so existing untouched legacy code does not fail CI
@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_AUDIT_ROOTS = ("scrapers", "dags", "deploy", "scripts")
 
 RULE_UNBOUNDED_GZIP = "UNBOUNDED_GZIP"
 RULE_UNCLOSED_RESOURCE = "UNCLOSED_RESOURCE"
@@ -53,7 +54,6 @@ _SAFE_RESOURCE_WRAPPERS = frozenset(
 )
 _SAFE_STATE_HELPERS = frozenset(
     {
-        "replace",
         "atomic_write_bytes",
         "atomic_write_text",
         "atomic_write_json",
@@ -88,6 +88,7 @@ class _ImportState:
     os_path_aliases: frozenset[str]
     os_aliases: frozenset[str]
     os_path_join_aliases: frozenset[str]
+    os_replace_aliases: frozenset[str]
     path_cls_aliases: frozenset[str]
     bash_operator_aliases: frozenset[str]
 
@@ -103,7 +104,8 @@ def _collect_imports(tree: ast.Module) -> _ImportState:
     os_path_aliases: set[str] = set()
     os_aliases: set[str] = set()
     os_path_join_aliases: set[str] = set()
-    path_cls_aliases: set[str] = {"Path"}
+    os_replace_aliases: set[str] = set()
+    path_cls_aliases: set[str] = {"Path", "PurePath", "PurePosixPath", "PosixPath"}
     bash_operator_aliases: set[str] = {"BashOperator"}
 
     for node in ast.walk(tree):
@@ -145,11 +147,13 @@ def _collect_imports(tree: ast.Module) -> _ImportState:
                     trino_connect_aliases.add(asname)
                 elif mod == "os" and name == "path":
                     os_path_aliases.add(asname)
+                elif mod == "os" and name == "replace":
+                    os_replace_aliases.add(asname)
                 elif mod in {"os.path", "posixpath"} and name == "join":
                     os_path_join_aliases.add(asname)
                 elif mod == "pathlib" and name in {"Path", "PurePath", "PurePosixPath", "PosixPath"}:
                     path_cls_aliases.add(asname)
-                elif "bash" in mod and name == "BashOperator":
+                elif "bash" in mod and name.endswith("BashOperator"):
                     bash_operator_aliases.add(asname)
 
     return _ImportState(
@@ -163,6 +167,7 @@ def _collect_imports(tree: ast.Module) -> _ImportState:
         os_path_aliases=frozenset(os_path_aliases),
         os_aliases=frozenset(os_aliases),
         os_path_join_aliases=frozenset(os_path_join_aliases),
+        os_replace_aliases=frozenset(os_replace_aliases),
         path_cls_aliases=frozenset(path_cls_aliases),
         bash_operator_aliases=frozenset(bash_operator_aliases),
     )
@@ -194,6 +199,19 @@ def _is_gzip_decompress(call: ast.Call, imp: _ImportState) -> bool:
         return call.func.id in imp.gzip_decompress_aliases
     chain = _attr_chain(call.func)
     return bool(chain and len(chain) == 2 and chain[0] in imp.gzip_aliases and chain[1] == "decompress")
+
+
+def _is_bash_operator_call(call: ast.Call, imp: _ImportState) -> bool:
+    if _call_name(call) in imp.bash_operator_aliases:
+        return True
+    if (
+        isinstance(call.func, ast.Attribute)
+        and call.func.attr == "partial"
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id in imp.bash_operator_aliases
+    ):
+        return True
+    return False
 
 
 def _is_resource_call(call: ast.Call, imp: _ImportState) -> str | None:
@@ -242,26 +260,70 @@ def _disabled_rules_for_line(lines: list[str], lineno: int) -> set[str]:
     return tokens
 
 
-def _extract_string_literals(expr: ast.AST) -> list[str]:
+def _collect_var_map(scope_nodes: Sequence[ast.AST]) -> dict[str, list[ast.AST]]:
+    mapping: dict[str, list[ast.AST]] = {}
+    for node in scope_nodes:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    mapping.setdefault(tgt.id, []).append(node.value)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            mapping.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            mapping.setdefault(node.target.id, []).append(node.value)
+    return mapping
+
+
+def _extract_string_literals(
+    expr: ast.AST,
+    var_map: dict[str, list[ast.AST]] | None = None,
+) -> list[str]:
     literals: list[str] = []
-    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-        literals.append(expr.value)
-    elif isinstance(expr, ast.JoinedStr):
-        for part in expr.values:
-            if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                literals.append(part.value)
-    elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-        literals.extend(_extract_string_literals(expr.left))
-        literals.extend(_extract_string_literals(expr.right))
+    visited_nodes: set[int] = set()
+    visited_vars: set[str] = set()
+    stack: list[ast.AST] = [expr]
+    while stack:
+        cur = stack.pop()
+        nid = id(cur)
+        if nid in visited_nodes:
+            continue
+        visited_nodes.add(nid)
+
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            literals.append(cur.value)
+        elif isinstance(cur, ast.JoinedStr):
+            stack.extend(reversed(cur.values))
+        elif isinstance(cur, ast.FormattedValue):
+            stack.append(cur.value)
+        elif isinstance(cur, ast.BinOp) and isinstance(cur.op, (ast.Add, ast.Mod)):
+            stack.append(cur.right)
+            stack.append(cur.left)
+        elif isinstance(cur, (ast.Tuple, ast.List, ast.Set)):
+            stack.extend(reversed(cur.elts))
+        elif isinstance(cur, ast.Dict):
+            for val in reversed(cur.values):
+                if val is not None:
+                    stack.append(val)
+        elif isinstance(cur, ast.Call):
+            if isinstance(cur.func, ast.Attribute) and cur.func.attr in {"format", "join"}:
+                for kw in reversed(cur.keywords):
+                    stack.append(kw.value)
+                stack.extend(reversed(cur.args))
+                stack.append(cur.func.value)
+        elif isinstance(cur, ast.Name) and var_map is not None and cur.id in var_map:
+            if cur.id not in visited_vars:
+                visited_vars.add(cur.id)
+                stack.extend(reversed(var_map[cur.id]))
+
     return literals
 
 
-def _contains_jinja(expr: ast.AST) -> bool:
-    return any("{{" in s for s in _extract_string_literals(expr))
+def _contains_jinja(expr: ast.AST, var_map: dict[str, list[ast.AST]] | None = None) -> bool:
+    return any("{{" in s for s in _extract_string_literals(expr, var_map))
 
 
 def _scope_blocks(tree: ast.Module) -> list[tuple[ast.AST, list[ast.stmt]]]:
-    """Return function nodes plus top-level module statements as separate scopes."""
+    """Return function/class nodes plus top-level module statements as separate scopes."""
     scopes: list[tuple[ast.AST, list[ast.stmt]]] = []
     top_stmts = [
         s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
@@ -269,7 +331,7 @@ def _scope_blocks(tree: ast.Module) -> list[tuple[ast.AST, list[ast.stmt]]]:
     if top_stmts:
         scopes.append((tree, top_stmts))
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             scopes.append((node, node.body))
     return scopes
 
@@ -289,19 +351,54 @@ def _iter_scope_nodes(stmts: Sequence[ast.AST]) -> Iterable[ast.AST]:
                 stack.append(child)
 
 
-def _returned_or_closed_vars(stmts: Sequence[ast.AST]) -> set[str]:
+def _getattr_close_target(expr: ast.AST) -> str | None:
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "getattr"
+        and len(expr.args) >= 2
+        and isinstance(expr.args[0], ast.Name)
+        and isinstance(expr.args[1], ast.Constant)
+        and expr.args[1].value == "close"
+    ):
+        return expr.args[0].id
+    return None
+
+
+def _returned_or_closed_vars(scope_nodes: Sequence[ast.AST]) -> set[str]:
     handled: set[str] = set()
-    for node in _iter_scope_nodes(stmts):
+    for node in scope_nodes:
         if isinstance(node, ast.Try):
+            close_fn_aliases: dict[str, str] = {}
             for fnode in node.finalbody:
                 for sub in ast.walk(fnode):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Attribute)
-                        and sub.func.attr == "close"
-                        and isinstance(sub.func.value, ast.Name)
+                    if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                        target_var = _getattr_close_target(sub.value)
+                        if target_var is not None:
+                            close_fn_aliases[sub.targets[0].id] = target_var
+                    elif (
+                        isinstance(sub, ast.AnnAssign)
+                        and isinstance(sub.target, ast.Name)
+                        and sub.value is not None
                     ):
-                        handled.add(sub.func.value.id)
+                        target_var = _getattr_close_target(sub.value)
+                        if target_var is not None:
+                            close_fn_aliases[sub.target.id] = target_var
+            for fnode in node.finalbody:
+                for sub in ast.walk(fnode):
+                    if isinstance(sub, ast.Call):
+                        if (
+                            isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "close"
+                            and isinstance(sub.func.value, ast.Name)
+                        ):
+                            handled.add(sub.func.value.id)
+                        elif isinstance(sub.func, ast.Name) and sub.func.id in close_fn_aliases:
+                            handled.add(close_fn_aliases[sub.func.id])
+                        else:
+                            direct_target = _getattr_close_target(sub.func)
+                            if direct_target is not None:
+                                handled.add(direct_target)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 ctx = item.context_expr
@@ -316,15 +413,33 @@ def _returned_or_closed_vars(stmts: Sequence[ast.AST]) -> set[str]:
             for sub in ast.walk(node.value):
                 if isinstance(sub, ast.Name):
                     handled.add(sub.id)
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            if all(isinstance(t, ast.Attribute) for t in node.targets):
+                handled.add(node.value.id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+        ):
+            handled.add(node.value.id)
     return handled
 
 
-def _collect_safe_wrapped_calls(stmts: Sequence[ast.AST]) -> set[int]:
+def _mark_call_and_direct_args_safe(expr: ast.AST, safe_ids: set[int]) -> None:
+    safe_ids.add(id(expr))
+    if isinstance(expr, ast.Call):
+        for arg in expr.args:
+            safe_ids.add(id(arg))
+        for kw in expr.keywords:
+            safe_ids.add(id(kw.value))
+
+
+def _collect_safe_wrapped_calls(scope_nodes: Sequence[ast.AST]) -> set[int]:
     """Return AST node ids of resource calls managed via with/return/yield/self-attr."""
     safe_ids: set[int] = set()
-    handled_vars = _returned_or_closed_vars(stmts)
+    handled_vars = _returned_or_closed_vars(scope_nodes)
 
-    for node in _iter_scope_nodes(stmts):
+    for node in scope_nodes:
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 ctx = item.context_expr
@@ -337,18 +452,18 @@ def _collect_safe_wrapped_calls(stmts: Sequence[ast.AST]) -> set[int]:
                 safe_ids.add(id(sub))
         elif isinstance(node, ast.Assign):
             if all(isinstance(t, ast.Attribute) for t in node.targets):
-                safe_ids.add(id(node.value))
+                _mark_call_and_direct_args_safe(node.value, safe_ids)
             elif (
                 len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id in handled_vars
             ):
-                safe_ids.add(id(node.value))
+                _mark_call_and_direct_args_safe(node.value, safe_ids)
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             if isinstance(node.target, ast.Attribute):
-                safe_ids.add(id(node.value))
+                _mark_call_and_direct_args_safe(node.value, safe_ids)
             elif isinstance(node.target, ast.Name) and node.target.id in handled_vars:
-                safe_ids.add(id(node.value))
+                _mark_call_and_direct_args_safe(node.value, safe_ids)
         elif isinstance(node, ast.Call) and _call_name(node) in _SAFE_RESOURCE_WRAPPERS:
             for arg in node.args:
                 if isinstance(arg, ast.Call):
@@ -356,16 +471,51 @@ def _collect_safe_wrapped_calls(stmts: Sequence[ast.AST]) -> set[int]:
     return safe_ids
 
 
-def _scope_has_any_call(stmts: Sequence[ast.AST], names: frozenset[str]) -> bool:
-    for node in _iter_scope_nodes(stmts):
+def _scope_has_any_call(scope_nodes: Sequence[ast.AST], names: frozenset[str]) -> bool:
+    for node in scope_nodes:
         if isinstance(node, ast.Call) and _call_name(node) in names:
             return True
     return False
 
 
-def _temp_path_vars(stmts: Sequence[ast.AST]) -> set[str]:
+def _is_atomic_fs_replace_call(
+    call: ast.Call,
+    path_vars: set[str],
+    temp_vars: set[str],
+    imp: _ImportState,
+) -> bool:
+    if isinstance(call.func, ast.Name):
+        return call.func.id in imp.os_replace_aliases
+    chain = _attr_chain(call.func)
+    if chain and len(chain) == 2 and chain[0] in imp.os_aliases and chain[1] == "replace":
+        return True
+    if isinstance(call.func, ast.Attribute) and call.func.attr == "replace" and len(call.args) == 1:
+        receiver = call.func.value
+        if isinstance(receiver, ast.Name) and receiver.id in temp_vars:
+            return True
+        if _is_path_expr(receiver, path_vars, imp):
+            return True
+    return False
+
+
+def _scope_has_atomic_state_helper(
+    scope_nodes: Sequence[ast.AST],
+    path_vars: set[str],
+    temp_vars: set[str],
+    imp: _ImportState,
+) -> bool:
+    for node in scope_nodes:
+        if isinstance(node, ast.Call):
+            if _call_name(node) in _SAFE_STATE_HELPERS:
+                return True
+            if _is_atomic_fs_replace_call(node, path_vars, temp_vars, imp):
+                return True
+    return False
+
+
+def _temp_path_vars(scope_nodes: Sequence[ast.AST]) -> set[str]:
     vars_set: set[str] = set()
-    for node in _iter_scope_nodes(stmts):
+    for node in scope_nodes:
         if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
             if _call_name(node.value) in {"mkstemp", "NamedTemporaryFile", "TemporaryFile"}:
                 for tgt in node.targets:
@@ -376,23 +526,103 @@ def _temp_path_vars(stmts: Sequence[ast.AST]) -> set[str]:
     return vars_set
 
 
-def _sanitized_path_vars(stmts: Sequence[ast.AST], imp: _ImportState) -> set[str]:
+def _is_hexdigest_call(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Attribute)
+        and expr.func.attr == "hexdigest"
+        and not expr.args
+    )
+
+
+def _if_guards_traversal_on_vars(node: ast.If) -> set[str]:
+    """Detect ``if ... '..' ... startswith('/') ...: raise ...`` path validation guards."""
+    if not any(isinstance(sub, ast.Raise) for stmt in node.body for sub in ast.walk(stmt)):
+        return set()
+    constants = {
+        sub.value
+        for sub in ast.walk(node.test)
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+    }
+    if ".." not in constants or "/" not in constants:
+        return set()
+    checked_names: set[str] = set()
+    for sub in ast.walk(node.test):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr in {"startswith", "split"}
+            and isinstance(sub.func.value, ast.Name)
+        ):
+            checked_names.add(sub.func.value.id)
+    return checked_names
+
+
+def _sanitized_path_vars(scope_nodes: Sequence[ast.AST], imp: _ImportState) -> set[str]:
     safe_vars: set[str] = set()
-    for node in _iter_scope_nodes(stmts):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            if _call_name(node.value) in {"validate_path_segment", "safe_join_under"}:
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name):
+    for node in scope_nodes:
+        if isinstance(node, ast.If):
+            safe_vars.update(_if_guards_traversal_on_vars(node))
+
+    # Propagate direct assignments (validate_path_segment, safe_join_under, hexdigest, PurePosixPath(safe_var))
+    changed = True
+    while changed:
+        changed = False
+        for node in scope_nodes:
+            val: ast.AST | None = None
+            targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                val = node.value
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                val = node.value
+                targets = [node.target]
+            if not isinstance(val, ast.Call):
+                continue
+            is_safe_source = (
+                _call_name(val) in {"validate_path_segment", "safe_join_under"}
+                or _is_hexdigest_call(val)
+                or (
+                    _call_name(val) in imp.path_cls_aliases
+                    and len(val.args) == 1
+                    and isinstance(val.args[0], ast.Name)
+                    and val.args[0].id in safe_vars
+                )
+            )
+            if is_safe_source:
+                for tgt in targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in safe_vars:
                         safe_vars.add(tgt.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
-            if _call_name(node.value) in {"validate_path_segment", "safe_join_under"} and isinstance(
-                node.target, ast.Name
-            ):
-                safe_vars.add(node.target.id)
+                        changed = True
     return safe_vars
 
 
-def _path_vars_in_scope(scope_node: ast.AST, stmts: Sequence[ast.AST], imp: _ImportState) -> set[str]:
+def _is_safe_path_segment_expr(expr: ast.AST, sanitized_vars: set[str]) -> bool:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        val = expr.value
+        return bool(val) and val not in {".", ".."} and ".." not in val.split("/") and "\\" not in val and "\x00" not in val
+    if isinstance(expr, ast.Name):
+        return expr.id in sanitized_vars
+    if _is_hexdigest_call(expr):
+        return True
+    if isinstance(expr, ast.JoinedStr) and expr.values:
+        const_concat = []
+        for part in expr.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                if "/" in part.value or "\\" in part.value or "\x00" in part.value or ".." in part.value:
+                    return False
+                const_concat.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                if not _is_safe_path_segment_expr(part.value, sanitized_vars):
+                    return False
+            else:
+                return False
+        joined = "".join(const_concat)
+        return joined not in {".", ".."}
+    return False
+
+
+def _path_vars_in_scope(scope_node: ast.AST, scope_nodes: Sequence[ast.AST], imp: _ImportState) -> set[str]:
     path_vars: set[str] = set()
     if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
         for arg in [*scope_node.args.posonlyargs, *scope_node.args.args, *scope_node.args.kwonlyargs]:
@@ -403,7 +633,7 @@ def _path_vars_in_scope(scope_node: ast.AST, stmts: Sequence[ast.AST], imp: _Imp
                 for sub in ast.walk(arg.annotation)
             ):
                 path_vars.add(arg.arg)
-    for node in _iter_scope_nodes(stmts):
+    for node in scope_nodes:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             name = node.targets[0].id
             if _is_path_expr(node.value, path_vars, imp) or _PATH_HINT_RE.search(name):
@@ -421,7 +651,7 @@ def _is_path_expr(expr: ast.AST, path_vars: set[str], imp: _ImportState) -> bool
             return True
         if (
             isinstance(expr.func, ast.Attribute)
-            and expr.func.attr in {"resolve", "expanduser", "absolute"}
+            and expr.func.attr in {"resolve", "expanduser", "absolute", "with_name", "with_suffix"}
             and _is_path_expr(expr.func.value, path_vars, imp)
         ):
             return True
@@ -449,18 +679,62 @@ def _expr_hints_state(expr: ast.AST) -> bool:
     return False
 
 
-def _is_write_open(call: ast.Call) -> bool:
-    if _call_name(call) != "open":
+def _is_flock_lock_target(
+    expr: ast.AST,
+    scope_uses_flock: bool,
+    var_map: dict[str, list[ast.AST]] | None = None,
+) -> bool:
+    if not scope_uses_flock:
         return False
-    mode_expr: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
+    leaf_name: str | None = None
+    if isinstance(expr, ast.Name):
+        leaf_name = expr.id.lower()
+    elif isinstance(expr, ast.Attribute):
+        leaf_name = expr.attr.lower()
+    if leaf_name is not None and (
+        leaf_name == "lock" or leaf_name.endswith(("_lock", "lock_path", "lock_file"))
+    ):
+        return True
+
+    roots: list[ast.AST] = [expr]
+    if isinstance(expr, ast.Name) and var_map is not None and expr.id in var_map:
+        roots.extend(var_map[expr.id])
+    for root in roots:
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                low = sub.value.lower()
+                if low == "lock" or low.endswith((".lock", "/lock")):
+                    return True
+    return False
+
+
+def _extract_write_open_target(call: ast.Call) -> ast.AST | None:
+    target_expr: ast.AST | None = None
+    mode_expr: ast.AST | None = None
+
+    if isinstance(call.func, ast.Name) and call.func.id == "open":
+        if not call.args:
+            return None
+        target_expr = call.args[0]
+        if len(call.args) >= 2:
+            mode_expr = call.args[1]
+    elif isinstance(call.func, ast.Attribute) and call.func.attr == "open":
+        target_expr = call.func.value
+        if len(call.args) >= 1:
+            mode_expr = call.args[0]
+    else:
+        return None
+
     if mode_expr is None:
         for kw in call.keywords:
             if kw.arg == "mode":
                 mode_expr = kw.value
                 break
+
     if isinstance(mode_expr, ast.Constant) and isinstance(mode_expr.value, str):
-        return "w" in mode_expr.value
-    return False
+        if "w" in mode_expr.value or "x" in mode_expr.value:
+            return target_expr
+    return None
 
 
 def _node_span(node: ast.AST) -> tuple[int, int]:
@@ -492,18 +766,50 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                 return
         findings.append(Finding(rule=rule, path=shown, line=start, end_line=end, message=message))
 
-    # Module-wide checks for UNBOUNDED_GZIP and UNSAFE_BASH_TEMPLATE
+    # Module-wide check for UNBOUNDED_GZIP
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            if _is_gzip_decompress(node, imp):
-                add_finding(
-                    RULE_UNBOUNDED_GZIP,
-                    node,
-                    "Direct gzip.decompress() is unbounded; use scrapers.base.safe_raw.safe_gzip_decompress",
-                )
-            elif is_dag_file and _call_name(node) in imp.bash_operator_aliases:
+        if isinstance(node, ast.Call) and _is_gzip_decompress(node, imp):
+            add_finding(
+                RULE_UNBOUNDED_GZIP,
+                node,
+                "Direct gzip.decompress() is unbounded; use scrapers.base.safe_raw.safe_gzip_decompress",
+            )
+
+    top_stmts = [
+        s for s in tree.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    module_var_map = _collect_var_map(tuple(_iter_scope_nodes(top_stmts))) if is_dag_file else {}
+
+    # Scope-aware checks for UNSAFE_BASH_TEMPLATE, UNCLOSED_RESOURCE, NON_ATOMIC_STATE_WRITE, RAW_PATH_TRAVERSAL
+    for scope_node, stmts in _scope_blocks(tree):
+        scope_nodes = tuple(_iter_scope_nodes(stmts))
+        in_function = isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        scope_uses_flock = _scope_has_any_call(scope_nodes, frozenset({"flock"}))
+
+        if is_dag_file or scope_uses_flock:
+            if scope_node is tree and is_dag_file:
+                combined_var_map = module_var_map
+            else:
+                local_var_map = _collect_var_map(scope_nodes)
+                combined_var_map = {k: list(v) for k, v in module_var_map.items()}
+                for k, vals in local_var_map.items():
+                    combined_var_map.setdefault(k, []).extend(vals)
+        else:
+            combined_var_map = {}
+
+        safe_wrapped = _collect_safe_wrapped_calls(scope_nodes) if in_function else set()
+        temp_vars = _temp_path_vars(scope_nodes)
+        path_vars = _path_vars_in_scope(scope_node, scope_nodes, imp)
+        has_atomic_helper = _scope_has_atomic_state_helper(scope_nodes, path_vars, temp_vars, imp)
+        has_safe_raw = _scope_has_any_call(scope_nodes, _SAFE_RAW_HELPERS) if is_raw_store_file else False
+        sanitized_vars = (
+            _sanitized_path_vars(scope_nodes, imp) if (is_raw_store_file and not has_safe_raw) else set()
+        )
+
+        for node in scope_nodes:
+            if is_dag_file and isinstance(node, ast.Call) and _is_bash_operator_call(node, imp):
                 for kw in node.keywords:
-                    if kw.arg == "bash_command" and _contains_jinja(kw.value):
+                    if kw.arg == "bash_command" and _contains_jinja(kw.value, combined_var_map):
                         add_finding(
                             RULE_UNSAFE_BASH_TEMPLATE,
                             node,
@@ -511,17 +817,6 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                         )
                         break
 
-    # Scope-aware checks for UNCLOSED_RESOURCE, NON_ATOMIC_STATE_WRITE, RAW_PATH_TRAVERSAL
-    for scope_node, stmts in _scope_blocks(tree):
-        in_function = isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        safe_wrapped = _collect_safe_wrapped_calls(stmts)
-        has_atomic_helper = _scope_has_any_call(stmts, _SAFE_STATE_HELPERS)
-        temp_vars = _temp_path_vars(stmts)
-        has_safe_raw = _scope_has_any_call(stmts, _SAFE_RAW_HELPERS)
-        sanitized_vars = _sanitized_path_vars(stmts, imp)
-        path_vars = _path_vars_in_scope(scope_node, stmts, imp)
-
-        for node in _iter_scope_nodes(stmts):
             if in_function and isinstance(node, ast.Call) and id(node) not in safe_wrapped:
                 label = _is_resource_call(node, imp)
                 if label:
@@ -532,10 +827,11 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                     )
 
             if not has_atomic_helper and isinstance(node, ast.Call):
-                if _is_write_open(node) and node.args:
-                    target_arg = node.args[0]
-                    is_tmp = isinstance(target_arg, ast.Name) and target_arg.id in temp_vars
-                    if not is_tmp and (is_state_file or _expr_hints_state(target_arg)):
+                write_open_target = _extract_write_open_target(node)
+                if write_open_target is not None:
+                    is_tmp = isinstance(write_open_target, ast.Name) and write_open_target.id in temp_vars
+                    is_lock = _is_flock_lock_target(write_open_target, scope_uses_flock, combined_var_map)
+                    if not is_tmp and not is_lock and (is_state_file or _expr_hints_state(write_open_target)):
                         add_finding(
                             RULE_NON_ATOMIC_STATE_WRITE,
                             node,
@@ -544,7 +840,8 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                 elif isinstance(node.func, ast.Attribute) and node.func.attr in {"write_text", "write_bytes"}:
                     target_obj = node.func.value
                     is_tmp = isinstance(target_obj, ast.Name) and target_obj.id in temp_vars
-                    if not is_tmp and (is_state_file or _expr_hints_state(target_obj)):
+                    is_lock = _is_flock_lock_target(target_obj, scope_uses_flock, combined_var_map)
+                    if not is_tmp and not is_lock and (is_state_file or _expr_hints_state(target_obj)):
                         add_finding(
                             RULE_NON_ATOMIC_STATE_WRITE,
                             node,
@@ -556,8 +853,7 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                     dynamic_args = [
                         arg
                         for arg in node.args[1:]
-                        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str))
-                        and not (isinstance(arg, ast.Name) and arg.id in sanitized_vars)
+                        if not _is_safe_path_segment_expr(arg, sanitized_vars)
                     ]
                     if dynamic_args:
                         add_finding(
@@ -568,9 +864,7 @@ def analyze_source(path: Path, source: str, *, display_path: str | None = None) 
                 elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
                     if _is_path_expr(node.left, path_vars, imp):
                         rhs = node.right
-                        is_const_str = isinstance(rhs, ast.Constant) and isinstance(rhs.value, str)
-                        is_sanitized = isinstance(rhs, ast.Name) and rhs.id in sanitized_vars
-                        if not is_const_str and not is_sanitized:
+                        if not _is_safe_path_segment_expr(rhs, sanitized_vars):
                             add_finding(
                                 RULE_RAW_PATH_TRAVERSAL,
                                 node,
@@ -635,8 +929,12 @@ def audit_diff(
     *,
     all_lines: bool = False,
 ) -> tuple[int, list[Finding]]:
-    """Audit changed/added files under scrapers/ and dags/ between *base* and *head*."""
+    """Audit changed/added files under scrapers/, dags/, deploy/, and scripts/ between *base* and *head*."""
     if not base or _ZERO_SHA_RE.match(base.strip()):
+        return 0, []
+
+    existing_roots = [root for root in DEFAULT_AUDIT_ROOTS if (repo_root / root).exists()]
+    if not existing_roots:
         return 0, []
 
     diff_text = _git(
@@ -647,8 +945,7 @@ def audit_diff(
         "--diff-filter=AM",
         f"{base}...{head}",
         "--",
-        "scrapers",
-        "dags",
+        *existing_roots,
     )
     added_map = parse_diff_added_lines(diff_text)
     py_paths = sorted(p for p in added_map if p.endswith(".py") and "__pycache__" not in p)
@@ -692,7 +989,7 @@ def audit_files(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Static Wave 2A guardrails for scrapers/ and dags/."
+        description="Static AST guardrails for scrapers/, dags/, deploy/, and scripts/."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--files", nargs="+", type=Path, help="Explicit Python files to inspect.")

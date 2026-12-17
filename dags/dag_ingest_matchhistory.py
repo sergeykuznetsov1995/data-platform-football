@@ -26,6 +26,7 @@ from airflow.models.param import Param
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
+from scrapers.base.dag_env import safe_dag_env
 from utils.config import MATCHHISTORY_LEAGUES, CURRENT_SEASON, SCHEDULES, DAG_TAGS
 from utils.default_args import SELENIUM_ARGS
 
@@ -201,16 +202,15 @@ with DAG(
 
     scrape_data_task = BashOperator(
         task_id='scrape_match_results',
-        # --season is rendered at runtime from params.season (Jinja), so the
-        # season is configurable from the UI ("Trigger DAG w/ config") without a
-        # separate backfill DAG. f-string escapes {{ }} as {{{{ }}}} so the
-        # literal Jinja tag survives into the rendered command.
+        # --season is rendered at runtime from params.season via validated env
+        # so the season is configurable from the UI ("Trigger DAG w/ config")
+        # without shell-interpolating Jinja expressions inside bash_command.
         bash_command=f"""
 set -euo pipefail
 cd /opt/airflow && \\
 /opt/legacy-scraper-venv/bin/python dags/scripts/run_matchhistory_scraper.py \\
     --leagues "{leagues_str}" \\
-    --season {{{{ params.season }}}} \\
+    --season "$MATCHHISTORY_SEASON" \\
     --output /tmp/matchhistory_result.json \\
     --headless \\
     --use-xvfb
@@ -220,12 +220,13 @@ cd /opt/airflow && \\
         # SCHEME and falls back to trino:8080 (HTTP) → ConnectionRefused on the
         # Iceberg write, while validate_data (trigger_rule=all_done) masks the
         # failure as a green run. Footgun #183 (#311).
-        env={
+        env=safe_dag_env({
             'PYTHONPATH': '/opt/airflow:/opt/airflow/dags',
             'PATH': '/usr/local/bin:/usr/bin:/bin:/home/airflow/.local/bin',
             'HOME': '/home/airflow',
             'DISPLAY': ':99',
-        },
+            'MATCHHISTORY_SEASON': '{{ params.season }}',
+        }),
         append_env=True,
     )
 

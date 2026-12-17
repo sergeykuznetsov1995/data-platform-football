@@ -1,0 +1,24 @@
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_substitutions_current
+  description: |
+    Каноническое представление замен в матчах WhoScored parser v9 (`#1483`),
+    ограниченное последним успешным match manifest (`ws2-*`) по `(league, season, game_id)`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored.
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored.
+  - name: player_id
+    description: Числовой идентификатор игрока.
+  - name: action
+    description: Тип действия замены (`in` / `out`).
+  - name: expanded_minute
+    description: Расширенная минута замены.
+  - name: related_player_id
+    description: Идентификатор парного игрока замены.
+  - name: _game_batch_id
+    description: Идентификатор успешно опубликованного match batch (`ws2-*`).

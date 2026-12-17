@@ -50,9 +50,9 @@ def _states(values):
 
 @pytest.mark.integration
 class TestFBrefDagBag:
-    def test_current_has_four_utc_windows_and_is_serial(self, fbref_dags):
+    def test_current_has_two_utc_windows_and_is_serial(self, fbref_dags):
         dag = fbref_dags["dag_ingest_fbref"]
-        assert str(dag.schedule_interval) == "0 0,6,12,18 * * *"
+        assert str(dag.schedule_interval) == "0 6,18 * * *"
         assert dag.max_active_runs == 1
         assert dag.max_active_tasks == 1
         assert "run_live_waves" in dag.task_dict

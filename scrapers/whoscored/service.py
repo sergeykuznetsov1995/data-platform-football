@@ -103,14 +103,36 @@ from .transport import (
     stage_statistics_url_from_html,
 )
 
-from .source_circuit import SourceCircuitOpen
-
 logger = logging.getLogger(__name__)
 
 
 def _is_lower_sha256(value: str) -> bool:
     return len(value) == 64 and all(
         character in "0123456789abcdef" for character in value
+    )
+
+
+def _is_deferrable_stage_transport_error(exc: WhoScoredTransportError) -> bool:
+    """True when a weekly stage-feed transport error should defer the scope.
+
+    Unresolved Cloudflare challenges (with or without an open source circuit),
+    retryable network/browser/empty-body glitches, pool-exhausted timeouts, and
+    upstream HTTP 5xx responses (including pool-exhausted 502s) say nothing
+    about the source's stage schema; preserving the previous published xG
+    snapshot avoids failing the weekly run and re-running all 53 scopes across
+    Airflow retries (#1478).  Local budget/config/cache faults, non-retryable
+    redirects (3xx) and 4xx statuses remain fatal.
+    """
+    if exc.kind in {FailureKind.BUDGET, FailureKind.CONFIG, FailureKind.CACHE}:
+        return False
+    return (
+        bool(exc.retryable)
+        or exc.kind is FailureKind.TIMEOUT
+        or (
+            exc.kind is FailureKind.HTTP_STATUS
+            and exc.status_code is not None
+            and exc.status_code >= 500
+        )
     )
 
 
@@ -2963,12 +2985,13 @@ class WhoScoredIngestService:
                         })
                         retained.add(stage_id)
                         continue
-                    cause = exc
-                    cooldown = False
-                    while cause is not None:
-                        cooldown = cooldown or isinstance(cause, SourceCircuitOpen)
-                        cause = cause.__cause__
-                    if isinstance(exc, CloudflareChallenge) and cooldown:
+                    if _is_deferrable_stage_transport_error(exc):
+                        logger.warning(
+                            "%s: stage=%s weekly xG deferred after transient transport error: %s",
+                            self.scope.spec,
+                            stage_id,
+                            exc,
+                        )
                         result.metadata["stage_xg_deferred"].append(stage_id)
                         result.skipped = 1
                         return result  # Preserve the complete previous scope snapshot.
@@ -3090,6 +3113,40 @@ class WhoScoredIngestService:
                 result.tables.append(f"iceberg.bronze.{table}")
         except ProxyUnavailable:
             raise
+        except WhoScoredTransportError as exc:
+            if _is_deferrable_stage_transport_error(exc):
+                deferred_ids = list(
+                    result.metadata.get("source_stage_ids")
+                    or sorted({int(sid) for sid in self.catalog_season.stage_ids})
+                )
+                if not deferred_ids:
+                    try:
+                        previous_snapshot = (
+                            self.repository.latest_stage_feed_snapshot(
+                                self.scope.competition_id, self.scope.season_id
+                            )
+                            or {}
+                        )
+                        deferred_ids = sorted(
+                            {int(key) for key in previous_snapshot.get("feed_checks", {})}
+                        )
+                    except Exception:
+                        deferred_ids = []
+                result.metadata.setdefault("feed_policy", STAGE_XG_FEED_POLICY)
+                result.metadata.setdefault("stage_xg_checked", [])
+                result.metadata.setdefault("stage_xg_retained", [])
+                result.metadata["stage_xg_deferred"] = deferred_ids
+                result.metadata.setdefault("stage_xg_redirected", [])
+                result.metadata.setdefault("stage_xg_shrink_retained", [])
+                logger.warning(
+                    "%s: weekly xG deferred before stage collection (%s): %s",
+                    self.scope.spec,
+                    deferred_ids,
+                    exc,
+                )
+                result.skipped = 1
+                return result
+            result.errors.append(f"stages: {type(exc).__name__}: {exc}")
         except Exception as exc:
             result.errors.append(f"stages: {type(exc).__name__}: {exc}")
         finally:
@@ -3268,7 +3325,7 @@ class WhoScoredIngestService:
                 )
                 if source_match_unavailable:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     # Task-scoped safety ceilings and cache/proxy
@@ -3676,7 +3733,7 @@ class WhoScoredIngestService:
             except WhoScoredTransportError as exc:
                 if exc.status_code in {404, 410}:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     retryable_kinds = {
@@ -4030,7 +4087,7 @@ class WhoScoredIngestService:
                 }
                 if exc.status_code in {404, 410}:
                     state = "not_available"
-                elif exc.kind is FailureKind.CONTENT:
+                elif exc.kind is FailureKind.CONTENT and not exc.retryable:
                     state = "parse_failed"
                 else:
                     state = (

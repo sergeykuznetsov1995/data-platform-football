@@ -809,3 +809,126 @@ def test_scheduled_wave_one_gate_blocker_keeps_priority(tmp_path):
     service.sync_matches.assert_called_once_with(limit=1, lane="history")
     kwargs["now"] = NOW + timedelta(seconds=60)
     assert history.run_chunk(**kwargs)["scope"] == "late=2526"
+
+
+def test_history_cleans_legacy_duplicates_once_scope_completes_matches(tmp_path):
+    """#1482: completing a scope's V2 match backlog triggers legacy DELETE once."""
+    kwargs, s, repo, service = setup_chunk(tmp_path)
+    key = (s.scope.competition_id, s.scope.season_id)
+
+    # First chunk still has remaining match candidates -> no legacy cleanup yet.
+    repo.history_coverage.side_effect = [
+        {key: coverage(closeable=10, closed=5)},
+        {key: coverage(closeable=10, closed=8)},
+    ]
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=3,
+        errors=[],
+        retryable=[],
+        terminal=[],
+        metadata={"match_candidates": {"count": 5, "attempted": 3, "remaining": 2}},
+    )
+    first = history.run_chunk(**kwargs)
+    assert "legacy_deleted" not in first
+    repo.cleanup_legacy_scope_matches.assert_not_called()
+
+    # Final chunk closes the scope -> cleanup_legacy_scope_matches runs once.
+    kwargs["now"] = NOW + timedelta(seconds=60)
+    repo.history_coverage.side_effect = [
+        {key: coverage(closeable=10, closed=8)},
+        {key: coverage(closeable=10, closed=10)},
+    ]
+    repo.cleanup_legacy_scope_matches.return_value = {
+        "whoscored_events": {"deleted": 3100, "legacy_before": 3100, "legacy_after": 0}
+    }
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=2,
+        errors=[],
+        retryable=[],
+        terminal=[],
+        metadata={"match_candidates": {"count": 2, "attempted": 2, "remaining": 0}},
+    )
+    second = history.run_chunk(**kwargs)
+    repo.cleanup_legacy_scope_matches.assert_called_once_with(
+        league=s.scope.competition_id,
+        season=s.scope.season_id,
+    )
+    assert second["legacy_deleted"]["whoscored_events"]["deleted"] == 3100
+
+    # Idle poll afterwards does not scan or call cleanup again.
+    kwargs["now"] = NOW + timedelta(seconds=state.COOLDOWN_SECONDS + 120)
+    repo.list_match_candidates.return_value = []
+    repo.history_coverage.side_effect = None
+    repo.history_coverage.return_value = {key: coverage(closeable=10, closed=10)}
+    idle = history.run_chunk(**kwargs)
+    assert idle["reason"] == "idle"
+    assert repo.cleanup_legacy_scope_matches.call_count == 1
+
+
+def test_history_refreshes_cached_coverage_only_when_legacy_rows_exist(tmp_path):
+    """#1482: <60s final match chunk bypasses cached history_coverage iff physical legacy exists."""
+    kwargs, s, repo, service = setup_chunk(tmp_path)
+    key = (s.scope.competition_id, s.scope.season_id)
+
+    def fake_coverage(*, refresh=False):
+        return {key: coverage(closeable=10, closed=10 if refresh else 8)}
+
+    repo.history_coverage.side_effect = fake_coverage
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=2,
+        errors=[],
+        retryable=[],
+        terminal=[],
+        metadata={"match_candidates": {"count": 2, "attempted": 2, "remaining": 0}},
+    )
+
+    # 1) Scope with 0 physical legacy rows -> 0 uncached refresh polls, 0 cleanup calls.
+    repo.has_physical_legacy_rows.return_value = False
+    first = history.run_chunk(**kwargs)
+    assert "legacy_deleted" not in first
+    assert repo.history_coverage.call_count == 2
+    repo.cleanup_legacy_scope_matches.assert_not_called()
+
+    # 2) Scope WITH physical legacy rows -> refreshes coverage (refresh=True) and cleans once.
+    kwargs["now"] = NOW + timedelta(seconds=60)
+    repo.has_physical_legacy_rows.return_value = True
+    repo.cleanup_legacy_scope_matches.return_value = {
+        "whoscored_events": {"deleted": 900, "legacy_before": 900, "legacy_after": 0}
+    }
+    second = history.run_chunk(**kwargs)
+    assert second["legacy_deleted"]["whoscored_events"]["deleted"] == 900
+    assert repo.history_coverage.call_args_list[-1].kwargs == {"refresh": True}
+
+
+def test_history_cleans_preview_legacy_rows_and_fails_closed_without_backlog_meta(
+    tmp_path,
+):
+    """#1482: missing match_candidates metadata fails closed; Wave 1 preview drain triggers cleanup."""
+    kwargs, s, repo, service = setup_chunk(tmp_path)
+    key = (s.scope.competition_id, s.scope.season_id)
+    repo.history_coverage.return_value = {key: coverage(closeable=10, closed=10)}
+    repo.has_physical_legacy_rows.return_value = True
+
+    # Missing match_candidates metadata must NOT trigger cleanup (fail closed).
+    service.sync_matches.return_value = SimpleNamespace(
+        attempted=1, errors=[], retryable=[], terminal=[], metadata={}
+    )
+    history.run_chunk(**kwargs)
+    repo.cleanup_legacy_scope_matches.assert_not_called()
+
+    # Wave 1 preview drain (< CHUNK_SIZE clean batch) triggers cleanup for missing_players.
+    kwargs["now"] = NOW + timedelta(seconds=60)
+    repo.list_match_candidates.return_value = []
+    repo.list_preview_candidates.return_value = [{"game_id": 501}]
+    service.sync_previews.return_value = SimpleNamespace(
+        attempted=1, errors=[], retryable=[], terminal=[]
+    )
+    repo.cleanup_legacy_scope_matches.return_value = {
+        "whoscored_missing_players": {"deleted": 4, "legacy_before": 4, "legacy_after": 0}
+    }
+    out = history.run_chunk(**kwargs)
+    assert out["legacy_deleted"]["whoscored_missing_players"]["deleted"] == 4
+    repo.cleanup_legacy_scope_matches.assert_called_once_with(
+        league=s.scope.competition_id,
+        season=s.scope.season_id,
+    )

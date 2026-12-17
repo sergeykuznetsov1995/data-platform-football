@@ -10768,7 +10768,7 @@ def test_current_live_run_reconciles_scope_once_after_all_waves(tmp_path):
     assert events == ["fetch", "parse", "fetch", "parse", "scope_reconcile"]
 
 
-def test_history_live_run_keeps_per_wave_scope_reconciliation(tmp_path):
+def test_history_live_run_defers_scope_reconciliation_across_batches(tmp_path):
     raw = _raw_store(tmp_path)
     control = FakeControl(raw)
     pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
@@ -10794,7 +10794,7 @@ def test_history_live_run_keeps_per_wave_scope_reconciliation(tmp_path):
         max_batches=2,
     )
 
-    assert events == ["scope_reconcile", "scope_reconcile"]
+    assert events == ["scope_reconcile"]
 
 
 def test_failed_current_live_run_still_reconciles_deferred_scope(tmp_path):
@@ -18216,3 +18216,158 @@ def test_run_live_waves_red_wave_publishes_partial_result_once(tmp_path):
         partial_row,
     ]
     assert documents[1]["fetch"]["streak_transitions"] == [partial_transition]
+
+
+def test_seed_drops_squad_transitive_unscoped_links_without_provenance_broadcast(
+    tmp_path,
+):
+    raw = _raw_store(tmp_path)
+    control = FakeControl(raw)
+    control.registry["9"] = {
+        "competition_id": "9",
+        "canonical_url": "https://fbref.com/en/comps/9/history/x",
+        "name": "Premier League",
+        "gender": "male",
+        "classification": "league:club",
+        "metadata": {},
+    }
+    provenance_lookups = []
+
+    def fail_on_lookup(**kwargs):
+        provenance_lookups.append(kwargs)
+        return [{"carried_competition_id": "25", "carried_season_id": "2026"}]
+
+    control.list_frontier_provenance = fail_on_lookup
+    pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
+    squad_parent_target = page_target_from_link(
+        DiscoveredPageLink(
+            page_kind="squad",
+            canonical_url="https://fbref.com/en/squads/12345678/2026/Alpha-Stats",
+            source_ids={"squad_id": "12345678"},
+        )
+    )
+    _, squad_parent = _commit_for_parse(raw, squad_parent_target, "<html></html>")
+    links = [
+        DiscoveredPageLink(
+            page_kind="squad",
+            canonical_url="https://fbref.com/en/squads/99999999/2014/Old-Team-Stats",
+            source_ids={"squad_id": "99999999"},
+        ),
+        DiscoveredPageLink(
+            page_kind="match",
+            canonical_url="https://fbref.com/en/matches/abcdef12/Some-Match",
+            source_ids={"match_id": "abcdef12"},
+        ),
+        DiscoveredPageLink(
+            page_kind="season",
+            canonical_url="https://fbref.com/en/comps/9/2025-2026/2025-2026-Premier-League-Stats",
+            source_ids={"competition_id": "9", "season_id": "2025-2026"},
+        ),
+    ]
+
+    seeded, skipped = pipeline._seed_links(
+        links, historical=True, parent_record=squad_parent, reconcile_after=False
+    )
+
+    assert provenance_lookups == []
+    assert seeded == 1
+    assert skipped == 0
+    assert list(control.frontier) == ["fbref:season:9:2025-2026"]
+
+
+def test_run_live_waves_decoupled_burst_early_discovery_and_deadline_flush(
+    tmp_path,
+):
+    raw = _raw_store(tmp_path)
+    control = FakeControl(raw)
+    pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
+    events = []
+    fetch_results = iter(
+        (
+            WaveResult(claimed=25, fetched=25),
+            WaveResult(claimed=25, fetched=25),
+            WaveResult(claimed=25, fetched=25),
+            WaveResult(claimed=25, fetched=25),
+            # 5th batch claims fewer than shard_size -> immediate discovery flush
+            WaveResult(claimed=4, fetched=4),
+            WaveResult(claimed=0, fetched=0),
+        )
+    )
+
+    def fetch_wave(*_args, **_kwargs):
+        res = next(fetch_results)
+        events.append(("fetch", res.fetched))
+        return res
+
+    def parse_wave(*_args, **kwargs):
+        events.append(
+            (
+                "parse",
+                kwargs.get("_batch_limit"),
+                kwargs.get("_group_pages"),
+                kwargs.get("_sample_timing"),
+            )
+        )
+        if kwargs.get("_batch_limit") == 100:
+            return WaveResult(cohort_size=100, parsed=100)
+        if events[-2] == ("fetch", 4):
+            return WaveResult(cohort_size=4, parsed=4)
+        return WaveResult(cohort_size=0, parsed=0)
+
+    pipeline.fetch_wave = fetch_wave
+    pipeline.parse_wave = parse_wave
+    settings = replace(_settings("backfill"), shard_size=25)
+
+    result = pipeline.run_live_waves(
+        str(uuid.uuid4()),
+        worker_id="history-live",
+        page_kinds=["squad"],
+        settings=settings,
+        max_batches=10,
+        parse_every_n_batches=4,
+        parse_group_pages=100,
+    )
+
+    assert result.batches == 6
+    assert result.frontier_closed is True
+    assert result.fetch.fetched == 104
+    assert result.parse.parsed == 104
+    assert events == [
+        ("fetch", 25),
+        ("fetch", 25),
+        ("fetch", 25),
+        ("fetch", 25),
+        ("parse", 100, 100, False),
+        ("fetch", 4),
+        ("parse", 25, 100, False),
+        ("fetch", 0),
+        ("parse", 25, 100, False),
+    ]
+
+    # Deadline stop while unparsed raw is buffered still flushes parse before exiting.
+    ticks = iter((0.0, 10.0, 99.0))
+    clock_pipeline = FBrefPipeline(
+        FakeControl(raw), raw, generic_writer=FakeWriter(), monotonic=lambda: next(ticks)
+    )
+    deadline_events = []
+    clock_pipeline.fetch_wave = lambda *_a, **_k: (
+        deadline_events.append("fetch") or WaveResult(claimed=25, fetched=25)
+    )
+    clock_pipeline.parse_wave = lambda *_a, **kw: (
+        deadline_events.append(("parse", kw.get("_batch_limit")))
+        or WaveResult(cohort_size=25, parsed=25)
+    )
+    clock_result = clock_pipeline.run_live_waves(
+        str(uuid.uuid4()),
+        worker_id="history-live",
+        page_kinds=["squad"],
+        settings=settings,
+        max_batches=8,
+        deadline_monotonic=98.0,
+        parse_every_n_batches=4,
+        parse_group_pages=100,
+    )
+    assert clock_result.deadline_reached is True
+    assert clock_result.fetch.fetched == 50
+    assert clock_result.parse.parsed == 25
+    assert deadline_events == ["fetch", "fetch", ("parse", 50)]

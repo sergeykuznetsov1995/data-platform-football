@@ -574,6 +574,122 @@ def test_runner_lists_all_six_unavailable_scopes_and_keeps_retry_backoff(monkeyp
     assert work_plan["metadata"]["obligation_scopes"] == 6 + int(healthy)
 
 
+def _rechecked_calendars_wave(monkeypatch, *, healthy=False, dead_season=False):
+    """Волна refresh с шестью известными сезонами без календаря (#2700).
+
+    Журнал уже знает причину (`source_calendar_unavailable`), срок перепроверки
+    наступил. `healthy` добавляет лигу 47 с настоящим календарём; `dead_season` —
+    ту же лигу, у которой точная страница сезона отвечает HTTP 503.
+    """
+    from tests.unit.scrapers.test_run_fotmob_scraper import (
+        TestFotmobNativeRunner,
+        _run_native_admitted,
+    )
+
+    mod = TestFotmobNativeRunner._module()
+    monkeypatch.setenv(mod.WRITER_LOCK_ENV, "0")
+    bodies = {cid: retained_unavailable(cid) for cid, _ in SIX_CALENDARS}
+    if healthy or dead_season:
+        bodies[47] = copy.deepcopy(_league_payload())
+    responses = {canonicalize_target("allLeagues").canonical_url: {
+        "countries": [{"leagues": [{"id": cid, "name": body["details"]["name"]} for cid, body in bodies.items()]}]
+    }}
+    for cid, body in bodies.items():
+        responses[canonicalize_target("leagues", {"id": cid}).canonical_url] = body
+        responses[canonicalize_target("leagues", {"id": cid, "season": body["details"]["selectedSeason"]}).canonical_url] = body
+        responses[canonicalize_target("transfers", {"leagueIds": str(cid), "page": 1, "last": "1year"}).canonical_url] = {"hits": 0, "transfers": []}
+    if dead_season:
+        season = bodies[47]["details"]["selectedSeason"]
+        responses[canonicalize_target("leagues", {"id": 47, "season": season}).canonical_url] = (
+            TestFotmobNativeRunner._season_server_error_fetch(47, season, status=503)
+        )
+    svc, _, repo = _service(responses)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    states = {(cid, season): ScopeAttemptState(
+        cid, season, "availability-test", 33, now-timedelta(hours=25), now-timedelta(hours=1),
+        "retryable", "source_calendar_unavailable", tuple(f"old-{index}" for index in range(33)),
+    ) for cid, season in SIX_CALENDARS}
+    repo.scope_attempt_states = lambda *args, **kwargs: states
+    sync_season = svc.sync_season
+
+    def failing_sync_season(competition_id, source_season_key, **kwargs):
+        # Discovery получает сезон из `leagues?id=`; волна обязана идти за точной
+        # страницей сезона — её источник и отказывает.
+        if competition_id == 47:
+            kwargs.pop("prefetched", None)
+        return sync_season(competition_id, source_season_key, **kwargs)
+
+    if dead_season:
+        svc.sync_season = failing_sync_season
+    args = mod._argument_parser().parse_args(["--mode", "refresh", "--catalog-contract", "fotmob-catalog-v1", "--entities", "season,transfers"])
+    rc, report = _run_native_admitted(mod, args, service=svc)
+    return mod, rc, report
+
+
+@pytest.mark.parametrize("healthy", [False, True])
+def test_runner_keeps_a_wave_of_rechecked_unavailable_calendars_yellow(monkeypatch, healthy):
+    """#2700: повторное «календаря нет» — ожидаемый исход, а не отказ волны.
+
+    Живой случай 17.12 01:43 UTC: refresh, в плане шесть таких сезонов, закрыт
+    ноль — волна ушла в incomplete, оркестратор простоял 30 минут. Первое
+    наблюдение остаётся видимым: его держат соседние тесты, где у предыдущей
+    попытки другая причина.
+    """
+    mod, rc, report = _rechecked_calendars_wave(monkeypatch, healthy=healthy)
+    selection = report["selection"]
+    missing = sorted(f"{cid}={season}" for cid, season in SIX_CALENDARS)
+    assert selection["calendar_unavailable_scopes"] == missing
+    assert sorted(selection["calendar_recheck_scopes"]) == missing
+    assert selection["scope_outcome_counts"] == {"retryable": 6, **({"success": 1} if healthy else {})}
+    assert set(missing).isdisjoint(selection["completed_scopes"])
+    assert len(selection["completed_scopes"]) == int(healthy)
+    assert report["complete"] is False
+    assert rc == 0
+    assert report["status"] == "partial_success"
+    assert "calendar_unavailable=6" in mod._wave_metrics_line(report, rc)
+    # Остаются только собственные строки операций — по одной на сезон.
+    assert sorted(report["errors"]) == [
+        f"retryable: source_calendar_unavailable: {scope}; source publishes season metadata only"
+        for scope in missing
+    ]
+    for attempt in selection["scope_attempts"]:
+        if attempt["competition_id"] == 47:
+            assert attempt["outcome"] == "success"
+            continue
+        assert attempt["outcome"] == "retryable"
+        assert attempt["reason"] == "source_calendar_unavailable"
+        assert attempt["attempt_count"] == 34
+        retry = datetime.fromisoformat(attempt["next_retry_at"])
+        last = datetime.fromisoformat(attempt["last_attempt_at"])
+        assert abs((retry-last).total_seconds()-86400) < 5
+
+    from scripts.fotmob_catalog_acceptance import validate_report
+
+    continuous = validate_report(report, require_full_completion=False)
+    assert continuous.ok is True, continuous.errors
+
+
+def test_rechecked_unavailable_calendar_does_not_shield_a_dead_source(monkeypatch):
+    """Послабление перепроверки не прикрывает мёртвый источник (#1227).
+
+    Рядом с шестью перепроверками лига 47 отказана впервые — настоящий отказ,
+    и волна без единого закрытия обязана остаться красной.
+    """
+    mod, rc, report = _rechecked_calendars_wave(monkeypatch, dead_season=True)
+    missing = sorted(f"{cid}={season}" for cid, season in SIX_CALENDARS)
+    assert sorted(report["selection"]["calendar_recheck_scopes"]) == missing
+    assert report["selection"]["scope_outcome_counts"] == {"retryable": 7}
+    assert rc == 1
+    assert report["status"] == "incomplete"
+    assert report["complete"] is False
+    refused = next(
+        attempt
+        for attempt in report["selection"]["scope_attempts"]
+        if attempt["competition_id"] == 47
+    )
+    assert refused["reason"] == "source_server_error: 47=2025/2026; HTTP 503; streak=1"
+
+
 @pytest.mark.parametrize("has_national_teams", [False, True])
 @pytest.mark.parametrize("shape", ["empty_tabs", "seasons_only", "stats_links"])
 def test_calendar_unavailable_stub_accepts_has_national_teams_bool(has_national_teams, shape):

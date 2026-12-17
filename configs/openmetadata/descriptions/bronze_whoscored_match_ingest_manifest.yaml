@@ -1,0 +1,79 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_match_ingest_manifest
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_match_ingest_manifest
+  description: |
+    Логический журнал коммитов и попыток загрузки страниц матчей WhoScored V2
+    (parser v9). Служит атомарной точкой публикации для всех 7 матчевых таблиц
+    (`whoscored_matches`, `events`, `lineups`, `substitutions`, `formations`,
+    `team_match_stats`, `player_match_stats`): физические батчи `ws2-*` становятся
+    видимы в `*_current` только после появления строки `state = 'success'` с
+    непустым `raw_uri` в `whoscored_match_ingest_latest_success`. Также фиксирует
+    сырые доказательства `not_available`, временные ошибки `retryable` и финальные
+    отказы `terminal` / `parse_failed`. Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: game
+    description: Строковый ключ матча (`YYYY-MM-DD Home-Away`).
+  - name: kickoff
+    description: UTC-время начала матча из расписания (`timestamp(6)`).
+  - name: batch_id
+    description: Детерминированный идентификатор V2-батча (`ws2-*`).
+  - name: payload_sha256
+    description: SHA-256 сжатого/сырого ответа страницы матча в S3 raw store.
+  - name: raw_uri
+    description: Полный S3 URI иммутабельного сырого блоба (`s3://.../raw/whoscored/blobs/sha256/...`).
+  - name: parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).
+  - name: availability_version
+    description: Версия правил классификации доступности `matchCentreData`.
+  - name: state
+    description: Исход попытки (`success`, `not_available`, `retryable`, `terminal`, `parse_failed`).
+  - name: is_final
+    description: Признак финального статуса сыгранного матча.
+  - name: is_opta
+    description: Признак наличия детального Opta `matchCentreData` в ответе.
+  - name: events_count
+    description: Число разобранных строк `whoscored_events` в батче.
+  - name: lineups_count
+    description: Число разобранных строк `whoscored_lineups` в батче.
+  - name: lineups_available
+    description: Признак присутствия составов в ответе страницы матча.
+  - name: transport_mode
+    description: Использованный транспортный маршрут (`direct` или `browser` / FlareSolverr).
+  - name: proxy_mode
+    description: Политика проксирования (`direct_only` через резидентский пул).
+  - name: http_status
+    description: HTTP-статус ответа источника (integer).
+  - name: failure_code
+    description: Код причины отказа (`http`, `cloudflare`, `timeout`, `truncated`, `parse`, `browser` и др.).
+  - name: error
+    description: Диагностическое описание ошибки при неуспешной попытке.
+  - name: attempt_no
+    description: Порядковый номер попытки по данному матчу.
+  - name: retry_after
+    description: UTC-метка времени, до которой повторная попытка отложена.
+  - name: fetched_at
+    description: UTC-время получения ответа от источника или raw-кэша.
+  - name: completed_at
+    description: UTC-время завершения верификации и записи манифеста.
+  - name: direct_bytes
+    description: Объём ответа в байтах по прямому/пуловому маршруту.
+  - name: paid_bytes
+    description: Историческое поле платного шлюза (при `direct_only` всегда `0`).
+  - name: entity_counts_json
+    description: JSON-словарь точных количеств строк по всем 7 матчевым датасетам батча.
+  - name: dataset_statuses_json
+    description: JSON-словарь статусов каждого матчевого датасета (`available`, `empty`, `not_available`).
+  - name: schema_fingerprint
+    description: Отпечаток схемы разобранного батча.

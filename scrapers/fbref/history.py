@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import json
 import math
 
 from scrapers.fbref.daily_report import adult_competition, season_token
@@ -14,8 +15,22 @@ from scrapers.fbref.control.store import _fetchall, _fetchone, _FRONTIER_SCOPE_C
 CAMPAIGN_ID = "adult-men-2026-v1"
 FIRST_YEAR = 2026
 LAST_PRIORITY_YEAR = 2017
+HISTORY_PRIORITY_TIER_1_COMPETITIONS = ("9", "12", "11", "20", "13", "8", "19")
+HISTORY_PRIORITY_TIER_2_COMPETITIONS = (
+    "10",
+    "23",
+    "32",
+    "22",
+    "24",
+    "21",
+    "26",
+    "37",
+    "40",
+)
 HISTORY_SLICE_SECONDS = 20 * 60
 HISTORY_PAGE_SECONDS_FLOOR = 180
+HISTORY_BATCH_SECONDS_FLOOR = 4 * 60
+HISTORY_BATCH_COLD_START_CAP_SECONDS = 30 * 60
 HISTORY_SETUP_SECONDS = 10 * 60
 HISTORY_PAGE_KINDS = (
     "season",
@@ -260,8 +275,14 @@ class HistoryCampaign:
             """,
                 (CAMPAIGN_ID,),
             )
+            scope_cte_fn = getattr(self.control, "_full_frontier_scope_cte", None)
+            full_scope_cte = (
+                scope_cte_fn(cursor)
+                if callable(scope_cte_fn)
+                else _FRONTIER_SCOPE_CTE
+            )
             cursor.execute(
-                _FRONTIER_SCOPE_CTE
+                full_scope_cte
                 + """
                 , health AS (
                   SELECT campaign.competition_id,campaign.season_id,
@@ -340,14 +361,49 @@ class HistoryCampaign:
                 return pinned
             cursor.execute(
                 """
-                SELECT competition_id,season_id,canonical_url,direct_match_only FROM fbref_control.history_campaign_season
-                WHERE campaign_id=%s AND state IN ('pending','in_progress')
-                  AND canonical_url IS NOT NULL
-                  AND year=(SELECT max(year) FROM fbref_control.history_campaign_season barrier
-                    WHERE barrier.campaign_id=%s AND barrier.state IN ('pending','in_progress','missing'))
-                ORDER BY year DESC,competition_id,season_id LIMIT 1
+                WITH ranked AS (
+                    SELECT competition_id, season_id, canonical_url, direct_match_only, year, state,
+                           CASE WHEN year >= %s THEN 0 ELSE 1 END AS window_rank,
+                           CASE
+                             WHEN competition_id = ANY(%s) THEN 0
+                             WHEN competition_id = ANY(%s) THEN 1
+                             ELSE 2
+                           END AS tier_rank
+                    FROM fbref_control.history_campaign_season
+                    WHERE campaign_id = %s
+                ),
+                active_bucket AS (
+                    SELECT window_rank, tier_rank
+                    FROM ranked
+                    WHERE state IN ('pending', 'in_progress')
+                      AND canonical_url IS NOT NULL
+                    ORDER BY window_rank, tier_rank
+                    LIMIT 1
+                ),
+                barrier AS (
+                    SELECT max(r.year) AS barrier_year
+                    FROM ranked r
+                    JOIN active_bucket b
+                      ON r.window_rank = b.window_rank AND r.tier_rank = b.tier_rank
+                    WHERE r.state IN ('pending', 'in_progress', 'missing')
+                )
+                SELECT r.competition_id, r.season_id, r.canonical_url, r.direct_match_only
+                FROM ranked r
+                JOIN active_bucket b
+                  ON r.window_rank = b.window_rank AND r.tier_rank = b.tier_rank
+                JOIN barrier
+                  ON r.year = barrier.barrier_year
+                WHERE r.state IN ('pending', 'in_progress')
+                  AND r.canonical_url IS NOT NULL
+                ORDER BY r.year DESC, r.competition_id, r.season_id
+                LIMIT 1
             """,
-                (CAMPAIGN_ID, CAMPAIGN_ID),
+                (
+                    LAST_PRIORITY_YEAR,
+                    list(HISTORY_PRIORITY_TIER_1_COMPETITIONS),
+                    list(HISTORY_PRIORITY_TIER_2_COMPETITIONS),
+                    CAMPAIGN_ID,
+                ),
             )
             selected = _fetchall(cursor)
             from psycopg2.extras import Json
@@ -410,6 +466,88 @@ class HistoryCampaign:
                     "No successful measured FBref fetch+parse duration; history stays closed"
                 )
             return max(HISTORY_PAGE_SECONDS_FLOOR, math.ceil(float(row["seconds"])))
+
+    def batch_seconds(self, shard_size=1):
+        """Conservative per-batch duration (seconds) for history slice admission.
+
+        Single-page slices keep the exact per-page max estimator in
+        ``page_seconds()``. Multi-page batches join ``crawl_run.metadata`` to
+        distinguish batched runs from legacy ``shard_size=1`` runs, normalize
+        each run by fractional batch count ``max(1.0, pages / run_shard)``,
+        take the 85th percentile with a ``HISTORY_BATCH_SECONDS_FLOOR`` floor,
+        and cap cold-start samples (``len < 3``) at
+        ``HISTORY_BATCH_COLD_START_CAP_SECONDS`` so one outlier backs off to a
+        single batch instead of deadlocking future slices.
+        """
+        if isinstance(shard_size, bool):
+            raise ValueError("shard_size must be a positive integer")
+        try:
+            shard = int(shard_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("shard_size must be a positive integer") from exc
+        if shard < 1:
+            raise ValueError("shard_size must be a positive integer")
+        if shard == 1:
+            return self.page_seconds()
+        with self.control._transaction() as cursor:
+            cursor.execute(
+                """SELECT ht.pages, ht.fetch_ms, ht.parse_ms, cr.metadata AS run_metadata
+                FROM fbref_control.history_timing ht
+                LEFT JOIN fbref_control.crawl_run cr ON cr.run_id = ht.run_id
+                WHERE ht.pages > 0
+                ORDER BY ht.observed_at DESC
+                LIMIT 12"""
+            )
+            rows = _fetchall(cursor)
+        if not rows:
+            # Fail-closed when no measured timing exists anywhere; otherwise
+            # apply at least the multi-page batch floor.
+            return max(HISTORY_BATCH_SECONDS_FLOOR, self.page_seconds())
+        batched_full = []
+        batched_all = []
+        legacy_all = []
+        min_full_pages = max(2, shard // 2)
+        for row in rows:
+            pages = int(row["pages"] or 0)
+            if pages <= 0:
+                continue
+            total_ms = int(row["fetch_ms"] or 0) + int(row["parse_ms"] or 0)
+            if total_ms <= 0:
+                continue
+            raw_meta = row.get("run_metadata")
+            if isinstance(raw_meta, str):
+                try:
+                    raw_meta = json.loads(raw_meta)
+                except ValueError:
+                    raw_meta = {}
+            run_shard = None
+            if isinstance(raw_meta, dict) and raw_meta.get("shard_size") is not None:
+                try:
+                    parsed_shard = int(raw_meta["shard_size"])
+                    if parsed_shard >= 1:
+                        run_shard = parsed_shard
+                except (TypeError, ValueError):
+                    run_shard = None
+            if run_shard == 1:
+                # Pre-scaleup or canary runs ran 1 page per batch; normalize
+                # per single-page batch so multi-page legacy runs do not look
+                # like one 35-40m batch during rollout.
+                legacy_all.append(math.ceil(total_ms / (1000.0 * max(1, pages))))
+            else:
+                effective_shard = float(run_shard if run_shard is not None else shard)
+                effective_batches = max(1.0, pages / effective_shard)
+                per_batch = math.ceil(total_ms / (1000.0 * effective_batches))
+                batched_all.append(per_batch)
+                if pages >= min_full_pages:
+                    batched_full.append(per_batch)
+        durations = batched_full or batched_all or legacy_all
+        if not durations:
+            return max(HISTORY_BATCH_SECONDS_FLOOR, self.page_seconds())
+        durations.sort()
+        p85 = durations[int(0.85 * (len(durations) - 1))]
+        if len(durations) < 3:
+            p85 = min(p85, HISTORY_BATCH_COLD_START_CAP_SECONDS)
+        return max(HISTORY_BATCH_SECONDS_FLOOR, p85)
 
     def has_timing(self):
         """True once a history run has recorded measured pages."""

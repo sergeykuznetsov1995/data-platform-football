@@ -214,10 +214,28 @@ class FBrefGenericBronzeWriter:
             raise
 
         columns = list(frame.columns)
-        on_clause = " AND ".join(
-            f't."{key}" = s."{key}"' for key in keys
-        )
-        update_columns = [column for column in columns if column not in keys]
+        on_parts = [f't."{key}" = s."{key}"' for key in keys]
+        excluded_from_update = set(keys)
+        if "page_kind" in columns:
+            page_kinds = sorted(
+                {
+                    str(value)
+                    for value in frame["page_kind"].dropna().tolist()
+                    if str(value) != ""
+                }
+            )
+            if page_kinds:
+                if "page_kind" not in excluded_from_update:
+                    on_parts.append('t."page_kind" = s."page_kind"')
+                    excluded_from_update.add("page_kind")
+                quoted_kinds = ", ".join(
+                    "'" + kind.replace("'", "''") + "'" for kind in page_kinds
+                )
+                on_parts.append(f't."page_kind" IN ({quoted_kinds})')
+        on_clause = " AND ".join(on_parts)
+        update_columns = [
+            column for column in columns if column not in excluded_from_update
+        ]
         update_clause = ", ".join(
             f'"{column}" = s."{column}"' for column in update_columns
         )

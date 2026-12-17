@@ -360,6 +360,32 @@ def test_pending_season_overlays_carry_no_team_count_and_fail_closed_on_pages(
 
 
 @pytest.mark.unit
+def test_scope_overlay_leading_zero_season_resolves_team_count(tmp_path, monkeypatch):
+    import yaml
+    from dags.utils import medallion_config
+    from dags.utils.medallion_config import _validate_competitions_schema
+
+    from scrapers.sofascore.all_mens_campaign import _snapshot_digest
+
+    doc = _snapshot()
+    doc["tournaments"][0]["seasons"][0]["canonical_season"] = "0809"
+    doc["tournaments"][0]["seasons"][0]["source_name"] = "08/09"
+    doc["tournaments"][0]["seasons"][0]["start_year"] = 2008
+    doc["tournaments"][0]["seasons"][0]["team_count"] = 36
+    doc["tournaments"][0]["seasons"][0]["team_count_evidence"]["count"] = 36
+    doc["snapshot_id"] = _snapshot_digest(doc)
+    snapshot = tmp_path / "snapshot.json"
+    snapshot.write_text(json.dumps(doc), encoding="utf-8")
+
+    scope = load_exact_scope(snapshot, tournament_id=17, source_season_id=76986)
+    paths = render_scope_overlays(scope, tmp_path / "overlay")
+    competitions = yaml.safe_load(paths.competitions_path.read_text())
+    _validate_competitions_schema(competitions)
+    monkeypatch.setattr(medallion_config, "load_competitions", lambda: competitions)
+    assert medallion_config.get_season_team_count("SS-17", "0809") == 36
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("tournament_class", ["esoccer", "student"])
 def test_scope_outside_the_denominator_queues_is_refused(tmp_path, tournament_class):
     from scrapers.sofascore.denominator import (

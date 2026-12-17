@@ -39,13 +39,20 @@ from scrapers.fbref.settings import (
 )
 
 from utils.fbref_current_windows import (
+    CURRENT_RESERVATION_HEADROOM_SECONDS,
     HISTORY_MAX_BATCHES,
+    HISTORY_MAX_SHARD_SIZE,
+    HISTORY_PARSE_EVERY_N_BATCHES,
+    HISTORY_PARSE_GROUP_PAGES,
+    HISTORY_RECOVERY_DEADLINE_SECONDS,
     HISTORY_SLICE_ADMISSION_MINUTES,
+    HISTORY_SLICE_DURATION_MINUTES,
     HISTORY_SLICE_HOURS_UTC,
     HISTORY_SLICE_START_MINUTE,
     HISTORY_SLICE_WAVE_ADMISSION_MINUTES,
     HISTORY_WAVE_DEADLINE_SECONDS,
     RECOVERY_WAVE_DEADLINE_SECONDS,
+    SMALL_WAVE_DEADLINE_SECONDS,
     current_window_reservations,
     history_slice_window,
 )
@@ -204,23 +211,24 @@ def _history_run_limits(
     """
     from scrapers.fbref.history import HistoryCampaign
 
+    canary_profiles = {
+        (FBREF_CANARY_REQUEST_LIMIT, FBREF_CANARY_BYTE_LIMIT_MB),
+        (
+            FBREF_HISTORY_CANARY_REQUEST_LIMIT,
+            FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
+        ),
+    }
     control = _control_store()
     run = control.get_run(run_id)
     if run is not None:
         limits = (int(run["request_limit"]), int(run["byte_limit"]) // MIB)
-        canary = limits in {
-            (FBREF_CANARY_REQUEST_LIMIT, FBREF_CANARY_BYTE_LIMIT_MB),
-            (
-                FBREF_HISTORY_CANARY_REQUEST_LIMIT,
-                FBREF_HISTORY_CANARY_BYTE_LIMIT_MB,
-            ),
-        }
-        return limits[0], limits[1], canary
+        return limits[0], limits[1], limits in canary_profiles
+    requested = (int(request_limit), int(byte_limit_mb))
     if HistoryCampaign(control).has_timing():
-        return int(request_limit), int(byte_limit_mb), False
+        return requested[0], requested[1], requested in canary_profiles
     return (
-        min(int(request_limit), FBREF_HISTORY_CANARY_REQUEST_LIMIT),
-        min(int(byte_limit_mb), FBREF_HISTORY_CANARY_BYTE_LIMIT_MB),
+        min(requested[0], FBREF_HISTORY_CANARY_REQUEST_LIMIT),
+        min(requested[1], FBREF_HISTORY_CANARY_BYTE_LIMIT_MB),
         True,
     )
 
@@ -1728,8 +1736,11 @@ def initialize_fbref_run(
         if str(dag_id) != "dag_fbref_history_controller":
             raise RuntimeError("Legacy history DAG/driver is retired; use the one authorized controller")
         _require_history_controller_enabled()
-        if int(shard_size) != 1:
-            raise ValueError("History controller shard_size must be exactly one")
+        normalized_shard = _normalize_shard_size(shard_size)
+        if normalized_shard > HISTORY_MAX_SHARD_SIZE:
+            raise ValueError(
+                f"History controller shard_size must be between 1 and {HISTORY_MAX_SHARD_SIZE}"
+            )
         if _boolean_parameter(publishing, name="publishing"):
             raise ValueError("The history controller cannot publish downstream")
         request_limit, byte_limit_mb, canary = _history_run_limits(
@@ -1737,9 +1748,14 @@ def initialize_fbref_run(
             byte_limit_mb,
             run_id=_control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
         )
+        shard_size = 1 if canary else normalized_shard
         logger.info(
             "FBref history run limits: request_limit=%s byte_limit_mb=%s "
-            "canary_first_run=%s", request_limit, byte_limit_mb, canary,
+            "shard_size=%s canary_first_run=%s",
+            request_limit,
+            byte_limit_mb,
+            shard_size,
+            canary,
         )
     publishes = _boolean_parameter(publishing, name="publishing")
     if not publishes and normalized_run_type != "backfill":
@@ -2345,20 +2361,28 @@ def run_fbref_live_waves(
     if run_type == "backfill":
         if dag_id != "dag_fbref_history_controller":
             raise RuntimeError("Legacy history runner is retired")
+        normalized_shard = _normalize_shard_size(shard_size)
         if (
-            int(shard_size) != 1
+            normalized_shard > HISTORY_MAX_SHARD_SIZE
             or normalized_batches > HISTORY_MAX_BATCHES
             or not 0 < float(deadline_seconds) <= HISTORY_WAVE_DEADLINE_SECONDS
         ):
             raise ValueError(
-                "History slice must stay one page per batch, at most "
-                f"{HISTORY_MAX_BATCHES} batches, with a bounded deadline"
+                f"History slice must stay at most {HISTORY_MAX_SHARD_SIZE} pages per batch, "
+                f"at most {HISTORY_MAX_BATCHES} batches, with a bounded deadline"
             )
+        request_limit, byte_limit_mb, canary = _history_run_limits(
+            request_limit,
+            byte_limit_mb,
+            run_id=_control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
+        )
+        shard_size = 1 if canary else normalized_shard
         # Re-admit at wave start: setup and raw recovery have already finished,
         # so reserve only post-wave audit/validation/lock-release overhead and
         # recompute both batch count and wave deadline against the slice cutoff.
         admission = guard_fbref_history_slice(
             max_batches=normalized_batches,
+            shard_size=shard_size,
             include_setup=False,
         )
         normalized_batches = min(normalized_batches, admission["admitted_batches"])
@@ -2367,11 +2391,6 @@ def run_fbref_live_waves(
         )
         remaining = (wave_cutoff - datetime.now(timezone.utc)).total_seconds()
         deadline_seconds = min(float(deadline_seconds), max(remaining, 1.0))
-        request_limit, byte_limit_mb, canary = _history_run_limits(
-            request_limit,
-            byte_limit_mb,
-            run_id=_control_run_id(airflow_run_id=airflow_run_id, dag_id=dag_id),
-        )
     command = [
         _legacy_scraper_python(),
         LIVE_WAVES_RUNNER,
@@ -2400,6 +2419,15 @@ def run_fbref_live_waves(
         "--deadline-seconds",
         str(float(deadline_seconds)),
     ]
+    if run_type == "backfill" and not canary:
+        command.extend(
+            [
+                "--parse-every-n-batches",
+                str(HISTORY_PARSE_EVERY_N_BATCHES),
+                "--parse-group-pages",
+                str(HISTORY_PARSE_GROUP_PAGES),
+            ]
+        )
     lifecycle = _LiveRunnerLifecycle()
     stdout = ""
     stderr = ""
@@ -2554,6 +2582,7 @@ def run_fbref_live_waves(
             canary_first_run=canary,
             request_limit=int(request_limit),
             byte_limit_mb=int(byte_limit_mb),
+            shard_size=int(shard_size),
             admitted_batches=normalized_batches,
         )
     logger.info("FBref live waves: %s", json.dumps(result, sort_keys=True))
@@ -2885,13 +2914,30 @@ def fbref_reparse_stop_at(
     if history_slice_window(at) is not None:
         return at
     max_seconds = FBREF_REPARSE_MAX_SECONDS
-    current_starts = []
-    for start, end in current_window_reservations(at):
-        if night_slot and start.hour == FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC:
-            if night_max_seconds and start - timedelta(
-                seconds=night_max_seconds + FBREF_REPARSE_STOP_MARGIN_SECONDS
-            ) <= at < end:
+    midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    if night_slot and night_max_seconds:
+        for day in (-1, 0, 1):
+            night_start = midnight + timedelta(
+                days=day, hours=FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC
+            )
+            night_end = night_start + timedelta(
+                seconds=SMALL_WAVE_DEADLINE_SECONDS
+                + CURRENT_RESERVATION_HEADROOM_SECONDS
+            )
+            if (
+                night_start
+                - timedelta(
+                    seconds=int(night_max_seconds)
+                    + FBREF_REPARSE_STOP_MARGIN_SECONDS
+                )
+                <= at
+                < night_end
+            ):
                 max_seconds = max(max_seconds, int(night_max_seconds))
+                break
+    current_starts = []
+    for start, _end in current_window_reservations(at):
+        if night_slot and start.hour == FBREF_REPARSE_NIGHT_SLOT_HOUR_UTC:
             continue
         current_starts.append(start)
     for start in current_starts:
@@ -2899,7 +2945,6 @@ def fbref_reparse_stop_at(
             seconds=FBREF_REPARSE_CURRENT_START_GRACE_SECONDS
         ):
             return at
-    midnight = at.replace(hour=0, minute=0, second=0, microsecond=0)
     history_starts = [
         midnight + timedelta(
             days=day, hours=hour, minutes=HISTORY_SLICE_START_MINUTE
@@ -3320,11 +3365,13 @@ __all__ = [
 ]
 
 
-def wait_fbref_publication_lock(*, airflow_run_id, dag_id, ttl_seconds, **context):
+def wait_fbref_publication_lock(
+    *, airflow_run_id, dag_id, ttl_seconds, shard_size=1, **context
+):
     """Sensor poke commits queue position then returns its worker/pool slot."""
     history_admission = None
     if dag_id == "dag_fbref_history_controller":
-        history_admission = guard_fbref_history_slice()
+        history_admission = guard_fbref_history_slice(shard_size=shard_size)
     ttl = int(ttl_seconds)
     now = datetime.now(timezone.utc)
     if isinstance(history_admission, dict) and history_admission.get("deadline"):
@@ -3354,18 +3401,22 @@ def _format_history_slice_windows(admission_minutes: int) -> str:
 
 
 def guard_fbref_history_slice(
-    *, max_batches=HISTORY_MAX_BATCHES, include_setup: bool = True, **_context
+    *,
+    max_batches=HISTORY_MAX_BATCHES,
+    shard_size=1,
+    include_setup: bool = True,
+    **_context,
 ):
     """Admit the largest live batch count whose projection fits the slice.
 
     When ``include_setup`` is True (run entry / lock wait), admission closes at
-    ``HISTORY_SLICE_ADMISSION_MINUTES`` (:30-:45), one extra page is reserved
-    for the recovery batch, and ``HISTORY_SETUP_SECONDS`` is charged.
+    ``HISTORY_SLICE_ADMISSION_MINUTES`` (:30-:45) and reserves setup, recovery
+    and (for multi-page batches) the post-wave tail before the slice deadline.
     When ``include_setup`` is False (re-admission at ``run_live_waves`` after
     setup and raw recovery already finished), admission stays open until
     ``HISTORY_SLICE_WAVE_ADMISSION_MINUTES`` (:30-:15) and only the measured
-    post-wave tail (``HISTORY_POST_WAVE_OVERHEAD_MINUTES``) and live pages are
-    charged. ``admitted_batches`` caps run_live_waves; zero admits nothing.
+    post-wave tail (``HISTORY_POST_WAVE_OVERHEAD_MINUTES``) and live batches
+    are charged. ``admitted_batches`` caps run_live_waves; zero admits nothing.
     """
     _require_history_controller_enabled()
     from airflow.exceptions import AirflowFailException
@@ -3375,18 +3426,41 @@ def guard_fbref_history_slice(
         if include_setup
         else HISTORY_SLICE_WAVE_ADMISSION_MINUTES
     )
-    if history_slice_window(now, admission_minutes=admission_minutes) is None:
+    window = history_slice_window(now, admission_minutes=admission_minutes)
+    if window is None:
         windows = _format_history_slice_windows(admission_minutes)
         raise AirflowFailException(f"FBref history admission is restricted to UTC windows {windows}")
+    slice_start, _ = window
+    slice_deadline = slice_start + timedelta(minutes=HISTORY_SLICE_DURATION_MINUTES)
     ceiling = _normalize_live_batch_count(max_batches)
+    if ceiling > HISTORY_MAX_BATCHES:
+        raise ValueError(
+            f"History controller max_batches must be between 1 and {HISTORY_MAX_BATCHES}"
+        )
+    normalized_shard = _normalize_shard_size(shard_size)
+    if normalized_shard > HISTORY_MAX_SHARD_SIZE:
+        raise ValueError(
+            f"History controller shard_size must be between 1 and {HISTORY_MAX_SHARD_SIZE}"
+        )
     from scrapers.fbref.history import HistoryCampaign, HISTORY_SETUP_SECONDS
-    measured = HistoryCampaign(_control_store()).page_seconds()
-    overhead_minutes = (
-        HISTORY_SETUP_SECONDS // 60
-        if include_setup
-        else HISTORY_POST_WAVE_OVERHEAD_MINUTES
-    )
-    extra_recovery_pages = 1 if include_setup else 0
+    campaign = HistoryCampaign(_control_store())
+    if normalized_shard == 1:
+        measured = campaign.page_seconds()
+        overhead_minutes = (
+            HISTORY_SETUP_SECONDS // 60
+            if include_setup
+            else HISTORY_POST_WAVE_OVERHEAD_MINUTES
+        )
+        extra_recovery_pages = 1 if include_setup else 0
+    else:
+        measured = campaign.batch_seconds(shard_size=normalized_shard)
+        overhead_minutes = (
+            (HISTORY_SETUP_SECONDS + HISTORY_RECOVERY_DEADLINE_SECONDS) // 60
+            + HISTORY_POST_WAVE_OVERHEAD_MINUTES
+            if include_setup
+            else HISTORY_POST_WAVE_OVERHEAD_MINUTES
+        )
+        extra_recovery_pages = 0
     refusal = None
     for admitted in range(ceiling, 0, -1):
         try:
@@ -3400,7 +3474,36 @@ def guard_fbref_history_slice(
         except AirflowFailException as exc:
             refusal = exc
             continue
-        return {**verdict, "admitted_batches": admitted}
+        current_deadline = datetime.fromisoformat(verdict["deadline"])
+        effective_deadline = min(current_deadline, slice_deadline)
+        projected_end = datetime.fromisoformat(verdict["projected_end"])
+        if projected_end > effective_deadline:
+            work_label = (
+                f"{admitted} batch(es) ({admitted * normalized_shard} pages)"
+                if normalized_shard > 1
+                else f"{admitted + extra_recovery_pages} pages"
+            )
+            refusal = AirflowFailException(
+                "FBref historical run would exceed its slice deadline: "
+                f"{work_label} ≈ {verdict['projected_minutes']} min, ends "
+                f"{projected_end.isoformat()} > {effective_deadline.isoformat()}"
+            )
+            continue
+        result = {
+            **verdict,
+            "deadline": effective_deadline.isoformat(),
+            "admitted_batches": admitted,
+            "shard_size": normalized_shard,
+            "admitted_pages": admitted * normalized_shard,
+        }
+        if normalized_shard > 1:
+            result["pages"] = admitted * normalized_shard
+        return result
+    if normalized_shard > 1 and refusal is not None:
+        message = str(refusal).replace(
+            "1 pages ", f"1 batch ({normalized_shard} pages) "
+        )
+        raise AirflowFailException(message) from refusal
     raise refusal
 
 

@@ -54,7 +54,12 @@ class ProxyConnectivityError(RuntimeError):
 _PROXY_CONNECTIVITY_EXCEPTION_NAMES = frozenset({"InvalidProxy", "TimeoutError"})
 _PROXY_CONNECTIVITY_NS_CODES = (
     "NS_ERROR_PROXY_CONNECTION_REFUSED",
+    "NS_ERROR_PROXY_BAD_GATEWAY",
     "NS_ERROR_NET_TIMEOUT",
+    "NS_ERROR_NET_RESET",
+    "NS_ERROR_NET_INTERRUPT",
+    "NS_ERROR_NET_PARTIAL_TRANSFER",
+    "NS_ERROR_CONNECTION_REFUSED",
 )
 
 
@@ -79,9 +84,13 @@ def _as_proxy_connectivity_error(exc: BaseException) -> "ProxyConnectivityError 
             return ProxyConnectivityError(
                 f"residential exit unreachable ({type(link).__name__})"
             )
-        if any(code in str(link) for code in _PROXY_CONNECTIVITY_NS_CODES):
+        matched_code = next(
+            (code for code in _PROXY_CONNECTIVITY_NS_CODES if code in str(link)),
+            None,
+        )
+        if matched_code is not None:
             return ProxyConnectivityError(
-                "residential exit unreachable (NS proxy error)"
+                f"residential exit unreachable ({matched_code})"
             )
         link = link.__cause__ or link.__context__
     return None

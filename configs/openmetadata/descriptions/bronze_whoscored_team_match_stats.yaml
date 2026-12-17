@@ -1,0 +1,47 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_team_match_stats
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_team_match_stats
+  description: |
+    Append-only командные поминутные и сводные показатели за матч WhoScored,
+    разобранные parser v9 из `matchCentreData` (`home.stats` / `away.stats`).
+    Downstream читает `whoscored_team_match_stats_current`.
+    Партиционирование `['league', 'season']`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.None
+columns:
+  - name: league
+    description: Канонический идентификатор турнира WhoScored (partition key).
+  - name: season
+    description: Канонический slug сезона скоупа (partition key).
+  - name: game
+    description: Строковый ключ матча (`YYYY-MM-DD Home-Away`).
+  - name: game_id
+    description: Числовой идентификатор матча WhoScored (bigint).
+  - name: side
+    description: Сторона команды (`home` / `away`).
+  - name: team_id
+    description: Числовой идентификатор команды WhoScored (bigint).
+  - name: team
+    description: Название команды.
+  - name: category
+    description: Верхнеуровневая категория командной статистики в `matchCentreData`.
+  - name: subcategory
+    description: Подкатегория метрики (если присутствует).
+  - name: stat
+    description: Имя статистической метрики источника.
+  - name: filter
+    description: Дополнительный фильтр метрики (если присутствует).
+  - name: minute
+    description: Расширенная минута матча для поминутных рядов (NULL для агрегата за матч).
+  - name: numeric_value
+    description: Числовое значение метрики (`double`).
+  - name: source_path
+    description: Полный JSON-путь листа внутри `matchCentreData`.
+  - name: _game_batch_id
+    description: Идентификатор V2-батча матча (`ws2-*`).
+  - name: _parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).

@@ -1053,3 +1053,221 @@ def test_decode_wire_body_bounds_gzip_and_deflate_bombs_and_pools_thread_session
     assert all_owned_ids.issubset(set(closed_ids))
     assert t._owned_sessions == []
     assert t._idle_sessions == []
+
+
+# -- Turnstile pass (#2689) -------------------------------------------------- #
+
+
+def _refused():
+    """The edge's answer on 2026-12-15: 27 bytes, no Retry-After, no validators."""
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import REJECTION
+
+    return FakeResponse(403, REJECTION, headers={"Content-Type": "application/json"})
+
+
+def _pass_transport(responses, tmp_path, *outcomes, **kwargs):
+    """A transport whose pass provider runs the given solver outcomes."""
+    from scrapers.fotmob.turnstile_pass import TurnstilePassProvider
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import Solver
+
+    solver = Solver(*outcomes)
+    provider = TurnstilePassProvider(tmp_path / "pass.json", solve=solver)
+    transport = FotMobTransport(
+        session=FakeSession(responses),
+        sleep_fn=lambda _delay: None,
+        jitter_fn=lambda _low, _high: 0.0,
+        **kwargs,
+    )
+    transport.enable_turnstile_pass(provider)
+    return transport, solver, provider
+
+
+def _cookies(session):
+    return [kwargs["headers"].get("Cookie") for _url, kwargs in session.calls]
+
+
+def test_valid_pass_rides_every_json_request_and_no_document(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    stored = issued_pass()
+    transport, solver, provider = _pass_transport(
+        [FakeResponse(200, b'{"ok": true}'), FakeResponse(200, b"<html></html>")],
+        tmp_path,
+        stored,
+    )
+    provider.refresh(None)
+
+    assert transport.fetch_json("leagues", {"id": 47}).outcome is FetchOutcome.SUCCESS
+    assert transport.fetch_document("https://www.fotmob.com/").outcome is FetchOutcome.SUCCESS
+
+    assert _cookies(transport.session) == [stored.cookie_header, None]
+    # The stored pass is sent as it is; the browser did not run for these.
+    assert solver.calls == 1
+
+
+def test_pass_and_signature_are_sent_together(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    stored = issued_pass()
+    solver = MasLoader(MAS_PARAMS)
+    transport, _solver, provider = _pass_transport(
+        [FakeResponse(200, b'{"ok": true}')], tmp_path, stored
+    )
+    transport.request_signer = MasRequestSigner(load_params=solver)
+    provider.refresh(None)
+
+    assert transport.fetch_json("allLeagues").outcome is FetchOutcome.SUCCESS
+
+    ((url, kwargs),) = transport.session.calls
+    assert kwargs["headers"]["Cookie"] == stored.cookie_header
+    assert json.loads(base64.b64decode(kwargs["headers"]["x-mas"]))["body"]["url"] == (
+        "/api/data/allLeagues"
+    )
+
+
+def test_refused_pass_is_replaced_once_and_the_request_retried(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    old = issued_pass("a", issued=datetime.now(timezone.utc) - timedelta(hours=2))
+    new = issued_pass("b")
+    transport, solver, provider = _pass_transport(
+        [_refused(), FakeResponse(200, b'{"ok": true}')], tmp_path, old, new
+    )
+    provider.refresh(None)
+
+    result = transport.fetch_json("leagues", {"id": 47})
+
+    assert (result.outcome, result.attempts) == (FetchOutcome.SUCCESS, 2)
+    assert _cookies(transport.session) == [old.cookie_header, new.cookie_header]
+    assert solver.calls == 2
+    stats = transport.snapshot_stats()
+    assert stats.status_counts == {"403": 1, "200": 1}
+    assert (
+        stats.turnstile_rejections,
+        stats.turnstile_refreshes,
+        stats.turnstile_refresh_failures,
+    ) == (1, 1, 0)
+    assert (stats.turnstile_last_error, transport.stop_reason) == (None, None)
+
+
+def test_second_refusal_after_a_replacement_ends_the_request(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    old = issued_pass("a", issued=datetime.now(timezone.utc) - timedelta(hours=2))
+    new = issued_pass("b")
+    transport, solver, provider = _pass_transport(
+        [_refused(), _refused()], tmp_path, old, new
+    )
+    provider.refresh(None)
+
+    result = transport.fetch_json("leagues", {"id": 1})
+
+    assert (result.outcome, result.http_status, result.attempts) == (
+        FetchOutcome.TERMINAL_FAILURE,
+        403,
+        2,
+    )
+    assert result.error == "FotMob returned terminal HTTP 403"
+    # The replaced pass was refused too: no second browser for the same target.
+    assert solver.calls == 2
+    assert transport.stop_reason is None
+    stats = transport.snapshot_stats()
+    assert (
+        stats.turnstile_rejections,
+        stats.turnstile_refreshes,
+        stats.turnstile_refresh_failures,
+    ) == (2, 1, 0)
+
+
+def test_unreplaceable_pass_keeps_the_ban_series(tmp_path):
+    from scrapers.fotmob.turnstile_pass import TurnstileSolveError
+
+    transport, solver, provider = _pass_transport(
+        [_refused() for _ in range(3)], tmp_path, TurnstileSolveError("timeout")
+    )
+
+    for target in range(3):
+        result = transport.fetch_json("leagues", {"id": target})
+
+    assert (result.stop_reason, result.attempts) == ("ban", 1)
+    assert _cookies(transport.session) == [None, None, None]
+    # The browser ran once; its backoff held it back for the next two targets.
+    assert solver.calls == 1
+    stats = transport.snapshot_stats()
+    assert (
+        stats.turnstile_rejections,
+        stats.turnstile_refreshes,
+        stats.turnstile_refresh_failures,
+    ) == (3, 0, 3)
+    assert stats.turnstile_last_error == "timeout"
+
+
+def test_other_403_is_a_ban_signal_even_with_a_pass(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    transport, solver, provider = _pass_transport(
+        [FakeResponse(403) for _ in range(3)], tmp_path, issued_pass()
+    )
+    provider.refresh(None)
+
+    for target in range(3):
+        result = transport.fetch_json("leagues", {"id": target})
+
+    assert result.stop_reason == "ban"
+    assert solver.calls == 1
+    stats = transport.snapshot_stats()
+    assert (
+        stats.turnstile_rejections,
+        stats.turnstile_refreshes,
+        stats.turnstile_refresh_failures,
+    ) == (0, 0, 0)
+
+
+def test_unreadable_403_body_still_counts_towards_the_ban_series(tmp_path):
+    class BrokenBody:
+        def read(self, **kwargs):
+            raise requests.ConnectionError("body interrupted")
+
+    unreadable = FakeResponse(403)
+    unreadable.raw = BrokenBody()
+    transport, _solver, _provider = _pass_transport(
+        [unreadable, _refused(), _refused()], tmp_path, max_attempts=1
+    )
+
+    results = [transport.fetch_json("leagues", {"id": target}) for target in range(3)]
+
+    assert [result.outcome for result in results] == [
+        FetchOutcome.RETRYABLE_FAILURE,
+        FetchOutcome.TERMINAL_FAILURE,
+        FetchOutcome.TERMINAL_FAILURE,
+    ]
+    assert results[-1].stop_reason == "ban"
+
+
+def test_refused_pass_is_not_replaced_without_an_attempt_left(tmp_path):
+    from tests.unit.scrapers.test_fotmob_turnstile_pass import issued_pass
+
+    transport, solver, provider = _pass_transport(
+        [_refused()], tmp_path, issued_pass(), max_attempts=1
+    )
+
+    result = transport.fetch_json("leagues", {"id": 1})
+
+    assert (result.outcome, result.http_status) == (FetchOutcome.TERMINAL_FAILURE, 403)
+    assert solver.calls == 0
+
+
+def test_transport_without_a_pass_provider_reads_the_refusal_as_any_403():
+    transport, session = _transport([_refused() for _ in range(3)])
+
+    for target in range(3):
+        result = transport.fetch_json("leagues", {"id": target})
+
+    assert result.stop_reason == "ban"
+    assert _cookies(session) == [None, None, None]
+    stats = transport.snapshot_stats()
+    assert (
+        stats.turnstile_rejections,
+        stats.turnstile_refreshes,
+        stats.turnstile_refresh_failures,
+    ) == (0, 0, 0)

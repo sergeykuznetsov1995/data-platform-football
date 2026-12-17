@@ -216,3 +216,30 @@ TTL 3600 секунд покрывает таймауты задач (daily 45 �
 `cf-mitigated: challenge` разрешает один bootstrap. Браузер передаёт cookies/UA,
 а raw по-прежнему сохраняется из HTTP-ответа requests. Повторная блокировка,
 невалидный clearance или ошибка lease/solver останавливают сбор.
+
+### Окна бюджета и остаток в ответе lease (#2249)
+
+Шлюз `clubelo-gw` (`scripts/fbref_proxy/filter_proxy.py`) применяет три независимых
+бюджетных окна — межзапускового lifetime-накопления между разными DagRun нет:
+
+- **Суточный лимит (`--daily-budget-mb` / `DAILY_BUDGET_BYTES`):** календарные сутки
+  UTC; сбрасывается автоматически в **`00:00 UTC`** (`_refresh_daily_counter()`). При
+  рестарте контейнера восстанавливается из `paid_requests.jsonl` и `bytes.json` только
+  за текущую дату UTC.
+- **Лимит DagRun (`PROXY_FILTER_CLUBELO_DAGRUN_BUDGET_BYTES` = 32 МиБ для
+  `scrape_daily`/`check_watch`, `PROXY_FILTER_CLUBELO_HISTORY_DAGRUN_BUDGET_BYTES` =
+  128 МиБ для `scrape_history`):** привязан к ключу `dag_id/run_id`. Суммируется только
+  между повторными попытками одного `run_id` и переживает рестарт через
+  `paid_requests.jsonl`; каждый новый `run_id` получает полный лимит.
+- **Лимит URL (`--url-budget-bytes` = 128 МиБ):** привязан к паре
+  `(dag_id/run_id, canonical_url)` — действует внутри одного DagRun и также обновляется
+  с новым `run_id`.
+
+При выдаче lease (`POST /v1/leases`) потолок вычисляется по формуле:
+
+`lease.max_bytes = min(requested_max_bytes, dagrun_remaining_bytes, url_remaining_bytes, daily_remaining_bytes)`.
+
+Ответ `201 Created` от `POST /v1/leases` дополнительно возвращает поля
+`dagrun_remaining_bytes`, `url_remaining_bytes` и `daily_remaining_bytes`
+(только чтение текущего остатка, без изменения алгоритма учёта; для источников без
+общего суточного бюджета `daily_remaining_bytes` равен `null`).

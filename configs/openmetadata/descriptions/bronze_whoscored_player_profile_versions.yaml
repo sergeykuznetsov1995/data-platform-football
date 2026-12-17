@@ -1,0 +1,50 @@
+# =============================================================================
+# OpenMetadata description: iceberg.bronze.whoscored_player_profile_versions
+# =============================================================================
+table:
+  fullyQualifiedName: trino_iceberg.iceberg.bronze.whoscored_player_profile_versions
+  description: |
+    Append-only версионная таблица карточек игроков WhoScored (parser v9),
+    собираемая со страниц `/Players/{id}/Show/...` с периодом освежения 90 суток.
+    Актуальная версия на `player_id` разрешается через `whoscored_profile_ingest_manifest`.
+  tags:
+    - Tier.Bronze
+    - Domain.Football
+    - PII.Low
+columns:
+  - name: player_id
+    description: Числовой идентификатор игрока WhoScored (bigint).
+  - name: name
+    description: Полное имя игрока на карточке профиля.
+    tags:
+      - PII.Low
+  - name: current_team_id
+    description: Числовой идентификатор текущего клуба игрока по данным WhoScored.
+  - name: current_team_name
+    description: Название текущего клуба игрока.
+  - name: shirt_number
+    description: Игровой номер в текущем клубе.
+  - name: age
+    description: Возраст игрока (integer).
+  - name: date_of_birth
+    description: Дата рождения игрока (`date`).
+    tags:
+      - PII.Low
+  - name: height_cm
+    description: Рост игрока в сантиметрах (integer).
+  - name: nationality
+    description: Гражданство / футбольная национальность игрока.
+  - name: country_code
+    description: Код страны игрока в источнике.
+  - name: positions
+    description: Список игровых позиций из карточки профиля.
+  - name: payload_sha256
+    description: SHA-256 сырой HTML-страницы профиля в S3 raw store.
+  - name: raw_uri
+    description: S3 URI сырого блоба профиля игрока.
+  - name: parser_version
+    description: Версия парсера WhoScored (`whoscored-parser-v9`).
+  - name: fetched_at
+    description: UTC-время получения карточки профиля.
+  - name: _profile_batch_id
+    description: Идентификатор батча профиля (`wspr2-*`).

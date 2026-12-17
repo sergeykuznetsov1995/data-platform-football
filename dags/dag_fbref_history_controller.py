@@ -18,10 +18,13 @@ from scrapers.fbref.settings import (
 
 from utils.default_args import DEFAULT_ARGS
 from utils.fbref_current_windows import (
+    HISTORY_DEFAULT_SHARD_SIZE,
     HISTORY_MAX_BATCHES,
+    HISTORY_MAX_SHARD_SIZE,
     HISTORY_RECOVERY_DEADLINE_SECONDS,
     HISTORY_RECOVERY_SHARD_SIZE,
     HISTORY_SCHEDULE,
+    HISTORY_SLICE_DURATION_MINUTES,
     HISTORY_WAVE_DEADLINE_SECONDS,
 )
 from utils.fbref_pipeline_tasks import (
@@ -66,13 +69,14 @@ BACKFILL_PAGE_KINDS = (
 )
 BACKFILL_REQUEST_LIMIT = FBREF_PRODUCTION_REQUEST_LIMIT
 BACKFILL_BYTE_LIMIT_MB = FBREF_PRODUCTION_BYTE_LIMIT_MB
-DEFAULT_SHARD_SIZE = 1
-MAX_SHARD_SIZE = 1
+DEFAULT_SHARD_SIZE = HISTORY_DEFAULT_SHARD_SIZE
+MAX_SHARD_SIZE = HISTORY_MAX_SHARD_SIZE
 BACKFILL_MAX_BATCHES = HISTORY_MAX_BATCHES
-# One limit for the run, its lock TTL and the lock wait: a 04:30/10:30/22:30
-# start ends by the 15-minute margin (05:45/11:45/23:45 UTC) before the next
-# current window (06:00/12:00/00:00 UTC).
-HISTORY_RUN_TIMEOUT = timedelta(minutes=75)
+# One limit for the run, its lock TTL and the lock wait: 10:30/14:30/22:30 UTC
+# slices run up to 195 minutes (ending by 13:45/17:45/01:45 UTC), preserving a
+# 15-minute margin before 18:00 current and a 75-minute margin before 03:00 UTC
+# Iceberg maintenance.
+HISTORY_RUN_TIMEOUT = timedelta(minutes=HISTORY_SLICE_DURATION_MINUTES)
 
 AIRFLOW_RUN_ID = "{{ run_id }}"
 DAG_ID = "{{ dag.dag_id }}"
@@ -163,20 +167,23 @@ with DAG(
 
     One new controller, initially paused and disabled by FBREF_HISTORY_CONTROLLER_ENABLED.
     No launch before accepted current prerequisites and explicit authorization.
-    UTC slices at 04:30, 10:30 and 22:30 (entry admission until :45; post-setup
-    wave re-admission until :15) advance one season with up to twelve live pages
-    plus one bounded recovery batch (up to four pages within 10 min) per slice;
-    growth needs a PR.
-    Start-year order: 2026 through 2017 across the full adult men's registry,
-    then deeper. Missing and current-owned seasons remain
+    UTC slices at 10:30, 14:30 and 22:30 (195 min each, ending by 13:45, 17:45
+    and 01:45 UTC; entry admission until :45; post-setup wave re-admission until
+    :15) advance one season with up to forty-eight live fetch batches of up to
+    twenty-five pages each (decoupled raw bursts flushed to Bronze in large
+    groups; canary runs capped at one page per batch) plus one bounded
+    recovery batch (up to four pages within 10 min) per slice; growth needs a PR.
+    Start-year order: prioritized top leagues (2026 through 2017, then remaining
+    adult men's registry, then deeper). Missing and current-owned seasons remain
     visible; current refresh owns its pages. Never launch the old driver alongside
     this DAG. Retries retain pinned membership and recover committed raw.
     Every writer shares the one-slot FBref pool. Current tasks and lock waiters
     precede history; waiting sensors reschedule. Admission rechecks after waiting,
     refuses unknown timing and includes measured fetch+parse duration plus a
     20-minute post-wave audit/validation tail.
-    Seventy-five-minute run/lock limits (capped by the slice deadline) and a
-    15-minute margin protect four current reservations. History stays nonpublishing.
+    195-minute run/lock limits (capped by the slice deadline) and a 15-minute
+    margin protect the 06:00 and 18:00 current reservations and the 03:00 UTC
+    Iceberg maintenance window. History stays nonpublishing.
     Silver is outside this controller.
     """,
 ) as dag:
@@ -213,7 +220,7 @@ with DAG(
     assert_history_window = PythonOperator(
         task_id="assert_history_window",
         python_callable=guard_fbref_history_slice,
-        op_kwargs={"max_batches": MAX_BATCHES},
+        op_kwargs={"max_batches": MAX_BATCHES, "shard_size": SHARD_SIZE},
         trigger_rule="all_success",
     )
 
@@ -241,6 +248,7 @@ with DAG(
             "airflow_run_id": AIRFLOW_RUN_ID,
             "dag_id": DAG_ID,
             "ttl_seconds": int(HISTORY_RUN_TIMEOUT.total_seconds()),
+            "shard_size": SHARD_SIZE,
         },
         retries=0,
         trigger_rule="all_success",
