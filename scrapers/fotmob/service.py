@@ -1065,6 +1065,17 @@ class FotMobIngestService:
             result.terminal.append(key)
 
     @staticmethod
+    def _record_season_fetch_failure(result: OperationResult, fetch: FetchResult) -> None:
+        # HTTP-статус отказа нужен планировщику скоупов (#2697): стойкая ошибка
+        # источника по одному сезону отличает от остальных повторов.
+        result.metadata["season_fetch"] = {
+            "http_status": fetch.http_status,
+            "outcome": fetch.status,
+            "error": fetch.error,
+        }
+        FotMobIngestService._record_failure(result, fetch.url, fetch)
+
+    @staticmethod
     def _inventory_rows(
         target_type: str,
         paths: Iterable[str],
@@ -2378,7 +2389,7 @@ class FotMobIngestService:
                     competition_id=competition_id,
                     source_season_key=source_season_key,
                 )
-            self._record_failure(result, fetch.url, fetch)
+            self._record_season_fetch_failure(result, fetch)
             return result, None
 
         try:
@@ -2391,7 +2402,7 @@ class FotMobIngestService:
                     replay_existing = False
                     fetch = self._fetch(exact.canonical_url)
                     if not fetch.ok:
-                        self._record_failure(result, fetch.url, fetch)
+                        self._record_season_fetch_failure(result, fetch)
                         return result, None
             try:
                 bundle = parse_season_bundle(fetch.data, scope)

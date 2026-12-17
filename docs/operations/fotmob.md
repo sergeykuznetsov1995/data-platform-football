@@ -55,6 +55,14 @@
   волна без пропуска останавливается как раньше — серия `403` → `ban`. Код —
   [turnstile_pass.py](../../scrapers/fotmob/turnstile_pass.py); в статистике транспорта
   `turnstile_rejections`, `turnstile_refreshes`, `turnstile_refresh_failures`, `turnstile_last_error`.
+- Отложенные источником сезоны ([#2697](https://github.com/sergeykuznetsov1995/data-platform-football/issues/2697)):
+  `HTTP 5xx` на season bundle считается подряд (в журнале попыток причина
+  `source_server_error: <id>=<season>; HTTP <статус>; streak=N`, успех обнуляет счётчик). Первые
+  четыре ошибки идут по общим ступеням повтора; с 5-й сезон отложен: повтор через `3 сут`, с 8-й —
+  `7 сут`, с 12-й — `30 сут`, а его плановая перепроверка, снова получившая отказ, делает волну
+  `partial_success`, а не `incomplete`. Список — `selection.source_parked_scopes` и `source_parked=`
+  в строке метрик. Сезоны без календаря (`source_calendar_unavailable`) это не касается — они красят
+  волну как раньше.
 
 ## Как запустить и остановить
 
@@ -90,6 +98,11 @@ docker exec fotmob-airflow-metadb psql -U airflow -d airflow -At -c "SELECT coun
 docker exec fotmob-airflow-scheduler python -c \
   "import json; s = json.load(open('/tmp/fotmob-turnstile-pass/pass.json')); \
 print({k: s.get(k) for k in ('expires_at', 'last_failure_at', 'last_error')})"  # без значения
+docker exec fotmob-airflow-scheduler python -c "import glob, json, os; \
+[print(os.path.basename(p)[14:29], (r := json.load(open(p)))['mode'], r['status'], \
+'parked=', r.get('selection', {}).get('source_parked_scopes'), \
+'http=', (r.get('transport') or {}).get('status_counts')) \
+for p in sorted(glob.glob('/tmp/fotmob_result_*.json'))[-12:]]"  # последние 12 волн
 ```
 
 - Рост манифеста и долг «матч сыгран, карточки нет» показывают хостовые сигналы:
