@@ -83,6 +83,23 @@ class TestVenueFallbackConfig:
         ]
         assert timeout.total_seconds() == 8 * 60 * 60
 
+    def test_legacy_espn_silver_transforms_removed(self, e3):
+        from airflow.operators.python import PythonOperator
+
+        silver_tables = [t for _tid, _sql, t in e3.SILVER_E3_TRANSFORMS]
+        assert "espn_lineup" not in silver_tables
+        assert "espn_matchsheet" not in silver_tables
+
+        task_ids = {op.task_id for op in PythonOperator._instances}
+        assert "silver_e3.espn_lineup" not in task_ids
+        assert "silver_e3.espn_matchsheet" not in task_ids
+
+        next_after_ws_lineup = next(
+            op for op in PythonOperator._instances
+            if op.task_id == "silver_e3.whoscored_player_season_aggregate"
+        )
+        assert "silver_e3.whoscored_lineup" in next_after_ws_lineup.upstream_task_ids
+
 
 class TestRunSilverE3GracefulDegrade:
     def test_missing_bronze_uses_fallback_sql(self, e3, monkeypatch):

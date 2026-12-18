@@ -5,7 +5,8 @@ table:
   fullyQualifiedName: trino_iceberg.iceberg.gold.dim_venue
   description: |
     Канонический справочник стадионов (звёздный дизайн, #425). Базовый список
-    venue объединён из FBref и ESPN; атрибуты — из curated venue_aliases.yaml
+    venue формируется из FBref (silver.fbref_match_enriched; легаси soccerdata
+    ESPN-ветка отключена в #2708); атрибуты — из curated venue_aliases.yaml
     и SofaScore. FotMob-обогащение (city/capacity/surface/opened #750,
     latitude/longitude #719) удалено в #1590 вместе со старым FotMob Silver:
     surface/opened сейчас NULL, capacity — только curated, координаты — из
@@ -24,7 +25,7 @@ columns:
   - name: venue_id
     description: PK — explicit-слаг `venue_<...>` из venue_aliases.yaml (curated), для orphan — `venue_<xxhash64>` от нормализованного имени.
   - name: venue_name
-    description: Каноническое имя стадиона из venue_aliases.yaml (для orphan — наблюдаемое имя FBref>ESPN).
+    description: Каноническое имя стадиона из venue_aliases.yaml (для orphan — наблюдаемое имя из FBref).
   - name: city
     description: Город стадиона. COALESCE(curated, SofaScore) — curated venue_aliases.yaml приоритетнее, SofaScore заполняет NULL у non-curated/orphan venue (FotMob-фолбэк #750 удалён в #1590).
   - name: country

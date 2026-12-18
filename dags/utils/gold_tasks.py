@@ -629,8 +629,8 @@ def _star_gate_dim_fk_checks() -> List:
         # denominator moved with the archive depth of the non-FBref sources. A
         # pseudo match-id ('espn_/es_/fm_/ss_/ws_') means "no FBref match exists"
         # — dim_match is FBref-spined, so those rows are orphans BY CONSTRUCTION,
-        # not a bridge failure. After the ESPN full-history backfill they are
-        # 206k of the ~350k silver.espn_lineup rows (APL 2000/01-2015/16) and
+        # not a bridge failure. In historical archival feeds (e.g. legacy ESPN
+        # APL 2000/01-2015/16, detached in #2708) non-spine rows
         # would have dragged the rate to ~20-50%, way past error_rate=0.06.
         # Scope the FK to spine rows — those genuinely MUST land on dim_match —
         # and keep it tight; track the non-spine share separately below.

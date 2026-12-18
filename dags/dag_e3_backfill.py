@@ -3,8 +3,8 @@ E3.5 — Historical Backfill DAG (Medallion E3.5 / parametrised per-(season, lea
 ====================================================================================
 
 Backfills the three Gold E3 core fact tables (`gold.fct_event` /
-`gold.fct_shot` / `gold.fct_lineup`) plus their two Silver
-prerequisites (`silver.whoscored_events_spadl` / `silver.espn_lineup`)
+`gold.fct_shot` / `gold.fct_lineup`) plus their Silver
+prerequisite (`silver.whoscored_events_spadl`)
 for ONE historical (season, league) tuple at a time, leaving every
 other partition untouched.
 
@@ -35,8 +35,8 @@ Tasks
     start_marker
         |
         v
-    pre_check_bronze         (verify bronze.{whoscored_events_current, understat_shots,
-                              espn_lineup} non-empty for the partition)
+    pre_check_bronze         (verify bronze.{whoscored_events_current,
+                              understat_shots} non-empty for the partition)
         |
         v
     taxonomy_diff_check      (assert WhoScored types ⊆ 39-mapping)
@@ -44,7 +44,6 @@ Tasks
         v
     TaskGroup: silver_backfill
         |-- silver_whoscored_events_spadl_partition
-        |-- silver_espn_lineup_partition
         |
         v
     TaskGroup: gold_backfill
@@ -58,7 +57,7 @@ Tasks
         v
     end_marker
 
-Total: 9 tasks (markers + 2 pre-checks + 2 silver + 3 gold + 1 validate).
+Total: 10 tasks (markers + 2 pre-checks + 1 gate + 1 silver + 3 gold + 1 validate).
 
 ``max_active_tasks=1`` enforces strict sequential execution — each transform
 processes a single partition, but the Silver/Trino memory budget is shared
@@ -86,11 +85,6 @@ Known blockers (to clear before unpause)
 ----------------------------------------
 * **Bronze must be scraped first** for 2122/2223/2324 — Wave 3 is a
   separate session (see ``docs/research/E3.5_inventory.md`` §4 Gap analysis).
-* **R4 — fct_lineup season type**: ``gold.fct_lineup.season`` is BIGINT
-  (FBref-derived) while ESPN/WhoScored Silver is VARCHAR. Backfill of ESPN-
-  lineup historical seasons (2122/2223/2324) requires the type unification
-  refactor (separate ticket E3.5b / R4) before the DAG can run on those
-  seasons. As of 2026-05-08 this is tracked as task #11.
 
 References
 ----------
@@ -129,11 +123,6 @@ SILVER_E35_TRANSFORMS = [
         'silver_whoscored_events_spadl_partition',
         'dags/sql/silver/whoscored_events_spadl.sql',
         'whoscored_events_spadl',
-    ),
-    (
-        'silver_espn_lineup_partition',
-        'dags/sql/silver/espn_lineup.sql',
-        'espn_lineup',
     ),
 ]
 
@@ -198,14 +187,13 @@ def _read_params(context: Dict[str, Any]) -> Dict[str, Any]:
 # scrapers/__init__ pull, no Trino client at parse time).
 # ---------------------------------------------------------------------------
 
-# The three Bronze tables we MUST verify before kicking off Silver/Gold.
+# The two Bronze tables we MUST verify before kicking off Silver/Gold.
 # whoscored_events_current is the load-bearing one (drives ~90% of fct_event volume);
-# the other two are checked but only WARNING — silver.espn_lineup / fct_shot
-# tolerate empty Bronze (rows simply absent, downstream not poisoned).
+# understat_shots is checked as WARNING — fct_shot tolerates empty Bronze
+# (rows simply absent, downstream not poisoned).
 _BRONZE_TABLES = [
     ('iceberg.bronze.whoscored_events_current', 'ERROR'),
     ('iceberg.bronze.understat_shots',  'WARNING'),
-    ('iceberg.bronze.espn_lineup',      'WARNING'),
 ]
 _UNDERSTAT_SHOTS_TABLE = 'iceberg.bronze.understat_shots'
 _UNDERSTAT_CONTRACT_VERSION = 'understat-bronze-v2'
@@ -266,11 +254,11 @@ def _bronze_scope_count_sql(
 
 
 def _pre_check_bronze(**context) -> Dict[str, Any]:
-    """Verify the three Bronze tables have rows for the (season, league) tuple.
+    """Verify the two Bronze tables have rows for the (season, league) tuple.
 
-    whoscored_events_current is required (ERROR if empty); the other two are
-    checked but treated as WARNING — backfill can proceed with degraded
-    coverage on understat / espn (matches production tolerance). Understat is
+    whoscored_events_current is required (ERROR if empty); understat_shots is
+    checked as WARNING — backfill can proceed with degraded coverage on
+    understat (matches production tolerance). Understat is
     counted through the same latest-attempt/exact-batch publication fence as
     production consumers; only scopes with no manifest attempt use legacy rows.
 
@@ -559,7 +547,7 @@ with DAG(
             type=['null', 'string'],
             title='Season (varchar)',
             description=(
-                "Season to backfill in WhoScored/Understat/ESPN format "
+                "Season to backfill in WhoScored/Understat format "
                 "(e.g. '2122' = 2021-22). Required."
             ),
         ),

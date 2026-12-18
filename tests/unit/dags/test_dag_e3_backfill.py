@@ -60,13 +60,26 @@ def test_non_understat_precheck_keeps_plain_physical_scope_count():
     module = _load_module()
 
     sql = module._bronze_scope_count_sql(
-        "iceberg.bronze.espn_lineup",
+        "iceberg.bronze.whoscored_events_current",
         season_sql="2526",
         league_sql="ENG-Premier League",
     )
 
     assert sql == (
-        "SELECT COUNT(*) FROM iceberg.bronze.espn_lineup "
+        "SELECT COUNT(*) FROM iceberg.bronze.whoscored_events_current "
         "WHERE season = '2526' AND league = 'ENG-Premier League'"
     )
     assert "understat_ingest_manifest" not in sql
+
+
+def test_e3_backfill_excludes_legacy_espn_lineup():
+    module = _load_module()
+
+    bronze_tables = [table for table, _severity in module._BRONZE_TABLES]
+    assert bronze_tables == [
+        "iceberg.bronze.whoscored_events_current",
+        "iceberg.bronze.understat_shots",
+    ]
+    assert [table for _tid, _sql, table in module.SILVER_E35_TRANSFORMS] == [
+        "whoscored_events_spadl",
+    ]

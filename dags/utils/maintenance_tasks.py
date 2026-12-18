@@ -210,8 +210,6 @@ HIGH_CHURN_BRONZE: Tuple[str, ...] = (
     "espn_match_events",
     "espn_match_lineup",
     "espn_team_stats",
-    "espn_lineup",
-    "espn_matchsheet",
     "transfermarkt_market_value_points",
     "transfermarkt_transfer_events",
     "transfermarkt_player_injury_history_observations",

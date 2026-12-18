@@ -740,7 +740,7 @@ def run_silver_transform_partition_staged(
 # ------
 # Mirrors ``gold_tasks.run_gold_partition_insert_wrapped`` but for Silver tables.
 # Used by ``dag_e3_backfill`` to materialise a single (season, league) slice
-# of ``silver.whoscored_events_spadl`` and ``silver.espn_lineup`` without
+# of ``silver.whoscored_events_spadl`` without
 # touching other partitions. Full rebuild strategy is configured separately
 # by the production E3 DAG; SPADL uses the bounded staged runner above.
 #

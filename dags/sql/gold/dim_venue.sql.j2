@@ -1,12 +1,13 @@
 -- =============================================================================
 -- Gold: dim_venue   (Jinja-template — `.sql.j2`)
 -- =============================================================================
--- Global dimension of football venues (stadiums) consolidated from FBref and
--- ESPN match feeds. One row per canonical venue.
+-- Global dimension of football venues (stadiums) built from the FBref match
+-- feed and enriched via curated venue_aliases.yaml and SofaScore (#2708
+-- removed the legacy soccerdata ESPN venue feed; #1590 removed the legacy
+-- FotMob team-profile enrichment). One row per canonical venue.
 --
 -- Sources:
 --   iceberg.silver.fbref_match_enriched   (sch.venue per match)
---   iceberg.silver.espn_matchsheet        (conform: venue per match, dedup'd #735)
 --   iceberg.silver.sofascore_venue        (venue-attribute lookup only, #753:
 --                                          city/country/coords per match — does NOT
 --                                          contribute venue rows; grain unchanged)
@@ -31,7 +32,7 @@
 -- Partitioning: NONE  (small global dim, queried by venue_id)
 --
 -- Output columns (star-schema design, issue #425):
---   venue_name   = canonical_name from YAML, else MAX(name) fbref > espn
+--   venue_name   = canonical_name from YAML, else MAX(name) from FBref
 --   city         = curated venue_aliases.yaml, else SofaScore (#753)
 --   country      = curated venue_aliases.yaml, else SofaScore event.venue (#753)
 --   capacity     = curated venue_aliases.yaml (NULL when not curated)
@@ -51,8 +52,6 @@
 --   * Normalisation key (NFD + strip diacritics + remove non-alphanumerics)
 --     folds apostrophe/period variants ("St James' Park" / "St. James' Park")
 --     automatically, so the curator only lists genuinely distinct spellings.
---   * ESPN season is a 4-char slug label ('2526'); kept as-is to align with
---     silver/FBref season, now also slug varchar after #404.
 -- =============================================================================
 
 with aliases as (
@@ -91,21 +90,6 @@ fbref_venues as (
       and trim(venue) <> ''
 ),
 
--- ESPN venue feed now one-hop from Silver (issue #735): silver.espn_matchsheet
--- already trims venue, dedups per match (latest snapshot) and derives match_date,
--- so this CTE mirrors fbref_venues — no bronze read, no ROW_NUMBER here.
-espn_venues as (
-    select
-        trim(venue)                                  as venue_raw,
-        league,
-        season,  -- silver.espn_matchsheet keeps bronze slug '2526' (#404)
-        match_date,
-        'espn'                                       as src
-    from iceberg.silver.espn_matchsheet
-    where venue is not null
-      and trim(venue) <> ''
-),
-
 -- SofaScore venue enrichment (#753): per-match `event.venue` → historically
 -- accurate stadium (NO current-ground bias — fills moved grounds FotMob's
 -- team-profile mislabels: Goodison Park / White Hart Lane). Keyed by (league,
@@ -131,8 +115,6 @@ sofascore_venue as (
 
 unioned as (
     select * from fbref_venues
-    union all
-    select * from espn_venues
 ),
 
 resolved as (
@@ -189,7 +171,6 @@ aggregated as (
         max(latitude_sofascore)                      as latitude_sofascore,
         max(longitude_sofascore)                     as longitude_sofascore,
         max(venue_raw) filter (where src = 'fbref')  as venue_fbref,
-        max(venue_raw) filter (where src = 'espn')   as venue_espn,
         count(distinct match_date)                   as n_matches,
         min(match_date)                              as first_seen_date,
         max(match_date)                              as last_seen_date,
@@ -201,7 +182,7 @@ aggregated as (
 
 select
     venue_id,
-    coalesce(canonical_name, venue_fbref, venue_espn)                          as venue_name,
+    coalesce(canonical_name, venue_fbref)                                      as venue_name,
     -- city (issue #753): curated venue_aliases.yaml wins; SofaScore
     -- `event.venue.city` fills any still-NULL (moved / orphan grounds).
     coalesce(city_curated, city_sofascore)                                     as city,

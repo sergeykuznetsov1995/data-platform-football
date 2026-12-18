@@ -1449,8 +1449,8 @@ def _fetch_espn_players(
     player_id — the only identity columns are the player display ``name`` and
     the ``team``. We therefore synthesise ``source_id = '<player>|<team>'`` so
     the ``xref_player`` PK ``(source, source_id, league, season)`` stays unique
-    even for namesakes on different clubs (mirrors the silver.espn_lineup dedup
-    grain of (match_id, team, player)). The downstream gold/fct_lineup JOIN
+    even for namesakes on different clubs (mirrors the (game, team, player)
+    grain of the matchsheet lineup). The downstream gold/fct_lineup JOIN
     keys on (display_name, raw_team_name, league, season), NOT on this
     composite, so the delimiter choice is internal to the resolver.
 
