@@ -1328,3 +1328,144 @@ def test_proxied_camoufox_applies_metered_firefox_prefs():
     assert kwargs["firefox_user_prefs"] == SOFASCORE_METERED_FIREFOX_PREFS
     assert kwargs["firefox_user_prefs"]["media.peerconnection.enabled"] is False
     assert kwargs["firefox_user_prefs"]["network.proxy.failover_direct"] is False
+
+
+class TestManagedVirtualDisplay:
+    """SofaScore must not pass ``-shmem`` to Xvfb (which leaks 3,236-byte SysV
+    SHM segments until kernel.shmmni=4096 breaks all browser launches)."""
+
+    def test_xvfb_args_do_not_include_shmem(self):
+        from scrapers.sofascore.camoufox_capture import _XVFB_NO_SHMEM_ARGS
+
+        assert "-shmem" not in _XVFB_NO_SHMEM_ARGS
+
+    def test_managed_display_reads_displayfd_and_closes_cleanly(self, monkeypatch):
+        import os
+        from unittest.mock import MagicMock
+
+        from scrapers.sofascore import camoufox_capture as mod
+
+        launched = {}
+
+        def fake_popen(cmd, *, pass_fds, stdout, stderr):
+            launched["cmd"] = cmd
+            (w_fd,) = pass_fds
+            os.write(w_fd, b"42\n")
+            proc = MagicMock()
+            proc.poll.return_value = None
+            return proc
+
+        monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+        vd = mod._ManagedVirtualDisplay(xvfb_path="/usr/bin/Xvfb", start_timeout_s=2.0)
+        display = vd.start()
+        assert display == ":42"
+        assert launched["cmd"][0] == "/usr/bin/Xvfb"
+        assert "-displayfd" in launched["cmd"]
+        assert "-shmem" not in launched["cmd"]
+
+        proc = vd._proc
+        vd.close()
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5.0)
+        assert vd._proc is None
+
+    def test_managed_display_surfaces_stderr_and_cleans_up_on_crash(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        from scrapers.sofascore import camoufox_capture as mod
+
+        def fake_popen(cmd, *, pass_fds, stdout, stderr):
+            stderr.write(b"Fatal server error: test boom\n")
+            stderr.flush()
+            proc = MagicMock()
+            proc.poll.return_value = 1
+            return proc
+
+        monkeypatch.setattr(mod.subprocess, "Popen", fake_popen)
+
+        vd = mod._ManagedVirtualDisplay(xvfb_path="/usr/bin/Xvfb", start_timeout_s=1.0)
+        with pytest.raises(RuntimeError, match="test boom"):
+            vd.start()
+        assert vd._proc is None
+
+    def test_capture_uses_managed_display_and_closes_on_exit_and_error(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from scrapers.sofascore import camoufox_capture as mod
+
+        created = []
+
+        class FakeVD:
+            def __init__(self, *, xvfb_path, start_timeout_s=10.0):
+                self.xvfb_path = xvfb_path
+                self.closed = 0
+                created.append(self)
+
+            def start(self):
+                return ":17"
+
+            def close(self):
+                self.closed += 1
+
+        monkeypatch.setattr(mod.sys, "platform", "linux")
+        monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/Xvfb")
+        monkeypatch.setattr(mod, "_ManagedVirtualDisplay", FakeVD)
+
+        fake_sync_api = MagicMock()
+        with patch.dict(
+            sys.modules,
+            {
+                "camoufox": MagicMock(sync_api=fake_sync_api),
+                "camoufox.sync_api": fake_sync_api,
+            },
+        ):
+            with mod.SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}):
+                pass
+
+        kwargs = fake_sync_api.Camoufox.call_args.kwargs
+        assert kwargs["headless"] is False
+        assert kwargs["virtual_display"] == ":17"
+        assert created[0].closed == 1
+
+        # Also verify virtual display teardown when Camoufox.__enter__ fails
+        failing_cm = MagicMock()
+        failing_cm.__enter__.side_effect = RuntimeError("launch boom")
+        fake_sync_api.Camoufox.return_value = failing_cm
+        with patch.dict(
+            sys.modules,
+            {
+                "camoufox": MagicMock(sync_api=fake_sync_api),
+                "camoufox.sync_api": fake_sync_api,
+            },
+        ):
+            with pytest.raises(RuntimeError, match="launch boom"):
+                mod.SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}).__enter__()
+
+        assert created[1].closed == 1
+
+    def test_capture_skips_managed_display_when_xvfb_missing_or_headless_bool(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from scrapers.sofascore import camoufox_capture as mod
+
+        monkeypatch.setattr(mod.sys, "platform", "linux")
+        monkeypatch.setattr(mod.shutil, "which", lambda name: None)
+
+        fake_sync_api = MagicMock()
+        with patch.dict(
+            sys.modules,
+            {
+                "camoufox": MagicMock(sync_api=fake_sync_api),
+                "camoufox.sync_api": fake_sync_api,
+            },
+        ):
+            mod.SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}).__enter__()
+            assert fake_sync_api.Camoufox.call_args.kwargs["headless"] == "virtual"
+            assert "virtual_display" not in fake_sync_api.Camoufox.call_args.kwargs
+
+            mod.SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}, headless=True).__enter__()
+            assert fake_sync_api.Camoufox.call_args.kwargs["headless"] is True
+            assert "virtual_display" not in fake_sync_api.Camoufox.call_args.kwargs

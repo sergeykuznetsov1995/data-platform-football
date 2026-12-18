@@ -13,6 +13,12 @@ import json
 import logging
 import os
 import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
 from collections import Counter
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
@@ -458,6 +464,123 @@ SOFASCORE_METERED_FIREFOX_PREFS: Dict[str, Any] = {
 }
 
 
+# Same Xvfb arguments as camoufox.virtdisplay.VirtualDisplay, minus ``-shmem``.
+# ``Xvfb -shmem`` allocates a 3,236-byte System V shared memory segment per
+# launch and leaves it orphaned (nattch=0) on SIGTERM; after 4,096 launches the
+# container hits kernel.shmmni=4096 and every future Xvfb dies with
+# ``shmget: No space left on device`` -> ``cannot open display``.
+_XVFB_NO_SHMEM_ARGS = (
+    "-screen", "0", "1x1x24",
+    "-ac",
+    "-nolisten", "tcp",
+    "-extension", "RENDER",
+    "+extension", "GLX",
+    "-extension", "COMPOSITE",
+    "-extension", "XVideo",
+    "-extension", "XVideo-MotionCompensation",
+    "-extension", "XINERAMA",
+    "-fp", "built-ins",
+    "-nocursor",
+    "-br",
+)
+
+
+class _ManagedVirtualDisplay:
+    """Leak-free Linux Xvfb display manager using ``-displayfd`` without ``-shmem``."""
+
+    def __init__(self, *, xvfb_path: str, start_timeout_s: float = 10.0) -> None:
+        self._xvfb_path = xvfb_path
+        self._start_timeout_s = start_timeout_s
+        self._proc: Optional[subprocess.Popen] = None
+        self.display: Optional[str] = None
+
+    def start(self) -> str:
+        r_fd, w_fd = os.pipe()
+        w_closed = False
+        err_file = tempfile.TemporaryFile()
+        try:
+            cmd = [self._xvfb_path, "-displayfd", str(w_fd), *_XVFB_NO_SHMEM_ARGS]
+            self._proc = subprocess.Popen(
+                cmd,
+                pass_fds=(w_fd,),
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+            )
+            os.close(w_fd)
+            w_closed = True
+
+            chunks: list[bytes] = []
+            deadline = time.monotonic() + self._start_timeout_s
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([r_fd], [], [], remaining)
+                if not ready:
+                    break
+                chunk = os.read(r_fd, 64)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+
+            raw = b"".join(chunks).decode("ascii", errors="replace").strip()
+            display_num = raw.splitlines()[0].strip() if raw else ""
+            if not display_num.isdigit() or self._proc.poll() is not None:
+                err_file.seek(0)
+                stderr_tail = err_file.read().decode("utf-8", errors="replace").strip()[-500:]
+                rc = self._proc.poll()
+                self.close()
+                raise RuntimeError(
+                    f"Xvfb virtual display failed to start (rc={rc}, display={display_num!r}): "
+                    f"{stderr_tail or 'no stderr'}"
+                )
+            self.display = f":{display_num}"
+            return self.display
+        except BaseException:
+            if not w_closed:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            self.close()
+            raise
+        finally:
+            try:
+                os.close(r_fd)
+            except OSError:
+                pass
+            try:
+                err_file.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:  # noqa: BLE001 — best-effort cleanup
+                    pass
+            except Exception:  # noqa: BLE001 — best-effort cleanup
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001 — interpreter shutdown guard
+            pass
+
+
 # --------------------------------------------------------------------------- #
 #  Camoufox capture session                                                   #
 # --------------------------------------------------------------------------- #
@@ -481,6 +604,7 @@ class SofascoreCamoufoxCapture:
         self._block_resources = block_resources
         self._effective_block_resources = block_resources
         self._request_limiter = request_limiter
+        self._virtual_display: Optional[_ManagedVirtualDisplay] = None
         self._cm = None
         self._browser = None
         self._page = None
@@ -501,6 +625,14 @@ class SofascoreCamoufoxCapture:
         self._block_api_during_warm = False
         self._allowed_api_path: Optional[str] = None
         self._allowed_external_url: Optional[str] = None
+
+    def _close_virtual_display(self) -> None:
+        if self._virtual_display is not None:
+            try:
+                self._virtual_display.close()
+            except Exception:  # noqa: BLE001 — teardown is best-effort
+                logger.warning("Xvfb virtual display teardown failed", exc_info=True)
+            self._virtual_display = None
 
     # -- lifecycle -------------------------------------------------------- #
     def __enter__(self) -> "SofascoreCamoufoxCapture":
@@ -531,8 +663,16 @@ class SofascoreCamoufoxCapture:
                 "SofascoreCamoufoxCapture started WITHOUT a proxy — Turnstile 403s "
                 "on a datacenter IP; data endpoints will be empty."
             )
-        self._cm = Camoufox(**kwargs)
+        if self._headless == "virtual" and sys.platform.startswith("linux"):
+            xvfb_path = shutil.which("Xvfb")
+            if xvfb_path:
+                vd = _ManagedVirtualDisplay(xvfb_path=xvfb_path)
+                display = vd.start()
+                self._virtual_display = vd
+                kwargs["headless"] = False
+                kwargs["virtual_display"] = display
         try:
+            self._cm = Camoufox(**kwargs)
             self._browser = self._cm.__enter__()
             self._page = self._browser.new_page()
             # Cut proxy bytes by aborting images/fonts/media/CSS/analytics (#842).
@@ -553,12 +693,14 @@ class SofascoreCamoufoxCapture:
             # teardown the NEXT session in the same process dies with "Sync API
             # inside the asyncio loop" (#879, live-hit on ESP-2016/GER-2022).
             # Camoufox.__exit__ tolerates a browser that never opened.
-            try:
-                self._cm.__exit__(type(e), e, e.__traceback__)
-            except Exception:  # noqa: BLE001 — teardown is best-effort
-                logger.warning("Camoufox teardown after failed start also failed",
-                               exc_info=True)
-            self._cm = None
+            if self._cm is not None:
+                try:
+                    self._cm.__exit__(type(e), e, e.__traceback__)
+                except Exception:  # noqa: BLE001 — teardown is best-effort
+                    logger.warning("Camoufox teardown after failed start also failed",
+                                   exc_info=True)
+                self._cm = None
+            self._close_virtual_display()
             # A dead residential exit (InvalidProxy / timeout) is retryable; the
             # browser runtime itself is fine.  Surface it as such so the live
             # transport relaunches instead of latching the session broken (#946).
@@ -581,6 +723,7 @@ class SofascoreCamoufoxCapture:
                 self._cm.__exit__(exc_type, exc_val, exc_tb)
             except Exception:  # noqa: BLE001 — browser teardown is best-effort
                 logger.warning("Camoufox teardown failed", exc_info=True)
+        self._close_virtual_display()
         return False
 
     # -- byte accounting / resource blocking (#842) ----------------------- #
