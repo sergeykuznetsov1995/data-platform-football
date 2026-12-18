@@ -1444,3 +1444,59 @@ def test_trigger_skips_and_releases_publication_when_delivery_barrier_activates(
         "state_advanced": False,
         "verdict": "skipped",
     }
+
+
+def test_ingest_dag_sets_bounded_dagrun_timeout_and_alerts_stale_queued(
+    monkeypatch, caplog
+):
+    import airflow.models
+    import utils.alerts as alerts_mod
+
+    sys.modules.pop("dag_ingest_fotmob", None)
+    sys.modules.pop("dags.dag_ingest_fotmob", None)
+    ingest = importlib.import_module("dag_ingest_fotmob")
+    assert ingest.dag._dag_kwargs["dagrun_timeout"] == timedelta(hours=33)
+
+    module = _reload_owner(monkeypatch, isolated=False)
+    now = datetime(2026, 12, 11, 14, 0, tzinfo=timezone.utc)
+    alerts: list[str] = []
+    monkeypatch.setattr(alerts_mod, "send_telegram_message", alerts.append)
+
+    fresh_run = SimpleNamespace(
+        run_id="fotmob_orchestrated__fresh",
+        state="queued",
+        queued_at=now - timedelta(minutes=10),
+    )
+    stale_run = SimpleNamespace(
+        run_id="fotmob_orchestrated__stale",
+        state="queued",
+        queued_at=now - timedelta(minutes=46),
+    )
+
+    class _FreshDagRun:
+        @classmethod
+        def find(cls, **kwargs):
+            return [fresh_run] if kwargs["state"] == "queued" else []
+
+    monkeypatch.setattr(airflow.models, "DagRun", _FreshDagRun, raising=False)
+    assert module._ingest_child_active(now=now) is True
+    assert alerts == []
+
+    class _StaleDagRun:
+        @classmethod
+        def find(cls, **kwargs):
+            return [stale_run] if kwargs["state"] == "queued" else []
+
+    caplog.set_level("ERROR")
+    monkeypatch.setattr(airflow.models, "DagRun", _StaleDagRun, raising=False)
+    assert module._ingest_child_active(now=now) is True
+    assert len(alerts) == 1
+    assert "fotmob_orchestrated__stale" in alerts[0]
+    assert "stuck in queued state" in caplog.text
+
+    # Next 5-minute tick logs error but throttles duplicate Telegram spam;
+    # hourly cadence sends a reminder 60 minutes later.
+    assert module._ingest_child_active(now=now + timedelta(minutes=5)) is True
+    assert len(alerts) == 1
+    assert module._ingest_child_active(now=now + timedelta(hours=1)) is True
+    assert len(alerts) == 2

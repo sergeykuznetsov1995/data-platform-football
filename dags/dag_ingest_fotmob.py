@@ -1058,6 +1058,7 @@ with DAG(
     schedule=SCHEDULES.get("dag_ingest_fotmob"),
     start_date=datetime(2024, 1, 1),
     catchup=False,
+    dagrun_timeout=timedelta(hours=33),
     tags=DAG_TAGS.get("fotmob", ["scraping", "fotmob", "bronze", "http"]),
     max_active_runs=1,
     params={

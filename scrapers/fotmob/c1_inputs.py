@@ -1135,25 +1135,41 @@ def run_refresh(**context):
             },
         )
 
-    manager = build_manager()
-    # Candidate staging is private to the run and never leases. A refresh
-    # manager refuses lease-free mutations after its first publication.
-    staging = build_manager()
-    # A saturated wave lane can keep moving MATCHES/PAYLOADS metadata through
-    # every pin bracket, and a concurrent C1 run can publish under a lost
-    # lease; the failed attempt publishes nothing, so retry from freshly pinned
-    # snapshots instead of burning the whole slot. The task deadline still
-    # bounds the loop.
-    attempts = C1_REFRESH_ATTEMPTS
-    while True:
-        attempts -= 1
-        try:
-            return refresh(
-                manager, writer_lock=build_writer_lock(), stage_manager=staging,
-            )
-        except RuntimeError as error:
-            message = str(error)
-            if attempts <= 0 or not (
-                "snapshots changed" in message or "checkpoint changed" in message
-            ):
-                raise
+    def _close_manager_quietly(mgr) -> None:
+        if mgr is None:
+            return
+        closer = getattr(mgr, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+
+    manager = None
+    staging = None
+    try:
+        manager = build_manager()
+        # Candidate staging is private to the run and never leases. A refresh
+        # manager refuses lease-free mutations after its first publication.
+        staging = build_manager()
+        # A saturated wave lane can keep moving MATCHES/PAYLOADS metadata through
+        # every pin bracket, and a concurrent C1 run can publish under a lost
+        # lease; the failed attempt publishes nothing, so retry from freshly pinned
+        # snapshots instead of burning the whole slot. The task deadline still
+        # bounds the loop.
+        attempts = C1_REFRESH_ATTEMPTS
+        while True:
+            attempts -= 1
+            try:
+                return refresh(
+                    manager, writer_lock=build_writer_lock(), stage_manager=staging,
+                )
+            except RuntimeError as error:
+                message = str(error)
+                if attempts <= 0 or not (
+                    "snapshots changed" in message or "checkpoint changed" in message
+                ):
+                    raise
+    finally:
+        _close_manager_quietly(staging)
+        _close_manager_quietly(manager)

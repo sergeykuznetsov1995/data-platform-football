@@ -220,3 +220,14 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
         c1.run_refresh(dag_run=SimpleNamespace(conf={}))
     assert caught.value is fatal
     assert len(calls) == 1
+
+    # Both manager and stage_manager are closed in finally even on fatal failure.
+    closed_managers: list[str] = []
+    monkeypatch.setattr(
+        trino_instrumentation.FotMobTrinoTableManager,
+        "close",
+        lambda self: closed_managers.append(self._source),
+    )
+    with pytest.raises(RuntimeError, match="C1 requires an approved bootstrap"):
+        c1.run_refresh(dag_run=SimpleNamespace(conf={}))
+    assert closed_managers == ["fotmob:c1-inputs", "fotmob:c1-inputs"]
