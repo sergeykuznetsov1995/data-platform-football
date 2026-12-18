@@ -208,8 +208,9 @@ A source may declare its Silver core table-by-table in `configs/medallion/<sourc
 (registered in `CORE_SCHEMAS` of the checker). For such a source — and **only** for the tables its
 schema declares — the rules below replace the §4 partition/season/key-naming rules. Every other
 source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-10-31,
-`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677) and **ClubElo** (#2041, owner
-decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040).
+`docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677), **ClubElo** (#2041, owner
+decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040), and
+**FBref** (#2713, owner decisions 2026-12-18, epic #2712).
 
 1. **Source context instead of the `(league, season)` slug.** Context-scoped tables are keyed and
    partitioned by the schema's `context_columns` — the source's own competition and season keys.
@@ -242,6 +243,15 @@ decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epi
    field, `elo_delta_1d`, keeps its `*_raw` twin); history rows are read only fenced by the
    manifest (`status='done'` on `(slug, _batch_id)`); match tables carry a per-column `timing`
    legend (identity / pre_match / post_match / metadata) for ML anti-leakage.
+7. **Hybrid context/slug core (FBref, #2713).** FBref registers with `context_columns:
+   [source_competition_id, source_season_id]` (`VARCHAR`), source-gen only, and emits `league` +
+   `season` (`VARCHAR` slug `'2526'`/`'2025'`) alongside for downstream xref/Gold compatibility.
+   Match tables and `fbref_schedule` partition coarsely by `[season]` (dirty-partition rebuild via
+   stage + completeness guard); reference, `#1330`, and season-stat tables stay unpartitioned
+   (`CREATE OR REPLACE` on watermark/SQL-hash change). All-VARCHAR fields use `TRY_CAST` + `*_raw`
+   twins without `_conform_issues_json`, match/schedule columns carry `timing`, and
+   `fbref_squad_rosters` (`scope: global`) keeps `stats_standard_combined` (`source_competition_id
+   IS NULL`) only for verified `eligible_male` squads.
 
 Unchanged: pure SELECT (R6), dedup canon (§4; FotMob orders by `_observed_at` then
 `_ingested_at`), the Silver/Gold boundary (§2, R1), R2/R4, and the xref predicate (R3) whenever
@@ -265,3 +275,4 @@ columns for context-scoped tables instead of `league`/`season`.
 | 2026-06-08 | #370 team-wave: 4 `*_team_season` rollups migrated Silver→Gold (`gold.*_team_season`, Stage 1.5 of `dag_transform_fbref_gold`); `fct_team_season_stats` + audit repointed; `fbref_team_season_profile` reclassified COMPLIANT; R1 detector tightened to require a match/event source. | #370 |
 | 2026-10-31 | §8 source core schemas (first: FotMob): source context instead of the slug, global profiles, raw `*_json` remainder, source ids; checker R7 + S4. | #2016 |
 | 2026-12-07 | §8: registered ClubElo (#2041) — seasonless/leagueless core schema: `context_columns: []`, all tables `scope: global` and unpartitioned (point 6); `club_key` identity, manifest `status='done'` fencing, match-column timing legend. | #2041 |
+| 2026-12-18 | §8: registered FBref (#2713, epic #2712) — 19-table hybrid core schema: `context_columns: [source_competition_id, source_season_id]`, `season` slug alongside, 7 match+schedule tables partitioned by `[season]` + `timing` legend, 12 unpartitioned (`competition_seasons`, `standings`, `squad_rosters`, 9 season stats), `TRY_CAST` + `*_raw` twins. | #2713 |

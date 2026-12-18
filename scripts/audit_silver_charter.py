@@ -49,6 +49,7 @@ SILVER_SQL_DIR = REPO_ROOT / 'dags' / 'sql' / 'silver'
 CORE_SCHEMAS = {
     'fotmob': REPO_ROOT / 'configs' / 'medallion' / 'fotmob_silver' / 'core_schema.yaml',  # #2016
     'clubelo': REPO_ROOT / 'configs' / 'medallion' / 'clubelo_silver' / 'core_schema.yaml',  # #2041
+    'fbref': REPO_ROOT / 'configs' / 'medallion' / 'fbref_silver' / 'core_schema.yaml',  # #2713
 }
 
 # Fallback files (`*_empty.sql`) materialize an *existing* Silver table with a

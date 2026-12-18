@@ -1,0 +1,547 @@
+bronze_table	bronze_column	bronze_type	assignment	silver_table	silver_column	secondary_targets	reason
+fbref_target_scope	source	VARCHAR	lineage	fbref_competition_seasons	_bronze_source		—
+fbref_target_scope	source_competition_id	VARCHAR	column	fbref_competition_seasons	source_competition_id		—
+fbref_target_scope	source_season_id	VARCHAR	column	fbref_competition_seasons	source_season_id	fbref_competition_seasons.season	—
+fbref_target_scope	canonical_season_id	VARCHAR	column	fbref_competition_seasons	canonical_season_id		—
+fbref_target_scope	scope_kind	VARCHAR	excluded				используется в дедупе (приоритет canonical над alias), в Silver не проецируется
+fbref_target_scope	legacy_league	VARCHAR	column	fbref_competition_seasons	league		—
+fbref_target_scope	legacy_season	BIGINT	column	fbref_competition_seasons	legacy_season		—
+fbref_target_scope	competition_name	VARCHAR	column	fbref_competition_seasons	competition_name	fbref_competition_seasons.is_youth_by_name	—
+fbref_target_scope	gender	VARCHAR	excluded				профильтровано до мужских турниров (eligible_male=true) по решению 21.09
+fbref_target_scope	competition_crawl_state	VARCHAR	column	fbref_competition_seasons	competition_crawl_state		—
+fbref_target_scope	competition_lifecycle_state	VARCHAR	column	fbref_competition_seasons	competition_lifecycle_state		—
+fbref_target_scope	competition_present	BOOLEAN	column	fbref_competition_seasons	competition_present		—
+fbref_target_scope	season_label	VARCHAR	column	fbref_competition_seasons	season_label		—
+fbref_target_scope	season_is_current	BOOLEAN	column	fbref_competition_seasons	season_is_current		—
+fbref_target_scope	season_lifecycle_state	VARCHAR	column	fbref_competition_seasons	season_lifecycle_state		—
+fbref_target_scope	season_present	BOOLEAN	column	fbref_competition_seasons	season_present		—
+fbref_target_scope	direct_match_only	BOOLEAN	column	fbref_competition_seasons	direct_match_only		—
+fbref_target_scope	eligible_male	BOOLEAN	excluded				ограждающий фильтр публикации (все строки в Silver имеют eligible_male=true)
+fbref_target_scope	control_run_id	VARCHAR	column	fbref_competition_seasons	control_run_id	fbref_competition_seasons._bronze_batch_id	—
+fbref_target_scope	scope_hash	VARCHAR	column	fbref_competition_seasons	scope_hash		—
+fbref_target_scope	exported_at	TIMESTAMP(6)	column	fbref_competition_seasons	exported_at	fbref_competition_seasons._bronze_ingested_at	—
+fbref_dataset_availability	match_id	VARCHAR	column	fbref_matches	match_id		—
+fbref_dataset_availability	dataset	VARCHAR	excluded				разворачивается в типизированные флаги и *_availability колонки fbref_matches
+fbref_dataset_availability	availability	VARCHAR	column	fbref_matches	lineups_availability	fbref_matches.has_lineups,fbref_matches.events_availability,fbref_matches.has_events,fbref_matches.player_stats_availability,fbref_matches.has_player_stats,fbref_matches.keeper_stats_availability,fbref_matches.has_keeper_stats,fbref_matches.match_meta_availability	—
+fbref_dataset_availability	reason	VARCHAR	excluded				диагностическая причина отсутствия набора в Bronze (readiness/replay)
+fbref_dataset_availability	league	VARCHAR	column	fbref_matches	league		—
+fbref_dataset_availability	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_dataset_availability	source_competition_id	VARCHAR	column	fbref_matches	source_competition_id		—
+fbref_dataset_availability	source_season_id	VARCHAR	column	fbref_matches	source_season_id	fbref_matches.season	—
+fbref_dataset_availability	_source	VARCHAR	lineage	fbref_matches	_bronze_source		—
+fbref_dataset_availability	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_dataset_availability	_ingested_at	TIMESTAMP(6)	lineage	fbref_matches	_bronze_ingested_at		—
+fbref_dataset_availability	_batch_id	VARCHAR	lineage	fbref_matches	_bronze_batch_id		—
+fbref_dataset_availability	source_observed_at	TIMESTAMP(6)	excluded				операционная метка времени сбора для перепроверки review_after (#1330)
+fbref_dataset_availability	review_after	TIMESTAMP(6)	excluded				операционный срок повторной проверки неполных/restricted наборов (#1330)
+fbref_match_team_stats	home_team	VARCHAR	column	fbref_matches	home_team	fbref_match_teams.team,fbref_match_teams.team_side	—
+fbref_match_team_stats	away_team	VARCHAR	column	fbref_matches	away_team	fbref_match_teams.team	—
+fbref_match_team_stats	home_possession	BIGINT	column	fbref_match_teams	possession_pct		—
+fbref_match_team_stats	away_possession	BIGINT	column	fbref_match_teams	possession_pct		—
+fbref_match_team_stats	home_shots	BIGINT	column	fbref_match_teams	shots		—
+fbref_match_team_stats	away_shots	BIGINT	column	fbref_match_teams	shots		—
+fbref_match_team_stats	home_sot	BIGINT	column	fbref_match_teams	shots_on_target		—
+fbref_match_team_stats	away_sot	BIGINT	column	fbref_match_teams	shots_on_target		—
+fbref_match_team_stats	home_saves	BIGINT	column	fbref_match_teams	saves		—
+fbref_match_team_stats	away_saves	BIGINT	column	fbref_match_teams	saves		—
+fbref_match_team_stats	home_yellow_cards	BIGINT	column	fbref_match_teams	yellow_cards		—
+fbref_match_team_stats	home_red_cards	BIGINT	column	fbref_match_teams	red_cards		—
+fbref_match_team_stats	away_yellow_cards	BIGINT	column	fbref_match_teams	yellow_cards		—
+fbref_match_team_stats	away_red_cards	BIGINT	column	fbref_match_teams	red_cards		—
+fbref_match_team_stats	match_id	VARCHAR	column	fbref_matches	match_id	fbref_match_teams.match_id	—
+fbref_match_team_stats	league	VARCHAR	column	fbref_matches	league	fbref_matches.is_youth_by_name,fbref_match_teams.league	—
+fbref_match_team_stats	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_team_stats	_source	VARCHAR	lineage	fbref_matches	_bronze_source	fbref_match_teams._bronze_source	—
+fbref_match_team_stats	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_team_stats	_ingested_at	TIMESTAMP(6)	lineage	fbref_matches	_bronze_ingested_at	fbref_match_teams._bronze_ingested_at	—
+fbref_match_team_stats	_batch_id	VARCHAR	lineage	fbref_matches	_bronze_batch_id	fbref_match_teams._bronze_batch_id	—
+fbref_match_team_stats	source_competition_id	VARCHAR	column	fbref_matches	source_competition_id	fbref_match_teams.source_competition_id	—
+fbref_match_team_stats	source_season_id	VARCHAR	column	fbref_matches	source_season_id	fbref_matches.season,fbref_match_teams.source_season_id,fbref_match_teams.season	—
+fbref_match_meta	venue	VARCHAR	column	fbref_matches	venue		—
+fbref_match_meta	attendance	BIGINT	column	fbref_matches	attendance		—
+fbref_match_meta	home_team	VARCHAR	column	fbref_matches	home_team	fbref_match_teams.team	—
+fbref_match_meta	home_team_id	VARCHAR	column	fbref_matches	home_team_id	fbref_match_teams.team_id	—
+fbref_match_meta	home_goals	BIGINT	column	fbref_matches	home_goals	fbref_matches.is_completed,fbref_match_teams.goals	—
+fbref_match_meta	home_xg	DOUBLE	column	fbref_matches	home_xg	fbref_match_teams.xg	—
+fbref_match_meta	home_captain	VARCHAR	column	fbref_matches	home_captain	fbref_match_teams.captain_name	—
+fbref_match_meta	home_captain_id	VARCHAR	column	fbref_matches	home_captain_id	fbref_match_teams.captain_id	—
+fbref_match_meta	away_team	VARCHAR	column	fbref_matches	away_team	fbref_match_teams.team	—
+fbref_match_meta	away_team_id	VARCHAR	column	fbref_matches	away_team_id	fbref_match_teams.team_id	—
+fbref_match_meta	away_goals	BIGINT	column	fbref_matches	away_goals	fbref_matches.is_completed,fbref_match_teams.goals	—
+fbref_match_meta	away_xg	DOUBLE	column	fbref_matches	away_xg	fbref_match_teams.xg	—
+fbref_match_meta	away_captain	VARCHAR	column	fbref_matches	away_captain	fbref_match_teams.captain_name	—
+fbref_match_meta	away_captain_id	VARCHAR	column	fbref_matches	away_captain_id	fbref_match_teams.captain_id	—
+fbref_match_meta	match_id	VARCHAR	column	fbref_matches	match_id	fbref_matches.has_match_meta,fbref_match_teams.match_id	—
+fbref_match_meta	league	VARCHAR	column	fbref_matches	league		—
+fbref_match_meta	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_meta	source_competition_id	VARCHAR	column	fbref_matches	source_competition_id	fbref_match_teams.source_competition_id	—
+fbref_match_meta	source_season_id	VARCHAR	column	fbref_matches	source_season_id	fbref_matches.season,fbref_match_teams.source_season_id	—
+fbref_match_meta	_source	VARCHAR	lineage	fbref_matches	_bronze_source		—
+fbref_match_meta	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_meta	_ingested_at	TIMESTAMP(6)	lineage	fbref_matches	_bronze_ingested_at		—
+fbref_match_meta	_batch_id	VARCHAR	lineage	fbref_matches	_bronze_batch_id		—
+fbref_match_officials	referee	VARCHAR	column	fbref_matches	referee		—
+fbref_match_officials	ar1	VARCHAR	column	fbref_matches	ar1		—
+fbref_match_officials	ar2	VARCHAR	column	fbref_matches	ar2		—
+fbref_match_officials	fourth_official	VARCHAR	column	fbref_matches	fourth_official		—
+fbref_match_officials	var	VARCHAR	column	fbref_matches	var		—
+fbref_match_officials	match_id	VARCHAR	column	fbref_matches	match_id		—
+fbref_match_officials	league	VARCHAR	excluded				контекст берётся из спайна fbref_matches
+fbref_match_officials	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_officials	_source	VARCHAR	lineage	fbref_matches	_bronze_source		—
+fbref_match_officials	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_officials	_ingested_at	TIMESTAMP(6)	lineage	fbref_matches	_bronze_ingested_at		—
+fbref_match_officials	_batch_id	VARCHAR	lineage	fbref_matches	_bronze_batch_id		—
+fbref_match_officials	source_competition_id	VARCHAR	column	fbref_matches	source_competition_id		—
+fbref_match_officials	source_season_id	VARCHAR	column	fbref_matches	source_season_id		—
+fbref_match_managers	match_id	VARCHAR	column	fbref_match_teams	match_id		—
+fbref_match_managers	side	VARCHAR	column	fbref_match_teams	team_side		—
+fbref_match_managers	team	VARCHAR	column	fbref_match_teams	team		—
+fbref_match_managers	manager_name	VARCHAR	column	fbref_match_teams	manager_name		—
+fbref_match_managers	manager_fbref_id	VARCHAR	column	fbref_match_teams	manager_fbref_id		—
+fbref_match_managers	league	VARCHAR	column	fbref_match_teams	league		—
+fbref_match_managers	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_managers	_source	VARCHAR	lineage	fbref_match_teams	_bronze_source		—
+fbref_match_managers	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_managers	_ingested_at	TIMESTAMP(6)	lineage	fbref_match_teams	_bronze_ingested_at		—
+fbref_match_managers	_batch_id	VARCHAR	lineage	fbref_match_teams	_bronze_batch_id		—
+fbref_match_managers	source_competition_id	VARCHAR	column	fbref_match_teams	source_competition_id		—
+fbref_match_managers	source_season_id	VARCHAR	column	fbref_match_teams	source_season_id		—
+fbref_lineups	team	VARCHAR	column	fbref_match_lineups	team		—
+fbref_lineups	player	VARCHAR	column	fbref_match_lineups	player_name	fbref_match_lineups.player_key	—
+fbref_lineups	player_id	VARCHAR	column	fbref_match_lineups	player_id	fbref_match_lineups.player_key	—
+fbref_lineups	is_starter	BOOLEAN	column	fbref_match_lineups	is_starter		—
+fbref_lineups	position	VARCHAR	column	fbref_match_lineups	position		—
+fbref_lineups	number	VARCHAR	column	fbref_match_lineups	shirt_number_raw	fbref_match_lineups.shirt_number	—
+fbref_lineups	match_id	VARCHAR	column	fbref_match_lineups	match_id		—
+fbref_lineups	league	VARCHAR	column	fbref_match_lineups	league		—
+fbref_lineups	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_lineups	_source	VARCHAR	lineage	fbref_match_lineups	_bronze_source		—
+fbref_lineups	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_lineups	_ingested_at	TIMESTAMP(6)	lineage	fbref_match_lineups	_bronze_ingested_at		—
+fbref_lineups	_batch_id	VARCHAR	lineage	fbref_match_lineups	_bronze_batch_id		—
+fbref_lineups	source_competition_id	VARCHAR	column	fbref_match_lineups	source_competition_id		—
+fbref_lineups	source_season_id	VARCHAR	column	fbref_match_lineups	source_season_id	fbref_match_lineups.season	—
+fbref_lineups	formation	VARCHAR	column	fbref_match_lineups	formation	fbref_match_teams.formation	—
+fbref_match_player_stats	player	VARCHAR	column	fbref_match_player_stats	player_name	fbref_match_player_stats.player_key	—
+fbref_match_player_stats	#	DOUBLE	column	fbref_match_player_stats	shirt_number		—
+fbref_match_player_stats	nation	VARCHAR	column	fbref_match_player_stats	nation_raw	fbref_match_player_stats.nation_code	—
+fbref_match_player_stats	pos	VARCHAR	column	fbref_match_player_stats	position		—
+fbref_match_player_stats	age	VARCHAR	column	fbref_match_player_stats	age_raw	fbref_match_player_stats.age_years,fbref_match_player_stats.age_days	—
+fbref_match_player_stats	min	BIGINT	column	fbref_match_player_stats	minutes		—
+fbref_match_player_stats	gls	BIGINT	column	fbref_match_player_stats	goals		—
+fbref_match_player_stats	ast	BIGINT	column	fbref_match_player_stats	assists		—
+fbref_match_player_stats	pk	BIGINT	column	fbref_match_player_stats	penalty_goals		—
+fbref_match_player_stats	pkatt	BIGINT	column	fbref_match_player_stats	penalty_attempts		—
+fbref_match_player_stats	sh	BIGINT	column	fbref_match_player_stats	shots		—
+fbref_match_player_stats	sot	BIGINT	column	fbref_match_player_stats	shots_on_target		—
+fbref_match_player_stats	crdy	BIGINT	column	fbref_match_player_stats	yellow_cards		—
+fbref_match_player_stats	crdr	BIGINT	column	fbref_match_player_stats	red_cards		—
+fbref_match_player_stats	fls	BIGINT	column	fbref_match_player_stats	fouls_committed		—
+fbref_match_player_stats	fld	BIGINT	column	fbref_match_player_stats	fouls_drawn		—
+fbref_match_player_stats	off	BIGINT	column	fbref_match_player_stats	offsides		—
+fbref_match_player_stats	crs	BIGINT	column	fbref_match_player_stats	crosses		—
+fbref_match_player_stats	tklw	BIGINT	column	fbref_match_player_stats	tackles_won		—
+fbref_match_player_stats	int	BIGINT	column	fbref_match_player_stats	interceptions		—
+fbref_match_player_stats	og	BIGINT	column	fbref_match_player_stats	own_goals		—
+fbref_match_player_stats	pkwon	DOUBLE	column	fbref_match_player_stats	penalties_won		—
+fbref_match_player_stats	pkcon	DOUBLE	column	fbref_match_player_stats	penalties_conceded		—
+fbref_match_player_stats	player_id	VARCHAR	column	fbref_match_player_stats	player_id	fbref_match_player_stats.player_key	—
+fbref_match_player_stats	team_side	VARCHAR	column	fbref_match_player_stats	team_side		—
+fbref_match_player_stats	team	VARCHAR	column	fbref_match_player_stats	team		—
+fbref_match_player_stats	match_id	VARCHAR	column	fbref_match_player_stats	match_id		—
+fbref_match_player_stats	league	VARCHAR	column	fbref_match_player_stats	league		—
+fbref_match_player_stats	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_player_stats	_source	VARCHAR	lineage	fbref_match_player_stats	_bronze_source		—
+fbref_match_player_stats	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_player_stats	_ingested_at	TIMESTAMP(6)	lineage	fbref_match_player_stats	_bronze_ingested_at		—
+fbref_match_player_stats	_batch_id	VARCHAR	lineage	fbref_match_player_stats	_bronze_batch_id		—
+fbref_match_player_stats	parser_contract_version	VARCHAR	column	fbref_match_player_stats	parser_contract_version		—
+fbref_match_player_stats	source_competition_id	VARCHAR	column	fbref_match_player_stats	source_competition_id		—
+fbref_match_player_stats	source_season_id	VARCHAR	column	fbref_match_player_stats	source_season_id	fbref_match_player_stats.season	—
+fbref_match_keeper_stats	player	VARCHAR	column	fbref_match_keeper_stats	player_name	fbref_match_keeper_stats.player_key	—
+fbref_match_keeper_stats	nation	VARCHAR	column	fbref_match_keeper_stats	nation_raw	fbref_match_keeper_stats.nation_code	—
+fbref_match_keeper_stats	age	VARCHAR	column	fbref_match_keeper_stats	age_raw	fbref_match_keeper_stats.age_years,fbref_match_keeper_stats.age_days	—
+fbref_match_keeper_stats	min	BIGINT	column	fbref_match_keeper_stats	minutes		—
+fbref_match_keeper_stats	shot stopping_sota	BIGINT	column	fbref_match_keeper_stats	shots_on_target_against		—
+fbref_match_keeper_stats	shot stopping_ga	BIGINT	column	fbref_match_keeper_stats	goals_against		—
+fbref_match_keeper_stats	shot stopping_saves	BIGINT	column	fbref_match_keeper_stats	saves		—
+fbref_match_keeper_stats	shot stopping_save%	DOUBLE	column	fbref_match_keeper_stats	save_pct		—
+fbref_match_keeper_stats	player_id	VARCHAR	column	fbref_match_keeper_stats	player_id	fbref_match_keeper_stats.player_key	—
+fbref_match_keeper_stats	team_side	VARCHAR	column	fbref_match_keeper_stats	team_side		—
+fbref_match_keeper_stats	team	VARCHAR	column	fbref_match_keeper_stats	team		—
+fbref_match_keeper_stats	match_id	VARCHAR	column	fbref_match_keeper_stats	match_id		—
+fbref_match_keeper_stats	league	VARCHAR	column	fbref_match_keeper_stats	league		—
+fbref_match_keeper_stats	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_keeper_stats	_source	VARCHAR	lineage	fbref_match_keeper_stats	_bronze_source		—
+fbref_match_keeper_stats	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_keeper_stats	_ingested_at	TIMESTAMP(6)	lineage	fbref_match_keeper_stats	_bronze_ingested_at		—
+fbref_match_keeper_stats	_batch_id	VARCHAR	lineage	fbref_match_keeper_stats	_bronze_batch_id		—
+fbref_match_keeper_stats	source_competition_id	VARCHAR	column	fbref_match_keeper_stats	source_competition_id		—
+fbref_match_keeper_stats	source_season_id	VARCHAR	column	fbref_match_keeper_stats	source_season_id	fbref_match_keeper_stats.season	—
+fbref_match_events	minute	VARCHAR	column	fbref_match_events	minute_raw	fbref_match_events.minute,fbref_match_events.added_minute,fbref_match_events.event_ordinal	—
+fbref_match_events	event_type	VARCHAR	column	fbref_match_events	event_type		—
+fbref_match_events	player	VARCHAR	column	fbref_match_events	player_name		—
+fbref_match_events	player_id	VARCHAR	column	fbref_match_events	player_id		—
+fbref_match_events	team	VARCHAR	column	fbref_match_events	team		—
+fbref_match_events	team_side	VARCHAR	column	fbref_match_events	team_side		—
+fbref_match_events	secondary_player	VARCHAR	column	fbref_match_events	secondary_player_name		—
+fbref_match_events	secondary_player_id	VARCHAR	column	fbref_match_events	secondary_player_id		—
+fbref_match_events	match_id	VARCHAR	column	fbref_match_events	match_id	fbref_match_events.event_ordinal	—
+fbref_match_events	league	VARCHAR	column	fbref_match_events	league		—
+fbref_match_events	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_match_events	_source	VARCHAR	lineage	fbref_match_events	_bronze_source		—
+fbref_match_events	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_match_events	_ingested_at	TIMESTAMP(6)	lineage	fbref_match_events	_bronze_ingested_at		—
+fbref_match_events	_batch_id	VARCHAR	lineage	fbref_match_events	_bronze_batch_id		—
+fbref_match_events	source_competition_id	VARCHAR	column	fbref_match_events	source_competition_id		—
+fbref_match_events	source_season_id	VARCHAR	column	fbref_match_events	source_season_id	fbref_match_events.season	—
+fbref_schedule	wk	VARCHAR	column	fbref_schedule	wk_raw	fbref_schedule.gameweek,fbref_schedule.schedule_row_key,fbref_matches.wk_raw,fbref_matches.gameweek	—
+fbref_schedule	day	VARCHAR	column	fbref_schedule	day_of_week	fbref_matches.day_of_week	—
+fbref_schedule	date	VARCHAR	column	fbref_schedule	match_date	fbref_schedule.schedule_row_key,fbref_matches.match_date	—
+fbref_schedule	time	VARCHAR	column	fbref_schedule	kickoff_time	fbref_schedule.schedule_row_key,fbref_matches.kickoff_time	—
+fbref_schedule	home	VARCHAR	column	fbref_schedule	home_team	fbref_schedule.schedule_row_key,fbref_matches.home_team	—
+fbref_schedule	score	VARCHAR	column	fbref_schedule	score_raw	fbref_schedule.home_goals,fbref_schedule.away_goals,fbref_matches.score_raw,fbref_matches.home_goals,fbref_matches.away_goals	—
+fbref_schedule	away	VARCHAR	column	fbref_schedule	away_team	fbref_schedule.schedule_row_key,fbref_matches.away_team	—
+fbref_schedule	attendance	VARCHAR	column	fbref_schedule	attendance_raw	fbref_schedule.attendance,fbref_matches.attendance_raw,fbref_matches.attendance	—
+fbref_schedule	venue	VARCHAR	column	fbref_schedule	venue	fbref_matches.venue	—
+fbref_schedule	referee	VARCHAR	column	fbref_schedule	referee	fbref_matches.referee	—
+fbref_schedule	match report	VARCHAR	column	fbref_schedule	has_match_report		—
+fbref_schedule	notes	VARCHAR	column	fbref_schedule	notes	fbref_matches.notes	—
+fbref_schedule	match_url	VARCHAR	column	fbref_schedule	match_url	fbref_schedule.match_id,fbref_schedule.schedule_row_key,fbref_schedule.has_match_report	—
+fbref_schedule	league	VARCHAR	column	fbref_schedule	league		—
+fbref_schedule	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_schedule	_source	VARCHAR	lineage	fbref_schedule	_bronze_source		—
+fbref_schedule	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_schedule	_ingested_at	TIMESTAMP(6)	lineage	fbref_schedule	_bronze_ingested_at		—
+fbref_schedule	_batch_id	VARCHAR	lineage	fbref_schedule	_bronze_batch_id		—
+fbref_schedule	round	VARCHAR	column	fbref_schedule	round	fbref_schedule.schedule_row_key,fbref_matches.round	—
+fbref_schedule	source_competition_id	VARCHAR	column	fbref_schedule	source_competition_id		—
+fbref_schedule	source_season_id	VARCHAR	column	fbref_schedule	source_season_id	fbref_schedule.season	—
+fbref_standings	source_target_id	VARCHAR	column	fbref_standings	source_target_id		—
+fbref_standings	source_table_id	VARCHAR	column	fbref_standings	source_table_id		—
+fbref_standings	source_table_caption	VARCHAR	column	fbref_standings	source_table_caption	fbref_standings.table_caption_key	—
+fbref_standings	source_row_index	BIGINT	column	fbref_standings	source_row_index		—
+fbref_standings	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_standings	source_competition_id	VARCHAR	column	fbref_standings	source_competition_id		—
+fbref_standings	source_season_id	VARCHAR	column	fbref_standings	source_season_id	fbref_standings.season	—
+fbref_standings	league	VARCHAR	column	fbref_standings	league		—
+fbref_standings	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_standings	team	VARCHAR	column	fbref_standings	team_name	fbref_standings.team_key	—
+fbref_standings	team_id	VARCHAR	column	fbref_standings	team_id	fbref_standings.team_key	—
+fbref_standings	rank	BIGINT	column	fbref_standings	rank		—
+fbref_standings	games	BIGINT	column	fbref_standings	games		—
+fbref_standings	wins	BIGINT	column	fbref_standings	wins		—
+fbref_standings	ties	BIGINT	column	fbref_standings	draws		—
+fbref_standings	losses	BIGINT	column	fbref_standings	losses		—
+fbref_standings	goals_for	BIGINT	column	fbref_standings	goals_for		—
+fbref_standings	goals_against	BIGINT	column	fbref_standings	goals_against		—
+fbref_standings	goal_diff	BIGINT	column	fbref_standings	goal_diff		—
+fbref_standings	points	BIGINT	column	fbref_standings	points		—
+fbref_standings	points_avg	DOUBLE	column	fbref_standings	points_avg		—
+fbref_standings	xg_for	DOUBLE	column	fbref_standings	xg_for		—
+fbref_standings	xg_against	DOUBLE	column	fbref_standings	xg_against		—
+fbref_standings	xg_diff	DOUBLE	column	fbref_standings	xg_diff		—
+fbref_standings	notes	VARCHAR	column	fbref_standings	notes		—
+fbref_standings	_source	VARCHAR	lineage	fbref_standings	_bronze_source		—
+fbref_standings	_ingested_at	TIMESTAMP(6)	lineage	fbref_standings	_bronze_ingested_at		—
+fbref_standings	_batch_id	VARCHAR	lineage	fbref_standings	_bronze_batch_id		—
+fbref_squad_roster	source_target_id	VARCHAR	column	fbref_squad_rosters	source_target_id		—
+fbref_squad_roster	source_table_id	VARCHAR	column	fbref_squad_rosters	source_table_id		—
+fbref_squad_roster	source_table_caption	VARCHAR	column	fbref_squad_rosters	source_table_caption		—
+fbref_squad_roster	source_row_index	BIGINT	column	fbref_squad_rosters	source_row_index		—
+fbref_squad_roster	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_squad_roster	source_competition_id	VARCHAR	column	fbref_squad_rosters	source_competition_id	fbref_squad_rosters.competition_scope,fbref_squad_rosters.is_combined	—
+fbref_squad_roster	source_season_id	VARCHAR	column	fbref_squad_rosters	source_season_id	fbref_squad_rosters.season	—
+fbref_squad_roster	league	VARCHAR	column	fbref_squad_rosters	league		—
+fbref_squad_roster	season	BIGINT	excluded				устаревший BIGINT год старта (#404); fbref_squad_rosters строит VARCHAR slug из source_season_id
+fbref_squad_roster	squad_id	VARCHAR	column	fbref_squad_rosters	squad_id		—
+fbref_squad_roster	player	VARCHAR	column	fbref_squad_rosters	player_name	fbref_squad_rosters.player_key	—
+fbref_squad_roster	player_id	VARCHAR	column	fbref_squad_rosters	player_id	fbref_squad_rosters.player_key	—
+fbref_squad_roster	nationality	VARCHAR	column	fbref_squad_rosters	nation_raw	fbref_squad_rosters.nation_code	—
+fbref_squad_roster	position	VARCHAR	column	fbref_squad_rosters	position		—
+fbref_squad_roster	age	VARCHAR	column	fbref_squad_rosters	age_raw	fbref_squad_rosters.age_years,fbref_squad_rosters.age_days	—
+fbref_squad_roster	shirtnumber	VARCHAR	column	fbref_squad_rosters	shirt_number_raw	fbref_squad_rosters.shirt_number	—
+fbref_squad_roster	games	BIGINT	column	fbref_squad_rosters	games		—
+fbref_squad_roster	games_starts	BIGINT	column	fbref_squad_rosters	games_starts		—
+fbref_squad_roster	minutes	BIGINT	column	fbref_squad_rosters	minutes		—
+fbref_squad_roster	_source	VARCHAR	lineage	fbref_squad_rosters	_bronze_source		—
+fbref_squad_roster	_ingested_at	TIMESTAMP(6)	lineage	fbref_squad_rosters	_bronze_ingested_at		—
+fbref_squad_roster	_batch_id	VARCHAR	lineage	fbref_squad_rosters	_bronze_batch_id		—
+fbref_player_stats	rk	VARCHAR	excluded				служебный порядковый номер строки в HTML-таблице FBref
+fbref_player_stats	player	VARCHAR	column	fbref_player_season_stats	player_name	fbref_player_season_stats.player_key	—
+fbref_player_stats	nation	VARCHAR	column	fbref_player_season_stats	nation_raw	fbref_player_season_stats.nation_code	—
+fbref_player_stats	pos	VARCHAR	column	fbref_player_season_stats	position		—
+fbref_player_stats	squad	VARCHAR	column	fbref_player_season_stats	squad		—
+fbref_player_stats	age	VARCHAR	column	fbref_player_season_stats	age_raw	fbref_player_season_stats.age_years,fbref_player_season_stats.age_days	—
+fbref_player_stats	born	VARCHAR	column	fbref_player_season_stats	birth_year		—
+fbref_player_stats	mp	VARCHAR	column	fbref_player_season_stats	matches_played		—
+fbref_player_stats	starts	VARCHAR	column	fbref_player_season_stats	starts		—
+fbref_player_stats	min	VARCHAR	column	fbref_player_season_stats	minutes		—
+fbref_player_stats	90s	VARCHAR	column	fbref_player_season_stats	minutes_90s		—
+fbref_player_stats	gls	VARCHAR	column	fbref_player_season_stats	goals		—
+fbref_player_stats	ast	VARCHAR	column	fbref_player_season_stats	assists		—
+fbref_player_stats	g+a	VARCHAR	column	fbref_player_season_stats	goals_assists		—
+fbref_player_stats	g-pk	VARCHAR	column	fbref_player_season_stats	non_penalty_goals		—
+fbref_player_stats	pk	VARCHAR	column	fbref_player_season_stats	penalty_goals		—
+fbref_player_stats	pkatt	VARCHAR	column	fbref_player_season_stats	penalty_attempts		—
+fbref_player_stats	crdy	VARCHAR	column	fbref_player_season_stats	yellow_cards		—
+fbref_player_stats	crdr	VARCHAR	column	fbref_player_season_stats	red_cards		—
+fbref_player_stats	gls_1	VARCHAR	column	fbref_player_season_stats	goals_per90		—
+fbref_player_stats	ast_1	VARCHAR	column	fbref_player_season_stats	assists_per90		—
+fbref_player_stats	g+a_1	VARCHAR	column	fbref_player_season_stats	goals_assists_per90		—
+fbref_player_stats	g-pk_1	VARCHAR	column	fbref_player_season_stats	non_penalty_goals_per90		—
+fbref_player_stats	g+a-pk	VARCHAR	column	fbref_player_season_stats	non_penalty_goals_assists_per90		—
+fbref_player_stats	matches	VARCHAR	excluded				текст HTML-ссылки 'Matches', не статистическая метрика
+fbref_player_stats	player_id	VARCHAR	column	fbref_player_season_stats	player_id	fbref_player_season_stats.player_key	—
+fbref_player_stats	league	VARCHAR	column	fbref_player_season_stats	league		—
+fbref_player_stats	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_player_stats	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_player_stats	_source	VARCHAR	lineage	fbref_player_season_stats	_bronze_source		—
+fbref_player_stats	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_player_stats	_ingested_at	TIMESTAMP(6)	lineage	fbref_player_season_stats	_bronze_ingested_at		—
+fbref_player_stats	_batch_id	VARCHAR	lineage	fbref_player_season_stats	_bronze_batch_id		—
+fbref_player_stats	club	VARCHAR	excluded				пустой/дублирующий синоним squad из legacy-разметки
+fbref_player_stats	source_competition_id	VARCHAR	column	fbref_player_season_stats	source_competition_id		—
+fbref_player_stats	source_season_id	VARCHAR	column	fbref_player_season_stats	source_season_id	fbref_player_season_stats.season	—
+fbref_player_shooting	rk	VARCHAR	excluded				служебный порядковый номер строки в HTML-таблице FBref
+fbref_player_shooting	player	VARCHAR	column	fbref_player_season_shooting	player_name	fbref_player_season_shooting.player_key	—
+fbref_player_shooting	nation	VARCHAR	column	fbref_player_season_shooting	nation_raw	fbref_player_season_shooting.nation_code	—
+fbref_player_shooting	pos	VARCHAR	column	fbref_player_season_shooting	position		—
+fbref_player_shooting	squad	VARCHAR	column	fbref_player_season_shooting	squad		—
+fbref_player_shooting	age	VARCHAR	column	fbref_player_season_shooting	age_raw	fbref_player_season_shooting.age_years,fbref_player_season_shooting.age_days	—
+fbref_player_shooting	born	VARCHAR	column	fbref_player_season_shooting	birth_year		—
+fbref_player_shooting	90s	VARCHAR	column	fbref_player_season_shooting	minutes_90s		—
+fbref_player_shooting	gls	VARCHAR	column	fbref_player_season_shooting	goals		—
+fbref_player_shooting	sh	VARCHAR	column	fbref_player_season_shooting	shots		—
+fbref_player_shooting	sot	VARCHAR	column	fbref_player_season_shooting	shots_on_target		—
+fbref_player_shooting	sot%	VARCHAR	column	fbref_player_season_shooting	shots_on_target_pct		—
+fbref_player_shooting	sh/90	VARCHAR	column	fbref_player_season_shooting	shots_per90		—
+fbref_player_shooting	sot/90	VARCHAR	column	fbref_player_season_shooting	shots_on_target_per90		—
+fbref_player_shooting	g/sh	VARCHAR	column	fbref_player_season_shooting	goals_per_shot		—
+fbref_player_shooting	g/sot	VARCHAR	column	fbref_player_season_shooting	goals_per_sot		—
+fbref_player_shooting	pk	VARCHAR	column	fbref_player_season_shooting	penalty_goals		—
+fbref_player_shooting	pkatt	VARCHAR	column	fbref_player_season_shooting	penalty_attempts		—
+fbref_player_shooting	matches	VARCHAR	excluded				текст HTML-ссылки 'Matches', не статистическая метрика
+fbref_player_shooting	player_id	VARCHAR	column	fbref_player_season_shooting	player_id	fbref_player_season_shooting.player_key	—
+fbref_player_shooting	league	VARCHAR	column	fbref_player_season_shooting	league		—
+fbref_player_shooting	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_player_shooting	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_player_shooting	_source	VARCHAR	lineage	fbref_player_season_shooting	_bronze_source		—
+fbref_player_shooting	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_player_shooting	_ingested_at	TIMESTAMP(6)	lineage	fbref_player_season_shooting	_bronze_ingested_at		—
+fbref_player_shooting	_batch_id	VARCHAR	lineage	fbref_player_season_shooting	_bronze_batch_id		—
+fbref_player_shooting	source_competition_id	VARCHAR	column	fbref_player_season_shooting	source_competition_id		—
+fbref_player_shooting	source_season_id	VARCHAR	column	fbref_player_season_shooting	source_season_id	fbref_player_season_shooting.season	—
+fbref_player_misc	rk	VARCHAR	excluded				служебный порядковый номер строки в HTML-таблице FBref
+fbref_player_misc	player	VARCHAR	column	fbref_player_season_misc	player_name	fbref_player_season_misc.player_key	—
+fbref_player_misc	nation	VARCHAR	column	fbref_player_season_misc	nation_raw	fbref_player_season_misc.nation_code	—
+fbref_player_misc	pos	VARCHAR	column	fbref_player_season_misc	position		—
+fbref_player_misc	squad	VARCHAR	column	fbref_player_season_misc	squad		—
+fbref_player_misc	age	VARCHAR	column	fbref_player_season_misc	age_raw	fbref_player_season_misc.age_years,fbref_player_season_misc.age_days	—
+fbref_player_misc	born	VARCHAR	column	fbref_player_season_misc	birth_year		—
+fbref_player_misc	90s	VARCHAR	column	fbref_player_season_misc	minutes_90s		—
+fbref_player_misc	crdy	VARCHAR	column	fbref_player_season_misc	yellow_cards		—
+fbref_player_misc	crdr	VARCHAR	column	fbref_player_season_misc	red_cards		—
+fbref_player_misc	2crdy	VARCHAR	column	fbref_player_season_misc	second_yellow_cards		—
+fbref_player_misc	fls	VARCHAR	column	fbref_player_season_misc	fouls_committed		—
+fbref_player_misc	fld	VARCHAR	column	fbref_player_season_misc	fouls_drawn		—
+fbref_player_misc	off	VARCHAR	column	fbref_player_season_misc	offsides		—
+fbref_player_misc	crs	VARCHAR	column	fbref_player_season_misc	crosses		—
+fbref_player_misc	int	VARCHAR	column	fbref_player_season_misc	interceptions		—
+fbref_player_misc	tklw	VARCHAR	column	fbref_player_season_misc	tackles_won		—
+fbref_player_misc	pkwon	VARCHAR	column	fbref_player_season_misc	penalties_won		—
+fbref_player_misc	pkcon	VARCHAR	column	fbref_player_season_misc	penalties_conceded		—
+fbref_player_misc	og	VARCHAR	column	fbref_player_season_misc	own_goals		—
+fbref_player_misc	matches	VARCHAR	excluded				текст HTML-ссылки 'Matches', не статистическая метрика
+fbref_player_misc	player_id	VARCHAR	column	fbref_player_season_misc	player_id	fbref_player_season_misc.player_key	—
+fbref_player_misc	league	VARCHAR	column	fbref_player_season_misc	league		—
+fbref_player_misc	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_player_misc	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_player_misc	_source	VARCHAR	lineage	fbref_player_season_misc	_bronze_source		—
+fbref_player_misc	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_player_misc	_ingested_at	TIMESTAMP(6)	lineage	fbref_player_season_misc	_bronze_ingested_at		—
+fbref_player_misc	_batch_id	VARCHAR	lineage	fbref_player_season_misc	_bronze_batch_id		—
+fbref_player_misc	source_competition_id	VARCHAR	column	fbref_player_season_misc	source_competition_id		—
+fbref_player_misc	source_season_id	VARCHAR	column	fbref_player_season_misc	source_season_id	fbref_player_season_misc.season	—
+fbref_player_playingtime	rk	VARCHAR	excluded				служебный порядковый номер строки в HTML-таблице FBref
+fbref_player_playingtime	player	VARCHAR	column	fbref_player_season_playing_time	player_name	fbref_player_season_playing_time.player_key	—
+fbref_player_playingtime	nation	VARCHAR	column	fbref_player_season_playing_time	nation_raw	fbref_player_season_playing_time.nation_code	—
+fbref_player_playingtime	pos	VARCHAR	column	fbref_player_season_playing_time	position		—
+fbref_player_playingtime	squad	VARCHAR	column	fbref_player_season_playing_time	squad		—
+fbref_player_playingtime	age	VARCHAR	column	fbref_player_season_playing_time	age_raw	fbref_player_season_playing_time.age_years,fbref_player_season_playing_time.age_days	—
+fbref_player_playingtime	born	VARCHAR	column	fbref_player_season_playing_time	birth_year		—
+fbref_player_playingtime	mp	VARCHAR	column	fbref_player_season_playing_time	matches_played		—
+fbref_player_playingtime	min	VARCHAR	column	fbref_player_season_playing_time	minutes		—
+fbref_player_playingtime	mn/mp	VARCHAR	column	fbref_player_season_playing_time	minutes_per_match		—
+fbref_player_playingtime	min%	VARCHAR	column	fbref_player_season_playing_time	minutes_pct		—
+fbref_player_playingtime	90s	VARCHAR	column	fbref_player_season_playing_time	minutes_90s		—
+fbref_player_playingtime	starts	VARCHAR	column	fbref_player_season_playing_time	starts		—
+fbref_player_playingtime	mn/start	VARCHAR	column	fbref_player_season_playing_time	minutes_per_start		—
+fbref_player_playingtime	compl	VARCHAR	column	fbref_player_season_playing_time	complete_matches		—
+fbref_player_playingtime	subs	VARCHAR	column	fbref_player_season_playing_time	subs		—
+fbref_player_playingtime	mn/sub	VARCHAR	column	fbref_player_season_playing_time	minutes_per_sub		—
+fbref_player_playingtime	unsub	VARCHAR	column	fbref_player_season_playing_time	unused_subs		—
+fbref_player_playingtime	ppm	VARCHAR	column	fbref_player_season_playing_time	points_per_match		—
+fbref_player_playingtime	ong	VARCHAR	column	fbref_player_season_playing_time	on_goals		—
+fbref_player_playingtime	onga	VARCHAR	column	fbref_player_season_playing_time	on_goals_against		—
+fbref_player_playingtime	+/-	VARCHAR	column	fbref_player_season_playing_time	plus_minus		—
+fbref_player_playingtime	+/-90	VARCHAR	column	fbref_player_season_playing_time	plus_minus_per90		—
+fbref_player_playingtime	on-off	VARCHAR	column	fbref_player_season_playing_time	on_off_per90		—
+fbref_player_playingtime	matches	VARCHAR	excluded				текст HTML-ссылки 'Matches', не статистическая метрика
+fbref_player_playingtime	player_id	VARCHAR	column	fbref_player_season_playing_time	player_id	fbref_player_season_playing_time.player_key	—
+fbref_player_playingtime	league	VARCHAR	column	fbref_player_season_playing_time	league		—
+fbref_player_playingtime	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_player_playingtime	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_player_playingtime	_source	VARCHAR	lineage	fbref_player_season_playing_time	_bronze_source		—
+fbref_player_playingtime	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_player_playingtime	_ingested_at	TIMESTAMP(6)	lineage	fbref_player_season_playing_time	_bronze_ingested_at		—
+fbref_player_playingtime	_batch_id	VARCHAR	lineage	fbref_player_season_playing_time	_bronze_batch_id		—
+fbref_player_playingtime	source_competition_id	VARCHAR	column	fbref_player_season_playing_time	source_competition_id		—
+fbref_player_playingtime	source_season_id	VARCHAR	column	fbref_player_season_playing_time	source_season_id	fbref_player_season_playing_time.season	—
+fbref_keeper_keeper	rk	VARCHAR	excluded				служебный порядковый номер строки в HTML-таблице FBref
+fbref_keeper_keeper	player	VARCHAR	column	fbref_keeper_season_stats	player_name	fbref_keeper_season_stats.player_key	—
+fbref_keeper_keeper	nation	VARCHAR	column	fbref_keeper_season_stats	nation_raw	fbref_keeper_season_stats.nation_code	—
+fbref_keeper_keeper	pos	VARCHAR	column	fbref_keeper_season_stats	position		—
+fbref_keeper_keeper	squad	VARCHAR	column	fbref_keeper_season_stats	squad		—
+fbref_keeper_keeper	age	VARCHAR	column	fbref_keeper_season_stats	age_raw	fbref_keeper_season_stats.age_years,fbref_keeper_season_stats.age_days	—
+fbref_keeper_keeper	born	VARCHAR	column	fbref_keeper_season_stats	birth_year		—
+fbref_keeper_keeper	mp	VARCHAR	column	fbref_keeper_season_stats	matches_played		—
+fbref_keeper_keeper	starts	VARCHAR	column	fbref_keeper_season_stats	starts		—
+fbref_keeper_keeper	min	VARCHAR	column	fbref_keeper_season_stats	minutes		—
+fbref_keeper_keeper	90s	VARCHAR	column	fbref_keeper_season_stats	minutes_90s		—
+fbref_keeper_keeper	ga	VARCHAR	column	fbref_keeper_season_stats	goals_against		—
+fbref_keeper_keeper	ga90	VARCHAR	column	fbref_keeper_season_stats	goals_against_per90		—
+fbref_keeper_keeper	sota	VARCHAR	column	fbref_keeper_season_stats	shots_on_target_against		—
+fbref_keeper_keeper	saves	VARCHAR	column	fbref_keeper_season_stats	saves		—
+fbref_keeper_keeper	save%	VARCHAR	column	fbref_keeper_season_stats	save_pct		—
+fbref_keeper_keeper	w	VARCHAR	column	fbref_keeper_season_stats	wins		—
+fbref_keeper_keeper	d	VARCHAR	column	fbref_keeper_season_stats	draws		—
+fbref_keeper_keeper	l	VARCHAR	column	fbref_keeper_season_stats	losses		—
+fbref_keeper_keeper	cs	VARCHAR	column	fbref_keeper_season_stats	clean_sheets		—
+fbref_keeper_keeper	cs%	VARCHAR	column	fbref_keeper_season_stats	clean_sheet_pct		—
+fbref_keeper_keeper	pkatt	VARCHAR	column	fbref_keeper_season_stats	penalties_faced		—
+fbref_keeper_keeper	pka	VARCHAR	column	fbref_keeper_season_stats	penalties_allowed		—
+fbref_keeper_keeper	pksv	VARCHAR	column	fbref_keeper_season_stats	penalties_saved		—
+fbref_keeper_keeper	pkm	VARCHAR	column	fbref_keeper_season_stats	penalties_missed		—
+fbref_keeper_keeper	save%_1	VARCHAR	column	fbref_keeper_season_stats	pk_save_pct		—
+fbref_keeper_keeper	matches	VARCHAR	excluded				текст HTML-ссылки 'Matches', не статистическая метрика
+fbref_keeper_keeper	player_id	VARCHAR	column	fbref_keeper_season_stats	player_id	fbref_keeper_season_stats.player_key	—
+fbref_keeper_keeper	league	VARCHAR	column	fbref_keeper_season_stats	league		—
+fbref_keeper_keeper	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_keeper_keeper	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_keeper_keeper	_source	VARCHAR	lineage	fbref_keeper_season_stats	_bronze_source		—
+fbref_keeper_keeper	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_keeper_keeper	_ingested_at	TIMESTAMP(6)	lineage	fbref_keeper_season_stats	_bronze_ingested_at		—
+fbref_keeper_keeper	_batch_id	VARCHAR	lineage	fbref_keeper_season_stats	_bronze_batch_id		—
+fbref_keeper_keeper	club	VARCHAR	excluded				пустой/дублирующий синоним squad из legacy-разметки
+fbref_keeper_keeper	source_competition_id	VARCHAR	column	fbref_keeper_season_stats	source_competition_id		—
+fbref_keeper_keeper	source_season_id	VARCHAR	column	fbref_keeper_season_stats	source_season_id	fbref_keeper_season_stats.season	—
+fbref_team_stats	squad	VARCHAR	column	fbref_team_season_stats	squad	fbref_team_season_stats.team_key	—
+fbref_team_stats	# pl	BIGINT	column	fbref_team_season_stats	players_used		—
+fbref_team_stats	age	DOUBLE	column	fbref_team_season_stats	avg_age		—
+fbref_team_stats	poss	DOUBLE	column	fbref_team_season_stats	possession_pct		—
+fbref_team_stats	mp	BIGINT	column	fbref_team_season_stats	matches_played		—
+fbref_team_stats	starts	BIGINT	column	fbref_team_season_stats	starts		—
+fbref_team_stats	min	BIGINT	column	fbref_team_season_stats	minutes		—
+fbref_team_stats	90s	DOUBLE	column	fbref_team_season_stats	minutes_90s		—
+fbref_team_stats	gls	BIGINT	column	fbref_team_season_stats	goals		—
+fbref_team_stats	ast	BIGINT	column	fbref_team_season_stats	assists		—
+fbref_team_stats	g+a	BIGINT	column	fbref_team_season_stats	goals_assists		—
+fbref_team_stats	g-pk	BIGINT	column	fbref_team_season_stats	non_penalty_goals		—
+fbref_team_stats	pk	BIGINT	column	fbref_team_season_stats	penalty_goals		—
+fbref_team_stats	pkatt	BIGINT	column	fbref_team_season_stats	penalty_attempts		—
+fbref_team_stats	crdy	BIGINT	column	fbref_team_season_stats	yellow_cards		—
+fbref_team_stats	crdr	BIGINT	column	fbref_team_season_stats	red_cards		—
+fbref_team_stats	gls_1	DOUBLE	column	fbref_team_season_stats	goals_per90		—
+fbref_team_stats	ast_1	DOUBLE	column	fbref_team_season_stats	assists_per90		—
+fbref_team_stats	g+a_1	DOUBLE	column	fbref_team_season_stats	goals_assists_per90		—
+fbref_team_stats	g-pk_1	DOUBLE	column	fbref_team_season_stats	non_penalty_goals_per90		—
+fbref_team_stats	g+a-pk	DOUBLE	column	fbref_team_season_stats	non_penalty_goals_assists_per90		—
+fbref_team_stats	team_id	VARCHAR	column	fbref_team_season_stats	team_id	fbref_team_season_stats.team_key	—
+fbref_team_stats	league	VARCHAR	column	fbref_team_season_stats	league		—
+fbref_team_stats	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_team_stats	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_team_stats	_source	VARCHAR	lineage	fbref_team_season_stats	_bronze_source		—
+fbref_team_stats	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_team_stats	_ingested_at	TIMESTAMP(6)	lineage	fbref_team_season_stats	_bronze_ingested_at		—
+fbref_team_stats	_batch_id	VARCHAR	lineage	fbref_team_season_stats	_bronze_batch_id		—
+fbref_team_stats	source_competition_id	VARCHAR	column	fbref_team_season_stats	source_competition_id		—
+fbref_team_stats	source_season_id	VARCHAR	column	fbref_team_season_stats	source_season_id	fbref_team_season_stats.season	—
+fbref_team_shooting	squad	VARCHAR	column	fbref_team_season_shooting	squad	fbref_team_season_shooting.team_key	—
+fbref_team_shooting	# pl	BIGINT	column	fbref_team_season_shooting	players_used		—
+fbref_team_shooting	90s	DOUBLE	column	fbref_team_season_shooting	minutes_90s		—
+fbref_team_shooting	gls	BIGINT	column	fbref_team_season_shooting	goals		—
+fbref_team_shooting	sh	BIGINT	column	fbref_team_season_shooting	shots		—
+fbref_team_shooting	sot	BIGINT	column	fbref_team_season_shooting	shots_on_target		—
+fbref_team_shooting	sot%	DOUBLE	column	fbref_team_season_shooting	shots_on_target_pct		—
+fbref_team_shooting	sh/90	DOUBLE	column	fbref_team_season_shooting	shots_per90		—
+fbref_team_shooting	sot/90	DOUBLE	column	fbref_team_season_shooting	shots_on_target_per90		—
+fbref_team_shooting	g/sh	DOUBLE	column	fbref_team_season_shooting	goals_per_shot		—
+fbref_team_shooting	g/sot	DOUBLE	column	fbref_team_season_shooting	goals_per_sot		—
+fbref_team_shooting	pk	BIGINT	column	fbref_team_season_shooting	penalty_goals		—
+fbref_team_shooting	pkatt	BIGINT	column	fbref_team_season_shooting	penalty_attempts		—
+fbref_team_shooting	team_id	VARCHAR	column	fbref_team_season_shooting	team_id	fbref_team_season_shooting.team_key	—
+fbref_team_shooting	league	VARCHAR	column	fbref_team_season_shooting	league		—
+fbref_team_shooting	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_team_shooting	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_team_shooting	_source	VARCHAR	lineage	fbref_team_season_shooting	_bronze_source		—
+fbref_team_shooting	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_team_shooting	_ingested_at	TIMESTAMP(6)	lineage	fbref_team_season_shooting	_bronze_ingested_at		—
+fbref_team_shooting	_batch_id	VARCHAR	lineage	fbref_team_season_shooting	_bronze_batch_id		—
+fbref_team_shooting	source_competition_id	VARCHAR	column	fbref_team_season_shooting	source_competition_id		—
+fbref_team_shooting	source_season_id	VARCHAR	column	fbref_team_season_shooting	source_season_id	fbref_team_season_shooting.season	—
+fbref_team_misc	squad	VARCHAR	column	fbref_team_season_misc	squad	fbref_team_season_misc.team_key	—
+fbref_team_misc	# pl	BIGINT	column	fbref_team_season_misc	players_used		—
+fbref_team_misc	90s	DOUBLE	column	fbref_team_season_misc	minutes_90s		—
+fbref_team_misc	crdy	BIGINT	column	fbref_team_season_misc	yellow_cards		—
+fbref_team_misc	crdr	BIGINT	column	fbref_team_season_misc	red_cards		—
+fbref_team_misc	2crdy	BIGINT	column	fbref_team_season_misc	second_yellow_cards		—
+fbref_team_misc	fls	BIGINT	column	fbref_team_season_misc	fouls_committed		—
+fbref_team_misc	fld	BIGINT	column	fbref_team_season_misc	fouls_drawn		—
+fbref_team_misc	off	BIGINT	column	fbref_team_season_misc	offsides		—
+fbref_team_misc	crs	BIGINT	column	fbref_team_season_misc	crosses		—
+fbref_team_misc	int	BIGINT	column	fbref_team_season_misc	interceptions		—
+fbref_team_misc	tklw	BIGINT	column	fbref_team_season_misc	tackles_won		—
+fbref_team_misc	pkwon	DOUBLE	column	fbref_team_season_misc	penalties_won		—
+fbref_team_misc	pkcon	DOUBLE	column	fbref_team_season_misc	penalties_conceded		—
+fbref_team_misc	og	BIGINT	column	fbref_team_season_misc	own_goals		—
+fbref_team_misc	team_id	VARCHAR	column	fbref_team_season_misc	team_id	fbref_team_season_misc.team_key	—
+fbref_team_misc	league	VARCHAR	column	fbref_team_season_misc	league		—
+fbref_team_misc	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_team_misc	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_team_misc	_source	VARCHAR	lineage	fbref_team_season_misc	_bronze_source		—
+fbref_team_misc	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_team_misc	_ingested_at	TIMESTAMP(6)	lineage	fbref_team_season_misc	_bronze_ingested_at		—
+fbref_team_misc	_batch_id	VARCHAR	lineage	fbref_team_season_misc	_bronze_batch_id		—
+fbref_team_misc	source_competition_id	VARCHAR	column	fbref_team_season_misc	source_competition_id		—
+fbref_team_misc	source_season_id	VARCHAR	column	fbref_team_season_misc	source_season_id	fbref_team_season_misc.season	—
+fbref_team_playingtime	squad	VARCHAR	column	fbref_team_season_playing_time	squad	fbref_team_season_playing_time.team_key	—
+fbref_team_playingtime	# pl	BIGINT	column	fbref_team_season_playing_time	players_used		—
+fbref_team_playingtime	age	DOUBLE	column	fbref_team_season_playing_time	avg_age		—
+fbref_team_playingtime	mp	BIGINT	column	fbref_team_season_playing_time	matches_played		—
+fbref_team_playingtime	min	BIGINT	column	fbref_team_season_playing_time	minutes		—
+fbref_team_playingtime	mn/mp	BIGINT	column	fbref_team_season_playing_time	minutes_per_match		—
+fbref_team_playingtime	min%	BIGINT	column	fbref_team_season_playing_time	minutes_pct		—
+fbref_team_playingtime	90s	DOUBLE	column	fbref_team_season_playing_time	minutes_90s		—
+fbref_team_playingtime	starts	BIGINT	column	fbref_team_season_playing_time	starts		—
+fbref_team_playingtime	mn/start	BIGINT	column	fbref_team_season_playing_time	minutes_per_start		—
+fbref_team_playingtime	compl	BIGINT	column	fbref_team_season_playing_time	complete_matches		—
+fbref_team_playingtime	subs	BIGINT	column	fbref_team_season_playing_time	subs		—
+fbref_team_playingtime	mn/sub	BIGINT	column	fbref_team_season_playing_time	minutes_per_sub		—
+fbref_team_playingtime	unsub	BIGINT	column	fbref_team_season_playing_time	unused_subs		—
+fbref_team_playingtime	ppm	DOUBLE	column	fbref_team_season_playing_time	points_per_match		—
+fbref_team_playingtime	ong	BIGINT	column	fbref_team_season_playing_time	on_goals		—
+fbref_team_playingtime	onga	BIGINT	column	fbref_team_season_playing_time	on_goals_against		—
+fbref_team_playingtime	+/-	BIGINT	column	fbref_team_season_playing_time	plus_minus		—
+fbref_team_playingtime	+/-90	DOUBLE	column	fbref_team_season_playing_time	plus_minus_per90		—
+fbref_team_playingtime	team_id	VARCHAR	column	fbref_team_season_playing_time	team_id	fbref_team_season_playing_time.team_key	—
+fbref_team_playingtime	league	VARCHAR	column	fbref_team_season_playing_time	league		—
+fbref_team_playingtime	season	BIGINT	excluded				устаревший BIGINT год старта (#404); Silver строит VARCHAR slug из source_season_id
+fbref_team_playingtime	stat_type	VARCHAR	excluded				константа маршрута парсера, дублирует имя таблицы Silver
+fbref_team_playingtime	_source	VARCHAR	lineage	fbref_team_season_playing_time	_bronze_source		—
+fbref_team_playingtime	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer (дублируется именем таблицы)
+fbref_team_playingtime	_ingested_at	TIMESTAMP(6)	lineage	fbref_team_season_playing_time	_bronze_ingested_at		—
+fbref_team_playingtime	_batch_id	VARCHAR	lineage	fbref_team_season_playing_time	_bronze_batch_id		—
+fbref_team_playingtime	source_competition_id	VARCHAR	column	fbref_team_season_playing_time	source_competition_id		—
+fbref_team_playingtime	source_season_id	VARCHAR	column	fbref_team_season_playing_time	source_season_id	fbref_team_season_playing_time.season	—
