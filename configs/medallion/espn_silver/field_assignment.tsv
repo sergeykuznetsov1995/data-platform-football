@@ -1,0 +1,207 @@
+bronze_table	bronze_column	bronze_type	assignment	silver_table	silver_column	secondary_targets	reason
+espn_match	competition_slug	VARCHAR	column	espn_matches	competition_slug		—
+espn_match	season_year	INTEGER	column	espn_matches	season_year	espn_matches.season_slug	—
+espn_match	event_id	BIGINT	column	espn_matches	event_id		—
+espn_match	kickoff	TIMESTAMP(6)	column	espn_matches	kickoff_utc	espn_matches.match_date,espn_matches.season_slug	—
+espn_match	kickoff_confirmed	BOOLEAN	column	espn_matches	kickoff_confirmed		—
+espn_match	status	VARCHAR	column	espn_matches	status		—
+espn_match	status_map_version	VARCHAR	column	espn_matches	status_map_version		—
+espn_match	terminal	BOOLEAN	column	espn_matches	terminal		—
+espn_match	played_final	BOOLEAN	column	espn_matches	played_final		—
+espn_match	terminal_nonplayed	BOOLEAN	column	espn_matches	terminal_nonplayed		—
+espn_match	home_team_id	BIGINT	column	espn_matches	home_team_id		—
+espn_match	home_team	VARCHAR	column	espn_matches	home_team_name		—
+espn_match	away_team_id	BIGINT	column	espn_matches	away_team_id		—
+espn_match	away_team	VARCHAR	column	espn_matches	away_team_name		—
+espn_match	home_score	INTEGER	column	espn_matches	home_score		—
+espn_match	away_score	INTEGER	column	espn_matches	away_score		—
+espn_match	home_score_h1	INTEGER	column	espn_matches	home_score_h1		—
+espn_match	away_score_h1	INTEGER	column	espn_matches	away_score_h1		—
+espn_match	home_score_h2	INTEGER	column	espn_matches	home_score_h2		—
+espn_match	away_score_h2	INTEGER	column	espn_matches	away_score_h2		—
+espn_match	home_score_et	INTEGER	column	espn_matches	home_score_et		—
+espn_match	away_score_et	INTEGER	column	espn_matches	away_score_et		—
+espn_match	home_shootout	INTEGER	column	espn_matches	home_shootout		—
+espn_match	away_shootout	INTEGER	column	espn_matches	away_shootout		—
+espn_match	home_aggregate	INTEGER	column	espn_matches	home_aggregate		—
+espn_match	away_aggregate	INTEGER	column	espn_matches	away_aggregate		—
+espn_match	leg	INTEGER	column	espn_matches	leg		—
+espn_match	advance_team_id	BIGINT	column	espn_matches	advance_team_id		—
+espn_match	home_formation	VARCHAR	column	espn_matches	home_formation		—
+espn_match	away_formation	VARCHAR	column	espn_matches	away_formation		—
+espn_match	venue_id	BIGINT	column	espn_matches	venue_id		—
+espn_match	venue	VARCHAR	column	espn_matches	venue_name		—
+espn_match	attendance	BIGINT	column	espn_matches	attendance		—
+espn_match	referee	VARCHAR	column	espn_matches	referee_name		—
+espn_match	season_type_id	INTEGER	column	espn_matches	season_type_id		—
+espn_match	season_type_name	VARCHAR	column	espn_matches	season_type_name		—
+espn_match	stage_slug	VARCHAR	column	espn_matches	stage_slug		—
+espn_match	group_name	VARCHAR	column	espn_matches	group_name		—
+espn_match	season_start_date	DATE	column	espn_matches	season_start_date	espn_matches.season_slug	—
+espn_match	season_end_date	DATE	column	espn_matches	season_end_date	espn_matches.season_slug	—
+espn_match	officials_json	VARCHAR	raw	espn_matches	officials_json		полный список судей матча из Summary gameInfo.officials сохраняется в raw_json
+espn_match	disposition	VARCHAR	column	espn_matches	disposition		—
+espn_match	anomalies	VARCHAR	raw	espn_matches	anomalies_json		JSON-массив классов аномалий состава Summary сохраняется в raw_json
+espn_match	reason	VARCHAR	column	espn_matches	reason		—
+espn_match	lineup_state	VARCHAR	column	espn_matches	lineup_state	espn_matches.has_lineup	—
+espn_match	team_stats_state	VARCHAR	column	espn_matches	team_stats_state	espn_matches.has_team_stats	—
+espn_match	events_state	VARCHAR	column	espn_matches	events_state	espn_matches.has_events	—
+espn_match	deep_state	VARCHAR	column	espn_matches	deep_state	espn_matches.has_deep_completed	также ограждает espn_match_plays, espn_match_team_deep_stats и espn_match_player_deep_stats
+espn_match	duplicate_of	VARCHAR	column	espn_matches	duplicate_of	espn_matches.is_duplicate_edition	—
+espn_match	parse_state	VARCHAR	column	espn_matches	parse_state		—
+espn_match	first_fetched_at	TIMESTAMP(6)	column	espn_matches	first_fetched_at		—
+espn_match	rechecked_at	TIMESTAMP(6)	column	espn_matches	rechecked_at		—
+espn_match	first_published_at	TIMESTAMP(6)	column	espn_matches	first_published_at		—
+espn_match	status_checked_at	TIMESTAMP(6)	column	espn_matches	status_checked_at		—
+espn_match	_source	VARCHAR	excluded				константный литерал 'espn' во всех таблицах контура; идентичность источника задана префиксом таблиц espn_* и source: espn в core_schema.yaml
+espn_match	_ingested_at	TIMESTAMP(6)	lineage	espn_matches	_bronze_ingested_at		—
+espn_match	_batch_id	VARCHAR	lineage	espn_matches	_bronze_batch_id		—
+espn_match	_source_fetched_at	TIMESTAMP(6)	lineage	espn_matches	_bronze_fetched_at		—
+espn_match	raw_uri	VARCHAR	lineage	espn_matches	_raw_uri		—
+espn_match	raw_sha256	VARCHAR	excluded				контрольная сумма raw-store, уже закодированная в content-addressed пути _raw_uri (objects/sha256/<xx>/<sha256>.json.gz); используется только при перепарсинге Bronze
+espn_match	parser_version	VARCHAR	lineage	espn_matches	_parser_version		—
+espn_match_lineup	competition_slug	VARCHAR	column	espn_match_lineups	competition_slug	espn_match_player_deep_stats.competition_slug	—
+espn_match_lineup	season_year	INTEGER	column	espn_match_lineups	season_year	espn_match_player_deep_stats.season_year	—
+espn_match_lineup	event_id	BIGINT	column	espn_match_lineups	event_id	espn_match_player_deep_stats.event_id	—
+espn_match_lineup	team_id	BIGINT	column	espn_match_lineups	team_id	espn_match_player_deep_stats.team_id	—
+espn_match_lineup	team	VARCHAR	column	espn_match_lineups	team_name		—
+espn_match_lineup	home_away	VARCHAR	column	espn_match_lineups	side	espn_match_lineups.is_home,espn_match_player_deep_stats.side	—
+espn_match_lineup	athlete_id	BIGINT	column	espn_match_lineups	athlete_id	espn_match_player_deep_stats.athlete_id	—
+espn_match_lineup	player	VARCHAR	column	espn_match_lineups	player_name		—
+espn_match_lineup	jersey	VARCHAR	column	espn_match_lineups	jersey_raw	espn_match_lineups.jersey_number	TRY_CAST в INTEGER jersey_number с сохранением исходного текста jersey_raw
+espn_match_lineup	position	VARCHAR	column	espn_match_lineups	position		—
+espn_match_lineup	formation_place	VARCHAR	column	espn_match_lineups	formation_place_raw	espn_match_lineups.formation_place	TRY_CAST в INTEGER formation_place с сохранением исходного текста formation_place_raw
+espn_match_lineup	starter	BOOLEAN	column	espn_match_lineups	starter		—
+espn_match_lineup	subbed_in	BOOLEAN	column	espn_match_lineups	subbed_in		—
+espn_match_lineup	subbed_out	BOOLEAN	column	espn_match_lineups	subbed_out		—
+espn_match_lineup	sub_in	VARCHAR	column	espn_match_lineups	sub_in_raw	espn_match_lineups.sub_in_minute,espn_match_lineups.sub_in_added_minute	исходная метка выхода ('start'/минута) + fallback для числовых минут замены
+espn_match_lineup	sub_out	VARCHAR	column	espn_match_lineups	sub_out_raw	espn_match_lineups.sub_out_minute,espn_match_lineups.sub_out_added_minute	исходная метка ухода ('end'/минута) + fallback для числовых минут замены
+espn_match_lineup	replaced_athlete_id	BIGINT	column	espn_match_lineups	replaced_athlete_id		—
+espn_match_lineup	appearances	DOUBLE	column	espn_match_lineups	appearances		—
+espn_match_lineup	fouls_committed	DOUBLE	column	espn_match_lineups	fouls_committed		—
+espn_match_lineup	fouls_suffered	DOUBLE	column	espn_match_lineups	fouls_suffered		—
+espn_match_lineup	goal_assists	DOUBLE	column	espn_match_lineups	goal_assists		—
+espn_match_lineup	goals_conceded	DOUBLE	column	espn_match_lineups	goals_conceded		—
+espn_match_lineup	offsides	DOUBLE	column	espn_match_lineups	offsides		—
+espn_match_lineup	own_goals	DOUBLE	column	espn_match_lineups	own_goals		—
+espn_match_lineup	red_cards	DOUBLE	column	espn_match_lineups	red_cards		—
+espn_match_lineup	saves	DOUBLE	column	espn_match_lineups	saves		—
+espn_match_lineup	shots_faced	DOUBLE	column	espn_match_lineups	shots_faced		—
+espn_match_lineup	shots_on_target	DOUBLE	column	espn_match_lineups	shots_on_target		—
+espn_match_lineup	sub_ins	DOUBLE	column	espn_match_lineups	sub_ins		—
+espn_match_lineup	total_goals	DOUBLE	column	espn_match_lineups	total_goals		—
+espn_match_lineup	total_shots	DOUBLE	column	espn_match_lineups	total_shots		—
+espn_match_lineup	yellow_cards	DOUBLE	column	espn_match_lineups	yellow_cards		—
+espn_match_lineup	substitutions_json	VARCHAR	raw	espn_match_lineups	substitutions_json	espn_match_lineups.sub_in_minute,espn_match_lineups.sub_in_added_minute,espn_match_lineups.sub_out_minute,espn_match_lineups.sub_out_added_minute	сырой JSON замен сохраняется в raw_json и даёт clock.displayValue для разбора минут
+espn_match_lineup	lineup_anomaly	BOOLEAN	column	espn_match_lineups	lineup_anomaly		—
+espn_match_lineup	deep_stats_json	VARCHAR	column	espn_match_player_deep_stats	stat_value	espn_match_lineups.has_deep_stats,espn_match_player_deep_stats.stat_category,espn_match_player_deep_stats.stat_name,espn_match_player_deep_stats.stat_abbreviation,espn_match_player_deep_stats.stat_display_value,espn_match_player_deep_stats.has_xg	конверт deep игрока разворачивается в EAV espn_match_player_deep_stats + флаг has_deep_stats в espn_match_lineups
+espn_match_lineup	_source	VARCHAR	excluded				константный литерал 'espn' во всех таблицах контура; идентичность источника задана префиксом таблиц espn_* и source: espn в core_schema.yaml
+espn_match_lineup	_ingested_at	TIMESTAMP(6)	lineage	espn_match_lineups	_bronze_ingested_at	espn_match_player_deep_stats._bronze_ingested_at	—
+espn_match_lineup	_batch_id	VARCHAR	lineage	espn_match_lineups	_bronze_batch_id	espn_match_player_deep_stats._bronze_batch_id	—
+espn_match_lineup	_source_fetched_at	TIMESTAMP(6)	lineage	espn_match_lineups	_bronze_fetched_at	espn_match_player_deep_stats._bronze_fetched_at	—
+espn_match_lineup	raw_uri	VARCHAR	lineage	espn_match_lineups	_raw_uri	espn_match_player_deep_stats._raw_uri	—
+espn_match_lineup	raw_sha256	VARCHAR	excluded				контрольная сумма raw-store, уже закодированная в content-addressed пути _raw_uri (objects/sha256/<xx>/<sha256>.json.gz); используется только при перепарсинге Bronze
+espn_match_lineup	parser_version	VARCHAR	lineage	espn_match_lineups	_parser_version	espn_match_player_deep_stats._parser_version	—
+espn_team_stats	competition_slug	VARCHAR	column	espn_match_teams	competition_slug	espn_match_team_deep_stats.competition_slug	—
+espn_team_stats	season_year	INTEGER	column	espn_match_teams	season_year	espn_match_team_deep_stats.season_year	—
+espn_team_stats	event_id	BIGINT	column	espn_match_teams	event_id	espn_match_team_deep_stats.event_id	—
+espn_team_stats	team_id	BIGINT	column	espn_match_teams	team_id	espn_match_team_deep_stats.team_id	—
+espn_team_stats	team	VARCHAR	column	espn_match_teams	team_name		—
+espn_team_stats	home_away	VARCHAR	column	espn_match_teams	side	espn_match_teams.is_home,espn_match_team_deep_stats.side	—
+espn_team_stats	formation	VARCHAR	column	espn_match_teams	formation		—
+espn_team_stats	accurate_crosses	DOUBLE	column	espn_match_teams	accurate_crosses		—
+espn_team_stats	accurate_long_balls	DOUBLE	column	espn_match_teams	accurate_long_balls		—
+espn_team_stats	accurate_passes	DOUBLE	column	espn_match_teams	accurate_passes		—
+espn_team_stats	blocked_shots	DOUBLE	column	espn_match_teams	blocked_shots		—
+espn_team_stats	cross_pct	DOUBLE	column	espn_match_teams	cross_pct		—
+espn_team_stats	effective_clearance	DOUBLE	column	espn_match_teams	effective_clearance		—
+espn_team_stats	effective_tackles	DOUBLE	column	espn_match_teams	effective_tackles		—
+espn_team_stats	fouls_committed	DOUBLE	column	espn_match_teams	fouls_committed		—
+espn_team_stats	interceptions	DOUBLE	column	espn_match_teams	interceptions		—
+espn_team_stats	longball_pct	DOUBLE	column	espn_match_teams	longball_pct		—
+espn_team_stats	offsides	DOUBLE	column	espn_match_teams	offsides		—
+espn_team_stats	pass_pct	DOUBLE	column	espn_match_teams	pass_pct		—
+espn_team_stats	penalty_kick_goals	DOUBLE	column	espn_match_teams	penalty_kick_goals		—
+espn_team_stats	penalty_kick_shots	DOUBLE	column	espn_match_teams	penalty_kick_shots		—
+espn_team_stats	possession_pct	DOUBLE	column	espn_match_teams	possession_pct		—
+espn_team_stats	red_cards	DOUBLE	column	espn_match_teams	red_cards		—
+espn_team_stats	saves	DOUBLE	column	espn_match_teams	saves		—
+espn_team_stats	shot_pct	DOUBLE	column	espn_match_teams	shot_pct		—
+espn_team_stats	shots_on_target	DOUBLE	column	espn_match_teams	shots_on_target		—
+espn_team_stats	tackle_pct	DOUBLE	column	espn_match_teams	tackle_pct		—
+espn_team_stats	total_clearance	DOUBLE	column	espn_match_teams	total_clearance		—
+espn_team_stats	total_crosses	DOUBLE	column	espn_match_teams	total_crosses		—
+espn_team_stats	total_long_balls	DOUBLE	column	espn_match_teams	total_long_balls		—
+espn_team_stats	total_passes	DOUBLE	column	espn_match_teams	total_passes		—
+espn_team_stats	total_shots	DOUBLE	column	espn_match_teams	total_shots		—
+espn_team_stats	total_tackles	DOUBLE	column	espn_match_teams	total_tackles		—
+espn_team_stats	won_corners	DOUBLE	column	espn_match_teams	won_corners		—
+espn_team_stats	yellow_cards	DOUBLE	column	espn_match_teams	yellow_cards		—
+espn_team_stats	team_stats_state	VARCHAR	column	espn_match_teams	team_stats_state		—
+espn_team_stats	deep_stats_json	VARCHAR	column	espn_match_team_deep_stats	stat_value	espn_match_teams.has_deep_stats,espn_match_teams.deep_parser_version,espn_match_teams.deep_has_xg,espn_match_teams.deep_players_state,espn_match_teams.deep_unused_athlete_ids_json,espn_match_teams.deep_manifest_json,espn_match_teams.deep_roster_manifest_json,espn_match_team_deep_stats.stat_category,espn_match_team_deep_stats.stat_name,espn_match_team_deep_stats.stat_abbreviation,espn_match_team_deep_stats.stat_display_value,espn_match_team_deep_stats.has_xg	конверт deep команды даёт метаданные/манифесты на espn_match_teams и EAV метрик в espn_match_team_deep_stats
+espn_team_stats	_source	VARCHAR	excluded				константный литерал 'espn' во всех таблицах контура; идентичность источника задана префиксом таблиц espn_* и source: espn в core_schema.yaml
+espn_team_stats	_ingested_at	TIMESTAMP(6)	lineage	espn_match_teams	_bronze_ingested_at	espn_match_team_deep_stats._bronze_ingested_at	—
+espn_team_stats	_batch_id	VARCHAR	lineage	espn_match_teams	_bronze_batch_id	espn_match_team_deep_stats._bronze_batch_id	—
+espn_team_stats	_source_fetched_at	TIMESTAMP(6)	lineage	espn_match_teams	_bronze_fetched_at	espn_match_team_deep_stats._bronze_fetched_at	—
+espn_team_stats	raw_uri	VARCHAR	lineage	espn_match_teams	_raw_uri	espn_match_team_deep_stats._raw_uri	—
+espn_team_stats	raw_sha256	VARCHAR	excluded				контрольная сумма raw-store, уже закодированная в content-addressed пути _raw_uri (objects/sha256/<xx>/<sha256>.json.gz); используется только при перепарсинге Bronze
+espn_team_stats	parser_version	VARCHAR	lineage	espn_match_teams	_parser_version	espn_match_team_deep_stats._parser_version	—
+espn_match_events	competition_slug	VARCHAR	column	espn_match_events	competition_slug		—
+espn_match_events	season_year	INTEGER	column	espn_match_events	season_year		—
+espn_match_events	event_id	BIGINT	column	espn_match_events	event_id		—
+espn_match_events	kind	VARCHAR	column	espn_match_events	kind		—
+espn_match_events	event_key	VARCHAR	column	espn_match_events	event_key		—
+espn_match_events	play_id	VARCHAR	column	espn_match_events	play_id		—
+espn_match_events	sequence	BIGINT	column	espn_match_events	sequence		—
+espn_match_events	period	INTEGER	column	espn_match_events	period		—
+espn_match_events	clock_value	DOUBLE	column	espn_match_events	clock_seconds		—
+espn_match_events	clock_display	VARCHAR	column	espn_match_events	clock_display	espn_match_events.minute,espn_match_events.added_minute	разбор '90''+3''' в minute и added_minute с сохранением clock_display
+espn_match_events	team_id	BIGINT	column	espn_match_events	team_id		—
+espn_match_events	athlete_ids	VARCHAR	raw	espn_match_events	athlete_ids_json	espn_match_events.primary_athlete_id,espn_match_events.secondary_athlete_id	извлечение $[0]/$[1] в типизированные BIGINT с сохранением полного JSON-массива в raw_json
+espn_match_events	type_id	VARCHAR	column	espn_match_events	type_id		—
+espn_match_events	type_text	VARCHAR	column	espn_match_events	type_text		—
+espn_match_events	text	VARCHAR	column	espn_match_events	text		—
+espn_match_events	x	DOUBLE	column	espn_match_events	x		—
+espn_match_events	y	DOUBLE	column	espn_match_events	y		—
+espn_match_events	scoring_play	BOOLEAN	column	espn_match_events	scoring_play		—
+espn_match_events	red_card	BOOLEAN	column	espn_match_events	red_card		—
+espn_match_events	yellow_card	BOOLEAN	column	espn_match_events	yellow_card		—
+espn_match_events	penalty_kick	BOOLEAN	column	espn_match_events	penalty_kick		—
+espn_match_events	own_goal	BOOLEAN	column	espn_match_events	own_goal		—
+espn_match_events	home_score	INTEGER	column	espn_match_events	home_score		—
+espn_match_events	away_score	INTEGER	column	espn_match_events	away_score		—
+espn_match_events	_source	VARCHAR	excluded				константный литерал 'espn' во всех таблицах контура; идентичность источника задана префиксом таблиц espn_* и source: espn в core_schema.yaml
+espn_match_events	_ingested_at	TIMESTAMP(6)	lineage	espn_match_events	_bronze_ingested_at		—
+espn_match_events	_batch_id	VARCHAR	lineage	espn_match_events	_bronze_batch_id		—
+espn_match_events	_source_fetched_at	TIMESTAMP(6)	lineage	espn_match_events	_bronze_fetched_at		—
+espn_match_events	raw_uri	VARCHAR	lineage	espn_match_events	_raw_uri		—
+espn_match_events	raw_sha256	VARCHAR	excluded				контрольная сумма raw-store, уже закодированная в content-addressed пути _raw_uri (objects/sha256/<xx>/<sha256>.json.gz); используется только при перепарсинге Bronze
+espn_match_events	parser_version	VARCHAR	lineage	espn_match_events	_parser_version		—
+espn_plays	competition_slug	VARCHAR	column	espn_match_plays	competition_slug		—
+espn_plays	season_year	INTEGER	column	espn_match_plays	season_year		—
+espn_plays	event_id	BIGINT	column	espn_match_plays	event_id		—
+espn_plays	play_id	VARCHAR	column	espn_match_plays	play_id		—
+espn_plays	type_id	VARCHAR	column	espn_match_plays	type_id		—
+espn_plays	type_text	VARCHAR	column	espn_match_plays	type_text		—
+espn_plays	text	VARCHAR	column	espn_match_plays	text		—
+espn_plays	period	INTEGER	column	espn_match_plays	period		—
+espn_plays	clock_value	DOUBLE	column	espn_match_plays	clock_seconds		—
+espn_plays	clock_display	VARCHAR	column	espn_match_plays	clock_display	espn_match_plays.minute,espn_match_plays.added_minute	разбор '90''+3''' в minute и added_minute с сохранением clock_display
+espn_plays	team_id	BIGINT	column	espn_match_plays	team_id		—
+espn_plays	participants_json	VARCHAR	raw	espn_match_plays	participants_json	espn_match_plays.primary_athlete_id,espn_match_plays.primary_participant_type,espn_match_plays.secondary_athlete_id,espn_match_plays.secondary_participant_type	извлечение id и ролей первых двух участников из $ref/id с сохранением полного массива в raw_json
+espn_plays	x	DOUBLE	column	espn_match_plays	x		—
+espn_plays	y	DOUBLE	column	espn_match_plays	y		—
+espn_plays	x2	DOUBLE	column	espn_match_plays	x2		—
+espn_plays	y2	DOUBLE	column	espn_match_plays	y2		—
+espn_plays	goal_y	DOUBLE	column	espn_match_plays	goal_y		—
+espn_plays	goal_z	DOUBLE	column	espn_match_plays	goal_z		—
+espn_plays	xg	DOUBLE	column	espn_match_plays	xg		—
+espn_plays	xgot	DOUBLE	column	espn_match_plays	xgot		—
+espn_plays	flags_json	VARCHAR	column	espn_match_plays	scoring_play	espn_match_plays.red_card,espn_match_plays.yellow_card,espn_match_plays.penalty_kick,espn_match_plays.own_goal	распаковка всех 5 булевых ключей flags_json без остатка
+espn_plays	_source	VARCHAR	excluded				константный литерал 'espn' во всех таблицах контура; идентичность источника задана префиксом таблиц espn_* и source: espn в core_schema.yaml
+espn_plays	_ingested_at	TIMESTAMP(6)	lineage	espn_match_plays	_bronze_ingested_at		—
+espn_plays	_batch_id	VARCHAR	lineage	espn_match_plays	_bronze_batch_id		—
+espn_plays	_source_fetched_at	TIMESTAMP(6)	lineage	espn_match_plays	_bronze_fetched_at		—
+espn_plays	raw_uri	VARCHAR	lineage	espn_match_plays	_raw_uri		—
+espn_plays	raw_sha256	VARCHAR	excluded				контрольная сумма raw-store, уже закодированная в content-addressed пути _raw_uri (objects/sha256/<xx>/<sha256>.json.gz); используется только при перепарсинге Bronze
+espn_plays	parser_version	VARCHAR	lineage	espn_match_plays	_parser_version		—
