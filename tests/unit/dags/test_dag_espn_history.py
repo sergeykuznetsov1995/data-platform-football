@@ -42,7 +42,7 @@ def _task(task_id: str):
 def test_every_30_minutes_one_run_paused_on_creation(dag_module) -> None:
     kwargs = dag_module.dag._dag_kwargs
     assert kwargs["dag_id"] == "dag_espn_history"
-    assert kwargs["schedule"] == "*/30 * * * *"
+    assert kwargs["schedule"] == "7,37 * * * *"
     assert kwargs["max_active_runs"] == 1
     assert kwargs["catchup"] is False
     assert kwargs["is_paused_upon_creation"] is True
@@ -68,7 +68,7 @@ def test_runs_leave_a_delivery_window_between_them(dag_module, monkeypatch, tmp_
     # (not the task start), and the scheduler ends the DAG run at DAGRUN_TIMEOUT
     # at the latest, so the ticks :20 and :25 see no running history before the
     # next run at :30.
-    assert dag_module.SCHEDULE == "*/30 * * * *"
+    assert dag_module.SCHEDULE == "7,37 * * * *"
     start = datetime(2026, 10, 1, 3, 0, tzinfo=timezone.utc)
     task_start = start + timedelta(minutes=7)
     monkeypatch.setattr(history, "default_stop_file", lambda: tmp_path / "history.off")

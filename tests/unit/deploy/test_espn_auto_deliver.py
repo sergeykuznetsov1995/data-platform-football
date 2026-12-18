@@ -473,18 +473,36 @@ def test_rejected_sha_and_same_contour_are_not_retried(env):
 # ---------- окно ----------
 
 @pytest.mark.parametrize("now, wave", [
-    ("2026-10-01T03:00:00", "2026-10-01T06:00:00"),
-    ("2026-10-01T06:00:00", "2026-10-01T12:00:00"),
-    ("2026-10-01T23:55:00", "2026-10-02T00:00:00"),
+    ("2026-10-01T00:50:00", "2026-10-01T01:20:00"),
+    ("2026-10-01T03:00:00", "2026-10-01T07:20:00"),
+    ("2026-10-01T07:20:00", "2026-10-01T13:20:00"),
+    ("2026-10-01T19:25:00", "2026-10-02T01:20:00"),
 ])
 def test_next_wave(now, wave):
     tz = timezone.utc
     assert ad.next_wave(datetime.fromisoformat(now).replace(tzinfo=tz)) == datetime.fromisoformat(wave).replace(tzinfo=tz)
 
 
+def test_wave_slots_match_dag_espn_current_schedule():
+    dag_src = (ROOT / "deploy/espn/dags/dag_espn_current.py").read_text(encoding="utf-8")
+    tree = ast.parse(dag_src)
+    schedule = next(
+        node.value.value
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "SCHEDULE" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+    )
+    minute_field, hours_field, dom, month, dow = schedule.split()
+    assert (dom, month, dow) == ("*", "*", "*")
+    assert ad.WAVE_MINUTE == int(minute_field)
+    assert ad.WAVE_HOURS == tuple(int(h) for h in hours_field.split(","))
+
+
 @pytest.mark.parametrize("clock, running, busy", [
-    (datetime(2026, 10, 1, 5, 31, tzinfo=timezone.utc), 0, True),    # до волны 06:00 29 мин
-    (datetime(2026, 10, 1, 5, 30, tzinfo=timezone.utc), 0, False),   # ровно 30 мин
+    (datetime(2026, 10, 1, 6, 51, tzinfo=timezone.utc), 0, True),    # до волны 07:20 29 мин
+    (datetime(2026, 10, 1, 6, 50, tzinfo=timezone.utc), 0, False),   # ровно 30 мин до 07:20
+    (datetime(2026, 10, 1, 1, 15, tzinfo=timezone.utc), 0, True),    # за 5 мин до волны 01:20
     (datetime(2026, 10, 1, 3, 0, tzinfo=timezone.utc), 1, True),     # идёт волна
 ])
 def test_window_between_waves(env, clock, running, busy):

@@ -5,7 +5,7 @@
   самопроверка (хост-копия = master) → fetch → цель: master, потомок принятого SHA, не
   отклонённый, diff задевает пути контура → окно (нет running/queued dag_espn_current и
   dag_espn_history, в cron нет живого замера #1510, до волны
-  00/06/12/18 UTC ≥ 10 мин) → git archive → /root/espn-release-<sha> (ro) → [airflow-init при
+  01:20/07:20/13:20/19:20 UTC ≥ 30 мин) → git archive → /root/espn-release-<sha> (ro) → [airflow-init при
   смене pools.json] → up -d --no-deps --force-recreate scheduler/webserver → приёмка по metadb,
   байтам в контейнере, пулам и env → успех: пин; провал: тот же up на принятом, SHA → rejected.
 
@@ -57,7 +57,8 @@ ENTRY_MODULES = ("scrapers/espn/measure_pace.py", "scrapers/espn/reparse_raw.py"
 # Байты в контейнере = корню релиза: путь в корне → путь в контейнере.
 BYTE_CHECK = {"deploy/espn/dags": "/opt/airflow/dags", "scrapers/espn": "/opt/airflow/scrapers/espn"}
 DAGS_TARGET = "/opt/airflow/dags"
-WAVE_HOURS = (0, 6, 12, 18)
+WAVE_HOURS = (1, 7, 13, 19)
+WAVE_MINUTE = 20
 WINDOW = timedelta(minutes=30)   # запас до волны ≥ 2× потолка переключения (гриль 29.10; было 10 мин)
 ACCEPT_TIMEOUT_S = 420
 ACCEPT_POLL_S = 20
@@ -280,7 +281,7 @@ def contour_differs(h: Host, a: str, b: str) -> bool:
 # ---------- окно ----------
 
 def next_wave(now: datetime) -> datetime:
-    day = now.replace(minute=0, second=0, microsecond=0)
+    day = now.replace(minute=WAVE_MINUTE, second=0, microsecond=0)
     for days in (0, 1):
         for hour in WAVE_HOURS:
             wave = (day + timedelta(days=days)).replace(hour=hour)
