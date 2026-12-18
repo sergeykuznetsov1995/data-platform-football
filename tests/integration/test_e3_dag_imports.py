@@ -122,8 +122,9 @@ class TestE3DagImports:
                 f"Top-level task {tid!r} missing. Tasks: {sorted(task_ids)}"
             )
 
-        # TaskGroup-prefixed silver_e3 (sofascore_shots added in #602)
-        for suffix in ("whoscored_events_spadl", "espn_lineup", "sofascore_shots"):
+        # TaskGroup-prefixed silver_e3 (sofascore_shots added in #602;
+        # legacy espn_lineup/espn_matchsheet removed in #2708)
+        for suffix in ("whoscored_events_spadl", "whoscored_lineup", "sofascore_shots"):
             present = any(
                 tid == f"silver_e3.{suffix}" or tid.endswith(f".{suffix}")
                 for tid in task_ids
@@ -131,6 +132,8 @@ class TestE3DagImports:
             assert present, (
                 f"silver_e3 task {suffix!r} missing. Tasks: {sorted(task_ids)}"
             )
+        for retired in ("espn_lineup", "espn_matchsheet"):
+            assert f"silver_e3.{retired}" not in task_ids
 
         # TaskGroup-prefixed gold_e3 (fct_shot_audit added in #602)
         for suffix in ("fct_event", "fct_shot", "fct_shot_audit", "fct_lineup"):
@@ -154,7 +157,7 @@ class TestE3DagImports:
 
         for tid in (
             "silver_e3.whoscored_events_spadl",
-            "silver_e3.espn_lineup",
+            "silver_e3.whoscored_lineup",
             "silver_e3.sofascore_shots",
             "gold_e3.fct_event",
             "gold_e3.fct_shot",
@@ -220,11 +223,11 @@ class TestE3DagImports:
         )
 
     def test_e3_dag_silver_tasks_sequential_within_group(self, dag_bag):
-        """ESPN must follow the WhoScored SPADL/lineup chain."""
+        """Silver aggregates must follow the WhoScored SPADL/lineup chain."""
         dag = dag_bag.dags[self.DAG_ID]
-        espn = dag.get_task("silver_e3.espn_lineup")
+        ws_agg = dag.get_task("silver_e3.whoscored_player_season_aggregate")
         seen = set()
-        stack = list(espn.upstream_list)
+        stack = list(ws_agg.upstream_list)
         while stack:
             task = stack.pop()
             if task.task_id in seen:
@@ -232,8 +235,8 @@ class TestE3DagImports:
             seen.add(task.task_id)
             stack.extend(task.upstream_list)
         assert "silver_e3.whoscored_events_spadl" in seen, (
-            "silver_e3 tasks must stay sequential: espn_lineup must follow "
-            "whoscored_events_spadl transitively. Got upstream="
+            "silver_e3 tasks must stay sequential: whoscored_player_season_aggregate "
+            "must follow whoscored_events_spadl transitively. Got upstream="
             f"{sorted(seen)}"
         )
         assert "silver_e3.whoscored_lineup" in seen

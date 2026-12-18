@@ -124,7 +124,7 @@ class TestE3BackfillDagImports:
 
     def test_dag_has_expected_tasks(self, dag_bag):
         """All documented tasks are present (markers + 2 pre-checks + gate
-        + 2 silver + 3 gold + validate)."""
+        + 1 silver + 3 gold + validate)."""
         dag = dag_bag.dags[self.DAG_ID]
         task_ids = {t.task_id for t in dag.tasks}
 
@@ -141,10 +141,9 @@ class TestE3BackfillDagImports:
                 f"Top-level task {tid!r} missing. Tasks: {sorted(task_ids)}"
             )
 
-        # silver_backfill TaskGroup tasks
+        # silver_backfill TaskGroup tasks (legacy espn_lineup removed in #2708)
         for suffix in (
             "silver_whoscored_events_spadl_partition",
-            "silver_espn_lineup_partition",
         ):
             present = any(
                 tid == f"silver_backfill.{suffix}" or tid.endswith(f".{suffix}")
@@ -154,6 +153,7 @@ class TestE3BackfillDagImports:
                 f"silver_backfill task {suffix!r} missing. "
                 f"Tasks: {sorted(task_ids)}"
             )
+        assert "silver_backfill.silver_espn_lineup_partition" not in task_ids
 
         # gold_backfill TaskGroup tasks
         for suffix in (
@@ -170,10 +170,10 @@ class TestE3BackfillDagImports:
                 f"Tasks: {sorted(task_ids)}"
             )
 
-        # Total ≥ 11 tasks (2 markers + 2 pre-checks + 1 gate +
-        # 2 silver + 3 gold + 1 validate = 11)
-        assert len(dag.tasks) >= 11, (
-            f"Backfill DAG expected >=11 tasks, got {len(dag.tasks)}: "
+        # Total ≥ 10 tasks (2 markers + 2 pre-checks + 1 gate +
+        # 1 silver + 3 gold + 1 validate = 10)
+        assert len(dag.tasks) >= 10, (
+            f"Backfill DAG expected >=10 tasks, got {len(dag.tasks)}: "
             f"{sorted(task_ids)}"
         )
 
@@ -223,14 +223,14 @@ class TestE3BackfillDagImports:
         )
 
     def test_silver_sequential_within_group(self, dag_bag):
-        """Within silver_backfill, espn_lineup must depend on whoscored_events_spadl."""
+        """#2708: silver_backfill retains only silver_whoscored_events_spadl_partition."""
         dag = dag_bag.dags[self.DAG_ID]
-        espn = dag.get_task("silver_backfill.silver_espn_lineup_partition")
-        upstream = {t.task_id for t in espn.upstream_list}
-        assert "silver_backfill.silver_whoscored_events_spadl_partition" in upstream, (
-            "Silver tasks must run sequentially. Got upstream="
-            f"{sorted(upstream)}"
-        )
+        silver_tasks = [
+            t.task_id for t in dag.tasks if t.task_id.startswith("silver_backfill.")
+        ]
+        assert silver_tasks == [
+            "silver_backfill.silver_whoscored_events_spadl_partition"
+        ]
 
     def test_gold_runs_after_silver(self, dag_bag):
         """First Gold task depends transitively on silver_backfill."""

@@ -45,20 +45,21 @@ class TestCheckCounts:
     """Per-table check counts must match the contract documented in e3_dq.py."""
 
     def test_silver_e3_total_check_count(self):
-        """Silver builders compose 8 sub-builders = 39 standard checks.
+        """Silver builders compose 7 sub-builders = 35 standard checks.
 
         whoscored_events_spadl (8 standard + one custom ratio check in DAG) +
         whoscored_team_match (T6.3) +
-        understat_team_match (T6.2) + espn_lineup (4) + sofascore_player_profile +
+        understat_team_match (T6.2) + sofascore_player_profile +
         sofascore_league_table (6, #702) + sofascore_team_match (T6.4) +
-        sofascore_shots (3, #602). The 3 *_team_season rollups migrated to Gold
-        in #370 (their PK-uniqueness DQ now lives in validate_gold_quality).
+        sofascore_shots (3, #602). Legacy espn_lineup (4) was removed in #2708.
+        The 3 *_team_season rollups migrated to Gold in #370 (their
+        PK-uniqueness DQ now lives in validate_gold_quality).
         Bump this number whenever a builder is added to
         ``build_silver_e3_checks``.
         """
         checks = e3_dq.build_silver_e3_checks()
-        assert len(checks) == 39, (
-            f"Silver E3 expected 39 checks, got {len(checks)}: "
+        assert len(checks) == 35, (
+            f"Silver E3 expected 35 checks, got {len(checks)}: "
             f"{[c.name for c in checks]}"
         )
 
@@ -84,18 +85,20 @@ class TestCheckCounts:
         ]
         assert len(spadl) == 8
 
-    def test_silver_espn_lineup_count(self):
-        """espn_lineup has 4 checks (PK + nulls + row_count + freshness)."""
-        checks = e3_dq.build_silver_e3_checks()
+    def test_silver_espn_lineup_removed(self):
+        """#2708: legacy silver.espn_lineup and espn_coverage_present are retired."""
+        silver_checks = e3_dq.build_silver_e3_checks()
         espn = [
-            c for c in checks
+            c for c in silver_checks
             if c.params.get("table") == "iceberg.silver.espn_lineup"
         ]
-        assert len(espn) == 4
+        assert espn == []
+        gold_checks = e3_dq.build_gold_e3_checks()
+        assert not any(c.name == "espn_coverage_present" for c in gold_checks)
 
     def test_gold_e3_total_check_count(self):
         """Gold builders total: fct_event (11) + fct_shot (7) + fct_shot_audit (4,
-        #602) + fct_lineup (13) = 35.
+        #602) + fct_lineup (12) = 34.
 
         fct_lineup grew by 1 in #839 — added the ``lineup_starter_orphan_zero``
         ERROR gate (every FBref starter must resolve; unused-sub NULLs are an
@@ -108,12 +111,13 @@ class TestCheckCounts:
         ``ref_integrity[fct_lineup.fbref->dim_match]`` alt-hex guard — by 1
         more in #439 (``is_captain_coverage_present``) — and by 3 more in #693
         (``sofascore_`` + ``fotmob_`` + ``whoscored_coverage_present``); #1590
-        removed ``fotmob_coverage_present`` with the legacy FotMob Silver.
+        removed ``fotmob_coverage_present`` with the legacy FotMob Silver, and
+        #2708 removed ``espn_coverage_present`` with the legacy ESPN Silver.
         fct_shot_audit (#602): no_duplicates + no_nulls + coverage + xg_divergence.
         """
         checks = e3_dq.build_gold_e3_checks()
-        assert len(checks) == 35, (
-            f"Gold E3 expected 35 checks, got {len(checks)}: "
+        assert len(checks) == 34, (
+            f"Gold E3 expected 34 checks, got {len(checks)}: "
             f"{[c.name for c in checks]}"
         )
 
@@ -150,17 +154,17 @@ class TestCheckCounts:
             if c.params.get("table") == "iceberg.gold.fct_lineup"
             or c.params.get("child") == "gold.fct_lineup"
         ]
-        # +lineup_starter_orphan_zero ERROR (#839); -fotmob_coverage_present (#1590)
-        assert len(fct_lineup) == 13
+        # +lineup_starter_orphan_zero ERROR (#839); -fotmob (#1590); -espn (#2708)
+        assert len(fct_lineup) == 12
 
     def test_build_all_e3_checks_total(self):
-        """39 silver + 35 gold = 74 total E3 standard DQ checks.
+        """35 silver + 34 gold = 69 total E3 standard DQ checks.
 
-        Bump when either ``build_silver_e3_checks`` (40) or
-        ``build_gold_e3_checks`` (35) gains a builder.
+        Bump when either ``build_silver_e3_checks`` (35) or
+        ``build_gold_e3_checks`` (34) gains a builder.
         """
         all_checks = e3_dq.build_all_e3_checks()
-        assert len(all_checks) == 74
+        assert len(all_checks) == 69
 
 
 # ===========================================================================

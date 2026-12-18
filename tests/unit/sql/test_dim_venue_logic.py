@@ -81,14 +81,16 @@ def _bootstrap(con) -> None:
     """)
     con.execute("""
         INSERT INTO silver.fbref_match_enriched VALUES
-        -- curated, present in both feeds
+        -- curated
         ('Etihad Stadium',  'ENG-Premier League', 2024, DATE '2024-08-15', 'A'),
-        -- curated, FBref-only
         ('Anfield',         'ENG-Premier League', 2024, DATE '2024-09-01', 'A'),
         -- curated, mixed-case duplicate must fold to one venue_id
         ('Old Trafford',    'ENG-Premier League', 2024, DATE '2024-09-15', 'A'),
         ('OLD TRAFFORD',    'ENG-Premier League', 2024, DATE '2024-10-15', 'A'),
-        -- curated Brentford: FBref carries the 'Gtech' sponsor spelling
+        -- curated moved ground (Everton historical season)
+        ('Goodison Park',   'ENG-Premier League', 2023, DATE '2023-08-22', 'A'),
+        -- curated Brentford: historical vs 'Gtech' sponsor spelling → must merge
+        ('Brentford Community Stadium', 'ENG-Premier League', 2021, DATE '2021-08-13', 'A'),
         ('Gtech Community Stadium', 'ENG-Premier League', 2024, DATE '2024-10-20', 'A'),
         -- NOT in aliases → orphan fallback
         ('New Orphan Park', 'ENG-Premier League', 2024, DATE '2024-10-25', 'A'),
@@ -97,33 +99,13 @@ def _bootstrap(con) -> None:
         ('   ',             'ENG-Premier League', 2024, DATE '2024-11-02', 'A')
     """)
 
-    # #735: dim_venue now reads silver.espn_matchsheet (already trimmed, deduped
-    # per match, match_date derived) instead of bronze — fixture mirrors that.
-    con.execute("""
-        CREATE TABLE silver.espn_matchsheet (
-            venue VARCHAR, match_date DATE, _bronze_ingested_at TIMESTAMP,
-            league VARCHAR, season VARCHAR
-        )
-    """)
-    con.execute("""
-        INSERT INTO silver.espn_matchsheet VALUES
-        -- curated, shared with the FBref feed
-        ('Etihad Stadium',  DATE '2024-08-15', TIMESTAMP '2026-04-27 09:00:00', 'ENG-Premier League', '2425'),
-        -- curated, ESPN-only
-        ('Goodison Park',   DATE '2024-08-22', TIMESTAMP '2026-04-27 09:00:00', 'ENG-Premier League', '2425'),
-        -- curated Brentford: ESPN carries the OLD spelling → must merge with 'Gtech'
-        ('Brentford Community Stadium', DATE '2024-08-23', TIMESTAMP '2026-04-27 09:00:00', 'ENG-Premier League', '2425'),
-        -- filtered out (dim_venue drops NULL/blank venue defensively)
-        (NULL,              DATE '2024-08-22', TIMESTAMP '2026-04-27 09:00:00', 'ENG-Premier League', '2425'),
-        ('   ',             DATE '2024-08-22', TIMESTAMP '2026-04-27 09:00:00', 'ENG-Premier League', '2425')
-    """)
-
     # #753: SofaScore per-match venue (silver.sofascore_venue) — lookup-only
     # enrichment for city/coords/country (sole source since #1590 removed the
-    # FotMob team-profile branch). Etihad: curated city wins over SofaScore's.
+    # FotMob team-profile branch; #2708 detached legacy silver.espn_matchsheet).
+    # Etihad: curated city wins over SofaScore's.
     # Goodison: moved ground → SofaScore fills coords. 'Gtech' spelling attaches
     # to venue_brentford. New Orphan Park: orphan → SofaScore fills city/country.
-    # 'SofaScore Phantom' is unknown to fbref/espn → must NOT create a venue.
+    # 'SofaScore Phantom' is unknown to fbref → must NOT create a venue.
     con.execute("""
         CREATE TABLE silver.sofascore_venue (
             stadium VARCHAR, city VARCHAR, country VARCHAR,
@@ -301,8 +283,15 @@ class TestDimVenueLogic:
         assert orphan["country"] == "Orphanland"
 
     def test_sofascore_adds_no_venues(self, gold_rows):
-        """'SofaScore Phantom' exists only in SofaScore (not fbref/espn) → must NOT
+        """'SofaScore Phantom' exists only in SofaScore (not fbref) → must NOT
         appear as a venue. Guards the lookup-only / no-fan-out contract."""
         names = {r["venue_name"] for r in gold_rows}
         assert "SofaScore Phantom" not in names
         assert len(gold_rows) == 6  # unchanged by the SofaScore join
+
+    def test_no_legacy_espn_references_in_sql(self):
+        """#2708: legacy silver.espn_matchsheet / venue_espn branch is detached."""
+        sql = SQL_PATH.read_text(encoding="utf-8")
+        assert "silver.espn_" not in sql
+        assert "espn_venues" not in sql
+        assert "venue_espn" not in sql

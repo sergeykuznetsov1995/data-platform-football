@@ -3,27 +3,17 @@ Unit tests for the UNION + dedup logic in ``dags/sql/gold/fct_lineup.sql`` (E3.9
 
 Strategy
 --------
-The full ``fct_lineup.sql`` builds an ESPN→FBref bridge via XXHASH64 over
-several Bronze/Silver tables. That part is integration-testable only because
-it relies on the deterministic xxhash seed and the alias-tolerant xref_team
-JOINs. What we CAN unit-test is the **UNION ALL + ROW_NUMBER dedup tail**
-which is the load-bearing priority logic ("FBref wins over ESPN").
-
-We re-declare an EQUIVALENT UNION+dedup query in this test using the same
-predicate (``source_priority ASC, _bronze_ingested_at DESC``) and the same
-dedup-key CASE expression. This exercises the **logic** (not the SQL string)
-and is a regression net for refactors that change priority semantics.
-
-If the production SQL changes its dedup ordering, this test will keep
-passing — and that is intentional: this test is contract-of-behaviour, not
-contract-of-SQL-text. A separate string-level test below
-(``TestSqlInvariants``) locks the priority literal so we still notice if
-someone flips the order.
+We test both:
+1. A behavioural DuckDB harness over the **UNION ALL + ROW_NUMBER dedup tail**
+   which exercises the priority semantics (``FBref > SofaScore > WhoScored``;
+   FotMob removed in #1590, legacy soccerdata ESPN removed in #2708).
+2. A full-SQL DuckDB harness that runs the actual ``fct_lineup.sql`` over
+   localised Silver fixtures, plus SQL-text invariant checks in
+   ``TestSqlInvariants``.
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
 import sys
 from pathlib import Path
@@ -47,17 +37,9 @@ pytestmark = pytest.mark.unit
 # DuckDB harness — re-implement the UNION + ROW_NUMBER tail
 # ---------------------------------------------------------------------------
 
-# This SQL mirrors the dedup CTE inside fct_lineup.sql (lines 240-289):
-# - UNION ALL of FBref + ESPN resolved CTEs
-# - ROW_NUMBER() OVER (PARTITION BY match_id_canonical,
-#       <dedup-key per CASE expression>
-#     ORDER BY source_priority ASC, _bronze_ingested_at DESC)
-# - WHERE rn = 1 AND match_id_canonical IS NOT NULL
 _DEDUP_SQL = """
 WITH all_lineups AS (
     SELECT * FROM fbref_resolved
-    UNION ALL
-    SELECT * FROM espn_resolved
     UNION ALL
     SELECT * FROM sofascore_resolved
     UNION ALL
@@ -160,44 +142,6 @@ def _fbref(
     }
 
 
-def _espn(
-    *,
-    match_id_canonical: str,
-    team_id_canonical: Optional[str] = "team_a",
-    player_name: str = "Player A",
-    is_starter: bool = True,
-    position: str = "FW",
-    ingested: str = "2026-05-08 12:00:00",
-    league: str = "ENG-Premier League",
-    season: str = "2526",
-) -> Dict[str, Any]:
-    """Build an ESPN-resolved row (source_priority=5; player_id_canonical=NULL).
-
-    #693: ESPN moved from priority 2 to 5 (tail) when SofaScore/FotMob/WhoScored
-    were added as fuller sources. ESPN never wins dedup (NULL player_id), so the
-    exact tail value is immaterial — only that FBref(1) and SofaScore(2) precede it.
-
-    Note (E3.5 R4 — 2026-05-08): ``season`` defaults to varchar '2526'
-    matching the unified post-fix schema (was bigint pre-2026-05-08).
-    """
-    return {
-        "match_id_canonical": match_id_canonical,
-        "team_id_canonical": team_id_canonical,
-        "player_id_canonical": None,  # ESPN never resolves player canonical
-        "player_name": player_name,
-        "is_starter": is_starter,
-        "position_canonical": position,
-        "jersey_number": None,
-        "is_captain": None,  # ESPN matchsheet carries no captaincy
-        "_bronze_ingested_at": ingested,
-        "league": league,
-        "season": season,
-        "lineup_source": "espn",
-        "source_priority": 5,  # #693: ESPN parked at tail
-        "_raw_player_id_for_dedup": player_name,
-    }
-
-
 def _sofascore(
     *,
     match_id_canonical: str,
@@ -213,7 +157,7 @@ def _sofascore(
 ) -> Dict[str, Any]:
     """Build a SofaScore-resolved row (source_priority=2; #693).
 
-    SofaScore resolves a REAL player_id_canonical via xref_player (unlike ESPN),
+    SofaScore resolves a REAL player_id_canonical via xref_player,
     so cross-source dedup against FBref fires. is_captain is native here (from
     the /lineups overlay). No jersey_number / player_name in the SS aggregate.
     ``raw_player_id`` mirrors the native SofaScore player_id used as the dedup
@@ -271,15 +215,17 @@ def _whoscored(
     }
 
 
-def _seed_resolved(con, fbref_rows: List[Dict[str, Any]],
-                   espn_rows: List[Dict[str, Any]],
-                   sofascore_rows: Optional[List[Dict[str, Any]]] = None,
-                   whoscored_rows: Optional[List[Dict[str, Any]]] = None) -> None:
-    """Recreate the resolved CTEs as physical tables (all 4 sources; FotMob removed in #1590)."""
+def _seed_resolved(
+    con,
+    fbref_rows: List[Dict[str, Any]],
+    sofascore_rows: Optional[List[Dict[str, Any]]] = None,
+    whoscored_rows: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Recreate the resolved CTEs as physical tables (3 active sources;
+    FotMob removed in #1590, legacy soccerdata ESPN removed in #2708)."""
     sofascore_rows = sofascore_rows or []
     whoscored_rows = whoscored_rows or []
-    for tbl in ("fbref_resolved", "espn_resolved", "sofascore_resolved",
-                "whoscored_resolved"):
+    for tbl in ("fbref_resolved", "sofascore_resolved", "whoscored_resolved"):
         con.execute(f"DROP TABLE IF EXISTS {tbl}")
         con.execute(
             f"""
@@ -311,11 +257,6 @@ def _seed_resolved(con, fbref_rows: List[Dict[str, Any]],
     for r in fbref_rows:
         con.execute(
             insert_template.format(tbl="fbref_resolved"),
-            [r[c] for c in _RESOLVED_COLUMNS],
-        )
-    for r in espn_rows:
-        con.execute(
-            insert_template.format(tbl="espn_resolved"),
             [r[c] for c in _RESOLVED_COLUMNS],
         )
     for r in sofascore_rows:
@@ -350,33 +291,7 @@ def duck_conn():
 
 
 class TestDedupPriority:
-    """FBref > ESPN priority is the load-bearing rule for cross-source dedup."""
-
-    def test_fbref_wins_when_both_sources_have_same_player_canonical(self, duck_conn):
-        """Same (match, player_id_canonical) in both → FBref wins."""
-        fbref = [_fbref(
-            match_id_canonical="M1",
-            player_id_canonical="fb_X",
-            player_name="John Smith",
-            ingested="2026-05-01 12:00:00",
-        )]
-        espn = [_espn(
-            match_id_canonical="M1",
-            player_name="John Smith",
-            ingested="2026-05-08 12:00:00",  # newer, but loses on priority
-        )]
-        # Force ESPN to also have 'fb_X' canonical for the cross-source dedup
-        # case (the production SQL only collapses when canonical matches; ESPN
-        # canonical is always NULL today, so this scenario is forward-looking).
-        espn[0]["player_id_canonical"] = "fb_X"
-        espn[0]["source_priority"] = 2
-
-        _seed_resolved(duck_conn, fbref, espn)
-        out = _run_dedup(duck_conn)
-
-        assert len(out) == 1
-        assert out[0]["lineup_source"] == "fbref"
-        assert out[0]["player_id_canonical"] == "fb_X"
+    """FBref > SofaScore > WhoScored priority is the load-bearing rule for cross-source dedup."""
 
     def test_within_source_dedup_keeps_freshest(self, duck_conn):
         """Two FBref rows for same (match, player) → freshest _bronze_ingested_at wins."""
@@ -396,38 +311,16 @@ class TestDedupPriority:
                 ingested="2026-05-08 12:00:00",  # newer
             ),
         ]
-        _seed_resolved(duck_conn, fbref, [])
+        _seed_resolved(duck_conn, fbref)
         out = _run_dedup(duck_conn)
 
         assert len(out) == 1
         assert out[0]["jersey_number"] == 11
         assert out[0]["player_name"] == "Player Y (updated)"
 
-    def test_espn_player_orphan_kept_with_synthetic_dedup_key(self, duck_conn):
-        """Two ESPN players in the same match with NULL canonical → both survive
-        because the dedup key falls back to (lineup_source || team || name)."""
-        espn = [
-            _espn(match_id_canonical="M3", team_id_canonical="team_a",
-                  player_name="ESPN Player A"),
-            _espn(match_id_canonical="M3", team_id_canonical="team_a",
-                  player_name="ESPN Player B"),
-        ]
-        _seed_resolved(duck_conn, [], espn)
-        out = _run_dedup(duck_conn)
-
-        names = sorted(r["player_name"] for r in out)
-        assert names == ["ESPN Player A", "ESPN Player B"], (
-            "Two distinct ESPN players collapsed by NULL canonical — "
-            "synthetic dedup key broken"
-        )
-        # Both rows are ESPN; no canonical resolution.
-        assert all(r["lineup_source"] == "espn" for r in out)
-        assert all(r["player_id_canonical"] is None for r in out)
-
     def test_fbref_wins_over_sofascore_same_canonical(self, duck_conn):
         """#693: same (match, player_id_canonical) in FBref + SofaScore →
         FBref wins on source_priority (1 < 2), even though SofaScore is fresher.
-        Unlike ESPN, SofaScore HAS a real canonical so the dedup actually fires.
         """
         fbref = [_fbref(
             match_id_canonical="MX", player_id_canonical="fb_Z",
@@ -437,60 +330,45 @@ class TestDedupPriority:
             match_id_canonical="MX", player_id_canonical="fb_Z",
             is_captain=True, ingested="2026-05-08 12:00:00",  # newer, still loses
         )]
-        _seed_resolved(duck_conn, fbref, [], sofa)
+        _seed_resolved(duck_conn, fbref, sofa)
         out = _run_dedup(duck_conn)
         assert len(out) == 1, out
         assert out[0]["lineup_source"] == "fbref", out
         assert out[0]["player_id_canonical"] == "fb_Z", out
 
-    def test_sofascore_beats_espn(self, duck_conn):
-        """#693: SofaScore (priority 2) outranks ESPN (priority 5) when both
-        resolve to the same canonical (forward-looking — ESPN canonical is NULL
-        today, so we force it here to lock the ordering)."""
+    def test_sofascore_beats_whoscored(self, duck_conn):
+        """#693: SofaScore (priority 2) outranks WhoScored (priority 4) when both
+        resolve to the same canonical, even if WhoScored is fresher."""
         sofa = [_sofascore(
-            match_id_canonical="ME", player_id_canonical="fb_Q",
+            match_id_canonical="MW", player_id_canonical="fb_Q",
             ingested="2026-05-01 12:00:00",
         )]
-        espn = [_espn(match_id_canonical="ME", player_name="Q",
-                      ingested="2026-05-08 12:00:00")]
-        espn[0]["player_id_canonical"] = "fb_Q"
-        _seed_resolved(duck_conn, [], espn, sofa)
+        ws = [_whoscored(
+            match_id_canonical="MW", player_id_canonical="fb_Q",
+            ingested="2026-05-08 12:00:00",
+        )]
+        _seed_resolved(duck_conn, [], sofa, ws)
         out = _run_dedup(duck_conn)
         assert len(out) == 1, out
         assert out[0]["lineup_source"] == "sofascore", out
 
     def test_priority_order_fbref_sofascore_whoscored(self, duck_conn):
-        """#693: all four sources on the same canonical (match, player) →
-        FBref(1) > SofaScore(2) > WhoScored(4) > ESPN(5). FBref must win
-        (FotMob, formerly 3, removed in #1590)."""
+        """#693: all three active sources on the same canonical (match, player) →
+        FBref(1) > SofaScore(2) > WhoScored(4). FBref must win
+        (FotMob slot 3 removed in #1590; ESPN slot 5 removed in #2708)."""
         cid = "fb_W"
         fbref = [_fbref(match_id_canonical="MP", player_id_canonical=cid,
                         player_name="W")]
         sofa = [_sofascore(match_id_canonical="MP", player_id_canonical=cid)]
         ws = [_whoscored(match_id_canonical="MP", player_id_canonical=cid)]
-        espn = [_espn(match_id_canonical="MP", player_name="W")]
-        espn[0]["player_id_canonical"] = cid
-        _seed_resolved(duck_conn, fbref, espn, sofa, ws)
+        _seed_resolved(duck_conn, fbref, sofa, ws)
         out = _run_dedup(duck_conn)
         assert len(out) == 1, out
         assert out[0]["lineup_source"] == "fbref", out
 
-    def test_whoscored_beats_espn(self, duck_conn):
-        """WhoScored(4) outranks ESPN(5) on a shared canonical."""
-        cid = "fb_T"
-        ws = [_whoscored(match_id_canonical="MT", player_id_canonical=cid,
-                         ingested="2026-05-01 12:00:00")]
-        espn = [_espn(match_id_canonical="MT", player_name="T",
-                      ingested="2026-05-08 12:00:00")]
-        espn[0]["player_id_canonical"] = cid
-        _seed_resolved(duck_conn, [], espn, None, ws)
-        out = _run_dedup(duck_conn)
-        assert len(out) == 1, out
-        assert out[0]["lineup_source"] == "whoscored", out
-
 
 class TestSourceCoverage:
-    """FBref-only / ESPN-only matches retain all their rows."""
+    """Single-source matches retain all their rows."""
 
     def test_fbref_only_match_keeps_all_fbref_rows(self, duck_conn):
         fbref = [
@@ -503,22 +381,10 @@ class TestSourceCoverage:
                 player_name="P2",
             ),
         ]
-        _seed_resolved(duck_conn, fbref, [])
+        _seed_resolved(duck_conn, fbref)
         out = _run_dedup(duck_conn)
         assert len(out) == 2
         assert all(r["lineup_source"] == "fbref" for r in out)
-
-    def test_espn_only_match_keeps_all_espn_rows(self, duck_conn):
-        espn = [
-            _espn(match_id_canonical="M_ES", player_name="E1"),
-            _espn(match_id_canonical="M_ES", player_name="E2"),
-        ]
-        _seed_resolved(duck_conn, [], espn)
-        out = _run_dedup(duck_conn)
-        assert len(out) == 2
-        assert all(r["lineup_source"] == "espn" for r in out)
-        # ESPN player_id_canonical NULL contract
-        assert all(r["player_id_canonical"] is None for r in out)
 
     def test_unresolved_fbref_player_kept_distinct(self, duck_conn):
         """Two FBref players with player_id_canonical=NULL in same match must
@@ -535,22 +401,22 @@ class TestSourceCoverage:
                 player_name="Unresolved 2", raw_player_id="raw_2",
             ),
         ]
-        _seed_resolved(duck_conn, fbref, [])
+        _seed_resolved(duck_conn, fbref)
         out = _run_dedup(duck_conn)
         assert len(out) == 2
         names = sorted(r["player_name"] for r in out)
         assert names == ["Unresolved 1", "Unresolved 2"]
 
     def test_sofascore_only_match_keeps_ss_rows(self, duck_conn):
-        """#693: a match SofaScore covers but FBref/ESPN don't → SS rows survive
-        with a resolved player_id_canonical (the value-add over ESPN's NULL)."""
+        """#693: a match SofaScore covers without FBref → SS rows survive
+        with a resolved player_id_canonical."""
         sofa = [
             _sofascore(match_id_canonical="M_SS", player_id_canonical="fb_a",
                        raw_player_id="111"),
             _sofascore(match_id_canonical="M_SS", player_id_canonical="fb_b",
                        raw_player_id="222"),
         ]
-        _seed_resolved(duck_conn, [], [], sofa)
+        _seed_resolved(duck_conn, [], sofa)
         out = _run_dedup(duck_conn)
         assert len(out) == 2, out
         assert all(r["lineup_source"] == "sofascore" for r in out)
@@ -559,15 +425,13 @@ class TestSourceCoverage:
     def test_sofascore_orphan_players_kept_distinct(self, duck_conn):
         """Two SofaScore players with NULL canonical in the same match must NOT
         collapse — dedup key falls back to (source || team || native_id)."""
-        # Distinct positions make the two rows distinguishable in the projection;
-        # the dedup key still falls back to (source || team || native_id).
         sofa = [
             _sofascore(match_id_canonical="M_SS2", player_id_canonical=None,
                        raw_player_id="111", position="GK"),
             _sofascore(match_id_canonical="M_SS2", player_id_canonical=None,
                        raw_player_id="222", position="ST"),
         ]
-        _seed_resolved(duck_conn, [], [], sofa)
+        _seed_resolved(duck_conn, [], sofa)
         out = _run_dedup(duck_conn)
         assert len(out) == 2, out  # NOT collapsed by shared NULL canonical
         assert all(r["lineup_source"] == "sofascore" for r in out)
@@ -578,10 +442,22 @@ class TestSourceCoverage:
         final SQL COALESCEs native first, then the #439 bridge)."""
         sofa = [_sofascore(match_id_canonical="M_SS3",
                            player_id_canonical="fb_cap", is_captain=True)]
-        _seed_resolved(duck_conn, [], [], sofa)
+        _seed_resolved(duck_conn, [], sofa)
         out = _run_dedup(duck_conn)
         assert len(out) == 1, out
         assert out[0]["is_captain"] is True, out
+
+    def test_whoscored_only_match_keeps_ws_rows(self, duck_conn):
+        ws = [
+            _whoscored(match_id_canonical="M_WS", player_id_canonical="fb_w1",
+                       raw_player_id="w1"),
+            _whoscored(match_id_canonical="M_WS", player_id_canonical="fb_w2",
+                       raw_player_id="w2"),
+        ]
+        _seed_resolved(duck_conn, [], None, ws)
+        out = _run_dedup(duck_conn)
+        assert len(out) == 2, out
+        assert all(r["lineup_source"] == "whoscored" for r in out)
 
 
 class TestProjection:
@@ -591,20 +467,19 @@ class TestProjection:
         fbref = [_fbref(
             match_id_canonical="MV", player_id_canonical="fb_p", player_name="A",
         )]
-        _seed_resolved(duck_conn, fbref, [])
+        _seed_resolved(duck_conn, fbref)
         out = _run_dedup(duck_conn)
         assert all(r["lineup_version"] == "v1" for r in out)
 
-    def test_lineup_source_enum_all_four(self, duck_conn):
+    def test_lineup_source_enum_all_three(self, duck_conn):
         fbref = [_fbref(match_id_canonical="MS", player_id_canonical="fb_p",
                         player_name="A")]
-        espn = [_espn(match_id_canonical="MS2", player_name="B")]
         sofa = [_sofascore(match_id_canonical="MS3", player_id_canonical="fb_c")]
         ws = [_whoscored(match_id_canonical="MS5", player_id_canonical="fb_e")]
-        _seed_resolved(duck_conn, fbref, espn, sofa, ws)
+        _seed_resolved(duck_conn, fbref, sofa, ws)
         out = _run_dedup(duck_conn)
         srcs = {r["lineup_source"] for r in out}
-        assert srcs <= {"fbref", "espn", "sofascore", "whoscored"}, (
+        assert srcs == {"fbref", "sofascore", "whoscored"}, (
             f"unexpected source labels: {srcs}"
         )
 
@@ -620,22 +495,15 @@ class TestProjection:
                 player_name="With-Match",
             ),
         ]
-        _seed_resolved(duck_conn, fbref, [])
+        _seed_resolved(duck_conn, fbref)
         out = _run_dedup(duck_conn)
         assert len(out) == 1
         assert out[0]["match_id_canonical"] == "MK"
 
 
 # ---------------------------------------------------------------------------
-# Full-SQL DuckDB harness — executes the REAL fct_lineup.sql (#461)
+# Full-SQL DuckDB harness — executes the REAL fct_lineup.sql
 # ---------------------------------------------------------------------------
-# The behavioural harness above re-implements only the UNION+dedup tail; the
-# ESPN→FBref bridge is invisible to it. The tests below run the actual gold
-# SQL after the same Trino→DuckDB text-substitution pass used by
-# test_fct_card_union.py (xxhash64→md5, to_utf8/to_hex collapsed), so the
-# bridge bugs are reproducible:
-#   * bronze.espn_schedule read without re-ingest dedup (#461);
-#   * a season predicate on the xref_match JOIN (#809 / #867).
 
 def _collapse_call(sql: str, fn_name: str) -> str:
     """Drop a wrapper function call (paren-balanced)."""
@@ -668,8 +536,6 @@ def _collapse_call(sql: str, fn_name: str) -> str:
 
 
 _ICEBERG_TO_LOCAL = {
-    "iceberg.bronze.espn_schedule":          "bronze_espn_schedule",
-    "iceberg.silver.espn_lineup":            "silver_espn_lineup",
     "iceberg.silver.fbref_match_lineups":    "silver_fbref_match_lineups",
     "iceberg.silver.xref_match":             "silver_xref_match",
     "iceberg.silver.xref_team":              "silver_xref_team",
@@ -696,53 +562,15 @@ def _translate(sql: str) -> str:
 
 _LEAGUE = "ENG-Premier League"
 _SEASON = "2526"
-_GAME = "2026-01-06 Liverpool-Arsenal"   # live format: 'YYYY-MM-DD Home-Away'
 _FB_HEX = "1a2b3c4d"                     # FBref hex match_id (fme spine)
-
-
-def _espn_match_id(league: str = _LEAGUE, season: str = _SEASON,
-                   game: str = _GAME) -> str:
-    """Mirror the translated bridge hash: 'espn_' || lower(md5(seed))."""
-    seed = f"{league}|{season}|{game}"
-    return "espn_" + hashlib.md5(seed.encode()).hexdigest()
 
 
 @pytest.fixture()
 def bridge_conn(duck_conn):
-    """Fresh bridge-table set per test (NOT autouse — the dedup-tail tests
+    """Fresh Silver fixture set per test (NOT autouse — the dedup-tail tests
     above don't need these)."""
     for tbl in _ICEBERG_TO_LOCAL.values():
         duck_conn.execute(f"DROP TABLE IF EXISTS {tbl}")
-    duck_conn.execute(
-        """
-        CREATE TABLE bronze_espn_schedule (
-            league       VARCHAR,
-            season       VARCHAR,
-            game         VARCHAR,
-            match_date   TIMESTAMP,
-            home_team    VARCHAR,
-            away_team    VARCHAR,
-            game_id      BIGINT,
-            league_id    VARCHAR,
-            _ingested_at TIMESTAMP
-        )
-        """
-    )
-    duck_conn.execute(
-        """
-        CREATE TABLE silver_espn_lineup (
-            match_id            VARCHAR,
-            team                VARCHAR,
-            player              VARCHAR,
-            is_starter          BOOLEAN,
-            position            VARCHAR,
-            jersey_number       INTEGER,
-            league              VARCHAR,
-            season              VARCHAR,
-            _bronze_ingested_at TIMESTAMP
-        )
-        """
-    )
     duck_conn.execute(
         """
         CREATE TABLE silver_fbref_match_lineups (
@@ -792,140 +620,11 @@ def bridge_conn(duck_conn):
     yield duck_conn
 
 
-def _seed_espn_corpus(con, *, xref_confidence: str = "date_team_match",
-                      xref_season: str = _SEASON) -> None:
-    """One ESPN lineup row + the xref spine the bridge needs.
-
-    #867: the bridge reads silver.xref_match (source='espn', source_id=game_id).
-    ``xref_confidence='orphan'`` simulates a game outside the FBref spine;
-    ``xref_season`` proves the JOIN carries NO season predicate (#809).
-    """
-    con.execute(
-        """
-        INSERT INTO silver_xref_team VALUES
-          ('espn',  'Liverpool', 'liverpool', ?, ?, 'name_alias'),
-          ('espn',  'Arsenal',   'arsenal',   ?, ?, 'name_alias')
-        """,
-        [_LEAGUE, _SEASON, _LEAGUE, _SEASON],
-    )
-    con.execute(
-        "INSERT INTO silver_xref_match VALUES ('espn', '401', ?, ?, ?, ?)",
-        [_FB_HEX if xref_confidence != "orphan" else "es_401",
-         _LEAGUE, xref_season, xref_confidence],
-    )
-    con.execute(
-        """
-        INSERT INTO silver_espn_lineup VALUES
-          (?, 'Liverpool', 'ESPN Player A', TRUE, 'F', NULL, ?, ?,
-           TIMESTAMP '2026-02-01 06:00:00')
-        """,
-        [_espn_match_id(), _LEAGUE, _SEASON],
-    )
-
-
-_SCHEDULE_ROW = (
-    "INSERT INTO bronze_espn_schedule VALUES "
-    "(?, ?, ?, TIMESTAMP '2026-01-06 20:00:00', ?, 'Arsenal', 401, '700', ?)"
-)
-
-
 def _run_lineup_gold(con) -> List[Dict[str, Any]]:
     sql = _translate(SQL_PATH.read_text(encoding="utf-8"))
     cur = con.execute(sql)
     cols = [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
-
-
-class TestEspnBridgeDedup:
-    """#867: espn_match_bridge maps the 'espn_<hash>' pseudo-id to game_id via
-    bronze.espn_schedule, then reads the canonical match_id from
-    silver.xref_match (source='espn'). It must dedup bronze re-ingests, never
-    fan out, and fall back to the pseudo-id for non-spine games.
-    """
-
-    def test_reingest_schedule_dup_does_not_duplicate_lineup(self, bridge_conn):
-        """#461: two bronze ingests of the same game must collapse to the
-        freshest row before the bridge — otherwise the lineup surfaces twice."""
-        _seed_espn_corpus(bridge_conn)
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-01-07 06:00:00"],
-        )
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, (
-            f"re-ingest dup leaked through the bridge: {out}"
-        )
-        assert out[0]["match_id"] == _FB_HEX, out
-
-    def test_duplicate_xref_match_rows_do_not_fan_out(self, bridge_conn):
-        """A second xref_match row for the same (source_id, league) must not
-        duplicate the lineup — the bridge aggregates to one row per game."""
-        _seed_espn_corpus(bridge_conn)
-        bridge_conn.execute(
-            "INSERT INTO silver_xref_match VALUES "
-            "('espn', '401', ?, ?, '2425', 'date_team_match')",
-            [_FB_HEX, _LEAGUE],
-        )
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, f"xref_match fan-out duplicated the row: {out}"
-        assert out[0]["match_id"] == _FB_HEX, out
-
-    def test_bridge_ignores_xref_match_season(self, bridge_conn):
-        """#809 regression guard: bronze.espn_schedule reuses one game_id across
-        season labels, so xref_match holds NO row for some of them. The JOIN
-        must key on (source_id, league) only — a season predicate would unbridge
-        seasons 0102/0203/0910 live."""
-        _seed_espn_corpus(bridge_conn, xref_season="0001")
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["match_id"] == _FB_HEX, out
-
-    def test_clean_bridge_resolves_hex(self, bridge_conn):
-        """Happy path: one schedule row, resolved xref_match → one lineup row
-        under the FBref hex id."""
-        _seed_espn_corpus(bridge_conn)
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["match_id"] == _FB_HEX, out
-        assert out[0]["lineup_source"] == "espn", out
-        assert out[0]["player_id"] is None, out
-
-    def test_orphan_xref_match_degrades_to_single_pseudo_row(self, bridge_conn):
-        """A game outside the FBref spine (xref_match confidence='orphan', e.g.
-        APL 2000/01-2015/16) keeps exactly ONE row under the 'espn_<hash>'
-        pseudo-id — lineage preserved, namespace unchanged, no dup."""
-        _seed_espn_corpus(bridge_conn, xref_confidence="orphan")
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["match_id"] == _espn_match_id(), out
-
-    def test_schedule_gap_degrades_to_single_pseudo_row(self, bridge_conn):
-        """No bronze.espn_schedule row at all (game_id unknown) → pseudo-id
-        fallback, the lineup row is never dropped."""
-        _seed_espn_corpus(bridge_conn)
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["match_id"] == _espn_match_id(), out
 
 
 class TestOrphanTeamExcluded:
@@ -1109,71 +808,10 @@ class TestCaptainEnrichment:
         assert out[0]["is_captain"] is None, out
 
 
-class TestEspnPlayerResolution:
-    """#692: ESPN lineup player_id resolves via silver.xref_player.
-
-    The espn_resolved CTE LEFT JOINs xref_player (source='espn') keyed on
-    (display_name, raw_team_name, league, season) — no native ESPN player_id
-    exists, so the resolver matches by name+team and surfaces the canonical_id.
-    """
-
-    def test_espn_player_resolves_to_canonical(self, bridge_conn):
-        """A matching xref_player ESPN row → player_id carries its canonical."""
-        _seed_espn_corpus(bridge_conn)
-        # Canonical xref_player row for the seeded ESPN lineup player.
-        # Column order: source, source_id, canonical_id, league, season,
-        # display_name, raw_team_name.
-        bridge_conn.execute(
-            "INSERT INTO silver_xref_player VALUES "
-            "('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, ?, "
-            "'ESPN Player A', 'Liverpool')",
-            [_LEAGUE, _SEASON],
-        )
-        # Schedule row so the bridge maps the espn match → FBref hex.
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["player_id"] == "fb_saka", out
-        assert out[0]["lineup_source"] == "espn", out
-
-    def test_espn_player_unresolved_stays_null(self, bridge_conn):
-        """No matching xref_player row → player_id NULL (unresolved ESPN)."""
-        _seed_espn_corpus(bridge_conn)
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["player_id"] is None, out
-
-    def test_espn_xref_player_join_does_not_fan_out(self, bridge_conn):
-        """A wrong-season xref_player row must NOT match (league+season
-        predicate present → no fan-out, footgun #205)."""
-        _seed_espn_corpus(bridge_conn)
-        # xref_player row for a DIFFERENT season → must not join.
-        bridge_conn.execute(
-            "INSERT INTO silver_xref_player VALUES "
-            "('espn', 'ESPN Player A|Liverpool', 'fb_saka', ?, '2425', "
-            "'ESPN Player A', 'Liverpool')",
-            [_LEAGUE],
-        )
-        bridge_conn.execute(
-            _SCHEDULE_ROW,
-            [_LEAGUE, _SEASON, _GAME, "Liverpool", "2026-02-01 06:00:00"],
-        )
-        out = _run_lineup_gold(bridge_conn)
-        assert len(out) == 1, out
-        assert out[0]["player_id"] is None, out
-
-
 class TestSofaScoreSource:
     """#693: SofaScore is a FULL lineup source now, not just the #439 captain
     overlay. A SofaScore-covered match contributes rows carrying a resolved
-    player_id (the value-add over ESPN's NULL) plus native is_starter /
+    player_id plus native is_starter /
     is_captain / position. Exercised through the real fct_lineup.sql.
     """
 
@@ -1493,8 +1131,9 @@ class TestSqlInvariants:
 
     def test_source_priority_literals_in_sql(self):
         """The source_priority literals are the load-bearing dedup constants:
-        FBref=1, SofaScore=2, ESPN=5 (#693). Strip block comments to avoid
-        commentary false-positives."""
+        FBref=1, SofaScore=2, WhoScored=4 (#693; FotMob=3 removed in #1590,
+        ESPN=5 removed in #2708). Strip block comments to avoid commentary
+        false-positives."""
         sql = self._sql()
         non_comment = "\n".join(
             line for line in sql.splitlines()
@@ -1512,9 +1151,9 @@ class TestSqlInvariants:
         assert re.search(
             r"\b4\b\s+AS\s+source_priority", non_comment, re.IGNORECASE
         ), "whoscored_resolved CTE must emit `4 AS source_priority`"
-        assert re.search(
+        assert not re.search(
             r"\b5\b\s+AS\s+source_priority", non_comment, re.IGNORECASE
-        ), "espn_resolved CTE must emit `5 AS source_priority` (#693 tail)"
+        ), "priority 5 (legacy ESPN) was removed in #2708"
 
     def test_order_by_priority_then_freshness_in_sql(self):
         """Dedup ordering: source_priority ASC, _bronze_ingested_at DESC."""
@@ -1540,33 +1179,19 @@ class TestSqlInvariants:
             "expected literal 'v1' for lineup_version (R0.4 schema versioning)"
         )
 
-    def test_lineup_source_literals_all_four(self):
-        """fbref / espn / sofascore / whoscored lineup_source CTEs (#693);
-        the FotMob branch and its legacy Silver read were removed in #1590."""
+    def test_lineup_source_literals_all_three(self):
+        """fbref / sofascore / whoscored lineup_source CTEs (#693);
+        FotMob removed in #1590, legacy soccerdata ESPN removed in #2708."""
         sql = self._sql()
         assert "silver.fotmob_" not in sql
+        assert "silver.espn_" not in sql
+        assert "bronze.espn_" not in sql
         assert not re.search(r"'fotmob'\s+AS\s+lineup_source", sql, re.IGNORECASE)
-        for src in ("fbref", "espn", "sofascore", "whoscored"):
+        assert not re.search(r"'espn'\s+AS\s+lineup_source", sql, re.IGNORECASE)
+        for src in ("fbref", "sofascore", "whoscored"):
             assert re.search(
                 rf"'{src}'\s+AS\s+lineup_source", sql, re.IGNORECASE
             ), f"missing `'{src}' AS lineup_source`"
-
-    def test_espn_branch_resolves_player_via_xref_player(self):
-        """#692: espn_resolved must LEFT JOIN xref_player (source='espn') keyed
-        on display_name + raw_team_name, replacing the hardcoded NULL canonical.
-        """
-        normalised = re.sub(r"\s+", " ", self._sql())
-        assert re.search(
-            r"xref_player\s+\w+\s+ON\s+\w+\.source\s*=\s*'espn'",
-            normalised, re.IGNORECASE,
-        ), "espn_resolved must LEFT JOIN silver.xref_player on source='espn'"
-        # The JOIN keys on the ESPN identity (name + team), not a native id.
-        assert re.search(r"\.display_name\s*=", normalised, re.IGNORECASE), (
-            "ESPN xref_player JOIN must key on display_name"
-        )
-        assert re.search(r"\.raw_team_name\s*=", normalised, re.IGNORECASE), (
-            "ESPN xref_player JOIN must key on raw_team_name"
-        )
 
     def test_null_team_dropped_for_non_fbref(self):
         """#828: the final WHERE must drop non-FBref rows whose team did not

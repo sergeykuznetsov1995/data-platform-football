@@ -1,83 +1,44 @@
 -- =============================================================================
 -- Gold: fct_lineup
 -- =============================================================================
--- Per-player lineup entries unified across FBref, ESPN, SofaScore, WhoScored
--- (#693). The FotMob lineup source (legacy FotMob Silver) was removed in #1590;
--- priority slot 3 is now unused.
+-- Per-player lineup entries unified across FBref, SofaScore, WhoScored (#693).
+-- Legacy lineup branches removed pending native Silver cutovers:
+--   * FotMob (priority slot 3) — removed in #1590.
+--   * ESPN soccerdata (priority slot 5) — removed in #2708.
 --
 -- Sources:
 --   iceberg.silver.fbref_match_lineups   — primary (complete coverage)
 --   iceberg.silver.sofascore_player_match_aggregate — full lineup source (#693):
 --                                          real player_id (resolves via
---                                          xref_player, unlike ESPN), native
+--                                          xref_player), native
 --                                          is_starter/is_captain/position
 --   iceberg.silver.whoscored_lineup      — inferred lineup source (#693): real
 --                                          player_id + is_starter (appeared & not
 --                                          subbed-on); position/captain/jersey NULL
---   iceberg.silver.espn_lineup           — secondary (E3.2 deliverable)
---   iceberg.silver.xref_match            — match_id resolution (all sources incl. ESPN)
+--   iceberg.silver.xref_match            — match_id resolution
 --   iceberg.silver.xref_team             — team alias canonicalisation
---   iceberg.silver.xref_player           — player canonical id (FBref/US/WS only)
---   iceberg.bronze.espn_schedule         — maps the ESPN `espn_<hash>` pseudo-id to
---                                          `game_id` (silver.espn_lineup carries no
---                                          game_id — see silver/espn_lineup.sql:22)
+--   iceberg.silver.xref_player           — player canonical id
 --
 -- Design contract: docs/design/gold-star-schema.md §4.5 (issue #426).
 -- PK:           (match_id, player_id)
 -- Partitioning: (league, season)  — applied externally by Python CTAS.
 --
 -- =============================================================================
--- ADR — match_id bridging (ESPN ↔ FBref)   [#867: Phase B cutover done]
+-- ADR — match_id & player_id resolution
 -- =============================================================================
---   xref_match Phase B shipped: silver/xref_match.sql now emits source='espn'
---   with source_id = CAST(espn_schedule.game_id AS varchar) and canonical_id =
---   the FBref hex (confidence='date_team_match'), or an 'es_<game_id>' orphan
---   where no FBref match exists. The old inline bridge — a fuzzy JOIN on
---   (date, home_canonical_id, away_canonical_id) against fbref_match_enriched —
---   is retired: it re-derived what xref_match already computes, and any date
---   shift in the FBref spine (rescheduling, the COVID 1920 season) silently
---   pushed a matched game onto its pseudo-id.
---
---   Strategy:
---     * FBref rows  -> JOIN silver.xref_match (source='fbref') for canonical_id
---                       (1:1, exact, lossless).
---     * ESPN rows   -> JOIN silver.xref_match (source='espn'). silver.espn_lineup
---                       has no game_id (only the `game` display string), so
---                       bronze.espn_schedule stays as the (league, season, game)
---                       -> game_id lookup that reaches xref_match's source_id.
---                       Where xref_match holds no resolved canonical (ESPN
---                       seasons outside the FBref spine — APL 2000/01-2015/16),
---                       the row is kept with match_id_canonical = the ESPN
---                       pseudo-id ('espn_<hash>'), preserving lineage and
---                       letting downstream DQ surface the orphan rate.
---
---   Footgun — do NOT add `season` to the xref_match JOIN predicate:
---     xref_match dedups to (canonical_id, source), and bronze.espn_schedule
---     reuses one game_id across season labels (#809: 0001/0102/0203, 0809/0910,
---     1920/2021), so xref_match has NO rows for seasons 0102/0203/0910. A
---     season predicate would unbridge them. (source_id, league) is unique there.
+--   * FBref rows     -> JOIN silver.xref_match (source='fbref') for canonical_id
+--                       (1:1, exact, lossless), LEFT JOIN xref_team_dedup and
+--                       xref_player_dedup (source='fbref').
+--   * SofaScore rows -> LEFT JOIN silver.xref_match (source='sofascore',
+--                       confidence<>'orphan'), falling back to 'ss_' || match_id
+--                       for non-spine matches; team via xref_team, player via
+--                       xref_player_dedup.
+--   * WhoScored rows -> LEFT JOIN silver.xref_match (source='whoscored',
+--                       confidence<>'orphan'), falling back to 'ws_' || match_id;
+--                       team via xref_team, player via xref_player_dedup.
 --
 -- =============================================================================
--- ADR — player_id resolution (ESPN ↔ canonical)
--- =============================================================================
---   xref_player covers FBref + 8 other sources incl. ESPN (#692). Behaviour:
---
---     * FBref rows -> LEFT JOIN xref_player_dedup (source='fbref') -> 'fb_<id>'.
---     * ESPN rows  -> LEFT JOIN xref_player (source='espn') keyed on
---                     (display_name, raw_team_name, league, season). ESPN has
---                     NO native player_id, so the resolver matches by name+team
---                     against the FBref spine: 'fb_<id>' when matched,
---                     'es_<player>|<team>' orphan otherwise, NULL when the ESPN
---                     season is outside the resolver's configured scope.
---
---   The dedup PARTITION still synthesises a *partition key only*
---   (`_dedup_player_key = COALESCE(player_id_canonical, 'es_' || hash(...))`)
---   so distinct ESPN players that did NOT resolve (NULL canonical) don't
---   collapse into one ROW_NUMBER bucket. Resolved ESPN rows now carry a real
---   canonical and therefore dedup against their FBref twin (see next ADR).
---
--- =============================================================================
--- ADR — Dedup priority FBref > SofaScore > ESPN (#693)
+-- ADR — Dedup priority FBref > SofaScore > WhoScored (#693, #1590, #2708)
 -- =============================================================================
 --   When the same (match, player) is covered by multiple sources we keep the
 --   most complete one. Priority by schema richness:
@@ -87,44 +48,32 @@
 --                   shared canonical_id
 --     3 (FotMob — removed in #1590)
 --     4 WhoScored — real player_id + is_starter only (#693)
---     5 ESPN      — player_id NOW resolves via xref_player by name+team (#692);
---                   no jersey/captain + lowest schema richness, so ESPN sits at
---                   the tail and never wins cross-source dedup (but resolved
---                   ESPN rows DO dedup away against their FBref twin).
+--     5 (ESPN legacy soccerdata — removed in #2708)
 --   Implementation: ROW_NUMBER() OVER (PARTITION BY ... ORDER BY
 --   source_priority ASC, _bronze_ingested_at DESC). Tie-breaker on
 --   _bronze_ingested_at retains the freshest row within a single source.
 --
---   Edge case: cross-source dedup only fires when the ESPN→FBref match_id
---   bridge succeeds AND the ESPN player resolves to a canonical_id (#692
---   enabled the latter). When both hold the FBref row wins and the ESPN twin
---   is dropped — so wiring the ESPN resolver REDUCES the row count for
---   FBref-covered matches (APL is fully FBref-covered). ESPN rows survive
---   only where FBref is missing, the bridge misses, or the player did not
---   resolve. fct_lineup is no longer a blind UNION ALL for overlapping rows.
---
 -- =============================================================================
 -- Output schema (frozen — star design §4.5)
 -- =============================================================================
---   match_id              varchar  -- via xref_match (FBref) / bridge (ESPN)
---   team_id               varchar  -- via xref_team — NULL-tolerant
---   player_id             varchar  -- via xref_player (FBref + ESPN #692);
---                                     NULL when ESPN player unresolved/out-of-scope
+--   match_id              varchar  -- via xref_match (or source-prefixed orphan id)
+--   team_id               varchar  -- via xref_team — NULL-tolerant on FBref spine
+--   player_id             varchar  -- via xref_player; NULL when unresolved/out-of-scope
 --   is_starter            boolean
 --   position              varchar  -- raw passthrough — no canonicalisation in MVP
 --                                     (FBref Silver also keeps raw position;
 --                                      dim_position deferred until used)
---   jersey_number         integer  -- NULL for ESPN (matchsheet has no jersey)
+--   jersey_number         integer  -- NULL on SofaScore / WhoScored rows
 --   is_captain            boolean  -- native on SofaScore rows (#693); FBref rows
 --                                     enriched via the SofaScore captain bridge (#439).
---                                     NULL = no coverage (all ESPN rows; FBref players
---                                     absent from SofaScore /lineups)
---   lineup_source         varchar  -- 'fbref' | 'espn' (winner after dedup)
+--                                     NULL = no coverage (players absent from
+--                                     SofaScore /lineups)
+--   lineup_source         varchar  -- 'fbref' | 'sofascore' | 'whoscored' (winner after dedup)
 --   lineup_version        varchar  -- literal 'v1' (schema versioning hook)
 --   league                varchar
 --   season                varchar  -- UNIFIED 4-char slug 'YYYY' (e.g. '2425' for 2024-25 season)
 --                                     #404: every Silver/xref/gold season is now the varchar
---                                     slug, so both branches read the slug from Silver and pass
+--                                     slug, so branches read the slug from Silver and pass
 --                                     it through — no per-file format()/mod() conversion. Output
 --                                     is comparable to ``fct_event.season`` / ``fct_shot.season``
 --                                     / ``xref_team.season`` (all varchar slug).
@@ -134,16 +83,10 @@
 
 WITH
 -- ============================================================================
--- 1) ESPN → FBref match_id bridge
+-- 1) Deduplicated xref lookups
 -- ============================================================================
--- Reconstructs the same xxhash64 seed used by silver/espn_lineup.sql to reach
--- bronze.espn_schedule.game_id, then reads the canonical match_id straight from
--- silver.xref_match (source='espn'). See the ADR above: the fuzzy
--- (date, home_canonical, away_canonical) JOIN against fbref_match_enriched —
--- and the #445/#461 xref_team fan-out guards it needed — are gone with it.
---
 -- Collapse silver.xref_player (PK source, source_id, season) to one row per
--- (source, source_id) so the FBref player JOIN below stays 1:1 — see the
+-- (source, source_id) so the player JOINs below stay 1:1 — see the
 -- rationale on that JOIN. Mirrors the fix pattern in fct_shot.sql (#204).
 xref_player_dedup AS (
     SELECT source, source_id, ARBITRARY(canonical_id) AS canonical_id
@@ -166,50 +109,6 @@ xref_team_dedup AS (
     FROM iceberg.silver.xref_team
     WHERE confidence <> 'orphan'
     GROUP BY source, source_id, league
-),
--- #461: bronze.espn_schedule re-ingests of the same game must collapse to the
--- freshest row BEFORE the bridge, so the bridge emits ≤1 row per espn_match_id.
--- Partition by (league, season, game) — exactly the xxhash64 seed of
--- espn_match_id below. game_id is the key into xref_match (source='espn').
-espn_schedule_dedup AS (
-    SELECT
-        league, season, game, game_id,
-        ROW_NUMBER() OVER (
-            PARTITION BY league, season, game
-            ORDER BY _ingested_at DESC
-        ) AS rn
-    FROM iceberg.bronze.espn_schedule
-    WHERE game IS NOT NULL
-      AND game_id IS NOT NULL
-),
-espn_match_bridge AS (
-    SELECT
-        -- Deterministic ESPN match_id (must mirror silver/espn_lineup.sql).
-        'espn_' || LOWER(TO_HEX(XXHASH64(TO_UTF8(
-            COALESCE(es.league, '')
-            || '|' || COALESCE(CAST(es.season AS varchar), '')
-            || '|' || COALESCE(es.game, '')
-        ))))                                                AS espn_match_id,
-        -- (source_id, league) is unique in xref_match(source='espn'), so MAX is
-        -- an identity over ≤1 row — it exists only to satisfy the GROUP BY that
-        -- collapses the hash seed. Orphan canonicals ('es_<game_id>') are
-        -- filtered out, so a non-spine game leaves this NULL and espn_resolved
-        -- falls back to the 'espn_<hash>' pseudo-id (lineage preserved).
-        MAX(xm.canonical_id)                                AS fbref_match_id,
-        es.league                                           AS league,
-        es.season                                           AS season  -- #404: ESPN bronze slug ('2526')
-    FROM espn_schedule_dedup es
-    LEFT JOIN iceberg.silver.xref_match xm
-        ON  xm.source     = 'espn'
-        AND xm.source_id  = CAST(es.game_id AS varchar)
-        AND xm.league     = es.league
-        -- NO season predicate — see the footgun in the ADR above (#809).
-        AND xm.confidence <> 'orphan'
-    WHERE es.rn = 1
-    -- #445: ordinals, NOT select aliases — Trino raises COLUMN_NOT_FOUND on
-    -- same-level aliases in GROUP BY (DuckDB-based tests mask this).
-    -- Ordinal 1 = the espn_match_id hash expression.
-    GROUP BY 1, 3, 4
 ),
 
 -- ============================================================================
@@ -271,71 +170,10 @@ fbref_resolved AS (
 ),
 
 -- ============================================================================
--- 3) ESPN source rows — match_id via espn_match_bridge, falls back to raw
---    'espn_<hash>' pseudo-id when bridge JOIN misses.
--- ============================================================================
-espn_resolved AS (
-    SELECT
-        COALESCE(emb.fbref_match_id, el.match_id)      AS match_id_canonical,
-        xt.canonical_id                                AS team_id_canonical,
-        -- #692: ESPN has no native player_id; xref_player (source='espn')
-        -- resolves by (name, team). canonical_id is 'fb_<id>' when matched,
-        -- 'es_<player>|<team>' when orphan, NULL when ESPN season is outside
-        -- the resolver's scope. Cross-source dedup (FBref priority 1 < ESPN 2)
-        -- then collapses resolved ESPN rows into their FBref twin.
-        xp.canonical_id                                AS player_id_canonical,
-        el.player                                      AS player_name,
-        el.is_starter                                  AS is_starter,
-        el.position                                    AS position_canonical,
-        el.jersey_number                               AS jersey_number,
-        -- ESPN matchsheet carries no captaincy → NULL (UNION alignment).
-        CAST(NULL AS boolean)                          AS is_captain,
-        el._bronze_ingested_at                         AS _bronze_ingested_at,
-        el.league                                      AS league,
-        -- season UNIFICATION (E3.5 R4): ESPN Silver stores a varchar slug
-        -- (``2425`` for 2024-25, see silver/espn_lineup.sql). CAST AS varchar is
-        -- now a no-op kept for clarity; lpad guards against degenerate ``525`` →
-        -- '0525' (defensive — production data is always 4-digit, lpad is cheap).
-        lpad(CAST(el.season AS varchar), 4, '0')        AS season,
-        'espn'                                         AS lineup_source,
-        -- #693: ESPN moves to the tail of the priority order. Its player_id is
-        -- always NULL (no ESPN player resolver), so it never wins cross-source
-        -- dedup anyway; FBref(1) > SofaScore(2) > WhoScored(4) > ESPN(5).
-        5                                              AS source_priority,
-        -- Compose a stable per-row dedup proxy from (player, team) so that
-        -- two distinct ESPN players with NULL canonical don't collapse into
-        -- one ROW_NUMBER bucket. NOT projected to output.
-        el.player                                      AS _raw_player_id_for_dedup
-    FROM iceberg.silver.espn_lineup el
-    LEFT JOIN espn_match_bridge emb
-        ON emb.espn_match_id = el.match_id
-    LEFT JOIN iceberg.silver.xref_team xt
-        ON xt.source    = 'espn'
-       AND xt.source_id = el.team
-       AND xt.league    = el.league
-       AND xt.season    = CAST(el.season AS varchar)
-       AND xt.confidence <> 'orphan'   -- #506: don't leak 'es_<slug>' pseudo-canonical
-    -- #692: resolve ESPN player_id via xref_player. ESPN has no native
-    -- player_id, so the resolver synthesises source_id='<player>|<team>' and
-    -- the JOIN keys on (display_name, raw_team_name). The (league, season)
-    -- predicate keeps this 1:1 (xref_player PK is (source, source_id, league,
-    -- season)) and avoids the cross-season fan-out footgun (#205). A raw
-    -- xref_player JOIN (NOT the xref_player_dedup CTE used for FBref) is
-    -- correct: ESPN canonical is season-specific (resolved one season may
-    -- orphan another), unlike FBref's season-independent 'fb_<player_id>'.
-    LEFT JOIN iceberg.silver.xref_player xp
-        ON xp.source        = 'espn'
-       AND xp.display_name  = el.player
-       AND xp.raw_team_name = el.team
-       AND xp.league        = el.league
-       AND xp.season        = el.season
-),
-
--- ============================================================================
 -- 3b) SofaScore source rows (#693) — full lineup source, not just the captain
---     overlay. Unlike ESPN, SofaScore players resolve to a REAL canonical via
---     xref_player (source='sofascore'), so cross-source dedup actually fires
---     (FBref wins via source_priority). Mirrors the ESPN bridge for match_id:
+--     overlay. SofaScore players resolve to a REAL canonical via
+--     xref_player (source='sofascore'), so cross-source dedup fires
+--     (FBref wins via source_priority). For match_id:
 --     resolve via xref_match (confidence<>'orphan'), else fall back to an
 --     'ss_<id>' pseudo-id so SofaScore-only matches still add coverage.
 --   * (league, season) predicate on BOTH xref JOINs — mandatory, else 1.5-4×
@@ -432,8 +270,6 @@ whoscored_resolved AS (
 -- ============================================================================
 all_lineups AS (
     SELECT * FROM fbref_resolved
-    UNION ALL
-    SELECT * FROM espn_resolved
     UNION ALL
     SELECT * FROM sofascore_resolved
     UNION ALL

@@ -97,21 +97,21 @@ class TestHighChurnBronzeAllowlist:
         assert set(FOTMOB_NATIVE_HIGH_CHURN) == set(TABLE_PARTITIONS)
         assert set(FOTMOB_NATIVE_HIGH_CHURN) <= set(HIGH_CHURN_BRONZE)
 
-        # #1423 legacy drain: these frozen tables were dropped from bronze and
-        # must never re-enter the maintenance allowlist.
+        # #1423 / #2708 legacy drains: retired/frozen soccerdata ESPN and legacy
+        # FotMob tables must stay out of the daily HIGH_CHURN_BRONZE allowlist.
         for table in (
             "fotmob_match_details",
             "fotmob_player_details",
             "fotmob_player_stats",
+            "espn_lineup",
+            "espn_matchsheet",
         ):
             assert table not in HIGH_CHURN_BRONZE, (
-                f"{table!r} was drained in #1423 and must stay out of HIGH_CHURN_BRONZE."
+                f"{table!r} was retired from daily maintenance and must stay out of HIGH_CHURN_BRONZE."
             )
         # Other sources keep their own frozen tables until their own drains.
         for table in (
             "sofascore_player_ratings",
-            "espn_lineup",
-            "espn_matchsheet",
         ):
             assert table in HIGH_CHURN_BRONZE, (
                 f"{table!r} must remain until its own explicit legacy drain."

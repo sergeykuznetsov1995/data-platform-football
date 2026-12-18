@@ -6,14 +6,12 @@ Universal builder helpers for Iteration **E3** Silver / Gold tables:
 
 * ``iceberg.silver.whoscored_events_spadl`` — SPADL-canonical event stream
   (R3 verdict: 89.97% high+medium coverage on 2425+2526 APL corpus).
-* ``iceberg.silver.espn_lineup``           — ESPN matchsheet lineup, schema
-  parity with ``silver.fbref_match_lineups`` (E3.2).
 * ``iceberg.gold.fct_event``                — match_id passthrough +
   team_id 2-hop bridge + player_id LEFT JOIN xref (E3.3).
 * ``iceberg.gold.fct_shot``                 — shots fact, INNER JOIN bridge
   for match_id (1.8% rejection on smoke-test, E3.4).
-* ``iceberg.gold.fct_lineup``               — FBref+ESPN unified lineup,
-  bridge via (date, home_canonical_id, away_canonical_id) (E3.5).
+* ``iceberg.gold.fct_lineup``               — FBref + SofaScore + WhoScored
+  unified lineup (E3.5; legacy soccerdata ESPN detached in #2708).
 
 Pattern mirrors ``utils.xref_dq.build_all_xref_checks`` — pure Check builder
 functions using the universal :mod:`utils.data_quality` primitives. The DAG
@@ -25,7 +23,7 @@ Open TODOs (E1.5 cutover and beyond)
 * **schema-version literal pin** for fct_event — currently the file checks
   ``action_source != 'whoscored_spadl_proprietary_v1'`` only. When the
   SPADL spec evolves to v2, bump both the SQL and this allow-list.
-* **fct_lineup PK with NULL player_id** — ESPN rows where
+* **fct_lineup PK with NULL player_id** — rows where
   resolver returns NULL leave ``player_id IS NULL``. The
   ``no_duplicates`` runner uses ``COUNT(*) - COUNT(DISTINCT (...))``;
   NULL group by produces a single bucket per (match, team, NULL), so a
@@ -670,42 +668,6 @@ def _build_whoscored_team_match_checks() -> List[Check]:
 
 
 # ---------------------------------------------------------------------------
-# Silver — espn_lineup
-# ---------------------------------------------------------------------------
-
-
-def _build_espn_lineup_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.espn_lineup`` (E3.2).
-
-    Light sanity wrapper — most contract verification happens in
-    fct_lineup downstream (where we measure ESPN coverage as a fraction
-    of FBref). PK is composite (match_id, team, player) because ESPN
-    has no native player_id — name-based dedup is good-enough at Silver.
-    """
-    table = "iceberg.silver.espn_lineup"
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "team", "player"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "team", "player", "is_starter"],
-        ),
-        # Volume — ~22 (starters + subs) per (match, team), ~380 matches/season
-        # × 2 teams ≈ 16,720 rows/season at full coverage. ESPN has partial
-        # coverage in our sample → lower bound 10K with WARNING severity.
-        CHECK.row_count(table, min_rows=10_000, severity="WARNING"),
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
 # Gold — fct_event
 # ---------------------------------------------------------------------------
 
@@ -909,13 +871,10 @@ def _build_fct_lineup_checks() -> List[Check]:
 
     Lineup_source distribution
     --------------------------
-    Smoke-test verdict (pre-#693): 159,445 rows, FBref bulk + ESPN secondary
-    (90.8% bridge success). row_count guards lock the distribution:
+    row_count guards lock the active source distribution:
       * fbref     ≥ 100K (ERROR — FBref is the canonical source, must dominate)
-      * espn      ≥ 5K   (WARNING — #692 wired the ESPN player resolver, so
-        resolved ESPN rows now dedup UNDER their FBref twin; the surviving
-        lineup_source='espn' count = ESPN-exclusive / bridge-miss / unresolved
-        only. Re-baseline post-#692 live; this floor may need lowering.)
+      * espn      — no floor since #2708 (legacy soccerdata ESPN lineup source
+        removed together with the legacy ESPN Silver layer).
       * sofascore ≥ 500  (WARNING, #693 — net contribution = matches/players
         FBref does NOT already cover; most SofaScore rows dedup UNDER FBref, so
         the surviving count is small. Live 2026-06-20: 682 rows survived as
@@ -1006,18 +965,6 @@ def _build_fct_lineup_checks() -> List[Check]:
             where="lineup_source = 'fbref'",
             severity="ERROR",
             name="fbref_coverage_dominant",
-        ),
-        # ESPN coverage — WARNING only. Post-#692 resolved ESPN rows dedup into
-        # their FBref twin, so surviving lineup_source='espn' rows are the tail
-        # (ESPN-exclusive / bridge-miss / unresolved). Re-baselined live
-        # 2026-06-20 after #722: ~74.7K → 4,685 survivors (3,515 with a resolved
-        # player_id). Floor lowered 5K → 3K to match the post-dedup reality.
-        CHECK.row_count(
-            table=table,
-            min_rows=3_000,
-            where="lineup_source = 'espn'",
-            severity="WARNING",
-            name="espn_coverage_present",
         ),
         # SofaScore as a full source (#693). Only rows that WIN dedup carry
         # lineup_source='sofascore' (FBref-gap matches/players); the rest dedup
@@ -1315,7 +1262,8 @@ def build_silver_e3_checks() -> List[Check]:
 
     Composition: ``whoscored_events_spadl`` + WhoScored team match-aggregate (T6.3) +
     Understat team match-aggregate (T6.2) +
-    ``espn_lineup`` + ``sofascore_player_profile`` + SofaScore team match-aggregate (T6.4).
+    ``sofascore_player_profile`` + ``sofascore_league_table`` +
+    SofaScore team match-aggregate (T6.4) + ``sofascore_shots``.
 
     The *_team_season rollups (whoscored/understat/sofascore) moved to the Gold
     layer in #370 — their PK-uniqueness DQ now lives in ``validate_gold_quality``.
@@ -1324,7 +1272,6 @@ def build_silver_e3_checks() -> List[Check]:
         _build_whoscored_events_spadl_checks()
         + _build_whoscored_team_match_checks()
         + _build_understat_team_match_checks()
-        + _build_espn_lineup_checks()
         + _build_sofascore_player_profile_checks()
         + _build_sofascore_league_table_checks()
         + _build_sofascore_team_match_checks()

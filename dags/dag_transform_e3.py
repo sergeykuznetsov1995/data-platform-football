@@ -3,11 +3,10 @@ E3 Core-Facts Transformation DAG  (Medallion E3 / Wave 1+2)
 ============================================================
 
 Materialises the three Gold-layer **core fact tables** that complete the
-E3 wave of the medallion redesign, plus the two Silver-layer prerequisite
+E3 wave of the medallion redesign, plus the Silver-layer prerequisite
 tables they depend on:
 
     iceberg.silver.whoscored_events_spadl   -- 39 WS types -> 24 SPADL actions
-    iceberg.silver.espn_lineup              -- ESPN lineup, schema parity w/ FBref
 
     iceberg.gold.fct_event                  -- xref-resolved SPADL event spine
     iceberg.gold.fct_shot                   -- shot-level facts (xG / xA capable)
@@ -25,7 +24,7 @@ Topology
         v
     TaskGroup: silver_e3
         |-- whoscored_events_spadl   (partition-staged Silver transform)
-        |-- espn_lineup              (run_silver_transform)
+        |-- whoscored_lineup / ...   (run_silver_transform)
         |
         v
     TaskGroup: gold_e3
@@ -67,8 +66,7 @@ Upstream dependencies
   (built by ``dag_transform_xref``).
 * Bronze: ``bronze.whoscored_events_current``, ``bronze.whoscored_lineups_current``,
   ``bronze.understat_shot_events``,
-  ``bronze.espn_lineup``, ``bronze.fbref_match_lineups`` (ingested by the
-  per-source ingest DAGs).
+  ``bronze.fbref_match_lineups`` (ingested by the per-source ingest DAGs).
 
 Known limitations (carried over from the SQL-level ADRs)
 --------------------------------------------------------
@@ -81,10 +79,6 @@ Known limitations (carried over from the SQL-level ADRs)
 * **fct_shot rejection ~1.8%** -- shots whose (date, home_canonical, away_canonical)
   do not resolve to a Gold dim_match row are dropped (INNER JOIN). Acceptable
   per E3.4 spec.
-* **fct_lineup ESPN bridge** -- #867: resolves through ``silver.xref_match``
-  (source='espn'). Games outside the FBref spine keep their ``espn_<hash>``
-  pseudo-id (LEFT JOIN, rows preserved); see ADR in
-  ``dags/sql/gold/fct_lineup.sql``.
 
 DQ wiring (validate_e3)
 -----------------------
@@ -94,7 +88,7 @@ competition-season. SQL/planning failures and threshold violations fail the
 DAG before the cross-source E3 summary can publish a false success.
 
 DQ builders live in ``utils.e3_dq`` (E3.8). The validator imports
-``build_all_e3_checks`` (39 standard checks) and the standalone
+``build_all_e3_checks`` (69 standard checks) and the standalone
 ``parity_check_event_counts`` (Bronze->Silver->Gold row-count parity gate)
 from that module. ERROR-severity failures raise ``AirflowException`` after
 the Telegram summary is posted.
@@ -142,21 +136,6 @@ SILVER_E3_TRANSFORMS = [
         'whoscored_lineup',
         'dags/sql/silver/whoscored_lineup.sql',
         'whoscored_lineup',
-    ),
-    (
-        'espn_lineup',
-        'dags/sql/silver/espn_lineup.sql',
-        'espn_lineup',
-    ),
-    (
-        # issue #735 (Gold one-hop, аудит #704): conform-only venue-проекция ESPN
-        # matchsheet. Dedup ROW_NUMBER перенесён сюда из gold.dim_venue, который
-        # читал bronze.espn_matchsheet напрямую. Single bronze source, без xref —
-        # НЕ зависит от dag_transform_xref. Consumer: gold.dim_venue (ESPN-сторона
-        # UNION), строится в dag_transform_fbref_gold (после e3).
-        'espn_matchsheet',
-        'dags/sql/silver/espn_matchsheet.sql',
-        'espn_matchsheet',
     ),
     (
         # B1 extension: per-(canonical_id, league, season) aggregate of
@@ -619,8 +598,8 @@ with DAG(
     dag_id='dag_transform_e3',
     default_args=SILVER_ARGS,
     description=(
-        'Materialise E3 core facts: silver.whoscored_events_spadl + '
-        'silver.espn_lineup -> gold.fct_event / fct_shot / fct_lineup. '
+        'Materialise E3 core facts: silver.whoscored_events_spadl -> '
+        'gold.fct_event / fct_shot / fct_lineup. '
         'Triggered after dag_transform_xref by master pipeline.'
     ),
     schedule=None,                 # Triggered by dag_master_pipeline (E3.10)
