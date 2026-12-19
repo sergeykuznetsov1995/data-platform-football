@@ -292,7 +292,14 @@ GROUP BY 1, 2, 6
 
 
 def _pending_refresh_partitions() -> list[tuple[str, str, int, int | None, int, int, int | None]]:
-    """Query at task runtime; no Trino client is touched at DAG parse."""
+    """Query at task runtime; no Trino/Iceberg client is touched at DAG parse."""
+
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_pending_refresh_partitions
+
+        return read_pending_refresh_partitions()
 
     from utils.silver_tasks import _get_trino_connection
 
@@ -356,6 +363,13 @@ LEFT JOIN table_age t ON t.league = o.league AND t.season = o.season
 
 def _season_fields_census() -> list[tuple[str, str, Any]]:
     """Ongoing partitions with their league-table age; query at task runtime."""
+
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_season_fields_census
+
+        return read_season_fields_census(window_hours=int(REFRESH_WINDOW_HOURS))
 
     from utils.silver_tasks import _get_trino_connection
 

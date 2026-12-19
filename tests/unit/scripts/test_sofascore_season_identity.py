@@ -38,20 +38,75 @@ def test_retained_copa_paraguay_events_keep_native_season(source_season_id, expe
 
 
 @pytest.mark.parametrize('probe', ['capture', 'targets', 'deadlines'])
-def test_all_bronze_target_probes_bind_native_season(monkeypatch, probe):
-    connection = MagicMock()
-    cursor = connection.cursor.return_value
-    cursor.fetchall.return_value = [('16478404', 123)] if probe == 'deadlines' else [('16478404',)]
-    module = runner if probe == 'capture' else planner
-    monkeypatch.setattr(module, '_trino_connect', lambda: connection)
+def test_all_bronze_target_probes_bind_native_season(monkeypatch, tmp_path, probe):
+    import pandas as pd
+    pytest.importorskip('pyiceberg')
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.match_deadline import match_deadline
+    from scrapers.sofascore.scraper import SofaScoreScraper
+
+    monkeypatch.setenv('SOFASCORE_WRITER_LOCK', '0')
+    for mod in (runner, planner):
+        monkeypatch.setattr(
+            mod,
+            '_trino_connect',
+            lambda: (_ for _ in ()).throw(AssertionError('Trino must not be called')),
+        )
+
+    warehouse = tmp_path / 'warehouse'
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / 'catalog.db'
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            'season_identity_test',
+            uri=f'sqlite:///{db_path}',
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        'get_sofascore_pyiceberg_writer',
+        lambda **kwargs: pywriter,
+    )
+
+    scraper = SofaScoreScraper(leagues=['ENG-Premier League'], seasons=[2025])
+    scraper.save_to_iceberg(
+        df=pd.DataFrame(
+            [
+                {
+                    'league': 'SS-13614',
+                    'season': '2026',
+                    'game_id': 16478404,
+                    'season_id': 98037.0,
+                    'status_type': 'finished',
+                    'start_timestamp': 1_700_000_000.0,
+                    'changes_change_timestamp': None,
+                },
+                {
+                    'league': 'SS-13614',
+                    'season': '2026',
+                    'game_id': 16200001,
+                    'season_id': 95576.0,
+                    'status_type': 'finished',
+                    'start_timestamp': 1_699_000_000.0,
+                    'changes_change_timestamp': None,
+                },
+            ]
+        ),
+        table_name='sofascore_schedule',
+        natural_keys=['league', 'season', 'game_id'],
+        partition_cols=['league', 'season'],
+    )
+
     if probe == 'capture':
-        assert runner._resolve_match_ids_from_bronze('SS-13614', '2026', None,
-                                                     source_season_id=98037) == ['16478404']
+        assert runner._resolve_match_ids_from_bronze(
+            'SS-13614', '2026', None, source_season_id=98037
+        ) == ['16478404']
     elif probe == 'targets':
         assert planner._finished_match_ids('SS-13614', '2026', 98037) == {'16478404'}
     else:
-        assert planner._finished_match_deadlines('SS-13614', '2026', 98037) == {'16478404': 123}
-    sql, params = cursor.execute.call_args.args
-    assert 'CAST(season_id AS bigint) = ?' in sql
-    assert params == ('SS-13614', '2026', 98037)
-    assert connection.close.called
+        assert planner._finished_match_deadlines('SS-13614', '2026', 98037) == {
+            '16478404': match_deadline(1_700_000_000.0, None)
+        }

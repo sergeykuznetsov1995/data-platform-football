@@ -307,7 +307,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", required=True)
     parser.add_argument("--workload-artifact", required=True)
     parser.add_argument("--raw-store-uri")
-    parser.add_argument("--manifest-backend", default="trino", choices=("trino",))
+    parser.add_argument(
+        "--manifest-backend",
+        default="trino",
+        choices=("pyiceberg", "trino"),
+    )
     parser.add_argument("--force-replace", action="store_true")
     parser.add_argument("--run-id")
     parser.add_argument(

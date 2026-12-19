@@ -9,8 +9,10 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from scrapers.sofascore.adapters import (
     PrefetchedCaptureTransport,
+    PyIcebergManifestStore,
     TrinoManifestStore,
 )
+from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
 from scrapers.sofascore.capture_engine import (
     CaptureSink,
     CaptureResult,
@@ -117,17 +119,23 @@ def build_manifest_store(manifest_backend: Optional[str] = None) -> ManifestStor
         or os.environ.get('SOFASCORE_MANIFEST_BACKEND')
         or 'json'
     ).strip().lower()
-    if backend == 'trino':
+    batch_size = max(
+        1, int(os.environ.get('SOFASCORE_MANIFEST_BATCH_SIZE', '2000'))
+    )
+    if backend == 'pyiceberg' or (
+        backend == 'trino' and use_pyiceberg_bronze_writer()
+    ):
+        store = BatchingManifestStore(
+            PyIcebergManifestStore(),
+            max_pending=batch_size,
+        )
+    elif backend == 'trino':
         from scrapers.base.trino_manager import TrinoTableManager
 
-        # Batching bounds Iceberg snapshot growth and Trino MERGE scans to
-        # O(flushes) (#1003, #2127); 2000 covers a typical full season in one
-        # MERGE.  SOFASCORE_MANIFEST_BATCH_SIZE=1 restores record-at-a-time.
+        # Explicit SOFASCORE_BRONZE_WRITER=trino rollback path.
         store = BatchingManifestStore(
             TrinoManifestStore(TrinoTableManager()),
-            max_pending=max(
-                1, int(os.environ.get('SOFASCORE_MANIFEST_BATCH_SIZE', '2000'))
-            ),
+            max_pending=batch_size,
         )
     elif backend == 'json':
         path = os.environ.get(

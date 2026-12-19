@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from typing import Callable, Iterable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
 import pandas as pd
+import pyarrow as pa
 
+from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
 from scrapers.base.sql_validator import validate_identifier
 from scrapers.sofascore.capture_engine import (
     CaptureResult,
@@ -50,6 +52,26 @@ MANIFEST_COLUMNS = MANIFEST_KEY_COLUMNS + (
     "parsed_at",
     "updated_at",
     "manifest_version",
+)
+MANIFEST_PARTITION_COLUMNS = (
+    "source_tournament_id",
+    "source_season_id",
+)
+_MANIFEST_INT32_COLUMNS = frozenset({"attempts", "http_status"})
+_MANIFEST_INT64_COLUMNS = frozenset({"row_count", "duration_ms", "provider_bytes"})
+MANIFEST_ARROW_SCHEMA = pa.schema(
+    [
+        pa.field(
+            col,
+            pa.int32()
+            if col in _MANIFEST_INT32_COLUMNS
+            else pa.int64()
+            if col in _MANIFEST_INT64_COLUMNS
+            else pa.string(),
+            nullable=True,
+        )
+        for col in MANIFEST_COLUMNS
+    ]
 )
 
 
@@ -322,6 +344,181 @@ class TrinoManifestStore(ManifestStore):
             params=(run_id,),
         )
         return [manifest_from_row(row) for row in (rows or [])]
+
+
+class PyIcebergManifestStore(ManifestStore):
+    """Zero-Trino Iceberg long-manifest store backed directly by PyIcebergBronzeWriter."""
+
+    def __init__(
+        self,
+        writer: Optional[PyIcebergBronzeWriter] = None,
+        *,
+        schema: str = "ops",
+        table: str = "sofascore_capture_manifest",
+        ensure_table: bool = True,
+        catalog_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
+        validate_identifier(schema, "schema")
+        validate_identifier(table, "table")
+        if writer is None:
+            from scrapers.sofascore.iceberg_writer import (
+                get_sofascore_pyiceberg_writer,
+            )
+
+            writer = get_sofascore_pyiceberg_writer(catalog_factory=catalog_factory)
+        self.writer = writer
+        self.catalog = "iceberg"
+        self.schema = schema
+        self.table = table
+        self.qualified = f"{self.catalog}.{self.schema}.{self.table}"
+        self._index: Optional[dict[ManifestKey, EndpointManifest]] = None
+        self._index_scope: Optional[tuple[str, str]] = None
+        if ensure_table:
+            self.ensure_table()
+
+    def ensure_table(self) -> None:
+        self.writer.ensure_table(
+            self.schema,
+            self.table,
+            MANIFEST_ARROW_SCHEMA,
+            partition_columns=MANIFEST_PARTITION_COLUMNS,
+        )
+
+    def _scan_rows(
+        self, scope_filter: Optional[Mapping[str, Any]] = None
+    ) -> list[dict[str, Any]]:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        try:
+            arrow_table = self.writer.scan_keys(
+                self.schema,
+                self.table,
+                MANIFEST_COLUMNS,
+                scope_filter=scope_filter,
+            )
+        except NoSuchTableError:
+            return []
+        return arrow_table.to_pylist()
+
+    def preload_scope(
+        self, source_tournament_id: str | int, source_season_id: str | int
+    ) -> int:
+        """Load the whole scope's manifest with ONE PyIceberg scan (#1357, #2728)."""
+        scope = (
+            str(source_tournament_id).strip(),
+            str(source_season_id).strip(),
+        )
+        if not all(scope):
+            raise ValueError("preload scope ids must not be empty")
+        if self._index is not None and self._index_scope == scope:
+            return len(self._index)
+        rows = self._scan_rows(
+            {
+                "source_tournament_id": scope[0],
+                "source_season_id": scope[1],
+            }
+        )
+        index: dict[ManifestKey, EndpointManifest] = {}
+        for row in rows:
+            record = manifest_from_row(row)
+            if record.key in index:
+                raise RuntimeError(
+                    "SofaScore ops manifest natural key is duplicated: "
+                    + record.key.stable_id()
+                )
+            index[record.key] = record
+        self._index = index
+        self._index_scope = scope
+        return len(index)
+
+    def list_for_scope(self, source_tournament_id, source_season_id):
+        self.preload_scope(source_tournament_id, source_season_id)
+        return list(self._index.values())
+
+    def refresh_scope(self, source_tournament_id, source_season_id):
+        """Discard a pre-lock read and reload durable observations (#1730)."""
+        self._index = None
+        self._index_scope = None
+        return self.preload_scope(source_tournament_id, source_season_id)
+
+    def _in_index_scope(self, key: ManifestKey) -> bool:
+        return self._index is not None and self._index_scope == (
+            key.source_tournament_id,
+            key.source_season_id,
+        )
+
+    def _index_commit(self, records: Iterable[EndpointManifest]) -> None:
+        if self._index is None:
+            return
+        for record in records:
+            if self._in_index_scope(record.key):
+                self._index[record.key] = record
+
+    def get(self, key: ManifestKey) -> Optional[EndpointManifest]:
+        if self._in_index_scope(key):
+            return self._index.get(key)
+        rows = self._scan_rows(dict(zip(MANIFEST_KEY_COLUMNS, key.as_tuple())))
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise RuntimeError(
+                "SofaScore ops manifest natural key is duplicated: "
+                + key.stable_id()
+            )
+        return manifest_from_row(rows[0])
+
+    def upsert(self, record: EndpointManifest) -> None:
+        self.upsert_many((record,))
+
+    def upsert_many(self, records: Sequence[EndpointManifest]) -> None:
+        """Commit observations via copy-on-write PyIceberg upsert_scope."""
+        from pyiceberg.exceptions import NoSuchTableError
+
+        deduped: dict[ManifestKey, EndpointManifest] = {}
+        for record in records:
+            deduped[record.key] = record
+        if not deduped:
+            return
+
+        by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        ordered_scopes: list[tuple[str, str]] = []
+        for record in deduped.values():
+            scope = (
+                record.key.source_tournament_id,
+                record.key.source_season_id,
+            )
+            if scope not in by_scope:
+                ordered_scopes.append(scope)
+                by_scope[scope] = []
+            by_scope[scope].append(manifest_to_row(record))
+
+        for tid, sid in ordered_scopes:
+            spec = WriteSpec(
+                database=self.schema,
+                table=self.table,
+                mode="upsert_scope",
+                natural_key=MANIFEST_KEY_COLUMNS,
+                scope_filter={
+                    "source_tournament_id": tid,
+                    "source_season_id": sid,
+                },
+                source="sofascore",
+                compare_ignore_columns=(),
+            )
+            try:
+                self.writer.commit_batch(by_scope[(tid, sid)], spec)
+            except NoSuchTableError:
+                self.ensure_table()
+                self.writer.commit_batch(by_scope[(tid, sid)], spec)
+
+        self._index_commit(deduped.values())
+
+    def list_for_run(self, run_id: str) -> list[EndpointManifest]:
+        run_id = str(run_id).strip()
+        if not run_id:
+            raise ValueError("run_id must not be empty")
+        rows = self._scan_rows({"run_id": run_id})
+        return [manifest_from_row(row) for row in rows]
 
 
 ExactFetcher = Callable[[str, Optional[ProviderBudgetToken]], HttpPayload]

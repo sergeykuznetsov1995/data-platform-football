@@ -644,67 +644,197 @@ def test_pending_partitions_count_a_shared_season_s_matches_for_their_own_season
 
 @pytest.mark.unit
 def test_pending_partitions_query_joins_finished_games_without_complete_capture(
-    clean_env, monkeypatch
+    clean_env, monkeypatch, tmp_path
 ):
-    module = _load_dag_module(monkeypatch)
-    executed = []
-
-    class _Cursor:
-        def execute(self, sql, *params):
-            executed.append(sql)
-
-        def fetchall(self):
-            return [
-                ("SS-17", "2627", 12, 1_787_788_800, 5, 76986, 1_787_700_000),
-                ("SS-8", 2026, 3, None, 0, 98037, None),
-            ]
-
-    class _Connection:
-        closed = False
-
-        def cursor(self):
-            return _Cursor()
-
-        def close(self):
-            self.closed = True
-
-    connection = _Connection()
+    import pandas as pd
+    import time
+    pytest.importorskip("pyiceberg")
+    from pyiceberg.catalog.sql import SqlCatalog
     import utils.silver_tasks as silver_tasks
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.match_deadline import match_deadline
+    from scrapers.sofascore.scraper import SofaScoreScraper
 
-    monkeypatch.setattr(silver_tasks, "_get_trino_connection", lambda: connection)
+    module = _load_dag_module(monkeypatch)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+    monkeypatch.setattr(
+        silver_tasks,
+        "_get_trino_connection",
+        lambda: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
 
-    partitions = module._pending_refresh_partitions()
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "refresh_pending_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+
+    now = int(time.time())
+    open_start = float(now + 10_000)
+    later_open_start = float(now + 20_000)
+    older_overdue_start = float(now - 300_000)
+    latest_overdue_start = float(now - 200_000)
+
+    schedule_rows = []
+    # 5 open-deadline pending finished games in SS-17 / 2627
+    for idx in range(5):
+        ts = open_start if idx == 0 else later_open_start
+        schedule_rows.append(
+            {
+                "league": "SS-17",
+                "season": "2627",
+                "game_id": 1000 + idx,
+                "season_id": 76986.0,
+                "status_type": "finished",
+                "start_timestamp": ts,
+                "changes_change_timestamp": None,
+            }
+        )
+    # 7 overdue pending finished games in SS-17 / 2627
+    for idx in range(7):
+        ts = latest_overdue_start if idx == 0 else older_overdue_start
+        schedule_rows.append(
+            {
+                "league": "SS-17",
+                "season": "2627",
+                "game_id": 2000 + idx,
+                "season_id": 76986.0,
+                "status_type": "finished",
+                "start_timestamp": ts,
+                "changes_change_timestamp": None,
+            }
+        )
+    # Excluded rows: captured finished game, season_mismatch rejected game, notstarted game
+    schedule_rows.extend(
+        [
+            {
+                "league": "SS-17",
+                "season": "2627",
+                "game_id": 3001,
+                "season_id": 76986.0,
+                "status_type": "finished",
+                "start_timestamp": open_start,
+                "changes_change_timestamp": None,
+            },
+            {
+                "league": "SS-17",
+                "season": "2627",
+                "game_id": 3002,
+                "season_id": 76986.0,
+                "status_type": "finished",
+                "start_timestamp": open_start,
+                "changes_change_timestamp": None,
+            },
+            {
+                "league": "SS-17",
+                "season": "2627",
+                "game_id": 3003,
+                "season_id": 76986.0,
+                "status_type": "notstarted",
+                "start_timestamp": open_start,
+                "changes_change_timestamp": None,
+            },
+        ]
+    )
+    # 3 finished games in SS-8 / 2026 without timestamps
+    for idx in range(3):
+        schedule_rows.append(
+            {
+                "league": "SS-8",
+                "season": "2026",
+                "game_id": 5000 + idx,
+                "season_id": 98037.0,
+                "status_type": "finished",
+                "start_timestamp": None,
+                "changes_change_timestamp": None,
+            }
+        )
+
+    scraper = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])
+    scraper.save_to_iceberg(
+        df=pd.DataFrame(schedule_rows),
+        table_name="sofascore_schedule",
+        natural_keys=["league", "season", "game_id"],
+        partition_cols=["league", "season"],
+    )
+    # Legacy non-SS partition row written directly to Iceberg must be ignored by refresh census.
+    pywriter.commit_batch(
+        [
+            {
+                "league": "ENG-Premier League",
+                "season": "2627",
+                "game_id": 4001,
+                "season_id": 76986.0,
+                "status_type": "finished",
+                "start_timestamp": open_start,
+                "changes_change_timestamp": None,
+            }
+        ],
+        WriteSpec(
+            database="bronze",
+            table="sofascore_schedule",
+            mode="append",
+            natural_key=(),
+            scope_filter={"league": "ENG-Premier League", "season": "2627"},
+            source="sofascore",
+        ),
+    )
+    scraper.save_to_iceberg(
+        df=pd.DataFrame(
+            [
+                {
+                    "league": "SS-17",
+                    "season": "2627",
+                    "match_id": "3001",
+                    "capture_complete": True,
+                }
+            ]
+        ),
+        table_name="sofascore_match_capture_status",
+        natural_keys=["league", "season", "match_id"],
+        partition_cols=["league", "season"],
+    )
+    scraper.save_to_iceberg(
+        df=pd.DataFrame(
+            [
+                {
+                    "league": "SS-17",
+                    "season": "2627",
+                    "table_name": "bronze.sofascore_events",
+                    "reason_code": "season_mismatch",
+                    "natural_key": "76986|3002",
+                }
+            ]
+        ),
+        table_name="sofascore_rejected_rows",
+        partition_cols=["league", "season"],
+    )
+
+    partitions = sorted(module._pending_refresh_partitions())
 
     assert partitions == [
-        ("SS-17", "2627", 12, 1_787_788_800, 5, 76986, 1_787_700_000),
+        (
+            "SS-17",
+            "2627",
+            12,
+            match_deadline(open_start, None),
+            5,
+            76986,
+            match_deadline(latest_overdue_start, None),
+        ),
         ("SS-8", "2026", 3, None, 0, 98037, None),
     ]
-    assert connection.closed is True
-    sql = executed[0]
-    assert "iceberg.bronze.sofascore_schedule" in sql
-    assert "iceberg.bronze.sofascore_match_capture_status" in sql
-    assert "LIKE 'SS-%'" in sql
-    assert "status_type = 'finished'" in sql
-    assert "capture_complete" in sql
-    # #1359: the nearest deadline that has not passed, by the meter's rule.
-    from scrapers.sofascore.match_deadline import match_deadline_sql
-
-    assert match_deadline_sql(
-        "s.start_timestamp", "s.changes_change_timestamp"
-    ) in sql
-    normalized_sql = " ".join(sql.split())
-    assert "SELECT DISTINCT s.league" in normalized_sql
-    assert (
-        "min(CASE WHEN p.deadline >= to_unixtime(current_timestamp) "
-        "THEN CAST(p.deadline AS bigint) END) AS min_open_deadline_ts"
-    ) in normalized_sql
-    assert "AS open_deadline_matches" in normalized_sql
-    assert "count(*) AS pending_matches" in normalized_sql
-    # #1751: the most recently missed deadline orders the debt.
-    assert (
-        "max(CASE WHEN p.deadline < to_unixtime(current_timestamp) "
-        "THEN CAST(p.deadline AS bigint) END) AS max_overdue_deadline_ts"
-    ) in normalized_sql
 
 
 def _refresh_env(result_path, scope_key="c:8:825"):
@@ -1269,6 +1399,7 @@ def test_run_grouped_subprocess_reaps_grandchild_on_timeout(clean_env, monkeypat
 def test_refresh_trino_queries_close_cursor_on_error(clean_env, monkeypatch):
     import sys
 
+    monkeypatch.setenv("SOFASCORE_BRONZE_WRITER", "trino")
     module = _load_dag_module(monkeypatch)
 
     class _BoomCursor:

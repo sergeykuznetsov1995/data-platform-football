@@ -203,6 +203,22 @@ def _resolve_match_ids_from_bronze(
     or the partition is genuinely empty. Operational storage errors are raised
     so they cannot trigger a paid source rediscovery/full-season capture.
     """
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_finished_schedule_matches
+
+        try:
+            ids, _ = read_finished_schedule_matches(
+                league,
+                season,
+                source_season_id=source_season_id,
+                limit=limit,
+            )
+            return ids
+        except Exception as e:
+            raise RuntimeError(f"schedule match-id probe failed: {e}") from e
+
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during schedule match-id probe")
@@ -267,6 +283,16 @@ def _schedule_is_pending(league: str, season: str) -> bool:
     partition also holds no match whose kickoff is long past while it still
     claims to be upcoming.
     """
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_schedule_is_pending
+
+        try:
+            return read_schedule_is_pending(league, season)
+        except Exception as e:
+            raise RuntimeError(f"schedule presence probe failed: {e}") from e
+
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during schedule presence probe")
@@ -443,6 +469,13 @@ def _complete_manifest_records_for_projection(
 
 def _published_status_ids(league: str, season_short: str, match_ids) -> set:
     """Those of ``match_ids`` whose compatibility status row is complete in Bronze."""
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_published_capture_status_ids
+
+        return read_published_capture_status_ids(league, season_short, match_ids)
+
     conn = _trino_connect()
     if conn is None:
         raise RuntimeError("Trino unavailable during capture-status probe")
@@ -3168,10 +3201,26 @@ def _write_results(path: str, payload: dict) -> None:
 
             summary = summarize_result_traffic("sofascore", traffic)
             log_traffic_summary(summary)
-            record_traffic_run(
-                summary,
-                dag_run_id=os.environ.get("AIRFLOW_CTX_DAG_RUN_ID", ""),
-            )
+            from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+            if (
+                use_pyiceberg_bronze_writer()
+                and getattr(record_traffic_run, "__module__", "")
+                == "utils.proxy_traffic"
+            ):
+                from scrapers.sofascore.iceberg_reads import (
+                    record_sofascore_traffic_pyiceberg,
+                )
+
+                record_sofascore_traffic_pyiceberg(
+                    summary,
+                    dag_run_id=os.environ.get("AIRFLOW_CTX_DAG_RUN_ID", ""),
+                )
+            else:
+                record_traffic_run(
+                    summary,
+                    dag_run_id=os.environ.get("AIRFLOW_CTX_DAG_RUN_ID", ""),
+                )
         except Exception as e:  # noqa: BLE001 — logging must not fail the run
             logger.warning("proxy-traffic log failed: %s", e)
 
@@ -3922,7 +3971,7 @@ def main(argv=None, *, manifest_store=None):
     )
     parser.add_argument(
         "--manifest-backend",
-        choices=("trino", "json"),
+        choices=("pyiceberg", "trino", "json"),
         default=(
             os.environ.get("SOFASCORE_MANIFEST_BACKEND", "").strip().lower()
             or "trino"
