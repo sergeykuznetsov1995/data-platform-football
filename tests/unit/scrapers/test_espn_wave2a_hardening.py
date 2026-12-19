@@ -219,11 +219,11 @@ def test_measure_pace_reparse_and_history_host_hardening(tmp_path, monkeypatch) 
     with pytest.raises(ValueError, match="measurement_id"):
         pace_benchmark.benchmark(MagicMock(), fake_store, tmp_path, [1, 2], count=1)
 
-    # reparse_raw.main closes trino and writes report atomically without leftover .tmp.
+    # reparse_raw.main closes store and writes report atomically without leftover .tmp.
     trino_closed = MagicMock()
     monkeypatch.setattr(
         trino_manager,
-        "EspnTrinoTableManager",
+        "EspnIcebergWriter",
         lambda: SimpleNamespace(close=trino_closed),
     )
     monkeypatch.setattr(

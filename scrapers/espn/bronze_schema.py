@@ -250,15 +250,31 @@ NATURAL_KEYS: dict[str, tuple[str, ...]] = {
 
 
 def ensure_bronze_tables(writer) -> None:
-    """Create the four tables when missing; additively evolve existing ones.
+    """Create the five native tables when missing; additively evolve existing ones.
 
     A table that already exists keeps its rows and partitions: only the
-    missing columns of the current schema are added (#2108).  The generic
-    ``IcebergWriter`` is not changed.
+    missing columns of the current schema are added (#2108).  In zero-Trino
+    PyIceberg mode (#2730), namespace/table creation and additive column
+    evolution execute directly against the Iceberg catalog without Trino.
     """
     from .deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
+    from .trino_manager import ensure_pyiceberg_table, extract_pyiceberg_writer
 
-    for table, schema in {**TABLES, PLAYS_TABLE: PLAYS_SCHEMA}.items():
+    all_tables = {**TABLES, PLAYS_TABLE: PLAYS_SCHEMA}
+    pywriter = extract_pyiceberg_writer(writer)
+    if pywriter is not None:
+        part_cols = tuple(col for col, _ in PARTITION_SPEC)
+        for table, schema in all_tables.items():
+            ensure_pyiceberg_table(
+                pywriter,
+                BRONZE_DATABASE,
+                table,
+                schema,
+                partition_columns=part_cols,
+            )
+        return
+
+    for table, schema in all_tables.items():
         if writer.table_exists(BRONZE_DATABASE, table):
             writer._evolve_schema(
                 writer._get_trino_manager(), BRONZE_DATABASE, table, schema

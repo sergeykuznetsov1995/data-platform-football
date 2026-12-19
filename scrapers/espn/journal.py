@@ -1,10 +1,9 @@
-"""ESPN request journal in ``iceberg.ops`` (#1500).
+"""ESPN request journal in ``iceberg.ops`` (#1500, #2730).
 
 One row per ``RequestLedgerEntry``: address, status, attempts, bytes,
 encoding, latency, pace step and lane, so a blocked origin or a slow step is
-visible in Trino.  The DAG side (``ensure_journal_table`` once, then
-``flush_journal`` per batch) is wired in #1504.  Pattern:
-``dags/utils/proxy_traffic.py::ensure_ops_table``.
+visible in Iceberg/Trino.  In zero-Trino PyIceberg mode (#2730), DDL and
+appends execute directly via ``PyIcebergBronzeWriter``.
 """
 
 from __future__ import annotations
@@ -15,13 +14,19 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
+import pyarrow as pa
+
+from scrapers.base.pyiceberg_writer import WriteSpec
+
 from .transport_contracts import RequestLedgerEntry
+from .trino_manager import ensure_pyiceberg_table, extract_pyiceberg_writer
 
 _OPS_TABLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
-
+OPS_DATABASE = "ops"
 JOURNAL_SCHEMA = "iceberg.ops"
-JOURNAL_TABLE = "iceberg.ops.espn_request_journal_v1"
+JOURNAL_TABLE_NAME = "espn_request_journal_v1"
+JOURNAL_TABLE = f"{JOURNAL_SCHEMA}.{JOURNAL_TABLE_NAME}"
 JOURNAL_COLUMNS = (
     ("request_date", "date"),
     ("requested_at", "timestamp(6)"),
@@ -46,6 +51,30 @@ JOURNAL_COLUMNS = (
 )
 _BATCH_ROWS = 500
 
+_SQL_TO_ARROW_TYPE = {
+    "varchar": pa.string(),
+    "integer": pa.int32(),
+    "bigint": pa.int64(),
+    "double": pa.float64(),
+    "boolean": pa.bool_(),
+    "date": pa.date32(),
+    "timestamp(6)": pa.timestamp("us"),
+}
+
+
+def sql_columns_to_arrow_schema(columns: Sequence[tuple[str, str]]) -> pa.Schema:
+    """Convert ``(name, trino_sql_type)`` declarations to a nullable PyArrow schema."""
+    fields = []
+    for name, sql_type in columns:
+        key = sql_type.strip().lower()
+        if key not in _SQL_TO_ARROW_TYPE:
+            raise ValueError(f"Unsupported ops column SQL type for {name!r}: {sql_type!r}")
+        fields.append(pa.field(name, _SQL_TO_ARROW_TYPE[key], nullable=True))
+    return pa.schema(fields)
+
+
+JOURNAL_ARROW_SCHEMA = sql_columns_to_arrow_schema(JOURNAL_COLUMNS)
+
 
 def _execute(conn, sql: str) -> None:
     # fetchall() lets the statement finish; a bare close() cancels it in Trino.
@@ -58,14 +87,19 @@ def _execute(conn, sql: str) -> None:
 
 
 def ops_table_exists(conn, table_name: str) -> bool:
-    """Metadata check via information_schema (0 TrinoBudget commits/scans).
-
-    Falls back to ``False`` when the connection/cursor does not expose
-    ``iceberg.information_schema.tables`` (e.g. minimal unit-test stubs),
-    so callers still execute idempotent ``CREATE TABLE IF NOT EXISTS``.
-    """
+    """Metadata check (PyIceberg catalog load in zero-Trino mode, else information_schema)."""
     if not _OPS_TABLE_NAME_RE.fullmatch(table_name):
         raise ValueError(f"invalid ops table name: {table_name!r}")
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        try:
+            pywriter.load_table(OPS_DATABASE, table_name)
+            return True
+        except NoSuchTableError:
+            return False
+
     cursor = None
     try:
         cursor = conn.cursor()
@@ -83,7 +117,17 @@ def ops_table_exists(conn, table_name: str) -> bool:
 
 
 def ensure_journal_table(conn) -> None:
-    if ops_table_exists(conn, "espn_request_journal_v1"):
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        ensure_pyiceberg_table(
+            pywriter,
+            OPS_DATABASE,
+            JOURNAL_TABLE_NAME,
+            JOURNAL_ARROW_SCHEMA,
+            partition_columns=("request_date",),
+        )
+        return
+    if ops_table_exists(conn, JOURNAL_TABLE_NAME):
         return
     _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
     columns = ", ".join(f"{name} {sql_type}" for name, sql_type in JOURNAL_COLUMNS)
@@ -161,7 +205,27 @@ def _literal(value: Any, sql_type: str) -> str:
 
 
 def flush_journal(conn, rows: Sequence[dict[str, Any]]) -> int:
-    """Insert rows in multi-row batches; returns the number of rows written."""
+    """Insert rows into ``espn_request_journal_v1``; returns the number of rows written."""
+    if not rows:
+        return 0
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        spec = WriteSpec(
+            database=OPS_DATABASE,
+            table=JOURNAL_TABLE_NAME,
+            mode="append",
+            natural_key=(),
+            scope_filter={},
+            source="espn",
+        )
+        try:
+            pywriter.commit_batch(rows, spec)
+        except NoSuchTableError:
+            ensure_journal_table(pywriter)
+            pywriter.commit_batch(rows, spec)
+        return len(rows)
 
     names = ", ".join(name for name, _ in JOURNAL_COLUMNS)
     for start in range(0, len(rows), _BATCH_ROWS):
@@ -178,10 +242,14 @@ def flush_journal(conn, rows: Sequence[dict[str, Any]]) -> int:
 
 
 __all__ = [
+    "JOURNAL_ARROW_SCHEMA",
     "JOURNAL_COLUMNS",
     "JOURNAL_TABLE",
+    "JOURNAL_TABLE_NAME",
+    "OPS_DATABASE",
     "ensure_journal_table",
     "flush_journal",
     "journal_rows",
     "ops_table_exists",
+    "sql_columns_to_arrow_schema",
 ]

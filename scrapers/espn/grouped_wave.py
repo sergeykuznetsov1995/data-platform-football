@@ -10,8 +10,15 @@ from typing import Iterable, Literal, Sequence
 from scrapers.base.trino_manager import TrinoAmbiguousWriteError
 
 from . import bronze_writer, ready_replace, recheck, wave
+from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE
 from .deep_store import client_state_dir
+from .journal import OPS_DATABASE
 from .transport_contracts import AllOriginsBlocked, LaneClosed
+from .trino_manager import (
+    combine_or_expressions,
+    extract_pyiceberg_writer,
+    scan_pyiceberg_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +156,36 @@ def _scope(scopes, slug_column):
 
 def _stored_rows(trino, scopes):
     stored = {key: [] for key in scopes}
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        predicates = [
+            And(
+                EqualTo("competition_slug", slug),
+                EqualTo("season_year", int(year)),
+                In("event_id", sorted(ids)),
+            )
+            for (slug, year), ids in scopes.items()
+            if ids
+        ]
+        if not predicates:
+            return stored
+        expr = combine_or_expressions(predicates)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=wave._MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        for rec in records:
+            key = (rec["competition_slug"], int(rec["season_year"]))
+            if key in scopes and int(rec["event_id"]) in scopes[key]:
+                stored[key].append(tuple(rec[col] for col in wave._MATCH_COLUMNS))
+        return stored
+
     where, params = _scope(scopes, "competition_slug")
     if where:
         for row in trino.execute_query(wave._select(where), params):
@@ -161,6 +198,40 @@ def _stored_rows(trino, scopes):
 
 def _journalled(trino, kinds):
     done = {key: {} for key in kinds}
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        predicates = [
+            And(
+                EqualTo("slug", slug),
+                EqualTo("season_year", int(year)),
+                In("event_id", sorted(event_kinds)),
+            )
+            for (slug, year), event_kinds in kinds.items()
+            if event_kinds
+        ]
+        if not predicates:
+            return done
+        expr = combine_or_expressions(predicates)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            recheck.RECHECK_TABLE_NAME,
+            columns=("slug", "season_year", "event_id", "kind", "outcome"),
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        for rec in records:
+            key = (rec["slug"], int(rec["season_year"]))
+            event_id = int(rec["event_id"])
+            kind = rec["kind"]
+            outcome = rec["outcome"]
+            if key in kinds and kinds[key].get(event_id) == kind:
+                if done[key].get(event_id) in (None, recheck.FAILED):
+                    done[key][event_id] = str(outcome)
+        return done
+
     where, params = _scope(kinds, "slug")
     if where:
         sql = (

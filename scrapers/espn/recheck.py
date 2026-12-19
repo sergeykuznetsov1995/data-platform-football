@@ -30,11 +30,25 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any, Mapping, NamedTuple, Sequence
 
-from .bronze_schema import BRONZE_DATABASE, LINEUP_STAT_COLUMNS, MATCH_TABLE, TEAM_STAT_COLUMNS
-from .journal import JOURNAL_SCHEMA, _execute, _literal
-from .parser_contracts import SummaryDisposition, SummaryParseResult
+from scrapers.base.pyiceberg_writer import WriteSpec
 
-RECHECK_TABLE = f"{JOURNAL_SCHEMA}.espn_recheck_v1"
+from .bronze_schema import BRONZE_DATABASE, LINEUP_STAT_COLUMNS, MATCH_TABLE, TEAM_STAT_COLUMNS
+from .journal import (
+    JOURNAL_SCHEMA,
+    OPS_DATABASE,
+    _execute,
+    _literal,
+    sql_columns_to_arrow_schema,
+)
+from .parser_contracts import SummaryDisposition, SummaryParseResult
+from .trino_manager import (
+    ensure_pyiceberg_table,
+    extract_pyiceberg_writer,
+    scan_pyiceberg_rows,
+)
+
+RECHECK_TABLE_NAME = "espn_recheck_v1"
+RECHECK_TABLE = f"{JOURNAL_SCHEMA}.{RECHECK_TABLE_NAME}"
 RECHECK_COLUMNS = (
     ("checked_at", "timestamp(6)"),
     ("run_id", "varchar"),
@@ -46,6 +60,7 @@ RECHECK_COLUMNS = (
     ("after_parts", "varchar"),
     ("outcome", "varchar"),
 )
+RECHECK_ARROW_SCHEMA = sql_columns_to_arrow_schema(RECHECK_COLUMNS)
 
 # Kinds of a repeated Summary.
 RECHECK = "recheck"
@@ -224,6 +239,110 @@ WHERE (kind = '{RECHECK}' AND league_match AND competition_slug IS NOT NULL AND 
    OR {due_samples}"""
 
 
+_RECHECK_SCAN_COLUMNS = (
+    "competition_slug",
+    "season_year",
+    "event_id",
+    "kickoff",
+    "disposition",
+    "rechecked_at",
+    "lineup_state",
+    "team_stats_state",
+    "events_state",
+    "first_published_at",
+)
+
+
+def _naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def evaluate_recheck_candidates(
+    match_rows: Sequence[Mapping[str, Any]], now: datetime
+) -> list[tuple[Any, int, int, str]]:
+    """Pure Python equivalent of ``build_candidates_sql`` with SQL 3-valued NULL parity."""
+    if now.tzinfo is None:
+        raise ValueError("timestamps must be timezone-aware")
+    now_naive = now.astimezone(timezone.utc).replace(tzinfo=None)
+    league_min_kickoff = now_naive - timedelta(days=LEAGUE_DAYS)
+    recheck_min_kickoff = now_naive - RECHECK_MAX_AGE
+    recheck_max_kickoff = now_naive - RECHECK_MIN_AGE
+    sample_windows = {
+        kind: (now_naive - age - SAMPLE_WINDOW, now_naive - age)
+        for kind, age in SAMPLE_AGES.items()
+    }
+    parts = ("lineup_state", "team_stats_state", "events_state")
+
+    scored: list[tuple[Mapping[str, Any], datetime | None, bool, dict[str, bool]]] = []
+    league_by_slug: dict[Any, list[Mapping[str, Any]]] = {}
+
+    for row in match_rows:
+        if row.get("played_final") is not True:
+            continue
+        kickoff = _naive_utc(row.get("kickoff"))
+        first_pub = _naive_utc(row.get("first_published_at"))
+        lineup_state = row.get("lineup_state")
+        event_id = row.get("event_id")
+        league_match = (
+            lineup_state is not None
+            and lineup_state != "pending"
+            and kickoff is not None
+            and league_min_kickoff <= kickoff < now_naive
+        )
+        due_samples = {
+            kind: (
+                event_id is not None
+                and int(event_id) % SAMPLE_MOD == 0
+                and first_pub is not None
+                and lo < first_pub <= hi
+            )
+            for kind, (lo, hi) in sample_windows.items()
+        }
+        if not league_match and not any(due_samples.values()):
+            continue
+        scored.append((row, kickoff, league_match, due_samples))
+        if league_match:
+            league_by_slug.setdefault(row.get("competition_slug"), []).append(row)
+
+    shares: dict[Any, dict[str, float]] = {}
+    for slug, group in league_by_slug.items():
+        count = len(group)
+        shares[slug] = {
+            col: sum(1.0 if item.get(col) == "captured" else 0.0 for item in group) / count
+            for col in parts
+        }
+
+    candidates: list[tuple[Any, int, int, str]] = []
+    for row, kickoff, league_match, due_samples in scored:
+        slug = row.get("competition_slug")
+        year = row.get("season_year")
+        event_id = row.get("event_id")
+        if (
+            league_match
+            and slug is not None
+            and row.get("rechecked_at") is None
+            and kickoff is not None
+            and recheck_min_kickoff <= kickoff <= recheck_max_kickoff
+        ):
+            slug_shares = shares.get(slug, {})
+            missing = any(
+                row.get(col) is not None
+                and row.get(col) != "captured"
+                and slug_shares.get(col, 0.0) >= LEAGUE_SHARE
+                for col in parts
+            )
+            if row.get("disposition") in ("valid_empty", "lineup_anomaly") or missing:
+                candidates.append((slug, int(year), int(event_id), RECHECK))
+        for kind in SAMPLE_AGES:
+            if due_samples[kind]:
+                candidates.append((slug, int(year), int(event_id), kind))
+    return candidates
+
+
 def select_candidates(rows: Sequence[Sequence[Any]]) -> dict[int, tuple[str, int, str]]:
     """``event_id -> (slug, season_year, kind)``; a recheck wins over a sample."""
 
@@ -238,7 +357,22 @@ def select_candidates(rows: Sequence[Sequence[Any]]) -> dict[int, tuple[str, int
 
 
 def plan_recheck(trino, now: datetime) -> dict[int, tuple[str, int, str]]:
-    """Rechecks and samples due in the 00 wave at ``now`` (``TrinoTableManager``)."""
+    """Rechecks and samples due in the 00 wave at ``now``."""
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import EqualTo
+
+        if now.tzinfo is None:
+            raise ValueError("timestamps must be timezone-aware")
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=("played_final", *_RECHECK_SCAN_COLUMNS),
+            row_filter_expr=EqualTo("played_final", True),
+            missing_ok=True,
+        )
+        return select_candidates(evaluate_recheck_candidates(records, now))
 
     return select_candidates(trino.execute_query(build_candidates_sql(now)))
 
@@ -255,12 +389,32 @@ def journalled(
 
     if not rechecks:
         return {}
-    ids = ", ".join(str(int(event_id)) for event_id in sorted(rechecks))
-    rows = trino.execute_query(
-        f"SELECT DISTINCT event_id, kind, outcome FROM {RECHECK_TABLE} "
-        f"WHERE slug = ? AND season_year = ? AND event_id IN ({ids})",
-        (slug, int(season_year)),
-    )
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        ids = sorted({int(event_id) for event_id in rechecks})
+        expr = And(
+            EqualTo("slug", slug),
+            EqualTo("season_year", int(season_year)),
+            In("event_id", ids),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            RECHECK_TABLE_NAME,
+            columns=("event_id", "kind", "outcome"),
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        rows = [(r["event_id"], r["kind"], r["outcome"]) for r in records]
+    else:
+        ids_sql = ", ".join(str(int(event_id)) for event_id in sorted(rechecks))
+        rows = trino.execute_query(
+            f"SELECT DISTINCT event_id, kind, outcome FROM {RECHECK_TABLE} "
+            f"WHERE slug = ? AND season_year = ? AND event_id IN ({ids_sql})",
+            (slug, int(season_year)),
+        )
     done: dict[int, str] = {}
     for event_id, kind, outcome in rows:
         event_id = int(event_id)
@@ -270,6 +424,15 @@ def journalled(
 
 
 def ensure_recheck_table(conn) -> None:
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        ensure_pyiceberg_table(
+            pywriter,
+            OPS_DATABASE,
+            RECHECK_TABLE_NAME,
+            RECHECK_ARROW_SCHEMA,
+        )
+        return
     _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
     columns = ", ".join(f"{name} {sql_type}" for name, sql_type in RECHECK_COLUMNS)
     _execute(conn, f"CREATE TABLE IF NOT EXISTS {RECHECK_TABLE} ({columns})")
@@ -303,6 +466,27 @@ def recheck_row(
 
 
 def flush_rechecks(conn, rows: Sequence[Mapping[str, Any]]) -> int:
+    if not rows:
+        return 0
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        spec = WriteSpec(
+            database=OPS_DATABASE,
+            table=RECHECK_TABLE_NAME,
+            mode="append",
+            natural_key=(),
+            scope_filter={},
+            source="espn",
+        )
+        try:
+            pywriter.commit_batch(rows, spec)
+        except NoSuchTableError:
+            ensure_recheck_table(pywriter)
+            pywriter.commit_batch(rows, spec)
+        return len(rows)
+
     names = ", ".join(name for name, _ in RECHECK_COLUMNS)
     for start in range(0, len(rows), _BATCH_ROWS):
         values = ", ".join(
@@ -323,8 +507,10 @@ __all__ = [
     "KINDS",
     "PARTS",
     "RECHECK",
+    "RECHECK_ARROW_SCHEMA",
     "RECHECK_COLUMNS",
     "RECHECK_TABLE",
+    "RECHECK_TABLE_NAME",
     "REFRESH",
     "SAME",
     "SAMPLE_24H",
@@ -333,6 +519,7 @@ __all__ = [
     "compare_parts",
     "compare_summaries",
     "ensure_recheck_table",
+    "evaluate_recheck_candidates",
     "flush_rechecks",
     "journalled",
     "plan_recheck",

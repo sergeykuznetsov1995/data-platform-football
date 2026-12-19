@@ -18,24 +18,46 @@ import uuid
 import pandas as pd
 import pyarrow as pa
 
+from scrapers.base.pyiceberg_writer import WriteSpec
+
 from . import urls
 from .bronze_rows import BatchStamp, _lineage
-from .bronze_schema import LINEUP_TABLE, MATCH_TABLE, TEAM_STATS_TABLE, TABLES
-from .bronze_writer import BronzeBatchError, delete_filter, stored_rows
+from .bronze_schema import (
+    BRONZE_DATABASE,
+    LINEUP_TABLE,
+    MATCH_TABLE,
+    PARTITION_SPEC,
+    TABLES,
+    TEAM_STATS_TABLE,
+)
+from .bronze_writer import (
+    FULL_NATURAL_KEYS,
+    BronzeBatchError,
+    _parse_delete_filter,
+    delete_filter,
+    stored_rows,
+)
 from .deep_parser import (PARSER_VERSION, collect_plays, deep_level, mask_xg, parse_page,
                           parse_roster, play_values, player_statistics, statistics,
                           xg_support)
-from .deep_schema import PLAYS_SCHEMA, PLAYS_TABLE
+from .deep_schema import PLAYS_KEY, PLAYS_SCHEMA, PLAYS_TABLE
 from .deep_store import (PLAYER_RETRY_TABLE, RETRY_TABLE, Depth, client_state_dir, edition_lock,
                          load_depths, load_retries_for_editions, save_depths, save_retries)
-from .history import history_stopped
+from .history import history_stopped, live_debt
 from .history_report import render_live_debt_sql, render_live_debt_where
 from .journal import flush_journal, journal_rows
 from .parallel import interruptible_sleep, protected
 from .parser_common import EspnParseError, canonical_json
 from .transport_contracts import (AllOriginsBlocked, DailyCapExceeded, EndpointType,
                                   InvalidJsonError, LaneClosed, EspnTransportError)
-from .wave import _fetch, _raw_ref
+from .trino_manager import (
+    combine_or_expressions,
+    ensure_pyiceberg_table,
+    extract_pyiceberg_writer,
+    replace_partition_events,
+    scan_pyiceberg_rows,
+)
+from .wave import _fetch, _raw_ref, is_live_debt_match_row, live_debt_bounds
 
 _PLAYER_ENDPOINTS = (EndpointType.ROSTER, EndpointType.PLAYER_STATISTICS)
 # Match TrinoBudget's 60 s per-table scan interval (#2130 / #1986).
@@ -66,6 +88,73 @@ def _manifest(result):
 
 def _replace(trino, table, schema, rows, scope, stamp, *, replace_frame=None, match_keys=None):
     pa.Table.from_pylist(rows, schema=schema)
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        scopes: dict[tuple[str, int], set[int]] = {}
+        if match_keys is not None:
+            for slug, yr, eid in match_keys:
+                scopes.setdefault((slug, int(yr)), set()).add(int(eid))
+        else:
+            for slug, yr, eids in _parse_delete_filter(scope):
+                scopes.setdefault((slug, int(yr)), set()).update(eids)
+
+        rows_by_edition: dict[tuple[str, int], list[dict]] = {}
+        for row in rows:
+            rows_by_edition.setdefault(
+                (row["competition_slug"], int(row["season_year"])), []
+            ).append(row)
+
+        part_cols = tuple(col for col, _ in PARTITION_SPEC)
+        if table == MATCH_TABLE:
+            for slug, year in sorted(scopes):
+                edition_rows = rows_by_edition.get((slug, year), [])
+                if not edition_rows:
+                    continue
+                spec = WriteSpec(
+                    database=BRONZE_DATABASE,
+                    table=MATCH_TABLE,
+                    mode="upsert_scope",
+                    natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
+                    scope_filter={"competition_slug": slug, "season_year": year},
+                    source="espn",
+                    batch_id=stamp.batch_id,
+                    dedup_policy="keep_last",
+                )
+                try:
+                    pywriter.commit_batch(edition_rows, spec)
+                except NoSuchTableError:
+                    ensure_pyiceberg_table(
+                        pywriter,
+                        BRONZE_DATABASE,
+                        MATCH_TABLE,
+                        TABLES[MATCH_TABLE],
+                        partition_columns=part_cols,
+                    )
+                    pywriter.commit_batch(edition_rows, spec)
+            return
+
+        nk = (
+            ("competition_slug", "season_year", *PLAYS_KEY)
+            if table == PLAYS_TABLE
+            else FULL_NATURAL_KEYS[table]
+        )
+        for (slug, year), eids in sorted(scopes.items()):
+            replace_partition_events(
+                pywriter,
+                database=BRONZE_DATABASE,
+                table=table,
+                arrow_schema=schema,
+                natural_key=nk,
+                slug=slug,
+                year=year,
+                event_ids=eids,
+                incoming_rows=rows_by_edition.get((slug, year), []),
+                batch_id=stamp.batch_id,
+            )
+        return
+
     # Keep nullable integer columns (e.g. team_id/period in espn_plays) as Python ints
     # rather than float64 when formatting grouped JSON/literal replacements.
     frame_dtype = object if replace_frame is not None else None
@@ -405,12 +494,125 @@ def _build_deep_plan_query(live_targets, now, probe_editions, full_editions):
     return sql, params, True
 
 
+def _load_deep_plan_pyiceberg(pywriter, live_targets, now, probe_editions, full_editions):
+    """Single PyIceberg scan of espn_match for live_debt and deep probe/full candidates."""
+    from pyiceberg.expressions import IsNull
+
+    needed = {(slug, int(year)) for slug, year in (*probe_editions, *full_editions)}
+    full_set = {(slug, int(year)) for slug, year in full_editions}
+    if not needed:
+        if live_debt(pywriter, live_targets, now) != 0:
+            raise LaneClosed("live debt or unknown live state")
+        return {}
+
+    target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
+    records = scan_pyiceberg_rows(
+        pywriter,
+        BRONZE_DATABASE,
+        MATCH_TABLE,
+        columns=(
+            "competition_slug",
+            "season_year",
+            "event_id",
+            "home_team_id",
+            "away_team_id",
+            "deep_state",
+            "lineup_state",
+            "played_final",
+            "first_published_at",
+            "duplicate_of",
+            "kickoff",
+            "disposition",
+            "terminal_nonplayed",
+            "status",
+            "status_checked_at",
+        ),
+        row_filter_expr=IsNull("duplicate_of"),
+        missing_ok=True,
+    )
+    grouped: dict[tuple[str, int], list[dict]] = {}
+    for rec in records:
+        if is_live_debt_match_row(rec, target_set, since_naive, until_naive):
+            raise LaneClosed("live debt or unknown live state")
+        if (
+            rec.get("duplicate_of") is None
+            and rec.get("played_final") is True
+            and rec.get("first_published_at") is not None
+            and rec.get("competition_slug") is not None
+            and rec.get("season_year") is not None
+            and rec.get("event_id") is not None
+        ):
+            key = (rec["competition_slug"], int(rec["season_year"]))
+            if key in needed:
+                grouped.setdefault(key, []).append(rec)
+
+    candidates_by_edition: dict[tuple[str, int], list[tuple]] = {}
+    for key in sorted(grouped):
+        ordered = sorted(grouped[key], key=lambda item: int(item["event_id"]))
+        if key not in full_set:
+            ordered = ordered[:1]
+        candidates_by_edition[key] = [
+            (
+                int(r["event_id"]),
+                r["home_team_id"],
+                r["away_team_id"],
+                r["deep_state"],
+                r["lineup_state"],
+            )
+            for r in ordered
+        ]
+    return candidates_by_edition
+
+
 def _load_team_stats_summary(trino, editions):
     """Single-scan espn_team_stats summary for xG upgrades and pending players."""
     keys = sorted({(slug, int(year)) for slug, year in editions})
     summary = {key: {} for key in keys}
     if not keys:
         return summary
+
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo
+
+        predicates = [
+            And(EqualTo("competition_slug", slug), EqualTo("season_year", year))
+            for slug, year in keys
+        ]
+        expr = combine_or_expressions(predicates)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            TEAM_STATS_TABLE,
+            columns=("competition_slug", "season_year", "event_id", "deep_stats_json"),
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        counts: dict[tuple[str, int, int], list[int]] = {}
+        for rec in records:
+            key = (rec["competition_slug"], int(rec["season_year"]))
+            if key not in summary or rec.get("event_id") is None:
+                continue
+            acc = counts.setdefault((*key, int(rec["event_id"])), [0, 0, 0, 0])
+            acc[0] += 1
+            raw_json = rec.get("deep_stats_json")
+            if raw_json is not None:
+                try:
+                    env = json.loads(raw_json)
+                except (TypeError, ValueError):
+                    env = None
+                if isinstance(env, dict):
+                    if env.get("has_xg") is True or env.get("has_xg") == "true":
+                        acc[1] += 1
+                    pstate = env.get("players_state")
+                    if pstate == "pending":
+                        acc[2] += 1
+                    elif pstate == "not_applicable":
+                        acc[3] += 1
+        for (slug, year, eid), (t_rows, xg_true, p_pend, p_na) in counts.items():
+            summary[(slug, year)][eid] = (t_rows, xg_true, p_pend, p_na)
+        return summary
+
     values = ", ".join("(?, ?)" for _ in keys)
     rows = trino.execute_query(
         "SELECT competition_slug, season_year, event_id, "
@@ -497,10 +699,15 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
         check_local()
         now = now_fn()
         if force_debt or last_debt_check is None or (now - last_debt_check) >= debt_refresh_interval:
-            debt = trino.execute_query(render_live_debt_sql(targets, now))
-            # Unknown evidence is a closed gate, including missing aggregates.
-            if len(debt) != 1 or debt[0][0] is None or int(debt[0][0]) != 0:
-                raise LaneClosed("live debt or unknown live state")
+            pywriter = extract_pyiceberg_writer(trino)
+            if pywriter is not None:
+                if live_debt(pywriter, targets, now) != 0:
+                    raise LaneClosed("live debt or unknown live state")
+            else:
+                debt = trino.execute_query(render_live_debt_sql(targets, now))
+                # Unknown evidence is a closed gate, including missing aggregates.
+                if len(debt) != 1 or debt[0][0] is None or int(debt[0][0]) != 0:
+                    raise LaneClosed("live debt or unknown live state")
             last_debt_check = now_fn()
             if probing and last_debt_check >= probe_deadline:
                 raise ProbeBudgetExhausted("probe budget")
@@ -635,25 +842,31 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                 full_editions.append((slug, year))
 
         # Single scan of espn_match checks live_debt AND fetches probe/full candidates.
-        plan_sql, plan_params, combined = _build_deep_plan_query(
-            targets, now, probe_editions, full_editions,
-        )
-        plan_rows = trino.execute_query(plan_sql) if plan_params is None else trino.execute_query(plan_sql, plan_params)
-        candidates_by_edition: dict[tuple[str, int], list[tuple]] = {}
-        if not combined:
-            if len(plan_rows) != 1 or plan_rows[0][0] is None or int(plan_rows[0][0]) != 0:
-                raise LaneClosed("live debt or unknown live state")
+        pywriter = extract_pyiceberg_writer(trino)
+        if pywriter is not None:
+            candidates_by_edition = _load_deep_plan_pyiceberg(
+                pywriter, targets, now, probe_editions, full_editions
+            )
         else:
-            if not plan_rows:
-                raise LaneClosed("live debt or unknown live state")
-            for row in plan_rows:
-                if row[0] is None or int(row[0]) != 0:
+            plan_sql, plan_params, combined = _build_deep_plan_query(
+                targets, now, probe_editions, full_editions,
+            )
+            plan_rows = trino.execute_query(plan_sql) if plan_params is None else trino.execute_query(plan_sql, plan_params)
+            candidates_by_edition = {}
+            if not combined:
+                if len(plan_rows) != 1 or plan_rows[0][0] is None or int(plan_rows[0][0]) != 0:
                     raise LaneClosed("live debt or unknown live state")
-                if row[1] is not None and row[3] is not None:
-                    key = (row[1], int(row[2]))
-                    candidates_by_edition.setdefault(key, []).append(
-                        (int(row[3]), row[4], row[5], row[6], row[7])
-                    )
+            else:
+                if not plan_rows:
+                    raise LaneClosed("live debt or unknown live state")
+                for row in plan_rows:
+                    if row[0] is None or int(row[0]) != 0:
+                        raise LaneClosed("live debt or unknown live state")
+                    if row[1] is not None and row[3] is not None:
+                        key = (row[1], int(row[2]))
+                        candidates_by_edition.setdefault(key, []).append(
+                            (int(row[3]), row[4], row[5], row[6], row[7])
+                        )
         last_debt_check = now_fn()
 
         def probe_order(slug):
