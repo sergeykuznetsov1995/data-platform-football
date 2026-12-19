@@ -275,20 +275,23 @@ class AttemptJournal:
                 return count
             rows = [json.loads(payload) for _, payload in pending]
             if pywriter is not None:
-                grouped: dict[tuple[str, str], list[dict]] = {}
+                grouped: dict[tuple[tuple[str, str], ...], list[dict]] = {}
                 for row in rows:
                     row['requested_at'] = datetime.fromisoformat(row['requested_at'])
                     clean_row = {name: row.get(name) for name, _ in ATTEMPT_COLUMNS}
                     clean_row['timeout'] = bool(clean_row['timeout'])
                     clean_row['complete'] = bool(clean_row['complete'])
-                    if clean_row['run_id']:
-                        scope_key = ('run_id', str(clean_row['run_id']))
-                    elif clean_row['lane']:
-                        scope_key = ('lane', str(clean_row['lane']))
+                    if clean_row['run_id'] and clean_row['lane']:
+                        scope_key = (
+                            ('run_id', str(clean_row['run_id'])),
+                            ('lane', str(clean_row['lane'])),
+                        )
+                    elif clean_row['run_id']:
+                        scope_key = (('run_id', str(clean_row['run_id'])),)
                     else:
-                        scope_key = ('attempt_id', str(clean_row['attempt_id']))
+                        scope_key = (('attempt_id', str(clean_row['attempt_id'])),)
                     grouped.setdefault(scope_key, []).append(clean_row)
-                for (scope_col, scope_val), group_rows in grouped.items():
+                for scope_key, group_rows in grouped.items():
                     pywriter.commit_batch(
                         group_rows,
                         WriteSpec(
@@ -296,7 +299,7 @@ class AttemptJournal:
                             table=ATTEMPT_TABLE_NAME,
                             mode='upsert_scope',
                             natural_key=('attempt_id',),
-                            scope_filter={scope_col: scope_val},
+                            scope_filter=dict(scope_key),
                             source='espn',
                             dedup_policy='keep_last',
                         ),

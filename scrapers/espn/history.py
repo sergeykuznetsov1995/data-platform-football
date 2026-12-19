@@ -78,7 +78,7 @@ from .bronze_writer import (
     write_ready_batches,
     write_tournament_batch,
 )
-from .deep_store import client_state_dir
+from .deep_store import client_state_dir, edition_lock
 from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, parse_season
 from .denominator import Denominator
 from .editions import EditionState
@@ -544,7 +544,7 @@ def live_debt(trino, live_targets: Iterable[str], now: datetime) -> int:
             MATCH_TABLE,
             columns=_DEBT_COLUMNS,
             row_filter_expr=expr,
-            missing_ok=True,
+            missing_ok=False,
         )
         return sum(
             1
@@ -614,7 +614,15 @@ def duplicate_owners(
     return owners, {key: value for key, value in retake.items() if value}
 
 
-def mark_duplicates(trino, owner: str, slug: str, year: int, event_ids: Sequence[int]) -> None:
+def mark_duplicates(
+    trino,
+    owner: str,
+    slug: str,
+    year: int,
+    event_ids: Sequence[int],
+    *,
+    state_dir=None,
+) -> None:
     """``duplicate_of = owner`` on stored match rows (children carry no such column)."""
     ids = sorted({int(event_id) for event_id in event_ids})
     if not ids:
@@ -623,42 +631,43 @@ def mark_duplicates(trino, owner: str, slug: str, year: int, event_ids: Sequence
     if pywriter is not None:
         from pyiceberg.expressions import And, EqualTo, In
 
-        expr = And(
-            EqualTo("competition_slug", slug),
-            EqualTo("season_year", int(year)),
-            In("event_id", ids),
-        )
-        existing = scan_pyiceberg_rows(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            columns=TABLES[MATCH_TABLE].names,
-            row_filter_expr=expr,
-            missing_ok=True,
-        )
-        if not existing:
-            return
-        for rec in existing:
-            rec["duplicate_of"] = owner
-        ensure_pyiceberg_table(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            TABLES[MATCH_TABLE],
-            partition_columns=tuple(col for col, _ in PARTITION_SPEC),
-        )
-        pywriter.commit_batch(
-            existing,
-            WriteSpec(
-                database=BRONZE_DATABASE,
-                table=MATCH_TABLE,
-                mode="upsert_scope",
-                natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
-                scope_filter={"competition_slug": slug, "season_year": int(year)},
-                source="espn",
-                dedup_policy="keep_last",
-            ),
-        )
+        with edition_lock(slug, int(year), state_dir):
+            expr = And(
+                EqualTo("competition_slug", slug),
+                EqualTo("season_year", int(year)),
+                In("event_id", ids),
+            )
+            existing = scan_pyiceberg_rows(
+                pywriter,
+                BRONZE_DATABASE,
+                MATCH_TABLE,
+                columns=TABLES[MATCH_TABLE].names,
+                row_filter_expr=expr,
+                missing_ok=True,
+            )
+            if not existing:
+                return
+            for rec in existing:
+                rec["duplicate_of"] = owner
+            ensure_pyiceberg_table(
+                pywriter,
+                BRONZE_DATABASE,
+                MATCH_TABLE,
+                TABLES[MATCH_TABLE],
+                partition_columns=tuple(col for col, _ in PARTITION_SPEC),
+            )
+            pywriter.commit_batch(
+                existing,
+                WriteSpec(
+                    database=BRONZE_DATABASE,
+                    table=MATCH_TABLE,
+                    mode="upsert_scope",
+                    natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
+                    scope_filter={"competition_slug": slug, "season_year": int(year)},
+                    source="espn",
+                    dedup_policy="keep_last",
+                ),
+            )
         return
 
     trino.execute_query(
@@ -737,7 +746,7 @@ def _load_type_match_state(
             MATCH_TABLE,
             columns=_MATCH_COLUMNS,
             row_filter_expr=expr,
-            missing_ok=True,
+            missing_ok=False,
         )
         id_set = set(ids)
         target_key = (slug, int(year))
@@ -1116,10 +1125,18 @@ class _Runner:
                 for key, ids in all_retake.items()
                 if (filtered := [eid for eid in ids if eid in batch_id_set])
             }
+        state_dir = client_state_dir(self.client)
         # Before the write: a failed write leaves the _qual rows pointing at an
         # owner the next run writes (its matches stay uncollected until then).
         for (other_slug, other_year), ids in sorted(retake.items()):
-            mark_duplicates(self.trino, f"{slug}:{year}", other_slug, other_year, ids)
+            mark_duplicates(
+                self.trino,
+                f"{slug}:{year}",
+                other_slug,
+                other_year,
+                ids,
+                state_dir=state_dir,
+            )
         payloads = [
             replace(payload, schedule=replace(payload.schedule, duplicate_of=owners[eid]))
             if (eid := payload.schedule.event_id) in owners
@@ -1135,7 +1152,6 @@ class _Runner:
         succeeded = False
         try:
             batch = TournamentBatch(slug, year, payloads)
-            state_dir = client_state_dir(self.client)
             if self.child_trino_factory is not None or self.replace_frame is not None:
                 write_ready_batches(
                     [batch],
