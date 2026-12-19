@@ -1,0 +1,2755 @@
+# FBref Silver — аналитическое ядро (#2713, эпик #2712). Правила — README.md рядом.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и тест структуры
+# tests/unit/configs/test_fbref_silver_core_schema.py.
+# context_columns: [source_competition_id, source_season_id]; season (VARCHAR slug) — для Gold/xref.
+# Гибрид без A/B-слотов: 7 матчевых + schedule партиционированы по season, 12 таблиц без партиций.
+version: 1
+source: fbref
+context_columns:
+- source_competition_id
+- source_season_id
+lineage_columns:
+- name: _bronze_batch_id
+  type: VARCHAR
+  from: _batch_id
+- name: _bronze_ingested_at
+  type: TIMESTAMP(6)
+  from: _ingested_at
+- name: _bronze_source
+  type: VARCHAR
+  from: _source
+xref_contract:
+  match_table: fbref_matches
+  match_columns:
+  - source_competition_id
+  - source_season_id
+  - match_id
+  - league
+  - season
+  - match_date
+  - home_team
+  - away_team
+  - home_team_id
+  - away_team_id
+  - home_goals
+  - away_goals
+  - venue
+  - referee
+  schedule_table: fbref_schedule
+  schedule_columns:
+  - source_competition_id
+  - source_season_id
+  - schedule_row_key
+  - match_id
+  - league
+  - season
+  - match_date
+  - home_team
+  - away_team
+  - venue
+  - referee
+  team_tables:
+    fbref_standings:
+    - source_competition_id
+    - source_season_id
+    - league
+    - season
+    - team_id
+    - team_name
+    fbref_team_season_stats:
+    - source_competition_id
+    - source_season_id
+    - league
+    - season
+    - team_id
+    - squad
+    fbref_squad_rosters:
+    - squad_id
+    - source_season_id
+    - season
+    - source_competition_id
+    - league
+    fbref_match_teams:
+    - source_competition_id
+    - source_season_id
+    - league
+    - season
+    - match_id
+    - team_side
+    - team_id
+    - team
+  player_tables:
+    fbref_player_season_stats:
+    - source_competition_id
+    - source_season_id
+    - league
+    - season
+    - player_id
+    - player_name
+    - squad
+    - nation_code
+    - birth_year
+    - age_years
+    fbref_squad_rosters:
+    - squad_id
+    - source_season_id
+    - season
+    - source_competition_id
+    - player_id
+    - player_name
+    - nation_code
+    - age_years
+    fbref_match_lineups:
+    - source_competition_id
+    - source_season_id
+    - league
+    - season
+    - match_id
+    - team
+    - player_id
+    - player_name
+  manager_table: fbref_match_teams
+  manager_columns:
+  - source_competition_id
+  - source_season_id
+  - league
+  - season
+  - match_id
+  - team_side
+  - team_id
+  - team
+  - manager_name
+  - manager_fbref_id
+  referee_table: fbref_matches
+  referee_columns:
+  - source_competition_id
+  - source_season_id
+  - league
+  - season
+  - match_id
+  - match_date
+  - referee
+  - ar1
+  - ar2
+  - fourth_official
+  - var
+tables:
+  fbref_competition_seasons:
+    scope: global
+    context_as_key: true
+    task: 2715
+    grain: одна разрешённая пара (source_competition_id, source_season_id) из последнего поколения fbref_target_scope
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    partitioning: []
+    sources:
+    - fbref_target_scope
+    dedup_order:
+    - CASE WHEN scope_kind = 'canonical' THEN 0 ELSE 1 END ASC
+    - exported_at DESC
+    row_source: последний валидный control_run_id в iceberg.bronze.fbref_target_scope с eligible_male = true; _bronze_batch_id = control_run_id,
+      _bronze_ingested_at = exported_at, _bronze_source = source
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_target_scope.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_target_scope.source_season_id
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_target_scope.legacy_league), ''''), TRIM(fbref_target_scope.competition_name), ''FBREF-'' ||
+        fbref_target_scope.source_competition_id)'
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_target_scope.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: canonical_season_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.canonical_season_id
+    - name: competition_name
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.competition_name
+    - name: season_label
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.season_label
+    - name: legacy_season
+      type: BIGINT
+      nullable: true
+      from: fbref_target_scope.legacy_season
+    - name: season_is_current
+      type: BOOLEAN
+      nullable: true
+      from: fbref_target_scope.season_is_current
+    - name: competition_crawl_state
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.competition_crawl_state
+    - name: competition_lifecycle_state
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.competition_lifecycle_state
+    - name: competition_present
+      type: BOOLEAN
+      nullable: true
+      from: fbref_target_scope.competition_present
+    - name: season_lifecycle_state
+      type: VARCHAR
+      nullable: true
+      from: fbref_target_scope.season_lifecycle_state
+    - name: season_present
+      type: BOOLEAN
+      nullable: true
+      from: fbref_target_scope.season_present
+    - name: direct_match_only
+      type: BOOLEAN
+      nullable: true
+      from: fbref_target_scope.direct_match_only
+    - name: is_youth_by_name
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: regexp_like(COALESCE(fbref_target_scope.competition_name, ''''), ''(?i)\b(U17|U19|U21|U23|Youth|Reserve)\b|Premier League
+        2'')'
+    - name: control_run_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_target_scope.control_run_id
+    - name: scope_hash
+      type: VARCHAR
+      nullable: false
+      from: fbref_target_scope.scope_hash
+    - name: exported_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: fbref_target_scope.exported_at
+    raw_json: []
+  fbref_matches:
+    scope: context
+    task: 2714
+    grain: один сыгранный или зафиксированный матч source-поколения FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    partitioning:
+    - season
+    sources:
+    - fbref_match_team_stats
+    - fbref_match_meta
+    - fbref_dataset_availability
+    - fbref_match_officials
+    - fbref_schedule
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: спайн из UNION уник. match_id (match_team_stats, match_meta, dataset_availability), обогащённый match_meta, match_officials, dataset_availability
+      и последней пачкой fbref_schedule по match_id из match_url
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.match_id
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(fbref_match_team_stats.league, fbref_match_meta.league, fbref_dataset_availability.league)'
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+      timing: pre_match
+    - name: match_date
+      type: DATE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_schedule.date AS DATE)'
+      timing: pre_match
+      conform: try
+    - name: kickoff_time
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.time
+      timing: pre_match
+    - name: day_of_week
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.day
+      timing: pre_match
+    - name: gameweek
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(TRY_CAST(fbref_schedule.wk AS DOUBLE) AS INTEGER)'
+      timing: pre_match
+      conform: try
+    - name: wk_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.wk
+      timing: pre_match
+    - name: round
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.round
+      timing: pre_match
+    - name: home_team
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(fbref_match_meta.home_team, fbref_match_team_stats.home_team, fbref_schedule.home)'
+      timing: pre_match
+    - name: home_team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.home_team_id
+      timing: pre_match
+    - name: away_team
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(fbref_match_meta.away_team, fbref_match_team_stats.away_team, fbref_schedule.away)'
+      timing: pre_match
+    - name: away_team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.away_team_id
+      timing: pre_match
+    - name: venue
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_match_meta.venue), ''''), NULLIF(TRIM(fbref_schedule.venue), ''''))'
+      timing: pre_match
+    - name: referee
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_match_officials.referee), ''''), NULLIF(TRIM(fbref_schedule.referee), ''''))'
+      timing: pre_match
+    - name: ar1
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_officials.ar1
+      timing: pre_match
+    - name: ar2
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_officials.ar2
+      timing: pre_match
+    - name: fourth_official
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_officials.fourth_official
+      timing: pre_match
+    - name: var
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_officials.var
+      timing: pre_match
+    - name: is_youth_by_name
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: флаг молодёжного/резервного турнира по имени лиги/соревнования'
+      timing: pre_match
+    - name: home_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: COALESCE(CAST(fbref_match_meta.home_goals AS INTEGER), parsed home score из fbref_schedule.score)'
+      timing: post_match
+      conform: try
+    - name: away_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: COALESCE(CAST(fbref_match_meta.away_goals AS INTEGER), parsed away score из fbref_schedule.score)'
+      timing: post_match
+      conform: try
+    - name: score_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.score
+      timing: post_match
+    - name: home_xg
+      type: DOUBLE
+      nullable: true
+      from: fbref_match_meta.home_xg
+      timing: post_match
+    - name: away_xg
+      type: DOUBLE
+      nullable: true
+      from: fbref_match_meta.away_xg
+      timing: post_match
+    - name: home_captain
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.home_captain
+      timing: post_match
+    - name: home_captain_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.home_captain_id
+      timing: post_match
+    - name: away_captain
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.away_captain
+      timing: post_match
+    - name: away_captain_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_meta.away_captain_id
+      timing: post_match
+    - name: attendance
+      type: INTEGER
+      nullable: true
+      from: 'derived: COALESCE(CAST(fbref_match_meta.attendance AS INTEGER), TRY_CAST(TRY_CAST(fbref_schedule.attendance AS DOUBLE) AS INTEGER))'
+      timing: post_match
+      conform: try
+    - name: attendance_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.attendance
+      timing: post_match
+    - name: notes
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.notes
+      timing: post_match
+    - name: is_completed
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: home_goals IS NOT NULL AND away_goals IS NOT NULL'
+      timing: post_match
+    - name: has_match_meta
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: fbref_match_meta строка присутствует для match_id'
+      timing: metadata
+    - name: has_lineups
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: availability=''available'' для dataset=''lineups'' в fbref_dataset_availability'
+      timing: metadata
+    - name: has_events
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: availability=''available'' для dataset=''match_events'' в fbref_dataset_availability'
+      timing: metadata
+    - name: has_player_stats
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: availability=''available'' для dataset=''match_player_stats'' в fbref_dataset_availability'
+      timing: metadata
+    - name: has_keeper_stats
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: availability=''available'' для dataset=''match_keeper_stats'' в fbref_dataset_availability'
+      timing: metadata
+    - name: lineups_availability
+      type: VARCHAR
+      nullable: true
+      from: 'derived: availability из fbref_dataset_availability для dataset=''lineups'''
+      timing: metadata
+    - name: events_availability
+      type: VARCHAR
+      nullable: true
+      from: 'derived: availability из fbref_dataset_availability для dataset=''match_events'''
+      timing: metadata
+    - name: player_stats_availability
+      type: VARCHAR
+      nullable: true
+      from: 'derived: availability из fbref_dataset_availability для dataset=''match_player_stats'''
+      timing: metadata
+    - name: keeper_stats_availability
+      type: VARCHAR
+      nullable: true
+      from: 'derived: availability из fbref_dataset_availability для dataset=''match_keeper_stats'''
+      timing: metadata
+    - name: match_meta_availability
+      type: VARCHAR
+      nullable: true
+      from: 'derived: availability из fbref_dataset_availability для dataset=''match_meta'''
+      timing: metadata
+    raw_json: []
+  fbref_match_teams:
+    scope: context
+    task: 2714
+    grain: одна сторона (home/away) матча FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    - team_side
+    partitioning:
+    - season
+    sources:
+    - fbref_match_team_stats
+    - fbref_match_meta
+    - fbref_match_managers
+    - fbref_lineups
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: 2 строки на матч спайна (home, away) из fbref_match_team_stats + fbref_match_meta + fbref_match_managers + formation из fbref_lineups
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.match_id
+      timing: identity
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: 'derived: ''home'' | ''away'''
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_team_stats.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: team
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(fbref_match_meta.home_team/away_team, fbref_match_team_stats.home_team/away_team)'
+      timing: pre_match
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: fbref_match_meta.home_team_id / away_team_id'
+      timing: pre_match
+    - name: manager_name
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_managers.manager_name
+      timing: pre_match
+    - name: manager_fbref_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_managers.manager_fbref_id
+      timing: pre_match
+    - name: captain_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: fbref_match_meta.home_captain / away_captain'
+      timing: pre_match
+    - name: captain_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: fbref_match_meta.home_captain_id / away_captain_id'
+      timing: pre_match
+    - name: formation
+      type: VARCHAR
+      nullable: true
+      from: 'derived: MAX(NULLIF(TRIM(fbref_lineups.formation), '''')) по (match_id, team)'
+      timing: pre_match
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_meta.home_goals / away_goals AS INTEGER)'
+      timing: post_match
+    - name: xg
+      type: DOUBLE
+      nullable: true
+      from: 'derived: fbref_match_meta.home_xg / away_xg'
+      timing: post_match
+    - name: possession_pct
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_possession / away_possession AS INTEGER)'
+      timing: post_match
+    - name: shots
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_shots / away_shots AS INTEGER)'
+      timing: post_match
+    - name: shots_on_target
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_sot / away_sot AS INTEGER)'
+      timing: post_match
+    - name: saves
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_saves / away_saves AS INTEGER)'
+      timing: post_match
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_yellow_cards / away_yellow_cards AS INTEGER)'
+      timing: post_match
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_team_stats.home_red_cards / away_red_cards AS INTEGER)'
+      timing: post_match
+    raw_json: []
+  fbref_match_lineups:
+    scope: context
+    task: 2714
+    grain: один игрок в заявке команды на матч FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    - team
+    - player_key
+    partitioning:
+    - season
+    sources:
+    - fbref_lineups
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.fbref_lineups, ограждённая спайном матчей и fbref_target_scope
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.match_id
+      timing: identity
+    - name: team
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.team
+      timing: identity
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_lineups.player_id), ''''), ''name:'' || TRIM(fbref_lineups.player))'
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_lineups.player_id
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_lineups.player
+      timing: pre_match
+    - name: is_starter
+      type: BOOLEAN
+      nullable: true
+      from: fbref_lineups.is_starter
+      timing: pre_match
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_lineups.position
+      timing: pre_match
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_lineups.number AS INTEGER)'
+      timing: pre_match
+      conform: try
+    - name: shirt_number_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_lineups.number
+      timing: pre_match
+    - name: formation
+      type: VARCHAR
+      nullable: true
+      from: fbref_lineups.formation
+      timing: pre_match
+    raw_json: []
+  fbref_match_player_stats:
+    scope: context
+    task: 2714
+    grain: один полевой/участвовавший игрок в одном матче FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    - team_side
+    - player_key
+    partitioning:
+    - season
+    sources:
+    - fbref_match_player_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.fbref_match_player_stats, ограждённая спайном матчей и fbref_target_scope
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.match_id
+      timing: identity
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.team_side
+      timing: identity
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_match_player_stats.player_id), ''''), ''name:'' || TRIM(fbref_match_player_stats.player))'
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: team
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.team
+      timing: pre_match
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.player_id
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_player_stats.player
+      timing: pre_match
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats."#" AS INTEGER)'
+      timing: pre_match
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: код страны из fbref_match_player_stats.nation'
+      timing: pre_match
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.nation
+      timing: pre_match
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.pos
+      timing: pre_match
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_match_player_stats.age'
+      timing: pre_match
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_match_player_stats.age'
+      timing: pre_match
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.age
+      timing: pre_match
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.min AS INTEGER)'
+      timing: post_match
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.gls AS INTEGER)'
+      timing: post_match
+    - name: assists
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.ast AS INTEGER)'
+      timing: post_match
+    - name: penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.pk AS INTEGER)'
+      timing: post_match
+    - name: penalty_attempts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.pkatt AS INTEGER)'
+      timing: post_match
+    - name: shots
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.sh AS INTEGER)'
+      timing: post_match
+    - name: shots_on_target
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.sot AS INTEGER)'
+      timing: post_match
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.crdy AS INTEGER)'
+      timing: post_match
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.crdr AS INTEGER)'
+      timing: post_match
+    - name: fouls_committed
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.fls AS INTEGER)'
+      timing: post_match
+    - name: fouls_drawn
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.fld AS INTEGER)'
+      timing: post_match
+    - name: offsides
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.off AS INTEGER)'
+      timing: post_match
+    - name: crosses
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.crs AS INTEGER)'
+      timing: post_match
+    - name: tackles_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.tklw AS INTEGER)'
+      timing: post_match
+    - name: interceptions
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.int AS INTEGER)'
+      timing: post_match
+    - name: own_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.og AS INTEGER)'
+      timing: post_match
+    - name: penalties_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.pkwon AS INTEGER)'
+      timing: post_match
+    - name: penalties_conceded
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_player_stats.pkcon AS INTEGER)'
+      timing: post_match
+    - name: parser_contract_version
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_player_stats.parser_contract_version
+      timing: metadata
+    raw_json: []
+  fbref_match_keeper_stats:
+    scope: context
+    task: 2714
+    grain: один вратарь в одном матче FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    - team_side
+    - player_key
+    partitioning:
+    - season
+    sources:
+    - fbref_match_keeper_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.fbref_match_keeper_stats, ограждённая спайном матчей и fbref_target_scope
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.match_id
+      timing: identity
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.team_side
+      timing: identity
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_match_keeper_stats.player_id), ''''), ''name:'' || TRIM(fbref_match_keeper_stats.player))'
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: team
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_keeper_stats.team
+      timing: pre_match
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_keeper_stats.player_id
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_keeper_stats.player
+      timing: pre_match
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: код страны из fbref_match_keeper_stats.nation'
+      timing: pre_match
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_keeper_stats.nation
+      timing: pre_match
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_match_keeper_stats.age'
+      timing: pre_match
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_match_keeper_stats.age'
+      timing: pre_match
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_keeper_stats.age
+      timing: pre_match
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_keeper_stats.min AS INTEGER)'
+      timing: post_match
+    - name: shots_on_target_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_keeper_stats."shot stopping_sota" AS INTEGER)'
+      timing: post_match
+    - name: goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_keeper_stats."shot stopping_ga" AS INTEGER)'
+      timing: post_match
+    - name: saves
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_match_keeper_stats."shot stopping_saves" AS INTEGER)'
+      timing: post_match
+    - name: save_pct
+      type: DOUBLE
+      nullable: true
+      from: fbref_match_keeper_stats."shot stopping_save%"
+      timing: post_match
+    raw_json: []
+  fbref_match_events:
+    scope: context
+    task: 2714
+    grain: одно событие таймлайна матча FBref (последняя пачка на match_id)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - match_id
+    - event_ordinal
+    partitioning:
+    - season
+    sources:
+    - fbref_match_events
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на match_id (по MAX(_ingested_at)) из iceberg.bronze.fbref_match_events + детерминированный event_ordinal
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_events.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_events.source_season_id
+      timing: identity
+    - name: match_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_events.match_id
+      timing: identity
+    - name: event_ordinal
+      type: INTEGER
+      nullable: false
+      from: 'derived: ROW_NUMBER() внутри последней _batch_id матча по (minute_sort, event_type, team_side, player_id, player, secondary_player_id)'
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_events.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: minute
+      type: INTEGER
+      nullable: true
+      from: 'derived: основная минута из fbref_match_events.minute (''45+2''->45)'
+      timing: post_match
+      conform: try
+    - name: added_minute
+      type: INTEGER
+      nullable: true
+      from: 'derived: добавленная минута из fbref_match_events.minute (''45+2''->2)'
+      timing: post_match
+      conform: try
+    - name: minute_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.minute
+      timing: post_match
+    - name: event_type
+      type: VARCHAR
+      nullable: false
+      from: fbref_match_events.event_type
+      timing: post_match
+    - name: team
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.team
+      timing: post_match
+    - name: team_side
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.team_side
+      timing: post_match
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.player_id
+      timing: post_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.player
+      timing: post_match
+    - name: secondary_player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.secondary_player_id
+      timing: post_match
+    - name: secondary_player_name
+      type: VARCHAR
+      nullable: true
+      from: fbref_match_events.secondary_player
+      timing: post_match
+    raw_json: []
+  fbref_schedule:
+    scope: context
+    task: 2714
+    grain: один матч расписания/календаря турнира FBref (включая будущие матчи без match_id)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - schedule_row_key
+    partitioning:
+    - season
+    sources:
+    - fbref_schedule
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_schedule
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_schedule.source_competition_id
+      timing: identity
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_schedule.source_season_id
+      timing: identity
+    - name: schedule_row_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(match_id из match_url, CONCAT_WS(''|'', COALESCE(date,''''), COALESCE(time,''''), COALESCE(home,''''), COALESCE(away,''''),
+        COALESCE(wk,''''), COALESCE(round,'''')))'
+      timing: identity
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_schedule.league
+      timing: pre_match
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+      timing: pre_match
+    - name: match_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: regexp_extract(fbref_schedule.match_url, ''/matches/([a-f0-9]{8})/'', 1)'
+      timing: pre_match
+    - name: match_url
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.match_url
+      timing: pre_match
+    - name: match_date
+      type: DATE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_schedule.date AS DATE)'
+      timing: pre_match
+      conform: try
+    - name: kickoff_time
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.time
+      timing: pre_match
+    - name: day_of_week
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.day
+      timing: pre_match
+    - name: gameweek
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(TRY_CAST(fbref_schedule.wk AS DOUBLE) AS INTEGER)'
+      timing: pre_match
+      conform: try
+    - name: wk_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.wk
+      timing: pre_match
+    - name: round
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.round
+      timing: pre_match
+    - name: home_team
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.home
+      timing: pre_match
+    - name: away_team
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.away
+      timing: pre_match
+    - name: venue
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.venue
+      timing: pre_match
+    - name: referee
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.referee
+      timing: pre_match
+    - name: home_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: parsed home score из fbref_schedule.score'
+      timing: post_match
+      conform: try
+    - name: away_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: parsed away score из fbref_schedule.score'
+      timing: post_match
+      conform: try
+    - name: score_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.score
+      timing: post_match
+    - name: attendance
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(TRY_CAST(fbref_schedule.attendance AS DOUBLE) AS INTEGER)'
+      timing: post_match
+      conform: try
+    - name: attendance_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.attendance
+      timing: post_match
+    - name: notes
+      type: VARCHAR
+      nullable: true
+      from: fbref_schedule.notes
+      timing: post_match
+    - name: has_match_report
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: NULLIF(TRIM(fbref_schedule."match report"), '''') IS NOT NULL OR fbref_schedule.match_url IS NOT NULL'
+      timing: metadata
+    raw_json: []
+  fbref_standings:
+    scope: context
+    task: 2715
+    grain: одна команда в одной турнирной таблице (группе) турнира-сезона FBref
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - source_table_id
+    - table_caption_key
+    - team_key
+    partitioning: []
+    sources:
+    - fbref_standings
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_row_index ASC
+    row_source: iceberg.bronze.fbref_standings (#1330), ограждённая fbref_target_scope
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.source_season_id
+    - name: source_table_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.source_table_id
+    - name: table_caption_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(fbref_standings.source_table_caption, '''')'
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_standings.team_id), ''''), ''name:'' || TRIM(fbref_standings.team))'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+    - name: source_table_caption
+      type: VARCHAR
+      nullable: true
+      from: fbref_standings.source_table_caption
+    - name: source_row_index
+      type: BIGINT
+      nullable: false
+      from: fbref_standings.source_row_index
+    - name: source_target_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.source_target_id
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_standings.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_standings.team
+    - name: rank
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.rank AS INTEGER)'
+    - name: games
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.games AS INTEGER)'
+    - name: wins
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.wins AS INTEGER)'
+    - name: draws
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.ties AS INTEGER)'
+    - name: losses
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.losses AS INTEGER)'
+    - name: goals_for
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.goals_for AS INTEGER)'
+    - name: goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.goals_against AS INTEGER)'
+    - name: goal_diff
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.goal_diff AS INTEGER)'
+    - name: points
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_standings.points AS INTEGER)'
+    - name: points_avg
+      type: DOUBLE
+      nullable: true
+      from: fbref_standings.points_avg
+    - name: xg_for
+      type: DOUBLE
+      nullable: true
+      from: fbref_standings.xg_for
+    - name: xg_against
+      type: DOUBLE
+      nullable: true
+      from: fbref_standings.xg_against
+    - name: xg_diff
+      type: DOUBLE
+      nullable: true
+      from: fbref_standings.xg_diff
+    - name: notes
+      type: VARCHAR
+      nullable: true
+      from: fbref_standings.notes
+    raw_json: []
+  fbref_squad_rosters:
+    scope: global
+    task: 2715
+    grain: один игрок в заявке/статистике клуба за сезон (бизнес-зерно, incl. combined для eligible_male клубов)
+    natural_key:
+    - squad_id
+    - source_season_id
+    - competition_scope
+    - source_table_id
+    - player_key
+    partitioning: []
+    sources:
+    - fbref_squad_roster
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_target_id DESC
+    - source_row_index ASC
+    row_source: iceberg.bronze.fbref_squad_roster (#1330); competition-строки ограждены fbref_target_scope, combined-строки (source_competition_id
+      IS NULL) допускаются только для squad_id с подтверждённым eligible_male-контекстом
+    columns:
+    - name: squad_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_squad_roster.squad_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_squad_roster.source_season_id
+    - name: competition_scope
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_squad_roster.source_competition_id), ''''), ''combined'')'
+    - name: source_table_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_squad_roster.source_table_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_squad_roster.player_id), ''''), ''name:'' || TRIM(fbref_squad_roster.player))'
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.source_competition_id
+    - name: league
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из source_season_id'
+    - name: is_combined
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: NULLIF(TRIM(fbref_squad_roster.source_competition_id), '''') IS NULL'
+    - name: source_table_caption
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.source_table_caption
+    - name: source_target_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_squad_roster.source_target_id
+    - name: source_row_index
+      type: BIGINT
+      nullable: false
+      from: fbref_squad_roster.source_row_index
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_squad_roster.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: код страны из fbref_squad_roster.nationality'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.nationality
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.position
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_squad_roster.age'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_squad_roster.age'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.age
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_squad_roster.shirtnumber AS INTEGER)'
+      conform: try
+    - name: shirt_number_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_squad_roster.shirtnumber
+    - name: games
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_squad_roster.games AS INTEGER)'
+    - name: games_starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_squad_roster.games_starts AS INTEGER)'
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_squad_roster.minutes AS INTEGER)'
+    raw_json: []
+  fbref_player_season_stats:
+    scope: context
+    task: 2715
+    grain: один игрок в одном клубе турнира-сезона (базовая статистика)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - player_key
+    - squad
+    partitioning: []
+    sources:
+    - fbref_player_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_player_stats
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_stats.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_stats.source_season_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_player_stats.player_id), ''''), ''name:'' || TRIM(fbref_player_stats.player))'
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_stats.squad
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_stats.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_player_stats.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_stats.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_stats.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: верхнерегистровый ISO/FIFA-код из fbref_player_stats.nation'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_stats.nation
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_stats.pos
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_player_stats.age (''25-123'' или ''25'')'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_player_stats.age (''25-123'')'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_stats.age
+    - name: birth_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.born AS INTEGER)'
+      conform: try
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.mp AS INTEGER)'
+      conform: try
+    - name: starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.starts AS INTEGER)'
+      conform: try
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(REPLACE(fbref_player_stats.min, '','', '''') AS INTEGER)'
+      conform: try
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."90s" AS DOUBLE)'
+      conform: try
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.gls AS INTEGER)'
+      conform: try
+    - name: assists
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.ast AS INTEGER)'
+      conform: try
+    - name: goals_assists
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."g+a" AS INTEGER)'
+      conform: try
+    - name: non_penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."g-pk" AS INTEGER)'
+      conform: try
+    - name: penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.pk AS INTEGER)'
+      conform: try
+    - name: penalty_attempts
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.pkatt AS INTEGER)'
+      conform: try
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.crdy AS INTEGER)'
+      conform: try
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.crdr AS INTEGER)'
+      conform: try
+    - name: goals_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.gls_1 AS DOUBLE)'
+      conform: try
+    - name: assists_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats.ast_1 AS DOUBLE)'
+      conform: try
+    - name: goals_assists_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."g+a_1" AS DOUBLE)'
+      conform: try
+    - name: non_penalty_goals_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."g-pk_1" AS DOUBLE)'
+      conform: try
+    - name: non_penalty_goals_assists_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_stats."g+a-pk" AS DOUBLE)'
+      conform: try
+    raw_json: []
+  fbref_player_season_shooting:
+    scope: context
+    task: 2715
+    grain: один игрок в одном клубе турнира-сезона (удары)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - player_key
+    - squad
+    partitioning: []
+    sources:
+    - fbref_player_shooting
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_player_shooting
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_shooting.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_shooting.source_season_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_player_shooting.player_id), ''''), ''name:'' || TRIM(fbref_player_shooting.player))'
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_shooting.squad
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_shooting.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_player_shooting.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_shooting.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_shooting.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: верхнерегистровый ISO/FIFA-код из fbref_player_shooting.nation'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_shooting.nation
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_shooting.pos
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_player_shooting.age (''25-123'' или ''25'')'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_player_shooting.age (''25-123'')'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_shooting.age
+    - name: birth_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.born AS INTEGER)'
+      conform: try
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."90s" AS DOUBLE)'
+      conform: try
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.gls AS INTEGER)'
+      conform: try
+    - name: shots
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.sh AS INTEGER)'
+      conform: try
+    - name: shots_on_target
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.sot AS INTEGER)'
+      conform: try
+    - name: shots_on_target_pct
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."sot%" AS DOUBLE)'
+      conform: try
+    - name: shots_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."sh/90" AS DOUBLE)'
+      conform: try
+    - name: shots_on_target_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."sot/90" AS DOUBLE)'
+      conform: try
+    - name: goals_per_shot
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."g/sh" AS DOUBLE)'
+      conform: try
+    - name: goals_per_sot
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting."g/sot" AS DOUBLE)'
+      conform: try
+    - name: penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.pk AS INTEGER)'
+      conform: try
+    - name: penalty_attempts
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_shooting.pkatt AS INTEGER)'
+      conform: try
+    raw_json: []
+  fbref_player_season_misc:
+    scope: context
+    task: 2715
+    grain: один игрок в одном клубе турнира-сезона (единоборства/дисциплина/прочее)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - player_key
+    - squad
+    partitioning: []
+    sources:
+    - fbref_player_misc
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_player_misc
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_misc.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_misc.source_season_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_player_misc.player_id), ''''), ''name:'' || TRIM(fbref_player_misc.player))'
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_misc.squad
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_misc.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_player_misc.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_misc.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_misc.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: верхнерегистровый ISO/FIFA-код из fbref_player_misc.nation'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_misc.nation
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_misc.pos
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_player_misc.age (''25-123'' или ''25'')'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_player_misc.age (''25-123'')'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_misc.age
+    - name: birth_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.born AS INTEGER)'
+      conform: try
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc."90s" AS DOUBLE)'
+      conform: try
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.crdy AS INTEGER)'
+      conform: try
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.crdr AS INTEGER)'
+      conform: try
+    - name: second_yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc."2crdy" AS INTEGER)'
+      conform: try
+    - name: fouls_committed
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.fls AS INTEGER)'
+      conform: try
+    - name: fouls_drawn
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.fld AS INTEGER)'
+      conform: try
+    - name: offsides
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.off AS INTEGER)'
+      conform: try
+    - name: crosses
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.crs AS INTEGER)'
+      conform: try
+    - name: interceptions
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.int AS INTEGER)'
+      conform: try
+    - name: tackles_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.tklw AS INTEGER)'
+      conform: try
+    - name: penalties_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.pkwon AS INTEGER)'
+      conform: try
+    - name: penalties_conceded
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.pkcon AS INTEGER)'
+      conform: try
+    - name: own_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_misc.og AS INTEGER)'
+      conform: try
+    raw_json: []
+  fbref_player_season_playing_time:
+    scope: context
+    task: 2715
+    grain: один игрок в одном клубе турнира-сезона (игровое время и +/-)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - player_key
+    - squad
+    partitioning: []
+    sources:
+    - fbref_player_playingtime
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_player_playingtime
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_playingtime.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_playingtime.source_season_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_player_playingtime.player_id), ''''), ''name:'' || TRIM(fbref_player_playingtime.player))'
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_playingtime.squad
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_playingtime.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_player_playingtime.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_playingtime.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_player_playingtime.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: верхнерегистровый ISO/FIFA-код из fbref_player_playingtime.nation'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_playingtime.nation
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_playingtime.pos
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_player_playingtime.age (''25-123'' или ''25'')'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_player_playingtime.age (''25-123'')'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_player_playingtime.age
+    - name: birth_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.born AS INTEGER)'
+      conform: try
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.mp AS INTEGER)'
+      conform: try
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(REPLACE(fbref_player_playingtime.min, '','', '''') AS INTEGER)'
+      conform: try
+    - name: minutes_per_match
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."mn/mp" AS DOUBLE)'
+      conform: try
+    - name: minutes_pct
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."min%" AS DOUBLE)'
+      conform: try
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."90s" AS DOUBLE)'
+      conform: try
+    - name: starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.starts AS INTEGER)'
+      conform: try
+    - name: minutes_per_start
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."mn/start" AS DOUBLE)'
+      conform: try
+    - name: complete_matches
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.compl AS INTEGER)'
+      conform: try
+    - name: subs
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.subs AS INTEGER)'
+      conform: try
+    - name: minutes_per_sub
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."mn/sub" AS DOUBLE)'
+      conform: try
+    - name: unused_subs
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.unsub AS INTEGER)'
+      conform: try
+    - name: points_per_match
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.ppm AS DOUBLE)'
+      conform: try
+    - name: on_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.ong AS INTEGER)'
+      conform: try
+    - name: on_goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime.onga AS INTEGER)'
+      conform: try
+    - name: plus_minus
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."+/-" AS INTEGER)'
+      conform: try
+    - name: plus_minus_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."+/-90" AS DOUBLE)'
+      conform: try
+    - name: on_off_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_player_playingtime."on-off" AS DOUBLE)'
+      conform: try
+    raw_json: []
+  fbref_keeper_season_stats:
+    scope: context
+    task: 2715
+    grain: один вратарь в одном клубе турнира-сезона
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - player_key
+    - squad
+    partitioning: []
+    sources:
+    - fbref_keeper_keeper
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_keeper_keeper
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_keeper_keeper.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_keeper_keeper.source_season_id
+    - name: player_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_keeper_keeper.player_id), ''''), ''name:'' || TRIM(fbref_keeper_keeper.player))'
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_keeper_keeper.squad
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_keeper_keeper.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_keeper_keeper.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: player_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_keeper_keeper.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: false
+      from: fbref_keeper_keeper.player
+    - name: nation_code
+      type: VARCHAR
+      nullable: true
+      from: 'derived: верхнерегистровый ISO/FIFA-код из fbref_keeper_keeper.nation'
+      conform: try
+    - name: nation_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_keeper_keeper.nation
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: fbref_keeper_keeper.pos
+    - name: age_years
+      type: INTEGER
+      nullable: true
+      from: 'derived: годы из fbref_keeper_keeper.age (''25-123'' или ''25'')'
+      conform: try
+    - name: age_days
+      type: INTEGER
+      nullable: true
+      from: 'derived: дни из fbref_keeper_keeper.age (''25-123'')'
+      conform: try
+    - name: age_raw
+      type: VARCHAR
+      nullable: true
+      from: fbref_keeper_keeper.age
+    - name: birth_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.born AS INTEGER)'
+      conform: try
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.mp AS INTEGER)'
+      conform: try
+    - name: starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.starts AS INTEGER)'
+      conform: try
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(REPLACE(fbref_keeper_keeper.min, '','', '''') AS INTEGER)'
+      conform: try
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper."90s" AS DOUBLE)'
+      conform: try
+    - name: goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.ga AS INTEGER)'
+      conform: try
+    - name: goals_against_per90
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.ga90 AS DOUBLE)'
+      conform: try
+    - name: shots_on_target_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.sota AS INTEGER)'
+      conform: try
+    - name: saves
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.saves AS INTEGER)'
+      conform: try
+    - name: save_pct
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper."save%" AS DOUBLE)'
+      conform: try
+    - name: wins
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.w AS INTEGER)'
+      conform: try
+    - name: draws
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.d AS INTEGER)'
+      conform: try
+    - name: losses
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.l AS INTEGER)'
+      conform: try
+    - name: clean_sheets
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.cs AS INTEGER)'
+      conform: try
+    - name: clean_sheet_pct
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper."cs%" AS DOUBLE)'
+      conform: try
+    - name: penalties_faced
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.pkatt AS INTEGER)'
+      conform: try
+    - name: penalties_allowed
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.pka AS INTEGER)'
+      conform: try
+    - name: penalties_saved
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.pksv AS INTEGER)'
+      conform: try
+    - name: penalties_missed
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper.pkm AS INTEGER)'
+      conform: try
+    - name: pk_save_pct
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(fbref_keeper_keeper."save%_1" AS DOUBLE)'
+      conform: try
+    raw_json: []
+  fbref_team_season_stats:
+    scope: context
+    task: 2715
+    grain: одна команда в одном турнире-сезоне (базовая статистика)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - team_key
+    partitioning: []
+    sources:
+    - fbref_team_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_team_stats
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_stats.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_stats.source_season_id
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_team_stats.team_id), ''''), ''name:'' || TRIM(fbref_team_stats.squad))'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_stats.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_team_stats.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_team_stats.team_id
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_stats.squad
+    - name: players_used
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats."# pl" AS INTEGER)'
+    - name: avg_age
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats.age
+    - name: possession_pct
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats.poss
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.mp AS INTEGER)'
+    - name: starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.starts AS INTEGER)'
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.min AS INTEGER)'
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats."90s"
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.gls AS INTEGER)'
+    - name: assists
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.ast AS INTEGER)'
+    - name: goals_assists
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats."g+a" AS INTEGER)'
+    - name: non_penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats."g-pk" AS INTEGER)'
+    - name: penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.pk AS INTEGER)'
+    - name: penalty_attempts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.pkatt AS INTEGER)'
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.crdy AS INTEGER)'
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_stats.crdr AS INTEGER)'
+    - name: goals_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats.gls_1
+    - name: assists_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats.ast_1
+    - name: goals_assists_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats."g+a_1"
+    - name: non_penalty_goals_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats."g-pk_1"
+    - name: non_penalty_goals_assists_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_stats."g+a-pk"
+    raw_json: []
+  fbref_team_season_shooting:
+    scope: context
+    task: 2715
+    grain: одна команда в одном турнире-сезоне (удары)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - team_key
+    partitioning: []
+    sources:
+    - fbref_team_shooting
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_team_shooting
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_shooting.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_shooting.source_season_id
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_team_shooting.team_id), ''''), ''name:'' || TRIM(fbref_team_shooting.squad))'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_shooting.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_team_shooting.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_team_shooting.team_id
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_shooting.squad
+    - name: players_used
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting."# pl" AS INTEGER)'
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."90s"
+    - name: goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting.gls AS INTEGER)'
+    - name: shots
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting.sh AS INTEGER)'
+    - name: shots_on_target
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting.sot AS INTEGER)'
+    - name: shots_on_target_pct
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."sot%"
+    - name: shots_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."sh/90"
+    - name: shots_on_target_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."sot/90"
+    - name: goals_per_shot
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."g/sh"
+    - name: goals_per_sot
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_shooting."g/sot"
+    - name: penalty_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting.pk AS INTEGER)'
+    - name: penalty_attempts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_shooting.pkatt AS INTEGER)'
+    raw_json: []
+  fbref_team_season_misc:
+    scope: context
+    task: 2715
+    grain: одна команда в одном турнире-сезоне (единоборства/дисциплина/прочее)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - team_key
+    partitioning: []
+    sources:
+    - fbref_team_misc
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_team_misc
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_misc.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_misc.source_season_id
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_team_misc.team_id), ''''), ''name:'' || TRIM(fbref_team_misc.squad))'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_misc.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_team_misc.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_team_misc.team_id
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_misc.squad
+    - name: players_used
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc."# pl" AS INTEGER)'
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_misc."90s"
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.crdy AS INTEGER)'
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.crdr AS INTEGER)'
+    - name: second_yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc."2crdy" AS INTEGER)'
+    - name: fouls_committed
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.fls AS INTEGER)'
+    - name: fouls_drawn
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.fld AS INTEGER)'
+    - name: offsides
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.off AS INTEGER)'
+    - name: crosses
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.crs AS INTEGER)'
+    - name: interceptions
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.int AS INTEGER)'
+    - name: tackles_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.tklw AS INTEGER)'
+    - name: penalties_won
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.pkwon AS INTEGER)'
+    - name: penalties_conceded
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.pkcon AS INTEGER)'
+    - name: own_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_misc.og AS INTEGER)'
+    raw_json: []
+  fbref_team_season_playing_time:
+    scope: context
+    task: 2715
+    grain: одна команда в одном турнире-сезоне (игровое время и +/-)
+    natural_key:
+    - source_competition_id
+    - source_season_id
+    - team_key
+    partitioning: []
+    sources:
+    - fbref_team_playingtime
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: последняя _batch_id на (source_competition_id, source_season_id) по MAX(_ingested_at) из iceberg.bronze.fbref_team_playingtime
+    columns:
+    - name: source_competition_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_playingtime.source_competition_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_playingtime.source_season_id
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(fbref_team_playingtime.team_id), ''''), ''name:'' || TRIM(fbref_team_playingtime.squad))'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_playingtime.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: 'derived: season slug из fbref_team_playingtime.source_season_id (''YYYY-YYYY''->''YYZZ'', ''YYYY''->''YYYY'')'
+    - name: team_id
+      type: VARCHAR
+      nullable: true
+      from: fbref_team_playingtime.team_id
+    - name: squad
+      type: VARCHAR
+      nullable: false
+      from: fbref_team_playingtime.squad
+    - name: players_used
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."# pl" AS INTEGER)'
+    - name: avg_age
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_playingtime.age
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.mp AS INTEGER)'
+    - name: minutes
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.min AS INTEGER)'
+    - name: minutes_per_match
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."mn/mp" AS INTEGER)'
+    - name: minutes_pct
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."min%" AS INTEGER)'
+    - name: minutes_90s
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_playingtime."90s"
+    - name: starts
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.starts AS INTEGER)'
+    - name: minutes_per_start
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."mn/start" AS INTEGER)'
+    - name: complete_matches
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.compl AS INTEGER)'
+    - name: subs
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.subs AS INTEGER)'
+    - name: minutes_per_sub
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."mn/sub" AS INTEGER)'
+    - name: unused_subs
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.unsub AS INTEGER)'
+    - name: points_per_match
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_playingtime.ppm
+    - name: on_goals
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.ong AS INTEGER)'
+    - name: on_goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime.onga AS INTEGER)'
+    - name: plus_minus
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(fbref_team_playingtime."+/-" AS INTEGER)'
+    - name: plus_minus_per90
+      type: DOUBLE
+      nullable: true
+      from: fbref_team_playingtime."+/-90"
+    raw_json: []

@@ -244,10 +244,10 @@ class TestFotmobCoreLayerA:
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo, #2703 ESPN; other sources opt in with their own schema file.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn'}
+        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref; other sources opt in with their own schema file.
+        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn', 'fbref'}
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo', 'espn'):
+        for src in ('fotmob', 'clubelo', 'espn', 'fbref'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -327,6 +327,76 @@ class TestClubeloCoreLayerA:
         f = tmp_path / 'sofascore_clubs.sql'
         f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_league_table\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, {'clubelo': _CLUBELO_CORE})] == ['R5']
+
+
+# ---- Charter §8: FBref core schema (#2713) ----------------------------------
+
+_FBREF_CORE = mod.load_core_schemas()['fbref']
+
+
+def _fbref_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared FBref Silver table: declared + lineage + runner columns."""
+    cols = [(c['name'], c['type'].lower()) for c in _FBREF_CORE['tables'][table]['columns']]
+    cols += [(c['name'], c['type'].lower()) for c in _FBREF_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestFbrefCoreSchema:
+    """Layer B against the real FBref schema: 19 tables, context/global + S4 types."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'fbref': _FBREF_CORE})
+
+    def test_all_19_declared_tables_clean(self):
+        assert len(_FBREF_CORE['tables']) == 19
+        for table in _FBREF_CORE['tables']:
+            assert self._schema(table, _fbref_cols(table)) == [], table
+
+    def test_source_ids_do_not_trip_s3(self):
+        # §8: source ids (match_id, team_id, player_id, squad_id) skip S3 bare-*_id warn.
+        assert self._schema('fbref_matches', _fbref_cols('fbref_matches')) == []
+        assert self._schema('fbref_squad_rosters', _fbref_cols('fbref_squad_rosters')) == []
+
+    def test_missing_context_or_silver_created_at_is_error(self):
+        cols = _fbref_cols('fbref_matches', drop=('source_competition_id',))
+        found = self._schema('fbref_matches', cols)
+        assert ('S1', 'ERROR') in {(f['rule'], f['sev']) for f in found}
+
+        cols_global = _fbref_cols('fbref_squad_rosters', drop=('_silver_created_at',))
+        found_global = self._schema('fbref_squad_rosters', cols_global)
+        assert [(f['rule'], f['sev']) for f in found_global] == [('S1', 'ERROR')]
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'bigint' if n == 'home_goals' else t) for n, t in _fbref_cols('fbref_matches')]
+        found = self._schema('fbref_matches', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _fbref_cols('fbref_standings', extra=[('extra_col', 'varchar')])
+        found = self._schema('fbref_standings', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_fbref_table_falls_back_to_standard_rules(self):
+        cols = [('match_id', 'varchar'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('fbref_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestFbrefCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql.j2'
+        f.write_text('SELECT match_id FROM iceberg.bronze.fbref_match_team_stats\n')
+        return mod.audit_file(f, {'fbref': _FBREF_CORE})
+
+    def test_all_19_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _FBREF_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_undeclared_fbref_file_is_unsanctioned_error(self, tmp_path):
+        found = self._audit(tmp_path, 'fbref_extra')
+        assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7']
+        assert mod.has_unsanctioned_error('fbref_extra', found)
 
 
 # ---- Charter §8: ESPN core schema (#2703) -----------------------------------
