@@ -792,6 +792,38 @@
         "yellow_cards": "varchar"
       }
     },
+    "bronze.espn_plays": {
+      "columns": {
+        "_batch_id": "varchar",
+        "_ingested_at": "timestamp(6)",
+        "_source": "varchar",
+        "_source_fetched_at": "timestamp(6)",
+        "clock_display": "varchar",
+        "clock_value": "double",
+        "competition_slug": "varchar",
+        "event_id": "bigint",
+        "flags_json": "varchar",
+        "goal_y": "double",
+        "goal_z": "double",
+        "parser_version": "varchar",
+        "participants_json": "varchar",
+        "period": "integer",
+        "play_id": "varchar",
+        "raw_sha256": "varchar",
+        "raw_uri": "varchar",
+        "season_year": "integer",
+        "team_id": "bigint",
+        "text": "varchar",
+        "type_id": "varchar",
+        "type_text": "varchar",
+        "x": "double",
+        "x2": "double",
+        "xg": "double",
+        "xgot": "double",
+        "y": "double",
+        "y2": "double"
+      }
+    },
     "bronze.espn_schedule": {
       "columns": {
         "_batch_id": "varchar",
