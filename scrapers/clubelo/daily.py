@@ -50,11 +50,13 @@ import logging
 import math
 import time
 import uuid
-from datetime import date
+from collections import Counter
+from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
+from scrapers.base.pyiceberg_writer import WriteSpec
 from scrapers.clubelo import history
 from scrapers.clubelo.parse import (
     FixturesPage,
@@ -78,9 +80,11 @@ logger = logging.getLogger(__name__)
 
 DATABASE = history.DATABASE
 SNAPSHOT_TABLE = "clubelo_rank_snapshot"
+SNAPSHOT_KEYS = ("rating_date", "club_key")
 RESULT_TABLE = "clubelo_result"
 RESULT_KEYS = ("match_date", "home_key", "away_key")
 FIXTURE_TABLE = "clubelo_fixture"
+FIXTURE_KEYS = ("rating_date", "game_id")
 EXPECTED_CLUBS = 1741  # eloData rows of /Ranking on 2026-09-22
 MIN_COMPLETENESS = 0.95
 MIN_REPLACE_RATIO = 0.9
@@ -198,13 +202,23 @@ class DatesDiffer(RuntimeError):
     """/Results kept an h1 date older than /Ranking after every retry."""
 
 
+def _coerce_date(value: Any, *, field_name: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) == 10:
+            return date.fromisoformat(text)
+    raise ValueError(f"{field_name} must be a date or YYYY-MM-DD string, got {value!r}")
+
+
 class IcebergDailyStore:
-    """Writer of the two daily tables (snapshot: replace; results: MERGE)."""
+    """Zero-Trino writer of daily ClubElo tables (replace_scope / upsert_scope)."""
 
     def __init__(self, writer=None, database: str = DATABASE) -> None:
         self._owns_writer = writer is None
         if writer is None:
-            from scrapers.clubelo.trino_client import ClubEloIcebergWriter
+            from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
 
             writer = ClubEloIcebergWriter()
         self.writer = writer
@@ -213,89 +227,117 @@ class IcebergDailyStore:
     def close(self) -> None:
         if not self._owns_writer:
             return
-        manager = getattr(self.writer, "_trino_manager", None)
-        closer = getattr(manager, "close", None)
+        closer = getattr(self.writer, "close", None)
         if callable(closer):
             closer()
 
     def ensure_tables(self) -> None:
-        self.writer.create_table_if_not_exists(
+        self.writer.ensure_table(
             self.database, SNAPSHOT_TABLE, SNAPSHOT_SCHEMA,
-            partition_spec=[("rating_date", "identity")],
+            partition_columns=("rating_date",),
         )
-        self.writer.create_table_if_not_exists(
+        self.writer.ensure_table(
             self.database, RESULT_TABLE, RESULT_SCHEMA,
-            partition_spec=[("match_date", "identity")],
+            partition_columns=("match_date",),
         )
-        self.writer.create_table_if_not_exists(
+        self.writer.ensure_table(
             self.database, FIXTURE_TABLE, FIXTURE_SCHEMA,
-            partition_spec=[("rating_date", "identity")],
+            partition_columns=("rating_date",),
         )
 
     def snapshot_counts(self, rating_date: date) -> Tuple[Optional[int], Optional[int]]:
         """eloData rows ``(of this rating date, of the latest earlier date)``."""
 
-        table = f"{self.writer.catalog}.{self.database}.{SNAPSHOT_TABLE}"
-        rows = self.writer._get_trino_manager().execute_query(
-            f"SELECT rating_date, count(*) FROM {table} "
-            f"WHERE rating_date <= DATE '{rating_date.isoformat()}' AND NOT is_provisional "
-            "GROUP BY rating_date ORDER BY rating_date DESC LIMIT 2"
+        table = self.writer.scan_keys(
+            self.database, SNAPSHOT_TABLE, ("rating_date", "is_provisional")
         )
+        if table.num_rows == 0:
+            return None, None
+        counts: Counter[date] = Counter()
+        for raw_day, is_prov in zip(
+            table["rating_date"].to_pylist(), table["is_provisional"].to_pylist()
+        ):
+            if raw_day is None or is_prov is not False:
+                continue
+            day = _coerce_date(raw_day, field_name="rating_date")
+            if day <= rating_date:
+                counts[day] += 1
         same = previous = None
-        for day, count in rows:
+        for day in sorted(counts, reverse=True)[:2]:
             if day == rating_date:
-                same = int(count)
+                same = counts[day]
             elif previous is None:
-                previous = int(count)
+                previous = counts[day]
         return same, previous
 
     def results_present(self, rating_date: date) -> bool:
         """Whether ``clubelo_result`` already holds rows of this /Results date."""
 
-        table = f"{self.writer.catalog}.{self.database}.{RESULT_TABLE}"
-        rows = self.writer._get_trino_manager().execute_query(
-            f"SELECT 1 FROM {table} WHERE rating_date = DATE '{rating_date.isoformat()}' LIMIT 1"
+        table = self.writer.scan_keys(
+            self.database,
+            RESULT_TABLE,
+            ("rating_date",),
+            scope_filter={"rating_date": rating_date},
         )
-        return bool(rows)
+        return table.num_rows > 0
 
     def fixtures_present(self, rating_date: date) -> bool:
         """Whether ``clubelo_fixture`` already holds rows of this rating date."""
 
-        table = f"{self.writer.catalog}.{self.database}.{FIXTURE_TABLE}"
-        rows = self.writer._get_trino_manager().execute_query(
-            f"SELECT 1 FROM {table} WHERE rating_date = DATE '{rating_date.isoformat()}' LIMIT 1"
+        table = self.writer.scan_keys(
+            self.database,
+            FIXTURE_TABLE,
+            ("rating_date",),
+            scope_filter={"rating_date": rating_date},
         )
-        return bool(rows)
+        return table.num_rows > 0
 
     def replace_snapshot(self, rating_date: date, rows: List[Dict[str, Any]]) -> int:
-        return self._replace_by_rating_date(SNAPSHOT_TABLE, SNAPSHOT_SCHEMA, rating_date, rows)
+        return self._replace_by_rating_date(SNAPSHOT_TABLE, SNAPSHOT_KEYS, rating_date, rows)
 
     def replace_fixtures(self, rating_date: date, rows: List[Dict[str, Any]]) -> int:
-        return self._replace_by_rating_date(FIXTURE_TABLE, FIXTURE_SCHEMA, rating_date, rows)
+        return self._replace_by_rating_date(FIXTURE_TABLE, FIXTURE_KEYS, rating_date, rows)
 
-    def _replace_by_rating_date(self, name: str, schema: pa.Schema, rating_date: date,
-                                rows: List[Dict[str, Any]]) -> int:
-        table = pa.Table.from_pylist(rows, schema=schema)
-        # The writer compares the partition column with a string value; the
-        # ISO string is cast back to the table's date type when aligned.
-        iso = rating_date.isoformat()
-        index = table.schema.get_field_index("rating_date")
-        table = table.set_column(index, "rating_date", pa.array([iso] * len(table), pa.string()))
-        return self.writer.replace_identity_partition_arrow_batches(
-            [table],
+    def _replace_by_rating_date(
+        self,
+        name: str,
+        natural_key: Tuple[str, ...],
+        rating_date: date,
+        rows: List[Dict[str, Any]],
+    ) -> int:
+        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE
+
+        spec = WriteSpec(
             database=self.database,
             table=name,
-            partition_column="rating_date",
-            partition_value=iso,
+            mode="replace_scope",
+            natural_key=natural_key,
+            scope_filter={"rating_date": rating_date},
+            source=SNAPSHOT_SOURCE,
+            batch_id=history._batch_id_from_rows(rows),
+            min_replace_ratio=MIN_REPLACE_RATIO,
         )
+        result = self.writer.commit_batch(rows, spec)
+        return result.rows_deduped
 
     def merge_results(self, rows: List[Dict[str, Any]]) -> None:
-        frame = pa.Table.from_pylist(rows, schema=RESULT_SCHEMA).to_pandas(
-            date_as_object=True, integer_object_nulls=True
+        if not rows:
+            return
+        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE, upsert_scope_values
+
+        match_dates = sorted(
+            {_coerce_date(row.get("match_date"), field_name="match_date") for row in rows}
         )
-        self.writer.write_dataframe(
-            frame, self.database, RESULT_TABLE, mode="append", add_metadata=False,
-            merge_keys=list(RESULT_KEYS),
+        upsert_scope_values(
+            self.writer,
+            database=self.database,
+            table=RESULT_TABLE,
+            rows=rows,
+            scope_column="match_date",
+            scope_values=match_dates,
+            natural_key=RESULT_KEYS,
+            source=SNAPSHOT_SOURCE,
+            batch_id=history._batch_id_from_rows(rows),
         )
 
 

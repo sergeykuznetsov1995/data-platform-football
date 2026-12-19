@@ -342,12 +342,19 @@ def test_fixtures_layout_change_writes_nothing_and_stays_green(caplog):
 def test_store_replace_fixtures_uses_its_own_partition():
     _, mem, *_ = _run(_answers(**{"/Fixtures": _live_fixtures()}))
     writer = MagicMock()
-    writer.replace_identity_partition_arrow_batches.side_effect = lambda t, **kw: t[0].num_rows
+    writer.commit_batch.side_effect = lambda rows, spec: MagicMock(rows_deduped=len(rows))
     day = date(2026, 10, 30)
     assert daily.IcebergDailyStore(writer).replace_fixtures(day, mem.fixtures[day]) == 50
-    kwargs = writer.replace_identity_partition_arrow_batches.call_args.kwargs
-    assert (kwargs["table"], kwargs["partition_column"], kwargs["partition_value"]) == (
-        "clubelo_fixture", "rating_date", "2026-10-30")
+    rows, spec = writer.commit_batch.call_args.args
+    assert len(rows) == 50
+    assert (spec.database, spec.table, spec.mode, spec.natural_key, dict(spec.scope_filter), spec.source) == (
+        "bronze",
+        "clubelo_fixture",
+        "replace_scope",
+        ("rating_date", "game_id"),
+        {"rating_date": day},
+        "clubelo",
+    )
 
 
 def test_block_stops_the_run():
@@ -387,105 +394,351 @@ def test_results_merge_updates_is_final():
     assert store.results[key]["is_final"] is True and store.results[key]["game_delta"] == 12.5
 
 
-# --- IcebergDailyStore wiring (writer mocked; the SQL/arrow shapes matter) ---
+# --- IcebergDailyStore wiring (PyIcebergBronzeWriter mocked + real SqlCatalog e2e) ---
 
-def test_store_replace_snapshot_uses_one_partition_transaction():
+def test_store_replace_snapshot_uses_replace_scope():
     writer = MagicMock()
-    writer.replace_identity_partition_arrow_batches.return_value = 2
+    writer.commit_batch.return_value = MagicMock(rows_deduped=2)
     rows = [
         {"rating_date": RATING_DATE, "club_key": "Bayern", "slug": "Bayern", "elo": 2046,
-         "is_provisional": False},
+         "is_provisional": False, "_batch_id": "b-snap"},
         {"rating_date": RATING_DATE, "club_key": "~GER:Lok Leipzig", "elo": 1255,
-         "is_provisional": True},
+         "is_provisional": True, "_batch_id": "b-snap"},
     ]
     assert daily.IcebergDailyStore(writer).replace_snapshot(RATING_DATE, rows) == 2
-    (tables,), kwargs = writer.replace_identity_partition_arrow_batches.call_args
-    assert kwargs == {"database": "bronze", "table": "clubelo_rank_snapshot",
-                      "partition_column": "rating_date", "partition_value": "2026-09-22"}
-    table = tables[0]
-    assert table.column("rating_date").to_pylist() == ["2026-09-22"] * 2
-    # the string is what the writer compares; its alignment casts it to date32
-    assert table.column("rating_date").cast(pa.date32()).to_pylist() == [RATING_DATE] * 2
-    assert table.schema.field("elo").type == pa.int32()
-    writer.write_dataframe.assert_not_called()  # never APPEND (#314)
+    sent_rows, spec = writer.commit_batch.call_args.args
+    assert sent_rows == rows
+    assert (spec.database, spec.table, spec.mode, spec.natural_key, dict(spec.scope_filter)) == (
+        "bronze", "clubelo_rank_snapshot", "replace_scope", ("rating_date", "club_key"), {"rating_date": RATING_DATE},
+    )
+    assert spec.source == "clubelo"
+    assert spec.batch_id == "b-snap"
+    assert spec.min_replace_ratio == daily.MIN_REPLACE_RATIO
 
 
-def test_store_merge_results_by_key():
+def test_store_merge_results_single_date_delegates_to_commit_batch():
     writer = MagicMock()
-    rows = [{"match_date": RATING_DATE, "home_key": "a", "away_key": "~COL:Jaguares",
-             "home_rank": None, "away_rank": 12, "is_final": False}]
+    rows = [
+        {"match_date": RATING_DATE, "home_key": "a", "away_key": "~COL:Jaguares",
+         "home_rank": None, "away_rank": 12, "is_final": False, "_batch_id": "b-res"},
+    ]
     daily.IcebergDailyStore(writer).merge_results(rows)
-    (frame, database, table), kwargs = writer.write_dataframe.call_args
-    assert (database, table) == ("bronze", "clubelo_result")
-    assert kwargs == {"mode": "append", "add_metadata": False,
-                      "merge_keys": ["match_date", "home_key", "away_key"]}
-    assert frame.loc[0, "match_date"] == RATING_DATE
-    assert frame.loc[0, "home_rank"] is None and frame.loc[0, "away_rank"] == 12
+    writer.commit_batch.assert_called_once()
+    sent_rows, spec = writer.commit_batch.call_args.args
+    assert sent_rows == rows
+    assert (spec.database, spec.table, spec.mode, spec.natural_key) == (
+        "bronze", "clubelo_result", "upsert_scope", ("match_date", "home_key", "away_key")
+    )
+    assert dict(spec.scope_filter) == {"match_date": RATING_DATE}
+    assert spec.source == "clubelo"
+
+
+def test_store_merge_results_multi_date_is_atomic_on_sqlcatalog(tmp_path):
+    """Multi-date /Results commits all match_date partitions in ONE atomic snapshot (#2732)."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
+
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    cat_db = tmp_path / "cat.db"
+    writer = ClubEloIcebergWriter(
+        catalog_factory=lambda: SqlCatalog("res_atomic", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri()),
+        max_commit_retries=1,
+    )
+    store = daily.IcebergDailyStore(writer)
+    store.ensure_tables()
+
+    d1, d2, d3 = date(2026, 9, 20), date(2026, 9, 21), date(2026, 9, 22)
+    rdate1 = date(2026, 9, 22)
+    rdate2 = date(2026, 9, 23)
+
+    def _row(mdate, home, away, *, is_final, game_delta, rdate, batch_id):
+        return {
+            "match_date": mdate,
+            "home_key": home,
+            "away_key": away,
+            "row_seq": 0,
+            "is_final": is_final,
+            "game_delta": game_delta,
+            "rating_date": rdate,
+            "page_created_at": T0,
+            "fetched_at": T0,
+            "model_version": "web-2026",
+            "_source": "clubelo_html",
+            "_ingested_at": T0,
+            "_batch_id": batch_id,
+        }
+
+    # Initial 2-date batch commits as a single overwrite snapshot.
+    store.merge_results([
+        _row(d1, "A", "B", is_final=True, game_delta=5.0, rdate=rdate1, batch_id="b1"),
+        _row(d1, "C", "D", is_final=False, game_delta=None, rdate=rdate1, batch_id="b1"),
+        _row(d2, "E", "F", is_final=False, game_delta=None, rdate=rdate1, batch_id="b1"),
+    ])
+    snaps_after_first = writer.load_table("bronze", daily.RESULT_TABLE).snapshots()
+    assert len(snaps_after_first) == 1
+    assert snaps_after_first[0].summary.additional_properties["dpf.source"] == "clubelo"
+    assert snaps_after_first[0].summary.additional_properties["dpf.operation"] == "upsert-scope"
+
+    # Simulated commit failure leaves ZERO partial rows for rdate2 (results_present stays False).
+    class _FailingTable:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def schema(self):
+            return self._inner.schema()
+
+        def scan(self, *a, **kw):
+            return self._inner.scan(*a, **kw)
+
+        def current_snapshot(self):
+            return self._inner.current_snapshot()
+
+        def overwrite(self, *a, **kw):
+            raise RuntimeError("transient Lakekeeper failure")
+
+    orig_load = writer.load_table
+    writer.load_table = lambda db, tbl: _FailingTable(orig_load(db, tbl))
+    with pytest.raises(RuntimeError, match="transient Lakekeeper failure"):
+        store.merge_results([
+            _row(d1, "C", "D", is_final=True, game_delta=3.0, rdate=rdate2, batch_id="b-fail"),
+            _row(d2, "E", "F", is_final=True, game_delta=4.0, rdate=rdate2, batch_id="b-fail"),
+            _row(d3, "G", "H", is_final=False, game_delta=None, rdate=rdate2, batch_id="b-fail"),
+        ])
+    writer.load_table = orig_load
+    assert store.results_present(rdate2) is False
+    assert len(writer.load_table("bronze", daily.RESULT_TABLE).snapshots()) == 1
+
+    # Retry succeeds atomically across d1, d2, d3 while keeping untouched (d1, A, B).
+    store.merge_results([
+        _row(d1, "C", "D", is_final=True, game_delta=3.0, rdate=rdate2, batch_id="b2"),
+        _row(d2, "E", "F", is_final=True, game_delta=4.0, rdate=rdate2, batch_id="b2"),
+        _row(d3, "G", "H", is_final=False, game_delta=None, rdate=rdate2, batch_id="b2"),
+    ])
+    assert store.results_present(rdate2) is True
+    all_rows = {
+        (r["match_date"], r["home_key"], r["away_key"]): (r["is_final"], r["game_delta"], r["_batch_id"])
+        for r in writer.scan_table("bronze", daily.RESULT_TABLE).to_pylist()
+    }
+    assert all_rows == {
+        (d1, "A", "B"): (True, 5.0, "b1"),
+        (d1, "C", "D"): (True, 3.0, "b2"),
+        (d2, "E", "F"): (True, 4.0, "b2"),
+        (d3, "G", "H"): (False, None, "b2"),
+    }
+    for snap in writer.load_table("bronze", daily.RESULT_TABLE).snapshots():
+        assert snap.summary.additional_properties["dpf.source"] == "clubelo"
+        assert snap.summary.additional_properties["dpf.operation"] == "upsert-scope"
 
 
 def test_store_snapshot_counts_same_and_previous():
-    writer = MagicMock(catalog="iceberg")
-    trino = writer._get_trino_manager.return_value
-    trino.execute_query.return_value = [[RATING_DATE, 1741], [date(2026, 9, 21), 1739]]
-    assert daily.IcebergDailyStore(writer).snapshot_counts(RATING_DATE) == (1741, 1739)
-    sql = trino.execute_query.call_args[0][0]
-    assert "iceberg.bronze.clubelo_rank_snapshot" in sql and "DATE '2026-09-22'" in sql
-    assert "NOT is_provisional" in sql
-    trino.execute_query.return_value = [[date(2026, 9, 21), 1739]]
-    assert daily.IcebergDailyStore(writer).snapshot_counts(RATING_DATE) == (None, 1739)
-    trino.execute_query.return_value = []
+    writer = MagicMock()
+    writer.scan_keys.return_value = pa.table({
+        "rating_date": pa.array(
+            [RATING_DATE, RATING_DATE, date(2026, 9, 21), date(2026, 9, 20), date(2026, 9, 25)],
+            type=pa.date32(),
+        ),
+        "is_provisional": pa.array([False, True, False, False, False], type=pa.bool_()),
+    })
+    assert daily.IcebergDailyStore(writer).snapshot_counts(RATING_DATE) == (1, 1)
+    writer.scan_keys.assert_called_once_with(
+        "bronze", "clubelo_rank_snapshot", ("rating_date", "is_provisional")
+    )
+    writer.scan_keys.return_value = pa.table({
+        "rating_date": pa.array([date(2026, 9, 21), date(2026, 9, 21)], type=pa.date32()),
+        "is_provisional": pa.array([False, False], type=pa.bool_()),
+    })
+    assert daily.IcebergDailyStore(writer).snapshot_counts(RATING_DATE) == (None, 2)
+    writer.scan_keys.return_value = pa.table({
+        "rating_date": pa.array([], type=pa.date32()),
+        "is_provisional": pa.array([], type=pa.bool_()),
+    })
     assert daily.IcebergDailyStore(writer).snapshot_counts(RATING_DATE) == (None, None)
 
 
 def test_store_results_present_by_results_date():
-    writer = MagicMock(catalog="iceberg")
-    trino = writer._get_trino_manager.return_value
-    trino.execute_query.return_value = [[1]]
+    writer = MagicMock()
+    writer.scan_keys.return_value = pa.table({"rating_date": pa.array([RATING_DATE], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).results_present(RATING_DATE) is True
-    sql = trino.execute_query.call_args[0][0]
-    assert "iceberg.bronze.clubelo_result" in sql and "rating_date = DATE '2026-09-22'" in sql
-    trino.execute_query.return_value = []
+    writer.scan_keys.assert_called_once_with(
+        "bronze", "clubelo_result", ("rating_date",), scope_filter={"rating_date": RATING_DATE}
+    )
+    writer.scan_keys.return_value = pa.table({"rating_date": pa.array([], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).results_present(RATING_DATE) is False
 
 
 def test_store_creates_date_partitioned_tables():
     writer = MagicMock()
     daily.IcebergDailyStore(writer).ensure_tables()
-    calls = {c.args[1]: c for c in writer.create_table_if_not_exists.call_args_list}
-    assert calls["clubelo_rank_snapshot"].kwargs["partition_spec"] == [("rating_date", "identity")]
-    assert calls["clubelo_result"].kwargs["partition_spec"] == [("match_date", "identity")]
-    assert calls["clubelo_fixture"].kwargs["partition_spec"] == [("rating_date", "identity")]
+    calls = {c.args[1]: c for c in writer.ensure_table.call_args_list}
+    assert calls["clubelo_rank_snapshot"].kwargs["partition_columns"] == ("rating_date",)
+    assert calls["clubelo_result"].kwargs["partition_columns"] == ("match_date",)
+    assert calls["clubelo_fixture"].kwargs["partition_columns"] == ("rating_date",)
     assert calls["clubelo_rank_snapshot"].args[2].field("rating_date").type == pa.date32()
 
 
-def test_results_frame_survives_the_real_trino_conversion():
-    """The MERGE frame of the real fixture passes the writer's schema inference
-    and the production SQL-literal formatter against the table types."""
+def test_results_and_snapshot_survive_real_pyiceberg_alignment(tmp_path):
+    """Real ClubElo fixture rows pass PyIcebergBronzeWriter alignment and schema creation."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.clubelo.trino_client import ClubEloIcebergWriter
 
-    from scrapers.base.iceberg_writer import IcebergWriter
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    cat_db = tmp_path / "cat.db"
+    writer = ClubEloIcebergWriter(
+        catalog_factory=lambda: SqlCatalog("t", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri())
+    )
+    _, mem, *_ = _run(_answers(**{"/Fixtures": _live_fixtures()}))
+    store = daily.IcebergDailyStore(writer)
+    store.ensure_tables()
+    assert store.replace_snapshot(RATING_DATE, mem.snapshot[RATING_DATE]) == 1794
+    store.merge_results(list(mem.results.values()))
+    assert store.replace_fixtures(date(2026, 10, 30), mem.fixtures[date(2026, 10, 30)]) == 50
+
+    snap = writer.scan_table("bronze", daily.SNAPSHOT_TABLE)
+    assert snap.num_rows == 1794
+    assert snap["is_provisional"].to_pylist().count(True) == 53
+    assert snap["elo_precise"].null_count == 1794 - 100
+    assert writer.scan_table("bronze", daily.RESULT_TABLE).num_rows == len(mem.results)
+    assert writer.scan_table("bronze", daily.FIXTURE_TABLE).num_rows == 50
+
+
+def test_real_sqlcatalog_daily_end_to_end_makes_zero_trino_calls(tmp_path, monkeypatch):
+    """Full run_daily against real PyIceberg SqlCatalog with zero Trino queries (#2732)."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    import trino.dbapi
     from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.clubelo.trino_client import ClubEloIcebergWriter
 
-    _, mem, *_ = _run()
-    writer = MagicMock()
-    daily.IcebergDailyStore(writer).merge_results(list(mem.results.values()))
-    frame = writer.write_dataframe.call_args[0][0]
-    trino = TrinoTableManager.__new__(TrinoTableManager)
-    arrow = IcebergWriter.__new__(IcebergWriter)._pandas_to_arrow(frame)
-    inferred = trino.arrow_schema_to_trino(arrow.schema)
-    table_types = trino.arrow_schema_to_trino(daily.RESULT_SCHEMA)
-    assert set(inferred) == set(table_types)
-    trino.validate_dataframe_values(frame, table_types)
-    assert table_types["match_date"] == "DATE" and table_types["home_rank"] == "INTEGER"
+    monkeypatch.delenv("TRINO_SRC_CLUBELO_PASSWORD", raising=False)
+    monkeypatch.setattr(trino.dbapi, "connect", lambda **kw: pytest.fail("Trino dbapi.connect must not be called"))
+    monkeypatch.setattr(
+        TrinoTableManager, "_create_connection", lambda self: pytest.fail("TrinoTableManager must not connect")
+    )
 
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir()
+    cat_db = tmp_path / "catalog.db"
+    factory = lambda: SqlCatalog("clubelo_e2e", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri())
 
-def test_snapshot_rows_build_the_arrow_batch():
-    _, mem, *_ = _run()
-    writer = MagicMock()
-    writer.replace_identity_partition_arrow_batches.side_effect = lambda t, **kw: t[0].num_rows
-    assert daily.IcebergDailyStore(writer).replace_snapshot(RATING_DATE, mem.snapshot[RATING_DATE]) == 1794
-    table = writer.replace_identity_partition_arrow_batches.call_args[0][0][0]
-    assert table.column("is_provisional").to_pylist().count(True) == 53
-    assert table.column("elo_precise").null_count == 1794 - 100
+    daily_writer = ClubEloIcebergWriter(catalog_factory=factory)
+    hist_writer = ClubEloIcebergWriter(catalog_factory=factory)
+    store = daily.IcebergDailyStore(daily_writer)
+    hist_store = history.IcebergHistoryStore(hist_writer)
+
+    # Pre-close all slugs except NEW so run_daily fetches the 4 fixture club pages.
+    hist_store.ensure_tables()
+    hist_store.append(history.MANIFEST_TABLE, [
+        {
+            "slug": s,
+            "status": "done",
+            "fetched_at": T0,
+            "rating_date": RATING_DATE,
+            "model_version": history.MODEL_VERSION,
+            "_source": history.SOURCE,
+            "_ingested_at": T0,
+            "_batch_id": "seed-manifest",
+        }
+        for s in QUEUE if s not in NEW
+    ])
+
+    # Day 1: /Ranking 2026-09-21, /Results 2026-09-22 (M-09) -> seeds non-final rows on match_date=2026-09-22.
+    day1 = date(2026, 9, 21)
+    session = FakeSession(_answers(**{
+        "/Ranking": _ranking_with_date("2026-09-21"),
+        "/Fixtures": _live_fixtures(),
+    }))
+    transport = ClubEloTransport(session, min_interval=0, retry_pause=0, sleep=no_sleep)
+    res1 = daily.run_daily(
+        transport, store, hist_store, sleep=no_sleep, results_retries=0, new_slugs_limit=10, batch_id="e2e-day1"
+    )
+    assert daily.exit_code(res1) == 0
+    assert res1["rating_date"] == "2026-09-21"
+    assert (res1["rows"], res1["provisional"], res1["snapshot_rows"]) == (1741, 53, 1794)
+    assert res1["results_rows"] == 63 and res1["fixtures_rows"] == 50
+    assert res1["history_new_ok"] == 4
+    assert store.snapshot_counts(day1) == (1741, None)
+    assert store.results_present(RATING_DATE) is True
+    assert store.fixtures_present(date(2026, 10, 30)) is True
+
+    # Verify schemas and partition specs match Bronze contract.
+    snap_tbl = daily_writer.load_table("bronze", daily.SNAPSHOT_TABLE)
+    res_tbl = daily_writer.load_table("bronze", daily.RESULT_TABLE)
+    fix_tbl = daily_writer.load_table("bronze", daily.FIXTURE_TABLE)
+    assert [f.name for f in snap_tbl.spec().fields] == ["rating_date"]
+    assert [f.name for f in res_tbl.spec().fields] == ["match_date"]
+    assert [f.name for f in fix_tbl.spec().fields] == ["rating_date"]
+    assert snap_tbl.schema().as_arrow().names == daily.SNAPSHOT_SCHEMA.names
+    assert res_tbl.schema().as_arrow().names == daily.RESULT_SCHEMA.names
+    assert fix_tbl.schema().as_arrow().names == daily.FIXTURE_SCHEMA.names
+
+    # Day 2: /Ranking 2026-09-22 + updated /Results 2026-09-22 -> upsert_scope updates match_date=2026-09-22.
+    final_html = fixture_html("Results.html.gz").replace(
+        '<td class="r"><span class="min961"></span></td> <td class="r"><span class="min961"></span></td> </tr>',
+        '<td class="r"><span class="min961">12.5<span class="min961"> ±80</span></span></td> '
+        '<td class="r"><span class="min961">-3.0<span class="min961"> ±70</span></span></td> </tr>',
+        1,
+    )
+    res2 = daily.run_daily(
+        ClubEloTransport(
+            FakeSession(_answers(**{
+                "/Results": gzip_response(final_html),
+                "/Fixtures": _live_fixtures(),
+            })),
+            min_interval=0,
+            retry_pause=0,
+            sleep=no_sleep,
+        ),
+        store,
+        hist_store,
+        sleep=no_sleep,
+        results_retries=0,
+        new_slugs_limit=0,
+        batch_id="e2e-day2",
+    )
+    assert daily.exit_code(res2) == 0
+    assert store.snapshot_counts(RATING_DATE) == (1741, 1741)
+    updated_rows = daily_writer.scan_table(
+        "bronze",
+        daily.RESULT_TABLE,
+        row_filter={"match_date": date(2026, 9, 22)},
+    ).to_pylist()
+    target_row = next(
+        r for r in updated_rows
+        if r["home_key"] == "audax-italiano" and r["away_key"] == "colo-colo"
+    )
+    assert target_row["is_final"] is True and target_row["game_delta"] == 12.5
+    assert daily_writer.scan_table("bronze", daily.RESULT_TABLE).num_rows == 63
+
+    # Repeat on RATING_DATE skips /Results and replaces snapshot partition cleanly.
+    res3 = daily.run_daily(
+        ClubEloTransport(
+            FakeSession(_answers(**{"/Fixtures": _live_fixtures()})),
+            min_interval=0,
+            retry_pause=0,
+            sleep=no_sleep,
+        ),
+        store,
+        hist_store,
+        sleep=no_sleep,
+        results_retries=0,
+        new_slugs_limit=10,
+        batch_id="e2e-day2-repeat",
+    )
+    assert daily.exit_code(res3) == 0
+    assert res3["same_date"] is True and res3["results_skipped"] is True
+
+    # Every snapshot on all 7 ClubElo tables carries dpf.source='clubelo'.
+    for tbl_name in (
+        daily.SNAPSHOT_TABLE,
+        daily.RESULT_TABLE,
+        daily.FIXTURE_TABLE,
+        *history.WRITE_ORDER,
+    ):
+        snaps = daily_writer.load_table("bronze", tbl_name).snapshots()
+        assert snaps, tbl_name
+        for snap in snaps:
+            assert snap.summary.additional_properties["dpf.source"] == "clubelo", (tbl_name, snap)
 
 
 @pytest.mark.parametrize("day", ["20261012", "20261021", "20261027"])
@@ -558,11 +811,11 @@ def test_fixtures_presence_check_failure_never_reddens_the_run(caplog):
 
 
 def test_store_fixtures_present_by_rating_date():
-    writer = MagicMock(catalog="iceberg")
-    trino = writer._get_trino_manager.return_value
-    trino.execute_query.return_value = [[1]]
+    writer = MagicMock()
+    writer.scan_keys.return_value = pa.table({"rating_date": pa.array([RATING_DATE], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).fixtures_present(RATING_DATE) is True
-    sql = trino.execute_query.call_args[0][0]
-    assert "iceberg.bronze.clubelo_fixture" in sql and "rating_date = DATE '2026-09-22'" in sql
-    trino.execute_query.return_value = []
+    writer.scan_keys.assert_called_once_with(
+        "bronze", "clubelo_fixture", ("rating_date",), scope_filter={"rating_date": RATING_DATE}
+    )
+    writer.scan_keys.return_value = pa.table({"rating_date": pa.array([], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).fixtures_present(RATING_DATE) is False

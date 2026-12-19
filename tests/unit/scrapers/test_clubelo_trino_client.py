@@ -1,24 +1,50 @@
-"""ClubElo source authentication at the Bronze entry points."""
+"""ClubElo source authentication and zero-Trino PyIceberg writer tests (#2132, #2732)."""
 
+from datetime import date, datetime
 import importlib.util
 import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import Mock, call, sentinel
 
+import pyarrow as pa
+from pyiceberg.catalog.sql import SqlCatalog
 import pytest
 import requests
 import trino.auth
 import trino.dbapi
 
+from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.clubelo import daily, history
-from scrapers.clubelo.trino_client import ClubEloIcebergWriter
+from scrapers.clubelo.trino_client import (
+    SNAPSHOT_SOURCE,
+    SNAPSHOT_STAMP,
+    ClubEloIcebergWriter,
+    ClubEloTrinoTableManager,
+)
 
 
 ARCHIVE = Path(__file__).resolve().parents[3] / "scripts" / "clubelo_freeze_archive.py"
 PASSWORD_VAR = "TRINO_SRC_CLUBELO_PASSWORD"
 STORES = (daily.IcebergDailyStore, history.IcebergHistoryStore)
+
+
+def _sql_catalog_factory(tmp_path: Path):
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+
+    def factory():
+        return SqlCatalog(
+            "clubelo_test",
+            **{
+                "uri": f"sqlite:///{db_path}",
+                "warehouse": warehouse.as_uri(),
+            },
+        )
+
+    return factory
 
 
 def load_archive(monkeypatch):
@@ -50,10 +76,9 @@ def session_call(host="source.test", port=8443, catalog="iceberg"):
                 http_scheme="https", verify=False, auth=sentinel.auth)
 
 
-@pytest.mark.parametrize("store", STORES)
-def test_default_store_opens_lazily_and_reauthenticates(store, monkeypatch, dbapi):
+def test_trino_manager_opens_lazily_and_reauthenticates(monkeypatch, dbapi):
     connect, auth = dbapi
-    manager = store().writer._get_trino_manager()
+    manager = ClubEloTrinoTableManager()
     connect.assert_not_called()
     first = manager.connection
     first.cursor.return_value.execute.assert_called_once_with("SELECT 1")
@@ -72,11 +97,11 @@ def test_default_store_opens_lazily_and_reauthenticates(store, monkeypatch, dbap
     assert not TrinoTableManager._trino_unreachable
 
 
-def test_explicit_writer_settings_win_over_environment(monkeypatch, dbapi):
+def test_explicit_trino_manager_settings_win_over_environment(monkeypatch, dbapi):
     connect, _ = dbapi
     monkeypatch.setenv("TRINO_PORT", "18443")
-    writer = ClubEloIcebergWriter(trino_host="explicit.test", trino_port=9443, catalog="archive")
-    assert writer._get_trino_manager().connection is not None
+    manager = ClubEloTrinoTableManager(host="explicit.test", port=9443, catalog="archive")
+    assert manager.connection is not None
     assert connect.call_args == session_call("explicit.test", 9443, "archive")
 
 
@@ -94,20 +119,49 @@ def test_archive_opens_fresh_source_sessions(port, monkeypatch, dbapi):
 
 
 @pytest.mark.parametrize("password", [None, ""])
-def test_missing_source_password_stops_real_operations(password, monkeypatch, dbapi):
+def test_missing_source_password_stops_trino_operations_only(password, monkeypatch, dbapi):
     connect, auth = dbapi
     if password is None:
         monkeypatch.delenv(PASSWORD_VAR)
     else:
         monkeypatch.setenv(PASSWORD_VAR, password)
-    monkeypatch.setattr(requests.Session, "request", lambda *a, **kw: pytest.fail("network call"))
-    monkeypatch.setattr(daily, "run_daily", Mock(side_effect=AssertionError("daily started")))
-    monkeypatch.setattr(history, "run_history", Mock(side_effect=AssertionError("history started")))
     archive = load_archive(monkeypatch)
-    for operation in (daily.run_default, history.run_default, archive._connect):
+    for operation in (ClubEloTrinoTableManager, archive._connect):
         with pytest.raises(RuntimeError, match=PASSWORD_VAR) as exc:
             operation()
         assert "generic-test-password" not in str(exc.value)
+    connect.assert_not_called()
+    auth.assert_not_called()
+
+
+@pytest.mark.parametrize("store_cls", STORES)
+def test_zero_trino_stores_and_writer_need_no_trino_credentials(store_cls, monkeypatch, dbapi):
+    connect, auth = dbapi
+    monkeypatch.delenv(PASSWORD_VAR)
+    writer = ClubEloIcebergWriter()
+    assert isinstance(writer, PyIcebergBronzeWriter)
+    assert writer.source == SNAPSHOT_SOURCE == "clubelo"
+    assert not hasattr(writer, "_trino_manager")
+    store = store_cls()
+    assert isinstance(store.writer, ClubEloIcebergWriter)
+    store.close()
+    connect.assert_not_called()
+    auth.assert_not_called()
+
+
+def test_run_default_entrypoints_make_zero_trino_calls_without_password(monkeypatch, dbapi):
+    connect, auth = dbapi
+    monkeypatch.delenv(PASSWORD_VAR)
+    monkeypatch.setattr(requests, "Session", lambda: Mock(__enter__=lambda s: s, __exit__=lambda *a: None))
+    monkeypatch.setattr(daily, "ClubEloTransport", lambda s: Mock(__enter__=lambda x: x, __exit__=lambda *a: None))
+    monkeypatch.setattr(history, "ClubEloTransport", lambda s, **kw: Mock(__enter__=lambda x: x, __exit__=lambda *a: None))
+    monkeypatch.setattr(daily, "run_daily", lambda transport, store, hist_store: {"written": True, "store": store, "hist": hist_store})
+    monkeypatch.setattr(history, "run_history", lambda transport, store, **kw: {"pages_ok": 1, "store": store})
+
+    d_res = daily.run_default()
+    h_res = history.run_default()
+    assert d_res["written"] is True and isinstance(d_res["store"].writer, ClubEloIcebergWriter)
+    assert h_res["pages_ok"] == 1 and isinstance(h_res["store"].writer, ClubEloIcebergWriter)
     connect.assert_not_called()
     auth.assert_not_called()
 
@@ -119,23 +173,86 @@ def test_injected_writer_needs_no_credentials(store, monkeypatch, dbapi):
     dbapi[0].assert_not_called()
 
 
-def test_bulk_append_names_the_source_in_its_snapshot(monkeypatch, dbapi):
-    """A catalog append never passes Trino: the snapshot summary is the only
-    place that names its writer, and the Trino meter reads it (#2132)."""
-    from scrapers.clubelo import trino_client
+def test_pyiceberg_commits_stamp_dpf_source_clubelo_and_keep_snapshot_stamp(tmp_path, dbapi):
+    """Every direct PyIceberg commit stamps dpf.source='clubelo' for the Trino meter (#2132, #2732)."""
+    connect, _ = dbapi
+    writer = ClubEloIcebergWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    schema = pa.schema([
+        ("rating_date", pa.date32()),
+        ("club_key", pa.string()),
+        ("elo", pa.int32()),
+        ("_ingested_at", pa.timestamp("us")),
+        ("_batch_id", pa.string()),
+    ])
+    writer.ensure_table("bronze", "clubelo_stamp_check", schema, partition_columns=("rating_date",))
+    d1 = date(2026, 9, 22)
+    t0 = datetime(2026, 9, 24, 10, 0)
+    writer.commit_batch(
+        [{"rating_date": d1, "club_key": "Arsenal", "elo": 1950, "_ingested_at": t0, "_batch_id": "b1"}],
+        WriteSpec(
+            database="bronze",
+            table="clubelo_stamp_check",
+            mode="replace_scope",
+            natural_key=("rating_date", "club_key"),
+            scope_filter={"rating_date": d1},
+            source=SNAPSHOT_SOURCE,
+            batch_id="b1",
+        ),
+    )
+    writer.commit_batch(
+        [{"rating_date": d1, "club_key": "Arsenal", "elo": 1960, "_ingested_at": t0, "_batch_id": "b2"}],
+        WriteSpec(
+            database="bronze",
+            table="clubelo_stamp_check",
+            mode="replace_scope",
+            natural_key=("rating_date", "club_key"),
+            scope_filter={"rating_date": d1},
+            source=SNAPSHOT_SOURCE,
+            batch_id="b2",
+        ),
+    )
+    snapshots = writer.load_table("bronze", "clubelo_stamp_check").snapshots()
+    assert len(snapshots) == 3  # initial append + delete + append
+    for snap in snapshots:
+        assert snap.summary.additional_properties["dpf.source"] == "clubelo"
+    assert SNAPSHOT_STAMP == {"dpf.source": "clubelo", "dpf.operation": "bulk-arrow-append"}
+    connect.assert_not_called()
 
-    writer = trino_client.ClubEloIcebergWriter()
-    target, aligned = Mock(), ["aligned row"]
-    monkeypatch.setattr(writer, "_load_pyiceberg_table", Mock(return_value=target))
-    monkeypatch.setattr(writer, "_align_pyiceberg_arrow_table", Mock(return_value=aligned))
-    frame = ["row"]
-    rows = writer._append_dataframe_pyiceberg(frame, database="bronze", table="clubelo_raw_page")
-    assert rows == 1
-    writer._load_pyiceberg_table.assert_called_once_with(database="bronze", table="clubelo_raw_page")
-    writer._align_pyiceberg_arrow_table.assert_called_once_with(frame, target=target)
-    target.append.assert_called_once_with(aligned, snapshot_properties={
-        "dpf.source": "clubelo", "dpf.operation": "bulk-arrow-append"})
-    assert trino_client.SNAPSHOT_STAMP == {"dpf.source": "clubelo", "dpf.operation": "bulk-arrow-append"}
+
+def test_zero_trino_runtime_imports_work_without_trino_installed(tmp_path):
+    """dag_ingest_clubelo runtime must not import trino or trino_client (#2732)."""
+    repo_root = Path(__file__).resolve().parents[3]
+    child = f"""
+import sys
+sys.path[:0] = [{str(repo_root)!r}, {str(repo_root / 'dags')!r}]
+sys.modules["trino"] = None
+sys.modules["trino.dbapi"] = None
+sys.modules["trino.auth"] = None
+sys.modules["scrapers.base.trino_manager"] = None
+sys.modules["scrapers.clubelo.trino_auth"] = None
+sys.modules["scrapers.clubelo.trino_client"] = None
+
+from scrapers.clubelo import daily, history
+from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
+
+w = ClubEloIcebergWriter()
+ds = daily.IcebergDailyStore()
+hs = history.IcebergHistoryStore()
+assert isinstance(ds.writer, ClubEloIcebergWriter)
+assert isinstance(hs.writer, ClubEloIcebergWriter)
+ds.close()
+hs.close()
+print("NO_TRINO_IMPORT_OK")
+"""
+    res = subprocess.run(
+        [sys.executable, "-I", "-c", child],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "NO_TRINO_IMPORT_OK" in res.stdout
 
 
 @pytest.mark.parametrize("password,command", [(None, "verify"), ("source-test-password", "copy")])

@@ -174,39 +174,35 @@ def test_closed_from_manifest_ranks_null_and_nat_last_and_ignores_bad_slugs():
 
 
 def test_known_slugs_filters_null_and_empty_values():
+    import pyarrow as pa
+
     writer = MagicMock()
-    writer.catalog = "iceberg"
-    writer._get_trino_manager.return_value.execute_query.return_value = [
-        ("Arsenal",),
-        (None,),
-        ("",),
-        (float("nan"),),
-        ("Liverpool",),
-    ]
+    writer.scan_keys.return_value = pa.table(
+        {"slug": pa.array(["Arsenal", None, "", "Liverpool"], type=pa.string())}
+    )
     store = history.IcebergHistoryStore(writer)
     assert store.known_slugs() == {"Arsenal", "Liverpool"}
+    writer.scan_keys.assert_called_once_with("bronze", history.MANIFEST_TABLE, ("slug",))
 
 
 # ---------------------------------------------------------------------------
-# W2A-3: Trino socket lifecycle across daily, history & freeze_archive
+# W2A-3: Store close lifecycle across daily, history & freeze_archive
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("store_cls", [daily.IcebergDailyStore, history.IcebergHistoryStore])
 def test_store_close_respects_writer_ownership(monkeypatch, store_cls):
-    owned_manager = Mock()
-    owned_writer = SimpleNamespace(_trino_manager=owned_manager)
-    monkeypatch.setattr("scrapers.clubelo.trino_client.ClubEloIcebergWriter", lambda: owned_writer)
+    owned_writer = MagicMock()
+    monkeypatch.setattr("scrapers.clubelo.iceberg_writer.ClubEloIcebergWriter", lambda: owned_writer)
 
     owned_store = store_cls()
     owned_store.close()
-    owned_manager.close.assert_called_once_with()
+    owned_writer.close.assert_called_once_with()
 
-    injected_manager = Mock()
-    injected_writer = SimpleNamespace(_trino_manager=injected_manager)
+    injected_writer = MagicMock()
     injected_store = store_cls(writer=injected_writer)
     injected_store.close()
-    injected_manager.close.assert_not_called()
+    injected_writer.close.assert_not_called()
 
 
 def test_daily_run_default_closes_both_stores_on_clean_and_error_paths(monkeypatch):

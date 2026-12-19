@@ -43,22 +43,34 @@ def no_network(event, args):
         raise RuntimeError("network disabled in ClubElo compatibility check")
 
 
-def check_calls(root, writer, send, failure, solver, trino):
+def check_calls(root, writer, send, failure, solver, trino, pywriter=None, write_spec=None):
     # Bind the candidate's actual call shapes to real shared signatures. Unit
     # tests may mock IO methods without autospec, hiding incompatible APIs.
+    writer_target = pywriter if pywriter is not None else writer
     for path in (root / "scrapers/clubelo").glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if not isinstance(node, ast.Call):
                 continue
             function, prefix = None, []
             if isinstance(node.func, ast.Name):
-                function = {"IcebergWriter": writer, "send_telegram_message": send,
-                            "telegram_on_failure": failure, "FlareSolverrClient": solver}.get(node.func.id)
+                function = {
+                    "IcebergWriter": writer,
+                    "PyIcebergBronzeWriter": pywriter,
+                    "WriteSpec": write_spec,
+                    "send_telegram_message": send,
+                    "telegram_on_failure": failure,
+                    "FlareSolverrClient": solver,
+                }.get(node.func.id)
             elif (isinstance(node.func, ast.Attribute)
                   and isinstance(node.func.value, ast.Attribute)
                   and isinstance(node.func.value.value, ast.Name)
                   and node.func.value.value.id == "self" and node.func.value.attr in {"writer", "_solver"}):
-                owner = writer if node.func.value.attr == "writer" else solver
+                if node.func.value.attr == "_solver":
+                    owner = solver
+                elif node.func.attr == "_get_trino_manager":
+                    owner = writer
+                else:
+                    owner = writer_target
                 function = getattr(owner, node.func.attr)
                 prefix = [None]  # unbound instance method
             elif (isinstance(node.func, ast.Attribute)
@@ -86,13 +98,28 @@ def run_tests(root):
     sys.addaudithook(no_network)
     # Check real lazy dependencies before unit tests can install mocks.
     from scrapers.base.iceberg_writer import IcebergWriter
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
     from scrapers.base.trino_manager import TrinoTableManager
     from scrapers.base.flaresolverr_client import FlareSolverrClient
     from utils.alerts import send_telegram_message, telegram_on_failure
     from scrapers.clubelo import daily, history
-    assert callable(IcebergWriter) and callable(send_telegram_message) and callable(telegram_on_failure)
-    check_calls(root, IcebergWriter, send_telegram_message, telegram_on_failure, FlareSolverrClient,
-                TrinoTableManager)
+    assert (
+        callable(IcebergWriter)
+        and callable(PyIcebergBronzeWriter)
+        and callable(WriteSpec)
+        and callable(send_telegram_message)
+        and callable(telegram_on_failure)
+    )
+    check_calls(
+        root,
+        IcebergWriter,
+        send_telegram_message,
+        telegram_on_failure,
+        FlareSolverrClient,
+        TrinoTableManager,
+        PyIcebergBronzeWriter,
+        WriteSpec,
+    )
     import pytest
     tests = sorted(str(p.relative_to(root)) for p in (root / "tests/unit").rglob("test_*clubelo*.py")
                    if "deploy" not in p.relative_to(root / "tests/unit").parts)

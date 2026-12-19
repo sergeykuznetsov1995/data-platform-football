@@ -568,6 +568,7 @@ def discovery(client):
 
 
 BATCH = "replace-identity-partition-batch"
+PYICEBERG_REPLACE_OPS = frozenset({"replace-scope", "upsert-scope"})
 
 
 def empty_evidence():
@@ -579,13 +580,14 @@ def snapshots(client, day, names):
     """Snapshot rows of one UTC day, tagged by the engine that committed them.
 
     Trino stamps ``trino_user`` and ``trino_query_id``. The platform's bulk
-    writer reaches the catalog directly and leaves no principal. Its
+    writer reaches the catalog directly and leaves no principal. Its legacy
     identity-partition replace is an unstamped delete followed by an append
     stamped ``dpf.operation`` whose parent is that delete; ClubElo stamps its
-    plain bulk appends with ``dpf.source`` (ClubEloIcebergWriter.SNAPSHOT_STAMP).
-    Any other commit without an engine belongs to a writer the source cannot
-    own. The hour after the day is read only to find the append that closes a
-    delete committed just before midnight.
+    PyIceberg commits (``raw-first-append`` / ``bulk-arrow-append`` /
+    ``replace-scope`` / ``upsert-scope``) with ``dpf.source='clubelo'``
+    (#2132, #2732). Any other commit without an engine belongs to a writer the
+    source cannot own. The hour after the day is read only to find the append
+    that closes a delete committed just before midnight.
     """
     selects = []
     for name in names:
@@ -633,8 +635,15 @@ AND committed_at < TIMESTAMP '{(day + DAY).isoformat()} 01:00:00 UTC'""")
             else:
                 info["unmatched"] += 1   # the query id is missing evidence
         elif not engine:
-            if ((operation == "append" and (stamped == BATCH or source == "clubelo"))
-                    or (operation == "delete" and (name, snapshot_id) in closed)):
+            if (
+                (operation == "append" and (stamped == BATCH or source == "clubelo"))
+                or (operation == "delete" and (name, snapshot_id) in closed)
+                or (
+                    source == "clubelo"
+                    and operation in ("delete", "overwrite")
+                    and stamped in PYICEBERG_REPLACE_OPS
+                )
+            ):
                 info["catalog"] += 1
             else:
                 info["unstamped"] += 1
@@ -744,8 +753,9 @@ def summarize(db, day, evidence):
                            "Iceberg ScanReports, rows and bytes require separate instrumentation.",
             "snapshot_metric": "Iceberg snapshots by committed_at. A Trino commit is matched to its successful "
                                "output query by trino_query_id. Catalog commits carry no principal: ClubElo's "
-                               "bulk appends are recognized by their dpf.source stamp, a replace batch by "
-                               "dpf.operation and its unstamped delete half."}
+                               "PyIceberg commits are recognized by their dpf.source='clubelo' stamp (with "
+                               "dpf.operation in replace-scope/upsert-scope for delete/overwrite) and legacy "
+                               "replace batches by dpf.operation and their unstamped delete half."}
 
 
 def write_report(root, day, report):
