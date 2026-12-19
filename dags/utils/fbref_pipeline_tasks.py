@@ -309,10 +309,60 @@ FBREF_REQUIRED_CURRENT_PAGE_KINDS = frozenset(
 FBREF_PUBLICATION_CURRENT_PAGE_KINDS = PUBLICATION_FRESHNESS_PAGE_KINDS
 
 
-def _pipeline():
-    from scrapers.fbref.pipeline import FBrefPipeline
+def _pyiceberg_bronze_writer():
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    return FBrefPipeline.from_env()
+    return PyIcebergBronzeWriter(catalog_name="fbref_pyiceberg_writer")
+
+
+def _check_iceberg_catalog_readiness(pywriter) -> dict:
+    """Verify zero-Trino Iceberg catalog and S3 configuration preflight."""
+
+    hook = getattr(pywriter, "check_readiness", None)
+    if callable(hook):
+        return hook()
+
+    from scrapers.base.iceberg_writer import _pyiceberg_s3_properties
+    from scrapers.fbref.readiness import ReadinessError
+
+    try:
+        if getattr(pywriter, "_catalog_factory", None) is None:
+            _pyiceberg_s3_properties(os.environ)
+        catalog = pywriter._open_catalog()
+        catalog.create_namespace_if_not_exists("bronze")
+        catalog.list_tables("bronze")
+    except ReadinessError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - storage/catalog boundary
+        raise ReadinessError(
+            f"FBref Iceberg catalog is unavailable: {type(exc).__name__}"
+        ) from exc
+    return {
+        "status": "passed",
+        "catalog": "pyiceberg",
+        "namespace": "bronze",
+    }
+
+
+def _pipeline():
+    from scrapers.fbref.bronze import FBrefGenericBronzeWriter
+    from scrapers.fbref.control import ControlStore
+    from scrapers.fbref.pipeline import FBrefPipeline
+    from scrapers.fbref.raw_store import RawPageStore
+    from scrapers.fbref.typed_bronze import (
+        FBrefTypedBronzeAdapter,
+        FBrefTypedBronzeWriter,
+    )
+
+    pywriter = _pyiceberg_bronze_writer()
+    return FBrefPipeline(
+        ControlStore.from_env(),
+        RawPageStore.from_env(optional=False),
+        generic_writer=FBrefGenericBronzeWriter(pyiceberg_writer=pywriter),
+        typed_adapter=FBrefTypedBronzeAdapter(
+            FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+        ),
+    )
 
 
 def _control_store():
@@ -461,11 +511,9 @@ def validate_fbref_production_readiness(
 
     from utils.alerts import validate_alert_environment
 
-    from scrapers.base.trino_manager import TrinoTableManager
     from scrapers.fbref.raw_store import RawPageStore
     from scrapers.fbref.readiness import (
         check_raw_store_roundtrip,
-        check_trino_roundtrip,
         validate_camoufox_runtime,
         validate_fbref_proxy_meter,
         validate_raw_store_uri,
@@ -500,11 +548,9 @@ def validate_fbref_production_readiness(
     migrations = _control_store().validate_migrations()
     raw_store = RawPageStore.from_uri(raw_uri)
     raw_health = check_raw_store_roundtrip(raw_store)
-    manager = TrinoTableManager()
-    try:
-        trino_health = check_trino_roundtrip(manager)
-    finally:
-        _close_trino_manager(manager)
+    iceberg_health = _check_iceberg_catalog_readiness(
+        _pyiceberg_bronze_writer()
+    )
     proxy = {}
     browser = {}
     if limits["run_type"] != "replay":
@@ -525,7 +571,8 @@ def validate_fbref_production_readiness(
         "dependencies": {
             "control_migrations": migrations,
             "raw_store": raw_health,
-            "trino": trino_health,
+            "iceberg": iceberg_health,
+            "trino": iceberg_health,
             "camoufox": browser or {"status": "not_required"},
             "proxy_meter": proxy or {"status": "not_required"},
         },
@@ -846,13 +893,19 @@ def export_fbref_publication_scope(
 def _export_fbref_publication_scope_under_guard(
     *, control, control_run_id: str
 ) -> dict:
-    """Write the scope while a PostgreSQL row lock fences its owner."""
+    """Write the scope directly via PyIceberg while a PostgreSQL row lock fences its owner."""
 
     from datetime import datetime, timezone
 
     import pandas as pd
 
-    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.base.pyiceberg_writer import WriteSpec
+    from scrapers.fbref.bronze import (
+        call_pyiceberg_io,
+        columns_map_to_arrow_schema,
+        dataframe_to_normalized_rows,
+        ensure_and_evolve_pyiceberg_table,
+    )
     from scrapers.fbref.typed_bronze import (
         COMPATIBILITY_LEAGUE_BY_COMPETITION_ID,
         TypedSourceContext,
@@ -932,89 +985,98 @@ def _export_fbref_publication_scope_under_guard(
         for record in records
     ]
     frame = pd.DataFrame(records, columns=list(columns))
-    # Keep SQL-nullable string columns as Python objects.  Pandas otherwise
-    # promotes a mixed string/None series to a floating NaN sentinel, which is
-    # easy to mishandle outside Trino's literal formatter.
     frame["legacy_league"] = frame["legacy_league"].astype(object).where(
         frame["legacy_league"].notna(), None
     )
     frame["legacy_season"] = frame["legacy_season"].astype(object).where(
         frame["legacy_season"].notna(), None
     )
-    escaped_run_id = str(control_run_id).replace("'", "''")
-    manager = TrinoTableManager()
-    try:
-        manager.create_iceberg_table(
-            "bronze", FBREF_PUBLICATION_SCOPE_TABLE, columns
-        )
-        existing_columns = {
-            str(name).casefold()
-            for name in manager.get_table_columns(
-                "bronze", FBREF_PUBLICATION_SCOPE_TABLE
-            )
-        }
-        for name, column_type in columns.items():
-            if name.casefold() not in existing_columns:
-                manager.add_column(
-                    "bronze", FBREF_PUBLICATION_SCOPE_TABLE, name, column_type
-                )
-        existing_generation = manager.execute_query(
-            "SELECT count(*), count(DISTINCT scope_hash), min(scope_hash) "
-            "FROM iceberg.bronze.fbref_target_scope "
-            "WHERE source = ? AND control_run_id = ?",
-            params=("fbref", control_run_id),
-        )
-        existing_count = (
-            int(existing_generation[0][0]) if existing_generation else 0
-        )
-        eligible = int(frame["eligible_male"].fillna(False).sum())
-        if eligible <= 0:
-            raise RuntimeError("FBref publication scope has no eligible male rows")
-        if existing_count:
-            distinct_hashes = int(existing_generation[0][1] or 0)
-            existing_hash = existing_generation[0][2]
-            if (
-                existing_count != len(frame)
-                or distinct_hashes != 1
-                or str(existing_hash or "") != scope_hash
-            ):
-                raise RuntimeError(
-                    "FBref publication scope generation is immutable and the "
-                    f"existing rows differ for control_run_id={control_run_id}"
-                )
-            result = {
-                "table": f"iceberg.bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
-                "rows": existing_count,
-                "eligible_male_rows": eligible,
-                "quarantined_rows": existing_count - eligible,
-                "control_run_id": control_run_id,
-                "scope_hash": scope_hash,
-                "idempotent": True,
-            }
-            logger.info(
-                "FBref publication scope already exists: %s",
-                json.dumps(result, sort_keys=True),
-            )
-            return result
-        inserted = manager.insert_dataframe_atomic(
+    eligible = int(frame["eligible_male"].fillna(False).sum())
+    if eligible <= 0:
+        raise RuntimeError("FBref publication scope has no eligible male rows")
+
+    pywriter = _pyiceberg_bronze_writer()
+    desired_schema = columns_map_to_arrow_schema(columns)
+    resolved_schema = ensure_and_evolve_pyiceberg_table(
+        pywriter,
+        "bronze",
+        FBREF_PUBLICATION_SCOPE_TABLE,
+        desired_schema,
+        partition_columns=(),
+    )
+    scope_filter = {
+        "source": "fbref",
+        "control_run_id": control_run_id,
+    }
+    existing_arrow = call_pyiceberg_io(
+        f"scan_keys bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
+        lambda: pywriter.scan_keys(
             "bronze",
             FBREF_PUBLICATION_SCOPE_TABLE,
-            frame,
-            delete_filter=(
-                "source = 'fbref' AND control_run_id = "
-                f"'{escaped_run_id}'"
-            ),
-            staging_id=(
-                "scope_" + control_run_id.replace("-", "")
-            ),
-            single_statement_replace=True,
+            ("scope_hash",),
+            scope_filter=scope_filter,
+        ),
+    )
+    existing_count = existing_arrow.num_rows
+    if existing_count:
+        raw_hashes = existing_arrow["scope_hash"].to_pylist()
+        non_null_hashes = {
+            str(h) for h in raw_hashes if h is not None and str(h) != ""
+        }
+        has_null_hash = any(
+            h is None or str(h) == "" for h in raw_hashes
         )
-    finally:
-        _close_trino_manager(manager)
-    if inserted != len(frame):
+        if (
+            existing_count != len(frame)
+            or has_null_hash
+            or len(non_null_hashes) != 1
+            or next(iter(non_null_hashes)) != scope_hash
+        ):
+            raise RuntimeError(
+                "FBref publication scope generation is immutable and the "
+                f"existing rows differ for control_run_id={control_run_id}"
+            )
+        result = {
+            "table": f"iceberg.bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
+            "rows": existing_count,
+            "eligible_male_rows": eligible,
+            "quarantined_rows": existing_count - eligible,
+            "control_run_id": control_run_id,
+            "scope_hash": scope_hash,
+            "idempotent": True,
+        }
+        logger.info(
+            "FBref publication scope already exists: %s",
+            json.dumps(result, sort_keys=True),
+        )
+        return result
+
+    normalized_rows = dataframe_to_normalized_rows(frame, resolved_schema)
+    spec = WriteSpec(
+        database="bronze",
+        table=FBREF_PUBLICATION_SCOPE_TABLE,
+        mode="replace_scope",
+        natural_key=(
+            "source",
+            "control_run_id",
+            "source_competition_id",
+            "source_season_id",
+            "scope_kind",
+        ),
+        scope_filter=scope_filter,
+        source="fbref",
+        batch_id=control_run_id,
+        min_replace_ratio=1.0,
+        compare_ignore_columns=("exported_at",),
+    )
+    write_res = call_pyiceberg_io(
+        f"replace_scope bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
+        lambda: pywriter.commit_batch(normalized_rows, spec),
+    )
+    if not write_res.skipped_idempotent and write_res.rows_written != len(frame):
         raise RuntimeError(
             "FBref publication scope row-count mismatch: "
-            f"inserted={inserted}, expected={len(frame)}"
+            f"inserted={write_res.rows_written}, expected={len(frame)}"
         )
     result = {
         "table": f"iceberg.bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
@@ -1034,7 +1096,7 @@ def validate_fbref_publication_scope(*, control_run_id: str) -> dict:
 
     import uuid
 
-    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.fbref.bronze import call_pyiceberg_io, pyiceberg_table_exists
 
     normalized = str(uuid.UUID(str(control_run_id).strip()))
     run = _control_store().get_run(normalized)
@@ -1043,27 +1105,42 @@ def validate_fbref_publication_scope(*, control_run_id: str) -> dict:
             "FBref publication scope requires a succeeded control run"
         )
     _require_fbref_publication_mode(run)
-    manager = TrinoTableManager()
-    try:
-        rows = manager.execute_query(
-            "SELECT count(*), count_if(eligible_male), "
-            "count(DISTINCT scope_hash), min(scope_hash), "
-            "count_if(scope_hash IS NULL) "
-            "FROM iceberg.bronze.fbref_target_scope "
-            "WHERE source = ? AND control_run_id = ?",
-            params=("fbref", normalized),
+    pywriter = _pyiceberg_bronze_writer()
+    exists, _ = pyiceberg_table_exists(
+        pywriter, "bronze", FBREF_PUBLICATION_SCOPE_TABLE
+    )
+    if not exists:
+        raise RuntimeError(
+            "FBref publication scope is absent, ineligible, or not immutable"
         )
-    finally:
-        _close_trino_manager(manager)
-    if not rows:
-        raise RuntimeError("FBref publication scope query returned no evidence")
-    total, eligible, hash_count, scope_hash, null_hashes = rows[0]
+    arrow_tbl = call_pyiceberg_io(
+        f"scan_keys bronze.{FBREF_PUBLICATION_SCOPE_TABLE}",
+        lambda: pywriter.scan_keys(
+            "bronze",
+            FBREF_PUBLICATION_SCOPE_TABLE,
+            ("eligible_male", "scope_hash"),
+            scope_filter={"source": "fbref", "control_run_id": normalized},
+        ),
+    )
+    total = arrow_tbl.num_rows
+    if total <= 0:
+        raise RuntimeError(
+            "FBref publication scope is absent, ineligible, or not immutable"
+        )
+    eligible_vals = arrow_tbl["eligible_male"].to_pylist()
+    raw_hashes = arrow_tbl["scope_hash"].to_pylist()
+    eligible = sum(1 for val in eligible_vals if val is True)
+    null_hashes = sum(1 for val in raw_hashes if val is None)
+    non_null_hashes = sorted(
+        {str(val) for val in raw_hashes if val is not None}
+    )
+    hash_count = len(non_null_hashes)
+    scope_hash = non_null_hashes[0] if non_null_hashes else None
     if (
-        int(total or 0) <= 0
-        or int(eligible or 0) <= 0
-        or int(hash_count or 0) != 1
+        eligible <= 0
+        or hash_count != 1
         or not str(scope_hash or "").strip()
-        or int(null_hashes or 0) != 0
+        or null_hashes != 0
     ):
         raise RuntimeError(
             "FBref publication scope is absent, ineligible, or not immutable"

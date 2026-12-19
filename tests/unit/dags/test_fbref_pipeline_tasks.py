@@ -651,9 +651,12 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
     raw_store = object()
     raw_from_uri = MagicMock(return_value=raw_store)
     raw_health = MagicMock(return_value={"status": "passed"})
-    trino = object()
-    trino_factory = MagicMock(return_value=trino)
-    trino_health = MagicMock(return_value={"status": "passed"})
+    iceberg_writer = SimpleNamespace(
+        check_readiness=MagicMock(return_value={"status": "passed"})
+    )
+    trino_factory = MagicMock(
+        side_effect=AssertionError("Trino must not be probed during readiness")
+    )
     monkeypatch.setattr(
         "scrapers.fbref.raw_store.RawPageStore.from_uri", raw_from_uri
     )
@@ -664,7 +667,9 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
         "scrapers.base.trino_manager.TrinoTableManager", trino_factory
     )
     monkeypatch.setattr(
-        "scrapers.fbref.readiness.check_trino_roundtrip", trino_health
+        fbref_pipeline_tasks,
+        "_pyiceberg_bronze_writer",
+        MagicMock(return_value=iceberg_writer),
     )
 
     result = fbref_pipeline_tasks.validate_fbref_production_readiness(
@@ -681,6 +686,7 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
     assert result["configured"] == 1000
     assert result["dependencies"]["control_migrations"]["read_only"] is True
     assert result["dependencies"]["raw_store"] == {"status": "passed"}
+    assert result["dependencies"]["iceberg"] == {"status": "passed"}
     assert result["dependencies"]["trino"] == {"status": "passed"}
     assert result["dependencies"]["camoufox"] == {
         "status": "passed",
@@ -689,7 +695,8 @@ def test_production_readiness_combines_alert_env_and_runtime_limits(monkeypatch)
     control.validate_migrations.assert_called_once_with()
     raw_from_uri.assert_called_once_with("s3://football/raw/fbref")
     raw_health.assert_called_once_with(raw_store)
-    trino_health.assert_called_once_with(trino)
+    iceberg_writer.check_readiness.assert_called_once_with()
+    trino_factory.assert_not_called()
     browser_check.assert_called_once_with()
     proxy_check.assert_called_once_with(
         "http://fbref_proxy_filter:8899",
@@ -1371,18 +1378,32 @@ def test_bootstrap_finalizer_rejects_wrong_dag_id_before_release(monkeypatch):
 def test_publication_scope_preflight_requires_succeeded_hashed_male_rows(
     monkeypatch,
 ):
+    import pyarrow as pa
+
     control_run_id = "11111111-1111-4111-8111-111111111111"
     control = MagicMock()
     control.get_run.return_value = {"status": "succeeded"}
     monkeypatch.setattr(
         fbref_pipeline_tasks, "_control_store", MagicMock(return_value=control)
     )
-    manager = MagicMock()
-    manager.execute_query.return_value = [(20, 15, 1, "abc123", 0)]
     import scrapers.base.trino_manager as trino_manager
 
     monkeypatch.setattr(
-        trino_manager, "TrinoTableManager", MagicMock(return_value=manager)
+        trino_manager,
+        "TrinoTableManager",
+        MagicMock(side_effect=AssertionError("Trino must not be queried")),
+    )
+    pywriter = MagicMock()
+    pywriter.scan_keys.return_value = pa.Table.from_pydict(
+        {
+            "eligible_male": [True] * 15 + [False] * 5,
+            "scope_hash": ["abc123"] * 20,
+        }
+    )
+    monkeypatch.setattr(
+        fbref_pipeline_tasks,
+        "_pyiceberg_bronze_writer",
+        MagicMock(return_value=pywriter),
     )
 
     result = fbref_pipeline_tasks.validate_fbref_publication_scope(
@@ -1395,8 +1416,19 @@ def test_publication_scope_preflight_requires_succeeded_hashed_male_rows(
         "scope_hash": "abc123",
         "status": "ready",
     }
+    pywriter.scan_keys.assert_called_once_with(
+        "bronze",
+        "fbref_target_scope",
+        ("eligible_male", "scope_hash"),
+        scope_filter={"source": "fbref", "control_run_id": control_run_id},
+    )
 
-    manager.execute_query.return_value = [(20, 15, 0, None, 20)]
+    pywriter.scan_keys.return_value = pa.Table.from_pydict(
+        {
+            "eligible_male": [True] * 15 + [False] * 5,
+            "scope_hash": [None] * 20,
+        }
+    )
     with pytest.raises(RuntimeError, match="not immutable"):
         fbref_pipeline_tasks.validate_fbref_publication_scope(
             control_run_id=control_run_id
@@ -1484,14 +1516,21 @@ def test_publication_scope_export_is_atomic_and_keeps_quarantine_evidence(
     monkeypatch.setattr(
         fbref_pipeline_tasks, "_control_store", MagicMock(return_value=control)
     )
-    manager = MagicMock()
-    manager.insert_dataframe_atomic.return_value = 2
-    manager.get_table_columns.return_value = {}
-    manager.execute_query.return_value = [(0, 0, None)]
+    from tests.unit.scrapers.test_fbref_generic_bronze import (
+        InMemoryPyIcebergWriter,
+    )
     import scrapers.base.trino_manager as trino_manager
 
     monkeypatch.setattr(
-        trino_manager, "TrinoTableManager", MagicMock(return_value=manager)
+        trino_manager,
+        "TrinoTableManager",
+        MagicMock(side_effect=AssertionError("Trino must not be queried")),
+    )
+    pywriter = InMemoryPyIcebergWriter()
+    monkeypatch.setattr(
+        fbref_pipeline_tasks,
+        "_pyiceberg_bronze_writer",
+        MagicMock(return_value=pywriter),
     )
 
     result = fbref_pipeline_tasks.export_fbref_publication_scope(
@@ -1505,41 +1544,43 @@ def test_publication_scope_export_is_atomic_and_keeps_quarantine_evidence(
         result["control_run_id"], source="fbref"
     )
     control.list_publication_scope.assert_called_once_with(source="fbref")
-    write = manager.insert_dataframe_atomic.call_args
-    assert write.args[:2] == ("bronze", "fbref_target_scope")
+    assert len(pywriter.commits) == 1
+    spec, _tbl, _res = pywriter.commits[0]
     control_run_id = result["control_run_id"]
-    assert write.kwargs["delete_filter"] == (
-        "source = 'fbref' AND control_run_id = "
-        f"'{control_run_id}'"
-    )
-    assert write.kwargs["staging_id"] == (
-        "scope_" + control_run_id.replace("-", "")
-    )
-    assert write.kwargs["single_statement_replace"] is True
-    frame = write.args[2]
-    assert set(frame["gender"]) == {"male", "female"}
-    male = frame.loc[frame["gender"] == "male"].iloc[0]
-    female = frame.loc[frame["gender"] == "female"].iloc[0]
+    assert (spec.database, spec.table) == ("bronze", "fbref_target_scope")
+    assert spec.mode == "replace_scope"
+    assert spec.scope_filter == {
+        "source": "fbref",
+        "control_run_id": control_run_id,
+    }
+    assert spec.batch_id == control_run_id
+    rows = pywriter.tables[("bronze", "fbref_target_scope")].to_pylist()
+    assert {r["gender"] for r in rows} == {"male", "female"}
+    male = next(r for r in rows if r["gender"] == "male")
+    female = next(r for r in rows if r["gender"] == "female")
     assert male["legacy_league"] == "ENG-Premier League"
     assert male["legacy_season"] == 2025
     assert female["legacy_league"] is None
     assert female["legacy_season"] is None
-    assert set(frame["scope_hash"]) == {result["scope_hash"]}
+    assert {r["scope_hash"] for r in rows} == {result["scope_hash"]}
     assert result["idempotent"] is False
 
-    manager.insert_dataframe_atomic.reset_mock()
-    manager.execute_query.return_value = [
-        (2, 1, result["scope_hash"])
-    ]
     replayed = fbref_pipeline_tasks.export_fbref_publication_scope(
         airflow_run_id="scheduled__2026-07-14T06:00:00+00:00",
         dag_id="dag_ingest_fbref",
     )
     assert replayed["idempotent"] is True
     assert control.guard_publication_lock.call_count == 2
-    manager.insert_dataframe_atomic.assert_not_called()
+    assert len(pywriter.commits) == 1
 
-    manager.execute_query.return_value = [(2, 1, "different-scope-hash")]
+    # Mutate stored scope_hash to prove immutability check fails closed.
+    mutated = [dict(r, scope_hash="different-scope-hash") for r in rows]
+    import pyarrow as pa
+
+    pywriter.tables[("bronze", "fbref_target_scope")] = pa.Table.from_pylist(
+        mutated,
+        schema=pywriter.schemas[("bronze", "fbref_target_scope")],
+    )
     with pytest.raises(RuntimeError, match="generation is immutable"):
         fbref_pipeline_tasks.export_fbref_publication_scope(
             airflow_run_id="scheduled__2026-07-14T06:00:00+00:00",

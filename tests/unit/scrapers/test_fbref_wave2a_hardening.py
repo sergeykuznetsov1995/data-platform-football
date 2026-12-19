@@ -293,52 +293,28 @@ def test_fetcher_closes_curl_session_on_setup_error_and_owned_lease_client_on_cl
 
 
 def test_typed_bronze_persist_table_snapshot_handles_opaque_seasons_and_mixed_case_columns():
-    class _FakeManager:
-        catalog = "iceberg"
+    import pyarrow as pa
+    from scrapers.fbref.bronze import columns_map_to_arrow_schema
+    from scrapers.schemas.fbref import FBREF_SQUAD_ROSTER_SCHEMA
+    from tests.unit.scrapers.test_fbref_generic_bronze import InMemoryPyIcebergWriter
 
-        def __init__(self):
-            self.inserted_df = None
+    base_cols = {f.name.casefold(): "VARCHAR" for f in FBREF_SQUAD_ROSTER_SCHEMA}
+    base_cols["source_row_index"] = "BIGINT"
+    base_cols["season"] = "BIGINT"
+    base_cols["games"] = "BIGINT"
+    base_cols["games_starts"] = "BIGINT"
+    base_cols["minutes"] = "BIGINT"
+    base_cols["_ingested_at"] = "TIMESTAMP(6)"
+    base_cols["mixedcol"] = "VARCHAR"
+    base_cols["_parser_version"] = "VARCHAR"
 
-        def table_exists(self, _schema, _table):
-            return True
-
-        def get_table_columns(self, _schema, _table):
-            from scrapers.schemas.fbref import FBREF_SQUAD_ROSTER_SCHEMA
-
-            base = {f.name.casefold(): "VARCHAR" for f in FBREF_SQUAD_ROSTER_SCHEMA}
-            base["season"] = "BIGINT"
-            base["mixedcol"] = "VARCHAR"
-            base["_parser_version"] = "VARCHAR"
-            return base
-
-        def arrow_schema_to_trino(self, arrow_schema):
-            return {f.name: "VARCHAR" for f in arrow_schema}
-
-        def create_iceberg_table(self, *_args, **_kwargs):
-            return None
-
-        def add_column(self, *_args, **_kwargs):
-            return None
-
-        def insert_dataframe(self, _schema, _table, df, *, column_types):
-            assert "MixedCol" in column_types
-            self.inserted_df = df.copy()
-            return len(df)
-
-        def execute_query(self, _sql):
-            return [(len(self.inserted_df),)]
-
-        def _execute_replacement(self, _sql):
-            return None
-
-        def drop_table(self, *_args, **_kwargs):
-            return None
-
-        def validate_dataframe_values(self, *_args, **_kwargs):
-            return None
-
-    manager = _FakeManager()
-    writer = FBrefTypedBronzeWriter(manager)  # type: ignore[arg-type]
+    pywriter = InMemoryPyIcebergWriter()
+    pre_schema = columns_map_to_arrow_schema(base_cols)
+    pywriter.schemas[("bronze", "fbref_squad_roster")] = pre_schema
+    pywriter.tables[("bronze", "fbref_squad_roster")] = pa.Table.from_pylist(
+        [], schema=pre_schema
+    )
+    writer = FBrefTypedBronzeWriter(pywriter)
 
     for opaque_season, expected_year in (("apertura-2025", None), ("12345", None), ("2025-2026", 2025)):
         df = pd.DataFrame(
@@ -376,9 +352,17 @@ def test_typed_bronze_persist_table_snapshot_handles_opaque_seasons_and_mixed_ca
             source_target_id="fbref:squad:abc",
             season_id=opaque_season,
         )
-        observed = manager.inserted_df["season"].iloc[0]
+        rows = [
+            r
+            for r in pywriter.tables[("bronze", "fbref_squad_roster")].to_pylist()
+            if r["source_season_id"] == opaque_season
+        ]
+        assert len(rows) == 1
+        assert rows[0]["mixedcol"] == "val"
+        assert pywriter.evolve_calls == []
+        observed = rows[0]["season"]
         if expected_year is None:
-            assert pd.isna(observed)
+            assert observed is None
         else:
             assert int(observed) == expected_year
 
@@ -586,12 +570,12 @@ def test_acceptance_and_pipeline_tasks_close_trino_managers_without_masking_erro
     closed = []
 
     class _FailingManager:
-        def execute_query(self, *_args, **_kwargs):
-            raise RuntimeError("primary trino failure")
-
         def close(self):
             closed.append("manager_closed")
             raise ConnectionError("close stream error")
+
+    pipe_tasks._close_trino_manager(_FailingManager())
+    assert closed == ["manager_closed"]
 
     monkeypatch.setattr(
         pipe_tasks,
@@ -605,12 +589,23 @@ def test_acceptance_and_pipeline_tasks_close_trino_managers_without_masking_erro
     )
     import scrapers.base.trino_manager as tm_mod
 
-    monkeypatch.setattr(tm_mod, "TrinoTableManager", _FailingManager)
-    with pytest.raises(RuntimeError, match="primary trino failure"):
+    monkeypatch.setattr(
+        tm_mod,
+        "TrinoTableManager",
+        MagicMock(side_effect=AssertionError("Trino must not be called")),
+    )
+    monkeypatch.setattr(
+        pipe_tasks,
+        "_pyiceberg_bronze_writer",
+        lambda: SimpleNamespace(
+            probe_table_schema=lambda *_a: object(),
+            scan_keys=MagicMock(side_effect=RuntimeError("primary iceberg failure")),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="primary iceberg failure"):
         pipe_tasks.validate_fbref_publication_scope(
             control_run_id="00000000-0000-4000-8000-000000000005"
         )
-    assert closed == ["manager_closed"]
 
     # parse_fbref_acceptance_replay closes manager even if profile validation fails before replay.
     replay_conn = MagicMock()

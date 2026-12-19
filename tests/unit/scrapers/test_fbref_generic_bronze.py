@@ -1,9 +1,21 @@
+"""Offline behavioral tests for zero-Trino FBrefGenericBronzeWriter (#2731)."""
+
+from __future__ import annotations
+
 from dataclasses import replace
-import re
 from unittest.mock import MagicMock
 
+import pyarrow as pa
 import pytest
 
+from scrapers.base.pyiceberg_writer import (
+    WriteResult,
+    WriteSpec,
+    _canonical_arrow_rows,
+    _normalize_scalar,
+    deduplicate_rows,
+    rows_to_aligned_arrow,
+)
 from scrapers.fbref.bronze import (
     FBrefGenericBronzeWriter,
     GENERIC_TABLE_SCHEMAS,
@@ -15,34 +27,327 @@ from scrapers.fbref.bronze import (
     TABLE_INVENTORY_TABLE,
     _batch_token,
     _token,
+    arrow_type_to_trino_name,
+    columns_map_to_arrow_schema,
 )
 from scrapers.fbref.page_document import parse_page_document
 
 
-def _manager():
-    manager = MagicMock()
-    manager.catalog = "iceberg"
-    staged_rows = {}
+class InMemoryPyIcebergWriter:
+    """Pure-PyArrow PyIcebergBronzeWriter test double (no pyiceberg required)."""
 
-    def insert(_schema, table, frame):
-        staged_rows[table] = len(frame)
-        return len(frame)
+    def __init__(self) -> None:
+        self.schemas: dict[tuple[str, str], pa.Schema] = {}
+        self.partitions: dict[tuple[str, str], tuple[str, ...]] = {}
+        self.tables: dict[tuple[str, str], pa.Table] = {}
+        self.commits: list[tuple[WriteSpec, pa.Table, WriteResult]] = []
+        self.ensure_calls: list[tuple[str, str, tuple[str, ...]]] = []
+        self.evolve_calls: list[tuple[str, str, str, str]] = []
+        self.scan_calls: list[tuple[str, str]] = []
+        self.fail_ensure_table: str | None = None
+        self.fail_ensure_count: int = 0
+        self._snapshot_seq: int = 1000
 
-    def execute(sql, fetch=False):
-        if fetch and sql.startswith("SELECT count(*)"):
-            table = sql.split("FROM iceberg.bronze.", 1)[1]
-            return [(staged_rows[table],)]
-        return None
+    def probe_table_schema(self, database: str, table: str) -> pa.Schema | None:
+        return self.schemas.get((database, table))
 
-    manager.insert_dataframe.side_effect = insert
-    manager._execute.side_effect = execute
-    manager.get_table_columns.side_effect = lambda _schema, table: dict(
-        GENERIC_TABLE_SCHEMAS[table]
-    )
-    return manager
+    def ensure_and_evolve_table(
+        self,
+        database: str,
+        table: str,
+        desired_schema: pa.Schema,
+        *,
+        partition_columns: tuple[str, ...] = (),
+        known_existing: bool = False,
+    ) -> pa.Schema:
+        del known_existing
+        key = (database, table)
+        if self.fail_ensure_count > 0 and (
+            self.fail_ensure_table is None or self.fail_ensure_table == table
+        ):
+            self.fail_ensure_count -= 1
+            raise RuntimeError(f"injected CREATE failure for {table}")
+
+        if key not in self.schemas:
+            self.ensure_calls.append((database, table, tuple(partition_columns)))
+            self.schemas[key] = desired_schema
+            self.partitions[key] = tuple(partition_columns)
+            self.tables[key] = pa.Table.from_pylist([], schema=desired_schema)
+            return desired_schema
+
+        current = self.schemas[key]
+        existing_lower = {f.name.casefold() for f in current}
+        missing = [
+            f for f in desired_schema if f.name.casefold() not in existing_lower
+        ]
+        if not missing:
+            return current
+
+        new_fields = [*current, *missing]
+        new_schema = pa.schema(new_fields)
+        cur_tbl = self.tables[key]
+        arrays = [cur_tbl[f.name] for f in current] + [
+            pa.nulls(cur_tbl.num_rows, type=f.type) for f in missing
+        ]
+        for f in missing:
+            self.evolve_calls.append(
+                (database, table, f.name, arrow_type_to_trino_name(f.type))
+            )
+        self.schemas[key] = new_schema
+        self.tables[key] = pa.Table.from_arrays(arrays, schema=new_schema)
+        return new_schema
+
+    def _filter_mask(
+        self, tbl: pa.Table, row_filter: dict | None
+    ) -> list[int]:
+        if not row_filter or tbl.num_rows == 0:
+            return list(range(tbl.num_rows))
+        expected = {k: _normalize_scalar(v) for k, v in row_filter.items()}
+        cols = {k: tbl[k].to_pylist() for k in expected}
+        matched = []
+        for idx in range(tbl.num_rows):
+            if all(
+                _normalize_scalar(cols[k][idx]) == exp_v
+                for k, exp_v in expected.items()
+            ):
+                matched.append(idx)
+        return matched
+
+    def scan_table(
+        self,
+        database: str,
+        table: str,
+        *,
+        row_filter: dict | None = None,
+        selected_fields: tuple[str, ...] = ("*",),
+    ) -> pa.Table:
+        self.scan_calls.append((database, table))
+        tbl = self.tables[(database, table)]
+        indices = self._filter_mask(tbl, row_filter)
+        sliced = (
+            tbl.take(pa.array(indices, type=pa.int64()))
+            if len(indices) != tbl.num_rows
+            else tbl
+        )
+        if selected_fields != ("*",):
+            return sliced.select(list(selected_fields))
+        return sliced
+
+    def scan_keys(
+        self,
+        database: str,
+        table: str,
+        columns: tuple[str, ...] | list[str],
+        scope_filter: dict | None = None,
+    ) -> pa.Table:
+        return self.scan_table(
+            database,
+            table,
+            row_filter=scope_filter,
+            selected_fields=tuple(columns),
+        )
+
+    def scan_keys_in(
+        self,
+        database: str,
+        table: str,
+        columns: tuple[str, ...] | list[str],
+        *,
+        in_filters: dict[str, list],
+    ) -> pa.Table:
+        self.scan_calls.append((database, table))
+        tbl = self.tables[(database, table)]
+        if tbl.num_rows == 0:
+            return tbl.select(list(columns))
+        allowed = {
+            col: {_normalize_scalar(v) for v in vals}
+            for col, vals in in_filters.items()
+        }
+        col_data = {col: tbl[col].to_pylist() for col in allowed}
+        indices = [
+            idx
+            for idx in range(tbl.num_rows)
+            if all(
+                _normalize_scalar(col_data[col][idx]) in allowed_set
+                for col, allowed_set in allowed.items()
+            )
+        ]
+        sliced = (
+            tbl.take(pa.array(indices, type=pa.int64()))
+            if indices
+            else pa.Table.from_pylist([], schema=tbl.schema)
+        )
+        return sliced.select(list(columns))
+
+    def commit_batch(self, rows: list[dict], spec: WriteSpec) -> WriteResult:
+        key = (spec.database, spec.table)
+        schema = self.schemas[key]
+        cur_tbl = self.tables[key]
+        deduped = deduplicate_rows(
+            rows,
+            spec.natural_key,
+            policy=spec.dedup_policy,
+            ignore_columns=spec.compare_ignore_columns,
+        )
+        incoming = rows_to_aligned_arrow(deduped, schema)
+        batch_id = spec.batch_id or "inmem-batch"
+        fqn = f"iceberg.{spec.database}.{spec.table}"
+
+        if spec.mode == "append":
+            if incoming.num_rows == 0:
+                res = WriteResult(
+                    fqn, spec.mode, len(rows), 0, 0, 0, True, self._snapshot_seq, batch_id
+                )
+                self.commits.append((spec, incoming, res))
+                return res
+            self.tables[key] = (
+                pa.concat_tables([cur_tbl, incoming])
+                if cur_tbl.num_rows > 0
+                else incoming
+            )
+            self._snapshot_seq += 1
+            res = WriteResult(
+                fqn,
+                spec.mode,
+                len(rows),
+                len(deduped),
+                incoming.num_rows,
+                0,
+                False,
+                self._snapshot_seq,
+                batch_id,
+            )
+            self.commits.append((spec, incoming, res))
+            return res
+
+        scope_indices = set(self._filter_mask(cur_tbl, dict(spec.scope_filter)))
+        kept_indices = [i for i in range(cur_tbl.num_rows) if i not in scope_indices]
+        scope_existing = (
+            cur_tbl.take(pa.array(sorted(scope_indices), type=pa.int64()))
+            if scope_indices
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        outside = (
+            cur_tbl.take(pa.array(kept_indices, type=pa.int64()))
+            if kept_indices
+            else pa.Table.from_pylist([], schema=schema)
+        )
+
+        if spec.mode == "replace_scope":
+            if (
+                scope_existing.num_rows == incoming.num_rows
+                and _canonical_arrow_rows(
+                    scope_existing, ignore_columns=spec.compare_ignore_columns
+                )
+                == _canonical_arrow_rows(
+                    incoming, ignore_columns=spec.compare_ignore_columns
+                )
+            ):
+                res = WriteResult(
+                    fqn,
+                    spec.mode,
+                    len(rows),
+                    len(deduped),
+                    0,
+                    scope_existing.num_rows,
+                    True,
+                    self._snapshot_seq,
+                    batch_id,
+                )
+                self.commits.append((spec, incoming, res))
+                return res
+            parts = [t for t in (outside, incoming) if t.num_rows > 0]
+            self.tables[key] = (
+                pa.concat_tables(parts)
+                if parts
+                else pa.Table.from_pylist([], schema=schema)
+            )
+            self._snapshot_seq += 1
+            res = WriteResult(
+                fqn,
+                spec.mode,
+                len(rows),
+                len(deduped),
+                incoming.num_rows,
+                scope_existing.num_rows,
+                False,
+                self._snapshot_seq,
+                batch_id,
+            )
+            self.commits.append((spec, incoming, res))
+            return res
+
+        # upsert_scope
+        incoming_keys = {
+            tuple(
+                _normalize_scalar(incoming[col][i].as_py())
+                for col in spec.natural_key
+            )
+            for i in range(incoming.num_rows)
+        }
+        keep_scope_idx = []
+        replace_scope_idx = []
+        for i in range(scope_existing.num_rows):
+            rk = tuple(
+                _normalize_scalar(scope_existing[col][i].as_py())
+                for col in spec.natural_key
+            )
+            if rk in incoming_keys:
+                replace_scope_idx.append(i)
+            else:
+                keep_scope_idx.append(i)
+        if len(replace_scope_idx) == incoming.num_rows:
+            replaced_sub = (
+                scope_existing.take(pa.array(replace_scope_idx, type=pa.int64()))
+                if replace_scope_idx
+                else pa.Table.from_pylist([], schema=schema)
+            )
+            if _canonical_arrow_rows(
+                replaced_sub, ignore_columns=spec.compare_ignore_columns
+            ) == _canonical_arrow_rows(
+                incoming, ignore_columns=spec.compare_ignore_columns
+            ):
+                res = WriteResult(
+                    fqn,
+                    spec.mode,
+                    len(rows),
+                    len(deduped),
+                    0,
+                    scope_existing.num_rows,
+                    True,
+                    self._snapshot_seq,
+                    batch_id,
+                )
+                self.commits.append((spec, incoming, res))
+                return res
+        kept_scope = (
+            scope_existing.take(pa.array(keep_scope_idx, type=pa.int64()))
+            if keep_scope_idx
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        parts = [t for t in (outside, kept_scope, incoming) if t.num_rows > 0]
+        self.tables[key] = (
+            pa.concat_tables(parts)
+            if parts
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        self._snapshot_seq += 1
+        res = WriteResult(
+            fqn,
+            spec.mode,
+            len(rows),
+            len(deduped),
+            incoming.num_rows,
+            scope_existing.num_rows,
+            False,
+            self._snapshot_seq,
+            batch_id,
+        )
+        self.commits.append((spec, incoming, res))
+        return res
 
 
-def _page(target_id="fbref:season:9:2025"):
+def _page(target_id: str = "fbref:season:9:2025"):
     return parse_page_document(
         """
         <table id="stats_standard"><tr><th data-stat="player">Player</th></tr>
@@ -54,7 +359,7 @@ def _page(target_id="fbref:season:9:2025"):
     )
 
 
-def _page_item(identity: str, *, page=None):
+def _page_item(identity: str, *, page=None) -> GenericPagePersistItem:
     return GenericPagePersistItem(
         page=page or _page(f"fbref:season:9:{identity}"),
         canonical_url=f"https://fbref.com/en/comps/9/{identity}/source",
@@ -63,24 +368,10 @@ def _page_item(identity: str, *, page=None):
     )
 
 
-def _merge_sql(manager):
-    # The generic MERGE goes through the committing path, the same one the
-    # typed writer uses, so an Iceberg commit conflict retries instead of
-    # dropping the cohort.
-    return [
-        call.args[0]
-        for call in (
-            manager._execute.call_args_list
-            + manager._execute_committing.call_args_list
-        )
-        if call.args and call.args[0].startswith("MERGE INTO")
-    ]
+def test_persist_pages_commits_each_generic_table_once_in_commit_order_without_staging():
+    pywriter = InMemoryPyIcebergWriter()
 
-
-def test_persist_pages_merges_each_generic_table_once_in_commit_order():
-    manager = _manager()
-
-    counts = FBrefGenericBronzeWriter(manager).persist_pages(
+    counts = FBrefGenericBronzeWriter(pywriter).persist_pages(
         [_page_item("a"), _page_item("b")]
     )
 
@@ -88,35 +379,30 @@ def test_persist_pages_merges_each_generic_table_once_in_commit_order():
         {"cells": 1, "tables": 1, "manifest": 1},
         {"cells": 1, "tables": 1, "manifest": 1},
     ]
-    sql = _merge_sql(manager)
-    assert len(sql) == 3
-    assert [
-        next(
-            table
-            for table in (
-                TABLE_CELLS_TABLE,
-                TABLE_INVENTORY_TABLE,
-                PAGE_MANIFEST_TABLE,
-            )
-            if f"iceberg.bronze.{table}" in statement
-        )
-        for statement in sql
-    ] == [TABLE_CELLS_TABLE, TABLE_INVENTORY_TABLE, PAGE_MANIFEST_TABLE]
+    assert [spec.table for spec, _tbl, _res in pywriter.commits] == [
+        TABLE_CELLS_TABLE,
+        TABLE_INVENTORY_TABLE,
+        PAGE_MANIFEST_TABLE,
+    ]
     assert all(
-        re.search(r"__stg_batch_[0-9a-f]{16}_[ctm]", statement)
-        for statement in sql
+        "stg_" not in table_name
+        for _db, table_name in pywriter.tables
+    )
+    assert all(
+        spec.batch_id.startswith("batch_") and spec.mode == "append"
+        for spec, _tbl, _res in pywriter.commits
     )
 
 
 def test_persist_pages_returns_aligned_zero_counts_for_empty_valid_page():
-    manager = _manager()
+    pywriter = InMemoryPyIcebergWriter()
     empty = parse_page_document(
         "<html><body></body></html>",
         target_id="fbref:season:9:empty",
         page_kind="season",
     )
 
-    counts = FBrefGenericBronzeWriter(manager).persist_pages(
+    counts = FBrefGenericBronzeWriter(pywriter).persist_pages(
         [_page_item("normal"), _page_item("empty", page=empty)]
     )
 
@@ -124,33 +410,32 @@ def test_persist_pages_returns_aligned_zero_counts_for_empty_valid_page():
         {"cells": 1, "tables": 1, "manifest": 1},
         {"cells": 0, "tables": 0, "manifest": 1},
     ]
-    assert len(_merge_sql(manager)) == 3
+    assert pywriter.tables[("bronze", PAGE_MANIFEST_TABLE)].num_rows == 2
+    assert pywriter.tables[("bronze", TABLE_CELLS_TABLE)].num_rows == 1
 
 
 def test_persist_pages_rejects_duplicate_natural_keys_before_first_ddl():
-    manager = _manager()
+    pywriter = InMemoryPyIcebergWriter()
     item = _page_item("duplicate")
 
     with pytest.raises(GenericBronzeBatchUnsupported, match="duplicate"):
-        FBrefGenericBronzeWriter(manager).persist_pages([item, item])
+        FBrefGenericBronzeWriter(pywriter).persist_pages([item, item])
 
-    manager.create_iceberg_table.assert_not_called()
-    manager._execute.assert_not_called()
-    manager.insert_dataframe.assert_not_called()
+    assert pywriter.ensure_calls == []
+    assert pywriter.commits == []
 
 
 def test_persist_pages_rejects_parser_errors_for_sequential_fallback():
-    manager = _manager()
+    pywriter = InMemoryPyIcebergWriter()
     error_page = replace(_page("fbref:season:9:error"), errors=("bad table",))
 
     with pytest.raises(GenericBronzeBatchUnsupported, match="parser errors"):
-        FBrefGenericBronzeWriter(manager).persist_pages(
+        FBrefGenericBronzeWriter(pywriter).persist_pages(
             [_page_item("valid"), _page_item("error", page=error_page)]
         )
 
-    manager.create_iceberg_table.assert_not_called()
-    manager._execute.assert_not_called()
-    manager.insert_dataframe.assert_not_called()
+    assert pywriter.ensure_calls == []
+    assert pywriter.commits == []
 
 
 def test_batch_stage_token_uses_complete_sorted_delimiter_safe_identity_set():
@@ -161,7 +446,7 @@ def test_batch_stage_token_uses_complete_sorted_delimiter_safe_identity_set():
 
 
 def test_persist_page_delegates_valid_pages_to_single_item_batch(monkeypatch):
-    writer = FBrefGenericBronzeWriter(_manager())
+    writer = FBrefGenericBronzeWriter(InMemoryPyIcebergWriter())
     captured = []
 
     def persist_pages(items):
@@ -182,11 +467,11 @@ def test_persist_page_delegates_valid_pages_to_single_item_batch(monkeypatch):
     assert captured[0].staging_identity == "identity"
 
 
-def test_single_page_keeps_exact_logical_refresh_stage_owner():
-    manager = _manager()
+def test_single_page_keeps_exact_logical_refresh_batch_owner():
+    pywriter = InMemoryPyIcebergWriter()
     logical_refresh_id = "cb02b6ce-aab7-4c9a-85d0-1292a49e03a2"
 
-    FBrefGenericBronzeWriter(manager).persist_page(
+    FBrefGenericBronzeWriter(pywriter).persist_page(
         _page(),
         canonical_url="https://fbref.com/test",
         run_id="run",
@@ -194,16 +479,16 @@ def test_single_page_keeps_exact_logical_refresh_stage_owner():
     )
 
     assert all(
-        "__stg_lr_cb02b6ceaab74c9a85d01292a49e03a2_" in statement
-        for statement in _merge_sql(manager)
+        spec.batch_id.startswith("lr_cb02b6ceaab74c9a85d01292a49e03a2_")
+        for spec, _tbl, _res in pywriter.commits
     )
 
 
 def test_persist_pages_materializes_every_frame_before_table_preflight(
     monkeypatch,
 ):
-    manager = _manager()
-    writer = FBrefGenericBronzeWriter(manager)
+    pywriter = InMemoryPyIcebergWriter()
+    writer = FBrefGenericBronzeWriter(pywriter)
     original_decorate = writer._decorate
     calls = 0
 
@@ -219,14 +504,13 @@ def test_persist_pages_materializes_every_frame_before_table_preflight(
     with pytest.raises(TypeError, match="late concat failure"):
         writer.persist_pages([_page_item("materialize-first")])
 
-    manager.create_iceberg_table.assert_not_called()
-    manager._execute.assert_not_called()
-    manager.insert_dataframe.assert_not_called()
+    assert pywriter.ensure_calls == []
+    assert pywriter.commits == []
 
 
-def test_generic_writer_merges_by_identity_and_commits_page_manifest_last():
-    manager = _manager()
-    writer = FBrefGenericBronzeWriter(manager)
+def test_generic_writer_upserts_idempotently_and_commits_page_manifest_last():
+    pywriter = InMemoryPyIcebergWriter()
+    writer = FBrefGenericBronzeWriter(pywriter)
 
     counts = writer.persist_page(
         _page(),
@@ -236,13 +520,8 @@ def test_generic_writer_merges_by_identity_and_commits_page_manifest_last():
     )
 
     assert counts == {"cells": 1, "tables": 1, "manifest": 1}
-    assert manager.create_iceberg_table.call_count == 3
-    merge_sql = _merge_sql(manager)
-    assert len(merge_sql) == 3
-    assert f"iceberg.bronze.{PAGE_MANIFEST_TABLE}" in merge_sql[-1]
-    assert all("WHEN MATCHED THEN UPDATE" in sql for sql in merge_sql)
-    stages = [sql.split(" USING ", 1)[1].split(" s ON", 1)[0] for sql in merge_sql]
-    assert len(stages) == len(set(stages))
+    assert len(pywriter.ensure_calls) == 3
+    assert pywriter.commits[-1][0].table == PAGE_MANIFEST_TABLE
 
     writer.persist_page(
         _page(),
@@ -250,18 +529,21 @@ def test_generic_writer_merges_by_identity_and_commits_page_manifest_last():
         run_id="scheduled__2026-07-11-retry",
         staging_identity="dag_task_0_2",
     )
-    assert manager.create_iceberg_table.call_count == 3
+    assert len(pywriter.ensure_calls) == 3
+    retry_commits = pywriter.commits[3:]
+    assert [spec.mode for spec, _t, _r in retry_commits] == [
+        "upsert_scope",
+        "upsert_scope",
+        "upsert_scope",
+    ]
+    assert all(res.skipped_idempotent is True for _s, _t, res in retry_commits)
+    assert pywriter.tables[("bronze", PAGE_MANIFEST_TABLE)].num_rows == 1
 
 
 def test_generic_writer_retries_table_preflight_after_partial_failure():
-    manager = _manager()
-    writer = FBrefGenericBronzeWriter(manager)
-    manager.create_iceberg_table.side_effect = [
-        RuntimeError("injected CREATE failure"),
-        None,
-        None,
-        None,
-    ]
+    pywriter = InMemoryPyIcebergWriter()
+    pywriter.fail_ensure_count = 1
+    writer = FBrefGenericBronzeWriter(pywriter)
 
     with pytest.raises(RuntimeError, match="CREATE failure"):
         writer.persist_page(
@@ -275,12 +557,12 @@ def test_generic_writer_retries_table_preflight_after_partial_failure():
         canonical_url="https://fbref.com/test",
         run_id="preflight-retry",
     )
-    assert manager.create_iceberg_table.call_count == 4
+    assert len(pywriter.ensure_calls) == 3
 
 
 def test_parser_error_is_persisted_as_error_marker_and_fails_task():
-    manager = _manager()
-    writer = FBrefGenericBronzeWriter(manager)
+    pywriter = InMemoryPyIcebergWriter()
+    writer = FBrefGenericBronzeWriter(pywriter)
     page = replace(_page(), errors=("bad table",))
 
     with pytest.raises(GenericPersistenceError, match="bad table"):
@@ -290,13 +572,10 @@ def test_parser_error_is_persisted_as_error_marker_and_fails_task():
             run_id="run",
         )
 
-    manifest_frames = [
-        call.args[2]
-        for call in manager.insert_dataframe.call_args_list
-        if call.args[1].startswith(PAGE_MANIFEST_TABLE)
-    ]
-    assert manifest_frames[-1].iloc[0]["parse_status"] == "error"
-    assert manifest_frames[-1].iloc[0]["validation_status"] == "error"
+    manifests = pywriter.tables[("bronze", PAGE_MANIFEST_TABLE)].to_pylist()
+    assert len(manifests) == 1
+    assert manifests[0]["parse_status"] == "error"
+    assert manifests[0]["validation_status"] == "error"
 
 
 def test_stage_identity_is_deterministic_and_exposes_logical_refresh_owner():
@@ -317,90 +596,37 @@ def test_non_uuid_stage_identity_is_stable_and_identifier_safe():
     assert token.replace("_", "").isalnum()
 
 
-def _statement_count(manager) -> int:
-    """Manager operations, which is not the same as Trino statements.
-
-    ``insert_dataframe`` fans out into as many INSERTs as the row bytes need
-    (SQL_BYTE_BUDGET, trino_manager.py), so the cell payload keeps scaling with
-    the data whatever the cohort. What cohorting removes is the fixed cost
-    around it -- stage create/drop, count, merge -- and the two small tables
-    that carry one or two rows per page.
-    """
-
-    return (
-        len(manager._execute.call_args_list)
-        + len(manager._execute_committing.call_args_list)
-        + len(manager.insert_dataframe.call_args_list)
-        + len(manager.drop_table.call_args_list)
-        + len(manager.create_iceberg_table.call_args_list)
-    )
-
-
 @pytest.mark.parametrize("cohort_size", [2, 8, 15])
-def test_a_cohort_costs_one_pages_worth_of_statements(cohort_size):
-    """The whole point of cohorting: statements stop scaling with pages.
-
-    A page written alone costs six statements per generic table -- drop stage,
-    create stage, insert, count, merge, drop stage -- and it has three tables,
-    two of which carry a single row.  Live evidence for what that costs:
-    history_20260818T015855Z persisted 15 pages and spent 3485 HTTP round
-    trips on Trino while fetching for about a minute.
-    """
-
+def test_a_cohort_commits_once_per_generic_table(cohort_size):
     items = [_page_item(str(index)) for index in range(cohort_size)]
 
-    one_by_one = _manager()
+    one_by_one = InMemoryPyIcebergWriter()
     writer = FBrefGenericBronzeWriter(one_by_one)
     for item in items:
         writer.persist_pages([item])
-    alone = _statement_count(one_by_one)
 
-    cohorted = _manager()
+    cohorted = InMemoryPyIcebergWriter()
     FBrefGenericBronzeWriter(cohorted).persist_pages(items)
-    together = _statement_count(cohorted)
 
-    # Six statements per generic table -- drop stage, create stage, insert,
-    # count, merge, drop stage -- and three tables. The table preflight is
-    # cached per writer, so it is paid once either way.
-    per_page = 6 * 3
-    preflight = 3
-    assert together == per_page + preflight
-    assert alone == per_page * cohort_size + preflight
-    assert len(_merge_sql(cohorted)) == 3
-    assert len(_merge_sql(one_by_one)) == 3 * cohort_size
-
-
-def test_generic_merge_takes_the_committing_path():
-    """A commit conflict has to retry, not cost the cohort.
-
-    ``_execute`` raises the Iceberg conflict straight out of persist_pages,
-    and the caller's only recovery is to write the cohort one page at a time
-    -- which is exactly the cost cohorting removes. The typed writer has been
-    on the committing path all along; the generic one was not.
-    """
-
-    manager = _manager()
-
-    FBrefGenericBronzeWriter(manager).persist_pages(
-        [_page_item("a"), _page_item("b")]
-    )
-
-    assert manager._execute_committing.call_count == 3
-    assert not any(
-        call.args and str(call.args[0]).startswith("MERGE INTO")
-        for call in manager._execute.call_args_list
-    )
+    assert len(cohorted.commits) == 3
+    assert len(one_by_one.commits) == 3 * cohort_size
 
 
 def test_tfoot_cells_persist_with_total_flag_after_additive_schema_evolution():
-    manager = _manager()
-    old_schemas = {
-        table: dict(columns) for table, columns in GENERIC_TABLE_SCHEMAS.items()
+    pywriter = InMemoryPyIcebergWriter()
+    legacy_cells = {
+        k: v
+        for k, v in GENERIC_TABLE_SCHEMAS[TABLE_CELLS_TABLE].items()
+        if k != "is_total"
     }
-    old_schemas[TABLE_CELLS_TABLE].pop("is_total", None)
-    manager.get_table_columns.side_effect = lambda _schema, table: dict(
-        old_schemas[table]
+    pywriter.ensure_and_evolve_table(
+        "bronze",
+        TABLE_CELLS_TABLE,
+        columns_map_to_arrow_schema(legacy_cells),
+        partition_columns=("page_kind",),
     )
+    pywriter.ensure_calls.clear()
+
     page = parse_page_document(
         """
         <table id="stats_standard">
@@ -413,26 +639,26 @@ def test_tfoot_cells_persist_with_total_flag_after_additive_schema_evolution():
         page_kind="squad",
     )
 
-    counts = FBrefGenericBronzeWriter(manager).persist_page(
+    counts = FBrefGenericBronzeWriter(pywriter).persist_page(
         page,
         canonical_url="https://fbref.com/test",
         run_id="run",
     )
 
     assert counts == {"cells": 2, "tables": 1, "manifest": 1}
-    cell_frames = [
-        call.args[2]
-        for call in manager.insert_dataframe.call_args_list
-        if call.args[1].startswith(TABLE_CELLS_TABLE)
+    rows = pywriter.tables[("bronze", TABLE_CELLS_TABLE)].to_pylist()
+    assert [row["is_total"] for row in rows] == [False, True]
+    assert pywriter.evolve_calls == [
+        ("bronze", TABLE_CELLS_TABLE, "is_total", "BOOLEAN")
     ]
-    assert cell_frames[-1]["is_total"].tolist() == [False, True]
-    manager.add_column.assert_called_once_with(
-        "bronze", TABLE_CELLS_TABLE, "is_total", "BOOLEAN"
-    )
 
 
-def test_persist_pages_prunes_merge_by_page_kind_and_excludes_from_update():
-    manager = _manager()
+def test_persist_pages_preserves_distinct_page_kinds_and_ignores_legacy_trino_manager():
+    pywriter = InMemoryPyIcebergWriter()
+    legacy_trino = MagicMock(spec=[])  # lacks commit_batch, like TrinoTableManager
+    default_writer = FBrefGenericBronzeWriter(legacy_trino)
+    assert default_writer.manager is None
+
     squad = parse_page_document(
         """
         <table id="stats_standard">
@@ -454,7 +680,7 @@ def test_persist_pages_prunes_merge_by_page_kind_and_excludes_from_update():
         page_kind="schedule",
     )
 
-    FBrefGenericBronzeWriter(manager).persist_pages(
+    FBrefGenericBronzeWriter(pywriter).persist_pages(
         [
             GenericPagePersistItem(
                 page=squad,
@@ -471,12 +697,53 @@ def test_persist_pages_prunes_merge_by_page_kind_and_excludes_from_update():
         ]
     )
 
-    merges = _merge_sql(manager)
-    assert len(merges) == 3
-    for sql in merges:
-        on_part, update_part = sql.split("WHEN MATCHED THEN UPDATE SET", 1)
-        assert 't."page_kind" = s."page_kind"' in on_part
-        assert "t.\"page_kind\" IN ('schedule', 'squad')" in on_part
-        assert '"page_kind" = s."page_kind"' not in update_part.split(
-            "WHEN NOT MATCHED", 1
-        )[0]
+    manifests = pywriter.tables[("bronze", PAGE_MANIFEST_TABLE)].to_pylist()
+    assert {row["page_kind"] for row in manifests} == {"squad", "schedule"}
+
+
+def test_generic_merge_filters_all_four_observation_columns_and_rejects_null_scope():
+    import pandas as pd
+
+    recorded_filters: list[dict] = []
+
+    class _TrackingWriter(InMemoryPyIcebergWriter):
+        def scan_keys(self, database, table, columns, scope_filter=None):
+            recorded_filters.append(dict(scope_filter or {}))
+            return super().scan_keys(database, table, columns, scope_filter=scope_filter)
+
+        def scan_keys_in(self, database, table, columns, *, in_filters):
+            recorded_filters.append(dict(in_filters))
+            return super().scan_keys_in(database, table, columns, in_filters=in_filters)
+
+    pywriter = _TrackingWriter()
+    writer = FBrefGenericBronzeWriter(pywriter)
+    writer.persist_pages([_page_item("one"), _page_item("two")])
+
+    assert recorded_filters
+    for flt in recorded_filters:
+        assert set(flt.keys()) == {
+            "page_kind",
+            "target_id",
+            "content_hash",
+            "parser_version",
+        }
+
+    # Null observation scope column must raise GenericPersistenceError, not coerce to "None".
+    bad_df = pd.DataFrame(
+        [
+            {
+                "page_kind": "season",
+                "target_id": None,
+                "content_hash": "abc",
+                "parser_version": "v1",
+                "canonical_url": "https://fbref.com/test",
+            }
+        ]
+    )
+    with pytest.raises(GenericPersistenceError, match="target_id"):
+        writer._merge_dataframe(
+            PAGE_MANIFEST_TABLE,
+            bad_df,
+            keys=("page_kind", "target_id", "content_hash", "parser_version"),
+            staging_token="tok",
+        )

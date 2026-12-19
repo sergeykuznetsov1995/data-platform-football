@@ -1,4 +1,4 @@
-"""Offline compatibility parsing and idempotent typed Bronze persistence.
+"""Offline compatibility parsing and zero-Trino typed Bronze persistence.
 
 This module is deliberately downstream of raw storage.  It accepts HTML bytes
 or text supplied by a caller, delegates to the existing pure FBref parsers, and
@@ -19,19 +19,36 @@ adapter.
 
 from __future__ import annotations
 
-import hashlib
+import math
 import re
-import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 import pandas as pd
 import pyarrow as pa
 from bs4 import BeautifulSoup
 
-from scrapers.base.sql_validator import validate_catalog_qualified_name
+from scrapers.base.pyiceberg_writer import (
+    DEFAULT_COMPARE_IGNORE_COLUMNS,
+    PyIcebergBronzeWriter,
+    WriteResult,
+    WriteSpec,
+    deduplicate_rows,
+)
+from scrapers.fbref.bronze import (
+    arrow_type_to_trino_name,
+    call_pyiceberg_io,
+    columns_map_to_arrow_schema,
+    dataframe_to_normalized_rows,
+    ensure_and_evolve_pyiceberg_table,
+    normalize_python_scalar,
+    pyiceberg_table_exists,
+    resolve_pyiceberg_writer,
+    sanitize_arrow_type_for_fbref,
+    scan_existing_tuples_for_in_filter,
+)
 from scrapers.fbref.constants import LEAGUE_IDS
 from scrapers.fbref.discovery import has_valid_zero_table_season_signature
 from scrapers.fbref.html_parser import (
@@ -41,7 +58,6 @@ from scrapers.fbref.html_parser import (
     find_team_stats_table,
     team_stats_table_ids,
 )
-from scrapers.fbref.parsers.table_parser import _comment_table_values
 from scrapers.fbref.match_parser import (
     DatasetParseResult,
     DatasetStatus,
@@ -50,24 +66,15 @@ from scrapers.fbref.match_parser import (
     parse_match_html as parse_existing_match_html,
 )
 from scrapers.fbref.page_document import response_owns_target_page
-from scrapers.fbref.season_tables import standings_result
-from scrapers.schemas.fbref import FBREF_SQUAD_ROSTER_SCHEMA, FBREF_STANDINGS_SCHEMA
-
-
-# v8 (#1330/#1331): page-scoped standings/rosters, scorebox and formation,
-# and availability dates from the original fetch. Old receipts stay versioned.
-# v7 (#1331): all tables from a shared HTML comment reach the typed datasets.
-# v4 (#949): paired with PAGE_DOCUMENT_VERSION v4.  c75879b started propagating
-# the dataset absence reason into manifest.error_message without bumping the
-# version, so reason-less v3 typed manifests (restricted shot_events, empty
-# match_player_stats, not_applicable player_stats) block acceptance evidence
-# classification and cannot be overwritten.  A fresh version re-materialises them.
+from scrapers.fbref.parsers.table_parser import _comment_table_values
 from scrapers.fbref.policy import (
     EMPTY_MATCH_DATA_REVIEW_INTERVAL,
     MATCH_DATASET_NAMES,
     RESTRICTED_DATA_REVIEW_INTERVAL,
     TYPED_BRONZE_PARSER_VERSION,
 )
+from scrapers.fbref.season_tables import standings_result
+from scrapers.schemas.fbref import FBREF_SQUAD_ROSTER_SCHEMA, FBREF_STANDINGS_SCHEMA
 
 # Output compatibility only.  This mapping is intentionally derived from the
 # legacy aliases instead of being duplicated as another source of crawl scope.
@@ -138,6 +145,581 @@ SEASON_ROUTE_DATASETS: Mapping[str, Sequence[tuple[str, str]]] = (
             "keepersadv": (("keeper", "keeper_adv"),),
         }
     )
+)
+
+# Authoritative Bronze schemas for all FBref Silver (#2712) input tables and
+# tests/fixtures/bronze_schemas.json. Pinning canonical types prevents sparse
+# first-batch all-null numeric/timestamp columns from degrading to VARCHAR.
+CANONICAL_TYPED_BRONZE_SCHEMAS: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        "fbref_dataset_availability": {
+            "match_id": "VARCHAR",
+            "dataset": "VARCHAR",
+            "availability": "VARCHAR",
+            "reason": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_observed_at": "TIMESTAMP(6)",
+            "review_after": "TIMESTAMP(6)",
+        },
+        "fbref_lineups": {
+            "team": "VARCHAR",
+            "player": "VARCHAR",
+            "player_id": "VARCHAR",
+            "is_starter": "BOOLEAN",
+            "position": "VARCHAR",
+            "number": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+            "formation": "VARCHAR",
+        },
+        "fbref_match_events": {
+            "minute": "VARCHAR",
+            "event_type": "VARCHAR",
+            "player": "VARCHAR",
+            "player_id": "VARCHAR",
+            "team": "VARCHAR",
+            "team_side": "VARCHAR",
+            "secondary_player": "VARCHAR",
+            "secondary_player_id": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_match_keeper_stats": {
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "age": "VARCHAR",
+            "min": "BIGINT",
+            "shot stopping_sota": "BIGINT",
+            "shot stopping_ga": "BIGINT",
+            "shot stopping_saves": "BIGINT",
+            "shot stopping_save%": "DOUBLE",
+            "player_id": "VARCHAR",
+            "team_side": "VARCHAR",
+            "team": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_match_managers": {
+            "match_id": "VARCHAR",
+            "side": "VARCHAR",
+            "team": "VARCHAR",
+            "manager_name": "VARCHAR",
+            "manager_fbref_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_match_meta": {
+            "venue": "VARCHAR",
+            "attendance": "BIGINT",
+            "home_team": "VARCHAR",
+            "home_team_id": "VARCHAR",
+            "home_goals": "BIGINT",
+            "home_xg": "DOUBLE",
+            "home_captain": "VARCHAR",
+            "home_captain_id": "VARCHAR",
+            "away_team": "VARCHAR",
+            "away_team_id": "VARCHAR",
+            "away_goals": "BIGINT",
+            "away_xg": "DOUBLE",
+            "away_captain": "VARCHAR",
+            "away_captain_id": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+        },
+        "fbref_match_officials": {
+            "referee": "VARCHAR",
+            "ar1": "VARCHAR",
+            "ar2": "VARCHAR",
+            "fourth_official": "VARCHAR",
+            "var": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_match_player_stats": {
+            "player": "VARCHAR",
+            "#": "DOUBLE",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "age": "VARCHAR",
+            "min": "BIGINT",
+            "gls": "BIGINT",
+            "ast": "BIGINT",
+            "pk": "BIGINT",
+            "pkatt": "BIGINT",
+            "sh": "BIGINT",
+            "sot": "BIGINT",
+            "crdy": "BIGINT",
+            "crdr": "BIGINT",
+            "fls": "BIGINT",
+            "fld": "BIGINT",
+            "off": "BIGINT",
+            "crs": "BIGINT",
+            "tklw": "BIGINT",
+            "int": "BIGINT",
+            "og": "BIGINT",
+            "pkwon": "DOUBLE",
+            "pkcon": "DOUBLE",
+            "player_id": "VARCHAR",
+            "team_side": "VARCHAR",
+            "team": "VARCHAR",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "parser_contract_version": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_match_team_stats": {
+            "home_team": "VARCHAR",
+            "away_team": "VARCHAR",
+            "home_possession": "BIGINT",
+            "away_possession": "BIGINT",
+            "home_shots": "BIGINT",
+            "away_shots": "BIGINT",
+            "home_sot": "BIGINT",
+            "away_sot": "BIGINT",
+            "home_saves": "BIGINT",
+            "away_saves": "BIGINT",
+            "home_yellow_cards": "BIGINT",
+            "home_red_cards": "BIGINT",
+            "away_yellow_cards": "BIGINT",
+            "away_red_cards": "BIGINT",
+            "match_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_schedule": {
+            "wk": "VARCHAR",
+            "day": "VARCHAR",
+            "date": "VARCHAR",
+            "time": "VARCHAR",
+            "home": "VARCHAR",
+            "score": "VARCHAR",
+            "away": "VARCHAR",
+            "attendance": "VARCHAR",
+            "venue": "VARCHAR",
+            "referee": "VARCHAR",
+            "match report": "VARCHAR",
+            "notes": "VARCHAR",
+            "match_url": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "round": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_squad_roster": {
+            "source_target_id": "VARCHAR",
+            "source_table_id": "VARCHAR",
+            "source_table_caption": "VARCHAR",
+            "source_row_index": "BIGINT",
+            "_entity_type": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "squad_id": "VARCHAR",
+            "player": "VARCHAR",
+            "player_id": "VARCHAR",
+            "nationality": "VARCHAR",
+            "position": "VARCHAR",
+            "age": "VARCHAR",
+            "shirtnumber": "VARCHAR",
+            "games": "BIGINT",
+            "games_starts": "BIGINT",
+            "minutes": "BIGINT",
+            "_source": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+        },
+        "fbref_standings": {
+            "source_target_id": "VARCHAR",
+            "source_table_id": "VARCHAR",
+            "source_table_caption": "VARCHAR",
+            "source_row_index": "BIGINT",
+            "_entity_type": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "team": "VARCHAR",
+            "team_id": "VARCHAR",
+            "rank": "BIGINT",
+            "games": "BIGINT",
+            "wins": "BIGINT",
+            "ties": "BIGINT",
+            "losses": "BIGINT",
+            "goals_for": "BIGINT",
+            "goals_against": "BIGINT",
+            "goal_diff": "BIGINT",
+            "points": "BIGINT",
+            "points_avg": "DOUBLE",
+            "xg_for": "DOUBLE",
+            "xg_against": "DOUBLE",
+            "xg_diff": "DOUBLE",
+            "notes": "VARCHAR",
+            "_source": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+        },
+        "fbref_keeper_keeper": {
+            "rk": "VARCHAR",
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "squad": "VARCHAR",
+            "age": "VARCHAR",
+            "born": "VARCHAR",
+            "mp": "VARCHAR",
+            "starts": "VARCHAR",
+            "min": "VARCHAR",
+            "90s": "VARCHAR",
+            "ga": "VARCHAR",
+            "ga90": "VARCHAR",
+            "sota": "VARCHAR",
+            "saves": "VARCHAR",
+            "save%": "VARCHAR",
+            "w": "VARCHAR",
+            "d": "VARCHAR",
+            "l": "VARCHAR",
+            "cs": "VARCHAR",
+            "cs%": "VARCHAR",
+            "pkatt": "VARCHAR",
+            "pka": "VARCHAR",
+            "pksv": "VARCHAR",
+            "pkm": "VARCHAR",
+            "save%_1": "VARCHAR",
+            "matches": "VARCHAR",
+            "player_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "club": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_player_stats": {
+            "rk": "VARCHAR",
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "squad": "VARCHAR",
+            "age": "VARCHAR",
+            "born": "VARCHAR",
+            "mp": "VARCHAR",
+            "starts": "VARCHAR",
+            "min": "VARCHAR",
+            "90s": "VARCHAR",
+            "gls": "VARCHAR",
+            "ast": "VARCHAR",
+            "g+a": "VARCHAR",
+            "g-pk": "VARCHAR",
+            "pk": "VARCHAR",
+            "pkatt": "VARCHAR",
+            "crdy": "VARCHAR",
+            "crdr": "VARCHAR",
+            "gls_1": "VARCHAR",
+            "ast_1": "VARCHAR",
+            "g+a_1": "VARCHAR",
+            "g-pk_1": "VARCHAR",
+            "g+a-pk": "VARCHAR",
+            "matches": "VARCHAR",
+            "player_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "club": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_player_shooting": {
+            "rk": "VARCHAR",
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "squad": "VARCHAR",
+            "age": "VARCHAR",
+            "born": "VARCHAR",
+            "90s": "VARCHAR",
+            "gls": "VARCHAR",
+            "sh": "VARCHAR",
+            "sot": "VARCHAR",
+            "sot%": "VARCHAR",
+            "sh/90": "VARCHAR",
+            "sot/90": "VARCHAR",
+            "g/sh": "VARCHAR",
+            "g/sot": "VARCHAR",
+            "pk": "VARCHAR",
+            "pkatt": "VARCHAR",
+            "matches": "VARCHAR",
+            "player_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_player_misc": {
+            "rk": "VARCHAR",
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "squad": "VARCHAR",
+            "age": "VARCHAR",
+            "born": "VARCHAR",
+            "90s": "VARCHAR",
+            "crdy": "VARCHAR",
+            "crdr": "VARCHAR",
+            "2crdy": "VARCHAR",
+            "fls": "VARCHAR",
+            "fld": "VARCHAR",
+            "off": "VARCHAR",
+            "crs": "VARCHAR",
+            "int": "VARCHAR",
+            "tklw": "VARCHAR",
+            "pkwon": "VARCHAR",
+            "pkcon": "VARCHAR",
+            "og": "VARCHAR",
+            "matches": "VARCHAR",
+            "player_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_player_playingtime": {
+            "rk": "VARCHAR",
+            "player": "VARCHAR",
+            "nation": "VARCHAR",
+            "pos": "VARCHAR",
+            "squad": "VARCHAR",
+            "age": "VARCHAR",
+            "born": "VARCHAR",
+            "mp": "VARCHAR",
+            "min": "VARCHAR",
+            "mn/mp": "VARCHAR",
+            "min%": "VARCHAR",
+            "90s": "VARCHAR",
+            "starts": "VARCHAR",
+            "mn/start": "VARCHAR",
+            "compl": "VARCHAR",
+            "subs": "VARCHAR",
+            "mn/sub": "VARCHAR",
+            "unsub": "VARCHAR",
+            "ppm": "VARCHAR",
+            "ong": "VARCHAR",
+            "onga": "VARCHAR",
+            "+/-": "VARCHAR",
+            "+/-90": "VARCHAR",
+            "on-off": "VARCHAR",
+            "matches": "VARCHAR",
+            "player_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_team_stats": {
+            "squad": "VARCHAR",
+            "# pl": "BIGINT",
+            "age": "DOUBLE",
+            "poss": "DOUBLE",
+            "mp": "BIGINT",
+            "starts": "BIGINT",
+            "min": "BIGINT",
+            "90s": "DOUBLE",
+            "gls": "BIGINT",
+            "ast": "BIGINT",
+            "g+a": "BIGINT",
+            "g-pk": "BIGINT",
+            "pk": "BIGINT",
+            "pkatt": "BIGINT",
+            "crdy": "BIGINT",
+            "crdr": "BIGINT",
+            "gls_1": "DOUBLE",
+            "ast_1": "DOUBLE",
+            "g+a_1": "DOUBLE",
+            "g-pk_1": "DOUBLE",
+            "g+a-pk": "DOUBLE",
+            "team_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_team_shooting": {
+            "squad": "VARCHAR",
+            "# pl": "BIGINT",
+            "90s": "DOUBLE",
+            "gls": "BIGINT",
+            "sh": "BIGINT",
+            "sot": "BIGINT",
+            "sot%": "DOUBLE",
+            "sh/90": "DOUBLE",
+            "sot/90": "DOUBLE",
+            "g/sh": "DOUBLE",
+            "g/sot": "DOUBLE",
+            "pk": "BIGINT",
+            "pkatt": "BIGINT",
+            "team_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_team_misc": {
+            "squad": "VARCHAR",
+            "# pl": "BIGINT",
+            "90s": "DOUBLE",
+            "crdy": "BIGINT",
+            "crdr": "BIGINT",
+            "2crdy": "BIGINT",
+            "fls": "BIGINT",
+            "fld": "BIGINT",
+            "off": "BIGINT",
+            "crs": "BIGINT",
+            "int": "BIGINT",
+            "tklw": "BIGINT",
+            "pkwon": "DOUBLE",
+            "pkcon": "DOUBLE",
+            "og": "BIGINT",
+            "team_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+        "fbref_team_playingtime": {
+            "squad": "VARCHAR",
+            "# pl": "BIGINT",
+            "age": "DOUBLE",
+            "mp": "BIGINT",
+            "min": "BIGINT",
+            "mn/mp": "BIGINT",
+            "min%": "BIGINT",
+            "90s": "DOUBLE",
+            "starts": "BIGINT",
+            "mn/start": "BIGINT",
+            "compl": "BIGINT",
+            "subs": "BIGINT",
+            "mn/sub": "BIGINT",
+            "unsub": "BIGINT",
+            "ppm": "DOUBLE",
+            "ong": "BIGINT",
+            "onga": "BIGINT",
+            "+/-": "BIGINT",
+            "+/-90": "DOUBLE",
+            "team_id": "VARCHAR",
+            "league": "VARCHAR",
+            "season": "BIGINT",
+            "stat_type": "VARCHAR",
+            "_source": "VARCHAR",
+            "_entity_type": "VARCHAR",
+            "_ingested_at": "TIMESTAMP(6)",
+            "_batch_id": "VARCHAR",
+            "source_competition_id": "VARCHAR",
+            "source_season_id": "VARCHAR",
+        },
+    }
 )
 
 _SPLIT_YEAR_RE = re.compile(r"^(?P<start>\d{4})[-–](?P<end>\d{4})$")
@@ -230,56 +812,6 @@ def _persistence_action(result: DatasetParseResult) -> str:
     return "clear"
 
 
-class _TrinoManager(Protocol):
-    """Small persistence surface used by :class:`FBrefTypedBronzeWriter`."""
-
-    catalog: str
-
-    def insert_dataframe(self, schema: str, table: str, df: pd.DataFrame, *, column_types: Mapping[str, str]) -> int: ...
-
-    def execute_query(self, sql: str) -> list: ...
-
-    def _execute_replacement(self, sql: str) -> None: ...
-
-    def drop_table(self, schema: str, table: str, if_exists: bool = True) -> None: ...
-
-    def table_exists(self, schema: str, table: str) -> bool: ...
-
-    def arrow_schema_to_trino(self, arrow_schema: pa.Schema) -> Dict[str, str]: ...
-
-    def create_iceberg_table(
-        self,
-        schema: str,
-        table: str,
-        columns: Dict[str, str],
-        partition_columns: Optional[Sequence[str]] = None,
-    ) -> None: ...
-
-    def get_table_columns(self, schema: str, table: str) -> Dict[str, str]: ...
-
-    def add_column(
-        self, schema: str, table: str, column: str, column_type: str
-    ) -> None: ...
-
-    def insert_dataframe_atomic(
-        self,
-        schema: str,
-        table: str,
-        df: pd.DataFrame,
-        batch_size: int = 1000,
-        delete_filter: Optional[str] = None,
-        staging_id: Optional[str] = None,
-        single_statement_replace: bool = False,
-        target_column_types: Optional[Mapping[str, str]] = None,
-    ) -> int: ...
-
-    def validate_dataframe_values(
-        self,
-        df: pd.DataFrame,
-        column_types: Mapping[str, str],
-    ) -> None: ...
-
-
 @dataclass(frozen=True)
 class TypedSourceContext:
     """Source-native identity plus a non-authoritative legacy projection."""
@@ -346,16 +878,16 @@ class _PreparedTypedTableWrite:
     dataset: str
     table: str
     decorated: Optional[pd.DataFrame]
-    delete_filter: str
-    staging_parts: tuple[object, ...]
+    affected_match_ids: tuple[str, ...]
+    batch_id: str
 
 
 @dataclass(frozen=True)
 class _PreparedMatchBatch:
     table_writes: tuple[_PreparedTypedTableWrite, ...]
     availability: pd.DataFrame
-    availability_filter: str
-    availability_staging_parts: tuple[object, ...]
+    batch_match_ids: tuple[str, ...]
+    batch_id: str
     counts: tuple[Dict[str, int], ...]
 
 
@@ -429,13 +961,6 @@ def _season_source_tables(
 ):
     source_type = "playing_time" if stat_type == "playingtime" else stat_type
     if category == "team":
-        # Same identity the parser uses (finders.team_stats_table_ids): a
-        # substring probe here would call the opponent's ``*_against`` table
-        # or another route such as ``passing_types`` "the source table for
-        # this dataset".  Since the parser can no longer read those, the page
-        # would be reported as SeasonPageSchemaDriftError and
-        # pipeline._parse_typed would abort the whole page instead of marking
-        # one dataset as not published.
         exact = set(team_stats_table_ids(stat_type))
         return _matching_tables(
             soup,
@@ -596,16 +1121,13 @@ def parse_season_stats_html(
         comment_tables = extract_tables_from_comments(soup)
         if include_standings:
             results["standings"] = standings_result(
-                [*soup.find_all("table"), *_comment_table_values(comment_tables)], soup=soup,
-                canonical_url=canonical_url, competition_id=context.source_competition_id,
+                [*soup.find_all("table"), *_comment_table_values(comment_tables)],
+                soup=soup,
+                canonical_url=canonical_url,
+                competition_id=context.source_competition_id,
                 season_id=context.source_season_id,
             )
         has_any_table = soup.find("table") is not None or bool(comment_tables)
-        # Two proofs, one verdict: the season signature (heading/canonical plus
-        # a competition-history backlink) and the target's own canonical
-        # address.  The generic gate in ``page_document`` accepts a tableless
-        # season-stats page on the second one, so accepting it here too keeps a
-        # page that cleared generic from dying on TypedBronzeError.
         valid_zero_table_page = not has_any_table and (
             has_valid_zero_table_season_signature(
                 html_text,
@@ -710,53 +1232,137 @@ def parse_season_stats_html(
         soup.decompose()
 
 
-def _sql_string(value: object) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
+def _integer_bounds(pa_type: pa.DataType) -> tuple[int, int]:
+    bit_width = int(getattr(pa_type, "bit_width", 64))
+    if pa.types.is_unsigned_integer(pa_type):
+        return (0, (1 << bit_width) - 1)
+    half = 1 << (bit_width - 1)
+    return (-half, half - 1)
 
 
-def _source_partition_filter(context: TypedSourceContext) -> str:
-    native = (
-        f"source_competition_id = {_sql_string(context.source_competition_id)} "
-        f"AND source_season_id = {_sql_string(context.source_season_id)}"
-    )
-    if context.season is None:
-        return native
-    legacy = (
-        "source_competition_id IS NULL AND source_season_id IS NULL "
-        f"AND league = {_sql_string(context.league)} "
-        f"AND season = {int(context.season)}"
-    )
-    return f"(({native}) OR ({legacy}))"
+def _validate_scalar_for_field(value: Any, field: pa.Field) -> None:
+    """Secret-safe preflight checking value coercibility without echoing raw strings."""
+
+    if value is None:
+        return
+    target_type = field.type
+    trino_name = arrow_type_to_trino_name(target_type)
+    if pa.types.is_integer(target_type):
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) rejects boolean value"
+            )
+        parsed_int: Optional[int] = None
+        if isinstance(value, int):
+            parsed_int = value
+        elif isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                raise ValueError(
+                    f"Column {field.name!r} ({trino_name}) rejects non-integral float"
+                )
+            parsed_int = int(value)
+        elif isinstance(value, str):
+            text = value.strip()
+            if text and text.isascii():
+                digits = text[1:] if text[0] in "+-" else text
+                if digits and digits.isdigit():
+                    parsed_int = int(text, 10)
+        if parsed_int is None:
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) cannot coerce {type(value).__name__}"
+            )
+        low, high = _integer_bounds(target_type)
+        if not (low <= parsed_int <= high):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) integer value out of range"
+            )
+        return
+    if pa.types.is_floating(target_type):
+        if isinstance(value, bool):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) rejects boolean value"
+            )
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) cannot coerce {type(value).__name__}"
+            ) from None
+        if not math.isfinite(num):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) rejects non-finite float"
+            )
+        return
+    if pa.types.is_boolean(target_type):
+        if not isinstance(value, bool):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) expects bool, got {type(value).__name__}"
+            )
+        return
+    if pa.types.is_timestamp(target_type):
+        if isinstance(value, datetime):
+            return
+        if isinstance(value, str):
+            text = value.strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                datetime.fromisoformat(text)
+                return
+            except ValueError:
+                pass
+        raise ValueError(
+            f"Column {field.name!r} ({trino_name}) expects timestamp, got {type(value).__name__}"
+        )
+    if pa.types.is_date(target_type):
+        if isinstance(value, (date, datetime)):
+            return
+        if isinstance(value, str):
+            try:
+                date.fromisoformat(value.strip()[:10])
+                return
+            except ValueError:
+                pass
+        raise ValueError(
+            f"Column {field.name!r} ({trino_name}) expects date, got {type(value).__name__}"
+        )
 
 
-def _staging_identity(*parts: object) -> str:
-    seed = "\x1f".join(str(part) for part in parts)
-    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
-    # UUID suffix prevents concurrent retries/shards from sharing a stage.
-    return f"fbref_{digest}_{uuid.uuid4().hex[:12]}"
+def _validate_rows_against_arrow_schema(
+    rows: Sequence[Mapping[str, Any]],
+    target_schema: pa.Schema,
+) -> None:
+    if not rows:
+        return
+    for field in target_schema:
+        for row in rows:
+            _validate_scalar_for_field(row.get(field.name), field)
 
 
 class FBrefTypedBronzeWriter:
-    """Write existing typed tables with source-aware replace semantics."""
+    """Write typed Bronze tables directly via PyIcebergBronzeWriter (zero Trino)."""
 
     def __init__(
         self,
-        manager: Optional[_TrinoManager] = None,
+        manager: Optional[Any] = None,
         *,
         schema: str = "bronze",
+        pyiceberg_writer: Optional[PyIcebergBronzeWriter] = None,
+        catalog_factory: Optional[Callable[[], Any]] = None,
     ) -> None:
-        if manager is None:
-            from scrapers.base.trino_manager import TrinoTableManager
-
-            manager = TrinoTableManager()
-        self.manager = manager
+        self.pyiceberg_writer = resolve_pyiceberg_writer(
+            manager,
+            pyiceberg_writer=pyiceberg_writer,
+            catalog_factory=catalog_factory,
+        )
+        self.manager = None
         self.schema = schema
-        # A writer lives for one bounded raw-first runner process.  Cache only
-        # affirmative target metadata: another observation may introduce an
-        # additive parser column, while a transient failed existence probe must
-        # never become a cached "table is absent" decision.
+        # Cache only affirmative target metadata: another observation may
+        # introduce an additive parser column, while a transient failed
+        # existence probe must never become a cached "table is absent" decision.
         self._known_tables: set[str] = set()
         self._table_columns: Dict[str, Dict[str, str]] = {}
+        self._table_schemas: Dict[str, pa.Schema] = {}
 
     @staticmethod
     def _normalized_columns(
@@ -765,6 +1371,13 @@ class FBrefTypedBronzeWriter:
         return {
             str(name).casefold(): str(column_type)
             for name, column_type in columns.items()
+        }
+
+    @staticmethod
+    def _schema_to_columns_map(arrow_schema: pa.Schema) -> Dict[str, str]:
+        return {
+            field.name.casefold(): arrow_type_to_trino_name(field.type)
+            for field in arrow_schema
         }
 
     @staticmethod
@@ -788,54 +1401,103 @@ class FBrefTypedBronzeWriter:
                 f"{table} requires textual {names} for its delete scope"
             )
 
+    @staticmethod
+    def _build_desired_arrow_schema(
+        table: str,
+        frame: pd.DataFrame,
+        *,
+        schema: Optional[pa.Schema] = None,
+    ) -> pa.Schema:
+        inferred = pa.Table.from_pandas(
+            frame, schema=schema, preserve_index=False
+        ).schema
+        canonical_cols = CANONICAL_TYPED_BRONZE_SCHEMAS.get(table)
+        fields: list[pa.Field] = []
+        seen: set[str] = set()
+        if canonical_cols is not None:
+            canonical_schema = columns_map_to_arrow_schema(canonical_cols)
+            for field in canonical_schema:
+                fields.append(pa.field(field.name, field.type, nullable=True))
+                seen.add(field.name.casefold())
+        if schema is not None:
+            for field in schema:
+                if field.name.casefold() not in seen:
+                    fields.append(
+                        pa.field(
+                            field.name,
+                            sanitize_arrow_type_for_fbref(field.type),
+                            nullable=True,
+                        )
+                    )
+                    seen.add(field.name.casefold())
+        for field in inferred:
+            if field.name.casefold() not in seen:
+                fields.append(
+                    pa.field(
+                        field.name,
+                        sanitize_arrow_type_for_fbref(field.type),
+                        nullable=True,
+                    )
+                )
+                seen.add(field.name.casefold())
+        return pa.schema(fields)
+
+    def _cached_table_schema(self, table: str) -> pa.Schema:
+        cached = self._table_schemas.get(table)
+        if cached is not None:
+            return cached
+        exists, arrow_schema = pyiceberg_table_exists(
+            self.pyiceberg_writer, self.schema, table
+        )
+        if not exists or arrow_schema is None:
+            raise TypedBronzePersistenceError(
+                f"Expected Iceberg table {self.schema}.{table} is missing"
+            )
+        self._table_schemas[table] = arrow_schema
+        self._table_columns[table] = self._schema_to_columns_map(arrow_schema)
+        self._known_tables.add(table)
+        return arrow_schema
+
     def _cached_table_columns(self, table: str) -> Dict[str, str]:
         cached = self._table_columns.get(table)
         if cached is not None:
-            return cached
-        columns = self._normalized_columns(
-            self.manager.get_table_columns(self.schema, table)
-        )
-        # Publish the cache only after DESCRIBE completed successfully.
-        self._table_columns[table] = columns
-        self._known_tables.add(table)
-        return columns
+            return dict(cached)
+        self._cached_table_schema(table)
+        return dict(self._table_columns[table])
 
     def _ensure_table(
-        self, table: str, frame: pd.DataFrame, *, schema: Optional[pa.Schema] = None,
+        self,
+        table: str,
+        frame: pd.DataFrame,
+        *,
+        schema: Optional[pa.Schema] = None,
     ) -> Dict[str, str]:
-        arrow_schema = pa.Table.from_pandas(
-            frame, schema=schema, preserve_index=False
-        ).schema
-        columns = self.manager.arrow_schema_to_trino(arrow_schema)
-        if table not in self._known_tables and not self.manager.table_exists(
-            self.schema, table
-        ):
-            partitions = [
-                column
-                for column in ("league", "season")
-                if column in columns
-            ]
-            self.manager.create_iceberg_table(
-                self.schema,
-                table,
-                columns,
-                partition_columns=partitions or None,
-            )
-            # ``table_exists`` is intentionally fail-closed and can return
-            # False after a transient Trino error.  CREATE IF NOT EXISTS may
-            # therefore be a no-op for an existing table: always DESCRIBE the
-            # installed schema instead of trusting parser-inferred types.
-        existing = self._cached_table_columns(table)
-        for name, column_type in columns.items():
-            if name.casefold() not in existing:
-                self.manager.add_column(
-                    self.schema, table, name, column_type
-                )
-                # Additive schema evolution is visible to every later frame in
-                # this writer.  Update only after ALTER succeeds so a retry
-                # still attempts the missing column after any failure.
-                existing[name.casefold()] = column_type
-        return dict(existing)
+        desired = self._build_desired_arrow_schema(
+            table, frame, schema=schema
+        )
+        partitions = tuple(
+            col for col in ("league", "season") if col in desired.names
+        )
+        cached_schema = self._table_schemas.get(table)
+        if cached_schema is not None:
+            existing_names = {f.name.casefold() for f in cached_schema}
+            if all(f.name.casefold() in existing_names for f in desired):
+                return dict(self._table_columns[table])
+
+        resolved_schema = ensure_and_evolve_pyiceberg_table(
+            self.pyiceberg_writer,
+            self.schema,
+            table,
+            desired,
+            partition_columns=partitions,
+            known_existing=(cached_schema is not None),
+        )
+        self._table_schemas[table] = resolved_schema
+        self._table_columns[table] = self._schema_to_columns_map(
+            resolved_schema
+        )
+        self._known_tables.add(table)
+        return dict(self._table_columns[table])
 
     @staticmethod
     def _decorate(
@@ -853,7 +1515,79 @@ class FBrefTypedBronzeWriter:
         output["_batch_id"] = str(run_id)
         return output
 
-    def _persist_frame(
+    def _purge_legacy_null_source_rows_if_present(
+        self,
+        *,
+        table: str,
+        context: TypedSourceContext,
+        run_id: str,
+        target_schema: pa.Schema,
+    ) -> None:
+        """Remove pre-source-ID legacy rows in `(league, season)` without touching neighbors."""
+
+        if context.season is None:
+            return
+        schema_names = {f.name for f in target_schema}
+        if not {"league", "season", "source_competition_id", "source_season_id"}.issubset(
+            schema_names
+        ):
+            return
+        partition_scope = {
+            "league": context.league,
+            "season": int(context.season),
+        }
+        projected = call_pyiceberg_io(
+            f"scan_keys legacy {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.scan_keys(
+                self.schema,
+                table,
+                ("source_competition_id", "source_season_id"),
+                scope_filter=partition_scope,
+            ),
+        )
+        if projected.num_rows == 0:
+            return
+        comp_vals = projected["source_competition_id"].to_pylist()
+        season_vals = projected["source_season_id"].to_pylist()
+        has_legacy_nulls = any(
+            comp_vals[idx] is None and season_vals[idx] is None
+            for idx in range(projected.num_rows)
+        )
+        if not has_legacy_nulls:
+            return
+        existing_arrow = call_pyiceberg_io(
+            f"scan_table legacy {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.scan_table(
+                self.schema,
+                table,
+                row_filter=partition_scope,
+            ),
+        )
+        kept = [
+            row
+            for row in existing_arrow.to_pylist()
+            if not (
+                row.get("source_competition_id") is None
+                and row.get("source_season_id") is None
+            )
+        ]
+        spec = WriteSpec(
+            database=self.schema,
+            table=table,
+            mode="replace_scope",
+            natural_key=(),
+            scope_filter=partition_scope,
+            source="fbref",
+            batch_id=run_id,
+            min_replace_ratio=1e-9,
+            allow_empty_replace=True,
+        )
+        call_pyiceberg_io(
+            f"replace_scope legacy {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.commit_batch(kept, spec),
+        )
+
+    def _persist_source_partition_frame(
         self,
         *,
         dataset: str,
@@ -861,8 +1595,6 @@ class FBrefTypedBronzeWriter:
         frame: pd.DataFrame,
         context: TypedSourceContext,
         run_id: str,
-        target_identity: str,
-        delete_filter: str,
         ingested_at: datetime,
     ) -> int:
         decorated = self._decorate(
@@ -872,86 +1604,128 @@ class FBrefTypedBronzeWriter:
             run_id=run_id,
             ingested_at=ingested_at,
         )
-        return self._persist_decorated_frame(
-            dataset=dataset,
-            table=table,
-            decorated=decorated,
-            delete_filter=delete_filter,
-            staging_parts=(run_id, target_identity, dataset, table),
-        )
-
-    def _persist_decorated_frame(
-        self,
-        *,
-        dataset: str,
-        table: str,
-        decorated: pd.DataFrame,
-        delete_filter: str,
-        staging_parts: Sequence[object],
-        target_column_types: Optional[Mapping[str, str]] = None,
-    ) -> int:
-        """Replace an exact scope with an already-decorated frame."""
-
-        resolved_column_types = (
-            dict(target_column_types)
-            if target_column_types is not None
-            else self._ensure_table(table, decorated)
-        )
-        staging_id = _staging_identity(*staging_parts)
-        inserted = self.manager.insert_dataframe_atomic(
-            self.schema,
+        target_types = self._ensure_table(table, decorated)
+        self._require_textual_scope_columns(
             table,
-            decorated,
-            delete_filter=delete_filter,
-            staging_id=staging_id,
-            single_statement_replace=True,
-            target_column_types=resolved_column_types,
+            target_types,
+            ("source_competition_id", "source_season_id"),
         )
-        if inserted != len(decorated):
+        target_schema = self._cached_table_schema(table)
+        rows = dataframe_to_normalized_rows(decorated, target_schema)
+        _validate_rows_against_arrow_schema(rows, target_schema)
+        self._purge_legacy_null_source_rows_if_present(
+            table=table,
+            context=context,
+            run_id=run_id,
+            target_schema=target_schema,
+        )
+        scope = {
+            "source_competition_id": str(context.source_competition_id),
+            "source_season_id": str(context.source_season_id),
+        }
+        spec = WriteSpec(
+            database=self.schema,
+            table=table,
+            mode="replace_scope",
+            natural_key=(),
+            scope_filter=scope,
+            source="fbref",
+            batch_id=run_id,
+            min_replace_ratio=1e-9,
+            allow_empty_replace=True,
+        )
+        result: WriteResult = call_pyiceberg_io(
+            f"replace_scope {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.commit_batch(rows, spec),
+        )
+        if not result.skipped_idempotent and result.rows_written != len(rows):
             raise TypedBronzePersistenceError(
                 f"Row count mismatch for {table}: "
-                f"inserted={inserted}, expected={len(decorated)}"
+                f"written={result.rows_written}, expected={len(rows)}"
             )
-        return inserted
+        return len(rows)
 
-    def _persist_empty(
+    def _persist_source_partition_empty(
         self,
         *,
         table: str,
-        delete_filter: str,
-        source_partition: bool = False,
+        context: TypedSourceContext,
+        run_id: str,
     ) -> int:
-        # A never-created typed table is already the desired empty state. Do
-        # not invent a schema from a zero-row frame merely to record success.
         if table not in self._known_tables:
-            if not self.manager.table_exists(self.schema, table):
+            exists, arrow_schema = pyiceberg_table_exists(
+                self.pyiceberg_writer, self.schema, table
+            )
+            if not exists or arrow_schema is None:
                 return 0
+            self._table_schemas[table] = arrow_schema
+            self._table_columns[table] = self._schema_to_columns_map(
+                arrow_schema
+            )
             self._known_tables.add(table)
-        if source_partition:
-            # Legacy typed tables predate source-native identity. The empty
-            # replacement filter uses these columns, so migrate them before
-            # issuing its DELETE just as the non-empty path does in
-            # ``_ensure_table``.
-            existing = self._cached_table_columns(table)
-            for column in (
-                "source_competition_id",
-                "source_season_id",
-            ):
-                if column.casefold() not in existing:
-                    self.manager.add_column(
-                        self.schema, table, column, "VARCHAR"
-                    )
-                    existing[column.casefold()] = "VARCHAR"
-        deleted = self.manager.insert_dataframe_atomic(
-            self.schema,
+
+        existing = self._cached_table_columns(table)
+        missing_source_cols = [
+            col
+            for col in ("source_competition_id", "source_season_id")
+            if col.casefold() not in existing
+        ]
+        if missing_source_cols:
+            current_schema = self._cached_table_schema(table)
+            evolved_desired = pa.schema(
+                [
+                    *current_schema,
+                    *(
+                        pa.field(col, pa.string(), nullable=True)
+                        for col in missing_source_cols
+                    ),
+                ]
+            )
+            resolved = ensure_and_evolve_pyiceberg_table(
+                self.pyiceberg_writer,
+                self.schema,
+                table,
+                evolved_desired,
+                known_existing=True,
+            )
+            self._table_schemas[table] = resolved
+            self._table_columns[table] = self._schema_to_columns_map(resolved)
+            existing = dict(self._table_columns[table])
+
+        self._require_textual_scope_columns(
             table,
-            pd.DataFrame(),
-            delete_filter=delete_filter,
-            single_statement_replace=True,
+            existing,
+            ("source_competition_id", "source_season_id"),
         )
-        if deleted != 0:
+        target_schema = self._cached_table_schema(table)
+        self._purge_legacy_null_source_rows_if_present(
+            table=table,
+            context=context,
+            run_id=run_id,
+            target_schema=target_schema,
+        )
+        scope = {
+            "source_competition_id": str(context.source_competition_id),
+            "source_season_id": str(context.source_season_id),
+        }
+        spec = WriteSpec(
+            database=self.schema,
+            table=table,
+            mode="replace_scope",
+            natural_key=(),
+            scope_filter=scope,
+            source="fbref",
+            batch_id=run_id,
+            min_replace_ratio=1e-9,
+            allow_empty_replace=True,
+        )
+        result: WriteResult = call_pyiceberg_io(
+            f"clear_scope {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.commit_batch([], spec),
+        )
+        if result.rows_written != 0:
             raise TypedBronzePersistenceError(
-                f"Empty replacement for {table} returned {deleted} rows"
+                f"Empty replacement for {table} wrote {result.rows_written} rows"
             )
         return 0
 
@@ -963,28 +1737,26 @@ class FBrefTypedBronzeWriter:
         run_id: str,
         target_identity: str,
     ) -> Dict[str, int]:
+        del target_identity
         action = _persistence_action(parsed)
         if action == "skip":
             return {}
-        delete_filter = _source_partition_filter(context)
         if action == "clear":
             return {
-                "schedule": self._persist_empty(
+                "schedule": self._persist_source_partition_empty(
                     table="fbref_schedule",
-                    delete_filter=delete_filter,
-                    source_partition=True,
+                    context=context,
+                    run_id=run_id,
                 )
             }
         assert parsed.frame is not None
         ingested_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        count = self._persist_frame(
+        count = self._persist_source_partition_frame(
             dataset="schedule",
             table="fbref_schedule",
             frame=parsed.frame,
             context=context,
             run_id=run_id,
-            target_identity=target_identity,
-            delete_filter=delete_filter,
             ingested_at=ingested_at,
         )
         return {"schedule": count}
@@ -1082,11 +1854,12 @@ class FBrefTypedBronzeWriter:
     def _prepare_validated_match_batch(
         self, items: Sequence[_ValidatedMatchPersistItem]
     ) -> _PreparedMatchBatch:
-        """Materialize every frame and local schema before any manager call."""
+        """Materialize every frame and local schema before any catalog call."""
 
         ingested_at = datetime.now(timezone.utc).replace(tzinfo=None)
         counts: list[Dict[str, int]] = [{} for _item in items]
         table_writes: list[_PreparedTypedTableWrite] = []
+        batch_id = str(items[0].item.run_id)
 
         for dataset, table in MATCH_DATASET_TABLES.items():
             affected = [
@@ -1116,10 +1889,6 @@ class FBrefTypedBronzeWriter:
                 )
                 counts[index][dataset] = len(frame)
 
-            delete_filter = " OR ".join(
-                f"match_id = {_sql_string(validated.item.match_id)}"
-                for _index, validated in affected
-            )
             if decorated_frames:
                 combined = pd.concat(
                     decorated_frames, ignore_index=True, sort=False
@@ -1135,16 +1904,11 @@ class FBrefTypedBronzeWriter:
                     dataset=dataset,
                     table=table,
                     decorated=combined,
-                    delete_filter=delete_filter,
-                    staging_parts=(
-                        "batch",
-                        *(
-                            validated.item.target_identity
-                            for _, validated in affected
-                        ),
-                        dataset,
-                        table,
+                    affected_match_ids=tuple(
+                        str(validated.item.match_id)
+                        for _, validated in affected
                     ),
+                    batch_id=batch_id,
                 )
             )
 
@@ -1163,7 +1927,9 @@ class FBrefTypedBronzeWriter:
         )
         # Keep UTC TIMESTAMP columns even when every row in a batch is NULL.
         # A replay of old bytes retains the deadline of the original fetch.
-        observed = pd.to_datetime(availability["source_observed_at"], utc=True).dt.tz_convert(None)
+        observed = pd.to_datetime(
+            availability["source_observed_at"], utc=True
+        ).dt.tz_convert(None)
         availability["source_observed_at"] = observed
         zero_rows = availability["availability"].isin(_CLEAR_TO_EMPTY_STATUSES)
         review = (observed + EMPTY_MATCH_DATA_REVIEW_INTERVAL).where(zero_rows)
@@ -1171,25 +1937,17 @@ class FBrefTypedBronzeWriter:
             availability["dataset"].eq("shot_events")
             | availability["availability"].eq(DatasetStatus.RESTRICTED.value)
         )
-        availability["review_after"] = review.mask(restricted, observed + RESTRICTED_DATA_REVIEW_INTERVAL)
-        pa.Table.from_pandas(availability, preserve_index=False)
-        availability_filter = " OR ".join(
-            "match_id = "
-            f"{_sql_string(row['match_id'])} AND dataset = "
-            f"{_sql_string(row['dataset'])}"
-            for validated in items
-            for row in validated.availability_rows
+        availability["review_after"] = review.mask(
+            restricted, observed + RESTRICTED_DATA_REVIEW_INTERVAL
         )
+        pa.Table.from_pandas(availability, preserve_index=False)
         return _PreparedMatchBatch(
             table_writes=tuple(table_writes),
             availability=availability,
-            availability_filter=availability_filter,
-            availability_staging_parts=(
-                "batch",
-                *(validated.item.target_identity for validated in items),
-                "dataset_availability",
-                MATCH_AVAILABILITY_TABLE,
+            batch_match_ids=tuple(
+                str(validated.item.match_id) for validated in items
             ),
+            batch_id=batch_id,
             counts=tuple(dict(item_counts) for item_counts in counts),
         )
 
@@ -1199,8 +1957,8 @@ class FBrefTypedBronzeWriter:
         prepared = self._prepare_validated_match_batch(items)
 
         # Complete every metadata/schema preflight before the first live row
-        # commit. DDL may be needed for a fresh table, but a later DESCRIBE or
-        # ALTER failure cannot follow an earlier dataset replacement.
+        # commit. DDL may be needed for a fresh table, but a later schema or
+        # coercion failure cannot follow an earlier dataset replacement.
         target_column_types: Dict[str, Dict[str, str]] = {}
         absent_clear_tables: set[str] = set()
         for write in prepared.table_writes:
@@ -1210,7 +1968,14 @@ class FBrefTypedBronzeWriter:
                 )
                 continue
             if write.table not in self._known_tables:
-                if self.manager.table_exists(self.schema, write.table):
+                exists, arrow_schema = pyiceberg_table_exists(
+                    self.pyiceberg_writer, self.schema, write.table
+                )
+                if exists and arrow_schema is not None:
+                    self._table_schemas[write.table] = arrow_schema
+                    self._table_columns[write.table] = (
+                        self._schema_to_columns_map(arrow_schema)
+                    )
                     self._known_tables.add(write.table)
                 else:
                     absent_clear_tables.add(write.table)
@@ -1236,52 +2001,219 @@ class FBrefTypedBronzeWriter:
             ("match_id", "dataset"),
         )
 
-        # Exercise the exact production scalar formatter for the complete
-        # cohort after schemas are authoritative and before any live write.
+        normalized_by_table: Dict[str, list[dict[str, Any]]] = {}
         for write in prepared.table_writes:
             if write.decorated is not None:
-                self.manager.validate_dataframe_values(
-                    write.decorated, target_column_types[write.table]
+                target_schema = self._cached_table_schema(write.table)
+                rows = dataframe_to_normalized_rows(
+                    write.decorated, target_schema
                 )
-        self.manager.validate_dataframe_values(
-            prepared.availability,
-            target_column_types[MATCH_AVAILABILITY_TABLE],
+                _validate_rows_against_arrow_schema(rows, target_schema)
+                normalized_by_table[write.table] = rows
+
+        availability_schema = self._cached_table_schema(
+            MATCH_AVAILABILITY_TABLE
+        )
+        availability_rows = dataframe_to_normalized_rows(
+            prepared.availability, availability_schema
+        )
+        _validate_rows_against_arrow_schema(
+            availability_rows, availability_schema
         )
 
         for write in prepared.table_writes:
-            if write.decorated is None:
-                if write.table in absent_clear_tables:
-                    continue
-                self._persist_empty(
-                    table=write.table,
-                    delete_filter=write.delete_filter,
-                )
+            if write.table in absent_clear_tables:
                 continue
-            self._persist_decorated_frame(
-                dataset=write.dataset,
+            self._commit_match_dataset_table(
                 table=write.table,
-                decorated=write.decorated,
-                delete_filter=write.delete_filter,
-                staging_parts=write.staging_parts,
-                target_column_types=target_column_types[write.table],
+                rows=normalized_by_table.get(write.table, []),
+                affected_match_ids=write.affected_match_ids,
+                batch_id=write.batch_id,
             )
 
         # Independent typed completion evidence remains the final Iceberg
-        # write. Each tuple is spelled out to avoid Cartesian IN-set deletes.
-        self._persist_decorated_frame(
-            dataset="dataset_availability",
-            table=MATCH_AVAILABILITY_TABLE,
-            decorated=prepared.availability,
-            delete_filter=prepared.availability_filter,
-            staging_parts=prepared.availability_staging_parts,
-            target_column_types=target_column_types[MATCH_AVAILABILITY_TABLE],
+        # commit. upsert_scope updates requested (match_id, dataset) pairs
+        # while preserving any unrequested dataset rows and neighbor matches.
+        self._commit_match_availability_table(
+            rows=availability_rows,
+            batch_match_ids=prepared.batch_match_ids,
+            batch_id=prepared.batch_id,
         )
         return [dict(item_counts) for item_counts in prepared.counts]
+
+    def _commit_match_dataset_table(
+        self,
+        *,
+        table: str,
+        rows: list[dict[str, Any]],
+        affected_match_ids: Sequence[str],
+        batch_id: str,
+    ) -> None:
+        existing_tuples = scan_existing_tuples_for_in_filter(
+            self.pyiceberg_writer,
+            self.schema,
+            table,
+            in_filters={"match_id": affected_match_ids},
+            select_columns=("match_id",),
+        )
+        existing_ids = {t[0] for t in existing_tuples}
+
+        rows_by_match: dict[str, list[dict[str, Any]]] = {
+            mid: [] for mid in affected_match_ids
+        }
+        for row in rows:
+            mid = str(row["match_id"])
+            rows_by_match.setdefault(mid, []).append(row)
+
+        new_rows: list[dict[str, Any]] = []
+        replace_ids: list[str] = []
+        for mid in affected_match_ids:
+            match_rows = rows_by_match.get(mid, [])
+            if mid in existing_ids or not match_rows:
+                replace_ids.append(mid)
+            else:
+                new_rows.extend(match_rows)
+
+        if new_rows:
+            append_spec = WriteSpec(
+                database=self.schema,
+                table=table,
+                mode="append",
+                natural_key=(),
+                scope_filter={},
+                source="fbref",
+                batch_id=batch_id,
+            )
+            res: WriteResult = call_pyiceberg_io(
+                f"append {self.schema}.{table}",
+                lambda: self.pyiceberg_writer.commit_batch(
+                    new_rows, append_spec
+                ),
+            )
+            if not res.skipped_idempotent and res.rows_written != len(new_rows):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {table}: "
+                    f"written={res.rows_written}, expected={len(new_rows)}"
+                )
+
+        for mid in replace_ids:
+            match_rows = rows_by_match.get(mid, [])
+            replace_spec = WriteSpec(
+                database=self.schema,
+                table=table,
+                mode="replace_scope",
+                natural_key=(),
+                scope_filter={"match_id": mid},
+                source="fbref",
+                batch_id=batch_id,
+                min_replace_ratio=1e-9,
+                allow_empty_replace=True,
+            )
+            res = call_pyiceberg_io(
+                f"replace_scope {self.schema}.{table}",
+                lambda r=match_rows, sp=replace_spec: self.pyiceberg_writer.commit_batch(
+                    r, sp
+                ),
+            )
+            if not res.skipped_idempotent and res.rows_written != len(match_rows):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {table}: "
+                    f"written={res.rows_written}, expected={len(match_rows)}"
+                )
+
+    def _commit_match_availability_table(
+        self,
+        *,
+        rows: list[dict[str, Any]],
+        batch_match_ids: Sequence[str],
+        batch_id: str,
+    ) -> None:
+        existing_tuples = scan_existing_tuples_for_in_filter(
+            self.pyiceberg_writer,
+            self.schema,
+            MATCH_AVAILABILITY_TABLE,
+            in_filters={"match_id": batch_match_ids},
+            select_columns=("match_id",),
+        )
+        existing_ids = {t[0] for t in existing_tuples}
+
+        rows_by_match: dict[str, list[dict[str, Any]]] = {
+            mid: [] for mid in batch_match_ids
+        }
+        for row in rows:
+            mid = str(row["match_id"])
+            rows_by_match.setdefault(mid, []).append(row)
+
+        new_rows: list[dict[str, Any]] = []
+        upsert_ids: list[str] = []
+        for mid in batch_match_ids:
+            if mid in existing_ids:
+                upsert_ids.append(mid)
+            else:
+                new_rows.extend(rows_by_match.get(mid, []))
+
+        if new_rows:
+            deduped_new_rows = deduplicate_rows(
+                new_rows,
+                ("match_id", "dataset"),
+                ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+            )
+            append_spec = WriteSpec(
+                database=self.schema,
+                table=MATCH_AVAILABILITY_TABLE,
+                mode="append",
+                natural_key=(),
+                scope_filter={},
+                source="fbref",
+                batch_id=batch_id,
+                compare_ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+            )
+            append_res: WriteResult = call_pyiceberg_io(
+                f"append {self.schema}.{MATCH_AVAILABILITY_TABLE}",
+                lambda: self.pyiceberg_writer.commit_batch(
+                    deduped_new_rows, append_spec
+                ),
+            )
+            if (
+                not append_res.skipped_idempotent
+                and append_res.rows_written != len(deduped_new_rows)
+            ):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {MATCH_AVAILABILITY_TABLE}: "
+                    f"written={append_res.rows_written}, expected={len(deduped_new_rows)}"
+                )
+
+        for mid in upsert_ids:
+            match_rows = rows_by_match.get(mid, [])
+            upsert_spec = WriteSpec(
+                database=self.schema,
+                table=MATCH_AVAILABILITY_TABLE,
+                mode="upsert_scope",
+                natural_key=("match_id", "dataset"),
+                scope_filter={"match_id": mid},
+                source="fbref",
+                batch_id=batch_id,
+                compare_ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+            )
+            upsert_res: WriteResult = call_pyiceberg_io(
+                f"upsert_scope {self.schema}.{MATCH_AVAILABILITY_TABLE}",
+                lambda r=match_rows, sp=upsert_spec: self.pyiceberg_writer.commit_batch(
+                    r, sp
+                ),
+            )
+            if (
+                not upsert_res.skipped_idempotent
+                and upsert_res.rows_written < upsert_res.rows_deduped
+            ):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {MATCH_AVAILABILITY_TABLE}: "
+                    f"written={upsert_res.rows_written}, expected>={upsert_res.rows_deduped}"
+                )
 
     def persist_matches(
         self, items: Sequence[TypedMatchPersistItem]
     ) -> list[Dict[str, int]]:
-        """Persist a validated match cohort with one replacement per table."""
+        """Persist a validated match cohort directly via PyIcebergBronzeWriter."""
 
         materialized = tuple(items)
         if not materialized:
@@ -1289,16 +2221,58 @@ class FBrefTypedBronzeWriter:
         validated = self._validate_match_batch(materialized)
         return self._persist_validated_match_batch(validated)
 
-    def _execute_replacement(self, sql: str) -> None:
-        execute_replacement = getattr(self.manager, "_execute_replacement", None)
-        if callable(execute_replacement):
-            execute_replacement(sql)
-            return
-        execute_committing = getattr(self.manager, "_execute_committing", None)
-        if callable(execute_committing):
-            execute_committing(sql)
-            return
-        self.manager.execute_query(sql)
+    def _commit_null_season_target_scope(
+        self,
+        *,
+        table: str,
+        source_target_id: str,
+        context: Optional[TypedSourceContext],
+        incoming_rows: list[dict[str, Any]],
+        run_id: str,
+    ) -> None:
+        """Replace `(source_target_id, source_season_id IS NULL)` while preserving dated editions."""
+
+        target_scope = {"source_target_id": source_target_id}
+        if context is not None:
+            target_scope["source_competition_id"] = str(
+                context.source_competition_id
+            )
+        existing_arrow = call_pyiceberg_io(
+            f"scan_table null_season {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.scan_table(
+                self.schema,
+                table,
+                row_filter=target_scope,
+            ),
+        )
+        kept = [
+            {
+                k: normalize_python_scalar(v)
+                for k, v in row.items()
+            }
+            for row in existing_arrow.to_pylist()
+            if row.get("source_season_id") is not None
+        ]
+        combined = kept + incoming_rows
+        spec = WriteSpec(
+            database=self.schema,
+            table=table,
+            mode="replace_scope",
+            natural_key=(),
+            scope_filter=target_scope,
+            source="fbref",
+            batch_id=run_id,
+            min_replace_ratio=1e-9,
+            allow_empty_replace=True,
+        )
+        null_res: WriteResult = call_pyiceberg_io(
+            f"replace_scope null_season {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.commit_batch(combined, spec),
+        )
+        if not null_res.skipped_idempotent and null_res.rows_written != len(combined):
+            raise TypedBronzePersistenceError(
+                f"Incomplete write for {table}: {null_res.rows_written} of {len(combined)}"
+            )
 
     def persist_table_snapshot(
         self,
@@ -1309,83 +2283,171 @@ class FBrefTypedBronzeWriter:
         context: Optional[TypedSourceContext],
         run_id: str,
     ) -> Dict[str, int]:
-        """Replace this source page's edition without comparing nullable data cells."""
+        """Replace this source page's edition directly via PyIcebergBronzeWriter."""
+
         dataset = result.dataset
         tables = {
             "squad_roster": (SQUAD_ROSTER_TABLE, FBREF_SQUAD_ROSTER_SCHEMA),
-            "standings": (SEASON_DATASET_TABLES["standings"], FBREF_STANDINGS_SCHEMA),
+            "standings": (
+                SEASON_DATASET_TABLES["standings"],
+                FBREF_STANDINGS_SCHEMA,
+            ),
         }
         if dataset not in tables or not source_target_id:
-            raise TypedBronzePersistenceError("Source table snapshot requires dataset and target identity")
-        if dataset == "standings" and (context is None or context.source_season_id != season_id):
-            raise TypedBronzePersistenceError("Standings require source competition and season")
+            raise TypedBronzePersistenceError(
+                "Source table snapshot requires dataset and target identity"
+            )
+        if dataset == "standings" and (
+            context is None or context.source_season_id != season_id
+        ):
+            raise TypedBronzePersistenceError(
+                "Standings require source competition and season"
+            )
         action = _persistence_action(result)
         if action == "skip":
             return {}
         table, schema = tables[dataset]
-        scope = {"source_target_id": source_target_id, "source_season_id": season_id}
+        scope_columns = ["source_target_id", "source_season_id"]
         if context is not None:
-            scope["source_competition_id"] = context.source_competition_id
-
-        def predicate(prefix):
-            return " AND ".join(
-                f"{prefix}{name} IS NULL" if value is None else f"{prefix}{name} = {_sql_string(value)}"
-                for name, value in scope.items()
-            )
+            scope_columns.append("source_competition_id")
 
         if action == "clear":
-            return {dataset: self._persist_empty(table=table, delete_filter=predicate(""))}
+            if table not in self._known_tables:
+                exists, arrow_schema = pyiceberg_table_exists(
+                    self.pyiceberg_writer, self.schema, table
+                )
+                if not exists or arrow_schema is None:
+                    return {dataset: 0}
+                self._table_schemas[table] = arrow_schema
+                self._table_columns[table] = self._schema_to_columns_map(
+                    arrow_schema
+                )
+                self._known_tables.add(table)
+            self._require_textual_scope_columns(
+                table, self._cached_table_columns(table), tuple(scope_columns)
+            )
+            if season_id is None:
+                self._commit_null_season_target_scope(
+                    table=table,
+                    source_target_id=source_target_id,
+                    context=context,
+                    incoming_rows=[],
+                    run_id=run_id,
+                )
+                return {dataset: 0}
+            non_null_scope = {
+                "source_target_id": source_target_id,
+                "source_season_id": str(season_id),
+            }
+            if context is not None:
+                non_null_scope["source_competition_id"] = str(
+                    context.source_competition_id
+                )
+            clear_spec = WriteSpec(
+                database=self.schema,
+                table=table,
+                mode="replace_scope",
+                natural_key=(),
+                scope_filter=non_null_scope,
+                source="fbref",
+                batch_id=run_id,
+                min_replace_ratio=1e-9,
+                allow_empty_replace=True,
+            )
+            call_pyiceberg_io(
+                f"clear_scope {self.schema}.{table}",
+                lambda: self.pyiceberg_writer.commit_batch([], clear_spec),
+            )
+            return {dataset: 0}
 
         frame = result.frame
         assert frame is not None
         if context is None:
             native_seasons = frame["source_season_id"]
-            same_edition = native_seasons.isna() if season_id is None else native_seasons.eq(season_id).fillna(False)
+            same_edition = (
+                native_seasons.isna()
+                if season_id is None
+                else native_seasons.eq(season_id).fillna(False)
+            )
             if not same_edition.all():
-                raise TypedBronzePersistenceError("Roster rows belong to a different edition")
+                raise TypedBronzePersistenceError(
+                    "Roster rows belong to a different edition"
+                )
             frame = frame.copy()
             frame["league"] = frame["source_competition_id"].map(
-                lambda cid: compatibility_league_alias(str(cid)) if pd.notna(cid) else None
+                lambda cid: (
+                    compatibility_league_alias(str(cid))
+                    if pd.notna(cid)
+                    else None
+                )
             ).astype("string")
             year = _legacy_season_year(season_id)
             frame["season"] = pd.Series(year, index=frame.index, dtype="Int64")
         frame = self._decorate(
-            frame, dataset=dataset, context=context, run_id=run_id,
+            frame,
+            dataset=dataset,
+            context=context,
+            run_id=run_id,
             ingested_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
-        for name, value in scope.items():
-            frame[name] = pd.Series(value, index=frame.index, dtype="string")
-        target_types = self._ensure_table(table, frame, schema=schema)
-        self._require_textual_scope_columns(table, target_types, tuple(scope))
-        columns = {name: target_types[name.casefold()] for name in frame.columns}
-        stage = f"{table}__stg_{_staging_identity(run_id, source_target_id, dataset)}"
-        qualified = validate_catalog_qualified_name(self.manager.catalog, self.schema, table)
-        qualified_stage = validate_catalog_qualified_name(self.manager.catalog, self.schema, stage)
-        self.manager.create_iceberg_table(self.schema, stage, columns)
-        try:
-            inserted = self.manager.insert_dataframe(self.schema, stage, frame, column_types=columns)
-            staged = self.manager.execute_query(f"SELECT count(*) FROM {qualified_stage}")[0][0]
-            if staged != len(frame) or inserted != len(frame):
-                raise TypedBronzePersistenceError(f"Incomplete stage for {table}: {staged} of {len(frame)}")
-        except Exception:
-            self.manager.drop_table(self.schema, stage, if_exists=True)
-            raise
-
-        # Exactly one source marker matches all old rows within this scope,
-        # including rows from an ambiguous previous commit of this same MERGE.
-        # The insert branch can therefore be replayed without duplicating rows.
-        names = ", ".join(f'"{name}"' for name in columns)
-        values = ", ".join(f's."{name}"' for name in columns)
-        self._execute_replacement(
-            f"MERGE INTO {qualified} t USING (SELECT false AS remove_scope, {names} FROM {qualified_stage} "
-            f"UNION ALL SELECT true AS remove_scope, {names} FROM (SELECT * FROM {qualified_stage} LIMIT 1)) s "
-            f"ON s.remove_scope AND t.source_target_id = s.source_target_id AND {predicate('t.')} "
-            f"WHEN MATCHED THEN DELETE "
-            f"WHEN NOT MATCHED AND NOT s.remove_scope THEN INSERT ({names}) VALUES ({values})"
+        frame["source_target_id"] = pd.Series(
+            source_target_id, index=frame.index, dtype="string"
         )
-        # A failed final commit retains the validated stage, as for the existing writer.
-        self.manager.drop_table(self.schema, stage, if_exists=True)
-        return {dataset: len(frame)}
+        frame["source_season_id"] = pd.Series(
+            season_id, index=frame.index, dtype="string"
+        )
+        if context is not None:
+            frame["source_competition_id"] = pd.Series(
+                context.source_competition_id,
+                index=frame.index,
+                dtype="string",
+            )
+        target_types = self._ensure_table(table, frame, schema=schema)
+        self._require_textual_scope_columns(
+            table, target_types, tuple(scope_columns)
+        )
+        target_schema = self._cached_table_schema(table)
+        rows = dataframe_to_normalized_rows(frame, target_schema)
+        _validate_rows_against_arrow_schema(rows, target_schema)
+
+        if season_id is None:
+            self._commit_null_season_target_scope(
+                table=table,
+                source_target_id=source_target_id,
+                context=context,
+                incoming_rows=rows,
+                run_id=run_id,
+            )
+            return {dataset: len(rows)}
+
+        non_null_scope = {
+            "source_target_id": source_target_id,
+            "source_season_id": str(season_id),
+        }
+        if context is not None:
+            non_null_scope["source_competition_id"] = str(
+                context.source_competition_id
+            )
+        spec = WriteSpec(
+            database=self.schema,
+            table=table,
+            mode="replace_scope",
+            natural_key=(),
+            scope_filter=non_null_scope,
+            source="fbref",
+            batch_id=run_id,
+            min_replace_ratio=1e-9,
+            allow_empty_replace=True,
+        )
+        res: WriteResult = call_pyiceberg_io(
+            f"replace_scope {self.schema}.{table}",
+            lambda: self.pyiceberg_writer.commit_batch(rows, spec),
+        )
+        if not res.skipped_idempotent and res.rows_written != len(rows):
+            raise TypedBronzePersistenceError(
+                f"Incomplete write for {table}: {res.rows_written} of {len(rows)}"
+            )
+        return {dataset: len(rows)}
 
     def persist_season_stats(
         self,
@@ -1396,6 +2458,7 @@ class FBrefTypedBronzeWriter:
         target_identity: str,
         source_target_id: Optional[str] = None,
     ) -> Dict[str, int]:
+        del target_identity
         parser_errors = [
             name
             for name, result in parsed.items()
@@ -1407,7 +2470,9 @@ class FBrefTypedBronzeWriter:
                 f"Refusing season persistence; parser errors: {parser_errors}"
             )
         if "standings" in parsed and not source_target_id:
-            raise TypedBronzePersistenceError("Standings require their stable source target ID")
+            raise TypedBronzePersistenceError(
+                "Standings require their stable source target ID"
+            )
         actions: Dict[str, str] = {}
         for dataset, result in parsed.items():
             action = _persistence_action(result)
@@ -1426,29 +2491,32 @@ class FBrefTypedBronzeWriter:
             if action is None:
                 continue
             if dataset == "standings":
-                counts.update(self.persist_table_snapshot(
-                    result, source_target_id=source_target_id,
-                    season_id=context.source_season_id, context=context, run_id=run_id,
-                ))
+                assert source_target_id is not None
+                counts.update(
+                    self.persist_table_snapshot(
+                        result,
+                        source_target_id=source_target_id,
+                        season_id=context.source_season_id,
+                        context=context,
+                        run_id=run_id,
+                    )
+                )
                 continue
             table = SEASON_DATASET_TABLES[dataset]
-            delete_filter = _source_partition_filter(context)
             if action == "clear":
-                counts[dataset] = self._persist_empty(
+                counts[dataset] = self._persist_source_partition_empty(
                     table=table,
-                    delete_filter=delete_filter,
-                    source_partition=True,
+                    context=context,
+                    run_id=run_id,
                 )
             else:
                 assert result.frame is not None
-                counts[dataset] = self._persist_frame(
+                counts[dataset] = self._persist_source_partition_frame(
                     dataset=dataset,
                     table=table,
                     frame=result.frame,
                     context=context,
                     run_id=run_id,
-                    target_identity=target_identity,
-                    delete_filter=delete_filter,
                     ingested_at=ingested_at,
                 )
         return counts
@@ -1532,18 +2600,19 @@ class FBrefTypedBronzeAdapter:
 
 
 __all__ = [
+    "CANONICAL_TYPED_BRONZE_SCHEMAS",
     "COMPATIBILITY_LEAGUE_BY_COMPETITION_ID",
     "FBrefTypedBronzeAdapter",
     "FBrefTypedBronzeWriter",
-    "MATCH_COMPLETION_DATASET",
     "MATCH_AVAILABILITY_TABLE",
+    "MATCH_COMPLETION_DATASET",
     "MATCH_DATASET_TABLES",
     "SEASON_DATASET_TABLES",
-    "SQUAD_ROSTER_TABLE",
     "SEASON_ROUTE_DATASETS",
+    "SQUAD_ROSTER_TABLE",
     "TYPED_BRONZE_PARSER_VERSION",
-    "TypedBronzeError",
     "TypedBronzeBatchUnsupported",
+    "TypedBronzeError",
     "TypedBronzePersistenceError",
     "TypedMatchPersistItem",
     "TypedSourceContext",
@@ -1551,4 +2620,5 @@ __all__ = [
     "parse_match_html",
     "parse_schedule_html",
     "parse_season_stats_html",
+    "typed_result_requires_persistence",
 ]

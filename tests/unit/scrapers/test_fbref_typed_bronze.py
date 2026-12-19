@@ -13,7 +13,15 @@ import pytest
 
 import scrapers.fbref.typed_bronze as typed
 import scrapers.fbref.match_parser as match_parser
-from scrapers.base.trino_manager import TrinoTableManager
+from scrapers.base.pyiceberg_writer import (
+    WriteResult,
+    WriteSpec,
+    _canonical_arrow_rows,
+    _normalize_scalar,
+    deduplicate_rows,
+    rows_to_aligned_arrow,
+)
+from scrapers.fbref.bronze import columns_map_to_arrow_schema
 from scrapers.fbref.match_parser import (
     DatasetParseResult,
     DatasetStatus,
@@ -129,10 +137,11 @@ SCORED_EVENT_MATCH_HTML = """
 
 
 class RecordingManager:
-    """In-memory description of Trino calls; it performs no external I/O."""
+    """In-memory PyIcebergBronzeWriter double; performs zero external/Trino I/O."""
 
     def __init__(self, *, fail_table: str | None = None) -> None:
         self.columns: dict[str, dict[str, str]] = {}
+        self.tables: dict[tuple[str, str], pa.Table] = {}
         self.writes: list[dict] = []
         self.fail_table = fail_table
         self.table_exists_calls: list[str] = []
@@ -142,6 +151,7 @@ class RecordingManager:
         self.fail_create_count = 0
         self.fail_describe_count = 0
         self.fail_add_count = 0
+        self._snapshot_seq = 1000
 
     def table_exists(self, schema: str, table: str) -> bool:
         assert schema == "bronze"
@@ -151,7 +161,9 @@ class RecordingManager:
     def arrow_schema_to_trino(self, arrow_schema: pa.Schema) -> dict[str, str]:
         columns = {}
         for field in arrow_schema:
-            if pa.types.is_integer(field.type):
+            if pa.types.is_boolean(field.type):
+                columns[field.name] = "BOOLEAN"
+            elif pa.types.is_integer(field.type):
                 columns[field.name] = "BIGINT"
             elif pa.types.is_floating(field.type):
                 columns[field.name] = "DOUBLE"
@@ -169,7 +181,7 @@ class RecordingManager:
         partition_columns=None,
     ) -> None:
         assert schema == "bronze"
-        assert partition_columns == ["league", "season"]
+        assert list(partition_columns or []) == ["league", "season"]
         self.create_calls.append(table)
         if self.fail_create_count:
             self.fail_create_count -= 1
@@ -194,44 +206,334 @@ class RecordingManager:
             raise RuntimeError(f"injected ALTER failure for {table}.{column}")
         self.columns[table][column] = column_type
 
-    def insert_dataframe_atomic(
+    def _ensure_backing_table(self, database: str, table: str) -> pa.Schema:
+        target_schema = columns_map_to_arrow_schema(self.columns[table])
+        key = (database, table)
+        if key not in self.tables:
+            self.tables[key] = pa.Table.from_pylist([], schema=target_schema)
+            return target_schema
+        cur_tbl = self.tables[key]
+        if cur_tbl.schema != target_schema:
+            existing_by_lower = {
+                f.name.casefold(): f.name for f in cur_tbl.schema
+            }
+            arrays = []
+            for field in target_schema:
+                src = existing_by_lower.get(field.name.casefold())
+                if src is not None:
+                    arrays.append(cur_tbl[src].cast(field.type, safe=False))
+                else:
+                    arrays.append(pa.nulls(cur_tbl.num_rows, type=field.type))
+            self.tables[key] = pa.Table.from_arrays(arrays, schema=target_schema)
+        return target_schema
+
+    @staticmethod
+    def _arrow_to_recording_dataframe(incoming: pa.Table) -> pd.DataFrame:
+        series_map: dict[str, pd.Series] = {}
+        for field in incoming.schema:
+            values = incoming[field.name].to_pylist()
+            if pa.types.is_boolean(field.type):
+                series_map[field.name] = pd.Series(values, dtype="boolean")
+            elif pa.types.is_integer(field.type):
+                series_map[field.name] = pd.Series(values, dtype="Int64")
+            elif pa.types.is_floating(field.type):
+                series_map[field.name] = pd.Series(values, dtype="Float64")
+            elif pa.types.is_timestamp(field.type):
+                series_map[field.name] = pd.to_datetime(
+                    pd.Series(values, dtype="object")
+                )
+            else:
+                series_map[field.name] = pd.Series(values, dtype="string")
+        return pd.DataFrame(series_map)
+
+    def probe_table_schema(self, database: str, table: str) -> pa.Schema | None:
+        if not self.table_exists(database, table):
+            return None
+        described = self.get_table_columns(database, table)
+        self._ensure_backing_table(database, table)
+        return columns_map_to_arrow_schema(described)
+
+    def ensure_and_evolve_table(
         self,
-        schema: str,
+        database: str,
         table: str,
-        frame: pd.DataFrame,
-        batch_size: int = 1000,
-        delete_filter: str | None = None,
-        staging_id: str | None = None,
-        single_statement_replace: bool = False,
-        target_column_types: dict[str, str] | None = None,
-    ) -> int:
-        assert schema == "bronze"
-        assert batch_size == 1000
-        if table == self.fail_table:
-            raise RuntimeError(f"injected failure for {table}")
+        desired_schema: pa.Schema,
+        *,
+        partition_columns: tuple[str, ...] = (),
+        known_existing: bool = False,
+    ) -> pa.Schema:
+        desired_cols = self.arrow_schema_to_trino(desired_schema)
+        if not known_existing:
+            exists = self.table_exists(database, table)
+            if not exists:
+                self.create_iceberg_table(
+                    database, table, desired_cols, list(partition_columns)
+                )
+            actual_cols = self.get_table_columns(database, table)
+        else:
+            actual_cols = dict(self.columns[table])
+
+        existing_lower = {c.casefold() for c in actual_cols}
+        for field in desired_schema:
+            if field.name.casefold() not in existing_lower:
+                col_type = desired_cols[field.name]
+                self.add_column(database, table, field.name, col_type)
+                actual_cols[field.name] = col_type
+                existing_lower.add(field.name.casefold())
+
+        self._ensure_backing_table(database, table)
+        return columns_map_to_arrow_schema(actual_cols)
+
+    @staticmethod
+    def _filter_mask(tbl: pa.Table, row_filter: dict | None) -> list[int]:
+        if not row_filter or tbl.num_rows == 0:
+            return list(range(tbl.num_rows))
+        expected = {k: _normalize_scalar(v) for k, v in row_filter.items()}
+        cols = {k: tbl[k].to_pylist() for k in expected}
+        return [
+            idx
+            for idx in range(tbl.num_rows)
+            if all(
+                _normalize_scalar(cols[k][idx]) == exp_v
+                for k, exp_v in expected.items()
+            )
+        ]
+
+    def scan_table(
+        self,
+        database: str,
+        table: str,
+        *,
+        row_filter: dict | None = None,
+        selected_fields: tuple[str, ...] = ("*",),
+    ) -> pa.Table:
+        self._ensure_backing_table(database, table)
+        tbl = self.tables[(database, table)]
+        indices = self._filter_mask(tbl, row_filter)
+        sliced = (
+            tbl.take(pa.array(indices, type=pa.int64()))
+            if len(indices) != tbl.num_rows
+            else tbl
+        )
+        if selected_fields != ("*",):
+            return sliced.select(list(selected_fields))
+        return sliced
+
+    def scan_keys(
+        self,
+        database: str,
+        table: str,
+        columns: tuple[str, ...] | list[str],
+        scope_filter: dict | None = None,
+    ) -> pa.Table:
+        return self.scan_table(
+            database,
+            table,
+            row_filter=scope_filter,
+            selected_fields=tuple(columns),
+        )
+
+    def scan_keys_in(
+        self,
+        database: str,
+        table: str,
+        columns: tuple[str, ...] | list[str],
+        *,
+        in_filters: dict[str, list],
+    ) -> pa.Table:
+        self._ensure_backing_table(database, table)
+        tbl = self.tables[(database, table)]
+        if tbl.num_rows == 0:
+            return tbl.select(list(columns))
+        allowed = {
+            col: {_normalize_scalar(v) for v in vals}
+            for col, vals in in_filters.items()
+        }
+        col_data = {col: tbl[col].to_pylist() for col in allowed}
+        indices = [
+            idx
+            for idx in range(tbl.num_rows)
+            if all(
+                _normalize_scalar(col_data[col][idx]) in allowed_set
+                for col, allowed_set in allowed.items()
+            )
+        ]
+        sliced = (
+            tbl.take(pa.array(indices, type=pa.int64()))
+            if indices
+            else pa.Table.from_pylist([], schema=tbl.schema)
+        )
+        return sliced.select(list(columns))
+
+    def commit_batch(self, rows: list[dict], spec: WriteSpec) -> WriteResult:
+        assert spec.database == "bronze"
+        if spec.table == self.fail_table:
+            raise RuntimeError(f"injected failure for {spec.table}")
+        schema = self._ensure_backing_table(spec.database, spec.table)
+        key = (spec.database, spec.table)
+        cur_tbl = self.tables[key]
+        deduped = deduplicate_rows(
+            rows,
+            spec.natural_key,
+            policy=spec.dedup_policy,
+            ignore_columns=spec.compare_ignore_columns,
+        )
+        incoming = rows_to_aligned_arrow(deduped, schema)
+        batch_id = spec.batch_id or "rec-batch"
+        fqn = f"iceberg.{spec.database}.{spec.table}"
+
         self.writes.append(
             {
-                "table": table,
-                "frame": frame.copy(),
-                "delete_filter": delete_filter,
-                "staging_id": staging_id,
-                "single_statement_replace": single_statement_replace,
-                "target_column_types": dict(target_column_types or {}),
+                "table": spec.table,
+                "frame": self._arrow_to_recording_dataframe(incoming),
+                "mode": spec.mode,
+                "natural_key": tuple(spec.natural_key),
+                "scope_filter": dict(spec.scope_filter),
+                "batch_id": batch_id,
+                "allow_empty_replace": spec.allow_empty_replace,
+                "target_column_types": dict(self.columns.get(spec.table, {})),
             }
         )
-        return len(frame)
 
-    def validate_dataframe_values(
-        self,
-        frame: pd.DataFrame,
-        column_types: dict[str, str],
-    ) -> None:
-        TrinoTableManager.validate_dataframe_values(
-            self, frame, column_types
+        if spec.mode == "append":
+            if incoming.num_rows == 0:
+                return WriteResult(
+                    fqn, spec.mode, len(rows), 0, 0, 0, True, self._snapshot_seq, batch_id
+                )
+            self.tables[key] = (
+                pa.concat_tables([cur_tbl, incoming])
+                if cur_tbl.num_rows > 0
+                else incoming
+            )
+            self._snapshot_seq += 1
+            return WriteResult(
+                fqn,
+                spec.mode,
+                len(rows),
+                len(deduped),
+                incoming.num_rows,
+                0,
+                False,
+                self._snapshot_seq,
+                batch_id,
+            )
+
+        scope_indices = set(self._filter_mask(cur_tbl, dict(spec.scope_filter)))
+        kept_indices = [i for i in range(cur_tbl.num_rows) if i not in scope_indices]
+        scope_existing = (
+            cur_tbl.take(pa.array(sorted(scope_indices), type=pa.int64()))
+            if scope_indices
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        outside = (
+            cur_tbl.take(pa.array(kept_indices, type=pa.int64()))
+            if kept_indices
+            else pa.Table.from_pylist([], schema=schema)
         )
 
-    def _format_sql_value(self, value, target_type=""):
-        return TrinoTableManager._format_sql_value(self, value, target_type)
+        if spec.mode == "replace_scope":
+            if (
+                scope_existing.num_rows == incoming.num_rows
+                and _canonical_arrow_rows(
+                    scope_existing, ignore_columns=spec.compare_ignore_columns
+                )
+                == _canonical_arrow_rows(
+                    incoming, ignore_columns=spec.compare_ignore_columns
+                )
+            ):
+                return WriteResult(
+                    fqn,
+                    spec.mode,
+                    len(rows),
+                    len(deduped),
+                    0,
+                    scope_existing.num_rows,
+                    True,
+                    self._snapshot_seq,
+                    batch_id,
+                )
+            parts = [t for t in (outside, incoming) if t.num_rows > 0]
+            self.tables[key] = (
+                pa.concat_tables(parts)
+                if parts
+                else pa.Table.from_pylist([], schema=schema)
+            )
+            self._snapshot_seq += 1
+            return WriteResult(
+                fqn,
+                spec.mode,
+                len(rows),
+                len(deduped),
+                incoming.num_rows,
+                scope_existing.num_rows,
+                False,
+                self._snapshot_seq,
+                batch_id,
+            )
+
+        incoming_keys = {
+            tuple(
+                _normalize_scalar(incoming[col][i].as_py())
+                for col in spec.natural_key
+            )
+            for i in range(incoming.num_rows)
+        }
+        keep_scope_idx = []
+        replace_scope_idx = []
+        for i in range(scope_existing.num_rows):
+            rk = tuple(
+                _normalize_scalar(scope_existing[col][i].as_py())
+                for col in spec.natural_key
+            )
+            if rk in incoming_keys:
+                replace_scope_idx.append(i)
+            else:
+                keep_scope_idx.append(i)
+        if len(replace_scope_idx) == incoming.num_rows:
+            replaced_sub = (
+                scope_existing.take(pa.array(replace_scope_idx, type=pa.int64()))
+                if replace_scope_idx
+                else pa.Table.from_pylist([], schema=schema)
+            )
+            if _canonical_arrow_rows(
+                replaced_sub, ignore_columns=spec.compare_ignore_columns
+            ) == _canonical_arrow_rows(
+                incoming, ignore_columns=spec.compare_ignore_columns
+            ):
+                return WriteResult(
+                    fqn,
+                    spec.mode,
+                    len(rows),
+                    len(deduped),
+                    0,
+                    scope_existing.num_rows,
+                    True,
+                    self._snapshot_seq,
+                    batch_id,
+                )
+        kept_scope = (
+            scope_existing.take(pa.array(keep_scope_idx, type=pa.int64()))
+            if keep_scope_idx
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        parts = [t for t in (outside, kept_scope, incoming) if t.num_rows > 0]
+        self.tables[key] = (
+            pa.concat_tables(parts)
+            if parts
+            else pa.Table.from_pylist([], schema=schema)
+        )
+        self._snapshot_seq += 1
+        return WriteResult(
+            fqn,
+            spec.mode,
+            len(rows),
+            len(deduped),
+            incoming.num_rows,
+            scope_existing.num_rows,
+            False,
+            self._snapshot_seq,
+            batch_id,
+        )
 
 
 def _match_item(
@@ -376,42 +678,79 @@ def test_persist_matches_mixed_write_clear_skip_uses_only_exact_table_scope() ->
     counts = typed.FBrefTypedBronzeWriter(manager).persist_matches(items)
 
     assert counts == [{"lineups": 1}, {"lineups": 0}, {}]
-    lineup_call = manager.writes[0]
-    assert lineup_call["table"] == "fbref_lineups"
-    assert set(lineup_call["frame"]["match_id"]) == {"match-write"}
-    assert "match_id = 'match-write'" in lineup_call["delete_filter"]
-    assert "match_id = 'match-clear'" in lineup_call["delete_filter"]
-    assert "match-skip" not in lineup_call["delete_filter"]
-    assert lineup_call["single_statement_replace"] is True
+    lineup_calls = [
+        call for call in manager.writes if call["table"] == "fbref_lineups"
+    ]
+    assert len(lineup_calls) == 2
+    assert lineup_calls[0]["mode"] == "append"
+    assert set(lineup_calls[0]["frame"]["match_id"]) == {"match-write"}
+    assert lineup_calls[1]["mode"] == "replace_scope"
+    assert lineup_calls[1]["scope_filter"] == {"match_id": "match-clear"}
+    assert lineup_calls[1]["frame"].empty
+    assert all(
+        call["scope_filter"].get("match_id") != "match-skip"
+        for call in lineup_calls
+    )
 
 
 @pytest.mark.unit
 def test_persist_matches_availability_delete_is_exact_pair_disjunction() -> None:
     manager = RecordingManager()
+    writer = typed.FBrefTypedBronzeWriter(manager)
+    # Seed prior observations so partial replay exercises upsert_scope on exact (match_id, dataset) pairs.
+    writer.persist_matches(
+        [
+            _match_item(
+                "match-a",
+                {
+                    "lineups": DatasetParseResult("lineups", DatasetStatus.EMPTY),
+                    "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+                },
+            ),
+            _match_item(
+                "match-b",
+                {
+                    "lineups": DatasetParseResult("lineups", DatasetStatus.EMPTY),
+                    "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+                },
+            ),
+        ]
+    )
+    manager.writes.clear()
+
     items = [
         _match_item(
             "match-a",
-            {"lineups": DatasetParseResult("lineups", DatasetStatus.EMPTY)},
+            {"lineups": DatasetParseResult("lineups", DatasetStatus.RESTRICTED)},
         ),
         _match_item(
             "match-b",
             {
                 "match_events": DatasetParseResult(
-                    "match_events", DatasetStatus.EMPTY
+                    "match_events", DatasetStatus.RESTRICTED
                 )
             },
         ),
     ]
+    writer.persist_matches(items)
 
-    typed.FBrefTypedBronzeWriter(manager).persist_matches(items)
-
-    delete_filter = manager.writes[-1]["delete_filter"]
-    assert "match_id IN" not in delete_filter
-    assert "dataset IN" not in delete_filter
-    assert "match_id = 'match-a' AND dataset = 'lineups'" in delete_filter
-    assert "match_id = 'match-b' AND dataset = 'match_events'" in delete_filter
-    assert "match_id = 'match-a' AND dataset = 'match_events'" not in delete_filter
-    assert "match_id = 'match-b' AND dataset = 'lineups'" not in delete_filter
+    avail_calls = [
+        c for c in manager.writes if c["table"] == typed.MATCH_AVAILABILITY_TABLE
+    ]
+    assert len(avail_calls) == 2
+    assert all(
+        c["mode"] == "upsert_scope"
+        and c["natural_key"] == ("match_id", "dataset")
+        for c in avail_calls
+    )
+    stored = {
+        (r["match_id"], r["dataset"]): r["availability"]
+        for r in manager.tables[("bronze", typed.MATCH_AVAILABILITY_TABLE)].to_pylist()
+    }
+    assert stored[("match-a", "lineups")] == "restricted"
+    assert stored[("match-a", "match_events")] == "empty"
+    assert stored[("match-b", "lineups")] == "empty"
+    assert stored[("match-b", "match_events")] == "restricted"
 
 
 @pytest.mark.unit
@@ -478,13 +817,19 @@ def test_persist_matches_all_clear_batches_replace_each_table_only_once() -> Non
     )
 
     assert counts == [{"match_events": 0}, {"match_events": 0}]
-    assert [call["table"] for call in manager.writes] == [
-        "fbref_match_events",
-        "fbref_dataset_availability",
+    event_calls = [
+        call for call in manager.writes if call["table"] == "fbref_match_events"
     ]
-    assert manager.writes[0]["frame"].empty
-    assert "match-a" in manager.writes[0]["delete_filter"]
-    assert "match-b" in manager.writes[0]["delete_filter"]
+    assert len(event_calls) == 2
+    assert all(
+        call["mode"] == "replace_scope" and call["frame"].empty
+        for call in event_calls
+    )
+    assert [call["scope_filter"] for call in event_calls] == [
+        {"match_id": "match-a"},
+        {"match_id": "match-b"},
+    ]
+    assert manager.writes[-1]["table"] == "fbref_dataset_availability"
 
 
 @pytest.mark.unit
@@ -651,6 +996,41 @@ def test_persist_matches_preflights_late_target_value_coercion() -> None:
     assert secret not in str(captured.value)
     assert manager.writes == []
 
+    # Also reject Unicode non-ASCII digits (e.g. "²") and int64 overflow before any write.
+    for bad_int in ("²", "2²", 1e25, "99999999999999999999999"):
+        bad_item = _match_item(
+            "value-preflight",
+            {
+                "match_events": DatasetParseResult(
+                    "match_events",
+                    DatasetStatus.AVAILABLE,
+                    frame=pd.DataFrame({"match_id": ["value-preflight"]}),
+                ),
+                "match_player_stats": DatasetParseResult(
+                    "match_player_stats",
+                    DatasetStatus.AVAILABLE,
+                    frame=pd.DataFrame(
+                        {
+                            "match_id": ["value-preflight"],
+                            "numeric_metric": [bad_int],
+                        }
+                    ),
+                ),
+            },
+        )
+        with pytest.raises(ValueError) as bad_exc:
+            typed.FBrefTypedBronzeWriter(manager).persist_matches([bad_item])
+        assert "numeric_metric" in str(bad_exc.value)
+        assert "BIGINT" in str(bad_exc.value)
+        assert "²" not in str(bad_exc.value)
+        assert manager.writes == []
+
+    for overflow_int in (2**63, -(2**63) - 1):
+        with pytest.raises(ValueError, match="out of range"):
+            typed._validate_scalar_for_field(
+                overflow_int, pa.field("numeric_metric", pa.int64())
+            )
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
@@ -770,18 +1150,16 @@ def test_schedule_parse_and_retry_are_source_idempotent() -> None:
         "fbref_schedule",
         "fbref_schedule",
     ]
-    assert manager.writes[0]["delete_filter"] == manager.writes[1][
-        "delete_filter"
-    ]
-    assert "source_competition_id = 'new-cup'" in manager.writes[0][
-        "delete_filter"
-    ]
-    assert manager.writes[0]["staging_id"] != manager.writes[1][
-        "staging_id"
-    ]
-    assert all(
-        call["single_statement_replace"] for call in manager.writes
+    assert all(call["mode"] == "replace_scope" for call in manager.writes)
+    assert (
+        manager.writes[0]["scope_filter"]
+        == manager.writes[1]["scope_filter"]
+        == {
+            "source_competition_id": "new-cup",
+            "source_season_id": "edition-42",
+        }
     )
+    assert manager.writes[0]["batch_id"] != manager.writes[1]["batch_id"]
     assert manager.table_exists_calls == ["fbref_schedule"]
     assert manager.create_calls == ["fbref_schedule"]
     assert manager.get_columns_calls == ["fbref_schedule"]
@@ -978,8 +1356,11 @@ def test_empty_like_schedule_replaces_source_partition_with_zero_rows(
     call = manager.writes[0]
     assert call["table"] == "fbref_schedule"
     assert call["frame"].empty
-    assert "source_competition_id = '9'" in call["delete_filter"]
-    assert "source_season_id = '2025-2026'" in call["delete_filter"]
+    assert call["mode"] == "replace_scope"
+    assert call["scope_filter"] == {
+        "source_competition_id": "9",
+        "source_season_id": "2025-2026",
+    }
     assert manager.columns["fbref_schedule"] == {
         "league": "VARCHAR",
         "season": "BIGINT",
@@ -1130,12 +1511,23 @@ def test_match_compatibility_tables_commit_availability_marker_last() -> None:
     assert manager.writes[-2]["table"] == "fbref_match_player_stats"
     assert manager.writes[-1]["table"] == "fbref_dataset_availability"
     assert all(
-        call["delete_filter"].startswith("match_id = '0701e218'")
+        call["mode"] == "append" and call["batch_id"] == "match-run"
         for call in manager.writes
     )
-    staging_ids = [call["staging_id"] for call in manager.writes]
-    assert len(staging_ids) == len(set(staging_ids))
-    assert all(value.startswith("fbref_") for value in staging_ids)
+
+    manager.writes.clear()
+    writer.persist_match(
+        parsed,
+        match_id="0701e218",
+        context=context,
+        run_id="match-run-replay",
+        target_identity="match:0701e218",
+    )
+    assert all(
+        call["scope_filter"] == {"match_id": "0701e218"}
+        for call in manager.writes
+    )
+    assert manager.writes[-1]["mode"] == "upsert_scope"
 
 
 @pytest.mark.unit
@@ -1373,9 +1765,10 @@ def test_empty_match_replaces_each_dataset_and_availability_last() -> None:
 
     assert counts == {name: 0 for name in typed.MATCH_DATASET_TABLES}
     assert all(
-        call["delete_filter"].startswith("match_id = 'empty-match'")
-        for call in manager.writes
+        call["scope_filter"] == {"match_id": "empty-match"}
+        for call in manager.writes[:-1]
     )
+    assert manager.writes[-1]["mode"] == "append"
     assert not any(
         call["table"] == "fbref_match_officials"
         for call in manager.writes
@@ -1467,7 +1860,8 @@ def test_match_does_not_clear_disabled_or_unparsed_datasets() -> None:
     assert set(availability["dataset"]) == {
         "lineups", "match_player_stats"
     }
-    assert "match_managers" not in availability_call["delete_filter"]
+    assert availability_call["mode"] == "append"
+    assert availability_call["natural_key"] == ()
 
 
 @pytest.mark.unit
@@ -1578,7 +1972,12 @@ def test_season_standard_page_reuses_existing_pure_finders() -> None:
         "fbref_team_stats",
     }
     assert all(
-        "source_season_id = '2025-2026'" in call["delete_filter"]
+        call["mode"] == "replace_scope"
+        and call["scope_filter"]
+        == {
+            "source_competition_id": "9",
+            "source_season_id": "2025-2026",
+        }
         for call in manager.writes
     )
 
