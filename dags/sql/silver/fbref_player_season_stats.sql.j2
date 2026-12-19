@@ -1,0 +1,221 @@
+{%- set _control_run_id_sql = "'" ~ (control_run_id | string | trim | replace("'", "''")) ~ "'" -%}
+{%- macro season_slug_expr(col) -%}
+CASE
+    WHEN REGEXP_LIKE(TRIM({{ col }}), '^\d{4}[-–]\d{4}$')
+        THEN SUBSTR(TRIM({{ col }}), 3, 2) || SUBSTR(TRIM({{ col }}), 8, 2)
+    ELSE TRIM({{ col }})
+END
+{%- endmacro -%}
+{%- macro try_int(expr) -%}
+TRY_CAST(TRY_CAST(NULLIF(REPLACE(REPLACE(TRIM({{ expr }}), ',', ''), '−', '-'), '') AS DOUBLE) AS INTEGER)
+{%- endmacro -%}
+{%- macro try_double(expr) -%}
+TRY_CAST(NULLIF(REPLACE(REPLACE(TRIM({{ expr }}), ',', ''), '−', '-'), '') AS DOUBLE)
+{%- endmacro -%}
+-- silver.fbref_player_season_stats — сезонная базовая статистика игроков FBref (#2715, эпик #2712).
+-- Схема-истина: configs/medallion/fbref_silver/core_schema.yaml (tables.fbref_player_season_stats).
+-- Последняя _batch_id на (source_competition_id, source_season_id) против раздутия #2097.
+-- Pure SELECT: DDL и _silver_created_at добавляет раннер.
+WITH
+target_scope AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        season,
+        legacy_league,
+        competition_name
+    FROM (
+        SELECT
+            NULLIF(TRIM(s.source_competition_id), '') AS source_competition_id,
+            NULLIF(TRIM(s.source_season_id), '') AS source_season_id,
+            {{ season_slug_expr('s.source_season_id') }} AS season,
+            NULLIF(TRIM(s.legacy_league), '') AS legacy_league,
+            NULLIF(TRIM(s.competition_name), '') AS competition_name,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    NULLIF(TRIM(s.source_competition_id), ''),
+                    NULLIF(TRIM(s.source_season_id), '')
+                ORDER BY
+                    CASE WHEN s.scope_kind = 'canonical' THEN 0 ELSE 1 END ASC,
+                    s.exported_at DESC,
+                    COALESCE(s.scope_hash, '') DESC
+            ) AS scope_rn
+        FROM iceberg.bronze.fbref_target_scope s
+        WHERE s.source = 'fbref'
+          AND s.control_run_id = {{ _control_run_id_sql }}
+          AND s.eligible_male = true
+          AND NULLIF(TRIM(s.source_competition_id), '') IS NOT NULL
+          AND NULLIF(TRIM(s.source_season_id), '') IS NOT NULL
+    ) d
+    WHERE scope_rn = 1
+),
+scoped AS (
+    SELECT
+        ts.source_competition_id,
+        ts.source_season_id,
+        COALESCE(NULLIF(TRIM(b.player_id), ''), 'name:' || TRIM(b.player)) AS player_key,
+        TRIM(b.squad) AS squad,
+        COALESCE(
+            NULLIF(TRIM(b.league), ''),
+            ts.legacy_league,
+            ts.competition_name,
+            'FBREF-' || ts.source_competition_id
+        ) AS league,
+        ts.season,
+        NULLIF(TRIM(b.player_id), '') AS player_id,
+        TRIM(b.player) AS player_name,
+        NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.nation, '')), '([A-Z]{3})$', 1), '') AS nation_code,
+        b.nation AS nation_raw,
+        NULLIF(TRIM(b.pos), '') AS position,
+        TRY_CAST(
+            NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.age, '')), '^(\d+)(?:-(\d+))?$', 1), '')
+            AS INTEGER
+        ) AS age_years,
+        TRY_CAST(
+            NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.age, '')), '^(\d+)-(\d+)$', 2), '')
+            AS INTEGER
+        ) AS age_days,
+        b.age AS age_raw,
+        {{ try_int('b.born') }} AS birth_year,
+        {{ try_int('b.mp') }} AS matches_played,
+        {{ try_int('b.starts') }} AS starts,
+        {{ try_int('b.min') }} AS minutes,
+        {{ try_double('b."90s"') }} AS minutes_90s,
+        {{ try_int('b.gls') }} AS goals,
+        {{ try_int('b.ast') }} AS assists,
+        {{ try_int('b."g+a"') }} AS goals_assists,
+        {{ try_int('b."g-pk"') }} AS non_penalty_goals,
+        {{ try_int('b.pk') }} AS penalty_goals,
+        {{ try_int('b.pkatt') }} AS penalty_attempts,
+        {{ try_int('b.crdy') }} AS yellow_cards,
+        {{ try_int('b.crdr') }} AS red_cards,
+        {{ try_double('b.gls_1') }} AS goals_per90,
+        {{ try_double('b.ast_1') }} AS assists_per90,
+        {{ try_double('b."g+a_1"') }} AS goals_assists_per90,
+        {{ try_double('b."g-pk_1"') }} AS non_penalty_goals_per90,
+        {{ try_double('b."g+a-pk"') }} AS non_penalty_goals_assists_per90,
+        COALESCE(b._batch_id, '') AS batch_key,
+        b._batch_id,
+        b._ingested_at,
+        b._source
+    FROM iceberg.bronze.fbref_player_stats b
+    INNER JOIN target_scope ts
+      ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+     AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+    WHERE NULLIF(TRIM(b.player), '') IS NOT NULL
+      AND NULLIF(TRIM(b.squad), '') IS NOT NULL
+),
+latest_batch AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        batch_key
+    FROM (
+        SELECT
+            source_competition_id,
+            source_season_id,
+            batch_key,
+            ROW_NUMBER() OVER (
+                PARTITION BY source_competition_id, source_season_id
+                ORDER BY MAX(_ingested_at) DESC, batch_key DESC
+            ) AS batch_rn
+        FROM scoped
+        GROUP BY source_competition_id, source_season_id, batch_key
+    ) b
+    WHERE batch_rn = 1
+),
+dedup AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        player_key,
+        squad,
+        league,
+        season,
+        player_id,
+        player_name,
+        nation_code,
+        nation_raw,
+        position,
+        age_years,
+        age_days,
+        age_raw,
+        birth_year,
+        matches_played,
+        starts,
+        minutes,
+        minutes_90s,
+        goals,
+        assists,
+        goals_assists,
+        non_penalty_goals,
+        penalty_goals,
+        penalty_attempts,
+        yellow_cards,
+        red_cards,
+        goals_per90,
+        assists_per90,
+        goals_assists_per90,
+        non_penalty_goals_per90,
+        non_penalty_goals_assists_per90,
+        _batch_id,
+        _ingested_at,
+        _source
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    s.source_competition_id,
+                    s.source_season_id,
+                    s.player_key,
+                    s.squad
+                ORDER BY
+                    s._ingested_at DESC,
+                    s.batch_key DESC
+            ) AS rn
+        FROM scoped s
+        INNER JOIN latest_batch lb
+          ON lb.source_competition_id = s.source_competition_id
+         AND lb.source_season_id = s.source_season_id
+         AND lb.batch_key = s.batch_key
+    ) d
+    WHERE rn = 1
+)
+SELECT
+    source_competition_id,
+    source_season_id,
+    player_key,
+    squad,
+    league,
+    season,
+    player_id,
+    player_name,
+    nation_code,
+    nation_raw,
+    position,
+    age_years,
+    age_days,
+    age_raw,
+    birth_year,
+    matches_played,
+    starts,
+    minutes,
+    minutes_90s,
+    goals,
+    assists,
+    goals_assists,
+    non_penalty_goals,
+    penalty_goals,
+    penalty_attempts,
+    yellow_cards,
+    red_cards,
+    goals_per90,
+    assists_per90,
+    goals_assists_per90,
+    non_penalty_goals_per90,
+    non_penalty_goals_assists_per90,
+    _batch_id AS _bronze_batch_id,
+    _ingested_at AS _bronze_ingested_at,
+    _source AS _bronze_source
+FROM dedup

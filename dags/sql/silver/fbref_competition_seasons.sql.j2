@@ -1,0 +1,106 @@
+{%- set _control_run_id_sql = "'" ~ (control_run_id | string | trim | replace("'", "''")) ~ "'" -%}
+{%- macro season_slug_expr(col) -%}
+CASE
+    WHEN REGEXP_LIKE(TRIM({{ col }}), '^\d{4}[-–]\d{4}$')
+        THEN SUBSTR(TRIM({{ col }}), 3, 2) || SUBSTR(TRIM({{ col }}), 8, 2)
+    ELSE TRIM({{ col }})
+END
+{%- endmacro -%}
+-- silver.fbref_competition_seasons — справочник разрешённых турниров и сезонов FBref (#2715, эпик #2712).
+-- Схема-истина: configs/medallion/fbref_silver/core_schema.yaml (tables.fbref_competition_seasons).
+-- Источник: последнее валидное поколение iceberg.bronze.fbref_target_scope на control_run_id (eligible_male = true).
+-- Pure SELECT: DDL и _silver_created_at добавляет раннер.
+WITH
+dedup AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        league,
+        season,
+        canonical_season_id,
+        competition_name,
+        season_label,
+        legacy_season,
+        season_is_current,
+        competition_crawl_state,
+        competition_lifecycle_state,
+        competition_present,
+        season_lifecycle_state,
+        season_present,
+        direct_match_only,
+        is_youth_by_name,
+        control_run_id,
+        scope_hash,
+        exported_at,
+        source
+    FROM (
+        SELECT
+            NULLIF(TRIM(s.source_competition_id), '') AS source_competition_id,
+            NULLIF(TRIM(s.source_season_id), '') AS source_season_id,
+            COALESCE(
+                NULLIF(TRIM(s.legacy_league), ''),
+                NULLIF(TRIM(s.competition_name), ''),
+                'FBREF-' || NULLIF(TRIM(s.source_competition_id), '')
+            ) AS league,
+            {{ season_slug_expr('s.source_season_id') }} AS season,
+            NULLIF(TRIM(s.canonical_season_id), '') AS canonical_season_id,
+            NULLIF(TRIM(s.competition_name), '') AS competition_name,
+            NULLIF(TRIM(s.season_label), '') AS season_label,
+            s.legacy_season,
+            s.season_is_current,
+            NULLIF(TRIM(s.competition_crawl_state), '') AS competition_crawl_state,
+            NULLIF(TRIM(s.competition_lifecycle_state), '') AS competition_lifecycle_state,
+            s.competition_present,
+            NULLIF(TRIM(s.season_lifecycle_state), '') AS season_lifecycle_state,
+            s.season_present,
+            s.direct_match_only,
+            REGEXP_LIKE(
+                LOWER(COALESCE(s.competition_name, '')),
+                '\b(u17|u19|u21|u23|youth|reserve)\b|premier league 2'
+            ) AS is_youth_by_name,
+            TRIM(s.control_run_id) AS control_run_id,
+            TRIM(s.scope_hash) AS scope_hash,
+            s.exported_at,
+            s.source,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    NULLIF(TRIM(s.source_competition_id), ''),
+                    NULLIF(TRIM(s.source_season_id), '')
+                ORDER BY
+                    CASE WHEN s.scope_kind = 'canonical' THEN 0 ELSE 1 END ASC,
+                    s.exported_at DESC,
+                    COALESCE(s.scope_hash, '') DESC
+            ) AS scope_rn
+        FROM iceberg.bronze.fbref_target_scope s
+        WHERE s.source = 'fbref'
+          AND s.control_run_id = {{ _control_run_id_sql }}
+          AND s.eligible_male = true
+          AND NULLIF(TRIM(s.source_competition_id), '') IS NOT NULL
+          AND NULLIF(TRIM(s.source_season_id), '') IS NOT NULL
+    ) d
+    WHERE scope_rn = 1
+)
+SELECT
+    source_competition_id,
+    source_season_id,
+    league,
+    season,
+    canonical_season_id,
+    competition_name,
+    season_label,
+    legacy_season,
+    season_is_current,
+    competition_crawl_state,
+    competition_lifecycle_state,
+    competition_present,
+    season_lifecycle_state,
+    season_present,
+    direct_match_only,
+    is_youth_by_name,
+    control_run_id,
+    scope_hash,
+    exported_at,
+    control_run_id AS _bronze_batch_id,
+    exported_at AS _bronze_ingested_at,
+    source AS _bronze_source
+FROM dedup

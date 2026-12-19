@@ -1,0 +1,196 @@
+{%- set _control_run_id_sql = "'" ~ (control_run_id | string | trim | replace("'", "''")) ~ "'" -%}
+{%- macro season_slug_expr(col) -%}
+CASE
+    WHEN REGEXP_LIKE(TRIM({{ col }}), '^\d{4}[-–]\d{4}$')
+        THEN SUBSTR(TRIM({{ col }}), 3, 2) || SUBSTR(TRIM({{ col }}), 8, 2)
+    ELSE TRIM({{ col }})
+END
+{%- endmacro -%}
+-- silver.fbref_standings — турнирные таблицы FBref (#2715, #1330, эпик #2712).
+-- Схема-истина: configs/medallion/fbref_silver/core_schema.yaml (tables.fbref_standings).
+-- Источник: типизированная iceberg.bronze.fbref_standings (без сканирования fbref_table_cells).
+-- Последняя _batch_id на (source_competition_id, source_season_id) против раздутия #2097.
+-- Pure SELECT: DDL и _silver_created_at добавляет раннер.
+WITH
+target_scope AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        season,
+        legacy_league,
+        competition_name
+    FROM (
+        SELECT
+            NULLIF(TRIM(s.source_competition_id), '') AS source_competition_id,
+            NULLIF(TRIM(s.source_season_id), '') AS source_season_id,
+            {{ season_slug_expr('s.source_season_id') }} AS season,
+            NULLIF(TRIM(s.legacy_league), '') AS legacy_league,
+            NULLIF(TRIM(s.competition_name), '') AS competition_name,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    NULLIF(TRIM(s.source_competition_id), ''),
+                    NULLIF(TRIM(s.source_season_id), '')
+                ORDER BY
+                    CASE WHEN s.scope_kind = 'canonical' THEN 0 ELSE 1 END ASC,
+                    s.exported_at DESC,
+                    COALESCE(s.scope_hash, '') DESC
+            ) AS scope_rn
+        FROM iceberg.bronze.fbref_target_scope s
+        WHERE s.source = 'fbref'
+          AND s.control_run_id = {{ _control_run_id_sql }}
+          AND s.eligible_male = true
+          AND NULLIF(TRIM(s.source_competition_id), '') IS NOT NULL
+          AND NULLIF(TRIM(s.source_season_id), '') IS NOT NULL
+    ) d
+    WHERE scope_rn = 1
+),
+scoped AS (
+    SELECT
+        ts.source_competition_id,
+        ts.source_season_id,
+        TRIM(b.source_table_id) AS source_table_id,
+        COALESCE(TRIM(b.source_table_caption), '') AS table_caption_key,
+        COALESCE(NULLIF(TRIM(b.team_id), ''), 'name:' || TRIM(b.team)) AS team_key,
+        COALESCE(
+            NULLIF(TRIM(b.league), ''),
+            ts.legacy_league,
+            ts.competition_name,
+            'FBREF-' || ts.source_competition_id
+        ) AS league,
+        ts.season,
+        NULLIF(TRIM(b.source_table_caption), '') AS source_table_caption,
+        b.source_row_index,
+        TRIM(b.source_target_id) AS source_target_id,
+        NULLIF(TRIM(b.team_id), '') AS team_id,
+        TRIM(b.team) AS team_name,
+        TRY_CAST(b.rank AS INTEGER) AS rank,
+        TRY_CAST(b.games AS INTEGER) AS games,
+        TRY_CAST(b.wins AS INTEGER) AS wins,
+        TRY_CAST(b.ties AS INTEGER) AS draws,
+        TRY_CAST(b.losses AS INTEGER) AS losses,
+        TRY_CAST(b.goals_for AS INTEGER) AS goals_for,
+        TRY_CAST(b.goals_against AS INTEGER) AS goals_against,
+        TRY_CAST(b.goal_diff AS INTEGER) AS goal_diff,
+        TRY_CAST(b.points AS INTEGER) AS points,
+        b.points_avg,
+        b.xg_for,
+        b.xg_against,
+        b.xg_diff,
+        NULLIF(TRIM(b.notes), '') AS notes,
+        COALESCE(b._batch_id, '') AS batch_key,
+        b._batch_id,
+        b._ingested_at,
+        b._source
+    FROM iceberg.bronze.fbref_standings b
+    INNER JOIN target_scope ts
+      ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+     AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+    WHERE NULLIF(TRIM(b.source_table_id), '') IS NOT NULL
+      AND NULLIF(TRIM(b.team), '') IS NOT NULL
+      AND b.source_row_index IS NOT NULL
+      AND NULLIF(TRIM(b.source_target_id), '') IS NOT NULL
+),
+latest_batch AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        batch_key
+    FROM (
+        SELECT
+            source_competition_id,
+            source_season_id,
+            batch_key,
+            ROW_NUMBER() OVER (
+                PARTITION BY source_competition_id, source_season_id
+                ORDER BY MAX(_ingested_at) DESC, batch_key DESC
+            ) AS batch_rn
+        FROM scoped
+        GROUP BY source_competition_id, source_season_id, batch_key
+    ) b
+    WHERE batch_rn = 1
+),
+dedup AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        source_table_id,
+        table_caption_key,
+        team_key,
+        league,
+        season,
+        source_table_caption,
+        source_row_index,
+        source_target_id,
+        team_id,
+        team_name,
+        rank,
+        games,
+        wins,
+        draws,
+        losses,
+        goals_for,
+        goals_against,
+        goal_diff,
+        points,
+        points_avg,
+        xg_for,
+        xg_against,
+        xg_diff,
+        notes,
+        _batch_id,
+        _ingested_at,
+        _source
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    s.source_competition_id,
+                    s.source_season_id,
+                    s.source_table_id,
+                    s.table_caption_key,
+                    s.team_key
+                ORDER BY
+                    s._ingested_at DESC,
+                    s.batch_key DESC,
+                    s.source_row_index ASC
+            ) AS rn
+        FROM scoped s
+        INNER JOIN latest_batch lb
+          ON lb.source_competition_id = s.source_competition_id
+         AND lb.source_season_id = s.source_season_id
+         AND lb.batch_key = s.batch_key
+    ) d
+    WHERE rn = 1
+)
+SELECT
+    source_competition_id,
+    source_season_id,
+    source_table_id,
+    table_caption_key,
+    team_key,
+    league,
+    season,
+    source_table_caption,
+    source_row_index,
+    source_target_id,
+    team_id,
+    team_name,
+    rank,
+    games,
+    wins,
+    draws,
+    losses,
+    goals_for,
+    goals_against,
+    goal_diff,
+    points,
+    points_avg,
+    xg_for,
+    xg_against,
+    xg_diff,
+    notes,
+    _batch_id AS _bronze_batch_id,
+    _ingested_at AS _bronze_ingested_at,
+    _source AS _bronze_source
+FROM dedup
