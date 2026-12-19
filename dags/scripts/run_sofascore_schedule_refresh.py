@@ -700,6 +700,10 @@ def overdue_partitions(*, recent: bool = False) -> dict[tuple[str, str], Optiona
     }
 
 
+_DEFAULT_BRONZE_PARTITIONS = bronze_partitions
+_DEFAULT_OVERDUE_PARTITIONS = overdue_partitions
+
+
 def shared_partitions(snapshot: Mapping[str, Any]) -> set[tuple[str, str]]:
     """Partitions that more than one source season of the snapshot writes into."""
 
@@ -1463,12 +1467,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         idle_runs = read_idle_runs(cursor_path)
         interrupted_runs = read_interrupted_runs(cursor_path)
         interrupted_by = read_interrupted_by(cursor_path)
-        known, due, played = bronze_partitions(args.window_hours)
-        overdue = overdue_partitions()
-        if overdue:
-            all_targets = current_season_targets(snapshot, exclude, debt_partitions=overdue)
-            digest = targets_digest(all_targets)
-        recent_debt = overdue_partitions(recent=True) if overdue else {}
+        from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+        if (
+            use_pyiceberg_bronze_writer()
+            and bronze_partitions is _DEFAULT_BRONZE_PARTITIONS
+            and overdue_partitions is _DEFAULT_OVERDUE_PARTITIONS
+        ):
+            from scrapers.sofascore.iceberg_reads import read_schedule_sweep_state
+
+            known, due, played, overdue, recent_debt = read_schedule_sweep_state(
+                int(args.window_hours),
+                seasons=current_season_slugs(),
+                grace_hours=PLAYED_GRACE_HOURS,
+                recent_days=OVERDUE_LOOKBACK_DAYS,
+            )
+            if overdue:
+                all_targets = current_season_targets(snapshot, exclude, debt_partitions=overdue)
+                digest = targets_digest(all_targets)
+        else:
+            known, due, played = bronze_partitions(args.window_hours)
+            overdue = overdue_partitions()
+            if overdue:
+                all_targets = current_season_targets(snapshot, exclude, debt_partitions=overdue)
+                digest = targets_digest(all_targets)
+            recent_debt = overdue_partitions(recent=True) if overdue else {}
         backlog = set(overdue) - set(recent_debt)
         # Seasons cut short by the page bound last run come first: Bronze
         # already knows their partition, so nothing else would pick them up.
