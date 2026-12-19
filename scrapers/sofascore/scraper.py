@@ -721,12 +721,15 @@ class SofaScoreScraper(SoccerdataScraper):
         """
         from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
 
-        uses_pyiceberg = getattr(self._iceberg_writer, 'uses_pyiceberg', None)
-        pyiceberg_active = (
-            uses_pyiceberg(database='bronze', table='sofascore_lineups')
-            if callable(uses_pyiceberg)
-            else use_pyiceberg_bronze_writer()
-        )
+        writer_obj = getattr(self, '_iceberg_writer', None)
+        if writer_obj is None:
+            pyiceberg_active = use_pyiceberg_bronze_writer()
+        else:
+            uses_pyiceberg = getattr(writer_obj, 'uses_pyiceberg', None)
+            pyiceberg_active = (
+                callable(uses_pyiceberg)
+                and uses_pyiceberg(database='bronze', table='sofascore_lineups') is True
+            )
         if pyiceberg_active:
             from scrapers.sofascore.iceberg_reads import read_observed_player_ids
 

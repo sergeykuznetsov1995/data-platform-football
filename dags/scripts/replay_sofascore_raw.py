@@ -389,8 +389,8 @@ def _load_scope(
             loaded_scope_records = _manifest_store_scope_records(store, scope)
             if loaded_scope_records is None:
                 raise ReplayScopeError(
-                    "manifest store must expose either list_for_scope() or a "
-                    "trino manager with _execute()"
+                    "manifest store must expose either list_for_scope() "
+                    "(pyiceberg/json) or a trino manager with _execute()"
                 )
             records = loaded_scope_records
     triple = (

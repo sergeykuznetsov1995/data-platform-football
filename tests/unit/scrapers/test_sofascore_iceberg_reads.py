@@ -862,3 +862,34 @@ def test_players_universe_runner_probes_and_traffic_telemetry_zero_trino(
     assert traffic_rows[0]["total_mb"] == 2.0
     assert traffic_rows[0]["request_count"] == 10
     assert trino_accounting.snapshot() == {"select": 0, "merge": 0, "other": 0}
+
+
+@pytest.mark.unit
+def test_resolve_player_ids_respects_custom_non_pyiceberg_writer_parity(monkeypatch):
+    """If a scraper instance swaps _iceberg_writer for a non-PyIceberg writer, read agrees with save."""
+    from types import SimpleNamespace
+    import scrapers.sofascore.iceberg_reads as iceberg_reads
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    scraper = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])
+    scraper._iceberg_writer = SimpleNamespace(catalog="iceberg")
+    monkeypatch.setattr(
+        iceberg_reads,
+        "read_observed_player_ids",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("PyIceberg read must not run when _iceberg_writer lacks uses_pyiceberg")
+        ),
+    )
+    try:
+        import trino.dbapi
+
+        monkeypatch.setattr(
+            trino.dbapi,
+            "connect",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("expected trino fallback")),
+        )
+    except ImportError:
+        pytest.skip("trino client not installed")
+
+    with pytest.raises(RuntimeError, match="expected trino fallback"):
+        scraper._resolve_player_ids_from_bronze("SS-17", "2526")
