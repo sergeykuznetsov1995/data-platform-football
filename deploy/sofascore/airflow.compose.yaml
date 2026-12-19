@@ -48,6 +48,11 @@ x-ss-airflow-common: &ss-airflow-common
     SOFASCORE_RAW_S3_ENDPOINT: seaweedfs:8333
     SOFASCORE_RAW_S3_SCHEME: http
     SOFASCORE_MANIFEST_BACKEND: trino
+    SOFASCORE_BRONZE_WRITER: ${SOFASCORE_BRONZE_WRITER:-trino}
+    ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
+    ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
+    S3_ENDPOINT: ${S3_ENDPOINT:-seaweedfs:8333}
+    S3_SCHEME: ${S3_SCHEME:-http}
     SOFASCORE_REGISTRY_PATH: /opt/airflow/configs/sofascore/tournaments.json
     # Verified-артефакт смонтирован ВНЕ configs/sofascore: вложенный file-bind под
     # read-only каталогом был виден в `docker inspect`, но отсутствовал в mountinfo
