@@ -10,6 +10,7 @@ import os
 import random
 import time
 import uuid
+import warnings
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -20,7 +21,7 @@ from scrapers.base.iceberg_writer import _pyiceberg_s3_properties
 
 logger = logging.getLogger(__name__)
 
-WriteMode = Literal["append", "replace_scope"]
+WriteMode = Literal["append", "replace_scope", "upsert_scope"]
 DedupPolicy = Literal["keep_last", "fail_on_conflict"]
 
 DEFAULT_COMPARE_IGNORE_COLUMNS: tuple[str, ...] = (
@@ -62,7 +63,7 @@ class WriteSpec:
             raise ValueError("database must not be empty")
         if not self.table or not self.table.strip():
             raise ValueError("table must not be empty")
-        if self.mode not in {"append", "replace_scope"}:
+        if self.mode not in {"append", "replace_scope", "upsert_scope"}:
             raise ValueError(f"Unsupported write mode: {self.mode!r}")
         if self.dedup_policy not in {"keep_last", "fail_on_conflict"}:
             raise ValueError(f"Unsupported dedup_policy: {self.dedup_policy!r}")
@@ -75,8 +76,10 @@ class WriteSpec:
             or not 0.0 < float(self.min_replace_ratio) <= 1.0
         ):
             raise ValueError("min_replace_ratio must be finite in (0.0, 1.0]")
-        if self.mode == "replace_scope" and not self.scope_filter:
-            raise ValueError("replace_scope requires a non-empty scope_filter")
+        if self.mode in {"replace_scope", "upsert_scope"} and not self.scope_filter:
+            raise ValueError(f"{self.mode} requires a non-empty scope_filter")
+        if self.mode == "upsert_scope" and not self.natural_key:
+            raise ValueError("upsert_scope requires a non-empty natural_key")
         if any(not col or not col.strip() for col in self.natural_key):
             raise ValueError("natural_key must not contain empty column names")
 
@@ -94,6 +97,11 @@ class WriteResult:
     skipped_idempotent: bool
     snapshot_id: int | None
     batch_id: str
+
+    @property
+    def committed(self) -> bool:
+        """True when an Iceberg snapshot was committed (not skipped idempotently)."""
+        return not self.skipped_idempotent
 
 
 def _parse_iso_datetime(value: Any) -> datetime:
@@ -335,6 +343,57 @@ def _canonical_arrow_rows(
     return rendered
 
 
+def _deduplicate_aligned_arrow(
+    table: pa.Table,
+    natural_key: Sequence[str],
+    *,
+    policy: DedupPolicy,
+    ignore_columns: Sequence[str],
+) -> tuple[pa.Table, set[tuple[Any, ...]]]:
+    """Ensure natural keys remain unique after Arrow schema coercion."""
+    row_count = table.num_rows
+    if row_count == 0:
+        return table, set()
+    key_cols = {col: table[col].to_pylist() for col in natural_key}
+    keys: list[tuple[Any, ...]] = []
+    for idx in range(row_count):
+        parts: list[Any] = []
+        for col in natural_key:
+            norm = _normalize_scalar(key_cols[col][idx])
+            if norm is None:
+                raise ValueError(f"Natural key column {col!r} must not be null/NaN")
+            parts.append(norm)
+        keys.append(tuple(parts))
+
+    key_set = set(keys)
+    if len(key_set) == row_count:
+        return table, key_set
+
+    ignored = frozenset(ignore_columns)
+    comp_cols = [name for name in table.column_names if name not in ignored]
+    comp_data = {col: table[col].to_pylist() for col in comp_cols}
+    ordered_keys: list[tuple[Any, ...]] = []
+    idx_by_key: dict[tuple[Any, ...], int] = {}
+    fp_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+    for idx, key in enumerate(keys):
+        comparable = {col: _normalize_scalar(comp_data[col][idx]) for col in comp_cols}
+        if key not in idx_by_key:
+            ordered_keys.append(key)
+            idx_by_key[key] = idx
+            fp_by_key[key] = comparable
+            continue
+        if policy == "fail_on_conflict" and fp_by_key[key] != comparable:
+            raise NaturalKeyConflictError(
+                f"Conflicting payloads for natural key {tuple(natural_key)}={key}"
+            )
+        idx_by_key[key] = idx
+        fp_by_key[key] = comparable
+
+    chosen = [idx_by_key[key] for key in ordered_keys]
+    return table.take(pa.array(chosen, type=pa.int64())), key_set
+
+
 class PyIcebergBronzeWriter:
     """Direct PyIceberg writer with completeness guard, dedup, and idempotent commits."""
 
@@ -488,6 +547,37 @@ class PyIcebergBronzeWriter:
             ).to_arrow()
         return target.scan(selected_fields=selected_fields).to_arrow()
 
+    def scan_keys(
+        self,
+        database: str,
+        table: str,
+        columns: Sequence[str],
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> pa.Table:
+        """Project only requested *columns* via PyIceberg scan for fast manifest/key loading."""
+        if isinstance(columns, (str, bytes)):
+            raise TypeError("columns must be a sequence of column names, not str/bytes")
+        if not columns:
+            raise ValueError("columns must not be empty")
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for col in columns:
+            if not isinstance(col, str) or not col.strip():
+                raise ValueError("columns must contain non-empty column name strings")
+            if col.strip() == "*":
+                raise ValueError("scan_keys requires explicit column names, not '*'")
+            if col not in seen:
+                seen.add(col)
+                normalized.append(col)
+        projected = tuple(normalized)
+        arrow_table = self.scan_table(
+            database,
+            table,
+            row_filter=scope_filter,
+            selected_fields=projected,
+        )
+        return arrow_table.select(normalized)
+
     def _current_snapshot_id(self, target) -> int | None:
         snapshot = target.current_snapshot()
         return int(snapshot.snapshot_id) if snapshot is not None else None
@@ -515,6 +605,15 @@ class PyIcebergBronzeWriter:
             try:
                 if spec.mode == "replace_scope":
                     return self._commit_replace_scope(
+                        deduped,
+                        spec=spec,
+                        rows_input=rows_input,
+                        rows_deduped=rows_deduped,
+                        batch_id=batch_id,
+                        table_fqn=table_fqn,
+                    )
+                if spec.mode == "upsert_scope":
+                    return self._commit_upsert_scope(
                         deduped,
                         spec=spec,
                         rows_input=rows_input,
@@ -654,6 +753,170 @@ class PyIcebergBronzeWriter:
             rows_input=rows_input,
             rows_deduped=rows_deduped,
             rows_written=aligned_arrow.num_rows,
+            existing_scope_rows=existing_count,
+            skipped_idempotent=False,
+            snapshot_id=self._current_snapshot_id(refreshed),
+            batch_id=batch_id,
+        )
+
+    def _commit_upsert_scope(
+        self,
+        deduped: list[dict[str, Any]],
+        *,
+        spec: WriteSpec,
+        rows_input: int,
+        rows_deduped: int,
+        batch_id: str,
+        table_fqn: str,
+    ) -> WriteResult:
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        expr = scope_filter_expression(spec.scope_filter)
+        if deduped:
+            for idx, row in enumerate(deduped):
+                for col in spec.scope_filter:
+                    if col not in row:
+                        raise ValueError(
+                            f"upsert_scope row[{idx}] is missing scope column {col!r}"
+                        )
+
+        target = self.load_table(spec.database, spec.table)
+        target_pa_schema = schema_to_pyarrow(target.schema())
+        schema_cols = frozenset(target_pa_schema.names)
+
+        missing_scope = [col for col in spec.scope_filter if col not in schema_cols]
+        if missing_scope:
+            raise ValueError(
+                f"upsert_scope scope_filter columns not in {table_fqn} schema: {missing_scope}"
+            )
+        missing_nk = [col for col in spec.natural_key if col not in schema_cols]
+        if missing_nk:
+            raise ValueError(
+                f"upsert_scope natural_key columns not in {table_fqn} schema: {missing_nk}"
+            )
+
+        if rows_deduped == 0:
+            existing_count = (
+                target.scan(row_filter=expr, selected_fields=spec.natural_key)
+                .to_arrow()
+                .num_rows
+            )
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode=spec.mode,
+                rows_input=rows_input,
+                rows_deduped=0,
+                rows_written=0,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=True,
+                snapshot_id=self._current_snapshot_id(target),
+                batch_id=batch_id,
+            )
+
+        incoming_arrow = rows_to_aligned_arrow(deduped, target_pa_schema)
+        for col, raw_exp in spec.scope_filter.items():
+            exp_norm = _normalize_scalar(
+                _convert_column_values(
+                    [raw_exp], target_pa_schema.field(col)
+                ).to_pylist()[0]
+            )
+            actual_values = incoming_arrow[col].to_pylist()
+            for idx, raw_act in enumerate(actual_values):
+                act_norm = _normalize_scalar(raw_act)
+                if act_norm != exp_norm:
+                    raise ValueError(
+                        f"upsert_scope row[{idx}] column {col!r}={act_norm!r} "
+                        f"does not match scope_filter={exp_norm!r}"
+                    )
+
+        incoming_arrow, incoming_key_set = _deduplicate_aligned_arrow(
+            incoming_arrow,
+            spec.natural_key,
+            policy=spec.dedup_policy,
+            ignore_columns=spec.compare_ignore_columns,
+        )
+
+        existing_raw = target.scan(row_filter=expr).to_arrow()
+        existing_count = existing_raw.num_rows
+
+        if existing_count == 0:
+            merged_arrow = incoming_arrow
+        else:
+            existing_aligned = existing_raw.select(target_pa_schema.names).cast(
+                target_pa_schema
+            )
+            ext_key_cols = {
+                col: existing_aligned[col].to_pylist() for col in spec.natural_key
+            }
+            keep_indices: list[int] = []
+            replace_indices: list[int] = []
+            matched_keys: set[tuple[Any, ...]] = set()
+            for idx in range(existing_count):
+                key = tuple(
+                    _normalize_scalar(ext_key_cols[col][idx]) for col in spec.natural_key
+                )
+                if key in incoming_key_set:
+                    replace_indices.append(idx)
+                    matched_keys.add(key)
+                else:
+                    keep_indices.append(idx)
+
+            if (
+                len(replace_indices) == incoming_arrow.num_rows
+                and len(matched_keys) == incoming_arrow.num_rows
+            ):
+                replaced_existing = existing_aligned.take(
+                    pa.array(replace_indices, type=pa.int64())
+                )
+                if _canonical_arrow_rows(
+                    replaced_existing, ignore_columns=spec.compare_ignore_columns
+                ) == _canonical_arrow_rows(
+                    incoming_arrow, ignore_columns=spec.compare_ignore_columns
+                ):
+                    return WriteResult(
+                        table_fqn=table_fqn,
+                        mode=spec.mode,
+                        rows_input=rows_input,
+                        rows_deduped=incoming_arrow.num_rows,
+                        rows_written=0,
+                        existing_scope_rows=existing_count,
+                        skipped_idempotent=True,
+                        snapshot_id=self._current_snapshot_id(target),
+                        batch_id=batch_id,
+                    )
+
+            if not keep_indices:
+                merged_arrow = incoming_arrow
+            else:
+                kept_existing = existing_aligned.take(
+                    pa.array(keep_indices, type=pa.int64())
+                )
+                merged_arrow = pa.concat_tables([kept_existing, incoming_arrow])
+
+        props = {
+            "dpf.source": spec.source,
+            "dpf.operation": "upsert-scope",
+            "dpf.batch_id": batch_id,
+        }
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Delete operation did not match any records",
+                category=UserWarning,
+            )
+            target.overwrite(
+                merged_arrow,
+                overwrite_filter=expr,
+                snapshot_properties=props,
+            )
+
+        refreshed = self.load_table(spec.database, spec.table)
+        return WriteResult(
+            table_fqn=table_fqn,
+            mode=spec.mode,
+            rows_input=rows_input,
+            rows_deduped=incoming_arrow.num_rows,
+            rows_written=incoming_arrow.num_rows,
             existing_scope_rows=existing_count,
             skipped_idempotent=False,
             snapshot_id=self._current_snapshot_id(refreshed),

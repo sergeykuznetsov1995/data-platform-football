@@ -317,3 +317,426 @@ def test_replace_scope_allows_empty_clear_validates_scope_and_handles_binary(tmp
     assert res_clear.rows_written == 0
     assert writer.scan_table("bronze", "bin_table").num_rows == 0
     assert writer.load_table("bronze", "bin_table").current_snapshot().summary["dpf.source"] == "transfermarkt"
+
+
+@pytest.mark.unit
+def test_upsert_scope_validates_spec_and_scope_alignment(tmp_path):
+    with pytest.raises(ValueError, match="upsert_scope requires a non-empty scope_filter"):
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=("competition_id", "edition_id", "club_id"),
+            scope_filter={},
+            source="sofascore",
+        )
+
+    with pytest.raises(ValueError, match="upsert_scope requires a non-empty natural_key"):
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=(),
+            scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+            source="sofascore",
+        )
+
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    writer.ensure_table("bronze", "attendance", _TEST_SCHEMA)
+    spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="sofascore",
+    )
+    with pytest.raises(ValueError, match="does not match scope_filter"):
+        writer.commit_batch([_row("FR1", "2025", "11", 60000)], spec)
+    assert writer.scan_table("bronze", "attendance").num_rows == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_upsert_scope_inserts_updates_preserves_neighbors_and_idempotency(
+    tmp_path, partitioned
+):
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    part_cols = ("competition_id", "edition_id") if partitioned else ()
+    writer.ensure_table(
+        "bronze", "attendance", _TEST_SCHEMA, partition_columns=part_cols
+    )
+
+    spec_gb1 = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="sofascore",
+        batch_id="upsert-gb1-1",
+    )
+    spec_de1 = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "DE1", "edition_id": "2025"},
+        source="sofascore",
+        batch_id="upsert-de1-1",
+    )
+
+    # 1. Insert new keys into empty GB1/2025 and DE1/2025 scopes
+    res_init = writer.commit_batch(
+        [_row("GB1", "2025", "11", 60000), _row("GB1", "2025", "631", 40000)],
+        spec_gb1,
+    )
+    assert res_init.committed is True
+    assert res_init.skipped_idempotent is False
+    assert res_init.existing_scope_rows == 0
+    assert res_init.rows_written == 2
+    writer.commit_batch([_row("DE1", "2025", "27", 75000)], spec_de1)
+
+    snap_summary = writer.load_table("bronze", "attendance").current_snapshot().summary
+    assert snap_summary["dpf.operation"] == "upsert-scope"
+    assert snap_summary["total-delete-files"] == "0"
+    assert snap_summary["total-position-deletes"] == "0"
+
+    # 2. Partial upsert: update club 631 + insert new club 985, preserving neighbor club 11
+    res_partial = writer.commit_batch(
+        [
+            _row("GB1", "2025", "631", 41500, batch_id="b-2"),
+            _row("GB1", "2025", "985", 74000, batch_id="b-2"),
+        ],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=("competition_id", "edition_id", "club_id"),
+            scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+            source="sofascore",
+            batch_id="upsert-gb1-2",
+        ),
+    )
+    assert res_partial.committed is True
+    assert res_partial.skipped_idempotent is False
+    assert res_partial.existing_scope_rows == 2
+    assert res_partial.rows_written == 2
+
+    # 3. Single-row update inside 3-row scope preserves both neighbors (11 updated, 631 & 985 kept)
+    res_single = writer.commit_batch(
+        [_row("GB1", "2025", "11", 60704, batch_id="b-3")],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=("competition_id", "edition_id", "club_id"),
+            scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+            source="sofascore",
+            batch_id="upsert-gb1-3",
+        ),
+    )
+    assert res_single.committed is True
+    assert res_single.existing_scope_rows == 3
+    assert res_single.rows_written == 1
+
+    all_rows = writer.scan_table("bronze", "attendance").to_pylist()
+    assert {(r["competition_id"], r["club_id"]): r["spectators"] for r in all_rows} == {
+        ("GB1", "11"): 60704,
+        ("GB1", "631"): 41500,
+        ("GB1", "985"): 74000,
+        ("DE1", "27"): 75000,
+    }
+
+    # 4. Idempotent repeat (both partial subset and full scope with new metadata) writes 0 snapshots
+    snaps_before_repeat = len(list(writer.load_table("bronze", "attendance").snapshots()))
+    res_repeat_subset = writer.commit_batch(
+        [
+            _row(
+                "GB1",
+                "2025",
+                "631",
+                41500,
+                batch_id="b-repeat",
+                ingested_at="2026-12-19T12:00:00Z",
+            )
+        ],
+        spec_gb1,
+    )
+    assert res_repeat_subset.committed is False
+    assert res_repeat_subset.skipped_idempotent is True
+    assert res_repeat_subset.rows_written == 0
+    assert res_repeat_subset.existing_scope_rows == 3
+
+    res_repeat_empty = writer.commit_batch([], spec_gb1)
+    assert res_repeat_empty.committed is False
+    assert res_repeat_empty.skipped_idempotent is True
+    assert res_repeat_empty.rows_written == 0
+    assert res_repeat_empty.existing_scope_rows == 3
+    assert (
+        len(list(writer.load_table("bronze", "attendance").snapshots()))
+        == snaps_before_repeat
+    )
+
+
+@pytest.mark.unit
+def test_upsert_scope_intra_batch_duplicate_conflict_and_keep_last(tmp_path):
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    writer.ensure_table("bronze", "attendance", _TEST_SCHEMA)
+
+    base_spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="whoscored",
+        dedup_policy="fail_on_conflict",
+    )
+    writer.commit_batch([_row("GB1", "2025", "11", 60000)], base_spec)
+    snaps_before = len(list(writer.load_table("bronze", "attendance").snapshots()))
+
+    # Conflicting duplicate keys inside one batch fail closed without touching Iceberg
+    with pytest.raises(NaturalKeyConflictError):
+        writer.commit_batch(
+            [
+                _row("GB1", "2025", "631", 40000, batch_id="b-a"),
+                _row("GB1", "2025", "631", 41000, batch_id="b-b"),
+            ],
+            base_spec,
+        )
+    assert len(list(writer.load_table("bronze", "attendance").snapshots())) == snaps_before
+    assert [
+        (r["club_id"], r["spectators"])
+        for r in writer.scan_table("bronze", "attendance").to_pylist()
+    ] == [("11", 60000)]
+
+    # Exact duplicate payloads (differing only in ignored metadata) succeed under fail_on_conflict
+    res_same = writer.commit_batch(
+        [
+            _row("GB1", "2025", "631", 40000, batch_id="b-a"),
+            _row("GB1", "2025", "631", 40000, batch_id="b-b"),
+        ],
+        base_spec,
+    )
+    assert res_same.committed is True
+    assert res_same.rows_input == 2
+    assert res_same.rows_deduped == 1
+    assert res_same.rows_written == 1
+
+    # keep_last resolves intra-batch duplicate keys to the last row while keeping neighbors
+    keep_last_spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="whoscored",
+        dedup_policy="keep_last",
+    )
+    res_last = writer.commit_batch(
+        [
+            _row("GB1", "2025", "985", 70000),
+            _row("GB1", "2025", "985", 74000),
+        ],
+        keep_last_spec,
+    )
+    assert res_last.committed is True
+    assert res_last.rows_deduped == 1
+    by_club = {
+        r["club_id"]: r["spectators"]
+        for r in writer.scan_table("bronze", "attendance").to_pylist()
+    }
+    assert by_club == {"11": 60000, "631": 40000, "985": 74000}
+
+
+@pytest.mark.unit
+def test_upsert_scope_retries_commit_failed_and_rereads_fresh_scope(tmp_path):
+    base_factory = _sql_catalog_factory(tmp_path)
+    seed_writer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+    seed_writer.ensure_table(
+        "bronze",
+        "attendance",
+        _TEST_SCHEMA,
+        partition_columns=("competition_id", "edition_id"),
+    )
+    scope = {"competition_id": "GB1", "edition_id": "2025"}
+    seed_spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter=scope,
+        source="fotmob",
+        batch_id="seed-1",
+    )
+    seed_writer.commit_batch([_row("GB1", "2025", "11", 60000)], seed_spec)
+
+    # Inject one real concurrent commit into SqlCatalog right after attempt 1 loads its
+    # snapshot: attempt 1 hits a real CommitFailedException, and attempt 2 MUST reload
+    # the table and re-read the scope so concurrent club "631" is preserved.
+    injected = {"done": False}
+    sleeps: list[float] = []
+
+    class _RacingCatalogProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def load_table(self, identifier):
+            tbl = self._inner.load_table(identifier)
+            if not injected["done"]:
+                injected["done"] = True
+                concurrent_writer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+                concurrent_writer.commit_batch(
+                    [_row("GB1", "2025", "631", 40000, batch_id="concurrent-b")],
+                    WriteSpec(
+                        database="bronze",
+                        table="attendance",
+                        mode="upsert_scope",
+                        natural_key=("competition_id", "edition_id", "club_id"),
+                        scope_filter=scope,
+                        source="fotmob",
+                        batch_id="concurrent-1",
+                    ),
+                )
+            return tbl
+
+    racing_writer = PyIcebergBronzeWriter(
+        catalog_factory=lambda: _RacingCatalogProxy(base_factory()),
+        max_commit_retries=3,
+        retry_base_seconds=0.01,
+        retry_cap_seconds=0.05,
+        sleep=lambda s: sleeps.append(s),
+    )
+    res = racing_writer.commit_batch(
+        [
+            _row("GB1", "2025", "11", 61000, batch_id="retry-b"),
+            _row("GB1", "2025", "985", 74000, batch_id="retry-b"),
+        ],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=("competition_id", "edition_id", "club_id"),
+            scope_filter=scope,
+            source="fotmob",
+            batch_id="racing-1",
+        ),
+    )
+    assert len(sleeps) == 1
+    assert res.committed is True
+    assert res.existing_scope_rows == 2  # saw both "11" and concurrent "631" on retry!
+    assert res.rows_written == 2
+
+    final_rows = seed_writer.scan_table("bronze", "attendance", row_filter=scope).to_pylist()
+    assert {r["club_id"]: r["spectators"] for r in final_rows} == {
+        "11": 61000,
+        "631": 40000,
+        "985": 74000,
+    }
+
+    # Exhausting max_commit_retries=1 propagates CommitFailedException cleanly
+    always_conflicting = {"active": True}
+
+    class _AlwaysRacingProxy:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def load_table(self, identifier):
+            tbl = self._inner.load_table(identifier)
+            if always_conflicting["active"]:
+                PyIcebergBronzeWriter(catalog_factory=base_factory).commit_batch(
+                    [_row("GB1", "2025", "777", 30000)],
+                    seed_spec,
+                )
+            return tbl
+
+    single_try_writer = PyIcebergBronzeWriter(
+        catalog_factory=lambda: _AlwaysRacingProxy(base_factory()),
+        max_commit_retries=1,
+        sleep=lambda _s: None,
+    )
+    with pytest.raises(CommitFailedException):
+        single_try_writer.commit_batch([_row("GB1", "2025", "888", 25000)], seed_spec)
+
+
+@pytest.mark.unit
+def test_scan_keys_projects_only_requested_columns_and_filters_scope(tmp_path):
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    writer.ensure_table(
+        "bronze",
+        "attendance",
+        _TEST_SCHEMA,
+        partition_columns=("competition_id", "edition_id"),
+    )
+
+    for comp, edition, club, spec_val in (
+        ("GB1", "2025", "11", 60000),
+        ("GB1", "2025", "631", 40000),
+        ("GB1", "2024", "11", 59000),
+        ("DE1", "2025", "27", 75000),
+    ):
+        writer.commit_batch(
+            [_row(comp, edition, club, spec_val)],
+            WriteSpec(
+                database="bronze",
+                table="attendance",
+                mode="upsert_scope",
+                natural_key=("competition_id", "edition_id", "club_id"),
+                scope_filter={"competition_id": comp, "edition_id": edition},
+                source="transfermarkt",
+            ),
+        )
+
+    # Full-table key projection preserves requested column order and excludes wide columns
+    all_keys = writer.scan_keys(
+        "bronze", "attendance", ("club_id", "competition_id", "edition_id")
+    )
+    assert all_keys.column_names == ["club_id", "competition_id", "edition_id"]
+    assert "spectators" not in all_keys.column_names
+    assert "_batch_id" not in all_keys.column_names
+    assert {
+        (r["club_id"], r["competition_id"], r["edition_id"])
+        for r in all_keys.to_pylist()
+    } == {
+        ("11", "GB1", "2025"),
+        ("631", "GB1", "2025"),
+        ("11", "GB1", "2024"),
+        ("27", "DE1", "2025"),
+    }
+
+    # Scoped projection deduplicates repeated column names and filters rows
+    gb1_2025 = writer.scan_keys(
+        "bronze",
+        "attendance",
+        ["club_id", "edition_id", "club_id"],
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+    )
+    assert gb1_2025.column_names == ["club_id", "edition_id"]
+    assert {(r["club_id"], r["edition_id"]) for r in gb1_2025.to_pylist()} == {
+        ("11", "2025"),
+        ("631", "2025"),
+    }
+
+    # Empty scope keeps projected schema
+    empty_keys = writer.scan_keys(
+        "bronze",
+        "attendance",
+        ("competition_id", "club_id"),
+        scope_filter={"competition_id": "IT1"},
+    )
+    assert empty_keys.num_rows == 0
+    assert empty_keys.column_names == ["competition_id", "club_id"]
+
+    # Invalid column arguments fail fast
+    with pytest.raises(TypeError, match="not str/bytes"):
+        writer.scan_keys("bronze", "attendance", "club_id")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must not be empty"):
+        writer.scan_keys("bronze", "attendance", ())
+    with pytest.raises(ValueError, match="not '\\*'"):
+        writer.scan_keys("bronze", "attendance", ("*",))
+    with pytest.raises(ValueError, match="non-empty"):
+        writer.scan_keys("bronze", "attendance", ("club_id", " "))
