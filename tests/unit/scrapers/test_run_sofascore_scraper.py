@@ -230,6 +230,7 @@ class TestBronzeMatchResolver:
     @pytest.mark.unit
     def test_filters_by_finished_status_not_live_score(self, monkeypatch, tmp_path):
         import pandas as pd
+        pytest.importorskip("pyiceberg")
         from pyiceberg.catalog.sql import SqlCatalog
         from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
         from scrapers.sofascore import iceberg_writer

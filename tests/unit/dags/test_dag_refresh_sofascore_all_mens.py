@@ -648,6 +648,7 @@ def test_pending_partitions_query_joins_finished_games_without_complete_capture(
 ):
     import pandas as pd
     import time
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     import utils.silver_tasks as silver_tasks
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec

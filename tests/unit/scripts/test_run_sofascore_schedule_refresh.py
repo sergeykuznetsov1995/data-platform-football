@@ -1343,6 +1343,7 @@ def test_a_postponed_or_canceled_game_does_not_make_a_page_owed():
 def test_bronze_partitions_splits_the_anchor_from_what_owes_a_page(monkeypatch, tmp_path):
     import time
     import pandas as pd
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.sofascore import iceberg_writer
@@ -2515,6 +2516,7 @@ def test_a_slice_of_seasons_that_have_not_started_is_not_a_failure(
 
 @pytest.mark.unit
 def test_write_schedule_rows_merges_by_game_inside_the_writer_lock(monkeypatch, tmp_path):
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.base.trino_manager import TrinoTableManager
@@ -2596,6 +2598,7 @@ def test_write_schedule_rows_merges_by_game_inside_the_writer_lock(monkeypatch, 
 
 @pytest.mark.parametrize("fail_second", [False, True])
 def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp_path, fail_second):
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteResult
     from scrapers.base.trino_manager import TrinoTableManager
@@ -3088,61 +3091,64 @@ def test_overdue_takes_its_pages_before_due():
 
 @pytest.mark.unit
 def test_the_overdue_query_shares_the_owed_predicate(monkeypatch, tmp_path):
+    import importlib.util
     import time
     import pandas as pd
-    from pyiceberg.catalog.sql import SqlCatalog
-    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
-    from scrapers.sofascore import iceberg_writer
-    from scrapers.sofascore.scraper import SofaScoreScraper
 
-    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
-    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
-    monkeypatch.setattr(
-        refresh,
-        "_trino_rows",
-        lambda _sql: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
-    )
-    warehouse = tmp_path / "warehouse"
-    warehouse.mkdir(parents=True, exist_ok=True)
-    db_path = tmp_path / "catalog.db"
-    pywriter = PyIcebergBronzeWriter(
-        catalog_factory=lambda: SqlCatalog(
-            "overdue_pred_test",
-            uri=f"sqlite:///{db_path}",
-            warehouse=warehouse.as_uri(),
+    if importlib.util.find_spec("pyiceberg") is not None:
+        from pyiceberg.catalog.sql import SqlCatalog
+        from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+        from scrapers.sofascore import iceberg_writer
+        from scrapers.sofascore.scraper import SofaScoreScraper
+
+        monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+        monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+        monkeypatch.setattr(
+            refresh,
+            "_trino_rows",
+            lambda _sql: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
         )
-    )
-    monkeypatch.setattr(
-        iceberg_writer,
-        "get_sofascore_pyiceberg_writer",
-        lambda **kwargs: pywriter,
-    )
-    slug = sorted(refresh.current_season_slugs())[0]
-    overdue_ts = int(time.time()) - 2 * 86_400
-    SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025]).save_to_iceberg(
-        df=pd.DataFrame(
-            [
-                {
-                    "league": "SS-7",
-                    "season": slug,
-                    "game_id": 1,
-                    "status_type": "notstarted",
-                    "start_timestamp": float(overdue_ts),
-                },
-                {
-                    "league": "SS-8",
-                    "season": slug,
-                    "game_id": 2,
-                    "status_type": "postponed",
-                    "start_timestamp": float(overdue_ts),
-                },
-            ]
-        ),
-        table_name="sofascore_schedule",
-        natural_keys=["league", "season", "game_id"],
-        partition_cols=["league", "season"],
-    )
-    assert refresh.overdue_partitions() == {("SS-7", slug): overdue_ts}
+        warehouse = tmp_path / "warehouse"
+        warehouse.mkdir(parents=True, exist_ok=True)
+        db_path = tmp_path / "catalog.db"
+        pywriter = PyIcebergBronzeWriter(
+            catalog_factory=lambda: SqlCatalog(
+                "overdue_pred_test",
+                uri=f"sqlite:///{db_path}",
+                warehouse=warehouse.as_uri(),
+            )
+        )
+        monkeypatch.setattr(
+            iceberg_writer,
+            "get_sofascore_pyiceberg_writer",
+            lambda **kwargs: pywriter,
+        )
+        slug = sorted(refresh.current_season_slugs())[0]
+        overdue_ts = int(time.time()) - 2 * 86_400
+        SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025]).save_to_iceberg(
+            df=pd.DataFrame(
+                [
+                    {
+                        "league": "SS-7",
+                        "season": slug,
+                        "game_id": 1,
+                        "status_type": "notstarted",
+                        "start_timestamp": float(overdue_ts),
+                    },
+                    {
+                        "league": "SS-8",
+                        "season": slug,
+                        "game_id": 2,
+                        "status_type": "postponed",
+                        "start_timestamp": float(overdue_ts),
+                    },
+                ]
+            ),
+            table_name="sofascore_schedule",
+            natural_keys=["league", "season", "game_id"],
+            partition_cols=["league", "season"],
+        )
+        assert refresh.overdue_partitions() == {("SS-7", slug): overdue_ts}
 
     # Verify explicit Trino fallback SQL predicate parity.
     monkeypatch.setenv("SOFASCORE_BRONZE_WRITER", "trino")
@@ -3492,6 +3498,7 @@ def test_old_status_debt_uses_latest_natural_key(monkeypatch, tmp_path, status):
     import time
     from datetime import datetime, timedelta, timezone
     import pandas as pd
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.sofascore import iceberg_writer

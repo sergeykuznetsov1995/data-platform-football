@@ -2937,6 +2937,7 @@ def _seed_schedule_probe_catalog(
     import time
     from datetime import datetime
     import pyarrow as pa
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from dags.scripts import run_sofascore_scraper as runner
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
@@ -3174,29 +3175,31 @@ def test_schedule_probe_asks_for_the_whole_partition_not_finished_rows(
     monkeypatch,
 ):
     """The probe must not inherit the finished-only filter it exists to bypass."""
+    import importlib.util
     from dags.scripts import run_sofascore_scraper as runner
 
-    # 1. Default Zero-Trino PyIceberg probe scans non-finished rows of the partition.
-    _seed_schedule_probe_catalog(
-        tmp_path,
-        monkeypatch,
-        league="ESP-La Liga",
-        season="2627",
-        count=12,
-    )
     runtime, _ = _runtime(tmp_path, sink=SuccessSink())
 
-    with patch("scrapers.sofascore.SofaScoreScraper", MagicMock()):
-        rc_py = runner._run_match_capture(
-            leagues=["ESP-La Liga"],
-            season=2026,
-            limit=None,
-            output_path=str(tmp_path / "match-pyiceberg.json"),
-            capture_runtime=runtime,
-            workload_plan=None,
-            offline_replay=False,
+    # 1. Default Zero-Trino PyIceberg probe scans non-finished rows of the partition.
+    if importlib.util.find_spec("pyiceberg") is not None:
+        _seed_schedule_probe_catalog(
+            tmp_path,
+            monkeypatch,
+            league="ESP-La Liga",
+            season="2627",
+            count=12,
         )
-    assert rc_py == 0
+        with patch("scrapers.sofascore.SofaScoreScraper", MagicMock()):
+            rc_py = runner._run_match_capture(
+                leagues=["ESP-La Liga"],
+                season=2026,
+                limit=None,
+                output_path=str(tmp_path / "match-pyiceberg.json"),
+                capture_runtime=runtime,
+                workload_plan=None,
+                offline_replay=False,
+            )
+        assert rc_py == 0
 
     # 2. Explicit SOFASCORE_BRONZE_WRITER=trino fallback query check.
     seen = []

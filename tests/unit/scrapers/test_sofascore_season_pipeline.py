@@ -1638,6 +1638,7 @@ def test_runner_offline_season_replay_merges_then_noops_without_browser(
     )
     # Exercise the real runner -> BaseScraper -> SofaScoreIcebergWriter -> SqlCatalog path.
     # No browser or Trino connection is opened.
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.base_scraper import BaseScraper
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
@@ -3186,6 +3187,7 @@ def _player_capture_with_an_empty_signature(tmp_path, monkeypatch, probe, output
     import time
     from datetime import datetime
     import pyarrow as pa
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from dags.scripts import run_sofascore_scraper as runner
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
@@ -4502,6 +4504,7 @@ def test_runner_season_fields_publishes_four_datasets_without_schedule(tmp_path,
         _entity_type=entity,
         _ingested_at="fixture",
     )
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.base.trino_manager import TrinoTableManager

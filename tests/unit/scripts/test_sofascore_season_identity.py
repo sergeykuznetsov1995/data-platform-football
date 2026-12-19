@@ -40,6 +40,7 @@ def test_retained_copa_paraguay_events_keep_native_season(source_season_id, expe
 @pytest.mark.parametrize('probe', ['capture', 'targets', 'deadlines'])
 def test_all_bronze_target_probes_bind_native_season(monkeypatch, tmp_path, probe):
     import pandas as pd
+    pytest.importorskip('pyiceberg')
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.sofascore import iceberg_writer

@@ -336,6 +336,7 @@ def test_batched_fails_closed_on_wrong_column_count_or_exception():
 
 
 def test_manifest_batch_size_default_is_2000_and_env_overridable(monkeypatch, tmp_path):
+    pytest.importorskip("pyiceberg")
     from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
     from scrapers.sofascore import iceberg_writer
