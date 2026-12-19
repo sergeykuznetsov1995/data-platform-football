@@ -732,8 +732,10 @@
         "league": "varchar",
         "match_id": "varchar",
         "reason": "varchar",
+        "review_after": "timestamp(6)",
         "season": "bigint",
         "source_competition_id": "varchar",
+        "source_observed_at": "timestamp(6)",
         "source_season_id": "varchar"
       }
     },
@@ -785,6 +787,7 @@
         "_entity_type": "varchar",
         "_ingested_at": "timestamp(6)",
         "_source": "varchar",
+        "formation": "varchar",
         "is_starter": "boolean",
         "league": "varchar",
         "match_id": "varchar",
@@ -793,9 +796,9 @@
         "player_id": "varchar",
         "position": "varchar",
         "season": "bigint",
-        "team": "varchar",
         "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "source_season_id": "varchar",
+        "team": "varchar"
       }
     },
     "bronze.fbref_match_events": {
@@ -813,34 +816,34 @@
         "season": "bigint",
         "secondary_player": "varchar",
         "secondary_player_id": "varchar",
-        "team": "varchar",
-        "team_side": "varchar",
         "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "source_season_id": "varchar",
+        "team": "varchar",
+        "team_side": "varchar"
       }
     },
     "bronze.fbref_match_keeper_stats": {
       "columns": {
-        "Age": "varchar",
-        "Min": "bigint",
-        "Nation": "varchar",
-        "Player": "varchar",
-        "Shot Stopping_GA": "bigint",
-        "Shot Stopping_Save%": "double",
-        "Shot Stopping_Saves": "bigint",
-        "Shot Stopping_SoTA": "bigint",
         "_batch_id": "varchar",
         "_entity_type": "varchar",
         "_ingested_at": "timestamp(6)",
         "_source": "varchar",
+        "age": "varchar",
         "league": "varchar",
         "match_id": "varchar",
+        "min": "bigint",
+        "nation": "varchar",
+        "player": "varchar",
         "player_id": "varchar",
         "season": "bigint",
-        "team": "varchar",
-        "team_side": "varchar",
+        "shot stopping_ga": "bigint",
+        "shot stopping_save%": "double",
+        "shot stopping_saves": "bigint",
+        "shot stopping_sota": "bigint",
         "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "source_season_id": "varchar",
+        "team": "varchar",
+        "team_side": "varchar"
       }
     },
     "bronze.fbref_match_managers": {
@@ -855,9 +858,36 @@
         "match_id": "varchar",
         "season": "bigint",
         "side": "varchar",
-        "team": "varchar",
         "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "source_season_id": "varchar",
+        "team": "varchar"
+      }
+    },
+    "bronze.fbref_match_meta": {
+      "columns": {
+        "_batch_id": "varchar",
+        "_entity_type": "varchar",
+        "_ingested_at": "timestamp(6)",
+        "_source": "varchar",
+        "attendance": "bigint",
+        "away_captain": "varchar",
+        "away_captain_id": "varchar",
+        "away_goals": "bigint",
+        "away_team": "varchar",
+        "away_team_id": "varchar",
+        "away_xg": "double",
+        "home_captain": "varchar",
+        "home_captain_id": "varchar",
+        "home_goals": "bigint",
+        "home_team": "varchar",
+        "home_team_id": "varchar",
+        "home_xg": "double",
+        "league": "varchar",
+        "match_id": "varchar",
+        "season": "bigint",
+        "source_competition_id": "varchar",
+        "source_season_id": "varchar",
+        "venue": "varchar"
       }
     },
     "bronze.fbref_match_officials": {
@@ -873,9 +903,9 @@
         "match_id": "varchar",
         "referee": "varchar",
         "season": "bigint",
-        "var": "varchar",
         "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "source_season_id": "varchar",
+        "var": "varchar"
       }
     },
     "bronze.fbref_match_player_stats": {
@@ -900,6 +930,7 @@
         "nation": "varchar",
         "off": "bigint",
         "og": "bigint",
+        "parser_contract_version": "varchar",
         "pk": "bigint",
         "pkatt": "bigint",
         "pkcon": "double",
@@ -910,11 +941,11 @@
         "season": "bigint",
         "sh": "bigint",
         "sot": "bigint",
+        "source_competition_id": "varchar",
+        "source_season_id": "varchar",
         "team": "varchar",
         "team_side": "varchar",
-        "tklw": "bigint",
-        "source_competition_id": "varchar",
-        "source_season_id": "varchar"
+        "tklw": "bigint"
       }
     },
     "bronze.fbref_match_team_stats": {
@@ -1110,9 +1141,34 @@
         "round": "varchar",
         "score": "varchar",
         "season": "bigint",
+        "source_competition_id": "varchar",
+        "source_season_id": "varchar",
         "time": "varchar",
         "venue": "varchar",
-        "wk": "varchar",
+        "wk": "varchar"
+      }
+    },
+    "bronze.fbref_target_scope": {
+      "columns": {
+        "canonical_season_id": "varchar",
+        "competition_crawl_state": "varchar",
+        "competition_lifecycle_state": "varchar",
+        "competition_name": "varchar",
+        "competition_present": "boolean",
+        "control_run_id": "varchar",
+        "direct_match_only": "boolean",
+        "eligible_male": "boolean",
+        "exported_at": "timestamp(6)",
+        "gender": "varchar",
+        "legacy_league": "varchar",
+        "legacy_season": "bigint",
+        "scope_hash": "varchar",
+        "scope_kind": "varchar",
+        "season_is_current": "boolean",
+        "season_label": "varchar",
+        "season_lifecycle_state": "varchar",
+        "season_present": "boolean",
+        "source": "varchar",
         "source_competition_id": "varchar",
         "source_season_id": "varchar"
       }
