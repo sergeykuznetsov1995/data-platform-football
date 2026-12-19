@@ -174,7 +174,7 @@ def is_missing_iceberg_table_error(exc: BaseException) -> bool:
             "no such table",
             "nosuchtable",
             "table does not exist",
-            "does not exist",
+            "namespace does not exist",
             "table_not_found",
             "table not found",
             "no such namespace",
@@ -505,9 +505,16 @@ def _guard_plan_freshness_pyiceberg(
     py_writer: PyIcebergBronzeWriter,
     plan: NativeWritePlan,
 ) -> None:
-    """Reject stale replace captures or capture body contradictions via PyIceberg scans."""
+    """Reject stale replace/merge captures or capture body contradictions via PyIceberg scans."""
     scope_filter = dict(zip(plan.scope_columns, plan.scope_values, strict=True))
     incoming_clock = native_writer._timestamp(plan.captured_at)
+    scope_values_json = write_journal._canonical(
+        list(zip(plan.scope_columns, plan.scope_values))
+    ).decode("utf-8")
+    expected_evidence = (
+        plan.response_evidence().get(plan.capture_id) if plan.capture_id else None
+    )
+    expected_hash = expected_evidence[1] if expected_evidence else None
 
     if plan.write_mode == "replace":
         try:
@@ -524,23 +531,32 @@ def _guard_plan_freshness_pyiceberg(
                 raise
 
         if existing_clocks is not None and existing_clocks.num_rows > 0:
-            for raw_clock in existing_clocks["captured_at"].to_pylist():
+            for row in existing_clocks.to_pylist():
+                raw_clock = row.get("captured_at")
                 if raw_clock is None:
                     continue
-                if native_writer._timestamp(raw_clock) > incoming_clock:
+                existing_clock = native_writer._timestamp(raw_clock)
+                if existing_clock > incoming_clock:
                     raise StaleTransfermarktWrite(
                         f"newer capture already committed to {plan.table}"
                     )
+                if (
+                    not plan.pages
+                    and existing_clock == incoming_clock
+                    and expected_hash
+                    and row.get("source_body_hash")
+                    and str(row["source_body_hash"]) != str(expected_hash)
+                ):
+                    raise StaleTransfermarktWrite(
+                        f"conflicting equal-clock capture already committed to {plan.table}"
+                    )
 
         # Also check empty/multi-page receipts recorded for this exact scope.
-        scope_values_json = write_journal._canonical(
-            list(zip(plan.scope_columns, plan.scope_values))
-        ).decode("utf-8")
         try:
             existing_receipts = py_writer.scan_keys(
                 OPS_DB,
                 CORE_RECEIPTS_TABLE_NAME,
-                ("captured_at", "source_capture_id", "source_body_hash"),
+                ("receipt_id", "captured_at", "source_capture_id", "source_body_hash"),
                 scope_filter={
                     "target_table": plan.full_table,
                     "scope_values_json": scope_values_json,
@@ -552,45 +568,175 @@ def _guard_plan_freshness_pyiceberg(
             else:
                 raise
 
+        scope_receipt_ids: list[str] = []
         if existing_receipts is not None and existing_receipts.num_rows > 0:
-            for raw_clock in existing_receipts["captured_at"].to_pylist():
+            for row in existing_receipts.to_pylist():
+                if row.get("receipt_id"):
+                    scope_receipt_ids.append(str(row["receipt_id"]))
+                raw_clock = row.get("captured_at")
                 if raw_clock is None:
                     continue
-                if native_writer._timestamp(raw_clock) > incoming_clock:
+                existing_clock = native_writer._timestamp(raw_clock)
+                if existing_clock > incoming_clock:
                     raise StaleTransfermarktWrite(
                         f"newer capture receipt already recorded for {plan.table}"
                     )
+                if (
+                    not plan.pages
+                    and existing_clock == incoming_clock
+                    and expected_hash
+                    and row.get("source_body_hash")
+                    and str(row["source_body_hash"]) != str(expected_hash)
+                ):
+                    raise StaleTransfermarktWrite(
+                        f"conflicting equal-clock capture receipt already recorded for {plan.table}"
+                    )
 
-    # Check source_capture_id body-hash consistency across receipts if already recorded.
-    if plan.capture_id:
-        expected_evidence = plan.response_evidence().get(plan.capture_id)
-        expected_hash = expected_evidence[1] if expected_evidence else None
-        if expected_hash:
+        if plan.pages and scope_receipt_ids:
+            incoming_pages_by_url = {
+                str(page_url): (native_writer._timestamp(cap_clock), str(cap_hash))
+                for page_url, _cap_id, cap_clock, cap_hash, _next_url in plan.pages
+            }
+            for rid in scope_receipt_ids:
+                try:
+                    existing_pages = py_writer.scan_keys(
+                        OPS_DB,
+                        CORE_PAGES_TABLE_NAME,
+                        ("source_url", "captured_at", "source_body_hash"),
+                        scope_filter={"receipt_id": rid},
+                    )
+                except Exception as exc:
+                    if is_missing_iceberg_table_error(exc):
+                        break
+                    raise
+                for prow in existing_pages.to_pylist():
+                    purl = str(prow.get("source_url") or "")
+                    raw_pclock = prow.get("captured_at")
+                    if purl not in incoming_pages_by_url or raw_pclock is None:
+                        continue
+                    inc_pclock, inc_phash = incoming_pages_by_url[purl]
+                    ex_pclock = native_writer._timestamp(raw_pclock)
+                    if ex_pclock > inc_pclock:
+                        raise StaleTransfermarktWrite(
+                            f"newer page capture already recorded for {plan.table}"
+                        )
+                    if (
+                        ex_pclock == inc_pclock
+                        and prow.get("source_body_hash")
+                        and str(prow["source_body_hash"]) != inc_phash
+                    ):
+                        raise StaleTransfermarktWrite(
+                            f"conflicting equal-clock page capture already recorded for {plan.table}"
+                        )
+    else:
+        if plan.rows:
+            incoming_by_key = {
+                _normalize_key_tuple(row, plan.natural_keys): row for row in plan.rows
+            }
+            scan_cols = tuple(
+                dict.fromkeys(
+                    (*plan.natural_keys, "captured_at", "source_capture_id", "source_body_hash")
+                )
+            )
             try:
-                cap_receipts = py_writer.scan_keys(
-                    OPS_DB,
-                    CORE_RECEIPTS_TABLE_NAME,
-                    ("source_body_hash", "expected_rows"),
-                    scope_filter={"source_capture_id": plan.capture_id, "entity": plan.entity},
+                existing_merge = py_writer.scan_keys(
+                    BRONZE_DB,
+                    plan.table,
+                    scan_cols,
+                    scope_filter=scope_filter,
                 )
             except Exception as exc:
                 if is_missing_iceberg_table_error(exc):
-                    cap_receipts = None
+                    existing_merge = None
                 else:
                     raise
-            if cap_receipts is not None and cap_receipts.num_rows > 0:
-                for body_hash, exp_rows in zip(
-                    cap_receipts["source_body_hash"].to_pylist(),
-                    cap_receipts["expected_rows"].to_pylist(),
-                ):
-                    if body_hash and str(body_hash) != str(expected_hash):
-                        raise RuntimeError(
-                            f"capture_evidence_conflict for {plan.capture_id} in {plan.table}"
+            if existing_merge is not None and existing_merge.num_rows > 0:
+                for row in existing_merge.to_pylist():
+                    key_tuple = _normalize_key_tuple(row, plan.natural_keys)
+                    inc_row = incoming_by_key.get(key_tuple)
+                    if inc_row is None or row.get("captured_at") is None:
+                        continue
+                    ex_clock = native_writer._timestamp(row["captured_at"])
+                    inc_clock = native_writer._timestamp(
+                        inc_row.get("captured_at") or plan.captured_at
+                    )
+                    if ex_clock > inc_clock:
+                        raise StaleTransfermarktWrite(
+                            f"newer capture already committed for key in {plan.table}"
                         )
-                    if exp_rows is not None and int(exp_rows) != len(plan.rows):
-                        raise RuntimeError(
-                            f"core replay differs from committed capture: {plan.table}"
+                    if (
+                        ex_clock == inc_clock
+                        and row.get("source_body_hash")
+                        and inc_row.get("source_body_hash")
+                        and str(row["source_body_hash"]) != str(inc_row["source_body_hash"])
+                    ):
+                        raise StaleTransfermarktWrite(
+                            f"conflicting equal-clock capture already committed for key in {plan.table}"
                         )
+
+        if plan.entity not in native_writer._MULTI_CAPTURE_MERGE_ENTITIES:
+            try:
+                existing_merge_receipts = py_writer.scan_keys(
+                    OPS_DB,
+                    CORE_RECEIPTS_TABLE_NAME,
+                    ("captured_at", "source_body_hash"),
+                    scope_filter={
+                        "target_table": plan.full_table,
+                        "scope_values_json": scope_values_json,
+                    },
+                )
+            except Exception as exc:
+                if is_missing_iceberg_table_error(exc):
+                    existing_merge_receipts = None
+                else:
+                    raise
+            if existing_merge_receipts is not None and existing_merge_receipts.num_rows > 0:
+                for row in existing_merge_receipts.to_pylist():
+                    raw_clock = row.get("captured_at")
+                    if raw_clock is None:
+                        continue
+                    ex_clock = native_writer._timestamp(raw_clock)
+                    if ex_clock > incoming_clock:
+                        raise StaleTransfermarktWrite(
+                            f"newer capture receipt already recorded for {plan.table}"
+                        )
+                    if (
+                        ex_clock == incoming_clock
+                        and expected_hash
+                        and row.get("source_body_hash")
+                        and str(row["source_body_hash"]) != str(expected_hash)
+                    ):
+                        raise StaleTransfermarktWrite(
+                            f"conflicting equal-clock capture receipt already recorded for {plan.table}"
+                        )
+
+    # Check source_capture_id body-hash consistency across receipts if already recorded.
+    if plan.capture_id and expected_hash:
+        try:
+            cap_receipts = py_writer.scan_keys(
+                OPS_DB,
+                CORE_RECEIPTS_TABLE_NAME,
+                ("source_body_hash", "expected_rows"),
+                scope_filter={"source_capture_id": plan.capture_id, "entity": plan.entity},
+            )
+        except Exception as exc:
+            if is_missing_iceberg_table_error(exc):
+                cap_receipts = None
+            else:
+                raise
+        if cap_receipts is not None and cap_receipts.num_rows > 0:
+            for body_hash, exp_rows in zip(
+                cap_receipts["source_body_hash"].to_pylist(),
+                cap_receipts["expected_rows"].to_pylist(),
+            ):
+                if body_hash and str(body_hash) != str(expected_hash):
+                    raise RuntimeError(
+                        f"capture_evidence_conflict for {plan.capture_id} in {plan.table}"
+                    )
+                if exp_rows is not None and int(exp_rows) != len(plan.rows):
+                    raise RuntimeError(
+                        f"core replay differs from committed capture: {plan.table}"
+                    )
 
 
 def _readback_and_verify_plan(
@@ -994,6 +1140,9 @@ class TransfermarktIcebergWriter:
             df = kwargs.get("df")
         database = str(kwargs.get("database", BRONZE_DB))
         table = str(kwargs["table"])
+        mode = str(kwargs.get("mode", "append"))
+        if mode not in {"append", "overwrite"}:
+            raise ValueError("mode must be 'append' or 'overwrite'")
         source = str(kwargs.get("source", "transfermarkt"))
         delete_filter = kwargs.get("delete_filter")
         merge_keys = tuple(kwargs.get("merge_keys") or kwargs.get("natural_keys") or ())
@@ -1002,6 +1151,33 @@ class TransfermarktIcebergWriter:
         table_fqn = f"iceberg.{database}.{table}"
 
         if df is None or getattr(df, "empty", False):
+            if mode == "overwrite" and not delete_filter:
+                raise ValueError(
+                    "empty full-table overwrite is ambiguous; use an explicit "
+                    "delete_filter replacement"
+                )
+            if delete_filter and bool(kwargs.get("allow_empty_replace", False)):
+                lock_ctx = transfermarkt_write_lock_context()
+                with lock_ctx():
+                    if df is not None:
+                        self._ensure_target_table(
+                            database, table, df, partition_spec=partition_spec
+                        )
+                    known_nk = merge_keys or _known_natural_key(database, table)
+                    for scope in _parse_delete_filter_scopes(str(delete_filter)):
+                        self.pyiceberg_writer.commit_batch(
+                            (),
+                            WriteSpec(
+                                database=database,
+                                table=table,
+                                mode="replace_scope",
+                                natural_key=known_nk,
+                                scope_filter=scope,
+                                source=source,
+                                min_replace_ratio=min_replace_ratio,
+                                allow_empty_replace=True,
+                            ),
+                        )
             return table_fqn
 
         lock_ctx = transfermarkt_write_lock_context()

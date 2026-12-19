@@ -557,3 +557,48 @@ def test_raw_pipeline_run_replay_for_t1_t13_sections_parity_and_idempotency(tmp_
     assert rep2.failed == 0
     assert rep2.committed_tables == 0
     assert rep2.skipped_idempotent_tables == rep1.committed_tables
+
+
+def test_build_wave2_career_plans_does_not_fast_skip_partial_entity_coverage(tmp_path):
+    from scrapers.transfermarkt.careers_replay import (
+        CAREER_REPLAY_ENTITIES,
+        TMAPI_CAREER_ENTITIES,
+        build_wave2_career_plans,
+    )
+
+    store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
+    checkpoint = {
+        "7": _seed_player_28003_career_in_raw_store(
+            store,
+            cycle_id="cycle-fast-skip",
+            player_id="7",
+            league="GB1",
+            season="2526",
+            edition_id="2025",
+            fenced_mv=False,
+        ),
+        "192279": _seed_player_28003_career_in_raw_store(
+            store,
+            cycle_id="cycle-fast-skip",
+            player_id="192279",
+            league="GB1",
+            season="2526",
+            edition_id="2025",
+            fenced_mv=True,
+        ),
+    }
+
+    # Partial legacy receipts (missing injury/absence/national) must NOT be skipped
+    partial = {
+        "7": {"market_value_points", "transfer_events", "achievement_observations"},
+        "192279": {"achievement_observations"},
+    }
+    planned = build_wave2_career_plans(checkpoint, existing_player_entities=partial)
+    assert [p.player_id for p in planned] == ["7", "192279"]
+
+    # Complete receipt coverage skips both players
+    complete = {
+        "7": set(CAREER_REPLAY_ENTITIES),
+        "192279": set(TMAPI_CAREER_ENTITIES),
+    }
+    assert build_wave2_career_plans(checkpoint, existing_player_entities=complete) == []

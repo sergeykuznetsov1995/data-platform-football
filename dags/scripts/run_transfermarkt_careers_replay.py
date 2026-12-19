@@ -112,6 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_path_args(verify)
     verify.add_argument("--players", help="Comma-separated player_id filter")
     verify.add_argument("--leagues", help="Comma-separated competition_id filter")
+    verify.add_argument("--cycle-id", help="Optional cycle_id filter for receipt verification")
 
     status = sub.add_parser(
         "status",
@@ -187,6 +188,7 @@ def _cmd_verify_readback(
         progress=progress,
         players=_parse_csv_tokens(args.players),
         leagues=_parse_csv_tokens(args.leagues),
+        cycle_id=args.cycle_id,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0 if result["passed"] else 1

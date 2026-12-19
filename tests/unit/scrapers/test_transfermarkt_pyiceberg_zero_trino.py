@@ -656,3 +656,85 @@ def test_guard_frames_and_guard_cached_frames_and_write_dataframe_on_sql_catalog
     drifted.attrs["tm_original_capture_refs"] = [{"player_id": "99", "batch_id": "batch-new"}]
     with pytest.raises(StaleTransfermarktWrite, match="cached career physical captures changed"):
         guard_cached_frames(fake_scraper, outputs, {"market_value_points": drifted})
+
+
+def test_stale_merge_and_equal_clock_conflict_and_missing_table_classifier(tmp_path):
+    from scrapers.transfermarkt.writer import (
+        is_missing_iceberg_table_error,
+        write_core_bundle_pyiceberg,
+    )
+
+    assert is_missing_iceberg_table_error(RuntimeError("NoSuchTableError: bronze.foo"))
+    assert is_missing_iceberg_table_error(RuntimeError("Table does not exist: bronze.foo"))
+    assert not is_missing_iceberg_table_error(ValueError("Column 'foo' does not exist"))
+
+    writer = _make_pyiceberg_writer(tmp_path, "stale_merge")
+    mv_meta, mv_body = _load_stage_a_capture(
+        "market_value_points",
+        "76099cdddae1c43066d1930ee5c23b1abcce1a19a88c4ef083d08499637bd4a0",
+    )
+
+    def _mv_plan(clock: str, cap_id: str, extra: bytes = b""):
+        raw = mv_body + extra
+        hex_cap_id = hashlib.sha256(cap_id.encode()).hexdigest()
+        player_id = mv_meta["url"].rstrip("/").rsplit("/", 1)[-1]
+        cap = SourceCapture(
+            url=mv_meta["url"],
+            endpoint="market_value_points",
+            body=raw,
+            capture_id=hex_cap_id,
+            body_hash=hashlib.sha256(raw).hexdigest(),
+            captured_at=clock,
+        )
+        scope = ScopeContext(
+            league="ISR1",
+            season="2627",
+            scope_id="isr1-mv",
+            cycle_id="cycle-mv",
+            player_id=player_id,
+            edition_id="2026",
+        )
+        out = core.extract_career_observations(
+            cap,
+            scope,
+            extracted_at=clock,
+            universe_version="u1",
+        )
+        return core.plan_for_outcome(
+            out,
+            captured_at=clock,
+            scope_values={"player_id": player_id},
+        ), out.run_id
+
+    fresh_plan, fresh_run = _mv_plan("2026-12-19T10:00:00.000000+00:00", "cap-fresh")
+    write_core_bundle_pyiceberg(
+        writer,
+        [fresh_plan],
+        run_id=fresh_run,
+        universe_version="u1",
+        committed_at="2026-12-19T10:00:00.000000+00:00",
+    )
+
+    stale_merge, stale_run = _mv_plan("2026-12-19T09:00:00.000000+00:00", "cap-stale")
+    with pytest.raises(StaleTransfermarktWrite):
+        write_core_bundle_pyiceberg(
+            writer,
+            [stale_merge],
+            run_id=stale_run,
+            universe_version="u1",
+            committed_at="2026-12-19T09:00:00.000000+00:00",
+        )
+
+    conflict_equal_clock, conflict_run = _mv_plan(
+        "2026-12-19T10:00:00.000000+00:00",
+        "cap-conflict",
+        extra=b"\n",
+    )
+    with pytest.raises(StaleTransfermarktWrite, match="conflicting equal-clock"):
+        write_core_bundle_pyiceberg(
+            writer,
+            [conflict_equal_clock],
+            run_id=conflict_run,
+            universe_version="u1",
+            committed_at="2026-12-19T10:00:00.000000+00:00",
+        )

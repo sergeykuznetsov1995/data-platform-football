@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -17,6 +17,7 @@ from scrapers.base.pyiceberg_writer import (
     PyIcebergBronzeWriter,
     WriteSpec,
     _normalize_key_tuple,
+    deduplicate_rows,
 )
 from scrapers.base.raw_pipeline import (
     PlanItem,
@@ -61,6 +62,14 @@ CAREER_REPLAY_ENTITIES: tuple[str, ...] = (
     "player_injury_history_observations",
     "player_absence_history_observations",
     "national_career_aggregate_observations",
+)
+TMAPI_CAREER_ENTITIES: frozenset[str] = frozenset(
+    {
+        "achievement_observations",
+        "player_injury_history_observations",
+        "player_absence_history_observations",
+        "national_career_aggregate_observations",
+    }
 )
 CAREER_REPLAY_TABLES: Mapping[str, str] = {
     entity: core.CORE_TABLES[entity] for entity in CAREER_REPLAY_ENTITIES
@@ -210,6 +219,8 @@ def scope_plan_from_plan_item(item: PlanItem, *, cycle_id: str) -> CoreScopePlan
     """Derive a CoreScopePlan for player careers or any Core / T1-T13 section PlanItem."""
     explicit = item.metadata.get("core_scope_plan")
     if isinstance(explicit, CoreScopePlan):
+        if cycle_id and explicit.cycle_id in {"", "adhoc"}:
+            return replace(explicit, cycle_id=cycle_id)
         return explicit
     if isinstance(explicit, Mapping):
         from dags.scripts import run_transfermarkt_core as core_cli
@@ -462,7 +473,7 @@ def parse_scope_plan_to_batches(
     failed = [
         f"{o['entity']}:{o['status']}:{o['status_reason']}"
         for o in report.outcomes
-        if o["status"] in {"error", "unavailable"}
+        if o["status"] not in core.CONCLUSIVE_CORE_STATUSES
     ]
     if failed:
         raise ValueError(
@@ -676,11 +687,11 @@ def build_wave2_career_plans(
             continue
 
         if not upsert_existing and not ignore_progress:
-            # Fast skip if receipts already show this player's core career captures committed.
+            # Fast skip only if receipts already show ALL required career entities committed.
             required_entities = (
-                {"achievement_observations"}
-                if pid in FENCED_MV_PLAYER_IDS
-                else {"market_value_points", "transfer_events", "achievement_observations"}
+                TMAPI_CAREER_ENTITIES
+                if not has_mv
+                else frozenset(CAREER_REPLAY_ENTITIES)
             )
             if required_entities <= existing_map.get(pid, set()):
                 continue
@@ -752,6 +763,32 @@ def _load_player_raw_records(
     return tuple(records)
 
 
+def _commit_scoped_native_plan(
+    writer: PyIcebergBronzeWriter,
+    nplan: native_writer.NativeWritePlan,
+    *,
+    batch_id: str,
+) -> int:
+    scope_filter = dict(
+        zip(nplan.scope_columns, nplan.scope_values, strict=True)
+    )
+    mode = "replace_scope" if nplan.write_mode == "replace" else "upsert_scope"
+    res = writer.commit_batch(
+        tuple(dict(r) for r in nplan.rows),
+        WriteSpec(
+            database=BRONZE_DB,
+            table=nplan.table,
+            mode=mode,
+            natural_key=nplan.natural_keys,
+            scope_filter=scope_filter,
+            source="transfermarkt",
+            batch_id=batch_id,
+            allow_empty_replace=(mode == "replace_scope" and len(nplan.rows) == 0),
+        ),
+    )
+    return res.rows_written
+
+
 def _flush_careers_chunk(
     chunk: Sequence[_ParsedPlayerCareer],
     *,
@@ -759,6 +796,7 @@ def _flush_careers_chunk(
     cycle_id: str,
     upsert_existing: bool,
     lock_ctx: Callable[[], AbstractContextManager[Any]],
+    existing_player_entities: Mapping[str, set[str]] | None = None,
 ) -> tuple[int, dict[str, int], int]:
     """Commit a chunk of parsed player careers to Bronze + ops receipts via PyIceberg."""
     if not chunk:
@@ -770,44 +808,48 @@ def _flush_careers_chunk(
     batch_prefix = (
         f"tm-wave2-careers-{chunk[0].plan.player_id}-{chunk[-1].plan.player_id}"
     )
+    existing_map = existing_player_entities or {}
+
+    if upsert_existing or len(chunk) == 1:
+        scoped_items = list(chunk)
+        fresh_items: list[_ParsedPlayerCareer] = []
+    else:
+        scoped_items = [
+            item for item in chunk if bool(existing_map.get(item.plan.player_id))
+        ]
+        fresh_items = [
+            item for item in chunk if not bool(existing_map.get(item.plan.player_id))
+        ]
 
     with lock_ctx():
         ensure_core_tables(writer, CAREER_REPLAY_ENTITIES)
 
-        if upsert_existing or len(chunk) == 1:
-            for item in chunk:
-                for nplan in item.native_plans:
-                    scope_filter = dict(
-                        zip(nplan.scope_columns, nplan.scope_values, strict=True)
-                    )
-                    res = writer.commit_batch(
-                        tuple(dict(r) for r in nplan.rows),
-                        WriteSpec(
-                            database=BRONZE_DB,
-                            table=nplan.table,
-                            mode="upsert_scope",
-                            natural_key=nplan.natural_keys,
-                            scope_filter=scope_filter,
-                            source="transfermarkt",
-                            batch_id=f"{batch_prefix}-{item.plan.player_id}-{nplan.entity}",
-                        ),
-                    )
-                    commits_executed += 1
-                    rows_written_by_entity[nplan.entity] += res.rows_written
-        else:
+        for item in scoped_items:
+            for nplan in item.native_plans:
+                written = _commit_scoped_native_plan(
+                    writer,
+                    nplan,
+                    batch_id=f"{batch_prefix}-{item.plan.player_id}-{nplan.entity}",
+                )
+                commits_executed += 1
+                rows_written_by_entity[nplan.entity] += written
+
+        if fresh_items:
             for entity in CAREER_REPLAY_ENTITIES:
                 combined_rows: list[dict[str, Any]] = []
-                for item in chunk:
+                for item in fresh_items:
                     combined_rows.extend(item.rows_by_entity.get(entity, ()))
                 if not combined_rows:
                     continue
+                nk = core.CORE_NATURAL_KEYS[entity]
+                expected_new = len(deduplicate_rows(combined_rows, nk))
                 res = writer.commit_batch(
                     combined_rows,
                     WriteSpec(
                         database=BRONZE_DB,
                         table=CAREER_REPLAY_TABLES[entity],
                         mode="append",
-                        natural_key=core.CORE_NATURAL_KEYS[entity],
+                        natural_key=nk,
                         scope_filter={},
                         source="transfermarkt",
                         batch_id=f"{batch_prefix}-{entity}",
@@ -815,6 +857,20 @@ def _flush_careers_chunk(
                 )
                 commits_executed += 1
                 rows_written_by_entity[entity] += res.rows_written
+                if res.rows_written < expected_new:
+                    # Pre-existing rows without receipts were present; run scoped upsert/replace
+                    # so changed payloads are never silently dropped by append dedup.
+                    for item in fresh_items:
+                        for nplan in item.native_plans:
+                            if nplan.entity != entity or not nplan.rows:
+                                continue
+                            up_written = _commit_scoped_native_plan(
+                                writer,
+                                nplan,
+                                batch_id=f"{batch_prefix}-{item.plan.player_id}-{entity}-upsert",
+                            )
+                            commits_executed += 1
+                            rows_written_by_entity[entity] += up_written
 
         all_receipts: list[dict[str, Any]] = []
         for item in chunk:
@@ -834,6 +890,23 @@ def _flush_careers_chunk(
             )
             commits_executed += 1
             receipts_written += res.rows_written
+
+            # Verify committed chunk receipts are readable before marking progress verified.
+            expected_rids = {str(r["receipt_id"]) for r in all_receipts}
+            persisted_rids_arrow = writer.scan_keys(
+                OPS_DB,
+                CORE_RECEIPTS_TABLE_NAME,
+                ("receipt_id",),
+                scope_filter={"cycle_id": cycle_id},
+            )
+            persisted_rids = {
+                str(r) for r in persisted_rids_arrow["receipt_id"].to_pylist() if r
+            }
+            missing_rids = expected_rids - persisted_rids
+            if missing_rids:
+                raise RuntimeError(
+                    f"Chunk receipt readback missing {len(missing_rids)} receipt(s) for cycle {cycle_id}"
+                )
 
     return commits_executed, rows_written_by_entity, receipts_written
 
@@ -945,6 +1018,7 @@ def replay_wave2_careers(
             cycle_id=cycle_id,
             upsert_existing=upsert_existing,
             lock_ctx=lock_ctx,
+            existing_player_entities=existing_player_entities,
         )
         total_commits += commits
         total_receipts_written += receipts_written
@@ -960,6 +1034,8 @@ def replay_wave2_careers(
             progress[item.plan.player_id] = {
                 "verified": True,
                 "verified_at_utc": verified_at,
+                "cycle_id": cycle_id,
+                "include_mv_and_transfers": item.plan.include_mv_and_transfers,
                 "player_id": item.plan.player_id,
                 "league": item.plan.bronze_league,
                 "season": item.plan.season,
@@ -1094,6 +1170,7 @@ def verify_careers_readback(
     progress: Mapping[str, Mapping[str, Any]],
     players: Sequence[str] | None = None,
     leagues: Sequence[str] | None = None,
+    cycle_id: str | None = None,
 ) -> dict[str, Any]:
     """Verify via PyIceberg scan_keys that all verified Wave 2 career players exist in Bronze & ops."""
     player_filter = frozenset(str(p) for p in players) if players is not None else None
@@ -1144,11 +1221,14 @@ def verify_careers_readback(
             duplicate_key_entities[entity] = dups
 
     receipt_counts_by_player: Counter[str] = Counter()
+    receipt_entities_by_player: dict[str, set[str]] = {}
+    receipt_rows_by_cycle_player_entity: dict[tuple[str, str, str], int] = {}
     try:
         rec_arrow = writer.scan_keys(
             OPS_DB,
             CORE_RECEIPTS_TABLE_NAME,
-            ("receipt_id", "entity", "scope_values_json"),
+            ("receipt_id", "cycle_id", "entity", "scope_values_json", "row_count"),
+            scope_filter={"cycle_id": cycle_id} if cycle_id else None,
         )
     except Exception as exc:
         if not is_missing_iceberg_table_error(exc):
@@ -1165,7 +1245,8 @@ def verify_careers_readback(
                     duplicate_key_entities.get("ops.transfermarkt_core_receipts_v1", 0) + 1
                 )
             seen_receipt_ids.add(rid)
-            if row.get("entity") not in career_set or not row.get("scope_values_json"):
+            entity_name = str(row.get("entity") or "")
+            if entity_name not in career_set or not row.get("scope_values_json"):
                 continue
             try:
                 pairs = dict(json.loads(row["scope_values_json"]))
@@ -1175,7 +1256,14 @@ def verify_careers_readback(
             if pid is None and pairs.get("recipient_type") == "player":
                 pid = pairs.get("recipient_id")
             if pid:
-                receipt_counts_by_player[str(pid)] += 1
+                spid = str(pid)
+                rcycle = str(row.get("cycle_id") or "")
+                receipt_counts_by_player[spid] += 1
+                receipt_entities_by_player.setdefault(spid, set()).add(entity_name)
+                if row.get("row_count") is not None:
+                    receipt_rows_by_cycle_player_entity[(rcycle, spid, entity_name)] = int(
+                        row["row_count"]
+                    )
 
     checks: list[dict[str, Any]] = []
     failed_players: list[dict[str, Any]] = []
@@ -1193,16 +1281,33 @@ def verify_careers_readback(
             continue
         expected_by_entity = entry.get("by_entity") or {}
         expected_receipts = int(entry.get("receipts", 0))
+        entry_cycle = str(cycle_id or entry.get("cycle_id") or "")
+        include_mv = entry.get("include_mv_and_transfers")
+        if include_mv is None:
+            include_mv = pid not in FENCED_MV_PLAYER_IDS and expected_receipts >= len(
+                CAREER_REPLAY_ENTITIES
+            )
+        required_entities = (
+            frozenset(CAREER_REPLAY_ENTITIES) if include_mv else TMAPI_CAREER_ENTITIES
+        )
+        covered_entities = receipt_entities_by_player.get(pid, set())
         actual_by_entity = {
             entity: int(counts_by_entity_player[entity][pid])
             for entity in CAREER_REPLAY_ENTITIES
         }
         actual_receipts = int(receipt_counts_by_player[pid])
 
-        ok = actual_receipts >= expected_receipts
+        ok = actual_receipts >= expected_receipts and (required_entities <= covered_entities)
         for entity in CAREER_REPLAY_ENTITIES:
-            if actual_by_entity[entity] < int(expected_by_entity.get(entity, 0)):
+            exp_count = int(expected_by_entity.get(entity, 0))
+            if actual_by_entity[entity] < exp_count:
                 ok = False
+            if entry_cycle and entity in required_entities:
+                rec_count = receipt_rows_by_cycle_player_entity.get(
+                    (entry_cycle, pid, entity)
+                )
+                if rec_count is None or rec_count != exp_count:
+                    ok = False
 
         record = {
             "player_id": pid,
@@ -1214,6 +1319,7 @@ def verify_careers_readback(
             "actual_by_entity": actual_by_entity,
             "expected_receipts": expected_receipts,
             "actual_receipts": actual_receipts,
+            "missing_receipt_entities": sorted(required_entities - covered_entities),
         }
         checks.append(record)
         if not ok:
