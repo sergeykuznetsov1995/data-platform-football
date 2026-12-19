@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | [dag_refresh_sofascore_all_mens](../../dags/dag_refresh_sofascore_all_mens.py) | `30 0,8,15 * * *` | актуалка, шлюз `gw_951` |
 | [dag_backfill_sofascore_all_mens](../../dags/dag_backfill_sofascore_all_mens.py) | `@continuous` | история, `gw_history` |
-| [dag_players_sofascore_all_mens](../../dags/dag_players_sofascore_all_mens.py) | 4 раза в сутки | профили игроков, `gw_players` |
+| [dag_players_sofascore_all_mens](../../dags/dag_players_sofascore_all_mens.py) | `5 6,7,9,11,13,15,17 * * *` | профили игроков, `gw_players` |
 | [dag_ingest_sofascore](../../dags/dag_ingest_sofascore.py) | нет | ручной ingest |
 | [dag_sofascore_schedule_maintenance](../../dags/dag_sofascore_schedule_maintenance.py) | `0 3 * * *` | компакция расписаний |
 | [dag_sofascore_manifest_maintenance](../../dags/dag_sofascore_manifest_maintenance.py) | `0 5 * * 0` | обслуживание манифеста |

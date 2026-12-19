@@ -1,6 +1,6 @@
 """Player profiles of every closed adult-men SofaScore scope (lane P, #1374).
 
-Four times a day the lane takes tournament-seasons the history lane has
+Seven times a day the lane takes tournament-seasons the history lane has
 already CLOSED — every match committed to Bronze, which is exactly what the
 players phase of the scope cycle demands — and buys their player profiles on
 the lane's own gateway (``sofascore_gw_players``) and its own Airflow pool
@@ -14,8 +14,13 @@ denominator (#1353) decides — a ``queue_priority 0`` tournament is never
 planned and every core scope of every year ranks before any disputed one
 (``state.plan_players_batch``).
 
-The cadence is spread so one run rarely meets the next; delivery is dynamic
-now and handled outside this DAG, so no fixed delivery window is wired here.
+The cadence runs during 06:05-17:05 UTC (avoiding Sunday 05:00-06:00 UTC
+manifest maintenance, the 01:20-02:55 UTC night Trino crunch, 03:00 UTC
+compaction, and the 20:10-21:30 UTC backup/restore window).  Delivery stays
+dynamic and outside this DAG — the overnight quiet interval after 17:05 UTC
+leaves >=5 h of clear air for ``auto_deliver.sh`` under both current and
+deconflicted refresh schedules.  ``max_active_runs=1`` and ``catchup=False``
+prevent overlapping runs if a slow batch hits retries.
 """
 
 from __future__ import annotations
@@ -63,11 +68,17 @@ WORKLOAD_ARTIFACT = os.environ.get(
     "/opt/airflow/runtime/sofascore/proxy_budget_canary.json",
 )
 
-# The lane's own timings.  Runs start at 07:00, 12:00, 17:00 and 22:00 UTC and
-# may last 4.5 h; the old fixed 03:30-06:00 delivery-window avoidance is gone
-# (delivery is dynamic now), so the cadence only has to keep consecutive runs
-# from overlapping each other.
-PLAYERS_SCHEDULE = "0 7,12,17,22 * * *"
+# The lane's own timings.  Seven runs/day (06:05, 07:05, 09:05, 11:05, 13:05,
+# 15:05, 17:05 UTC) raise throughput from 12 to up to 21 scopes/day (+75%,
+# adding only ~27 bronze.sofascore_schedule reads/day well within the 1,440/day
+# Trino load-meter limit #2127) while staying strictly clear of Sunday
+# 05:00-06:00 UTC manifest maintenance, 01:20-02:55 UTC Trino crunch, 03:00 UTC
+# compaction, and 20:10-21:30 UTC backup/restore drill (even at p90=111 min or
+# an isolated 145 min max run, the final 17:05 batch finishes by <=19:30 UTC,
+# leaving >=300 min overnight clear air for dynamic auto_deliver.sh).
+# ``max_active_runs=1`` + ``catchup=False`` prevent overlap, and the 4.5 h
+# dagrun_timeout still holds the full worst-case batch plus booking reserve.
+PLAYERS_SCHEDULE = "5 6,7,9,11,13,15,17 * * *"
 PLAYERS_DAGRUN_TIMEOUT = timedelta(hours=4, minutes=30)
 # The batch runs SERIALLY on one pool slot, and a scope may be attempted twice
 # (``retries=1``), so the window has to hold BOTH attempts (lesson of Sol
