@@ -1382,6 +1382,7 @@ class WhoScoredTransport:
             if supervisor_ledger_path
             else None
         )
+        self._pending_supervised_releases: dict[str, FlareSolverrClient] = {}
         self._source_circuit = source_circuit
         self._source_circuit_wait = source_circuit_wait
         self._source_circuit_permit: Optional[CircuitPermit] = None
@@ -1950,28 +1951,59 @@ class WhoScoredTransport:
             raise
         return created
 
+    def _release_supervised_session(
+        self,
+        client: FlareSolverrClient,
+        session_id: str,
+        *,
+        route_label: str,
+    ) -> bool:
+        try:
+            strict_destroy = getattr(client, "destroy_session_strict")
+            strict_destroy(session_id)
+        except FlareSolverrError as exc:
+            if "the session doesn't exist" in str(exc).lower():
+                self._record_supervisor_session("released", session_id)
+                self._pending_supervised_releases.pop(session_id, None)
+                return True
+            self._pending_supervised_releases[session_id] = client
+            logger.error(
+                "Could not release supervised WhoScored browser session "
+                "for route %s (%s)",
+                route_label,
+                type(exc).__name__,
+            )
+            return False
+        except Exception as exc:
+            self._pending_supervised_releases[session_id] = client
+            logger.error(
+                "Could not release supervised WhoScored browser session "
+                "for route %s (%s)",
+                route_label,
+                type(exc).__name__,
+            )
+            return False
+        self._record_supervisor_session("released", session_id)
+        self._pending_supervised_releases.pop(session_id, None)
+        return True
+
     def _drop_browser_session(
         self, client: FlareSolverrClient, route: TransportRoute
     ) -> None:
         existing = self._browser_sessions.get(route)
         if existing is not None:
             if self._supervisor_resource_ledger is not None:
-                try:
-                    strict_destroy = getattr(client, "destroy_session_strict")
-                    strict_destroy(existing.session_id)
-                    self._record_supervisor_session("released", existing.session_id)
-                except Exception as exc:
-                    # Keep ownership durable and locally tracked. The parent
-                    # process-group supervisor retries exact cleanup after the
-                    # runner exits or is killed.
-                    logger.error(
-                        "Could not release supervised WhoScored browser session "
-                        "for route %s (%s)",
-                        route.value,
-                        type(exc).__name__,
-                    )
-                    return
-                self._browser_sessions.pop(route, None)
+                # Track pending release before detaching so even an interrupted
+                # or failed remote destroy never reuses a broken/absent session
+                # ID on retry while keeping close() and supervisor cleanup exact.
+                self._pending_supervised_releases[existing.session_id] = client
+                if self._browser_sessions.get(route) is existing:
+                    self._browser_sessions.pop(route, None)
+                self._release_supervised_session(
+                    client,
+                    existing.session_id,
+                    route_label=route.value,
+                )
                 return
             try:
                 client.destroy_session(existing.session_id)
@@ -4054,6 +4086,14 @@ class WhoScoredTransport:
             except SourceCircuitError:
                 logger.error("WhoScored source circuit probe cleanup failed")
         self._drop_browser_session(self._direct_fs, TransportRoute.DIRECT_FLARESOLVERR)
+        for pending_sid, pending_client in list(
+            self._pending_supervised_releases.items()
+        ):
+            self._release_supervised_session(
+                pending_client,
+                pending_sid,
+                route_label="close",
+            )
         self._direct_gate_circuits.clear()
         self._stage_http_context = None
         resources = [self._direct_http, self._direct_fs]
