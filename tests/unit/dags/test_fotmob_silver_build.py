@@ -152,14 +152,20 @@ class FakeCursor:
         where = sql.split('WHERE', 1)[1]
         slot = re.search(r"slot = '([ab])'", where).group(1)
         tables = set(re.findall(r"'([a-z_]+)'", re.search(r'table_name (?:IN \(|= )([^)\n]*)', where).group(1)))
-        comp = re.search(r'competition_id = (\d+)', where)
-        keys = re.search(r'source_season_key IN \(([^)]*)\)', where)
-        keys = {_value(t) for t in _TOKEN.findall(keys.group(1))} if keys else None
+        pair_matches = re.findall(
+            r'competition_id = (\d+) AND source_season_key IN \(([^)]*)\)', where,
+        )
+        allowed_pairs = (
+            {(int(c), _value(t)) for c, ks in pair_matches for t in _TOKEN.findall(ks)}
+            if pair_matches else None
+        )
 
         def match(row):
-            return (row['slot'] == slot and row['table_name'] in tables
-                    and (comp is None or row['competition_id'] == int(comp.group(1)))
-                    and (keys is None or row['source_season_key'] in keys))
+            return (
+                row['slot'] == slot and row['table_name'] in tables
+                and (allowed_pairs is None
+                     or (row['competition_id'], row['source_season_key']) in allowed_pairs)
+            )
         return match
 
     def _state(self, head, sql):
@@ -1220,3 +1226,184 @@ def test_util_module_imports_standalone_from_file_path(monkeypatch, name):
     spec.loader.exec_module(module)
     for attr in STANDALONE_EXPORTS[name]:
         assert hasattr(module, attr)
+
+
+# speedup: cross-competition waves, shared match_base staging, memory, family validation ---
+
+def test_session_properties_enable_spill_within_cluster_cap():
+    assert build.SESSION_PROPERTIES['query_max_memory'] == '3GB'
+    assert build.SESSION_PROPERTIES['query_max_total_memory'] == '5GB'
+
+
+def test_cross_competition_waves_batch_across_competitions_and_skip_empty_state_delete():
+    comps = [10, 20, 30, 40, 50]
+    cur = FakeCursor(
+        calendar={(c, '2026'): {'2026'} for c in comps},
+        signals={
+            CALENDAR: {(c, '2026'): (TS1, 10) for c in comps},
+            PAYLOADS: {(c, '2026'): (TS1, 10) for c in comps},
+        },
+    )
+    cfg = _cfg(('fotmob_matches',), max_partitions_per_batch=3)
+    _, rebuilt = _run_family(cur, cfg, 'match')
+
+    assert rebuilt == 5
+    inserts = [s for s in cur.writes('fotmob_matches') if s.startswith('INSERT')]
+    assert len(inserts) == 2
+    assert "(competition_id = 10 AND source_season_key IN ('2026')) OR (competition_id = 20 AND source_season_key IN ('2026')) OR (competition_id = 30 AND source_season_key IN ('2026'))" in inserts[0]
+    assert "(competition_id = 40 AND source_season_key IN ('2026')) OR (competition_id = 50 AND source_season_key IN ('2026'))" in inserts[1]
+    assert cur.state_keys('fotmob_matches') == [(c, '2026') for c in comps]
+
+    # Initial build has no existing keys in state -> skips per-wave DELETE FROM build_state.
+    state_deletes = [
+        s for s in cur.sql
+        if s.startswith('DELETE FROM iceberg.ops.fotmob_silver_build_state')
+        and 'competition_id' in s
+    ]
+    assert state_deletes == []
+    state_inserts = [s for s in cur.sql if s.startswith('INSERT INTO iceberg.ops.fotmob_silver_build_state')]
+    assert len(state_inserts) == 2
+
+    # Subsequent update of 2 competitions issues a single batched DELETE FROM build_state.
+    cur.sql.clear()
+    cur.signals[PAYLOADS][(10, '2026')] = (TS2, 11)
+    cur.signals[PAYLOADS][(30, '2026')] = (TS2, 12)
+    assert build.build_family(cur, cfg, 'match', 'a', 'run-2', expected_revision=0) == 2
+    state_deletes = [s for s in cur.sql if s.startswith('DELETE FROM iceberg.ops.fotmob_silver_build_state')]
+    assert len(state_deletes) == 1
+    assert 'competition_id = 10' in state_deletes[0] and 'competition_id = 30' in state_deletes[0]
+
+
+def test_match_family_stages_match_base_once_per_wave_and_handles_asymmetric_dirty():
+    cur = _two_competition_cursor()
+    cfg = _cfg(('fotmob_matches', 'fotmob_match_teams', 'fotmob_match_team_stats'), max_partitions_per_batch=10)
+    # Pre-seed fotmob_matches and fotmob_match_teams on (47, '2025/2026') so only team_stats needs it (asymmetric like Night 3).
+    run = build.prepare_run(cur, cfg)
+    assert run['build_slot'] == 'a'
+    build.write_build_state_items(
+        cur, cfg, 'a', 'fotmob_matches', {(47, '2025/2026'): (TS1, TS1, 760)}, 'prev',
+    )
+    build.write_build_state_items(
+        cur, cfg, 'a', 'fotmob_match_teams', {(47, '2025/2026'): (TS1, TS1, 760)}, 'prev',
+    )
+    cur.sql.clear()
+
+    rebuilt = build.build_family(cur, cfg, 'match', 'a', 'run-night3', expected_revision=0)
+    assert rebuilt == 7  # matches: 2, match_teams: 2, match_team_stats: 3
+
+    stage_creates = [s for s in cur.sql if s.startswith('CREATE OR REPLACE TABLE iceberg.ops.fotmob_silver_match_stage_a')]
+    stage_drops = [s for s in cur.sql if s == 'DROP TABLE IF EXISTS iceberg.ops.fotmob_silver_match_stage_a']
+    assert len(stage_creates) == 1
+    assert len(stage_drops) == 1
+
+    # Child INSERTs read from stage table, NOT from bronze payload/calendar views directly.
+    for table in ('fotmob_matches', 'fotmob_match_teams', 'fotmob_match_team_stats'):
+        ins, = [s for s in cur.writes(table) if s.startswith('INSERT')]
+        assert 'FROM iceberg.ops.fotmob_silver_match_stage_a' in ins
+        assert 'FROM iceberg.bronze.fotmob_match_payloads_current' not in ins
+        assert 'FROM iceberg.bronze.fotmob_matches_current' not in ins
+
+    # Only fotmob_match_team_stats should have rebuilt (47, '2025/2026').
+    stats_ins, = [s for s in cur.writes('fotmob_match_team_stats') if s.startswith('INSERT')]
+    assert "'2025/2026'" in stats_ins
+    matches_ins, = [s for s in cur.writes('fotmob_matches') if s.startswith('INSERT')]
+    assert "'2025/2026'" not in matches_ins
+
+
+def test_staged_match_family_oom_splits_stage_and_child_insert_separately():
+    keys = ['2022/2023', '2023/2024', '2024/2025', '2025/2026']
+
+    # 1) OOM during stage creation splits the wave in half and stages each half.
+    stage_oom_fired = []
+
+    def stage_oom_hook(cur, sql):
+        if sql.startswith('CREATE OR REPLACE TABLE iceberg.ops.fotmob_silver_match_stage_a') and not stage_oom_fired:
+            stage_oom_fired.append(sql)
+            raise RuntimeError('EXCEEDED_LOCAL_MEMORY_LIMIT')
+
+    cur1 = FakeCursor(
+        calendar={(47, k): {k} for k in keys},
+        signals={PAYLOADS: {(47, k): (TS1, 1) for k in keys}, CALENDAR: {}},
+        hook=stage_oom_hook,
+    )
+    cfg = _cfg(('fotmob_matches', 'fotmob_shots'), max_partitions_per_batch=10)
+    _, rebuilt1 = _run_family(cur1, cfg, 'match')
+    assert rebuilt1 == 8
+    stage_creates1 = [s for s in cur1.sql if s.startswith('CREATE OR REPLACE TABLE iceberg.ops.fotmob_silver_match_stage_a')]
+    assert len(stage_creates1) == 3  # initial failed + 2 halves
+
+    # 2) OOM during child INSERT splits only that child INSERT without re-creating stage.
+    child_oom_fired = []
+
+    def child_oom_hook(cur, sql):
+        if sql.startswith('INSERT INTO iceberg.silver.fotmob_shots_a') and not child_oom_fired:
+            child_oom_fired.append(sql)
+            raise RuntimeError('EXCEEDED_LOCAL_MEMORY_LIMIT')
+
+    cur2 = FakeCursor(
+        calendar={(47, k): {k} for k in keys},
+        signals={PAYLOADS: {(47, k): (TS1, 1) for k in keys}, CALENDAR: {}},
+        hook=child_oom_hook,
+    )
+    _, rebuilt2 = _run_family(cur2, cfg, 'match')
+    assert rebuilt2 == 8
+    stage_creates2 = [s for s in cur2.sql if s.startswith('CREATE OR REPLACE TABLE iceberg.ops.fotmob_silver_match_stage_a')]
+    assert len(stage_creates2) == 1
+    shots_inserts = [s for s in cur2.writes('fotmob_shots') if s.startswith('INSERT')]
+    assert len(shots_inserts) == 3  # initial failed + 2 halves reading from stage
+
+
+@pytest.mark.parametrize('table', build.MATCH_TABLES)
+def test_staged_sql_parses_cleanly_in_trino_dialect(table):
+    sqlglot = pytest.importorskip('sqlglot')
+    stage_sql = build.render_match_stage_sql(
+        SQL_DIR,
+        calendar_scope='competition_id = 47',
+        payload_scope="competition_id = '47' AND source_season_key IN ('2026/2027')",
+        output_where="competition_id = 47 AND source_season_key IN ('2026/2027')",
+    )
+    sqlglot.parse_one(stage_sql, read='trino')
+
+    staged = build.wrap_select(
+        build.render_staged_match_sql(
+            table, SQL_DIR, 'iceberg.ops.fotmob_silver_match_stage_a',
+            "competition_id = 47 AND source_season_key IN ('2026/2027')",
+        ),
+        "competition_id = 47 AND source_season_key IN ('2026/2027')",
+    )
+    sqlglot.parse_one(staged, read='trino')
+
+
+def test_build_family_validates_only_its_family_while_prepare_run_validates_all():
+    cur = FakeCursor()
+    cfg = FULL
+    build.prepare_run(cur, cfg)
+    prep_describes = [s for s in cur.sql if s.startswith('DESCRIBE OUTPUT (')]
+    assert len(prep_describes) == len(build.ALL_TABLES)
+
+    cur.sql.clear()
+    build.build_family(cur, cfg, 'heatmap', 'a', 'run-hm', expected_revision=0)
+    fam_describes = [s for s in cur.sql if s.startswith('DESCRIBE OUTPUT (')]
+    assert len(fam_describes) == len(build.HEATMAP_TABLES)
+
+
+def test_staged_match_family_drops_stage_on_failure_and_prepare_run_cleans_stale_stage():
+    def fail_second_table(cur, sql):
+        if sql.startswith('INSERT INTO iceberg.silver.fotmob_shots_a'):
+            raise RuntimeError('boom')
+
+    cur = _two_competition_cursor()
+    cur.hook = fail_second_table
+    cfg = _cfg(('fotmob_matches', 'fotmob_shots'), max_partitions_per_batch=10)
+    with pytest.raises(RuntimeError, match='boom'):
+        _run_family(cur, cfg, 'match')
+    assert 'DROP TABLE IF EXISTS iceberg.ops.fotmob_silver_match_stage_a' in cur.sql
+    assert 'fotmob_silver_match_stage_a' not in cur.tables
+
+    # Simulate an abandoned stage table (e.g. AdmissionClosed prevented drop in prior run).
+    cur.hook = None
+    cur.tables.add('fotmob_silver_match_stage_a')
+    cur.sql.clear()
+    build.prepare_run(cur, cfg)
+    assert 'DROP TABLE IF EXISTS iceberg.ops.fotmob_silver_match_stage_a' in cur.sql
+    assert 'fotmob_silver_match_stage_a' not in cur.tables

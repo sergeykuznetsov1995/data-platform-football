@@ -8,7 +8,9 @@ deadline. A timeout at commit requires reader-state readback before retry.
 from __future__ import annotations
 
 from datetime import datetime, time, timezone
+import math
 from math import floor
+import re
 from zoneinfo import ZoneInfo
 
 MSK = ZoneInfo('Europe/Moscow')
@@ -44,9 +46,15 @@ class AdmittedCursor:
     disabled until production acceptance is authorized.
     """
 
-    def __init__(self, cursor, *, now=None):
+    def __init__(self, cursor, *, now=None, probe_ttl_seconds: float = 0.0):
+        ttl = float(probe_ttl_seconds)
+        if not math.isfinite(ttl) or ttl < 0:
+            raise ValueError('probe_ttl_seconds must be a finite number >= 0')
         self._cursor = cursor
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._probe_ttl_seconds = ttl
+        self._last_probe_at: datetime | None = None
+        self._last_set_timeout: int | None = None
 
     def _timeout(self):
         # Leave five seconds for SET/transport overhead. Never admit work with
@@ -60,20 +68,53 @@ class AdmittedCursor:
             raise AdmissionClosed('FotMob Silver timeout setup consumed its transport reserve')
         return seconds
 
+    @staticmethod
+    def _is_reader_mutation(sql: str) -> bool:
+        stripped = re.sub(r'/\*.*?\*/', ' ', re.sub(r'--[^\n]*', ' ', sql), flags=re.S).lstrip()
+        head = stripped.upper()
+        return (
+            'reader_state' in stripped.lower()
+            and head.startswith(('UPDATE', 'INSERT', 'DELETE', 'MERGE', 'WITH'))
+        )
+
     def execute(self, sql, *args, **kwargs):
-        self._timeout()
-        self._cursor.execute(LOAD_SQL)
-        rows = self._cursor.fetchall()
-        if (len(rows) != 1 or len(rows[0]) != 1
-                or type(rows[0][0]) is not int or rows[0][0] < 0):
-            raise AdmissionClosed('FotMob Silver load probe returned no reliable count')
-        if rows[0][0] > 5:
-            raise AdmissionClosed(f'FotMob Silver busy: {rows[0][0]} foreign RUNNING queries')
-        # Probe time counts against the window. Refresh the server-side bound,
-        # then recheck after SET before admitting the actual statement.
-        seconds = self._timeout()
-        if seconds > remaining_seconds(self._now()):
-            raise AdmissionClosed('FotMob Silver query budget expired before submission')
+        current = self._now()
+        rem = remaining_seconds(current)
+        need_probe = (
+            self._probe_ttl_seconds <= 0
+            or self._last_probe_at is None
+            or current < self._last_probe_at
+            or (current - self._last_probe_at).total_seconds() >= self._probe_ttl_seconds
+            or self._is_reader_mutation(sql)
+        )
+        if need_probe:
+            self._last_probe_at = None
+            self._last_set_timeout = None
+            self._timeout()
+            self._cursor.execute(LOAD_SQL)
+            rows = self._cursor.fetchall()
+            if (len(rows) != 1 or len(rows[0]) != 1
+                    or type(rows[0][0]) is not int or rows[0][0] < 0):
+                raise AdmissionClosed('FotMob Silver load probe returned no reliable count')
+            if rows[0][0] > 5:
+                raise AdmissionClosed(f'FotMob Silver busy: {rows[0][0]} foreign RUNNING queries')
+            probe_time = self._now()
+            # Probe time counts against the window. Refresh the server-side bound,
+            # then recheck after SET before admitting the actual statement.
+            seconds = self._timeout()
+            if seconds > remaining_seconds(self._now()):
+                raise AdmissionClosed('FotMob Silver query budget expired before submission')
+            self._last_probe_at = probe_time
+            self._last_set_timeout = seconds
+            return self._cursor.execute(sql, *args, **kwargs)
+
+        if rem - 5 < 1:
+            raise AdmissionClosed('FotMob Silver has no query budget after transport reserve')
+        if self._last_set_timeout is None or self._last_set_timeout > rem - 5:
+            seconds = self._timeout()
+            if seconds > remaining_seconds(self._now()):
+                raise AdmissionClosed('FotMob Silver query budget expired before submission')
+            self._last_set_timeout = seconds
         return self._cursor.execute(sql, *args, **kwargs)
 
     def fetchall(self):

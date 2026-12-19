@@ -120,3 +120,98 @@ def test_slow_set_inside_window_does_not_admit_stale_timeout():
     with pytest.raises(AdmissionClosed, match='transport reserve'):
         AdmittedCursor(raw, now=lambda: clock[0]).execute('INSERT INTO inactive SELECT 1')
     assert len(raw.statements) == 3
+
+
+def test_probe_ttl_caches_load_probe_within_window_and_refreshes_on_expiry():
+    clock = [at(1, 0, 0)]
+    raw = Cursor([(1,)])
+    cur = AdmittedCursor(raw, now=lambda: clock[0], probe_ttl_seconds=15.0)
+
+    cur.execute('SELECT 1')
+    assert raw.statements.count(LOAD_SQL) == 1
+
+    # Inside TTL: skips SET + LOAD_SQL + SET
+    clock[0] = at(1, 0, 10)
+    cur.execute('INSERT INTO inactive SELECT 1')
+    assert raw.statements.count(LOAD_SQL) == 1
+    assert raw.statements[-1] == 'INSERT INTO inactive SELECT 1'
+
+    # TTL expired: re-probes
+    clock[0] = at(1, 0, 15)
+    cur.execute('SELECT 2')
+    assert raw.statements.count(LOAD_SQL) == 2
+
+
+def test_probe_ttl_still_rejects_outside_window_and_tightens_timeout():
+    clock = [at(2, 14, 55)]
+    raw = Cursor([(0,)])
+    cur = AdmittedCursor(raw, now=lambda: clock[0], probe_ttl_seconds=15.0)
+
+    cur.execute('SELECT 1')
+    assert "SET SESSION query_max_run_time = '1795s'" in raw.statements
+
+    # 10s later (still within 15s TTL), remaining window shrunk below 1795s -> tightens SET without LOAD_SQL
+    clock[0] = at(2, 15, 5)
+    cur.execute('SELECT 2')
+    assert raw.statements.count(LOAD_SQL) == 1
+    assert raw.statements[-2] == "SET SESSION query_max_run_time = '1790s'"
+
+    # Outside window inside TTL -> fails closed immediately
+    clock[0] = at(2, 45, 0)
+    with pytest.raises(AdmissionClosed):
+        cur.execute('SELECT 3')
+
+
+def test_probe_ttl_always_probes_reader_state_mutation_and_never_caches_failure():
+    clock = [at(1, 0, 0)]
+    raw = Cursor([(0,)])
+    cur = AdmittedCursor(raw, now=lambda: clock[0], probe_ttl_seconds=15.0)
+
+    cur.execute('SELECT 1')
+    assert raw.statements.count(LOAD_SQL) == 1
+
+    # Reader mutation forces fresh probe even 1s later
+    clock[0] = at(1, 0, 1)
+    cur.execute('UPDATE iceberg.ops.fotmob_reader_state SET revision = 2')
+    assert raw.statements.count(LOAD_SQL) == 2
+
+    # Busy probe invalidates cache so next call probes again
+    raw.rows = [(6,)]
+    clock[0] = at(1, 0, 20)
+    with pytest.raises(AdmissionClosed):
+        cur.execute('SELECT 2')
+    raw.rows = [(0,)]
+    clock[0] = at(1, 0, 21)
+    cur.execute('SELECT 3')
+    assert raw.statements.count(LOAD_SQL) == 4
+
+
+def test_probe_ttl_rejects_negative_and_non_finite():
+    for bad in (-1.0, float('nan'), float('inf')):
+        with pytest.raises(ValueError, match='probe_ttl_seconds'):
+            AdmittedCursor(Cursor(), probe_ttl_seconds=bad)
+
+
+def test_probe_ttl_timestamps_probe_before_second_set_and_detects_commented_reader_mutation():
+    clock = [at(1, 0, 0)]
+    set_calls = []
+
+    def advance_on_second_set(sql):
+        if sql.startswith('SET SESSION'):
+            set_calls.append(sql)
+            if len(set_calls) == 2:
+                clock[0] = at(1, 0, 4)
+
+    raw = Cursor([(0,)], after_execute=advance_on_second_set)
+    cur = AdmittedCursor(raw, now=lambda: clock[0], probe_ttl_seconds=15.0)
+    cur.execute('SELECT 1')
+
+    # Probe happened at 01:00:00 (not 01:00:04), so at 01:00:15 it must re-probe.
+    clock[0] = at(1, 0, 15)
+    cur.execute('SELECT 2')
+    assert raw.statements.count(LOAD_SQL) == 2
+
+    # Comment-prefixed UPDATE on reader_state must force fresh probe inside TTL.
+    clock[0] = at(1, 0, 16)
+    cur.execute('/* advance */ -- comment\nUPDATE iceberg.ops.fotmob_reader_state SET revision = 2')
+    assert raw.statements.count(LOAD_SQL) == 3

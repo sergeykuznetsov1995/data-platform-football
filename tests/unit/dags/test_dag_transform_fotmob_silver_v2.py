@@ -135,11 +135,16 @@ def test_rollback_mode_builds_nothing_and_rolls_back(monkeypatch):
     assert calls == [("rollback", {"expected_revision": 3, "actor": "manual__1"})]
 
 
-@pytest.mark.parametrize('size', [-1, 11, 100])
+@pytest.mark.parametrize('size', [-1, 0, 51, 100])
 def test_production_batch_cap_cannot_be_overridden(size):
     module = _reload()
-    with pytest.raises(ValueError, match='1–10'):
+    with pytest.raises(ValueError, match='1–50'):
         module._config({'max_partitions_per_batch': size})
+
+
+def test_default_batch_cap_is_30():
+    module = _reload()
+    assert module._config({}).max_partitions_per_batch == 30
 
 
 def test_cursor_uses_fotmob_source_connection(monkeypatch):
@@ -171,6 +176,7 @@ def test_cursor_uses_fotmob_source_connection(monkeypatch):
 
     with module._cursor() as admitted:
         assert admitted._cursor is cursor
+        assert admitted._probe_ttl_seconds == 15.0
 
     assert closed == [True]
     assert len(calls) == 1
