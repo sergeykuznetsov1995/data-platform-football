@@ -225,8 +225,8 @@ def scope_filter_expression(scope_filter: Mapping[str, Any]):
     predicates = []
     for col in sorted(scope_filter):
         value = scope_filter[col]
-        if value is None:
-            raise ValueError(f"scope_filter column {col!r} must not be None")
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            raise ValueError(f"scope_filter column {col!r} must not be None or NaN")
         if isinstance(value, datetime):
             value = _to_naive_utc_datetime(value)
         elif isinstance(value, date):
@@ -779,6 +779,11 @@ class PyIcebergBronzeWriter:
                         raise ValueError(
                             f"upsert_scope row[{idx}] is missing scope column {col!r}"
                         )
+                    if _normalize_scalar(row[col]) is None:
+                        raise ValueError(
+                            f"upsert_scope row[{idx}] scope column {col!r} must not be null/NaN"
+                        )
+                _normalize_key_tuple(row, spec.natural_key)
 
         target = self.load_table(spec.database, spec.table)
         target_pa_schema = schema_to_pyarrow(target.schema())
@@ -820,10 +825,14 @@ class PyIcebergBronzeWriter:
                     [raw_exp], target_pa_schema.field(col)
                 ).to_pylist()[0]
             )
+            if exp_norm is None:
+                raise ValueError(
+                    f"scope_filter column {col!r} must not coerce to null/NaN"
+                )
             actual_values = incoming_arrow[col].to_pylist()
             for idx, raw_act in enumerate(actual_values):
                 act_norm = _normalize_scalar(raw_act)
-                if act_norm != exp_norm:
+                if act_norm is None or act_norm != exp_norm:
                     raise ValueError(
                         f"upsert_scope row[{idx}] column {col!r}={act_norm!r} "
                         f"does not match scope_filter={exp_norm!r}"

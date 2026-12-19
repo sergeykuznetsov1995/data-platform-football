@@ -740,3 +740,119 @@ def test_scan_keys_projects_only_requested_columns_and_filters_scope(tmp_path):
         writer.scan_keys("bronze", "attendance", ("*",))
     with pytest.raises(ValueError, match="non-empty"):
         writer.scan_keys("bronze", "attendance", ("club_id", " "))
+
+
+@pytest.mark.unit
+def test_upsert_scope_all_arrow_types_null_handling_and_nan_rejection(tmp_path):
+    rich_schema = pa.schema(
+        [
+            pa.field("scope_key", pa.string(), nullable=True),
+            pa.field("item_id", pa.int64(), nullable=True),
+            pa.field("rank_i32", pa.int32(), nullable=True),
+            pa.field("xg_f64", pa.float64(), nullable=True),
+            pa.field("flag", pa.bool_(), nullable=True),
+            pa.field("match_date", pa.date32(), nullable=True),
+            pa.field("ts_naive", pa.timestamp("us"), nullable=True),
+            pa.field("ts_utc", pa.timestamp("us", tz="UTC"), nullable=True),
+            pa.field("raw_bin", pa.binary(), nullable=True),
+            pa.field("note", pa.string(), nullable=True),
+            pa.field("_batch_id", pa.string(), nullable=True),
+        ]
+    )
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    writer.ensure_table(
+        "bronze", "rich_metrics", rich_schema, partition_columns=("scope_key",)
+    )
+
+    spec = WriteSpec(
+        database="bronze",
+        table="rich_metrics",
+        mode="upsert_scope",
+        natural_key=("scope_key", "item_id"),
+        scope_filter={"scope_key": "EPL-2025"},
+        source="fbref",
+        dedup_policy="fail_on_conflict",
+    )
+
+    # Reject NaN in scope_filter and missing/null/NaN natural key or scope values
+    with pytest.raises(ValueError, match="must not be None or NaN"):
+        writer.commit_batch(
+            [{"scope_key": "EPL-2025", "item_id": 1}],
+            WriteSpec(
+                database="bronze",
+                table="rich_metrics",
+                mode="upsert_scope",
+                natural_key=("scope_key", "item_id"),
+                scope_filter={"scope_key": float("nan")},
+                source="fbref",
+            ),
+        )
+    with pytest.raises(ValueError, match="must be present and non-null"):
+        writer.commit_batch([{"scope_key": "EPL-2025"}], spec)
+    with pytest.raises(ValueError, match="must not be null/NaN"):
+        writer.commit_batch([{"scope_key": "EPL-2025", "item_id": float("nan")}], spec)
+
+    # Post-Arrow-coercion collision ("10" vs 10 on int64 natural_key) with conflicting payload fails
+    with pytest.raises(NaturalKeyConflictError):
+        writer.commit_batch(
+            [
+                {"scope_key": "EPL-2025", "item_id": "10", "rank_i32": 1},
+                {"scope_key": "EPL-2025", "item_id": 10, "rank_i32": 2},
+            ],
+            spec,
+        )
+
+    # Seed two rows covering all Arrow types including NaN/None and binary
+    r1 = {
+        "scope_key": "EPL-2025",
+        "item_id": 10,
+        "rank_i32": 1,
+        "xg_f64": float("nan"),
+        "flag": True,
+        "match_date": "2026-12-18",
+        "ts_naive": "2026-12-18T10:00:00Z",
+        "ts_utc": datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc),
+        "raw_bin": b"\x01\x02",
+        "note": None,
+        "_batch_id": "b1",
+    }
+    r2 = {
+        "scope_key": "EPL-2025",
+        "item_id": 20,
+        "rank_i32": None,
+        "xg_f64": 1.75,
+        "flag": None,
+        "match_date": date(2026, 12, 19),
+        "ts_naive": None,
+        "ts_utc": None,
+        "raw_bin": None,
+        "note": "neighbor",
+        "_batch_id": "b1",
+    }
+    assert writer.commit_batch([r1, r2], spec).committed is True
+
+    # Idempotent repeat with NaN/None/binary/timestamps is skipped cleanly
+    repeat = writer.commit_batch([{**r1, "_batch_id": "b2"}], spec)
+    assert repeat.committed is False
+    assert repeat.skipped_idempotent is True
+
+    # Update null <-> value transitions on item_id=10 while preserving neighbor item_id=20
+    r1_updated = {
+        **r1,
+        "xg_f64": 2.25,
+        "flag": None,
+        "raw_bin": None,
+        "note": "populated",
+        "_batch_id": "b3",
+    }
+    upd = writer.commit_batch([r1_updated], spec)
+    assert upd.committed is True
+    by_id = {
+        r["item_id"]: r for r in writer.scan_table("bronze", "rich_metrics").to_pylist()
+    }
+    assert by_id[10]["xg_f64"] == 2.25
+    assert by_id[10]["flag"] is None
+    assert by_id[10]["raw_bin"] is None
+    assert by_id[10]["note"] == "populated"
+    assert by_id[20]["xg_f64"] == 1.75
+    assert by_id[20]["note"] == "neighbor"
