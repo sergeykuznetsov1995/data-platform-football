@@ -1,4 +1,4 @@
-"""Season depth registry and edition publication lock (#1513)."""
+"""Season depth registry and edition publication lock (#1513, #2730)."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -6,19 +6,52 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
-
 from threading import RLock
-from .journal import _execute, _literal, ops_table_exists
 
-DEPTH_TABLE = "iceberg.ops.espn_depth_v1"
-RETRY_TABLE = "iceberg.ops.espn_deep_retry_v1"
-PLAYER_RETRY_TABLE = "iceberg.ops.espn_deep_player_retry_v1"
+from scrapers.base.pyiceberg_writer import WriteSpec
+
+from .journal import (
+    OPS_DATABASE,
+    _execute,
+    _literal,
+    ops_table_exists,
+    sql_columns_to_arrow_schema,
+)
+from .trino_manager import (
+    ensure_pyiceberg_table,
+    extract_pyiceberg_writer,
+    scan_pyiceberg_rows,
+)
+
+DEPTH_TABLE_NAME = "espn_depth_v1"
+RETRY_TABLE_NAME = "espn_deep_retry_v1"
+PLAYER_RETRY_TABLE_NAME = "espn_deep_player_retry_v1"
+
+DEPTH_TABLE = f"iceberg.ops.{DEPTH_TABLE_NAME}"
+RETRY_TABLE = f"iceberg.ops.{RETRY_TABLE_NAME}"
+PLAYER_RETRY_TABLE = f"iceberg.ops.{PLAYER_RETRY_TABLE_NAME}"
 DEPTH_COLUMNS = (
     ("competition_slug", "varchar"), ("source_season_year", "integer"),
     ("plays_count", "integer"), ("deep_level", "varchar"), ("has_xg", "boolean"),
     ("sample_event_id", "bigint"), ("checked_at", "timestamp(6)"),
     ("manifest_json", "varchar"), ("error", "varchar"),
 )
+RETRY_COLUMNS = (
+    ("competition_slug", "varchar"),
+    ("source_season_year", "integer"),
+    ("event_id", "bigint"),
+    ("retry_after", "timestamp(6)"),
+)
+DEPTH_ARROW_SCHEMA = sql_columns_to_arrow_schema(DEPTH_COLUMNS)
+RETRY_ARROW_SCHEMA = sql_columns_to_arrow_schema(RETRY_COLUMNS)
+_ALLOWED_RETRY_TABLES = {
+    RETRY_TABLE: RETRY_TABLE_NAME,
+    RETRY_TABLE_NAME: RETRY_TABLE_NAME,
+    f"ops.{RETRY_TABLE_NAME}": RETRY_TABLE_NAME,
+    PLAYER_RETRY_TABLE: PLAYER_RETRY_TABLE_NAME,
+    PLAYER_RETRY_TABLE_NAME: PLAYER_RETRY_TABLE_NAME,
+    f"ops.{PLAYER_RETRY_TABLE_NAME}": PLAYER_RETRY_TABLE_NAME,
+}
 
 
 @dataclass(frozen=True)
@@ -34,12 +67,27 @@ class Depth:
     error: str | None = None
 
 
+def _resolve_retry_table_name(table: str) -> str:
+    if table not in _ALLOWED_RETRY_TABLES:
+        raise ValueError(f"Unsupported deep retry table: {table!r}")
+    return _ALLOWED_RETRY_TABLES[table]
+
+
 def ensure_depth_table(conn):
-    missing_depth = not ops_table_exists(conn, "espn_depth_v1")
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        ensure_pyiceberg_table(pywriter, OPS_DATABASE, DEPTH_TABLE_NAME, DEPTH_ARROW_SCHEMA)
+        ensure_pyiceberg_table(pywriter, OPS_DATABASE, RETRY_TABLE_NAME, RETRY_ARROW_SCHEMA)
+        ensure_pyiceberg_table(
+            pywriter, OPS_DATABASE, PLAYER_RETRY_TABLE_NAME, RETRY_ARROW_SCHEMA
+        )
+        return
+
+    missing_depth = not ops_table_exists(conn, DEPTH_TABLE_NAME)
     missing_retries = [
         table for table, name in (
-            (RETRY_TABLE, "espn_deep_retry_v1"),
-            (PLAYER_RETRY_TABLE, "espn_deep_player_retry_v1"),
+            (RETRY_TABLE, RETRY_TABLE_NAME),
+            (PLAYER_RETRY_TABLE, PLAYER_RETRY_TABLE_NAME),
         )
         if not ops_table_exists(conn, name)
     ]
@@ -58,6 +106,19 @@ _SQL_CHUNK_BYTES = 250_000
 
 
 def load_retries(trino, slug, year, table=RETRY_TABLE):
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        tbl_name = _resolve_retry_table_name(table)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            tbl_name,
+            columns=("event_id", "retry_after"),
+            scope_filter={"competition_slug": slug, "source_season_year": int(year)},
+            missing_ok=True,
+        )
+        return {int(rec["event_id"]): rec["retry_after"] for rec in records}
+
     return dict(trino.execute_query(
         f"SELECT event_id, retry_after FROM {table} "
         "WHERE competition_slug = ? AND source_season_year = ?", (slug, year)))
@@ -69,6 +130,24 @@ def load_retries_for_editions(trino, editions, table=RETRY_TABLE):
     retries = {key: {} for key in keys}
     if not keys:
         return retries
+
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        tbl_name = _resolve_retry_table_name(table)
+        key_set = set(keys)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            tbl_name,
+            columns=("competition_slug", "source_season_year", "event_id", "retry_after"),
+            missing_ok=True,
+        )
+        for rec in records:
+            key = (rec["competition_slug"], int(rec["source_season_year"]))
+            if key in key_set:
+                retries[key][int(rec["event_id"])] = rec["retry_after"]
+        return retries
+
     values = ", ".join("(?, ?)" for _ in keys)
     rows = trino.execute_query(
         f"SELECT competition_slug, source_season_year, event_id, retry_after FROM {table} "
@@ -105,12 +184,78 @@ def _chunk_values(tuples, prefix, suffix, budget=_SQL_CHUNK_BYTES):
 
 
 def save_retries(conn, updates, table=RETRY_TABLE):
-    """Persist batched retry deferrals (MERGE) and removals (DELETE)."""
+    """Persist batched retry deferrals (upsert) and removals (delete)."""
     latest = {}
     for slug, year, event_id, retry_after in updates:
         latest[(slug, int(year), int(event_id))] = retry_after
     if not latest:
         return
+
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        tbl_name = _resolve_retry_table_name(table)
+        ensure_pyiceberg_table(pywriter, OPS_DATABASE, tbl_name, RETRY_ARROW_SCHEMA)
+        col_names = [name for name, _ in RETRY_COLUMNS]
+        by_edition: dict[tuple[str, int], dict[int, datetime | None]] = {}
+        for (slug, year, event_id), retry_after in latest.items():
+            by_edition.setdefault((slug, year), {})[event_id] = retry_after
+
+        for (slug, year), edition_updates in sorted(by_edition.items()):
+            scope = {"competition_slug": slug, "source_season_year": year}
+            upserts = [
+                {
+                    "competition_slug": slug,
+                    "source_season_year": year,
+                    "event_id": eid,
+                    "retry_after": val,
+                }
+                for eid, val in sorted(edition_updates.items())
+                if val is not None
+            ]
+            deletes = {eid for eid, val in edition_updates.items() if val is None}
+            if not deletes:
+                pywriter.commit_batch(
+                    upserts,
+                    WriteSpec(
+                        database=OPS_DATABASE,
+                        table=tbl_name,
+                        mode="upsert_scope",
+                        natural_key=("competition_slug", "source_season_year", "event_id"),
+                        scope_filter=scope,
+                        source="espn",
+                        dedup_policy="keep_last",
+                    ),
+                )
+            else:
+                existing = scan_pyiceberg_rows(
+                    pywriter,
+                    OPS_DATABASE,
+                    tbl_name,
+                    columns=col_names,
+                    scope_filter=scope,
+                    missing_ok=True,
+                )
+                touched_eids = set(edition_updates)
+                kept = [
+                    rec for rec in existing if int(rec["event_id"]) not in touched_eids
+                ]
+                combined = kept + upserts
+                pywriter.commit_batch(
+                    combined,
+                    WriteSpec(
+                        database=OPS_DATABASE,
+                        table=tbl_name,
+                        mode="replace_scope",
+                        natural_key=("competition_slug", "source_season_year", "event_id"),
+                        scope_filter=scope,
+                        source="espn",
+                        min_replace_ratio=1e-9,
+                        allow_empty_replace=len(combined) == 0,
+                        dedup_policy="keep_last",
+                    ),
+                )
+        return
+
     to_delete = [key for key, value in latest.items() if value is None]
     to_upsert = [(slug, year, event_id, value)
                  for (slug, year, event_id), value in latest.items() if value is not None]
@@ -152,11 +297,24 @@ def save_retry(conn, slug, year, event_id, retry_after, table=RETRY_TABLE):
 
 
 def load_depth(trino, slug, year):
-    names = ", ".join(name for name, _ in DEPTH_COLUMNS)
-    rows = trino.execute_query(
-        f"SELECT {names} FROM {DEPTH_TABLE} WHERE competition_slug = ? AND source_season_year = ?",
-        (slug, year),
-    )
+    col_names = [name for name, _ in DEPTH_COLUMNS]
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            DEPTH_TABLE_NAME,
+            columns=col_names,
+            scope_filter={"competition_slug": slug, "source_season_year": int(year)},
+            missing_ok=True,
+        )
+        rows = [tuple(rec[name] for name in col_names) for rec in records]
+    else:
+        names = ", ".join(col_names)
+        rows = trino.execute_query(
+            f"SELECT {names} FROM {DEPTH_TABLE} WHERE competition_slug = ? AND source_season_year = ?",
+            (slug, year),
+        )
     if len(rows) > 1:
         raise ValueError("duplicate depth registry key")
     return Depth(*rows[0]) if rows else None
@@ -164,20 +322,36 @@ def load_depth(trino, slug, year):
 
 def load_depths(trino, editions):
     """Depths for initial probe ordering, keyed by the requested edition."""
-    depths = {(slug, year): None for slug, year in editions if year is not None}
+    depths = {(slug, int(year)): None for slug, year in editions if year is not None}
     if not depths:
         return depths
 
-    names = ", ".join(name for name, _ in DEPTH_COLUMNS)
-    values = ", ".join("(?, ?)" for _ in depths)
-    rows = trino.execute_query(
-        f"SELECT {names} FROM {DEPTH_TABLE} "
-        f"WHERE (competition_slug, source_season_year) IN (VALUES {values})",
-        tuple(value for edition in depths for value in edition),
-    )
+    col_names = [name for name, _ in DEPTH_COLUMNS]
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            DEPTH_TABLE_NAME,
+            columns=col_names,
+            missing_ok=True,
+        )
+        rows = [
+            tuple(rec[name] for name in col_names)
+            for rec in records
+            if (rec["competition_slug"], int(rec["source_season_year"])) in depths
+        ]
+    else:
+        names = ", ".join(col_names)
+        values = ", ".join("(?, ?)" for _ in depths)
+        rows = trino.execute_query(
+            f"SELECT {names} FROM {DEPTH_TABLE} "
+            f"WHERE (competition_slug, source_season_year) IN (VALUES {values})",
+            tuple(value for edition in depths for value in edition),
+        )
     for row in rows:
         depth = Depth(*row)
-        key = (depth.competition_slug, depth.source_season_year)
+        key = (depth.competition_slug, int(depth.source_season_year))
         if depths[key] is not None:
             raise ValueError("duplicate depth registry key")
         depths[key] = depth
@@ -193,12 +367,36 @@ def _depth_tuple(depth):
 
 
 def save_depths(conn, depths):
-    """Persist multiple depth registry rows in batched MERGE statements."""
+    """Persist multiple depth registry rows."""
     latest = {}
     for depth in depths:
         latest[(depth.competition_slug, int(depth.source_season_year))] = depth
     if not latest:
         return
+
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        ensure_pyiceberg_table(pywriter, OPS_DATABASE, DEPTH_TABLE_NAME, DEPTH_ARROW_SCHEMA)
+        by_slug: dict[str, list[dict]] = {}
+        for depth in latest.values():
+            by_slug.setdefault(depth.competition_slug, []).append(
+                {name: getattr(depth, name) for name, _ in DEPTH_COLUMNS}
+            )
+        for slug, slug_rows in sorted(by_slug.items()):
+            pywriter.commit_batch(
+                slug_rows,
+                WriteSpec(
+                    database=OPS_DATABASE,
+                    table=DEPTH_TABLE_NAME,
+                    mode="upsert_scope",
+                    natural_key=("competition_slug", "source_season_year"),
+                    scope_filter={"competition_slug": slug},
+                    source="espn",
+                    dedup_policy="keep_last",
+                ),
+            )
+        return
+
     names = [name for name, _ in DEPTH_COLUMNS]
     updates = ", ".join(f"{name} = s.{name}" for name in names[2:])
     prefix = f"MERGE INTO {DEPTH_TABLE} t USING (VALUES "

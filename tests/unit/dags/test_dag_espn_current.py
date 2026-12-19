@@ -216,14 +216,47 @@ def test_wave_summary_writes_the_log_of_a_green_wave(dag_module, log_conn) -> No
 
 
 @pytest.mark.unit
-def test_trino_is_the_espn_manager_without_dynamic_filtering(
-    dag_module, monkeypatch
+def test_store_is_zero_trino_espn_iceberg_writer_and_prepare_runs_on_sql_catalog(
+    dag_module, monkeypatch, tmp_path
 ) -> None:
-    """#1557: the tombstone MERGE needs a connection without dynamic filtering."""
-    from scrapers.espn.trino_manager import EspnTrinoTableManager
+    """#2730: dag_espn_current uses PyIceberg-backed EspnIcebergWriter (0 Trino queries)."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.espn import trino_manager
+    from scrapers.espn.trino_manager import EspnIcebergWriter
 
-    monkeypatch.undo()  # the autouse log_conn stub replaces _trino
-    assert type(dag_module._trino()) is EspnTrinoTableManager
+    monkeypatch.undo()  # undo autouse log_conn stub
+    store = dag_module._trino()
+    assert type(store) is EspnIcebergWriter
+    assert store.uses_pyiceberg is True
+    assert store.connection is store
+    assert store._trino_manager is None
+
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+
+    def catalog_factory():
+        return SqlCatalog(
+            "test_dag_current",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+
+    monkeypatch.setattr(
+        trino_manager,
+        "EspnIcebergWriter",
+        lambda *a, **kw: EspnIcebergWriter(*a, catalog_factory=catalog_factory, **kw),
+    )
+    dag_module.prepare()
+    instances = [_TI("plan_wave", "success"), _TI("run_tournament", "success", 0, _outcome("eng.1"))]
+    res = dag_module.wave_summary(**_context(instances))
+    assert res["red"] is False and res["tournaments"] == 1
+
+    verify_writer = EspnIcebergWriter(catalog_factory=catalog_factory).pyiceberg_writer
+    for tbl in ("espn_match", "espn_match_lineup", "espn_team_stats", "espn_match_events", "espn_plays"):
+        assert verify_writer.load_table("bronze", tbl) is not None
+    wave_rows = verify_writer.scan_table("ops", "espn_wave_tournament_v1").to_pylist()
+    assert {r["slug"] for r in wave_rows} == {"(wave)", "eng.1"}
 
 
 @pytest.fixture

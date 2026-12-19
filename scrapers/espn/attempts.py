@@ -21,12 +21,22 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .journal import _execute, _literal, ops_table_exists
+from scrapers.base.pyiceberg_writer import WriteSpec
+
+from .journal import (
+    OPS_DATABASE,
+    _execute,
+    _literal,
+    ops_table_exists,
+    sql_columns_to_arrow_schema,
+)
 from .pace import utc
+from .trino_manager import ensure_pyiceberg_table, extract_pyiceberg_writer
 
 logger = logging.getLogger(__name__)
 
-ATTEMPT_TABLE = 'iceberg.ops.espn_http_attempt_v1'
+ATTEMPT_TABLE_NAME = 'espn_http_attempt_v1'
+ATTEMPT_TABLE = f'iceberg.ops.{ATTEMPT_TABLE_NAME}'
 ATTEMPT_COLUMNS = (
     ('attempt_id', 'varchar'), ('run_id', 'varchar'), ('task_id', 'varchar'),
     ('requested_at', 'timestamp(6)'), ('origin', 'varchar'),
@@ -35,6 +45,7 @@ ATTEMPT_COLUMNS = (
     ('direct_bytes', 'bigint'), ('complete', 'boolean'),
     ('measurement_id', 'varchar'),
 )
+ATTEMPT_ARROW_SCHEMA = sql_columns_to_arrow_schema(ATTEMPT_COLUMNS)
 
 # Local diagnostics only: never persist arbitrary exception names or messages.
 _ERROR_TYPES = frozenset({
@@ -216,12 +227,24 @@ class AttemptJournal:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             except BlockingIOError:
                 return 0
-            if not ops_table_exists(conn, 'espn_http_attempt_v1'):
+            pywriter = extract_pyiceberg_writer(conn)
+            if pywriter is not None:
+                ensure_pyiceberg_table(
+                    pywriter, OPS_DATABASE, ATTEMPT_TABLE_NAME, ATTEMPT_ARROW_SCHEMA
+                )
+            elif not ops_table_exists(conn, ATTEMPT_TABLE_NAME):
                 _execute(conn, 'CREATE SCHEMA IF NOT EXISTS iceberg.ops')
                 columns = ', '.join(f'{name} {kind}' for name, kind in ATTEMPT_COLUMNS)
                 _execute(conn, f'CREATE TABLE IF NOT EXISTS {ATTEMPT_TABLE} ({columns})')
-            count = self._flush_locked(conn, max_batches=max_batches, before=before, lane=lane,
-                                       measured=measured, batch_size=batch_size)
+            count = self._flush_locked(
+                conn,
+                max_batches=max_batches,
+                before=before,
+                lane=lane,
+                measured=measured,
+                batch_size=batch_size,
+                pywriter=pywriter,
+            )
             logger.info('ESPN attempts published: %d rows, lane=%s, %.1fs',
                         count, lane or 'all', time.monotonic() - timer)
             return count
@@ -232,7 +255,7 @@ class AttemptJournal:
                 os.close(descriptor)
 
     def _flush_locked(self, conn, *, max_batches=None, before=None, lane=None, measured=None,
-                      batch_size=200):
+                      batch_size=200, pywriter=None):
         where, args = ['dirty=1'], []
         if before is not None:
             where.append('requested_at<?')
@@ -251,21 +274,49 @@ class AttemptJournal:
             if not pending:
                 return count
             rows = [json.loads(payload) for _, payload in pending]
-            values = []
-            for row in rows:
-                row['requested_at'] = datetime.fromisoformat(row['requested_at'])
-                values.append('(' + ', '.join(
-                    ('TRUE' if row[name] else 'FALSE') if kind == 'boolean' else _literal(row[name], kind)
-                    for name, kind in ATTEMPT_COLUMNS
-                ) + ')')
-            names = ', '.join(name for name, _ in ATTEMPT_COLUMNS)
-            updates = ', '.join(f'{name}=s.{name}' for name, _ in ATTEMPT_COLUMNS if name != 'attempt_id')
-            inserts = ', '.join(f's.{name}' for name, _ in ATTEMPT_COLUMNS)
-            sql = (f'MERGE INTO {ATTEMPT_TABLE} t USING (VALUES ' + ', '.join(values)
-                   + f') s ({names}) ON t.attempt_id=s.attempt_id '
-                   + f'WHEN MATCHED THEN UPDATE SET {updates} '
-                   + f'WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({inserts})')
-            _execute(conn, sql)
+            if pywriter is not None:
+                grouped: dict[tuple[str, str], list[dict]] = {}
+                for row in rows:
+                    row['requested_at'] = datetime.fromisoformat(row['requested_at'])
+                    clean_row = {name: row.get(name) for name, _ in ATTEMPT_COLUMNS}
+                    clean_row['timeout'] = bool(clean_row['timeout'])
+                    clean_row['complete'] = bool(clean_row['complete'])
+                    if clean_row['run_id']:
+                        scope_key = ('run_id', str(clean_row['run_id']))
+                    elif clean_row['lane']:
+                        scope_key = ('lane', str(clean_row['lane']))
+                    else:
+                        scope_key = ('attempt_id', str(clean_row['attempt_id']))
+                    grouped.setdefault(scope_key, []).append(clean_row)
+                for (scope_col, scope_val), group_rows in grouped.items():
+                    pywriter.commit_batch(
+                        group_rows,
+                        WriteSpec(
+                            database=OPS_DATABASE,
+                            table=ATTEMPT_TABLE_NAME,
+                            mode='upsert_scope',
+                            natural_key=('attempt_id',),
+                            scope_filter={scope_col: scope_val},
+                            source='espn',
+                            dedup_policy='keep_last',
+                        ),
+                    )
+            else:
+                values = []
+                for row in rows:
+                    row['requested_at'] = datetime.fromisoformat(row['requested_at'])
+                    values.append('(' + ', '.join(
+                        ('TRUE' if row[name] else 'FALSE') if kind == 'boolean' else _literal(row[name], kind)
+                        for name, kind in ATTEMPT_COLUMNS
+                    ) + ')')
+                names = ', '.join(name for name, _ in ATTEMPT_COLUMNS)
+                updates = ', '.join(f'{name}=s.{name}' for name, _ in ATTEMPT_COLUMNS if name != 'attempt_id')
+                inserts = ', '.join(f's.{name}' for name, _ in ATTEMPT_COLUMNS)
+                sql = (f'MERGE INTO {ATTEMPT_TABLE} t USING (VALUES ' + ', '.join(values)
+                       + f') s ({names}) ON t.attempt_id=s.attempt_id '
+                       + f'WHEN MATCHED THEN UPDATE SET {updates} '
+                       + f'WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({inserts})')
+                _execute(conn, sql)
             with self._db() as db:
                 # An in-flight request may have finished during publication.
                 # Acknowledge only the exact version sent, then replay updates.

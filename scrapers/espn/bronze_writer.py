@@ -1,12 +1,14 @@
-"""Tournament-season batch writer of the ESPN bronze tables (#1503).
+"""Tournament-season batch writer of the ESPN bronze tables (#1503, #2730).
 
 Each ``competition_slug`` and ``season_year`` has its own logical batch and stamp.
-``write_ready_batches`` shares four target commits across ready editions and
-replaces exactly the matches of those editions. The children can publish in
-parallel. The match row declares their states and is committed after all three
-child tables succeed (#1504). If a child write fails, the old match row remains
-available for the next wave. Inline and staged MERGEs atomically replace the
-selected rows of each target table.
+``write_ready_batches`` publishes ready editions while holding their edition locks.
+The children publish before ``espn_match``, which declares their states and is
+committed only after all three child tables succeed (#1504). If a child write
+fails, the old match row remains available for the next wave.
+
+In zero-Trino mode (#2730), child tables commit per ``(competition_slug, season_year)``
+via ``PyIcebergBronzeWriter`` ``replace_scope`` (preserving untouched sibling matches
+in the partition) and ``espn_match`` commits via ``upsert_scope``.
 ``first_published_at`` of a match the batch publishes first is the moment
 just before the match commit, after the children (#1505).
 """
@@ -17,11 +19,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Sequence
+import re
+from typing import Any, Sequence
 import uuid
 
 import pandas as pd
 import pyarrow as pa
+
+from scrapers.base.pyiceberg_writer import WriteSpec, deduplicate_rows
 
 from .bronze_rows import BatchStamp, MatchPayload, batch_rows
 from .bronze_schema import (
@@ -29,13 +34,31 @@ from .bronze_schema import (
     EVENTS_TABLE,
     LINEUP_TABLE,
     MATCH_TABLE,
+    NATURAL_KEYS,
+    PARTITION_SPEC,
     TABLES,
     TEAM_STATS_TABLE,
+)
+from .trino_manager import (
+    combine_or_expressions,
+    ensure_pyiceberg_table,
+    extract_pyiceberg_writer,
+    replace_partition_events,
+    scan_pyiceberg_rows,
 )
 
 # Children first, the match row (the completion marker) last.
 WRITE_ORDER = (LINEUP_TABLE, TEAM_STATS_TABLE, EVENTS_TABLE, MATCH_TABLE)
 _PRIOR_TABLES = (MATCH_TABLE, LINEUP_TABLE, TEAM_STATS_TABLE)
+_PARTITION_COLS = tuple(col for col, _ in PARTITION_SPEC)
+FULL_NATURAL_KEYS: dict[str, tuple[str, ...]] = {
+    table: ("competition_slug", "season_year", *keys)
+    for table, keys in NATURAL_KEYS.items()
+}
+_DELETE_CLAUSE_RE = re.compile(
+    r"^competition_slug = '((?:[^']|'')*)' AND season_year = (-?\d+) "
+    r"AND event_id IN \(([\d, ]+)\)$"
+)
 
 
 class BronzeBatchError(RuntimeError):
@@ -88,6 +111,24 @@ def delete_filter(
     )
 
 
+def _parse_delete_filter(scope: str) -> list[tuple[str, int, set[int]]]:
+    clauses = (
+        scope[1:-1].split(") OR (")
+        if scope.startswith("(") and scope.endswith(")")
+        else [scope]
+    )
+    parsed: list[tuple[str, int, set[int]]] = []
+    for clause in clauses:
+        match = _DELETE_CLAUSE_RE.fullmatch(clause.strip())
+        if match is None:
+            raise ValueError(f"Unsupported scope filter expression: {scope!r}")
+        slug = match.group(1).replace("''", "'")
+        year = int(match.group(2))
+        ids = {int(token.strip()) for token in match.group(3).split(",") if token.strip()}
+        parsed.append((slug, year, ids))
+    return parsed
+
+
 def _new_stamp() -> BatchStamp:
     return BatchStamp(
         batch_id=uuid.uuid4().hex,
@@ -101,7 +142,7 @@ def _check_types(rows):
 
 
 def preflight_tournament_batch(batch: TournamentBatch) -> None:
-    """Validate a logical batch and its typed source rows without accessing Trino."""
+    """Validate a logical batch and its typed source rows without accessing storage."""
     if _validate(batch):
         _check_types(batch_rows(batch.matches, stamp=_new_stamp()))
 
@@ -140,10 +181,149 @@ def _prior_by_edition(trino, scope, editions):
     return prior
 
 
+def _publish_ready_pyiceberg(ready, *, pywriter) -> dict[tuple[str, int], BatchReceipt]:
+    """Publish validated editions directly to Iceberg via PyIcebergBronzeWriter."""
+    from pyiceberg.exceptions import NoSuchTableError
+    from pyiceberg.expressions import And, EqualTo, In
+
+    if not ready:
+        return {}
+
+    stamps = {key: _new_stamp() for key in ready}
+    edition_rows: dict[tuple[str, int], dict[str, list[dict[str, Any]]]] = {}
+    edition_eids: dict[tuple[str, int], set[int]] = {}
+    first_published_by_edition: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    receipts: dict[tuple[str, int], BatchReceipt] = {}
+
+    for key, (batch, _) in ready.items():
+        slug, year = key
+        stamp = stamps[key]
+        eids = {payload.schedule.event_id for payload in batch.matches}
+        edition_eids[key] = eids
+
+        match_expr = And(
+            EqualTo("competition_slug", slug),
+            EqualTo("season_year", int(year)),
+            In("event_id", sorted(eids)),
+        )
+        prior_matches = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=TABLES[MATCH_TABLE].names,
+            row_filter_expr=match_expr,
+            missing_ok=True,
+        )
+        before: dict[str, list[dict[str, Any]]] = {
+            MATCH_TABLE: prior_matches,
+            LINEUP_TABLE: [],
+            TEAM_STATS_TABLE: [],
+        }
+        if any(row.get("first_published_at") is not None for row in prior_matches):
+            for child_tbl in (LINEUP_TABLE, TEAM_STATS_TABLE):
+                before[child_tbl] = scan_pyiceberg_rows(
+                    pywriter,
+                    BRONZE_DATABASE,
+                    child_tbl,
+                    columns=TABLES[child_tbl].names,
+                    row_filter_expr=match_expr,
+                    missing_ok=True,
+                )
+
+        rows = batch_rows(batch.matches, stamp=stamp)
+        carry_deep_rows(before, rows)
+        _check_types(rows)
+
+        deduped_tables = {
+            table: deduplicate_rows(
+                rows[table],
+                FULL_NATURAL_KEYS[table],
+                policy="keep_last",
+            )
+            for table in WRITE_ORDER
+        }
+        _check_types(deduped_tables)
+
+        published_ids = {
+            int(row["event_id"])
+            for row in prior_matches
+            if row.get("first_published_at") is not None
+        }
+        payload_by_eid = {
+            payload.schedule.event_id: payload for payload in batch.matches
+        }
+        first_published_by_edition[key] = [
+            row
+            for row in deduped_tables[MATCH_TABLE]
+            if (payload := payload_by_eid.get(int(row["event_id"]))) is not None
+            and payload.first_published_at is None
+            and row["first_published_at"] == stamp.ingested_at
+            and int(row["event_id"]) not in published_ids
+        ]
+        counts = {table: len(deduped_tables[table]) for table in WRITE_ORDER}
+        receipts[key] = BatchReceipt(stamp.batch_id, stamp.ingested_at, counts)
+        edition_rows[key] = deduped_tables
+
+    # 1. Commit child tables first across all ready editions (#1504 fencing invariant).
+    for child_table in WRITE_ORDER[:-1]:
+        for key in ready:
+            slug, year = key
+            replace_partition_events(
+                pywriter,
+                database=BRONZE_DATABASE,
+                table=child_table,
+                arrow_schema=TABLES[child_table],
+                natural_key=FULL_NATURAL_KEYS[child_table],
+                slug=slug,
+                year=year,
+                event_ids=edition_eids[key],
+                incoming_rows=edition_rows[key][child_table],
+                batch_id=stamps[key].batch_id,
+            )
+
+    # 2. Stamp first_published_at right after child commits succeed (#1505).
+    if any(first_published_by_edition.values()):
+        published_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        for rows_to_stamp in first_published_by_edition.values():
+            for row in rows_to_stamp:
+                row["first_published_at"] = published_at
+
+    # 3. Commit espn_match marker rows last via upsert_scope.
+    for key in ready:
+        slug, year = key
+        match_spec = WriteSpec(
+            database=BRONZE_DATABASE,
+            table=MATCH_TABLE,
+            mode="upsert_scope",
+            natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
+            scope_filter={"competition_slug": slug, "season_year": int(year)},
+            source="espn",
+            batch_id=stamps[key].batch_id,
+            dedup_policy="keep_last",
+        )
+        try:
+            pywriter.commit_batch(edition_rows[key][MATCH_TABLE], match_spec)
+        except NoSuchTableError:
+            ensure_pyiceberg_table(
+                pywriter,
+                BRONZE_DATABASE,
+                MATCH_TABLE,
+                TABLES[MATCH_TABLE],
+                partition_columns=_PARTITION_COLS,
+            )
+            pywriter.commit_batch(edition_rows[key][MATCH_TABLE], match_spec)
+
+    return receipts
+
+
 def _publish_ready(ready, *, trino, child_trino_factory=None, replace_frame=None):
     """Publish validated scopes while the caller holds their edition locks."""
     if not ready:
         return {}
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        return _publish_ready_pyiceberg(ready, pywriter=pywriter)
+
     clauses = [clause for _, clause in ready.values()]
     scope = clauses[0] if len(clauses) == 1 else " OR ".join(f"({clause})" for clause in clauses)
     # As in single-edition publication, stamp the input before the prior reads.
@@ -269,6 +449,32 @@ def write_ready_batches(
 
 def stored_rows(trino, table, scope):
     schema = TABLES[table]
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        clauses = _parse_delete_filter(scope)
+        predicates = [
+            And(
+                EqualTo("competition_slug", slug),
+                EqualTo("season_year", year),
+                In("event_id", sorted(ids)),
+            )
+            for slug, year, ids in clauses
+            if ids
+        ]
+        if not predicates:
+            return []
+        expr = combine_or_expressions(predicates)
+        return scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            table,
+            columns=schema.names,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+
     values = trino.execute_query(
         f"SELECT {', '.join(schema.names)} FROM iceberg.bronze.{table} WHERE {scope}"
     )

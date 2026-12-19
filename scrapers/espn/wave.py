@@ -68,11 +68,13 @@ from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE
 from .bronze_writer import TournamentBatch, write_tournament_batch
 from .deep_store import client_state_dir
 from .core_lists import collect_refs, event_ids as core_event_ids, parse_event_status
+from .criterion import targets_literal
 from .denominator import DenominatorRow
 from .editions import EditionState
 from .event_metadata import parse_event_metadata
-from .history_report import render_live_debt_rows_sql
+from .history_report import DEBT_FROM, DEBT_TO, render_live_debt_rows_sql
 from .journal import flush_journal, journal_rows
+from .trino_manager import extract_pyiceberg_writer, scan_pyiceberg_rows
 from .models import (
     AgeClass,
     CapabilityState,
@@ -387,15 +389,82 @@ def _select(where: str) -> str:
     return f"SELECT {', '.join(_MATCH_COLUMNS)} FROM {_MATCH} WHERE {where}"
 
 
+def _naive_opt(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def live_debt_bounds(
+    live_targets: Iterable[str], now: datetime
+) -> tuple[set[str], datetime, datetime]:
+    """Validate live targets and timezone-aware ``now``; return ``(targets, since, until)``."""
+    targets = tuple(live_targets)
+    targets_literal(targets)
+    if now.tzinfo is None:
+        raise ValueError("time must be timezone-aware")
+    target_set = set(targets)
+    since_naive = _naive(now - DEBT_FROM)
+    until_naive = _naive(now - DEBT_TO)
+    return target_set, since_naive, until_naive
+
+
+def is_live_debt_match_row(
+    row: Mapping[str, Any],
+    target_set: set[str],
+    since_naive: datetime,
+    until_naive: datetime,
+) -> bool:
+    """Exact Python equivalent of ``history_report._LIVE_DEBT_WHERE``."""
+    kickoff = _naive_opt(row.get("kickoff"))
+    status_checked = _naive_opt(row.get("status_checked_at"))
+    return (
+        row.get("duplicate_of") is None
+        and row.get("competition_slug") in target_set
+        and kickoff is not None
+        and since_naive < kickoff < until_naive
+        and row.get("first_published_at") is None
+        and row.get("disposition") != "withdrawn"
+        and not (
+            (row.get("terminal_nonplayed") is True or row.get("status") == "STATUS_POSTPONED")
+            and status_checked is not None
+            and status_checked > kickoff
+        )
+    )
+
+
+def _match_from_record(record: Mapping[str, Any]) -> BronzeMatch:
+    return BronzeMatch.from_row([record[col] for col in _MATCH_COLUMNS])
+
+
 def bronze_window(trino, start: date, end: date) -> list[BronzeMatch]:
     """Matches with kickoff (UTC) in ``[start, end]`` days."""
+    lower = datetime.combine(start, time())
+    upper = datetime.combine(end + timedelta(days=1), time())
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, GreaterThanOrEqual, LessThan
+
+        expr = And(GreaterThanOrEqual("kickoff", lower), LessThan("kickoff", upper))
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return [
+            _match_from_record(rec)
+            for rec in records
+            if (ko := _naive_opt(rec.get("kickoff"))) is not None and lower <= ko < upper
+        ]
 
     rows = trino.execute_query(
         _select("kickoff >= ? AND kickoff < ?"),
-        (
-            datetime.combine(start, time()),
-            datetime.combine(end + timedelta(days=1), time()),
-        ),
+        (lower, upper),
     )
     return [BronzeMatch.from_row(row) for row in rows]
 
@@ -404,6 +473,30 @@ def bronze_live_debt(
     trino, live_targets: Iterable[str], now: datetime
 ) -> list[BronzeMatch]:
     """Matches that currently pause history, including ones outside day lists."""
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, GreaterThan, IsNull, LessThan
+
+        target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
+        expr = And(
+            GreaterThan("kickoff", since_naive),
+            LessThan("kickoff", until_naive),
+            IsNull("first_published_at"),
+            IsNull("duplicate_of"),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return [
+            _match_from_record(rec)
+            for rec in records
+            if is_live_debt_match_row(rec, target_set, since_naive, until_naive)
+        ]
 
     rows = trino.execute_query(
         render_live_debt_rows_sql(_MATCH_COLUMNS, live_targets, now)
@@ -417,21 +510,79 @@ def bronze_unresolved_moved(trino, now: datetime) -> list[BronzeMatch]:
     A confirmed future kickoff waits until due; an unconfirmed date remains
     unresolved. These small core reads do not spend Summary downloads.
     """
+    cutoff = _naive(now)
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, IsNull
+
+        expr = And(
+            EqualTo("disposition", "moved"),
+            EqualTo("terminal", False),
+            IsNull("duplicate_of"),
+            IsNull("first_published_at"),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return [
+            _match_from_record(rec)
+            for rec in records
+            if rec.get("disposition") == "moved"
+            and rec.get("terminal") is False
+            and rec.get("duplicate_of") is None
+            and rec.get("first_published_at") is None
+            and (
+                ((ko := _naive_opt(rec.get("kickoff"))) is not None and ko <= cutoff)
+                or rec.get("kickoff_confirmed") is False
+            )
+        ]
+
     rows = trino.execute_query(
         _select("disposition = 'moved' AND NOT terminal AND duplicate_of IS NULL "
                 "AND first_published_at IS NULL AND (kickoff <= ? OR NOT kickoff_confirmed)"),
-        (_naive(now),),
+        (cutoff,),
     )
     return [BronzeMatch.from_row(row) for row in rows]
 
 
 def bronze_stale(trino, now: datetime) -> list[BronzeMatch]:
     """Open POSTPONED/SUSPENDED matches older than ``STALE_AFTER``."""
+    cutoff = _naive(now - STALE_AFTER)
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In, LessThan
+
+        expr = And(
+            In("status", sorted(STALE_OPEN_STATUSES)),
+            EqualTo("terminal", False),
+            LessThan("kickoff", cutoff),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return [
+            _match_from_record(rec)
+            for rec in records
+            if rec.get("status") in STALE_OPEN_STATUSES
+            and rec.get("terminal") is False
+            and (ko := _naive_opt(rec.get("kickoff"))) is not None
+            and ko < cutoff
+        ]
 
     statuses = ", ".join(f"'{name}'" for name in sorted(STALE_OPEN_STATUSES))
     rows = trino.execute_query(
         _select(f"status IN ({statuses}) AND NOT terminal AND kickoff < ?"),
-        (_naive(now - STALE_AFTER),),
+        (cutoff,),
     )
     return [BronzeMatch.from_row(row) for row in rows]
 
@@ -442,6 +593,28 @@ def bronze_matches(
     ids = sorted({int(event_id) for event_id in event_ids})
     if not ids:
         return {}
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        expr = And(
+            EqualTo("competition_slug", slug),
+            EqualTo("season_year", int(season_year)),
+            In("event_id", ids),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return {
+            match.event_id: match
+            for match in (_match_from_record(rec) for rec in records)
+        }
+
     rows = trino.execute_query(
         _select(
             "competition_slug = ? AND season_year = ? AND event_id IN ("
@@ -455,12 +628,34 @@ def bronze_matches(
 
 def bronze_edition_terminal(trino) -> dict[str, dict[int, bool]]:
     """``slug -> year -> every bronze match terminal`` (closes old editions)."""
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=("competition_slug", "season_year", "terminal"),
+            missing_ok=True,
+        )
+        grouped: dict[tuple[str, int], list[bool]] = {}
+        for rec in records:
+            slug = rec.get("competition_slug")
+            year = rec.get("season_year")
+            if slug is None or year is None:
+                continue
+            vals = grouped.setdefault((str(slug), int(year)), [])
+            if rec.get("terminal") is not None:
+                vals.append(bool(rec["terminal"]))
+        result: dict[str, dict[int, bool]] = {}
+        for (slug, year), vals in grouped.items():
+            result.setdefault(slug, {})[year] = bool(vals) and all(vals)
+        return result
 
     rows = trino.execute_query(
         f"SELECT competition_slug, season_year, bool_and(terminal) FROM {_MATCH} "
         "GROUP BY competition_slug, season_year"
     )
-    result: dict[str, dict[int, bool]] = {}
+    result = {}
     for slug, year, terminal in rows:
         result.setdefault(slug, {})[int(year)] = bool(terminal)
     return result

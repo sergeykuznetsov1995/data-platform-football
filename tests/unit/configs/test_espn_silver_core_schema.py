@@ -114,7 +114,7 @@ def _trino_type(arrow_type) -> str:
         return 'DATE'
     if pa.types.is_timestamp(arrow_type):
         return 'TIMESTAMP(6)'
-    if pa.types.is_string(arrow_type):
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
         return 'VARCHAR'
     if pa.types.is_int32(arrow_type):
         return 'INTEGER'
@@ -442,3 +442,214 @@ def test_secondary_targets_exist_and_every_yaml_field_is_covered(assignment_rows
         for item in (tspec['columns'] + tspec['raw_json'])
     }
     assert expected <= covered, f'uncovered YAML fields: {sorted(expected - covered)}'
+
+
+# ---- PyIceberg SqlCatalog 206-column & round-trip parity (#2730) -------------
+
+
+def _sql_catalog_factory(tmp_path: Path):
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    warehouse = tmp_path / 'warehouse'
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / 'catalog.db'
+
+    def factory():
+        return SqlCatalog(
+            'test_espn_silver_contract',
+            uri=f'sqlite:///{db_path}',
+            warehouse=warehouse.as_uri(),
+        )
+
+    return factory
+
+
+@pytest.mark.unit
+def test_sql_catalog_materializes_all_206_columns_types_and_partitions(
+    tmp_path, assignment_rows, tables, schema
+):
+    """All 5 native tables created via PyIceberg match 100% of the 206 Silver fields."""
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from scrapers.espn.trino_manager import EspnIcebergWriter
+
+    writer = EspnIcebergWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    assert writer.uses_pyiceberg is True
+    assert writer._trino_manager is None
+    bronze_schema.ensure_bronze_tables(writer)
+
+    materialized_fields: list[tuple[str, str, str]] = []
+    materialized_by_table: dict[str, dict[str, str]] = {}
+    context_cols = schema['context_columns']
+
+    for table_name, declared_arrow in BRONZE_SCHEMAS:
+        iceberg_tbl = writer.pyiceberg_writer.load_table('bronze', table_name)
+        part_fields = [
+            (pf.name, str(pf.transform))
+            for pf in iceberg_tbl.spec().fields
+        ]
+        assert part_fields == [
+            ('competition_slug', 'identity'),
+            ('season_year', 'identity'),
+        ], (table_name, part_fields)
+        assert [pf.name for pf in iceberg_tbl.spec().fields] == context_cols
+
+        roundtrip_arrow = schema_to_pyarrow(iceberg_tbl.schema())
+        assert roundtrip_arrow.names == declared_arrow.names, table_name
+        table_types: dict[str, str] = {}
+        for expected_field, actual_field in zip(declared_arrow, roundtrip_arrow, strict=True):
+            assert actual_field.name == expected_field.name
+            trino_t = _trino_type(actual_field.type)
+            assert trino_t == _trino_type(expected_field.type), (table_name, actual_field)
+            assert actual_field.nullable is True, (table_name, actual_field)
+            materialized_fields.append((table_name, actual_field.name, trino_t))
+            table_types[actual_field.name] = trino_t
+        materialized_by_table[table_name] = table_types
+
+    assert len(materialized_fields) == BRONZE_ROWS == 206
+    expected_tsv = [
+        (r['bronze_table'], r['bronze_column'], r['bronze_type'])
+        for r in assignment_rows
+    ]
+    assert materialized_fields == expected_tsv
+
+    # Verify every direct Bronze source reference in core_schema.yaml resolves against SqlCatalog
+    lineage_map = {c['from']: c['type'] for c in schema['lineage_columns']}
+    for b_tbl, b_cols in materialized_by_table.items():
+        for lin_col, lin_type in lineage_map.items():
+            assert b_cols[lin_col] == lin_type, (b_tbl, lin_col)
+
+    for silver_name, tspec in tables.items():
+        for item in tspec['columns'] + tspec['raw_json']:
+            src = item['from']
+            if src.startswith('derived:'):
+                continue
+            lhs, sep, _json_path = src.partition(':')
+            b_tbl, dot, b_col = lhs.partition('.')
+            assert dot == '.' and b_tbl in materialized_by_table, (silver_name, item)
+            assert b_col in materialized_by_table[b_tbl], (silver_name, item)
+            if not sep:
+                assert materialized_by_table[b_tbl][b_col] == item['type'], (
+                    silver_name,
+                    item['name'],
+                    materialized_by_table[b_tbl][b_col],
+                    item['type'],
+                )
+            else:
+                assert materialized_by_table[b_tbl][b_col] == 'VARCHAR', (silver_name, item)
+
+
+@pytest.mark.unit
+def test_sql_catalog_writes_and_reads_back_golden_rows_across_all_5_tables(tmp_path):
+    """Real parsed Summary + deep plays/stats commit to SqlCatalog and read back intact."""
+    from datetime import datetime
+    import json
+    from scrapers.espn import deep
+    from scrapers.espn.bronze_rows import MatchPayload, RawRef
+    from scrapers.espn.bronze_writer import TournamentBatch, write_tournament_batch
+    from scrapers.espn.trino_manager import EspnIcebergWriter
+    from tests.unit.scrapers.test_espn_probes import _parse
+
+    writer = EspnIcebergWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    bronze_schema.ensure_bronze_tables(writer)
+
+    event, parsed = _parse('summary_eng1_2020.json')
+    raw = RawRef('s3://football/raw/espn/aa', 'aa' * 32, datetime(2026, 9, 25, 10, 0))
+    payload = MatchPayload(event, parsed, raw)
+    batch = TournamentBatch(event.competition_slug, event.source_season_year, [payload])
+
+    receipt = write_tournament_batch(batch, trino=writer)
+    assert receipt is not None
+    assert receipt.rows_per_table['espn_match'] == 1
+    assert receipt.rows_per_table['espn_team_stats'] == 2
+    assert receipt.rows_per_table['espn_match_lineup'] == 40
+    assert receipt.rows_per_table['espn_match_events'] > 0
+
+    teams = {
+        row.team_id: (
+            {
+                'splits': {
+                    'categories': [
+                        {
+                            'name': 'general',
+                            'stats': [
+                                {'name': 'totalPasses', 'abbreviation': 'PAS', 'value': 410.0, 'displayValue': '410'},
+                                {'name': 'expectedGoals', 'abbreviation': 'xG', 'value': 0.0 if row.home_away == 'home' else 1.4, 'displayValue': '1.4'},
+                            ],
+                        }
+                    ]
+                }
+            },
+            raw,
+        )
+        for row in parsed.matchsheet
+    }
+    plays = [
+        (
+            {
+                'id': str(idx + 1),
+                'text': f'Play {idx + 1}',
+                'expectedGoals': 0.15 if idx == 0 else 0.0,
+                'participants': [{'athlete': {'id': str(parsed.lineup[0].athlete_id)}, 'type': 'shooter'}],
+                'scoringPlay': idx == 0,
+            },
+            raw,
+        )
+        for idx in range(1000)
+    ]
+    assert deep.publish_deep(
+        trino=writer,
+        slug=event.competition_slug,
+        year=event.source_season_year,
+        event_id=event.event_id,
+        plays=plays,
+        teams=teams,
+        manifest=[{'raw_uri': raw.raw_uri, 'raw_sha256': raw.raw_sha256}],
+        has_xg=True,
+    )
+
+    rosters = {}
+    players = {}
+    for row in parsed.lineup:
+        played = bool(row.starter or row.subbed_in)
+        rosters.setdefault(row.team_id, {})[row.athlete_id] = played
+        if played:
+            players[(row.team_id, row.athlete_id)] = (
+                {
+                    'splits': {
+                        'categories': [
+                            {
+                                'name': 'offensive',
+                                'stats': [{'name': 'shotsTotal', 'abbreviation': 'SH', 'value': 2.0, 'displayValue': '2'}],
+                            }
+                        ]
+                    }
+                },
+                {'athlete_id': row.athlete_id, 'raw_uri': raw.raw_uri},
+            )
+    assert deep.publish_players(
+        trino=writer,
+        slug=event.competition_slug,
+        year=event.source_season_year,
+        event_id=event.event_id,
+        rosters=rosters,
+        players=players,
+        manifest=[{'team_id': tid, 'raw_uri': raw.raw_uri} for tid in rosters],
+        has_xg=True,
+    )
+
+    pywriter = writer.pyiceberg_writer
+    total_cols = 0
+    for table_name, expected_schema in BRONZE_SCHEMAS:
+        arrow_out = pywriter.scan_table('bronze', table_name)
+        assert arrow_out.num_rows > 0, table_name
+        assert arrow_out.column_names == expected_schema.names, table_name
+        total_cols += len(arrow_out.column_names)
+    assert total_cols == 206
+
+    match_out = pywriter.scan_table('bronze', 'espn_match').to_pylist()[0]
+    assert match_out['deep_state'] == 'completed'
+    for team_out in pywriter.scan_table('bronze', 'espn_team_stats').to_pylist():
+        env = json.loads(team_out['deep_stats_json'])
+        assert env['has_xg'] is True
+        assert env['players_state'] == 'completed'
+        assert 'unused' in env and 'manifest' in env and 'roster_manifest' in env

@@ -228,3 +228,47 @@ def test_deep_runs_on_first_half_of_hour_and_skips_odd_ticks_unless_history_idle
     res_idle = dag_module.run_history(run_id="idle", dag_run=SimpleNamespace(start_date=future_odd))
     assert res_idle["deep"] == {"reason": "ok"}
     assert deep_calls == [future_odd + dag_module.BUDGET]
+
+
+def test_store_and_prepare_use_zero_trino_pyiceberg_on_sql_catalog(
+    dag_module, monkeypatch, tmp_path
+) -> None:
+    """#2730: dag_espn_history creates all 5 Bronze and 4 ops tables via PyIceberg without Trino."""
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.espn import trino_manager
+    from scrapers.espn.trino_manager import EspnIcebergWriter
+
+    store = dag_module._trino()
+    assert type(store) is EspnIcebergWriter
+    assert store.uses_pyiceberg is True
+    assert store.connection is store
+
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+
+    def catalog_factory():
+        return SqlCatalog(
+            "test_dag_history",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+
+    monkeypatch.setattr(
+        trino_manager,
+        "EspnIcebergWriter",
+        lambda *a, **kw: EspnIcebergWriter(*a, catalog_factory=catalog_factory, **kw),
+    )
+    dag_module.prepare()
+
+    verify_writer = EspnIcebergWriter(catalog_factory=catalog_factory).pyiceberg_writer
+    for tbl in ("espn_match", "espn_match_lineup", "espn_team_stats", "espn_match_events", "espn_plays"):
+        assert verify_writer.load_table("bronze", tbl) is not None
+    for ops_tbl in (
+        "espn_request_journal_v1",
+        "espn_history_queue_v1",
+        "espn_depth_v1",
+        "espn_deep_retry_v1",
+        "espn_deep_player_retry_v1",
+    ):
+        assert verify_writer.load_table("ops", ops_tbl) is not None

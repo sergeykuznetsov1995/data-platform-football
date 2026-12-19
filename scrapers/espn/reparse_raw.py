@@ -25,7 +25,13 @@ import sys
 import uuid
 
 from .bronze_rows import BatchStamp, MatchPayload, RawRef, batch_rows
-from .bronze_schema import MATCH_TABLE, NATURAL_KEYS, TABLES
+from .bronze_schema import (
+    BRONZE_DATABASE,
+    MATCH_TABLE,
+    NATURAL_KEYS,
+    TABLES,
+    ensure_bronze_tables,
+)
 from .bronze_writer import TournamentBatch, carry_deep_rows, delete_filter, write_tournament_batch
 from .denominator import load_denominator
 from .editions_store import load as load_editions
@@ -36,6 +42,7 @@ from .raw_store import EspnRawStore, RawStoreError
 from .recheck import DOWNGRADE_REJECTED, compare_parts, summary_parts
 from .schedule_parser import schedule_row_from_header
 from .summary_parser import parse_summary
+from .trino_manager import extract_pyiceberg_writer, scan_pyiceberg_rows
 from .wave import BronzeMatch, _MATCH_COLUMNS, build_competition
 
 PARTS = (
@@ -132,16 +139,40 @@ def parsed_parts(summary):
 
 def _read_tables(trino, slug, year, event_ids):
     event_ids = list(event_ids)
-    scope = delete_filter(slug, year, event_ids)
-    rows = {
-        table: [
-            dict(zip(schema.names, row))
-            for row in trino.execute_query(
-                f"SELECT {', '.join(schema.names)} FROM iceberg.bronze.{table} WHERE {scope}"
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        ids = sorted({int(eid) for eid in event_ids})
+        if not ids:
+            return {}
+        expr = And(
+            EqualTo("competition_slug", slug),
+            EqualTo("season_year", int(year)),
+            In("event_id", ids),
+        )
+        rows = {
+            table: scan_pyiceberg_rows(
+                pywriter,
+                BRONZE_DATABASE,
+                table,
+                columns=schema.names,
+                row_filter_expr=expr,
+                missing_ok=True,
             )
-        ]
-        for table, schema in TABLES.items()
-    }
+            for table, schema in TABLES.items()
+        }
+    else:
+        scope = delete_filter(slug, year, event_ids)
+        rows = {
+            table: [
+                dict(zip(schema.names, row))
+                for row in trino.execute_query(
+                    f"SELECT {', '.join(schema.names)} FROM iceberg.bronze.{table} WHERE {scope}"
+                )
+            ]
+            for table, schema in TABLES.items()
+        }
     before = {}
     for table, table_rows in rows.items():
         for row in table_rows:
@@ -469,6 +500,8 @@ def run(
     )
     if trino is not None and require_complete_editions and missing:
         raise ValueError(f"incomplete editions snapshot: {missing}")
+    if trino is not None and extract_pyiceberg_writer(trino) is not None:
+        ensure_bronze_tables(trino)
     report = {
         "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
         "editions_sha256": hashlib.sha256(edition_bytes).hexdigest(),
@@ -721,9 +754,9 @@ def main(argv=None):
     trino = None
     try:
         if args.write:
-            from .trino_manager import EspnTrinoTableManager
+            from .trino_manager import EspnIcebergWriter
 
-            trino = EspnTrinoTableManager()
+            trino = EspnIcebergWriter()
         report = run(
             args.manifest,
             args.editions,

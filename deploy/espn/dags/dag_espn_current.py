@@ -58,10 +58,10 @@ DAGRUN_TIMEOUT = LIMITER_FENCE + TASK_TIMEOUT + timedelta(minutes=14)
 
 
 def _trino():
-    # Without dynamic filtering: the tombstone MERGE loses NULL rows (#1557).
-    from scrapers.espn.trino_manager import EspnTrinoTableManager
+    # Zero-Trino PyIceberg store (#2730): commits directly via Lakekeeper REST + S3.
+    from scrapers.espn.trino_manager import EspnIcebergWriter
 
-    return EspnTrinoTableManager()
+    return EspnIcebergWriter()
 
 
 def _client():

@@ -67,29 +67,60 @@ import time
 import threading
 from typing import Any, Callable, Iterable, Sequence
 
+from scrapers.base.pyiceberg_writer import WriteSpec
+
 from . import urls
 from .bronze_rows import MatchPayload
-from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE
-from .bronze_writer import TournamentBatch, write_ready_batches, write_tournament_batch
+from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE, PARTITION_SPEC, TABLES
+from .bronze_writer import (
+    FULL_NATURAL_KEYS,
+    TournamentBatch,
+    write_ready_batches,
+    write_tournament_batch,
+)
 from .deep_store import client_state_dir
 from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, parse_season
 from .denominator import Denominator
 from .editions import EditionState
 from .history_report import render_live_debt_sql, render_live_debt_where
-from .journal import JOURNAL_SCHEMA, _execute, _literal, flush_journal, journal_rows, ops_table_exists
+from .journal import (
+    JOURNAL_SCHEMA,
+    OPS_DATABASE,
+    _execute,
+    _literal,
+    flush_journal,
+    journal_rows,
+    ops_table_exists,
+    sql_columns_to_arrow_schema,
+)
 from .models import Competition, Edition, SeasonType
 from .parser_common import EspnParseError
 from .raw_store import RawStoreError
 from .schedule_parser import STATUS_MAP, schedule_row_from_header
 from .summary_parser import parse_summary
 from .transport_contracts import AllOriginsBlocked, InvalidJsonError, LaneClosed
+from .trino_manager import (
+    ensure_pyiceberg_table,
+    extract_pyiceberg_writer,
+    scan_pyiceberg_rows,
+)
 from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
 from .pace_store import PaceStore
-from .wave import _MATCH_COLUMNS, _STATUS_ERRORS, BronzeMatch, _fetch, _raw_ref, build_competition
+from .wave import (
+    _MATCH_COLUMNS,
+    _STATUS_ERRORS,
+    BronzeMatch,
+    _fetch,
+    _raw_ref,
+    build_competition,
+    is_live_debt_match_row,
+    live_debt_bounds,
+)
 
 logger = logging.getLogger(__name__)
 
-QUEUE_TABLE = f"{JOURNAL_SCHEMA}.espn_history_queue_v1"
+QUEUE_TABLE_NAME = "espn_history_queue_v1"
+QUEUE_TABLE = f"{JOURNAL_SCHEMA}.{QUEUE_TABLE_NAME}"
 QUEUE_COLUMNS = (
     ("slug", "varchar"),
     ("season_year", "integer"),
@@ -103,6 +134,7 @@ QUEUE_COLUMNS = (
     ("updated_at", "timestamp(6)"),
     ("run_id", "varchar"),
 )
+QUEUE_ARROW_SCHEMA = sql_columns_to_arrow_schema(QUEUE_COLUMNS)
 # ``season_year`` of a slug's inventory row; ``season_type`` of a season whose
 # types are not read yet; ``slug`` of the row each run appends.
 INVENTORY = 0
@@ -236,8 +268,18 @@ def _query(conn, sql: str) -> list:
         cursor.close()
 
 
+def _queue_row_to_dict(row: QueueRow) -> dict[str, Any]:
+    return {name: getattr(row, name) for name, _ in QUEUE_COLUMNS}
+
+
 def ensure_queue_table(conn) -> None:
-    if ops_table_exists(conn, "espn_history_queue_v1"):
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        ensure_pyiceberg_table(
+            pywriter, OPS_DATABASE, QUEUE_TABLE_NAME, QUEUE_ARROW_SCHEMA
+        )
+        return
+    if ops_table_exists(conn, QUEUE_TABLE_NAME):
         return
     _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
     columns = ", ".join(f"{name} {sql_type}" for name, sql_type in QUEUE_COLUMNS)
@@ -245,8 +287,24 @@ def ensure_queue_table(conn) -> None:
 
 
 def load_queue(conn) -> dict[tuple[str, int, int], QueueRow]:
-    names = ", ".join(name for name, _ in QUEUE_COLUMNS)
-    rows = _query(conn, f"SELECT {names} FROM {QUEUE_TABLE} WHERE slug <> '{RUN_ROW}'")
+    col_names = [name for name, _ in QUEUE_COLUMNS]
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        records = scan_pyiceberg_rows(
+            pywriter,
+            OPS_DATABASE,
+            QUEUE_TABLE_NAME,
+            columns=col_names,
+            missing_ok=True,
+        )
+        rows = [
+            tuple(rec[name] for name in col_names)
+            for rec in records
+            if rec.get("slug") != RUN_ROW
+        ]
+    else:
+        names = ", ".join(col_names)
+        rows = _query(conn, f"SELECT {names} FROM {QUEUE_TABLE} WHERE slug <> '{RUN_ROW}'")
     queue = {}
     for values in rows:
         row = QueueRow(*values)
@@ -289,17 +347,87 @@ def _merge_literal(value: Any, sql_type: str) -> str:
 
 
 def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int]] = ()) -> None:
-    """Atomically upsert ``rows`` and delete ``drop`` keys in a single statement.
-
-    Using one ``MERGE INTO`` instead of ``DELETE`` + ``INSERT`` halves commits on
-    ``espn_history_queue_v1`` and avoids a 60 s TrinoBudget sleep on every save.
-    """
+    """Atomically upsert ``rows`` and delete ``drop`` keys."""
     row_by_key: dict[tuple[str, int, int], QueueRow] = {}
     for row in rows:
         row_by_key[row.key] = row
     drop_only = [key for key in dict.fromkeys(drop) if key not in row_by_key]
     if not row_by_key and not drop_only:
         return
+
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        if any(key[0] == RUN_ROW for key in (*row_by_key, *drop_only)):
+            raise ValueError("save_rows must not target RUN_ROW; use append_run_row")
+        ensure_queue_table(pywriter)
+        col_names = [name for name, _ in QUEUE_COLUMNS]
+        affected_slugs = sorted({key[0] for key in (*row_by_key, *drop_only)})
+        for slug in affected_slugs:
+            slug_upserts = [
+                _queue_row_to_dict(item)
+                for key, item in row_by_key.items()
+                if key[0] == slug
+            ]
+            slug_drops = {
+                (key[0], int(key[1]), int(key[2]))
+                for key in drop_only
+                if key[0] == slug
+            }
+            if not slug_drops:
+                spec = WriteSpec(
+                    database=OPS_DATABASE,
+                    table=QUEUE_TABLE_NAME,
+                    mode="upsert_scope",
+                    natural_key=("slug", "season_year", "season_type"),
+                    scope_filter={"slug": slug},
+                    source="espn",
+                    dedup_policy="keep_last",
+                )
+                try:
+                    pywriter.commit_batch(slug_upserts, spec)
+                except NoSuchTableError:
+                    ensure_queue_table(pywriter)
+                    pywriter.commit_batch(slug_upserts, spec)
+            else:
+                existing = scan_pyiceberg_rows(
+                    pywriter,
+                    OPS_DATABASE,
+                    QUEUE_TABLE_NAME,
+                    columns=col_names,
+                    scope_filter={"slug": slug},
+                    missing_ok=True,
+                )
+                upsert_keys = {
+                    (r["slug"], int(r["season_year"]), int(r["season_type"]))
+                    for r in slug_upserts
+                }
+                kept = [
+                    rec
+                    for rec in existing
+                    if (
+                        rec["slug"],
+                        int(rec["season_year"]),
+                        int(rec["season_type"]),
+                    )
+                    not in (slug_drops | upsert_keys)
+                ]
+                combined = kept + slug_upserts
+                spec = WriteSpec(
+                    database=OPS_DATABASE,
+                    table=QUEUE_TABLE_NAME,
+                    mode="replace_scope",
+                    natural_key=("slug", "season_year", "season_type"),
+                    scope_filter={"slug": slug},
+                    source="espn",
+                    min_replace_ratio=1e-9,
+                    allow_empty_replace=len(combined) == 0,
+                    dedup_policy="keep_last",
+                )
+                pywriter.commit_batch(combined, spec)
+        return
+
     if not row_by_key:
         _execute(conn, f"DELETE FROM {QUEUE_TABLE} WHERE {_where(drop_only)}")
         return
@@ -360,6 +488,25 @@ def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int
 
 
 def append_run_row(conn, row: QueueRow) -> None:
+    pywriter = extract_pyiceberg_writer(conn)
+    if pywriter is not None:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        spec = WriteSpec(
+            database=OPS_DATABASE,
+            table=QUEUE_TABLE_NAME,
+            mode="append",
+            natural_key=(),
+            scope_filter={},
+            source="espn",
+        )
+        payload = [_queue_row_to_dict(row)]
+        try:
+            pywriter.commit_batch(payload, spec)
+        except NoSuchTableError:
+            ensure_queue_table(pywriter)
+            pywriter.commit_batch(payload, spec)
+        return
     names = ", ".join(name for name, _ in QUEUE_COLUMNS)
     _execute(conn, f"INSERT INTO {QUEUE_TABLE} ({names}) VALUES {_values([row])}")
 
@@ -367,9 +514,44 @@ def append_run_row(conn, row: QueueRow) -> None:
 # ------------------------------------------------------------------ bronze
 
 _MATCH = f"iceberg.{BRONZE_DATABASE}.{MATCH_TABLE}"
+_DEBT_COLUMNS = (
+    "duplicate_of",
+    "competition_slug",
+    "kickoff",
+    "first_published_at",
+    "disposition",
+    "terminal_nonplayed",
+    "status",
+    "status_checked_at",
+)
 
 
 def live_debt(trino, live_targets: Iterable[str], now: datetime) -> int:
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, GreaterThan, IsNull, LessThan
+
+        target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
+        expr = And(
+            GreaterThan("kickoff", since_naive),
+            LessThan("kickoff", until_naive),
+            IsNull("first_published_at"),
+            IsNull("duplicate_of"),
+        )
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_DEBT_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        return sum(
+            1
+            for rec in records
+            if is_live_debt_match_row(rec, target_set, since_naive, until_naive)
+        )
+
     rows = trino.execute_query(render_live_debt_sql(live_targets, now))
     return int(rows[0][0]) if rows else 0
 
@@ -391,13 +573,33 @@ def duplicate_owners(
     ids = sorted({int(event_id) for event_id in event_ids})
     if not ids:
         return {}, {}
-    rows = trino.execute_query(
-        f"SELECT event_id, competition_slug, season_year FROM {_MATCH} "
-        "WHERE duplicate_of IS NULL AND event_id IN ("
-        + ", ".join(str(event_id) for event_id in ids)
-        + ") AND NOT (competition_slug = ? AND season_year = ?)",
-        (slug, int(year)),
-    )
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, In, IsNull
+
+        expr = And(In("event_id", ids), IsNull("duplicate_of"))
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=("event_id", "competition_slug", "season_year", "duplicate_of"),
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        rows = [
+            (rec["event_id"], rec["competition_slug"], rec["season_year"])
+            for rec in records
+            if rec.get("duplicate_of") is None
+            and (rec.get("competition_slug"), int(rec["season_year"])) != (slug, int(year))
+        ]
+    else:
+        rows = trino.execute_query(
+            f"SELECT event_id, competition_slug, season_year FROM {_MATCH} "
+            "WHERE duplicate_of IS NULL AND event_id IN ("
+            + ", ".join(str(event_id) for event_id in ids)
+            + ") AND NOT (competition_slug = ? AND season_year = ?)",
+            (slug, int(year)),
+        )
     owners: dict[int, str] = {}
     retake: dict[tuple[str, int], list[int]] = {}
     for event_id, other_slug, other_year in rows:
@@ -414,10 +616,54 @@ def duplicate_owners(
 
 def mark_duplicates(trino, owner: str, slug: str, year: int, event_ids: Sequence[int]) -> None:
     """``duplicate_of = owner`` on stored match rows (children carry no such column)."""
+    ids = sorted({int(event_id) for event_id in event_ids})
+    if not ids:
+        return
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, In
+
+        expr = And(
+            EqualTo("competition_slug", slug),
+            EqualTo("season_year", int(year)),
+            In("event_id", ids),
+        )
+        existing = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=TABLES[MATCH_TABLE].names,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        if not existing:
+            return
+        for rec in existing:
+            rec["duplicate_of"] = owner
+        ensure_pyiceberg_table(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            TABLES[MATCH_TABLE],
+            partition_columns=tuple(col for col, _ in PARTITION_SPEC),
+        )
+        pywriter.commit_batch(
+            existing,
+            WriteSpec(
+                database=BRONZE_DATABASE,
+                table=MATCH_TABLE,
+                mode="upsert_scope",
+                natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
+                scope_filter={"competition_slug": slug, "season_year": int(year)},
+                source="espn",
+                dedup_policy="keep_last",
+            ),
+        )
+        return
 
     trino.execute_query(
         f"UPDATE {_MATCH} SET duplicate_of = ? WHERE competition_slug = ? AND season_year = ? "
-        "AND event_id IN (" + ", ".join(str(int(event_id)) for event_id in sorted(event_ids)) + ")",
+        "AND event_id IN (" + ", ".join(str(event_id) for event_id in ids) + ")",
         (owner, slug, int(year)),
     )
 
@@ -466,14 +712,69 @@ def _load_type_match_state(
     ids = sorted({int(event_id) for event_id in event_ids})
     if not ids:
         return live_debt(trino, live_targets, now), {}, {}, {}
+
+    pywriter = extract_pyiceberg_writer(trino)
+    if pywriter is not None:
+        from pyiceberg.expressions import And, EqualTo, GreaterThan, In, IsNull, LessThan, Or
+
+        target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
+        debt_expr = And(
+            GreaterThan("kickoff", since_naive),
+            LessThan("kickoff", until_naive),
+            IsNull("first_published_at"),
+            IsNull("duplicate_of"),
+        )
+        edition_expr = And(
+            EqualTo("competition_slug", slug),
+            EqualTo("season_year", int(year)),
+            In("event_id", ids),
+        )
+        dup_expr = And(In("event_id", ids), IsNull("duplicate_of"))
+        expr = Or(Or(debt_expr, edition_expr), dup_expr)
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=_MATCH_COLUMNS,
+            row_filter_expr=expr,
+            missing_ok=True,
+        )
+        id_set = set(ids)
+        target_key = (slug, int(year))
+        debt = 0
+        stored: dict[int, BronzeMatch] = {}
+        owners: dict[int, str] = {}
+        retake: dict[tuple[str, int], list[int]] = {}
+        for rec in records:
+            if is_live_debt_match_row(rec, target_set, since_naive, until_naive):
+                debt += 1
+            eid = int(rec["event_id"])
+            if eid not in id_set:
+                continue
+            other_slug = rec["competition_slug"]
+            other_year = int(rec["season_year"])
+            if (other_slug, other_year) == target_key:
+                match = BronzeMatch.from_row([rec[col] for col in _MATCH_COLUMNS])
+                stored[match.event_id] = match
+            elif rec.get("duplicate_of") is None:
+                if not _is_qual(slug) and _is_qual(other_slug):
+                    retake.setdefault((other_slug, other_year), []).append(eid)
+                else:
+                    owners.setdefault(eid, f"{other_slug}:{other_year}")
+        for event_id in owners:
+            for ids_of in retake.values():
+                if event_id in ids_of:
+                    ids_of.remove(event_id)
+        return debt, stored, owners, {key: value for key, value in retake.items() if value}
+
     sql, params = _build_type_match_state_query(live_targets, now, slug, year, ids)
     rows = trino.execute_query(sql, params)
     if not rows or rows[0][0] is None:
         raise _Stop(LIVE_DEBT, "unknown live state")
     debt = int(rows[0][0])
-    stored: dict[int, BronzeMatch] = {}
-    owners: dict[int, str] = {}
-    retake: dict[tuple[str, int], list[int]] = {}
+    stored = {}
+    owners = {}
+    retake = {}
     target_key = (slug, int(year))
     for row in rows:
         if row[1] is None:
