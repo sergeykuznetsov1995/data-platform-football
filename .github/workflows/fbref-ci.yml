@@ -69,7 +69,7 @@ jobs:
             dags/scripts/*fbref*.py \
             dags/utils/*fbref*.py \
             dags/utils/maintenance_tasks.py \
-            dags/dag_*fbref.py \
+            dags/dag_*fbref*.py \
             dags/dag_iceberg_maintenance_daily.py \
             scripts/proxy_filter/filter_proxy.py \
             scripts/*fbref*.py
@@ -133,6 +133,10 @@ jobs:
               "dag_replay_fbref_bronze": (
                   root / "dags/dag_replay_fbref_bronze.py",
                   8,
+              ),
+              "dag_transform_fbref_silver": (
+                  root / "dags/dag_transform_fbref_silver.py",
+                  22,
               ),
           }
           errors = {}
