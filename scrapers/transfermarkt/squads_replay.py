@@ -36,6 +36,11 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
+def canonical_bronze_league(competition_id: str) -> str:
+    """Normalize Transfermarkt competition_id (e.g. 'ofb') to Bronze league key ('OFB')."""
+    return str(competition_id).strip().upper()
+
+
 @dataclass(frozen=True)
 class ClubSquadCapture:
     """One club's verified squad capture scheduled for Bronze replay."""
@@ -58,6 +63,11 @@ class CompetitionReplayPlan:
     clubs: tuple[ClubSquadCapture, ...]
     skipped_existing: tuple[str, ...]
     missing_clubs: tuple[str, ...]
+
+    @property
+    def bronze_league(self) -> str:
+        """Canonical uppercase Bronze league identifier matching ScopeContext."""
+        return canonical_bronze_league(self.competition_id)
 
 
 @dataclass(frozen=True)
@@ -162,7 +172,10 @@ def build_wave3_competition_plans(
 
         for raw_club_id in comp_clubs["club_ids"]:
             club_id = str(raw_club_id)
-            if not replace_existing and (cid, season, club_id) in existing_squad_clubs:
+            if (
+                not replace_existing
+                and (canonical_bronze_league(cid), season, club_id) in existing_squad_clubs
+            ):
                 skipped_existing.append(club_id)
                 continue
 
@@ -403,13 +416,13 @@ def _flush_competition_chunk(
 
     append_scope = (
         {
-            "league": chunk[0].plan.competition_id,
+            "league": chunk[0].plan.bronze_league,
             "season": chunk[0].plan.season,
         }
         if len(chunk) == 1
         else {}
     )
-    batch_id = f"tm-wave3-pyiceberg-{chunk[0].plan.competition_id}-{chunk[-1].plan.competition_id}"
+    batch_id = f"tm-wave3-pyiceberg-{chunk[0].plan.bronze_league}-{chunk[-1].plan.bronze_league}"
 
     with lock_ctx():
         if replace_existing:
@@ -425,7 +438,7 @@ def _flush_competition_chunk(
                             mode="replace_scope",
                             natural_key=core.CORE_NATURAL_KEYS["squad_memberships"],
                             scope_filter={
-                                "league": item.plan.competition_id,
+                                "league": item.plan.bronze_league,
                                 "season": item.plan.season,
                                 "club_id": club_id,
                             },
@@ -668,7 +681,7 @@ def replay_wave3_squads(
             for club in plan.clubs:
                 club_rows, club_receipts = parse_club_squad_capture(
                     raw_store,
-                    league=plan.competition_id,
+                    league=plan.bronze_league,
                     season=plan.season,
                     edition_id=plan.edition_id,
                     scope_id=plan.scope_id,
@@ -774,7 +787,7 @@ def verify_squads_readback(
         clubs_written = int(entry.get("clubs_written", 0))
         season = str(entry.get("season", ""))
         by_entity = entry.get("by_entity") or {}
-        key = (comp_id, season)
+        key = (canonical_bronze_league(comp_id), season)
         actual_counts = {
             entity: int(counts_by_entity_league[entity][key])
             for entity in SQUAD_ENTITIES

@@ -553,3 +553,71 @@ def test_cli_status_replay_and_verify_readback(tmp_path, capsys):
     verify_out = json.loads(capsys.readouterr().out)
     assert verify_out["passed"] is True
     assert verify_out["checked_leagues"] == 1
+
+
+@pytest.mark.unit
+def test_lowercase_competition_id_normalizes_to_uppercase_bronze_league(tmp_path):
+    writer = _setup_writer(tmp_path)
+    raw_store = RawResponseStore.from_uri(str(tmp_path / "tm_raw"))
+    bundle = _build_fixture_bundle(raw_store)
+    progress_path = tmp_path / "wave3-squads-bronze-progress.json"
+
+    plan_doc = {
+        "scopes": [
+            {
+                "competition_id": "ofb",
+                "edition_id": "2026",
+                "canonical_season": "2627",
+            }
+        ]
+    }
+    clubs_doc = {
+        "by_competition": {
+            "ofb": {"edition_id": "2026", "club_ids": ["6028"]},
+        }
+    }
+
+    summary = replay_wave3_squads(
+        plan_doc=plan_doc,
+        clubs_doc=clubs_doc,
+        squads_checkpoint=bundle["squads_checkpoint"],
+        raw_store=raw_store,
+        writer=writer,
+        progress_path=progress_path,
+        cycle_id="tm-test-ofb",
+        leagues_per_commit=1,
+    )
+    assert summary.competitions_committed == 1
+    assert summary.competitions_failed == 0
+    for entity in SQUAD_ENTITIES:
+        assert summary.rows_written_by_entity[entity] == 27
+        arrow = writer.scan_table(BRONZE_DB, SQUAD_TABLES[entity])
+        assert arrow.num_rows == 27
+        assert set(arrow["league"].to_pylist()) == {"OFB"}
+
+    receipts_arrow = writer.scan_table(OPS_DB, CORE_RECEIPTS_TABLE)
+    assert receipts_arrow.num_rows == 3
+    assert set(receipts_arrow["scope_values_json"].to_pylist()) == {
+        '[["league","OFB"],["season","2627"],["club_id","6028"]]'
+    }
+
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert progress["ofb"]["verified"] is True
+    assert progress["ofb"]["clubs_written"] == 1
+    readback = verify_squads_readback(writer, progress=progress)
+    assert readback["passed"] is True
+    assert readback["checked_leagues"] == 1
+
+    repeat = replay_wave3_squads(
+        plan_doc=plan_doc,
+        clubs_doc=clubs_doc,
+        squads_checkpoint=bundle["squads_checkpoint"],
+        raw_store=raw_store,
+        writer=writer,
+        progress_path=progress_path,
+        cycle_id="tm-test-ofb",
+        leagues_per_commit=1,
+        ignore_progress=True,
+    )
+    assert repeat.results[0].skipped_existing == 1
+    assert all(repeat.rows_written_by_entity[e] == 0 for e in SQUAD_ENTITIES)
