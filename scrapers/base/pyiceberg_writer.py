@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import math
 import os
 import random
+import threading
 import time
 import uuid
 import warnings
@@ -394,6 +396,81 @@ def _deduplicate_aligned_arrow(
     return table.take(pa.array(chosen, type=pa.int64())), key_set
 
 
+_DELETE_COMPAT_LOCK = threading.Lock()
+_DELETE_COMPAT_INSTALLED = False
+
+
+def _ensure_pyiceberg_delta_delete_compat() -> None:
+    """Install a thread-safe fallback for Trino-written Parquet positional delete files.
+
+    Trino / Iceberg Java encodes ``file_path`` in Iceberg positional delete files with
+    Parquet v2 ``DELTA_LENGTH_BYTE_ARRAY`` or ``DELTA_BYTE_ARRAY``. PyIceberg 0.11.1 passes
+    ``dictionary_columns=("file_path",)`` inside ``pyiceberg.io.pyarrow._read_deletes``,
+    which triggers a PyArrow 18.1.0 crash (``OSError: Not yet implemented: DecodeArrow of
+    DictAccumulator for Delta*ByteArrayDecoder``). Falling back to a plain non-dictionary
+    Parquet read matches PyIceberg's own ORC delete-file path and preserves exact deleted
+    row positions.
+    """
+    global _DELETE_COMPAT_INSTALLED
+    if _DELETE_COMPAT_INSTALLED:
+        return
+    with _DELETE_COMPAT_LOCK:
+        if _DELETE_COMPAT_INSTALLED:
+            return
+        try:
+            import pyarrow.compute as pc
+            import pyarrow.dataset as ds
+            import pyiceberg.io.pyarrow as pio
+            from pyiceberg.manifest import FileFormat
+        except ImportError:
+            return
+
+        orig_read_deletes = getattr(pio, "_read_deletes", None)
+        if orig_read_deletes is None or getattr(
+            orig_read_deletes, "_dpf_delta_delete_compat", False
+        ):
+            _DELETE_COMPAT_INSTALLED = True
+            return
+
+        @functools.wraps(orig_read_deletes)
+        def _read_deletes_with_delta_fallback(io, data_file, *args, **kwargs):
+            try:
+                return orig_read_deletes(io, data_file, *args, **kwargs)
+            except OSError as exc:
+                if (
+                    data_file.file_format != FileFormat.PARQUET
+                    or "DecodeArrow of DictAccumulator" not in str(exc)
+                ):
+                    raise
+                buf_size = getattr(pio, "ONE_MEGABYTE", 1024 * 1024)
+                get_fmt = getattr(pio, "_get_file_format", None)
+                with io.new_input(data_file.file_path).open() as fi:
+                    if callable(get_fmt):
+                        file_format = get_fmt(
+                            data_file.file_format,
+                            pre_buffer=True,
+                            buffer_size=buf_size,
+                        )
+                    else:
+                        file_format = ds.ParquetFileFormat(
+                            pre_buffer=True,
+                            buffer_size=buf_size,
+                        )
+                    delete_fragment = file_format.make_fragment(fi)
+                    table = ds.Scanner.from_fragment(fragment=delete_fragment).to_table()
+                if table.num_rows == 0:
+                    return {}
+                return {
+                    path.as_py(): table.filter(pc.field("file_path") == path).column("pos")
+                    for path in table.column("file_path").unique()
+                    if path.is_valid
+                }
+
+        _read_deletes_with_delta_fallback._dpf_delta_delete_compat = True
+        pio._read_deletes = _read_deletes_with_delta_fallback
+        _DELETE_COMPAT_INSTALLED = True
+
+
 class PyIcebergBronzeWriter:
     """Direct PyIceberg writer with completeness guard, dedup, and idempotent commits."""
 
@@ -434,6 +511,7 @@ class PyIcebergBronzeWriter:
 
     def load_table(self, database: str, table: str):
         """Load one Iceberg table; bind explicit S3 FileIO for REST catalog writes."""
+        _ensure_pyiceberg_delta_delete_compat()
         catalog = self._open_catalog()
         target = catalog.load_table(f"{database}.{table}")
         if self._catalog_factory is None:
