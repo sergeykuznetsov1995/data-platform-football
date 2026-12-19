@@ -1342,6 +1342,64 @@
         "wk": "varchar"
       }
     },
+    "bronze.fbref_squad_roster": {
+      "columns": {
+        "_batch_id": "varchar",
+        "_entity_type": "varchar",
+        "_ingested_at": "timestamp(6)",
+        "_source": "varchar",
+        "age": "varchar",
+        "games": "bigint",
+        "games_starts": "bigint",
+        "league": "varchar",
+        "minutes": "bigint",
+        "nationality": "varchar",
+        "player": "varchar",
+        "player_id": "varchar",
+        "position": "varchar",
+        "season": "bigint",
+        "shirtnumber": "varchar",
+        "source_competition_id": "varchar",
+        "source_row_index": "bigint",
+        "source_season_id": "varchar",
+        "source_table_caption": "varchar",
+        "source_table_id": "varchar",
+        "source_target_id": "varchar",
+        "squad_id": "varchar"
+      }
+    },
+    "bronze.fbref_standings": {
+      "columns": {
+        "_batch_id": "varchar",
+        "_entity_type": "varchar",
+        "_ingested_at": "timestamp(6)",
+        "_source": "varchar",
+        "games": "bigint",
+        "goal_diff": "bigint",
+        "goals_against": "bigint",
+        "goals_for": "bigint",
+        "league": "varchar",
+        "losses": "bigint",
+        "notes": "varchar",
+        "points": "bigint",
+        "points_avg": "double",
+        "rank": "bigint",
+        "season": "bigint",
+        "source_competition_id": "varchar",
+        "source_row_index": "bigint",
+        "source_season_id": "varchar",
+        "source_table_caption": "varchar",
+        "source_table_id": "varchar",
+        "source_target_id": "varchar",
+        "team": "varchar",
+        "team_id": "varchar",
+        "ties": "bigint",
+        "wins": "bigint",
+        "xg_against": "double",
+        "xg_diff": "double",
+        "xg_for": "double"
+      }
+    },
     "bronze.fbref_target_scope": {
       "columns": {
         "canonical_season_id": "varchar",

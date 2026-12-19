@@ -1,10 +1,11 @@
-"""Shared offline test harness for FBref Silver C2 SQL templates (#2714, epic #2712)."""
+"""Shared offline test harness for FBref Silver C2/C3 SQL templates (#2714, #2715, epic #2712)."""
 
 from __future__ import annotations
 
 import csv
 import importlib.util
 import json
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
@@ -13,6 +14,12 @@ import duckdb
 import jinja2
 import sqlglot
 import yaml
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from _bronze_alignment import collect_bronze_refs  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 SILVER_DIR = ROOT / 'dags' / 'sql' / 'silver'
@@ -118,7 +125,6 @@ def run_fbref_sql(
         'fbref_match_meta',
         'fbref_dataset_availability',
     )
-    needed_bronze = sorted({*spine_bronze, *spec['sources']})
     rows_map = table_rows or {}
 
     rendered = render_fbref_sql(
@@ -126,6 +132,7 @@ def run_fbref_sql(
         control_run_id=control_run_id,
         season_slugs=season_slugs,
     )
+    needed_bronze = sorted({*spine_bronze, *spec['sources'], *collect_bronze_refs(rendered).keys()})
     duck_sql = sqlglot.transpile(rendered, read='trino', write='duckdb')[0]
     duck_sql = duck_sql.replace('iceberg.bronze.', 'bronze.')
 
@@ -476,6 +483,413 @@ def schedule_row(**over: Any) -> dict[str, Any]:
         '_ingested_at': T0,
         '_batch_id': 'b-sch-1',
         'round': 'Premier League',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+# ---- Row builders for C3 Bronze tables -------------------------------------
+
+
+def standings_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'source_target_id': 'comp:9:2025-2026',
+        'source_table_id': 'results2025-202691_overall',
+        'source_table_caption': 'Premier League Table',
+        'source_row_index': 0,
+        '_entity_type': 'standings',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'team': 'Arsenal',
+        'team_id': '18bb7c10',
+        'rank': 1,
+        'games': 38,
+        'wins': 28,
+        'ties': 6,
+        'losses': 4,
+        'goals_for': 85,
+        'goals_against': 29,
+        'goal_diff': 56,
+        'points': 90,
+        'points_avg': 2.37,
+        'xg_for': 79.4,
+        'xg_against': 27.1,
+        'xg_diff': 52.3,
+        'notes': 'Champions League',
+        '_source': 'fbref_html',
+        '_ingested_at': T0,
+        '_batch_id': 'b-st-1',
+    }
+    row.update(over)
+    return row
+
+
+def squad_roster_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'source_target_id': 'squad:18bb7c10:2025-2026',
+        'source_table_id': 'stats_standard_9',
+        'source_table_caption': 'Standard Stats: Premier League',
+        'source_row_index': 0,
+        '_entity_type': 'squad_roster',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'squad_id': '18bb7c10',
+        'player': 'Bukayo Saka',
+        'player_id': 'bc7dc64d',
+        'nationality': 'eng ENG',
+        'position': 'FW,MF',
+        'age': '24-105',
+        'shirtnumber': '7',
+        'games': 35,
+        'games_starts': 34,
+        'minutes': 2980,
+        '_source': 'fbref_html',
+        '_ingested_at': T0,
+        '_batch_id': 'b-sr-1',
+    }
+    row.update(over)
+    return row
+
+
+def player_season_stats_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'rk': '1',
+        'player': 'Bukayo Saka',
+        'nation': 'eng ENG',
+        'pos': 'FW,MF',
+        'squad': 'Arsenal',
+        'age': '24-105',
+        'born': '2001',
+        'mp': '35',
+        'starts': '34',
+        'min': '2,980',
+        '90s': '33.1',
+        'gls': '16',
+        'ast': '12',
+        'g+a': '28',
+        'g-pk': '14',
+        'pk': '2',
+        'pkatt': '2',
+        'crdy': '5',
+        'crdr': '0',
+        'gls_1': '0.48',
+        'ast_1': '0.36',
+        'g+a_1': '0.85',
+        'g-pk_1': '0.42',
+        'g+a-pk': '0.79',
+        'matches': 'Matches',
+        'player_id': 'bc7dc64d',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'standard',
+        '_source': 'fbref_html',
+        '_entity_type': 'player_stats',
+        '_ingested_at': T0,
+        '_batch_id': 'b-ps-1',
+        'club': None,
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def player_season_shooting_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'rk': '1',
+        'player': 'Bukayo Saka',
+        'nation': 'eng ENG',
+        'pos': 'FW,MF',
+        'squad': 'Arsenal',
+        'age': '24-105',
+        'born': '2001',
+        '90s': '33.1',
+        'gls': '16',
+        'sh': '105',
+        'sot': '42',
+        'sot%': '40.0',
+        'sh/90': '3.17',
+        'sot/90': '1.27',
+        'g/sh': '0.13',
+        'g/sot': '0.33',
+        'pk': '2',
+        'pkatt': '2',
+        'matches': 'Matches',
+        'player_id': 'bc7dc64d',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'shooting',
+        '_source': 'fbref_html',
+        '_entity_type': 'player_shooting',
+        '_ingested_at': T0,
+        '_batch_id': 'b-psh-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def player_season_misc_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'rk': '1',
+        'player': 'Bukayo Saka',
+        'nation': 'eng ENG',
+        'pos': 'FW,MF',
+        'squad': 'Arsenal',
+        'age': '24-105',
+        'born': '2001',
+        '90s': '33.1',
+        'crdy': '5',
+        'crdr': '0',
+        '2crdy': '0',
+        'fls': '31',
+        'fld': '68',
+        'off': '11',
+        'crs': '142',
+        'int': '14',
+        'tklw': '27',
+        'pkwon': '2',
+        'pkcon': '0',
+        'og': '0',
+        'matches': 'Matches',
+        'player_id': 'bc7dc64d',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'misc',
+        '_source': 'fbref_html',
+        '_entity_type': 'player_misc',
+        '_ingested_at': T0,
+        '_batch_id': 'b-pm-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def player_season_playingtime_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'rk': '1',
+        'player': 'Bukayo Saka',
+        'nation': 'eng ENG',
+        'pos': 'FW,MF',
+        'squad': 'Arsenal',
+        'age': '24-105',
+        'born': '2001',
+        'mp': '35',
+        'min': '2,980',
+        'mn/mp': '85',
+        'min%': '87.1',
+        '90s': '33.1',
+        'starts': '34',
+        'mn/start': '87',
+        'compl': '24',
+        'subs': '1',
+        'mn/sub': '22',
+        'unsub': '0',
+        'ppm': '2.37',
+        'ong': '72',
+        'onga': '24',
+        '+/-': '+48',
+        '+/-90': '+1.45',
+        'on-off': '+0.42',
+        'matches': 'Matches',
+        'player_id': 'bc7dc64d',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'playingtime',
+        '_source': 'fbref_html',
+        '_entity_type': 'player_playingtime',
+        '_ingested_at': T0,
+        '_batch_id': 'b-ppt-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def keeper_season_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'rk': '1',
+        'player': 'David Raya',
+        'nation': 'es ESP',
+        'pos': 'GK',
+        'squad': 'Arsenal',
+        'age': '30-010',
+        'born': '1995',
+        'mp': '38',
+        'starts': '38',
+        'min': '3,420',
+        '90s': '38.0',
+        'ga': '29',
+        'ga90': '0.76',
+        'sota': '118',
+        'saves': '90',
+        'save%': '76.3',
+        'w': '28',
+        'd': '6',
+        'l': '4',
+        'cs': '17',
+        'cs%': '44.7',
+        'pkatt': '4',
+        'pka': '3',
+        'pksv': '1',
+        'pkm': '0',
+        'save%_1': '25.0',
+        'matches': 'Matches',
+        'player_id': '98ea5115',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'keepers',
+        '_source': 'fbref_html',
+        '_entity_type': 'keeper_keeper',
+        '_ingested_at': T0,
+        '_batch_id': 'b-kp-1',
+        'club': None,
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def team_season_stats_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'squad': 'Arsenal',
+        '# pl': 27,
+        'age': 25.4,
+        'poss': 59.8,
+        'mp': 38,
+        'starts': 418,
+        'min': 3420,
+        '90s': 38.0,
+        'gls': 83,
+        'ast': 61,
+        'g+a': 144,
+        'g-pk': 76,
+        'pk': 7,
+        'pkatt': 8,
+        'crdy': 58,
+        'crdr': 2,
+        'gls_1': 2.18,
+        'ast_1': 1.61,
+        'g+a_1': 3.79,
+        'g-pk_1': 2.0,
+        'g+a-pk': 3.61,
+        'team_id': '18bb7c10',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'standard',
+        '_source': 'fbref_html',
+        '_entity_type': 'team_stats',
+        '_ingested_at': T0,
+        '_batch_id': 'b-ts-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def team_season_shooting_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'squad': 'Arsenal',
+        '# pl': 27,
+        '90s': 38.0,
+        'gls': 83,
+        'sh': 612,
+        'sot': 219,
+        'sot%': 35.8,
+        'sh/90': 16.11,
+        'sot/90': 5.76,
+        'g/sh': 0.12,
+        'g/sot': 0.35,
+        'pk': 7,
+        'pkatt': 8,
+        'team_id': '18bb7c10',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'shooting',
+        '_source': 'fbref_html',
+        '_entity_type': 'team_shooting',
+        '_ingested_at': T0,
+        '_batch_id': 'b-tsh-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def team_season_misc_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'squad': 'Arsenal',
+        '# pl': 27,
+        '90s': 38.0,
+        'crdy': 58,
+        'crdr': 2,
+        '2crdy': 1,
+        'fls': 392,
+        'fld': 435,
+        'off': 72,
+        'crs': 740,
+        'int': 312,
+        'tklw': 401,
+        'pkwon': 8.0,
+        'pkcon': 4.0,
+        'og': 1,
+        'team_id': '18bb7c10',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'misc',
+        '_source': 'fbref_html',
+        '_entity_type': 'team_misc',
+        '_ingested_at': T0,
+        '_batch_id': 'b-tm-1',
+        'source_competition_id': '9',
+        'source_season_id': '2025-2026',
+    }
+    row.update(over)
+    return row
+
+
+def team_season_playingtime_row(**over: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        'squad': 'Arsenal',
+        '# pl': 27,
+        'age': 25.4,
+        'mp': 38,
+        'min': 3420,
+        'mn/mp': 90,
+        'min%': 100,
+        '90s': 38.0,
+        'starts': 418,
+        'mn/start': 81,
+        'compl': 290,
+        'subs': 142,
+        'mn/sub': 21,
+        'unsub': 200,
+        'ppm': 2.37,
+        'ong': 85,
+        'onga': 29,
+        '+/-': 56,
+        '+/-90': 1.47,
+        'team_id': '18bb7c10',
+        'league': 'ENG-Premier League',
+        'season': 2025,
+        'stat_type': 'playingtime',
+        '_source': 'fbref_html',
+        '_entity_type': 'team_playingtime',
+        '_ingested_at': T0,
+        '_batch_id': 'b-tpt-1',
         'source_competition_id': '9',
         'source_season_id': '2025-2026',
     }
