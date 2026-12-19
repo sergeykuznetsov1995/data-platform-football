@@ -198,13 +198,9 @@ def _load_validated_standing_policy(sizing=None):
 
 
 def _read_registry_facts():
-    """Canonical snapshot id, competition count, last full crawl (read-only)."""
+    """Canonical snapshot id, competition count, last full crawl (read-only via PyIceberg)."""
 
-    connection = _connect_trino()
-    try:
-        return _runner().read_registry_facts(connection)
-    finally:
-        connection.close()
+    return _runner().read_registry_facts()
 
 
 def _discovery_sizing(now: datetime):

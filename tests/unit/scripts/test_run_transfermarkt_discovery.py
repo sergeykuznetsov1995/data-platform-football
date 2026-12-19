@@ -1428,24 +1428,31 @@ def test_regulation_fetch_is_json_with_a_short_cache_and_one_405_retry(
     assert regulation["cache_ttl_seconds"] == mod.REGULATION_CACHE_TTL_SECONDS
 
 
-class _RegistryCursor:
-    def __init__(self, canonical_id, queries):
+class _RegistryScanner:
+    def __init__(self, canonical_id):
         self.canonical_id = canonical_id
-        self.queries = queries
-        self.description = ()
-        self._rows = []
+        self.scans = []
 
-    def execute(self, sql):
-        self.queries.append(sql)
-        if "registry_state" in sql:
-            self.description = [("registry_snapshot_id",), ("competitions",), ("last_full_at",)]
-            self._rows = (
-                [] if self.canonical_id is None
-                else [(self.canonical_id, 1, NOW)]
-            )
-            return
+    def scan_keys(self, database, table, columns, scope_filter=None):
+        import pyarrow as pa
+
+        self.scans.append((database, table, tuple(columns), dict(scope_filter or {})))
+        if "registry_state" in table:
+            if self.canonical_id is None:
+                return pa.Table.from_arrays(
+                    [pa.array([], type=pa.string()) for _ in columns], names=list(columns)
+                )
+            return pa.Table.from_pylist(
+                [
+                    {
+                        "registry_snapshot_id": self.canonical_id,
+                        "state_key": "canonical",
+                        "status": "promoted",
+                    }
+                ]
+            ).select(list(columns))
         page = _page()
-        if "competition_editions" in sql:
+        if "competition_editions" in table:
             items = [item.as_dict() for item in page.editions if item.competition_id == "GB1"]
         else:
             items = [
@@ -1453,44 +1460,35 @@ class _RegistryCursor:
             ]
         for item in items:
             item.setdefault("is_current", item.pop("current", False))
-        columns = list(items[0])
-        self.description = [(name,) for name in columns]
-        self._rows = [tuple(item[name] for name in columns) for item in items]
-
-    def fetchall(self):
-        return self._rows
-
-    def close(self):
-        pass
-
-
-class _RegistryConnection:
-    def __init__(self, canonical_id):
-        self.canonical_id = canonical_id
-        self.queries = []
-
-    def cursor(self):
-        return _RegistryCursor(self.canonical_id, self.queries)
+            if str(scope_filter.get("registry_snapshot_id")) != self.canonical_id:
+                items = []
+                break
+        if not items:
+            return pa.Table.from_arrays(
+                [pa.array([], type=pa.string()) for _ in columns], names=list(columns)
+            )
+        projected = [{col: item.get(col) for col in columns} for item in items]
+        return pa.Table.from_pylist(projected)
 
 
 def test_pinned_previous_snapshot_is_checked_against_the_live_canonical():
     mod = _load()
-    moved = _RegistryConnection("tm-discovery-" + "e" * 24)
+    moved = _RegistryScanner("tm-discovery-" + "e" * 24)
 
     with pytest.raises(mod.DiscoveryRunnerError, match="drifted"):
         mod.read_previous_registry(moved, SNAPSHOT_ID)
-    # Only the canonical pointer was read; no rows of either snapshot.
-    assert len(moved.queries) == 1
+    # Only canonical state + competition facts were scanned; no full snapshot rows fetched.
+    assert len(moved.scans) == 2
 
-    live = _RegistryConnection(SNAPSHOT_ID)
+    live = _RegistryScanner(SNAPSHOT_ID)
     previous = mod.read_previous_registry(live, SNAPSHOT_ID)
     assert previous.snapshot_id == SNAPSHOT_ID
     assert set(previous.competitions) == {"GB1"}
-    assert f"'{SNAPSHOT_ID}'" in live.queries[1]
+    assert live.scans[2][3] == {"registry_snapshot_id": SNAPSHOT_ID}
 
     with pytest.raises(mod.DiscoveryRunnerError, match="drifted"):
-        mod.read_previous_registry(_RegistryConnection(None), SNAPSHOT_ID)
-    assert mod.read_previous_registry(_RegistryConnection(None), None) is None
+        mod.read_previous_registry(_RegistryScanner(None), SNAPSHOT_ID)
+    assert mod.read_previous_registry(_RegistryScanner(None), None) is None
 
 
 def test_previous_snapshot_drift_fails_before_client_io(tmp_path):

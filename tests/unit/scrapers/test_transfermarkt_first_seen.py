@@ -174,12 +174,13 @@ def test_old_scope_write_preserves_registered_clock_in_physical_bronze(scraper):
 
 
 def test_first_seen_schema_and_physical_writer_preserve_microseconds(backend):
-    from scrapers.transfermarkt.writer import TransfermarktTrinoManager, TransfermarktIcebergWriter
+    import pyarrow as pa
+    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
 
     stamp = NOW + timedelta(microseconds=123456)
     frame = enrich(backend, 'transfermarkt_market_value_points', bundle('transfermarkt_market_value_points', stamp))
     arrow = TransfermarktIcebergWriter()._pandas_to_arrow(frame)
-    assert TransfermarktTrinoManager().arrow_schema_to_trino(arrow.schema)['first_seen_at'] == 'TIMESTAMP(6)'
+    assert arrow.schema.field('first_seen_at').type == pa.timestamp('us')
     assert arrow.to_pandas().first_seen_at[0] == stamp.replace(tzinfo=None)
 
 

@@ -698,57 +698,110 @@ def _enforce_standing_policy(
     return policy
 
 
-def _rows(cursor) -> list[dict[str, Any]]:
-    columns = [
-        str(getattr(item, "name", None) or item[0])
-        for item in (cursor.description or ())
-    ]
-    return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
+def _split_iceberg_fqn(table_fqn: str) -> tuple[str, str]:
+    parts = [part.strip() for part in str(table_fqn).split(".") if part.strip()]
+    if len(parts) == 3 and parts[0] == "iceberg":
+        return parts[1], parts[2]
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    raise DiscoveryRunnerError(f"Unsupported Iceberg table identifier: {table_fqn!r}")
 
 
-def read_registry_facts(connection) -> tuple[str | None, int, datetime | None]:
-    """Canonical snapshot id, its competition count and its last full crawl.
+def _resolve_iceberg_scanner(source: Any = None):
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+
+    if source is None:
+        return PyIcebergBronzeWriter()
+    if hasattr(source, "scan_keys"):
+        return source
+    inner = getattr(source, "pyiceberg_writer", None)
+    if inner is not None and hasattr(inner, "scan_keys"):
+        return inner
+    raise TypeError(f"Registry reader expects PyIcebergBronzeWriter, got {type(source).__name__}")
+
+
+def _normalize_timestamp_utc(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        value = datetime.fromisoformat(text)
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    raise TypeError(f"Unsupported timestamp value: {value!r}")
+
+
+def read_registry_facts(
+    writer: Any = None,
+) -> tuple[str | None, int, datetime | None]:
+    """Canonical snapshot id, its competition count and its last full crawl via PyIceberg.
 
     A full crawl stamps every competition it read; a daily run keeps those
     stamps, so the newest competition stamp is the last full crawl.
     """
+    from scrapers.transfermarkt.writer import is_missing_iceberg_table_error
 
-    cursor = connection.cursor()
+    scanner = _resolve_iceberg_scanner(writer)
+    state_db, state_tbl = _split_iceberg_fqn(REGISTRY_STATE_TABLE)
     try:
-        cursor.execute(
-            "SELECT s.registry_snapshot_id, COUNT(c.competition_id) "
-            "AS competitions, MAX(c.discovered_at) AS last_full_at "
-            f"FROM {REGISTRY_STATE_TABLE} s "
-            f"LEFT JOIN {SILVER_COMPETITIONS_TABLE} c "
-            "ON c.registry_snapshot_id = s.registry_snapshot_id "
-            "WHERE s.state_key = 'canonical' AND s.status = 'promoted' "
-            "GROUP BY s.registry_snapshot_id"
+        state_arrow = scanner.scan_keys(
+            state_db,
+            state_tbl,
+            ("registry_snapshot_id", "state_key", "status"),
+            scope_filter={"state_key": "canonical", "status": "promoted"},
         )
-        rows = _rows(cursor)
-    finally:
-        cursor.close()
-    if not rows:
+    except Exception as exc:
+        if is_missing_iceberg_table_error(exc):
+            return None, 0, None
+        raise
+
+    if state_arrow.num_rows == 0:
         return None, 0, None
-    if len(rows) != 1:
+    if state_arrow.num_rows != 1:
         raise DiscoveryRunnerError("canonical registry state must be one row")
-    row = rows[0]
-    last_full_at = row["last_full_at"]
-    if isinstance(last_full_at, datetime) and last_full_at.tzinfo is None:
-        last_full_at = last_full_at.replace(tzinfo=timezone.utc)
-    return str(row["registry_snapshot_id"]), int(row["competitions"]), last_full_at
+
+    canonical_id = str(state_arrow["registry_snapshot_id"].to_pylist()[0])
+    comp_db, comp_tbl = _split_iceberg_fqn(SILVER_COMPETITIONS_TABLE)
+    try:
+        comp_arrow = scanner.scan_keys(
+            comp_db,
+            comp_tbl,
+            ("competition_id", "discovered_at"),
+            scope_filter={"registry_snapshot_id": canonical_id},
+        )
+    except Exception as exc:
+        if is_missing_iceberg_table_error(exc):
+            return canonical_id, 0, None
+        raise
+
+    comp_ids = comp_arrow["competition_id"].to_pylist() if comp_arrow.num_rows > 0 else []
+    stamps = [
+        ts
+        for raw in (comp_arrow["discovered_at"].to_pylist() if comp_arrow.num_rows > 0 else [])
+        if (ts := _normalize_timestamp_utc(raw)) is not None
+    ]
+    comp_count = sum(1 for cid in comp_ids if cid is not None)
+    last_full_at = max(stamps) if stamps else None
+    return canonical_id, comp_count, last_full_at
 
 
 def read_previous_registry(
-    connection, snapshot_id: str | None,
+    writer: Any, snapshot_id: str | None,
 ) -> PreviousRegistry | None:
-    """Rows of the canonical snapshot, read-only.
+    """Rows of the canonical snapshot, read-only via PyIceberg (zero Trino).
 
     ``snapshot_id`` is the canonical the DAG sized this run for; the live
     canonical must still be that snapshot, otherwise the run would carry and
     compare against a superseded registry.
     """
+    from scrapers.transfermarkt.writer import is_missing_iceberg_table_error
 
-    canonical_id, _count, _last_full = read_registry_facts(connection)
+    scanner = _resolve_iceberg_scanner(writer)
+    canonical_id, _count, _last_full = read_registry_facts(scanner)
     if snapshot_id is not None and canonical_id != str(snapshot_id):
         raise DiscoveryRunnerError(
             "previous registry snapshot drifted: "
@@ -759,23 +812,32 @@ def read_previous_registry(
         return None
     if not _SNAPSHOT_ID.fullmatch(str(snapshot_id)):
         raise DiscoveryRunnerError("unsafe previous registry snapshot id")
-    literal = f"'{snapshot_id}'"
-    cursor = connection.cursor()
+
+    comp_db, comp_tbl = _split_iceberg_fqn(SILVER_COMPETITIONS_TABLE)
+    ed_db, ed_tbl = _split_iceberg_fqn(SILVER_EDITIONS_TABLE)
     try:
-        cursor.execute(
-            f"SELECT {', '.join(_PREVIOUS_COMPETITION_COLUMNS)} "
-            f"FROM {SILVER_COMPETITIONS_TABLE} "
-            f"WHERE registry_snapshot_id = {literal}"
+        comp_arrow = scanner.scan_keys(
+            comp_db,
+            comp_tbl,
+            _PREVIOUS_COMPETITION_COLUMNS,
+            scope_filter={"registry_snapshot_id": snapshot_id},
         )
-        competitions = _rows(cursor)
-        cursor.execute(
-            f"SELECT {', '.join(_PREVIOUS_EDITION_COLUMNS)} "
-            f"FROM {SILVER_EDITIONS_TABLE} "
-            f"WHERE registry_snapshot_id = {literal}"
+        ed_arrow = scanner.scan_keys(
+            ed_db,
+            ed_tbl,
+            _PREVIOUS_EDITION_COLUMNS,
+            scope_filter={"registry_snapshot_id": snapshot_id},
         )
-        editions = _rows(cursor)
-    finally:
-        cursor.close()
+    except Exception as exc:
+        if is_missing_iceberg_table_error(exc):
+            competitions = []
+            editions = []
+        else:
+            raise
+    else:
+        competitions = comp_arrow.to_pylist()
+        editions = ed_arrow.to_pylist()
+
     if not competitions:
         raise DiscoveryRunnerError(
             f"previous registry snapshot has no rows: {snapshot_id}"
@@ -784,13 +846,9 @@ def read_previous_registry(
 
 
 def _default_previous_reader(snapshot_id: str | None) -> PreviousRegistry | None:
-    from dags.utils.transfermarkt_native_v2 import connect
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    connection = connect()
-    try:
-        return read_previous_registry(connection, snapshot_id)
-    finally:
-        connection.close()
+    return read_previous_registry(PyIcebergBronzeWriter(), snapshot_id)
 
 
 def resolve_mode(
@@ -1031,9 +1089,9 @@ def _dataframe(rows: list[dict[str, Any]], columns: Sequence[str]) -> pd.DataFra
 
 
 def _default_writer_factory():
-    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 
-    return TransfermarktIcebergWriter()
+    return PyIcebergBronzeWriter()
 
 
 def _write_snapshot(
@@ -1042,8 +1100,56 @@ def _write_snapshot(
     edition_rows: list[dict[str, Any]],
     snapshot_id: str,
 ) -> tuple[dict[str, Any], ...]:
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
+    from scrapers.transfermarkt.writer import (
+        BRONZE_DB,
+        ensure_discovery_tables,
+        transfermarkt_write_lock_context,
+    )
+
     if not re.fullmatch(r"tm-discovery-[a-f0-9]{24}", snapshot_id):
         raise DiscoveryRunnerError("unsafe registry snapshot id")
+
+    py_writer = None
+    if isinstance(writer, PyIcebergBronzeWriter):
+        py_writer = writer
+    elif getattr(writer, "is_pyiceberg_writer", False):
+        py_writer = writer.pyiceberg_writer
+
+    if py_writer is not None:
+        lock_ctx = transfermarkt_write_lock_context()
+        outputs: list[dict[str, Any]] = []
+        with lock_ctx():
+            ensure_discovery_tables(py_writer)
+            for table, rows, nk in (
+                (
+                    "transfermarkt_competitions",
+                    competition_rows,
+                    ("registry_snapshot_id", "competition_id"),
+                ),
+                (
+                    "transfermarkt_competition_editions",
+                    edition_rows,
+                    ("registry_snapshot_id", "competition_id", "edition_id"),
+                ),
+            ):
+                res = py_writer.commit_batch(
+                    rows,
+                    WriteSpec(
+                        database=BRONZE_DB,
+                        table=table,
+                        mode="replace_scope",
+                        natural_key=nk,
+                        scope_filter={"registry_snapshot_id": snapshot_id},
+                        source="transfermarkt",
+                        batch_id=snapshot_id,
+                        min_replace_ratio=1.0,
+                        allow_empty_replace=False,
+                    ),
+                )
+                outputs.append({"table": res.table_fqn, "rows": len(rows)})
+        return tuple(outputs)
+
     delete_filter = f"registry_snapshot_id = '{snapshot_id}'"
     outputs = []
     for table, rows, columns in (

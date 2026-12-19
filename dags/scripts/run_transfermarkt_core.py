@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
 from dataclasses import asdict
 import gzip
 import hashlib
@@ -206,9 +205,24 @@ def _report(report, plan, path, completion=None):
         print(f"DQ passed: {report.dq['passed']}")
 
 
-def completion_error(report, connection_factory) -> str | None:
-    """Check every outcome and, for a write, bind it to the writer's physical proof."""
-    from scrapers.transfermarkt import core, native_writer
+def _resolve_receipt_scanner(verifier):
+    if verifier is None:
+        return None
+    if hasattr(verifier, "scan_keys"):
+        return verifier
+    inner = getattr(verifier, "pyiceberg_writer", None)
+    if inner is not None and hasattr(inner, "scan_keys"):
+        return inner
+    if callable(verifier):
+        target = verifier()
+        if hasattr(target, "scan_keys"):
+            return target
+    raise TypeError(f"Receipt verifier must support scan_keys, got {type(verifier).__name__}")
+
+
+def completion_error(report, verifier=None) -> str | None:
+    """Check every outcome and, for a write, bind it to the writer's physical proof via PyIceberg."""
+    from scrapers.transfermarkt import core, native_writer, writer as tm_writer
 
     if report.dq["passed"] is not True or not report.outcomes:
         return "data-quality checks failed or the plan returned no outcomes"
@@ -217,7 +231,7 @@ def completion_error(report, connection_factory) -> str | None:
             return "outcome scope or cycle differs from the plan"
         if outcome["status"] not in core.CONCLUSIVE_CORE_STATUSES or not outcome["source_capture_id"]:
             return f"{outcome['entity']}: {outcome['status']} ({outcome['status_reason']})"
-    if connection_factory is None:
+    if verifier is None:
         return None
 
     # CoreRun makes one native plan per conclusive outcome in the same order.
@@ -267,36 +281,67 @@ def completion_error(report, connection_factory) -> str | None:
     if next(outcomes, None) is not None:
         return "number of writer member proofs differs from the number of outcomes"
 
-    run_ids = list(bundle_digests)
+    scanner = _resolve_receipt_scanner(verifier)
+    run_ids = set(bundle_digests)
+    try:
+        rec_arrow = scanner.scan_keys(
+            tm_writer.OPS_DB,
+            tm_writer.CORE_RECEIPTS_TABLE_NAME,
+            (
+                "receipt_id",
+                "plan_sha256",
+                "run_id",
+                "entity",
+                "source_capture_id",
+                "observation_status",
+                "status_reason",
+                "expected_rows",
+                "row_count",
+                "committed_batch",
+                "target_table",
+                "physical_hash",
+            ),
+            scope_filter={"scope_id": report.scope_id, "cycle_id": report.cycle_id},
+        )
+    except Exception as exc:
+        if tm_writer.is_missing_iceberg_table_error(exc):
+            return "stored receipts differ from the outcomes or their physical readbacks"
+        raise
+
     stored = Counter()
     receipt_ids = set()
-    with closing(connection_factory()) as connection, closing(connection.cursor()) as cursor:
-        for start in range(0, len(run_ids), 100):
-            group = run_ids[start:start + 100]
-            placeholders = ", ".join("?" for _ in group)
-            rows = native_writer._query_rows(cursor, f"""
-                SELECT receipt_id, plan_sha256, run_id, entity, source_capture_id, observation_status, status_reason,
-                       expected_rows, row_count, committed_batch, target_table, physical_hash
-                FROM {native_writer.CORE_RECEIPTS_TABLE}
-                WHERE scope_id = ? AND cycle_id = ? AND run_id IN ({placeholders})
-            """, (report.scope_id, report.cycle_id, *group))
-            for receipt_id, plan_hash, run, entity, capture, status, reason, planned, actual, batch, table, physical in rows:
-                digest = digest_by_receipt_id.get(receipt_id)
-                member_id, member_hash = receipt_id, plan_hash
-                if digest is None:
-                    # Older packets have no ordered plan hashes. Their digest still binds each receipt ID.
-                    digest = next((d for d in bundle_digests[run]
-                                   if native_writer._receipt_id(plan_hash, run, d) == receipt_id), None)
-                    if digest is None:
-                        continue  # Unrelated packet sharing the pinned run time.
-                    member_id, member_hash = None, None
-                if receipt_id in receipt_ids:
-                    return "duplicate warehouse receipt"
-                receipt_ids.add(receipt_id)
-                if planned != actual:
-                    return "stored receipt row count differs from its plan"
-                stored[(member_id, member_hash, run, digest, batch, entity, table,
-                        capture, status, reason, actual, physical)] += 1
+    for row in rec_arrow.to_pylist():
+        run = row["run_id"]
+        if run not in run_ids:
+            continue
+        receipt_id = row["receipt_id"]
+        plan_hash = row["plan_sha256"]
+        entity = row["entity"]
+        capture = row["source_capture_id"]
+        status = row["observation_status"]
+        reason = row["status_reason"]
+        planned = int(row["expected_rows"]) if row["expected_rows"] is not None else None
+        actual = int(row["row_count"]) if row["row_count"] is not None else None
+        batch = row["committed_batch"]
+        table = row["target_table"]
+        physical = row["physical_hash"]
+
+        digest = digest_by_receipt_id.get(receipt_id)
+        member_id, member_hash = receipt_id, plan_hash
+        if digest is None:
+            # Older packets have no ordered plan hashes. Their digest still binds each receipt ID.
+            digest = next((d for d in bundle_digests[run]
+                           if native_writer._receipt_id(plan_hash, run, d) == receipt_id), None)
+            if digest is None:
+                continue  # Unrelated packet sharing the pinned run time.
+            member_id, member_hash = None, None
+        if receipt_id in receipt_ids:
+            return "duplicate warehouse receipt"
+        receipt_ids.add(receipt_id)
+        if planned != actual:
+            return "stored receipt row count differs from its plan"
+        stored[(member_id, member_hash, run, digest, batch, entity, table,
+                capture, status, reason, actual, physical)] += 1
     if stored != expected:
         return "stored receipts differ from the outcomes or their physical readbacks"
     return None
@@ -535,43 +580,10 @@ def _offline_plan(args, records):
 
 
 def _write_options(args):
-    from inspect import signature
-    import os
-
-    from trino.auth import BasicAuthentication
-    from trino.dbapi import Connection, connect
-
-    from scrapers.transfermarkt.native_writer import CommittingConnection
     from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
 
-    host = args.trino_host or os.getenv("TRINO_HOST", "trino")
-    port = args.trino_port or int(os.getenv("TRINO_PORT", "8080"))
-    user = args.trino_user or os.getenv("TRINO_USER", "airflow")
-    password = os.getenv("TRINO_PASSWORD")
-    transport = {"max_attempts": 1}
-    if "legacy_prepared_statements" in signature(Connection).parameters:
-        transport["legacy_prepared_statements"] = False
-
-    def connection_factory():
-        kwargs = {
-            "host": host,
-            "port": port,
-            "user": user,
-            "catalog": "iceberg",
-            "schema": "bronze",
-            "http_scheme": "https" if password else "http",
-            "auth": BasicAuthentication(user, password) if password else None,
-            "request_timeout": 300.0,
-            "session_properties": {"enable_dynamic_filtering": "false"},
-            **transport,
-        }
-        if password:
-            kwargs["verify"] = False
-        connection = connect(**kwargs)
-        return CommittingConnection(connection)
-
-    return {"connection_factory": connection_factory,
-            "writer": TransfermarktIcebergWriter(trino_host=host, trino_port=port, trino_user=user)}
+    _ = args  # deprecated CLI trino-* flags are retained as no-ops; zero Trino connections
+    return {"writer": TransfermarktIcebergWriter()}
 
 
 def _build_live_client(args):
@@ -660,8 +672,9 @@ def main(argv=None):
             incomplete_fixtures = bool(missing or unreached)
         completion = None
         if args.mode == "offline" and args.require_complete:
+            verifier = write_args.get("writer") if getattr(write_args.get("writer"), "is_pyiceberg_writer", False) or hasattr(write_args.get("writer"), "scan_keys") else write_args.get("connection_factory")
             error = ("incomplete fixture replay" if incomplete_fixtures
-                     else completion_error(report, write_args.get("connection_factory")))
+                     else completion_error(report, verifier))
             completion = {"passed": error is None, "error": error}
         _report(report, plan, args.report_out, completion)
         if incomplete_fixtures:

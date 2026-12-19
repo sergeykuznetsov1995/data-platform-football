@@ -48,6 +48,54 @@ class MemoryDB:
     def close(self):
         pass
 
+    def _table_columns(self, table: str) -> list[str]:
+        rows = self.sql.execute(f"PRAGMA table_info({table})").fetchall()
+        if not rows:
+            raise RuntimeError(f"TABLE_NOT_FOUND: {table}")
+        return [str(r[1]) for r in rows]
+
+    def load_table(self, database: str, table: str):
+        from types import SimpleNamespace
+
+        cols = self._table_columns(table)
+        fields = [SimpleNamespace(name=c) for c in cols]
+        return SimpleNamespace(schema=lambda: SimpleNamespace(fields=fields))
+
+    def scan_table(self, database: str, table: str, *, row_filter=None, selected_fields=("*",)):
+        import pyarrow as pa
+
+        all_cols = self._table_columns(table)
+        cols = all_cols if selected_fields == ("*",) else [c for c in selected_fields if c in all_cols]
+        where_sql = ""
+        params = []
+        if row_filter:
+            clauses = []
+            for k, v in row_filter.items():
+                clauses.append(f"{k} = ?")
+                params.append(str(v) if not isinstance(v, (int, float)) else v)
+            where_sql = " WHERE " + " AND ".join(clauses)
+        cur = self.cursor()
+        try:
+            cur.execute(f"SELECT {', '.join(cols)} FROM {table}{where_sql}", tuple(params))
+            fetched = cur.fetchall()
+        finally:
+            cur.close()
+        if not fetched:
+            return pa.Table.from_arrays(
+                [pa.array([], type=pa.string()) for _ in cols],
+                names=cols,
+            )
+        records = [dict(zip(cols, row)) for row in fetched]
+        return pa.Table.from_pylist(records)
+
+    def scan_keys(self, database: str, table: str, columns, scope_filter=None):
+        return self.scan_table(
+            database,
+            table,
+            row_filter=scope_filter,
+            selected_fields=tuple(columns),
+        )
+
 
 class MemoryCursor:
     def __init__(self, db):
@@ -149,6 +197,19 @@ class MemoryWriter(IcebergWriter):
     def __init__(self, db):
         super().__init__()
         self.db = db
+
+    @property
+    def pyiceberg_writer(self):
+        return self.db
+
+    def load_table(self, database: str, table: str):
+        return self.db.load_table(database, table)
+
+    def scan_table(self, database: str, table: str, *, row_filter=None, selected_fields=("*",)):
+        return self.db.scan_table(database, table, row_filter=row_filter, selected_fields=selected_fields)
+
+    def scan_keys(self, database: str, table: str, columns, scope_filter=None):
+        return self.db.scan_keys(database, table, columns, scope_filter=scope_filter)
 
     def write_dataframe(self, **kwargs):
         return super().write_dataframe(**{**kwargs, 'add_metadata': False})

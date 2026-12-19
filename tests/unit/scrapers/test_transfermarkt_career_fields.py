@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from scrapers.transfermarkt import scraper as tm
-from scrapers.transfermarkt.writer import TransfermarktIcebergWriter, TransfermarktTrinoManager
+from scrapers.transfermarkt.writer import TransfermarktIcebergWriter, entity_arrow_schema
 
 
 @pytest.fixture
@@ -91,13 +91,20 @@ def test_zero_or_missing_value_does_not_mean_removed(raw, expected):
     ('transfer_events', tm.TRANSFER_EVENT_COLUMNS, ('from_is_special', 'to_is_special', 'is_loan_end')),
 ])
 def test_first_all_null_batch_has_nullable_schema(entity, columns, booleans):
+    import pyarrow as pa
+
     frame = tm._with_metadata([{'player_id': '1'}], columns, entity_type=entity, batch_id='b')
-    types = TransfermarktTrinoManager().arrow_schema_to_trino(
-        TransfermarktIcebergWriter()._pandas_to_arrow(frame).schema)
-    assert all(types[column] == 'BOOLEAN' and pd.isna(frame.iloc[0][column]) for column in booleans)
+    canonical_schema = entity_arrow_schema(entity)
+    arrow = TransfermarktIcebergWriter()._pandas_to_arrow(frame)
+    assert all(
+        pa.types.is_boolean(canonical_schema.field(column).type)
+        and pa.types.is_boolean(arrow.schema.field(column).type)
+        and pd.isna(frame.iloc[0][column])
+        for column in booleans
+    )
     if entity == 'market_value_points':
-        assert types['mv_last_change'] == 'DATE'
-        assert types['value_eur'] == 'BIGINT'
+        assert pa.types.is_date(arrow.schema.field('mv_last_change').type)
+        assert pa.types.is_int64(canonical_schema.field('value_eur').type)
 
 
 def test_missing_transfer_context_is_not_inferred():
@@ -185,7 +192,8 @@ def test_mixed_pending_replay_keeps_cached_lineage(tmp_path, monkeypatch, entity
 
 @pytest.mark.parametrize('changed', [None, 'existing', 'missing_nonnull', 'missing_required'])
 def test_cached_guard_checks_original_projection_before_schema_evolution(changed):
-    from unittest.mock import MagicMock
+    import pyarrow as pa
+    from types import SimpleNamespace
     from dags.scripts import run_transfermarkt_scraper as run
     from scrapers.transfermarkt import writer
     from scrapers.transfermarkt.revisions import CAREER_NULLABLE_ADDITIONS
@@ -206,13 +214,11 @@ def test_cached_guard_checks_original_projection_before_schema_evolution(changed
     rows = frame[physical].copy()
     if changed == 'existing':
         rows['value_eur'] = 999
-    scraper = MagicMock()
-    cursor = scraper._bronze_connection.return_value.cursor.return_value
-    def execute(sql, params=None):
-        assert sql.startswith('SELECT * FROM ')
-        cursor.description = [(column,) for column in physical]
-        cursor.fetchall.return_value = list(rows.itertuples(index=False, name=None))
-    cursor.execute.side_effect = execute
+    arrow_physical = pa.Table.from_pandas(rows, preserve_index=False)
+    fake_py_writer = SimpleNamespace(
+        scan_table=lambda database, table, row_filter=None, selected_fields=('*',): arrow_physical
+    )
+    scraper = SimpleNamespace(_iceberg_writer=fake_py_writer)
     mixed = pd.concat([frame, fresh], ignore_index=True)
     mixed.attrs.update(frame.attrs)
     outputs = run.ENTITY_SPECS[run.ENTITY_MV_HISTORY].outputs
