@@ -640,6 +640,16 @@ def bronze_partitions(
     they are the denominator of the absence check.
     """
 
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_schedule_sweep_partitions
+
+        return read_schedule_sweep_partitions(
+            int(window_hours),
+            grace_hours=PLAYED_GRACE_HOURS,
+        )
+
     known: dict[tuple[str, str], Optional[int]] = {}
     played: set[tuple[str, str]] = set()
     rows = _trino_rows(KNOWN_PARTITIONS_SQL.format(grace=PLAYED_GRACE_HOURS))
@@ -665,6 +675,17 @@ def current_season_slugs() -> set[str]:
 def overdue_partitions(*, recent: bool = False) -> dict[tuple[str, str], Optional[int]]:
     """Partitions with a kicked-off game that has no final status (#1359),
     with the kick-off of the oldest such game."""
+
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_overdue_schedule_partitions
+
+        return read_overdue_schedule_partitions(
+            seasons=current_season_slugs(),
+            grace_hours=PLAYED_GRACE_HOURS,
+            recent_days=OVERDUE_LOOKBACK_DAYS if recent else None,
+        )
 
     return {
         (str(league), str(season)): int(oldest) if oldest is not None else None
@@ -742,26 +763,27 @@ def sweep_visits(
 
 
 def write_schedule_rows(rows: list[dict]) -> str:
-    """MERGE the rows into ``bronze.sofascore_schedule`` under the writer lock."""
+    """Upsert the rows into ``bronze.sofascore_schedule`` under the writer lock."""
 
     import pandas as pd
 
-    from scrapers.base.trino_manager import TrinoTableManager
     from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
     from scrapers.sofascore.scraper import SofaScoreScraper
     from scrapers.sofascore.writer_lock import bronze_writer_lock
 
-    class ScheduleTrinoTableManager(TrinoTableManager):
-        def insert_dataframe_atomic(self, schema, table, df, **kwargs):
-            return super().insert_dataframe_atomic(
-                schema, table, df,
-                merge_partition_cols=["league", "season"], **kwargs,
-            )
-
     with SofaScoreScraper() as scraper:
         # Keep the shared writer and its metadata/schema/atomic-write guards.
-        # Only this dedicated schedule writer uses a scoped MERGE (#1836).
+        # PyIceberg uses copy-on-write upsert_scope; Trino fallback scopes MERGE (#1836).
         if not use_pyiceberg_bronze_writer():
+            from scrapers.base.trino_manager import TrinoTableManager
+
+            class ScheduleTrinoTableManager(TrinoTableManager):
+                def insert_dataframe_atomic(self, schema, table, df, **kwargs):
+                    return super().insert_dataframe_atomic(
+                        schema, table, df,
+                        merge_partition_cols=["league", "season"], **kwargs,
+                    )
+
             writer = scraper._iceberg_writer
             writer._trino_manager = ScheduleTrinoTableManager(
                 host=writer.trino_host, port=writer.trino_port, catalog=writer.catalog,

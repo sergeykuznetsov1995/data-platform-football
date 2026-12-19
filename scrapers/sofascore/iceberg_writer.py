@@ -6,19 +6,17 @@ import base64
 import logging
 import math
 import os
-import random
 from datetime import date, datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import pyarrow as pa
 
-from scrapers.base.iceberg_writer import IcebergWriter
+from scrapers.base.iceberg_writer import IcebergWriter, _pyiceberg_s3_properties
 from scrapers.base.pyiceberg_writer import (
     DEFAULT_COMPARE_IGNORE_COLUMNS,
     CompletenessGuardError,
     PyIcebergBronzeWriter,
     WriteSpec,
-    deduplicate_rows,
 )
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.sofascore.partition_keys import assert_canonical_leagues
@@ -31,6 +29,7 @@ BRONZE_WRITER_PYICEBERG = "pyiceberg"
 _VALID_BRONZE_WRITERS = frozenset({BRONZE_WRITER_TRINO, BRONZE_WRITER_PYICEBERG})
 
 REJECTED_ROWS_TABLE = "sofascore_rejected_rows"
+OPS_MANIFEST_TABLE = "sofascore_capture_manifest"
 
 # These tables use identity partitions (league, season) and include both
 # columns in their natural keys. rejected_rows has a different natural key;
@@ -61,15 +60,15 @@ PARTITION_SCOPED_TABLES = frozenset({
 BRONZE_PYICEBERG_TABLES = PARTITION_SCOPED_TABLES | frozenset({REJECTED_ROWS_TABLE})
 
 _DEFAULT_PARTITION_COLS = ("league", "season")
-_IGNORED_COMPARE_COLS = frozenset(DEFAULT_COMPARE_IGNORE_COLUMNS)
+_OPS_MANIFEST_PARTITION_COLS = ("source_tournament_id", "source_season_id")
 
 
 def sofascore_bronze_writer_backend(environ: Mapping[str, str] | None = None) -> str:
-    """Return the configured SofaScore Bronze writer backend ('trino' or 'pyiceberg')."""
+    """Return the configured SofaScore Bronze writer backend ('pyiceberg' default, or 'trino')."""
     env = os.environ if environ is None else environ
     raw = str(env.get(BRONZE_WRITER_ENV, "")).strip().lower()
     if not raw:
-        return BRONZE_WRITER_TRINO
+        return BRONZE_WRITER_PYICEBERG
     if raw not in _VALID_BRONZE_WRITERS:
         raise ValueError(
             f"Unsupported {BRONZE_WRITER_ENV} value: {raw!r}; "
@@ -79,8 +78,21 @@ def sofascore_bronze_writer_backend(environ: Mapping[str, str] | None = None) ->
 
 
 def use_pyiceberg_bronze_writer(environ: Mapping[str, str] | None = None) -> bool:
-    """Return True when SofaScore Bronze writes should bypass Trino via PyIceberg."""
+    """Return True when SofaScore Bronze/manifest I/O should bypass Trino via PyIceberg."""
     return sofascore_bronze_writer_backend(environ) == BRONZE_WRITER_PYICEBERG
+
+
+def get_sofascore_pyiceberg_writer(
+    *,
+    catalog_factory: Callable[[], Any] | None = None,
+) -> PyIcebergBronzeWriter:
+    """Construct a SofaScore PyIcebergBronzeWriter without touching Trino."""
+    if catalog_factory is None:
+        _pyiceberg_s3_properties(os.environ)
+    return PyIcebergBronzeWriter(
+        catalog_factory=catalog_factory,
+        catalog_name="sofascore_pyiceberg_writer",
+    )
 
 
 def _is_null_like(value: Any) -> bool:
@@ -227,29 +239,6 @@ def _normalize_compare_value(value: Any) -> Any:
     return value
 
 
-def _row_natural_key(row: Mapping[str, Any], natural_key: Sequence[str]) -> tuple[Any, ...]:
-    parts: list[Any] = []
-    for col in natural_key:
-        if col not in row:
-            raise ValueError(f"Natural key column {col!r} must be present and non-null")
-        normalized = _normalize_compare_value(row[col])
-        if normalized is None:
-            raise ValueError(f"Natural key column {col!r} must not be null/NaN")
-        parts.append(normalized)
-    return tuple(parts)
-
-
-def _row_fingerprint(
-    row: Mapping[str, Any],
-    compare_columns: Sequence[str],
-) -> dict[str, Any]:
-    return {
-        col: _normalize_compare_value(row.get(col))
-        for col in compare_columns
-        if col not in _IGNORED_COMPARE_COLS
-    }
-
-
 def _coerce_scope_value(value: Any, target_type: pa.DataType, col: str) -> Any:
     coerced = _coerce_row_value_for_arrow_type(value, target_type)
     if coerced is None:
@@ -380,7 +369,11 @@ class SofaScoreIcebergWriter(IcebergWriter):
 
     def uses_pyiceberg(self, *, database: str, table: str) -> bool:
         """Return True if writes to ``database.table`` should use PyIceberg."""
-        if database != "bronze" or table not in BRONZE_PYICEBERG_TABLES:
+        supported = (
+            (database == "bronze" and table in BRONZE_PYICEBERG_TABLES)
+            or (database == "ops" and table == OPS_MANIFEST_TABLE)
+        )
+        if not supported:
             return False
         if self._bronze_writer_backend is not None:
             return self._bronze_writer_backend == BRONZE_WRITER_PYICEBERG
@@ -388,9 +381,8 @@ class SofaScoreIcebergWriter(IcebergWriter):
 
     def _get_pyiceberg_writer(self) -> PyIcebergBronzeWriter:
         if self._pyiceberg_writer is None:
-            self._pyiceberg_writer = PyIcebergBronzeWriter(
+            self._pyiceberg_writer = get_sofascore_pyiceberg_writer(
                 catalog_factory=self._catalog_factory,
-                catalog_name="sofascore_pyiceberg_writer",
             )
         return self._pyiceberg_writer
 
@@ -483,16 +475,21 @@ class SofaScoreIcebergWriter(IcebergWriter):
             logger.warning("Empty DataFrame, skipping write to %s.%s", database, table)
             return f"{self.catalog}.{database}.{table}"
 
-        if table in PARTITION_SCOPED_TABLES:
+        if database == "bronze" and table in PARTITION_SCOPED_TABLES:
             assert_canonical_leagues(df)
 
         if add_metadata:
             df = self._add_metadata_columns(df, source or table)
 
+        default_partitions = (
+            _OPS_MANIFEST_PARTITION_COLS
+            if database == "ops" and table == OPS_MANIFEST_TABLE
+            else _DEFAULT_PARTITION_COLS
+        )
         partition_cols = (
             [col for col, _ in partition_spec]
             if partition_spec
-            else list(_DEFAULT_PARTITION_COLS)
+            else list(default_partitions)
         )
         arrow_table = self._pandas_to_arrow(df)
         sanitized_schema = _sanitize_arrow_schema_for_iceberg(arrow_table.schema)
@@ -528,16 +525,21 @@ class SofaScoreIcebergWriter(IcebergWriter):
                     replace_guard_key=replace_guard_key,
                 )
             elif merge_keys:
-                self._commit_merge_scope(
-                    pywriter=pywriter,
+                compare_ignore = (
+                    ()
+                    if database == "ops" and table == OPS_MANIFEST_TABLE
+                    else DEFAULT_COMPARE_IGNORE_COLUMNS
+                )
+                spec = WriteSpec(
                     database=database,
                     table=table,
+                    mode="upsert_scope",
+                    natural_key=tuple(merge_keys),
                     scope_filter=scope_filter,
-                    scope_rows=scope_rows,
-                    merge_keys=tuple(merge_keys),
-                    target_pa_schema=target_pa_schema,
                     source=effective_source,
+                    compare_ignore_columns=compare_ignore,
                 )
+                pywriter.commit_batch(scope_rows, spec)
             else:
                 spec = WriteSpec(
                     database=database,
@@ -576,11 +578,11 @@ class SofaScoreIcebergWriter(IcebergWriter):
             )
 
         if replace_guard_key is not None and min_replace_ratio is not None:
-            existing_arrow = pywriter.scan_table(
+            existing_arrow = pywriter.scan_keys(
                 database,
                 table,
-                row_filter=scope_filter,
-                selected_fields=(replace_guard_key,),
+                (replace_guard_key,),
+                scope_filter=scope_filter,
             )
             existing_values = {
                 _normalize_compare_value(v)
@@ -616,114 +618,3 @@ class SofaScoreIcebergWriter(IcebergWriter):
             pywriter.commit_batch(scope_rows, spec)
         except CompletenessGuardError as exc:
             raise ReplaceGuardError(str(exc)) from exc
-
-    @staticmethod
-    def _commit_merge_scope(
-        *,
-        pywriter: PyIcebergBronzeWriter,
-        database: str,
-        table: str,
-        scope_filter: dict[str, Any],
-        scope_rows: list[dict[str, Any]],
-        merge_keys: tuple[str, ...],
-        target_pa_schema: pa.Schema,
-        source: str,
-    ) -> None:
-        from pyiceberg.exceptions import CommitFailedException
-
-        incoming = deduplicate_rows(scope_rows, merge_keys, policy="keep_last")
-        compare_cols = tuple(field.name for field in target_pa_schema)
-
-        for attempt in range(pywriter._max_commit_retries):
-            try:
-                existing_arrow = pywriter.scan_table(
-                    database,
-                    table,
-                    row_filter=scope_filter,
-                )
-                existing_rows = existing_arrow.to_pylist()
-                if not existing_rows:
-                    pywriter.commit_batch(
-                        incoming,
-                        WriteSpec(
-                            database=database,
-                            table=table,
-                            mode="append",
-                            natural_key=merge_keys,
-                            scope_filter=scope_filter,
-                            source=source,
-                        ),
-                    )
-                    return
-
-                existing_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
-                for row in existing_rows:
-                    existing_by_key[_row_natural_key(row, merge_keys)] = row
-
-                new_rows: list[dict[str, Any]] = []
-                has_updates = False
-                for row in incoming:
-                    key = _row_natural_key(row, merge_keys)
-                    existing_row = existing_by_key.get(key)
-                    if existing_row is None:
-                        new_rows.append(row)
-                    elif _row_fingerprint(existing_row, compare_cols) != _row_fingerprint(
-                        row, compare_cols
-                    ):
-                        has_updates = True
-
-                if not new_rows and not has_updates:
-                    return
-
-                if not has_updates:
-                    pywriter.commit_batch(
-                        new_rows,
-                        WriteSpec(
-                            database=database,
-                            table=table,
-                            mode="append",
-                            natural_key=merge_keys,
-                            scope_filter=scope_filter,
-                            source=source,
-                        ),
-                    )
-                    return
-
-                merged = deduplicate_rows(
-                    existing_rows + incoming,
-                    merge_keys,
-                    policy="keep_last",
-                )
-                min_ratio = min(1.0, len(existing_by_key) / len(existing_rows))
-                pywriter.commit_batch(
-                    merged,
-                    WriteSpec(
-                        database=database,
-                        table=table,
-                        mode="replace_scope",
-                        natural_key=merge_keys,
-                        scope_filter=scope_filter,
-                        source=source,
-                        min_replace_ratio=min_ratio,
-                    ),
-                )
-                return
-            except CommitFailedException as exc:
-                if attempt >= pywriter._max_commit_retries - 1:
-                    raise
-                delay = min(
-                    pywriter._retry_cap_seconds,
-                    pywriter._retry_base_seconds * (2**attempt),
-                )
-                delay += random.uniform(0.0, pywriter._retry_base_seconds)
-                logger.warning(
-                    "Iceberg merge conflict for %s.%s scope=%s (attempt %d/%d), retrying in %.2fs: %s",
-                    database,
-                    table,
-                    scope_filter,
-                    attempt + 1,
-                    pywriter._max_commit_retries,
-                    delay,
-                    exc,
-                )
-                pywriter._sleep(delay)

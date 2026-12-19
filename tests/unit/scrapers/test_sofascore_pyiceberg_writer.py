@@ -175,26 +175,27 @@ def _load_fixture_payload(match_id: str, endpoint: str) -> dict:
 
 
 @pytest.mark.unit
-def test_feature_flag_defaults_to_trino_and_rejects_unknown_values():
-    assert sofascore_bronze_writer_backend({}) == "trino"
-    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: ""}) == "trino"
-    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: " TRINO "}) == "trino"
-    assert use_pyiceberg_bronze_writer({}) is False
-
-    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: "pyiceberg"}) == "pyiceberg"
+def test_writer_backend_defaults_to_pyiceberg_and_rejects_unknown_values():
+    assert sofascore_bronze_writer_backend({}) == "pyiceberg"
+    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: ""}) == "pyiceberg"
     assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: " PyIceberg "}) == "pyiceberg"
-    assert use_pyiceberg_bronze_writer({BRONZE_WRITER_ENV: "pyiceberg"}) is True
+    assert use_pyiceberg_bronze_writer({}) is True
+
+    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: "trino"}) == "trino"
+    assert sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: " TRINO "}) == "trino"
+    assert use_pyiceberg_bronze_writer({BRONZE_WRITER_ENV: "trino"}) is False
 
     with pytest.raises(ValueError, match=BRONZE_WRITER_ENV):
         sofascore_bronze_writer_backend({BRONZE_WRITER_ENV: "duckdb"})
 
     writer = SofaScoreIcebergWriter()
-    assert writer.uses_pyiceberg(database="bronze", table="sofascore_events") is False
+    assert writer.uses_pyiceberg(database="bronze", table="sofascore_events") is True
+    assert writer.uses_pyiceberg(database="ops", table="sofascore_capture_manifest") is True
 
 
 @pytest.mark.unit
-def test_default_trino_path_is_preserved_when_flag_is_off(monkeypatch):
-    monkeypatch.delenv(BRONZE_WRITER_ENV, raising=False)
+def test_explicit_trino_fallback_is_preserved_when_flag_is_trino(monkeypatch):
+    monkeypatch.setenv(BRONZE_WRITER_ENV, "trino")
     scraper = SofaScoreScraper()
     df = pd.DataFrame({"league": ["SS-17"], "season": ["2526"], "match_id": ["100"]})
     with patch.object(
@@ -272,10 +273,10 @@ def test_refuses_non_canonical_leagues_in_pyiceberg_mode(
 
 
 @pytest.mark.unit
-def test_non_bronze_and_ops_manifest_ignore_pyiceberg_flag(monkeypatch):
-    monkeypatch.setenv(BRONZE_WRITER_ENV, "pyiceberg")
+def test_non_sofascore_tables_ignore_pyiceberg_writer(monkeypatch):
+    monkeypatch.delenv(BRONZE_WRITER_ENV, raising=False)
     writer = SofaScoreIcebergWriter()
-    assert writer.uses_pyiceberg(database="ops", table="sofascore_capture_manifest") is False
+    assert writer.uses_pyiceberg(database="ops", table="sofascore_capture_manifest") is True
     assert writer.uses_pyiceberg(database="silver", table="sofascore_schedule") is False
     assert writer.uses_pyiceberg(database="bronze", table="other_source") is False
     assert len(BRONZE_PYICEBERG_TABLES) == 20
@@ -442,7 +443,7 @@ def test_idempotency_delta_append_and_update_preserve_untouched_rows(monkeypatch
     )
     assert len(list(pywriter.load_table("bronze", "sofascore_events").snapshots())) == snaps_after_init
 
-    # Delta with brand-new match_id uses fast append and keeps existing rows
+    # Delta with brand-new match_id uses copy-on-write upsert_scope and keeps existing rows
     delta_df = pd.DataFrame(
         [{"league": "SS-17", "season": "2526", "match_id": "3", "status_type": "finished", "home_score": 3}]
     )
@@ -453,8 +454,10 @@ def test_idempotency_delta_append_and_update_preserve_untouched_rows(monkeypatch
         natural_keys=["league", "season", "match_id"],
     )
     tbl_after_delta = pywriter.load_table("bronze", "sofascore_events")
-    assert tbl_after_delta.current_snapshot().summary["dpf.operation"] == "raw-first-append"
-    assert len(list(tbl_after_delta.snapshots())) == snaps_after_init + 1
+    assert tbl_after_delta.current_snapshot().summary["dpf.operation"] == "upsert-scope"
+    assert tbl_after_delta.current_snapshot().summary["total-position-deletes"] == "0"
+    assert tbl_after_delta.current_snapshot().summary["total-equality-deletes"] == "0"
+    assert len(list(tbl_after_delta.snapshots())) > snaps_after_init
 
     # Update match 2 + add match 4 inside SS-17/2526 without losing 1, 3, or SS-8/2526
     update_df = pd.DataFrame(
@@ -470,7 +473,9 @@ def test_idempotency_delta_append_and_update_preserve_untouched_rows(monkeypatch
         natural_keys=["league", "season", "match_id"],
     )
     tbl_after_update = pywriter.load_table("bronze", "sofascore_events")
-    assert tbl_after_update.current_snapshot().summary["dpf.operation"] == "replace-scope"
+    assert tbl_after_update.current_snapshot().summary["dpf.operation"] == "upsert-scope"
+    files_df = tbl_after_update.inspect.files()
+    assert set(files_df["content"].to_pylist()) == {0}
 
     all_rows = pywriter.scan_table("bronze", "sofascore_events").to_pylist()
     by_key = {(r["league"], r["season"], r["match_id"]): r for r in all_rows}
@@ -605,3 +610,17 @@ def test_schedule_refresh_write_schedule_rows_uses_pyiceberg_across_partitions(
         ("SS-7", "2627", "3"): "finished",
         ("SS-17", "2526", "2"): "finished",
     }
+
+    sched_table = pywriter.load_table("bronze", "sofascore_schedule")
+    assert sched_table.current_snapshot().summary["dpf.operation"] == "upsert-scope"
+    # Copy-on-write upsert_scope must never create positional (1) or equality (2) delete files (#1879).
+    assert set(sched_table.inspect.files()["content"].to_pylist()) == {0}
+
+    snaps_before_repeat = len(list(sched_table.snapshots()))
+    refresh.write_schedule_rows(
+        [
+            {"league": "SS-7", "season": "2627", "game_id": "1", "status_type": "finished"},
+            {"league": "SS-7", "season": "2627", "game_id": "3", "status_type": "finished"},
+        ]
+    )
+    assert len(list(pywriter.load_table("bronze", "sofascore_schedule").snapshots())) == snaps_before_repeat

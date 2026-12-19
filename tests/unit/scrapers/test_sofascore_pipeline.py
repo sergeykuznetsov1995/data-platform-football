@@ -2924,6 +2924,90 @@ def _scheduled_events_probe(count, stale=0, seen=None):
     return connect
 
 
+def _seed_schedule_probe_catalog(
+    tmp_path,
+    monkeypatch,
+    *,
+    league: str,
+    season: str,
+    count: int,
+    stale: int = 0,
+):
+    """Seed a real offline SqlCatalog bronze.sofascore_schedule and forbid Trino."""
+    import time
+    from datetime import datetime
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+    from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
+    from scrapers.sofascore import iceberg_writer
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+    monkeypatch.setattr(
+        runner,
+        "_trino_connect",
+        lambda: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "probe_warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "probe_catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "schedule_probe_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    if count > 0:
+        schema = pa.schema(
+            [
+                pa.field("league", pa.string(), nullable=True),
+                pa.field("season", pa.string(), nullable=True),
+                pa.field("game_id", pa.int64(), nullable=True),
+                pa.field("status_type", pa.string(), nullable=True),
+                pa.field("start_timestamp", pa.float64(), nullable=True),
+                pa.field("_ingested_at", pa.timestamp("us"), nullable=True),
+            ]
+        )
+        pywriter.ensure_table(
+            "bronze",
+            "sofascore_schedule",
+            schema,
+            partition_columns=("league", "season"),
+        )
+        now = time.time()
+        ingested = datetime(2026, 8, 1, 12, 0, 0)
+        rows = [
+            {
+                "league": league,
+                "season": season,
+                "game_id": 900_000 + idx,
+                "status_type": "notstarted",
+                "start_timestamp": (now - 12 * 3600.0) if idx < stale else (now + 86_400.0),
+                "_ingested_at": ingested,
+            }
+            for idx in range(count)
+        ]
+        pywriter.commit_batch(
+            rows,
+            WriteSpec(
+                database="bronze",
+                table="sofascore_schedule",
+                mode="upsert_scope",
+                natural_key=("league", "season", "game_id"),
+                scope_filter={"league": league, "season": season},
+                source="sofascore",
+            ),
+        )
+    return pywriter
+
+
 def test_unstarted_season_captures_nothing_without_reddening_the_run(
     tmp_path,
     monkeypatch,
@@ -2931,13 +3015,14 @@ def test_unstarted_season_captures_nothing_without_reddening_the_run(
     """A league waiting for its first matchday is the calendar, not a failure."""
     from dags.scripts import run_sofascore_scraper as runner
 
-    monkeypatch.setattr(
-        runner,
-        "_resolve_match_ids_from_bronze",
-        lambda *args, **kwargs: [],
+    # The schedule IS there in Iceberg -- every match of it is still upcoming.
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ESP-La Liga",
+        season="2627",
+        count=18,
     )
-    # The schedule IS there -- every match of it is still upcoming.
-    monkeypatch.setattr(runner, "_trino_connect", _scheduled_events_probe(18))
     runtime, transport = _runtime(tmp_path, sink=SuccessSink())
     output = tmp_path / "match-unstarted.json"
     browser = MagicMock(side_effect=AssertionError("unstarted season opened a scraper"))
@@ -2980,7 +3065,13 @@ def test_unstarted_season_leaves_the_player_phase_quiet(tmp_path, monkeypatch):
 
     _patch_complete_season_player_universe(monkeypatch)
     monkeypatch.setattr(runner, "_source_context", lambda *args: (17, 76986))
-    monkeypatch.setattr(runner, "_trino_connect", _scheduled_events_probe(380))
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ENG-Premier League",
+        season="2627",
+        count=18,
+    )
     runtime, transport = _runtime(tmp_path)
     scraper = _empty_universe_scraper()
     output = tmp_path / "player-unstarted.json"
@@ -3013,8 +3104,13 @@ def test_empty_player_universe_in_a_running_season_still_fails(
     _patch_complete_season_player_universe(monkeypatch)
     monkeypatch.setattr(runner, "_source_context", lambda *args: (17, 76986))
     # 12 kickoffs are long past yet still claim to be upcoming.
-    monkeypatch.setattr(
-        runner, "_trino_connect", _scheduled_events_probe(380, stale=12)
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ENG-Premier League",
+        season="2627",
+        count=18,
+        stale=12,
     )
     runtime, transport = _runtime(tmp_path)
     scraper = _empty_universe_scraper()
@@ -3044,13 +3140,13 @@ def test_stale_schedule_is_not_mistaken_for_an_unstarted_season(
     """Kickoffs long past that still claim 'upcoming' mean the data is wrong."""
     from dags.scripts import run_sofascore_scraper as runner
 
-    monkeypatch.setattr(
-        runner,
-        "_resolve_match_ids_from_bronze",
-        lambda *args, **kwargs: [],
-    )
-    monkeypatch.setattr(
-        runner, "_trino_connect", _scheduled_events_probe(380, stale=12)
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ESP-La Liga",
+        season="2627",
+        count=18,
+        stale=12,
     )
     runtime, transport = _runtime(tmp_path, sink=SuccessSink())
     output = tmp_path / "match-stale.json"
@@ -3080,7 +3176,31 @@ def test_schedule_probe_asks_for_the_whole_partition_not_finished_rows(
     """The probe must not inherit the finished-only filter it exists to bypass."""
     from dags.scripts import run_sofascore_scraper as runner
 
+    # 1. Default Zero-Trino PyIceberg probe scans non-finished rows of the partition.
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ESP-La Liga",
+        season="2627",
+        count=12,
+    )
+    runtime, _ = _runtime(tmp_path, sink=SuccessSink())
+
+    with patch("scrapers.sofascore.SofaScoreScraper", MagicMock()):
+        rc_py = runner._run_match_capture(
+            leagues=["ESP-La Liga"],
+            season=2026,
+            limit=None,
+            output_path=str(tmp_path / "match-pyiceberg.json"),
+            capture_runtime=runtime,
+            workload_plan=None,
+            offline_replay=False,
+        )
+    assert rc_py == 0
+
+    # 2. Explicit SOFASCORE_BRONZE_WRITER=trino fallback query check.
     seen = []
+    monkeypatch.setenv("SOFASCORE_BRONZE_WRITER", "trino")
     monkeypatch.setattr(
         runner,
         "_resolve_match_ids_from_bronze",
@@ -3089,7 +3209,6 @@ def test_schedule_probe_asks_for_the_whole_partition_not_finished_rows(
     monkeypatch.setattr(
         runner, "_trino_connect", _scheduled_events_probe(306, seen=seen)
     )
-    runtime, _ = _runtime(tmp_path, sink=SuccessSink())
 
     with patch("scrapers.sofascore.SofaScoreScraper", MagicMock()):
         runner._run_match_capture(
@@ -3102,17 +3221,12 @@ def test_schedule_probe_asks_for_the_whole_partition_not_finished_rows(
             offline_replay=False,
         )
 
-    assert seen, "probe never queried Trino"
+    assert seen, "fallback probe never queried Trino"
     sql, params = seen[0]
     assert "iceberg.bronze.sofascore_schedule" in sql
     assert "status_type = 'finished'" not in sql
     assert "count_if" in sql
     assert params == ("ESP-La Liga", "2627")
-    # ``start_timestamp`` is epoch seconds in a ``double`` column: comparing it
-    # to ``current_timestamp`` raw is not a slow query but a rejected one, and
-    # the answer comes back disguised as "the probe could not answer". Assert
-    # the resolved types rather than the spelling -- swapping the operands
-    # keeps every substring intact and still dies on Trino.
     assert not _mixed_time_comparisons(sql), (
         "epoch-double is compared to a timestamp: "
         f"{_mixed_time_comparisons(sql)}"
@@ -3125,17 +3239,18 @@ def test_unanswerable_schedule_probe_refuses_like_before(
 ):
     """A storage hiccup must never be read as an unstarted season."""
     from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.sofascore import iceberg_writer
 
     monkeypatch.setattr(
         runner,
         "_resolve_match_ids_from_bronze",
         lambda *args, **kwargs: [],
     )
-
-    def exploding_connect():
-        raise RuntimeError("trino unreachable")
-
-    monkeypatch.setattr(runner, "_trino_connect", exploding_connect)
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        MagicMock(side_effect=RuntimeError("catalog unreachable")),
+    )
     runtime, transport = _runtime(tmp_path, sink=SuccessSink())
     output = tmp_path / "match-probe-down.json"
     browser = MagicMock(side_effect=AssertionError("probe failure opened a scraper"))
@@ -3165,12 +3280,13 @@ def test_missing_schedule_still_refuses_standalone_rediscovery(
     """No schedule at all is the case the raw-manifest guard exists for."""
     from dags.scripts import run_sofascore_scraper as runner
 
-    monkeypatch.setattr(
-        runner,
-        "_resolve_match_ids_from_bronze",
-        lambda *args, **kwargs: [],
+    _seed_schedule_probe_catalog(
+        tmp_path,
+        monkeypatch,
+        league="ESP-La Liga",
+        season="2627",
+        count=0,
     )
-    monkeypatch.setattr(runner, "_trino_connect", _scheduled_events_probe(0))
     runtime, transport = _runtime(tmp_path, sink=SuccessSink())
     output = tmp_path / "match-noschedule.json"
     browser = MagicMock(side_effect=AssertionError("missing schedule opened a scraper"))

@@ -1636,39 +1636,42 @@ def test_runner_offline_season_replay_merges_then_noops_without_browser(
         _entity_type=entity,
         _ingested_at="fixture",
     )
-    # Exercise the real runner -> BaseScraper -> writer -> MERGE SQL path.
-    # Only storage operations are replaced; no browser or Trino connection.
+    # Exercise the real runner -> BaseScraper -> SofaScoreIcebergWriter -> SqlCatalog path.
+    # No browser or Trino connection is opened.
+    from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base.base_scraper import BaseScraper
-    from scrapers.sofascore import SofaScoreScraper
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore import SofaScoreScraper, iceberg_writer
+    from scrapers.sofascore.iceberg_writer import SofaScoreIcebergWriter
 
-    real_scraper = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])
-    writer = real_scraper._iceberg_writer
-    manager = writer._get_trino_manager()
-    monkeypatch.setattr(manager, "table_exists", lambda *args: True)
-    monkeypatch.setattr(writer, "_evolve_schema", lambda *args: None)
-    staged = []
-    staged_by_table = {}
-    statements = []
-
-    def insert(schema, table, frame, *args, **kwargs):
-        staged[:] = [frame]
-        staged_by_table[table.split("__stg_")[0]] = frame
-        return len(frame)
-
-    def execute(sql, fetch=False):
-        statements.append(sql)
-        return [[len(staged[0])]] if fetch else None
-
-    monkeypatch.setattr(manager, "insert_dataframe", insert)
-    monkeypatch.setattr(manager, "_execute", execute)
-    monkeypatch.setattr(manager, "get_table_columns", lambda *args: {
-        "league": "varchar", "season": "varchar",
-    })
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(
+        TrinoTableManager,
+        "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "season_offline_warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "season_offline_catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "season_offline_replay_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    writer = SofaScoreIcebergWriter(pyiceberg_writer=pywriter)
     scraper._iceberg_writer = writer
     scraper._stats = {"tables_written": []}
     scraper.SOURCE_NAME = "sofascore"
     scraper.save_to_iceberg.side_effect = lambda **kwargs: (
-        BaseScraper.save_to_iceberg(scraper, **kwargs)
+        SofaScoreScraper.save_to_iceberg(scraper, **kwargs)
     )
     scraper._build_partition_delete_filter.side_effect = (
         BaseScraper._build_partition_delete_filter
@@ -1712,24 +1715,22 @@ def test_runner_offline_season_replay_merges_then_noops_without_browser(
         "league", "season", "team_id",
     ]
     assert "sofascore_referee_profile" not in natural_keys_by_table
-    merges = [sql for sql in statements if sql.startswith("MERGE INTO")]
-    assert len(merges) == len(season_tables) - 1
-    deletes = [sql for sql in statements if sql.startswith("DELETE FROM")]
-    assert deletes == [
-        "DELETE FROM iceberg.bronze.sofascore_rounds "
-        "WHERE (league = 'SS-17' AND season = '2526')"
-    ]
-    rounds_inserts = [sql for sql in statements
-                      if sql.startswith("INSERT INTO iceberg.bronze.sofascore_rounds ")]
-    assert len(rounds_inserts) == 1
-    assert " FROM iceberg.bronze.sofascore_rounds__stg_" in rounds_inserts[0]
-    assert list(staged_by_table["sofascore_rounds"]["round_id"]) == ["1", "2", "3"]
-    schedule_merge = next(sql for sql in merges
-                          if sql.startswith("MERGE INTO iceberg.bronze.sofascore_schedule "))
-    on_clause = schedule_merge.split(" ON ", 1)[1].split(" WHEN MATCHED", 1)[0]
-    assert '(t."league" = \'SS-17\' AND t."season" = \'2526\')' in on_clause
-    for key in ("league", "season", "game_id"):
-        assert f't."{key}" = s."{key}"' in on_clause
+    for tbl_name in season_tables:
+        tbl = pywriter.load_table("bronze", tbl_name)
+        snap = tbl.current_snapshot()
+        assert snap is not None
+        expected_op = "replace-scope" if tbl_name == "sofascore_rounds" else "upsert-scope"
+        assert snap.summary.additional_properties["dpf.operation"] == expected_op
+        assert snap.summary.additional_properties.get("total-position-deletes", "0") == "0"
+        assert set(tbl.inspect.files()["content"].to_pylist()) == {0}
+    rounds_arrow = pywriter.scan_table(
+        "bronze", "sofascore_rounds", row_filter={"league": "SS-17", "season": "2526"}
+    )
+    assert sorted(rounds_arrow["round_id"].to_pylist()) == ["1", "2", "3"]
+    sched_arrow = pywriter.scan_table(
+        "bronze", "sofascore_schedule", row_filter={"league": "SS-17", "season": "2526"}
+    )
+    assert sched_arrow.num_rows == 2
     committed_plan = plan_season_partition(
         raw_store,
         manifest,
@@ -3177,20 +3178,78 @@ def _signed_plan_without_players():
 
 
 def _schedule_probe(count, stale=0):
-    """Fake Trino for the schedule probe: ``stale`` overdue rows of ``count``."""
-
-    def connect():
-        cursor = MagicMock()
-        cursor.fetchone.return_value = (count, stale)
-        connection = MagicMock()
-        connection.cursor.return_value = cursor
-        return connection
-
-    return connect
+    """Offline SqlCatalog specification: ``stale`` overdue rows out of ``count``."""
+    return (min(count, 20), min(stale, 20))
 
 
 def _player_capture_with_an_empty_signature(tmp_path, monkeypatch, probe, output_name):
+    import time
+    from datetime import datetime
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
     from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
+    from scrapers.sofascore import iceberg_writer
+
+    count, stale = probe
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+    warehouse = tmp_path / f"warehouse_{output_name}"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / f"catalog_{output_name}.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "empty_sig_probe",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    if count > 0:
+        schema = pa.schema(
+            [
+                pa.field("league", pa.string(), nullable=True),
+                pa.field("season", pa.string(), nullable=True),
+                pa.field("game_id", pa.int64(), nullable=True),
+                pa.field("status_type", pa.string(), nullable=True),
+                pa.field("start_timestamp", pa.float64(), nullable=True),
+                pa.field("_ingested_at", pa.timestamp("us"), nullable=True),
+            ]
+        )
+        pywriter.ensure_table(
+            "bronze",
+            "sofascore_schedule",
+            schema,
+            partition_columns=("league", "season"),
+        )
+        now = time.time()
+        ingested = datetime(2026, 8, 1, 12, 0, 0)
+        rows = [
+            {
+                "league": "ENG-Premier League",
+                "season": "2526",
+                "game_id": 800_000 + idx,
+                "status_type": "notstarted",
+                "start_timestamp": (now - 12 * 3600.0) if idx < stale else (now + 86_400.0),
+                "_ingested_at": ingested,
+            }
+            for idx in range(count)
+        ]
+        pywriter.commit_batch(
+            rows,
+            WriteSpec(
+                database="bronze",
+                table="sofascore_schedule",
+                mode="upsert_scope",
+                natural_key=("league", "season", "game_id"),
+                scope_filter={"league": "ENG-Premier League", "season": "2526"},
+                source="sofascore",
+            ),
+        )
 
     engine = SimpleNamespace(
         run_id="scheduled-1::players",
@@ -3216,7 +3275,11 @@ def _player_capture_with_an_empty_signature(tmp_path, monkeypatch, probe, output
         "_tournament_canonical_url",
         lambda *args: "https://www.sofascore.com/tournament/premier-league/17",
     )
-    monkeypatch.setattr(runner, "_trino_connect", probe)
+    monkeypatch.setattr(
+        runner,
+        "_trino_connect",
+        lambda: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
 
     with (
         patch(
@@ -4439,34 +4502,37 @@ def test_runner_season_fields_publishes_four_datasets_without_schedule(tmp_path,
         _entity_type=entity,
         _ingested_at="fixture",
     )
-    real_scraper = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])
-    writer = real_scraper._iceberg_writer
-    manager = writer._get_trino_manager()
-    monkeypatch.setattr(manager, "table_exists", lambda *args: True)
-    monkeypatch.setattr(writer, "_evolve_schema", lambda *args: None)
-    staged = []
-    staged_by_table = {}
-    statements = []
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.iceberg_writer import SofaScoreIcebergWriter
 
-    def insert(schema, table, frame, *args, **kwargs):
-        staged[:] = [frame]
-        staged_by_table[table.split("__stg_")[0]] = frame
-        return len(frame)
-
-    def execute(sql, fetch=False):
-        statements.append(sql)
-        return [[len(staged[0])]] if fetch else None
-
-    monkeypatch.setattr(manager, "insert_dataframe", insert)
-    monkeypatch.setattr(manager, "_execute", execute)
-    monkeypatch.setattr(manager, "get_table_columns", lambda *args: {
-        "league": "varchar", "season": "varchar",
-    })
-    scraper._iceberg_writer = writer
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(
+        TrinoTableManager,
+        "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "season_fields_warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "season_fields_catalog.db"
+    catalog_fn = lambda: SqlCatalog(
+        "season_fields_test",
+        uri=f"sqlite:///{db_path}",
+        warehouse=warehouse.as_uri(),
+    )
+    pywriter = PyIcebergBronzeWriter(catalog_factory=catalog_fn)
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    scraper._iceberg_writer = SofaScoreIcebergWriter(pyiceberg_writer=pywriter)
     scraper._stats = {"tables_written": []}
     scraper.SOURCE_NAME = "sofascore"
     scraper.save_to_iceberg.side_effect = lambda **kwargs: (
-        BaseScraper.save_to_iceberg(scraper, **kwargs)
+        SofaScoreScraper.save_to_iceberg(scraper, **kwargs)
     )
     output = tmp_path / "season-fields.json"
 
@@ -4505,10 +4571,11 @@ def test_runner_season_fields_publishes_four_datasets_without_schedule(tmp_path,
         "sofascore_cup_trees",
         "sofascore_participants",
     ]
-    merges = [sql for sql in statements if sql.startswith("MERGE INTO")]
-    assert not any(
-        sql.startswith("MERGE INTO iceberg.bronze.sofascore_schedule ") for sql in merges
-    )
+    assert not catalog_fn().table_exists("bronze.sofascore_schedule")
+    assert pywriter.scan_table("bronze", "sofascore_league_table").num_rows == 4
+    assert pywriter.scan_table("bronze", "sofascore_rounds").num_rows == 3
+    assert pywriter.scan_table("bronze", "sofascore_cup_trees").num_rows == 2
+    assert pywriter.scan_table("bronze", "sofascore_participants").num_rows == 2
     committed = plan_season_fields_partition(
         raw_store, manifest, **_common()
     )

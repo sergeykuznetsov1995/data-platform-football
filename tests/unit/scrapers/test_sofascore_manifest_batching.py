@@ -224,10 +224,45 @@ def test_trino_upsert_many_with_no_records_is_a_noop():
     assert manager.calls == []
 
 
-def test_build_capture_runtime_wraps_trino_backend_in_batching(monkeypatch):
+def test_build_capture_runtime_wraps_trino_backend_in_batching(monkeypatch, tmp_path):
+    from pyiceberg.catalog.sql import SqlCatalog
     import scrapers.base.trino_manager as trino_manager
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.adapters import PyIcebergManifestStore
     from scrapers.sofascore.pipeline import build_capture_runtime
 
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "manifest_batching_runtime",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    monkeypatch.setenv("SOFASCORE_MANIFEST_BATCH_SIZE", "37")
+    monkeypatch.delenv("SOFASCORE_PROXY_BUDGET_ARTIFACT", raising=False)
+    monkeypatch.delenv("SOFASCORE_PROXY_BUDGET_LEDGER", raising=False)
+
+    # Default Zero-Trino mode routes manifest_backend='trino' to PyIcebergManifestStore.
+    runtime = build_capture_runtime(
+        run_id="run-1",
+        task_id="task-1",
+        manifest_backend="trino",
+    )
+    assert isinstance(runtime.manifest_store, BatchingManifestStore)
+    assert runtime.manifest_store.max_pending == 37
+    assert isinstance(runtime.manifest_store.inner, PyIcebergManifestStore)
+    assert runtime.engine.manifest_store is runtime.manifest_store
+
+    # Explicit SOFASCORE_BRONZE_WRITER=trino fallback wraps TrinoManifestStore.
     class _StubManager:
         catalog = "iceberg"
 
@@ -240,16 +275,14 @@ def test_build_capture_runtime_wraps_trino_backend_in_batching(monkeypatch):
         def insert_dataframe_atomic(self, *args, **kwargs):
             return 0
 
+    monkeypatch.setenv("SOFASCORE_BRONZE_WRITER", "trino")
     monkeypatch.setattr(trino_manager, "TrinoTableManager", _StubManager)
-    monkeypatch.setenv("SOFASCORE_MANIFEST_BATCH_SIZE", "37")
-    monkeypatch.delenv("SOFASCORE_PROXY_BUDGET_ARTIFACT", raising=False)
-    monkeypatch.delenv("SOFASCORE_PROXY_BUDGET_LEDGER", raising=False)
-    runtime = build_capture_runtime(
-        run_id="run-1",
-        task_id="task-1",
+    trino_runtime = build_capture_runtime(
+        run_id="run-2",
+        task_id="task-2",
         manifest_backend="trino",
     )
-    assert isinstance(runtime.manifest_store, BatchingManifestStore)
-    assert runtime.manifest_store.max_pending == 37
-    assert isinstance(runtime.manifest_store.inner, TrinoManifestStore)
-    assert runtime.engine.manifest_store is runtime.manifest_store
+    assert isinstance(trino_runtime.manifest_store, BatchingManifestStore)
+    assert trino_runtime.manifest_store.max_pending == 37
+    assert isinstance(trino_runtime.manifest_store.inner, TrinoManifestStore)
+    assert trino_runtime.engine.manifest_store is trino_runtime.manifest_store

@@ -228,32 +228,90 @@ def test_direct_entrypoint_requires_explicit_workload_plan(name, args):
 
 class TestBronzeMatchResolver:
     @pytest.mark.unit
-    def test_filters_by_finished_status_not_live_score(self, monkeypatch):
+    def test_filters_by_finished_status_not_live_score(self, monkeypatch, tmp_path):
+        import pandas as pd
+        from pyiceberg.catalog.sql import SqlCatalog
+        from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+        from scrapers.sofascore import iceberg_writer
+        from scrapers.sofascore.scraper import SofaScoreScraper
+
         runner = _runner_module()
-        cursor = MagicMock()
-        cursor.fetchall.return_value = [("101",)]
-        connection = MagicMock()
-        connection.cursor.return_value = cursor
-        monkeypatch.setattr(runner, "_trino_connect", lambda: connection)
+        monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+        monkeypatch.setattr(
+            runner,
+            "_trino_connect",
+            lambda: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+        )
+        warehouse = tmp_path / "warehouse"
+        warehouse.mkdir(parents=True, exist_ok=True)
+        db_path = tmp_path / "catalog.db"
+        pywriter = PyIcebergBronzeWriter(
+            catalog_factory=lambda: SqlCatalog(
+                "match_resolver_test",
+                uri=f"sqlite:///{db_path}",
+                warehouse=warehouse.as_uri(),
+            )
+        )
+        monkeypatch.setattr(
+            iceberg_writer,
+            "get_sofascore_pyiceberg_writer",
+            lambda **kwargs: pywriter,
+        )
+
+        scraper = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])
+        scraper.save_to_iceberg(
+            df=pd.DataFrame(
+                [
+                    {
+                        "league": "SS-17",
+                        "season": "2526",
+                        "game_id": 101,
+                        "status_type": "finished",
+                        "home_score": 1,
+                        "away_score": 0,
+                        "start_timestamp": 2000.0,
+                    },
+                    {
+                        "league": "SS-17",
+                        "season": "2526",
+                        "game_id": 102,
+                        "status_type": "inprogress",
+                        "home_score": 2,
+                        "away_score": 2,
+                        "start_timestamp": 3000.0,
+                    },
+                    {
+                        "league": "SS-17",
+                        "season": "2526",
+                        "game_id": 103,
+                        "status_type": "finished",
+                        "home_score": 0,
+                        "away_score": 0,
+                        "start_timestamp": 4000.0,
+                    },
+                ]
+            ),
+            table_name="sofascore_schedule",
+            natural_keys=["league", "season", "game_id"],
+            partition_cols=["league", "season"],
+        )
 
         assert runner._resolve_match_ids_from_bronze(
-            "ENG-Premier League",
+            "SS-17",
             "2526",
             None,
-        ) == ["101"]
-        sql = cursor.execute.call_args[0][0]
-        assert "status_type = 'finished'" in sql
-        assert "home_score" not in sql
-        assert "COALESCE" not in sql
+        ) == ["103", "101"]
 
     @pytest.mark.unit
     def test_operational_error_fails_closed(self, monkeypatch):
+        from scrapers.sofascore import iceberg_writer
+
         runner = _runner_module()
-        connection = MagicMock()
-        connection.cursor.return_value.execute.side_effect = RuntimeError(
-            "connection reset"
+        monkeypatch.setattr(
+            iceberg_writer,
+            "get_sofascore_pyiceberg_writer",
+            MagicMock(side_effect=RuntimeError("catalog reset")),
         )
-        monkeypatch.setattr(runner, "_trino_connect", lambda: connection)
 
         with pytest.raises(RuntimeError, match="schedule match-id probe failed"):
             runner._resolve_match_ids_from_bronze(

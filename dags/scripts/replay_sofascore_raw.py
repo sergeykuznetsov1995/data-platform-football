@@ -371,11 +371,28 @@ def _load_scope(
             # its cause instead of masking it (review r1).
             raise ReplayScopeError(str(snapshot_exc)) from unresolved
     if records is None:
-        records = load_replay_scope_records(
-            _replay_manager(getattr(capture_runtime, "manifest_store", None)),
-            scope,
-            mode=mode,
-        )
+        store = getattr(capture_runtime, "manifest_store", None)
+        inner_store = store
+        while True:
+            nxt = getattr(inner_store, "inner", None)
+            if nxt is None or nxt is inner_store:
+                break
+            inner_store = nxt
+        manager = getattr(inner_store, "manager", None)
+        if callable(getattr(manager, "_execute", None)):
+            records = load_replay_scope_records(
+                _replay_manager(store),
+                scope,
+                mode=mode,
+            )
+        else:
+            loaded_scope_records = _manifest_store_scope_records(store, scope)
+            if loaded_scope_records is None:
+                raise ReplayScopeError(
+                    "manifest store must expose either list_for_scope() or a "
+                    "trino manager with _execute()"
+                )
+            records = loaded_scope_records
     triple = (
         scope.source_tournament_id,
         scope.source_season_id,
@@ -1708,7 +1725,7 @@ def _build_cli_parser(parser_class: type) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--manifest-backend",
-        choices=("trino", "json"),
+        choices=("pyiceberg", "trino", "json"),
         default="trino",
         help="Endpoint manifest backend for the replay runtime.",
     )

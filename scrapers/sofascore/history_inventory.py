@@ -31,7 +31,7 @@ def publication_complete(records: list[Mapping], *, tournament_id: int, season_i
     return capture_complete is True and set(ENDPOINTS) <= terminal
 
 
-def _aliases(snapshot: Mapping, registry: Mapping) -> tuple[str, dict]:
+def _aliases_maps(snapshot: Mapping, registry: Mapping) -> tuple[dict[str, int], dict]:
     aliases = {str(t["capture_key"]): int(t["unique_tournament_id"]) for t in snapshot["tournaments"]}
     seasons = {}
     for t in snapshot["tournaments"]:
@@ -39,12 +39,19 @@ def _aliases(snapshot: Mapping, registry: Mapping) -> tuple[str, dict]:
             if s.get("canonical_season"):
                 seasons.setdefault((int(t["unique_tournament_id"]), str(s["canonical_season"])), set()).add(int(s["source_season_id"]))
     for t in registry.get("tournaments", []):
+        if not isinstance(t, Mapping):
+            continue
         key = t.get("canonical_id")
         if key:
             aliases[str(key)] = int(t["unique_tournament_id"])
         for s in t.get("seasons", []):
             if s.get("canonical_season"):
                 seasons.setdefault((int(t["unique_tournament_id"]), str(s["canonical_season"])), set()).add(int(s.get("season_id", s.get("source_season_id"))))
+    return aliases, seasons
+
+
+def _aliases(snapshot: Mapping, registry: Mapping) -> tuple[str, dict]:
+    aliases, seasons = _aliases_maps(snapshot, registry)
     values = ",".join("('" + key.replace("'", "''") + "'," + str(tid) + ")" for key, tid in sorted(aliases.items()))
     return values, seasons
 
@@ -202,17 +209,45 @@ def from_rows(snapshot: Mapping, scope_rows, july_rows, *, registry=None,
 
 
 def collect(snapshot: Mapping, *, result_dir: str | Path, checkpoint_path: str | Path,
-            registry_path: str | Path, connect=None) -> dict:
+            registry_path: str | Path, connect=None, pyiceberg_writer=None) -> dict:
     # Import only at task runtime; parsing the DAG cannot touch a service.
-    if connect is None:
-        from dags.scripts.prepare_sofascore_workload import _trino_connect
-        connect = _trino_connect
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
     registry = json.loads(Path(registry_path).read_text())
     checkpoint = Path(checkpoint_path)
     previous = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
-    values, _ = _aliases(snapshot, registry)
     canonical = {(int(t["unique_tournament_id"]), int(s["source_season_id"])): str(s["canonical_season"])
                  for t in snapshot["tournaments"] for s in t["seasons"] if s.get("canonical_season")}
+
+    if connect is None and (pyiceberg_writer is not None or use_pyiceberg_bronze_writer()):
+        from scrapers.sofascore.iceberg_reads import read_history_inventory_rows
+
+        aliases_map, _ = _aliases_maps(snapshot, registry)
+        saved_cohort = [
+            (pair[0], pair[1], str(int(mid)), canonical[pair])
+            for tid, sid, mid in previous.get("july_cohort", [])
+            for pair in ((int(tid), int(sid)),)
+            if pair in canonical
+        ]
+        scopes, july = read_history_inventory_rows(
+            aliases_map=aliases_map,
+            saved_cohort=saved_cohort,
+            pywriter=pyiceberg_writer,
+        )
+        return from_rows(
+            snapshot,
+            scopes,
+            july,
+            registry=registry,
+            schedule_verified=verified_schedules(result_dir)
+            | {tuple(pair) for pair in previous.get("verified_schedules", [])},
+            july_cohort=previous.get("july_cohort", ()),
+        )
+
+    if connect is None:
+        from dags.scripts.prepare_sofascore_workload import _trino_connect
+        connect = _trino_connect
+    values, _ = _aliases(snapshot, registry)
     cohort_rows = []
     for tid, sid, mid in previous.get("july_cohort", []):
         pair = int(tid), int(sid)

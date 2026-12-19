@@ -335,21 +335,38 @@ def test_batched_fails_closed_on_wrong_column_count_or_exception():
         assert all(c.closed for c in conn.cursors)
 
 
-def test_manifest_batch_size_default_is_2000_and_env_overridable(monkeypatch):
-    class DummyManager:
-        catalog = "iceberg"
+def test_manifest_batch_size_default_is_2000_and_env_overridable(monkeypatch, tmp_path):
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.adapters import PyIcebergManifestStore
 
-        def create_schema(self, schema):
-            pass
-
-        def _execute(self, sql, fetch=False, params=None):
-            return []
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "dq_manifest_batch_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    monkeypatch.setattr(
+        "scrapers.base.trino_manager.TrinoTableManager.__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be used")),
+    )
 
     monkeypatch.delenv("SOFASCORE_MANIFEST_BATCH_SIZE", raising=False)
-    monkeypatch.setattr("scrapers.base.trino_manager.TrinoTableManager", DummyManager)
     store = ss_pipeline.build_manifest_store("trino")
     assert store.max_pending == 2000
+    assert isinstance(store.inner, PyIcebergManifestStore)
 
     monkeypatch.setenv("SOFASCORE_MANIFEST_BATCH_SIZE", "1")
     store_one = ss_pipeline.build_manifest_store("trino")
     assert store_one.max_pending == 1
+    assert isinstance(store_one.inner, PyIcebergManifestStore)

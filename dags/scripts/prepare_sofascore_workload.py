@@ -304,6 +304,23 @@ def _query_partition_ids(
 def _finished_match_ids(
     league: str, season: str, source_season_id: int | None = None
 ) -> set[str]:
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_finished_schedule_matches
+
+        try:
+            ids, _ = read_finished_schedule_matches(
+                league,
+                season,
+                source_season_id=source_season_id,
+            )
+            return set(ids)
+        except Exception as exc:
+            raise RuntimeError(
+                f"workload probe failed on bronze.sofascore_schedule: {exc}"
+            ) from exc
+
     return _query_partition_ids(
         "sofascore_schedule",
         "game_id",
@@ -323,6 +340,22 @@ def _finished_match_deadlines(
     24 h, ``scrapers.sofascore.match_deadline``), so the refresh lane spends
     its window on the matches that can still make it first.
     """
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if use_pyiceberg_bronze_writer():
+        from scrapers.sofascore.iceberg_reads import read_finished_schedule_matches
+
+        try:
+            _, deadlines = read_finished_schedule_matches(
+                league,
+                season,
+                source_season_id=source_season_id,
+            )
+            return deadlines
+        except Exception as exc:
+            raise RuntimeError(
+                f"workload probe failed on bronze.sofascore_schedule: {exc}"
+            ) from exc
 
     connection = _trino_connect()
     cursor = None

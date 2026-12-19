@@ -1340,32 +1340,81 @@ def test_a_postponed_or_canceled_game_does_not_make_a_page_owed():
 
 
 @pytest.mark.unit
-def test_bronze_partitions_splits_the_anchor_from_what_owes_a_page(monkeypatch):
-    rows = {
-        refresh.KNOWN_PARTITIONS_SQL.format(grace=refresh.PLAYED_GRACE_HOURS): [
-            # finished match -> anchor and owes a page
-            ("SS-7", "2627", 1_000_000, 3),
-            # only a kicked-off fixture (or a NULL kick-off) -> owes a page
-            # without an anchor to chase
-            ("SS-23", "2627", None, 1),
-            # nothing has kicked off yet -> neither
-            ("SS-31", "2627", None, 0),
-        ],
-    }
+def test_bronze_partitions_splits_the_anchor_from_what_owes_a_page(monkeypatch, tmp_path):
+    import time
+    import pandas as pd
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.scraper import SofaScoreScraper
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
     monkeypatch.setattr(
-        refresh, "_trino_rows",
-        lambda sql: rows.get(sql, [("SS-7", "2627")]),
+        refresh,
+        "_trino_rows",
+        lambda _sql: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "bronze_partitions_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+
+    now = int(time.time())
+    due_finished_ts = now - 3600
+    owed_unplayed_ts = now - 72 * 3600
+    future_fixture_ts = now + 7 * 86_400
+
+    SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025]).save_to_iceberg(
+        df=pd.DataFrame(
+            [
+                # finished match inside 36h window -> anchor, due, and played
+                {
+                    "league": "SS-7",
+                    "season": "2627",
+                    "game_id": 101,
+                    "status_type": "finished",
+                    "start_timestamp": float(due_finished_ts),
+                },
+                # kicked-off non-finished fixture outside 36h window -> played/known with None anchor
+                {
+                    "league": "SS-23",
+                    "season": "2627",
+                    "game_id": 201,
+                    "status_type": "notstarted",
+                    "start_timestamp": float(owed_unplayed_ts),
+                },
+                # nothing has kicked off yet -> neither known nor played
+                {
+                    "league": "SS-31",
+                    "season": "2627",
+                    "game_id": 301,
+                    "status_type": "notstarted",
+                    "start_timestamp": float(future_fixture_ts),
+                },
+            ]
+        ),
+        table_name="sofascore_schedule",
+        natural_keys=["league", "season", "game_id"],
+        partition_cols=["league", "season"],
     )
 
     known, due, played = refresh.bronze_partitions(36)
 
-    # SS-31 has not kicked off at all: its only rows are the lane's OWN fixture
-    # rows, which say nothing about the tail chain.  Counting them as "seeded"
-    # took a season out of ``seed`` before one tail page had been written, and
-    # the tail classes then settled the chase on page 0 for ever (audit after
-    # Sol r28).
     assert known == {
-        ("SS-7", "2627"): 1_000_000,
+        ("SS-7", "2627"): due_finished_ts,
         ("SS-23", "2627"): None,
     }
     assert due == {("SS-7", "2627")}
@@ -2465,39 +2514,43 @@ def test_a_slice_of_seasons_that_have_not_started_is_not_a_failure(
 
 
 @pytest.mark.unit
-def test_write_schedule_rows_merges_by_game_inside_the_writer_lock(monkeypatch):
-    from types import SimpleNamespace
+def test_write_schedule_rows_merges_by_game_inside_the_writer_lock(monkeypatch, tmp_path):
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore import iceberg_writer
+    import scrapers.sofascore.writer_lock as writer_lock
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(
+        TrinoTableManager,
+        "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "write_schedule_rows_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
 
     events = []
+    real_commit = pywriter.commit_batch
 
-    class _Scraper:
-        def __init__(self, **kwargs):
-            events.append(("scraper", kwargs))
-            self._iceberg_writer = SimpleNamespace(
-                trino_host="trino", trino_port=8080, catalog="iceberg",
-            )
+    def tracked_commit(rows, spec):
+        events.append(("commit", spec.database, spec.table, spec.mode, spec.natural_key, dict(spec.scope_filter), len(rows)))
+        return real_commit(rows, spec)
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            events.append("scraper:exit")
-            return False
-
-        def _add_metadata(self, frame, entity_type):
-            events.append(("metadata", entity_type, len(frame)))
-            return frame
-
-        def save_to_iceberg(self, **kwargs):
-            events.append(("save", kwargs["table_name"], kwargs["natural_keys"],
-                           kwargs["partition_cols"], len(kwargs["df"])))
-            assert "merge_partition_cols" not in kwargs
-            manager = self._iceberg_writer._trino_manager
-            manager.insert_dataframe_atomic(
-                "bronze", kwargs["table_name"], kwargs["df"],
-                merge_keys=kwargs["natural_keys"],
-            )
-            return "bronze.sofascore_schedule"
+    monkeypatch.setattr(pywriter, "commit_batch", tracked_commit)
 
     @contextmanager
     def lock():
@@ -2505,51 +2558,77 @@ def test_write_schedule_rows_merges_by_game_inside_the_writer_lock(monkeypatch):
         yield True
         events.append("lock:exit")
 
-    import scrapers.sofascore.scraper as scraper_module
-    import scrapers.sofascore.writer_lock as writer_lock
-
-    from scrapers.base.trino_manager import TrinoTableManager
-
-    def insert(manager, schema, table, frame, **kwargs):
-        events.append(("merge", schema, table, kwargs))
-        return len(frame)
-
-    monkeypatch.setattr(TrinoTableManager, "insert_dataframe_atomic", insert)
-    monkeypatch.setattr(scraper_module, "SofaScoreScraper", _Scraper)
     monkeypatch.setattr(writer_lock, "bronze_writer_lock", lock)
 
     table = refresh.write_schedule_rows([
-        {"game_id": 1, "league": "SS-7", "season": "2627"},
-        {"game_id": 2, "league": "SS-7", "season": "2627"},
+        {"game_id": 1, "league": "SS-7", "season": "2627", "home_score": 0},
+        {"game_id": 2, "league": "SS-7", "season": "2627", "home_score": 1},
     ])
 
-    assert table == "bronze.sofascore_schedule"
+    assert table == "iceberg.bronze.sofascore_schedule"
     assert events == [
-        ("scraper", {}),
-        ("metadata", "schedule", 2),
         "lock:enter",
-        ("save", "sofascore_schedule", ["league", "season", "game_id"],
-         ["league", "season"], 2),
-        ("merge", "bronze", "sofascore_schedule", {
-            "merge_keys": ["league", "season", "game_id"],
-            "merge_partition_cols": ["league", "season"],
-        }),
+        (
+            "commit",
+            "bronze",
+            "sofascore_schedule",
+            "upsert_scope",
+            ("league", "season", "game_id"),
+            {"league": "SS-7", "season": "2627"},
+            2,
+        ),
         "lock:exit",
-        "scraper:exit",
     ]
+    # Upserting game 1 updates in place via copy-on-write with zero positional delete files.
+    refresh.write_schedule_rows([
+        {"game_id": 1, "league": "SS-7", "season": "2627", "home_score": 3},
+    ])
+    target = pywriter.load_table("bronze", "sofascore_schedule")
+    assert target.current_snapshot().summary.additional_properties["dpf.operation"] == "upsert-scope"
+    assert target.current_snapshot().summary.additional_properties.get("total-position-deletes", "0") == "0"
+    assert set(target.inspect.files()["content"].to_pylist()) == {0}
+    scanned = sorted(
+        pywriter.scan_table("bronze", "sofascore_schedule").to_pylist(),
+        key=lambda r: r["game_id"],
+    )
+    assert [(r["game_id"], r["home_score"]) for r in scanned] == [(1, 3), (2, 1)]
 
 
 @pytest.mark.parametrize("fail_second", [False, True])
-def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, fail_second):
-    from types import SimpleNamespace
-
+def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp_path, fail_second):
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteResult
     from scrapers.base.trino_manager import TrinoTableManager
-    import scrapers.sofascore.scraper as scraper_module
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.scraper import SofaScoreScraper
     import scrapers.sofascore.writer_lock as writer_lock
 
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(
+        TrinoTableManager,
+        "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "schedule_batches_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+
     locked = False
-    merges, batches, metadata = [], [], []
-    staged_count = 0
+    batches = []
+    batch_specs = []
+    metadata = []
     lock_spans = []
 
     @contextmanager
@@ -2563,56 +2642,45 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, fai
         finally:
             locked = False
 
-    class Scraper:
-        def __init__(self):
-            self._iceberg_writer = SimpleNamespace(
-                trino_host="trino", trino_port=8080, catalog="iceberg",
-            )
+    real_add_metadata = SofaScoreScraper._add_metadata
+    real_save = SofaScoreScraper.save_to_iceberg
+    real_commit = pywriter.commit_batch
 
-        def __enter__(self):
-            return self
+    def spy_add_metadata(self, frame, entity_type):
+        metadata.append((entity_type, len(frame)))
+        return real_add_metadata(self, frame, entity_type)
 
-        def __exit__(self, *exc):
-            return False
-
-        def _add_metadata(self, frame, entity_type):
-            metadata.append((entity_type, len(frame)))
-            return frame
-
-        def save_to_iceberg(self, **kwargs):
-            assert locked
-            batches.append(kwargs["df"])
-            self._iceberg_writer._trino_manager.insert_dataframe_atomic(
-                "bronze", kwargs["table_name"], kwargs["df"],
-                merge_keys=kwargs["natural_keys"],
-                target_column_types={
-                    "league": "varchar", "season": "varchar", "game_id": "bigint",
-                    "score": "bigint",
-                },
-            )
-            return "bronze.sofascore_schedule"
-
-    def stage(manager, schema, table, frame, batch_size, **kwargs):
-        nonlocal staged_count
+    def spy_save(self, **kwargs):
         assert locked
-        staged_count = len(frame)
-        return staged_count
+        batches.append(kwargs["df"])
+        batch_specs.append([])
+        if fail_second and len(batches) == 2:
+            raise RuntimeError("second batch failed")
+        return real_save(self, **kwargs)
 
-    def execute(manager, sql, fetch=False):
+    def fast_commit(rows, spec):
         assert locked
-        if sql.startswith("MERGE INTO"):
-            merges.append(sql)
-            if fail_second and len(merges) == 2:
-                raise RuntimeError("second batch failed")
-        if fetch:
-            return [[staged_count]]
+        batch_specs[-1].append(spec)
+        if len(batches) == 1 and len(batch_specs[-1]) == 1:
+            return real_commit(rows, spec)
+        return WriteResult(
+            table_fqn=f"{spec.database}.{spec.table}",
+            mode=spec.mode,
+            rows_input=len(rows),
+            rows_deduped=len(rows),
+            rows_written=len(rows),
+            existing_scope_rows=0,
+            skipped_idempotent=False,
+            snapshot_id=1,
+            batch_id="batch-fast",
+        )
 
-    monkeypatch.setattr(scraper_module, "SofaScoreScraper", Scraper)
+    monkeypatch.setattr(SofaScoreScraper, "_add_metadata", spy_add_metadata)
+    monkeypatch.setattr(SofaScoreScraper, "save_to_iceberg", spy_save)
+    monkeypatch.setattr(pywriter, "commit_batch", fast_commit)
     monkeypatch.setattr(writer_lock, "bronze_writer_lock", lock)
-    monkeypatch.setattr(TrinoTableManager, "_execute", execute)
-    monkeypatch.setattr(TrinoTableManager, "insert_dataframe", stage)
 
-    pairs = [(f"SS-{i // 2}", str(2025 + i % 2)) for i in range(250)]
+    pairs = [(f"SS-{i // 2 + 1}", str(2025 + i % 2)) for i in range(250)]
     rows = [
         {"league": league, "season": season, "game_id": i + offset, "score": 1}
         for offset in (0, 250)
@@ -2622,29 +2690,27 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, fai
         with pytest.raises(RuntimeError, match="second batch failed"):
             refresh.write_schedule_rows(rows)
     else:
-        assert refresh.write_schedule_rows(rows) == "bronze.sofascore_schedule"
+        assert refresh.write_schedule_rows(rows) == "iceberg.bronze.sofascore_schedule"
     assert not locked
     assert metadata == [("schedule", 500)]
-    assert len(merges) == (2 if fail_second else 3)
     assert [len(batch) for batch in batches] == ([200, 200] if fail_second else [200, 200, 100])
     # #2062: one lock span per batch (bounded hold), not one for all batches.
     assert lock_spans == list(range(len(batches)))
-    for index, (sql, batch) in enumerate(zip(merges, batches)):
+    committed_batch_count = 1 if fail_second else 3
+    for index in range(committed_batch_count):
+        batch = batches[index]
+        specs = batch_specs[index]
         expected_pairs = pairs[index * 100:(index + 1) * 100]
         assert list(batch[["league", "season"]].drop_duplicates().itertuples(
             index=False, name=None,
         )) == expected_pairs
-        scope = " OR ".join(
-            f'(t."league" = \'{league}\' AND t."season" = \'{season}\')'
-            for league, season in expected_pairs
-        )
-        keys = " AND ".join(
-            f't."{key}" = s."{key}"' for key in ("league", "season", "game_id")
-        )
-        assert sql.split(" ON ")[1].split(" WHEN MATCHED")[0] == f"{keys} AND ({scope})"
-        assert "WHEN MATCHED THEN UPDATE" in sql
-        assert "WHEN NOT MATCHED THEN INSERT" in sql
-        assert "DELETE" not in sql
+        assert [
+            (s.mode, s.natural_key, (s.scope_filter["league"], s.scope_filter["season"]))
+            for s in specs
+        ] == [
+            ("upsert_scope", ("league", "season", "game_id"), pair)
+            for pair in expected_pairs
+        ]
     assert sorted(game for batch in batches for game in batch["game_id"]) == (
         list(range(200)) + list(range(250, 450)) if fail_second else list(range(500))
     )
@@ -3021,7 +3087,65 @@ def test_overdue_takes_its_pages_before_due():
 
 
 @pytest.mark.unit
-def test_the_overdue_query_shares_the_owed_predicate(monkeypatch):
+def test_the_overdue_query_shares_the_owed_predicate(monkeypatch, tmp_path):
+    import time
+    import pandas as pd
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.scraper import SofaScoreScraper
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+    monkeypatch.setattr(
+        refresh,
+        "_trino_rows",
+        lambda _sql: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "overdue_pred_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
+    slug = sorted(refresh.current_season_slugs())[0]
+    overdue_ts = int(time.time()) - 2 * 86_400
+    SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025]).save_to_iceberg(
+        df=pd.DataFrame(
+            [
+                {
+                    "league": "SS-7",
+                    "season": slug,
+                    "game_id": 1,
+                    "status_type": "notstarted",
+                    "start_timestamp": float(overdue_ts),
+                },
+                {
+                    "league": "SS-8",
+                    "season": slug,
+                    "game_id": 2,
+                    "status_type": "postponed",
+                    "start_timestamp": float(overdue_ts),
+                },
+            ]
+        ),
+        table_name="sofascore_schedule",
+        natural_keys=["league", "season", "game_id"],
+        partition_cols=["league", "season"],
+    )
+    assert refresh.overdue_partitions() == {("SS-7", slug): overdue_ts}
+
+    # Verify explicit Trino fallback SQL predicate parity.
+    monkeypatch.setenv("SOFASCORE_BRONZE_WRITER", "trino")
     executed = []
     monkeypatch.setattr(
         refresh, "_trino_rows",
@@ -3364,34 +3488,115 @@ def test_refusal_streak_with_uncommitted_rows_keeps_all_retries(offline, monkeyp
 
 
 @pytest.mark.parametrize("status", ["notstarted", "inprogress", "interrupted"])
-def test_old_status_debt_uses_latest_natural_key(monkeypatch, status):
-    import sqlite3
+def test_old_status_debt_uses_latest_natural_key(monkeypatch, tmp_path, status):
     import time
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.sofascore import iceberg_writer
+    from scrapers.sofascore.scraper import SofaScoreScraper
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setenv("SOFASCORE_WRITER_LOCK", "0")
+    monkeypatch.setattr(
+        refresh,
+        "_trino_rows",
+        lambda _sql: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "catalog.db"
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "old_debt_latest_nk_test",
+            uri=f"sqlite:///{db_path}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(
+        iceberg_writer,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kwargs: pywriter,
+    )
 
     now = int(time.time())
-    db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE schedule (league, season, game_id, start_timestamp, status_type, _ingested_at)")
-    from datetime import datetime, timezone
     season = str(datetime.now(timezone.utc).year)
-    rows = [
-        ("SS-7", season, 1, now - 20 * 86400, status, 1),
-        # A stale nonterminal version must not resurrect a finished game.
-        ("SS-8", season, 2, now - 20 * 86400, status, 1),
-        ("SS-8", season, 2, now - 20 * 86400, "finished", 2),
-        ("SS-9", season, 3, now - 20 * 86400, "canceled", 1),
-        ("SS-10", season, 4, now - 20 * 86400, "postponed", 1),
-        ("SS-11", "1920", 5, now - 20 * 86400, status, 1),
-    ]
-    db.executemany("INSERT INTO schedule VALUES (?, ?, ?, ?, ?, ?)", rows)
+    t1 = datetime(2026, 8, 1, 10, 0, 0)
+    t2 = t1 + timedelta(hours=1)
+    writer = SofaScoreScraper(leagues=["ENG-Premier League"], seasons=[2025])._iceberg_writer
+    # Append two historical snapshots of SS-8 game 2 (stale nonterminal t1, then finished t2)
+    writer.write_dataframe(
+        df=pd.DataFrame(
+            [
+                {
+                    "league": "SS-7",
+                    "season": season,
+                    "game_id": 1,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": status,
+                    "_ingested_at": t1,
+                },
+                {
+                    "league": "SS-8",
+                    "season": season,
+                    "game_id": 2,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": status,
+                    "_ingested_at": t1,
+                },
+                {
+                    "league": "SS-9",
+                    "season": season,
+                    "game_id": 3,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": "canceled",
+                    "_ingested_at": t1,
+                },
+                {
+                    "league": "SS-10",
+                    "season": season,
+                    "game_id": 4,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": "postponed",
+                    "_ingested_at": t1,
+                },
+                {
+                    "league": "SS-11",
+                    "season": "1920",
+                    "game_id": 5,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": status,
+                    "_ingested_at": t1,
+                },
+            ]
+        ),
+        database="bronze",
+        table="sofascore_schedule",
+        partition_spec=[("league", "identity"), ("season", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        df=pd.DataFrame(
+            [
+                {
+                    "league": "SS-8",
+                    "season": season,
+                    "game_id": 2,
+                    "start_timestamp": float(now - 20 * 86400),
+                    "status_type": "finished",
+                    "_ingested_at": t2,
+                }
+            ]
+        ),
+        database="bronze",
+        table="sofascore_schedule",
+        partition_spec=[("league", "identity"), ("season", "identity")],
+        add_metadata=False,
+    )
 
-    def query(sql):
-        return db.execute(sql.replace("iceberg.bronze.sofascore_schedule", "schedule")
-                          .replace("to_unixtime(current_timestamp)", str(now))).fetchall()
-
-    monkeypatch.setattr(refresh, "_trino_rows", query)
     assert refresh.overdue_partitions() == {("SS-7", season): now - 20 * 86400}
     assert refresh.overdue_partitions(recent=True) == {}
-    db.close()
 
 
 def test_old_debt_second_season_chases_and_resumes_under_budget(offline, monkeypatch):

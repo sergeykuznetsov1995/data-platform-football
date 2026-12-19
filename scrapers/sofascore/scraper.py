@@ -716,9 +716,34 @@ class SofaScoreScraper(SoccerdataScraper):
         lineup-derived event-player rows, and retain ratings as a deployment
         compatibility source. Incident actors (including substitutions and
         assists) close match-only gaps. Missing optional tables are discovered
-        through ``information_schema`` before building the UNION, so a rolling
-        upgrade never turns a missing table into an empty paid player capture.
+        from the catalog schema before scanning, so a rolling upgrade never
+        turns a missing table into an empty paid player capture.
         """
+        from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+        uses_pyiceberg = getattr(self._iceberg_writer, 'uses_pyiceberg', None)
+        pyiceberg_active = (
+            uses_pyiceberg(database='bronze', table='sofascore_lineups')
+            if callable(uses_pyiceberg)
+            else use_pyiceberg_bronze_writer()
+        )
+        if pyiceberg_active:
+            from scrapers.sofascore.iceberg_reads import read_observed_player_ids
+
+            try:
+                getter = getattr(self._iceberg_writer, '_get_pyiceberg_writer', None)
+                pywriter = getter() if callable(getter) else None
+                return read_observed_player_ids(
+                    league,
+                    season_short,
+                    limit=limit,
+                    pywriter=pywriter,
+                )
+            except Exception as e:
+                raise RuntimeError(
+                    f"could not resolve player_ids from bronze: {e}"
+                ) from e
+
         try:
             import os
             import trino
