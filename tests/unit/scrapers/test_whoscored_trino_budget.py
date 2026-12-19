@@ -174,7 +174,9 @@ def test_physical_slots_for_repository_sql(sql, keys):
     assert trino.statement_keys(sql, "iceberg") == keys
 
 
-def test_sql_and_direct_iceberg_share_the_same_table_slot(tmp_path, monkeypatch):
+def test_direct_pyiceberg_writes_do_not_wait_for_trino_budget_slot(
+    tmp_path, monkeypatch
+):
     clock = Clock(59.9)
     budget = TrinoBudget(tmp_path, clock=clock, sleep=clock.sleep)
     monkeypatch.setattr(trino, "shared_budget", lambda: budget)
@@ -191,7 +193,7 @@ def test_sql_and_direct_iceberg_share_the_same_table_slot(tmp_path, monkeypatch)
         observed = writer._append_dataframe_pyiceberg(
             None, database="bronze", table="whoscored_events"
         )
-    assert observed == pytest.approx(119.9)
+    assert observed == pytest.approx(60.1)
 
 
 def test_source_password_required_before_connecting(monkeypatch):
@@ -276,7 +278,9 @@ def test_query_origin_is_independent_of_the_login(monkeypatch, dag, source):
         assert (connection.user, connection.source) == ("src_whoscored", source)
 
 
-def test_injected_manager_supplies_direct_writer_budget(tmp_path, monkeypatch):
+def test_injected_manager_supplies_writer_budget_without_throttling_pyiceberg(
+    tmp_path, monkeypatch
+):
     from scrapers.whoscored.repository import WhoScoredRepository
 
     clock = Clock(10)
@@ -291,6 +295,7 @@ def test_injected_manager_supplies_direct_writer_budget(tmp_path, monkeypatch):
         tmp_path / "configured", clock=clock, sleep=clock.sleep
     )
     repo = WhoScoredRepository(trino=manager)
+    assert repo.writer.budget is manager.budget
     with (
         patch("trino.dbapi.connect"),
         patch.object(trino.IcebergWriter, "_append_dataframe_pyiceberg") as append,
@@ -300,7 +305,7 @@ def test_injected_manager_supplies_direct_writer_budget(tmp_path, monkeypatch):
         observed = repo.writer._append_dataframe_pyiceberg(
             None, database="bronze", table="whoscored_events"
         )
-    assert observed == 70
+    assert observed == 10
 
 
 def test_injected_query_client_shares_inventory_across_repositories(

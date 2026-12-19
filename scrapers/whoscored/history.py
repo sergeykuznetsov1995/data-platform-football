@@ -13,14 +13,16 @@ from .repository import STAGE_XG_FEED_POLICY
 logger = logging.getLogger(__name__)
 
 
-def inventory(catalog, repository, *, today, refresh: bool = False):
+def inventory(catalog, repository, *, today, refresh: bool = False, now=None):
+    uses_pyiceberg = getattr(repository, "uses_pyiceberg", False) is True
+    cov_kwargs = {"now": now} if (uses_pyiceberg and now is not None) else {}
     if refresh:
         try:
-            coverage = repository.history_coverage(refresh=True)
+            coverage = repository.history_coverage(refresh=True, **cov_kwargs)
         except TypeError:
             coverage = repository.history_coverage()
     else:
-        coverage = repository.history_coverage()
+        coverage = repository.history_coverage(**cov_kwargs)
     scopes = state.queue(catalog, today=today)
     for item in scopes:
         season = item["season"]
@@ -95,7 +97,9 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
         return {"reason": "current_running", "attempted": 0}
     clock = now if callable(now) else lambda: now or datetime.now(timezone.utc)
     moment = clock()
-    scopes = inventory(catalog, repository, today=moment.date())
+    uses_pyiceberg = getattr(repository, "uses_pyiceberg", False) is True
+    now_kwargs = {"now": moment} if uses_pyiceberg else {}
+    scopes = inventory(catalog, repository, today=moment.date(), **now_kwargs)
     gate = state.first_wave_ready(scopes)
     eligible = [s for s in scopes if s["wave"] == 1 or (gate and s["wave"] == 2)]
     # Missing schedules and wave-1 gate blockers first: a scope after ever-busy
@@ -123,9 +127,11 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
             schedule_due = not item["coverage"]["schedule_ready"]
             matches, players, previews, feeds_due = [], [], [], False
             if not schedule_due:
-                matches = repository.list_match_candidates(league, slug, limit=1, lane="history")
+                matches = repository.list_match_candidates(
+                    league, slug, limit=1, lane="history", **now_kwargs,
+                )
                 players = repository.list_profile_candidates(
-                    scopes=[season.scope], limit=state.CHUNK_SIZE, once=True,
+                    scopes=[season.scope], limit=state.CHUNK_SIZE, once=True, **now_kwargs,
                 )
                 # Keep the repository's priority before sorting for sync_profiles.
                 players = sorted(list(dict.fromkeys(
@@ -134,7 +140,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                 ))[:state.CHUNK_SIZE])
                 if item["wave"] == 1:
                     previews = repository.list_preview_candidates(
-                        league, slug, limit=state.CHUNK_SIZE, historical=True,
+                        league, slug, limit=state.CHUNK_SIZE, historical=True, **now_kwargs,
                     )
                 ended = (season.end is not None and season.end < moment.date()) or season.is_active is False
                 feeds_due = ended and not final_feeds(repository, season, moment=moment)
@@ -214,7 +220,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
             if not did_work:
                 failed = False
                 continue
-            refreshed = inventory(catalog, repository, today=moment.date())
+            refreshed = inventory(catalog, repository, today=moment.date(), **now_kwargs)
             legacy_deleted = {}
             cleaner = getattr(repository, "cleanup_legacy_scope_matches", None)
             if callable(cleaner) and (match_completed or preview_batch_clean):
@@ -233,7 +239,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                         )
                         if not _scope_coverage_closed(refreshed_cov):
                             refreshed = inventory(
-                                catalog, repository, today=moment.date(), refresh=True,
+                                catalog, repository, today=moment.date(), refresh=True, **now_kwargs,
                             )
                             refreshed_cov = next(
                                 (s["coverage"] for s in refreshed if s["key"] == item["key"]),
@@ -244,7 +250,7 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
                         should_clean = (
                             len(previews) < state.CHUNK_SIZE
                             or not repository.list_preview_candidates(
-                                league, slug, limit=1, historical=True,
+                                league, slug, limit=1, historical=True, **now_kwargs,
                             )
                         )
                     if should_clean:
