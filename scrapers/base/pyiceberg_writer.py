@@ -923,6 +923,58 @@ class PyIcebergBronzeWriter:
             ignore_columns=spec.compare_ignore_columns,
         )
 
+        props = {
+            "dpf.source": spec.source,
+            "dpf.operation": "upsert-scope",
+            "dpf.batch_id": batch_id,
+        }
+
+        existing_keys_arrow = target.scan(
+            row_filter=expr, selected_fields=spec.natural_key
+        ).to_arrow()
+        existing_count = existing_keys_arrow.num_rows
+
+        has_key_overlap = False
+        if existing_count > 0:
+            key_pa_schema = pa.schema(
+                [target_pa_schema.field(col) for col in spec.natural_key]
+            )
+            existing_keys_aligned = existing_keys_arrow.select(
+                list(spec.natural_key)
+            ).cast(key_pa_schema)
+            probe_cols = {
+                col: existing_keys_aligned[col].to_pylist()
+                for col in spec.natural_key
+            }
+            for idx in range(existing_count):
+                key = tuple(
+                    _normalize_scalar(probe_cols[col][idx])
+                    for col in spec.natural_key
+                )
+                if key in incoming_key_set:
+                    has_key_overlap = True
+                    break
+
+        if not has_key_overlap:
+            # Fast-append path: zero existing keys collide with incoming_arrow, so
+            # appending is semantically identical to rewriting the whole scope while
+            # avoiding full-width reads and manifest-wide target.overwrite() scans.
+            # Iceberg's AssertRefSnapshotId OCC check still rejects concurrent commits
+            # with CommitFailedException so the retry loop reloads and re-checks keys.
+            target.append(incoming_arrow, snapshot_properties=props)
+            refreshed = self.load_table(spec.database, spec.table)
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode=spec.mode,
+                rows_input=rows_input,
+                rows_deduped=incoming_arrow.num_rows,
+                rows_written=incoming_arrow.num_rows,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=False,
+                snapshot_id=self._current_snapshot_id(refreshed),
+                batch_id=batch_id,
+            )
+
         existing_raw = target.scan(row_filter=expr).to_arrow()
         existing_count = existing_raw.num_rows
 
@@ -980,11 +1032,6 @@ class PyIcebergBronzeWriter:
                 )
                 merged_arrow = pa.concat_tables([kept_existing, incoming_arrow])
 
-        props = {
-            "dpf.source": spec.source,
-            "dpf.operation": "upsert-scope",
-            "dpf.batch_id": batch_id,
-        }
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",

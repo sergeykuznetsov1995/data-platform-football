@@ -1022,3 +1022,188 @@ def test_delta_length_delete_fallback_preserves_unrelated_oserror_and_empty_file
         pio._read_deletes(
             io, SimpleNamespace(file_format=FileFormat.PARQUET, file_path="/nonexistent.parquet")
         )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_upsert_scope_fast_appends_pure_inserts_and_falls_back_on_key_collision(
+    tmp_path, monkeypatch, partitioned
+):
+    """Disjoint upsert_scope writes must fast-append without full-width reads or overwrite."""
+    from pyiceberg.table import Table
+
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    part_cols = ("competition_id", "edition_id") if partitioned else ()
+    writer.ensure_table("bronze", "attendance", _TEST_SCHEMA, partition_columns=part_cols)
+
+    calls: list[str] = []
+    scan_projections: list[tuple[str, ...] | None] = []
+    orig_append = Table.append
+    orig_overwrite = Table.overwrite
+    orig_scan = Table.scan
+
+    def spy_append(self, *args, **kwargs):
+        calls.append("append")
+        return orig_append(self, *args, **kwargs)
+
+    def spy_overwrite(self, *args, **kwargs):
+        calls.append("overwrite")
+        return orig_overwrite(self, *args, **kwargs)
+
+    def spy_scan(self, *args, **kwargs):
+        sf = kwargs.get("selected_fields")
+        scan_projections.append(tuple(sf) if sf is not None else None)
+        return orig_scan(self, *args, **kwargs)
+
+    monkeypatch.setattr(Table, "append", spy_append)
+    monkeypatch.setattr(Table, "overwrite", spy_overwrite)
+    monkeypatch.setattr(Table, "scan", spy_scan)
+
+    scope = {"competition_id": "GB1", "edition_id": "2025"}
+    nk = ("competition_id", "edition_id", "club_id")
+
+    # 1. Insert into empty scope -> fast-append, key-only probe scan, zero overwrite
+    res1 = writer.commit_batch(
+        [_row("GB1", "2025", "11", 60000)],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=nk,
+            scope_filter=scope,
+            source="sofascore",
+            batch_id="fast-1",
+        ),
+    )
+    assert res1.committed is True
+    assert res1.existing_scope_rows == 0
+    assert res1.rows_written == 1
+    assert calls == ["append"]
+    assert scan_projections == [nk]
+
+    # 2. Disjoint insert into non-empty scope -> fast-append, key-only probe scan, zero overwrite
+    calls.clear()
+    scan_projections.clear()
+    res2 = writer.commit_batch(
+        [_row("GB1", "2025", "631", 40000, batch_id="b-2")],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=nk,
+            scope_filter=scope,
+            source="sofascore",
+            batch_id="fast-2",
+        ),
+    )
+    assert res2.committed is True
+    assert res2.existing_scope_rows == 1
+    assert res2.rows_written == 1
+    assert calls == ["append"]
+    assert scan_projections == [nk]
+
+    # 3. Updating an existing key -> detects overlap, reads full scope, uses overwrite
+    calls.clear()
+    scan_projections.clear()
+    res3 = writer.commit_batch(
+        [_row("GB1", "2025", "631", 42000, batch_id="b-3")],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=nk,
+            scope_filter=scope,
+            source="sofascore",
+            batch_id="fast-3",
+        ),
+    )
+    assert res3.committed is True
+    assert res3.existing_scope_rows == 2
+    assert res3.rows_written == 1
+    assert calls == ["overwrite"]
+    assert scan_projections == [nk, None]
+
+    final = writer.scan_table("bronze", "attendance", row_filter=scope).to_pylist()
+    assert {r["club_id"]: r["spectators"] for r in final} == {"11": 60000, "631": 42000}
+
+
+@pytest.mark.unit
+def test_upsert_scope_fast_append_retries_on_concurrent_same_key_commit(tmp_path):
+    """If a concurrent writer commits the same key before fast-append commits, OCC retry deduplicates."""
+    base_factory = _sql_catalog_factory(tmp_path)
+    seed_writer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+    seed_writer.ensure_table(
+        "bronze",
+        "attendance",
+        _TEST_SCHEMA,
+        partition_columns=("competition_id", "edition_id"),
+    )
+    scope = {"competition_id": "GB1", "edition_id": "2025"}
+    nk = ("competition_id", "edition_id", "club_id")
+    seed_writer.commit_batch(
+        [_row("GB1", "2025", "11", 60000)],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=nk,
+            scope_filter=scope,
+            source="sofascore",
+            batch_id="seed-1",
+        ),
+    )
+
+    injected = {"done": False}
+    sleeps: list[float] = []
+
+    class _RacingSameKeyCatalog:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def load_table(self, identifier):
+            tbl = self._inner.load_table(identifier)
+            if not injected["done"]:
+                injected["done"] = True
+                racer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+                racer.commit_batch(
+                    [_row("GB1", "2025", "985", 70000, batch_id="racer-1")],
+                    WriteSpec(
+                        database="bronze",
+                        table="attendance",
+                        mode="upsert_scope",
+                        natural_key=nk,
+                        scope_filter=scope,
+                        source="sofascore",
+                        batch_id="racer-1",
+                    ),
+                )
+            return tbl
+
+    racing_writer = PyIcebergBronzeWriter(
+        catalog_factory=lambda: _RacingSameKeyCatalog(base_factory()),
+        max_commit_retries=3,
+        retry_base_seconds=0.01,
+        retry_cap_seconds=0.05,
+        sleep=lambda s: sleeps.append(s),
+    )
+    res = racing_writer.commit_batch(
+        [_row("GB1", "2025", "985", 75000, batch_id="winner-1")],
+        WriteSpec(
+            database="bronze",
+            table="attendance",
+            mode="upsert_scope",
+            natural_key=nk,
+            scope_filter=scope,
+            source="sofascore",
+            batch_id="winner-1",
+        ),
+    )
+    assert len(sleeps) == 1
+    assert res.committed is True
+    assert res.existing_scope_rows == 2
+    final = seed_writer.scan_table("bronze", "attendance", row_filter=scope).to_pylist()
+    assert len(final) == 2
+    assert {r["club_id"]: r["spectators"] for r in final} == {"11": 60000, "985": 75000}
