@@ -21,21 +21,28 @@ import re
 import sqlite3
 import tempfile
 import time
+import warnings
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 import fcntl
 import pandas as pd
 import pyarrow as pa
 
 from scrapers.base.iceberg_writer import IcebergWriter
+from scrapers.base.pyiceberg_writer import (
+    DedupPolicy,
+    PyIcebergBronzeWriter,
+    WriteMode,
+)
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.whoscored.trino import (
+    BRONZE_WRITER_TRINO,
     WhoScoredTrinoManager,
     WhoScoredWriter,
     _write_definitely_rejected,
@@ -1154,6 +1161,212 @@ if set(WHOSCORED_BUSINESS_COLUMN_CONTRACTS) != set(WHOSCORED_BUSINESS_TABLES):
         f"invalid WhoScored business schema contracts: missing={missing}, extra={extra}"
     )
 
+CATALOG_MANIFEST_COLUMNS: dict[str, str] = {
+    "batch_id": "VARCHAR",
+    "payload_sha256": "VARCHAR",
+    "raw_uri": "VARCHAR",
+    "raw_inputs_json": "VARCHAR",
+    "raw_provenance_sha256": "VARCHAR",
+    "discovery_mode": "VARCHAR",
+    "as_of_date": "DATE",
+    "parent_catalog_batch_id": "VARCHAR",
+    "parent_catalog_payload_sha256": "VARCHAR",
+    "parent_catalog_raw_provenance_sha256": "VARCHAR",
+    "parser_version": "VARCHAR",
+    "state": "VARCHAR",
+    "competitions_count": "BIGINT",
+    "seasons_count": "BIGINT",
+    "stages_count": "BIGINT",
+    "quarantined_count": "BIGINT",
+    "schema_fingerprint": "VARCHAR",
+    "started_at": "TIMESTAMP(6)",
+    "completed_at": "TIMESTAMP(6)",
+    "error": "VARCHAR",
+    **_METADATA_COLUMNS,
+}
+
+SCOPE_MANIFEST_COLUMNS: dict[str, str] = {
+    "league": "VARCHAR",
+    "season": "VARCHAR",
+    "entity_group": "VARCHAR",
+    "batch_id": "VARCHAR",
+    "payload_sha256": "VARCHAR",
+    "raw_uris_json": "VARCHAR",
+    "parser_version": "VARCHAR",
+    "state": "VARCHAR",
+    "entity_counts_json": "VARCHAR",
+    "dataset_states_json": "VARCHAR",
+    "schema_fingerprint": "VARCHAR",
+    "started_at": "TIMESTAMP(6)",
+    "completed_at": "TIMESTAMP(6)",
+    "error": "VARCHAR",
+    **_METADATA_COLUMNS,
+}
+
+MATCH_MANIFEST_COLUMNS: dict[str, str] = {
+    "league": "VARCHAR",
+    "season": "VARCHAR",
+    "game_id": "BIGINT",
+    "game": "VARCHAR",
+    "kickoff": "TIMESTAMP(6)",
+    "batch_id": "VARCHAR",
+    "payload_sha256": "VARCHAR",
+    "raw_uri": "VARCHAR",
+    "parser_version": "VARCHAR",
+    "availability_version": "VARCHAR",
+    "state": "VARCHAR",
+    "is_final": "BOOLEAN",
+    "is_opta": "BOOLEAN",
+    "events_count": "BIGINT",
+    "lineups_count": "BIGINT",
+    "lineups_available": "BOOLEAN",
+    "transport_mode": "VARCHAR",
+    "proxy_mode": "VARCHAR",
+    "http_status": "INTEGER",
+    "failure_code": "VARCHAR",
+    "error": "VARCHAR",
+    "attempt_no": "INTEGER",
+    "retry_after": "TIMESTAMP(6)",
+    "fetched_at": "TIMESTAMP(6)",
+    "completed_at": "TIMESTAMP(6)",
+    "direct_bytes": "BIGINT",
+    "paid_bytes": "BIGINT",
+    "entity_counts_json": "VARCHAR",
+    "dataset_statuses_json": "VARCHAR",
+    "schema_fingerprint": "VARCHAR",
+    **_METADATA_COLUMNS,
+}
+
+PREVIEW_MANIFEST_COLUMNS: dict[str, str] = {
+    "league": "VARCHAR",
+    "season": "VARCHAR",
+    "game_id": "BIGINT",
+    "game": "VARCHAR",
+    "kickoff": "TIMESTAMP(6)",
+    "batch_id": "VARCHAR",
+    "payload_sha256": "VARCHAR",
+    "raw_uri": "VARCHAR",
+    "parser_version": "VARCHAR",
+    "availability_version": "VARCHAR",
+    "state": "VARCHAR",
+    "missing_players_count": "BIGINT",
+    "entity_counts_json": "VARCHAR",
+    "dataset_statuses_json": "VARCHAR",
+    "schema_fingerprint": "VARCHAR",
+    "transport_mode": "VARCHAR",
+    "proxy_mode": "VARCHAR",
+    "http_status": "INTEGER",
+    "failure_code": "VARCHAR",
+    "error": "VARCHAR",
+    "attempt_no": "INTEGER",
+    "retry_after": "TIMESTAMP(6)",
+    "fetched_at": "TIMESTAMP(6)",
+    "completed_at": "TIMESTAMP(6)",
+    "direct_bytes": "BIGINT",
+    "paid_bytes": "BIGINT",
+    **_METADATA_COLUMNS,
+}
+
+PROFILE_MANIFEST_COLUMNS: dict[str, str] = {
+    "player_id": "BIGINT",
+    "payload_sha256": "VARCHAR",
+    "raw_uri": "VARCHAR",
+    "parser_version": "VARCHAR",
+    "availability_version": "VARCHAR",
+    "state": "VARCHAR",
+    "http_status": "INTEGER",
+    "failure_code": "VARCHAR",
+    "error": "VARCHAR",
+    "attempt_no": "INTEGER",
+    "retry_after": "TIMESTAMP(6)",
+    "transport_mode": "VARCHAR",
+    "proxy_mode": "VARCHAR",
+    "direct_bytes": "BIGINT",
+    "paid_bytes": "BIGINT",
+    "fetched_at": "TIMESTAMP(6)",
+    "completed_at": "TIMESTAMP(6)",
+    "participations_count": "BIGINT",
+    "_profile_batch_id": "VARCHAR",
+    **_METADATA_COLUMNS,
+}
+
+WHOSCORED_MANIFEST_COLUMN_CONTRACTS: dict[str, dict[str, str]] = {
+    CATALOG_MANIFEST_TABLE: CATALOG_MANIFEST_COLUMNS,
+    SCOPE_MANIFEST_TABLE: SCOPE_MANIFEST_COLUMNS,
+    MATCH_MANIFEST_TABLE: MATCH_MANIFEST_COLUMNS,
+    PREVIEW_MANIFEST_TABLE: PREVIEW_MANIFEST_COLUMNS,
+    PROFILE_MANIFEST_TABLE: PROFILE_MANIFEST_COLUMNS,
+}
+
+WHOSCORED_ALL_TABLE_CONTRACTS: dict[str, dict[str, str]] = {
+    **WHOSCORED_BUSINESS_COLUMN_CONTRACTS,
+    **WHOSCORED_MANIFEST_COLUMN_CONTRACTS,
+}
+
+_UNPARTITIONED_TABLES = frozenset(
+    {
+        "whoscored_competitions",
+        "whoscored_seasons",
+        "whoscored_stages",
+        EVENT_TYPE_DICTIONARY_TABLE,
+        CATALOG_MANIFEST_TABLE,
+    }
+)
+_PLAYER_BUCKET_TABLES = frozenset(
+    {
+        PROFILE_VERSIONS_TABLE,
+        "whoscored_player_stage_participations",
+        "whoscored_player_characteristics",
+        PROFILE_MANIFEST_TABLE,
+    }
+)
+
+
+def _whoscored_partition_spec(table: str) -> Optional[tuple[tuple[str, str], ...]]:
+    if table in _UNPARTITIONED_TABLES:
+        return None
+    if table in _PLAYER_BUCKET_TABLES:
+        return (("player_id", "bucket(32)"),)
+    return (("league", "identity"), ("season", "identity"))
+
+
+def _nl(value: Any) -> tuple[int, Any]:
+    """Key matching Trino ``ORDER BY col DESC NULLS LAST`` under ``max`` / ``reverse=True``."""
+    return (0, None) if value is None else (1, value)
+
+
+def _naive_utc(value: Any) -> Optional[datetime]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is not None:
+            return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    return None
+
+
+def _json_obj(raw: Any) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _json_has_key(raw: Any, key: str) -> bool:
+    obj = _json_obj(raw)
+    return key in obj and obj[key] is not None
+
 
 def event_type_dictionary_sha256(event_types: Mapping[str, int]) -> str:
     """Content identity of one source event-type dictionary."""
@@ -1888,35 +2101,69 @@ class WhoScoredRepository:
         *,
         writer: Optional[IcebergWriter] = None,
         trino: Optional[TrinoTableManager] = None,
+        pyiceberg_writer: Optional[PyIcebergBronzeWriter] = None,
+        catalog_factory: Optional[Callable[[], Any]] = None,
         catalog: str = "iceberg",
         schema: str = "bronze",
     ) -> None:
         self._owns_writer = writer is None
-        self._owns_trino = writer is None and trino is None
-        self.writer = writer or WhoScoredWriter(catalog=catalog)
-        try:
-            self.trino = trino or self.writer._get_trino_manager()
-        except BaseException:
-            if self._owns_writer:
-                closer = getattr(self.writer, "close", None)
-                if callable(closer):
-                    try:
-                        closer()
-                    except Exception:
-                        pass
-            raise
-        # An injected Trino manager must also back writes.  Otherwise the
-        # writer lazily opens a second connection using environment defaults.
-        if writer is None and trino is not None:
-            self.writer._trino_manager = trino
-        if isinstance(self.trino, WhoScoredTrinoManager):
-            self.budget = self.trino.budget
-        elif isinstance(self.writer, WhoScoredWriter):
-            self.budget = self.writer.budget
+        if writer is None:
+            if pyiceberg_writer is not None or catalog_factory is not None:
+                self.writer: Any = WhoScoredWriter(
+                    catalog=catalog,
+                    pyiceberg_writer=pyiceberg_writer,
+                    catalog_factory=catalog_factory,
+                )
+            else:
+                self.writer = WhoScoredWriter(catalog=catalog)
         else:
-            self.budget = shared_budget()
-        if isinstance(self.writer, WhoScoredWriter):
-            self.writer.budget = self.budget
+            self.writer = writer
+
+        writer_uses_pyiceberg_fn = getattr(self.writer, "uses_pyiceberg", None)
+        self.uses_pyiceberg = bool(
+            trino is None
+            and (
+                pyiceberg_writer is not None
+                or catalog_factory is not None
+                or (
+                    callable(writer_uses_pyiceberg_fn)
+                    and writer_uses_pyiceberg_fn() is True
+                )
+            )
+        )
+        self._explicit_pyiceberg_writer = pyiceberg_writer
+
+        if self.uses_pyiceberg:
+            self._owns_trino = False
+            self.trino: Any = None
+            self.budget: Any = None
+        else:
+            self._owns_trino = writer is None and trino is None
+            try:
+                self.trino = trino or self.writer._get_trino_manager()
+            except BaseException:
+                if self._owns_writer:
+                    closer = getattr(self.writer, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:
+                            pass
+                raise
+            # An injected Trino manager must also back writes.  Otherwise the
+            # writer lazily opens a second connection using environment defaults.
+            if writer is None and trino is not None:
+                self.writer._trino_manager = trino
+                if isinstance(self.writer, WhoScoredWriter):
+                    self.writer._bronze_writer_backend = BRONZE_WRITER_TRINO
+            if isinstance(self.trino, WhoScoredTrinoManager):
+                self.budget = self.trino.budget
+            elif isinstance(self.writer, WhoScoredWriter):
+                self.budget = self.writer.budget
+            else:
+                self.budget = shared_budget()
+            if isinstance(self.writer, WhoScoredWriter):
+                self.writer.budget = self.budget
         self.catalog = catalog
         self.schema = schema
         self._published_preview_datasets_cache: dict[
@@ -1924,6 +2171,626 @@ class WhoScoredRepository:
         ] = {}
         # Dictionary digests already stored; loaded once per process.
         self._event_type_dictionaries: Optional[set[str]] = None
+        # Snapshot-ID-keyed caches for zero-staleness PyIceberg manifest reads.
+        self._profile_manifest_cache: Optional[
+            tuple[int, dict[int, dict[str, Any]], dict[int, dict[str, Any]]]
+        ] = None
+        self._history_coverage_cache: Optional[
+            tuple[
+                tuple[Optional[int], Optional[int], Optional[int]],
+                datetime,
+                dict[tuple[str, str], dict[str, Any]],
+            ]
+        ] = None
+
+    @property
+    def pyiceberg_writer(self) -> PyIcebergBronzeWriter:
+        if self._explicit_pyiceberg_writer is not None:
+            return self._explicit_pyiceberg_writer
+        if isinstance(self.writer, WhoScoredWriter):
+            return self.writer.pyiceberg_writer
+        raise RuntimeError("Repository was constructed without a PyIcebergBronzeWriter")
+
+    def _iceberg_table_exists(self, table: str) -> bool:
+        if isinstance(self.writer, WhoScoredWriter):
+            return self.writer.table_exists_pyiceberg(self.schema, table)
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        try:
+            self.pyiceberg_writer.load_table(self.schema, table)
+            return True
+        except (NoSuchTableError, NoSuchNamespaceError):
+            return False
+
+    def _iceberg_snapshot_id(self, table: str) -> Optional[int]:
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        try:
+            target = self.pyiceberg_writer.load_table(self.schema, table)
+        except (NoSuchTableError, NoSuchNamespaceError):
+            return None
+        snap = target.current_snapshot()
+        return int(snap.snapshot_id) if snap is not None else 0
+
+    def _scan_projected(
+        self,
+        table: str,
+        columns: Sequence[str],
+        *,
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        try:
+            target = self.pyiceberg_writer.load_table(self.schema, table)
+        except (NoSuchTableError, NoSuchNamespaceError):
+            return []
+        available = {field.name for field in target.schema().fields}
+        if scope_filter and any(col not in available for col in scope_filter):
+            return []
+        requested = list(dict.fromkeys(columns))
+        present = [col for col in requested if col in available]
+        if present:
+            arrow_tbl = self.pyiceberg_writer.scan_keys(
+                self.schema,
+                table,
+                present,
+                scope_filter=scope_filter,
+            )
+            raw_rows = arrow_tbl.to_pylist()
+        else:
+            arrow_tbl = self.pyiceberg_writer.scan_table(
+                self.schema,
+                table,
+                row_filter=scope_filter,
+            )
+            raw_rows = [{} for _ in range(arrow_tbl.num_rows)]
+
+        missing = [col for col in requested if col not in available]
+        out: list[dict[str, Any]] = []
+        for raw in raw_rows:
+            row = dict(raw)
+            for k, v in tuple(row.items()):
+                if isinstance(v, datetime) and v.tzinfo is not None:
+                    row[k] = _naive_utc(v)
+            for col in missing:
+                row[col] = None
+            out.append(row)
+        return out
+
+    def _scan_full(
+        self,
+        table: str,
+        *,
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+        try:
+            target = self.pyiceberg_writer.load_table(self.schema, table)
+        except (NoSuchTableError, NoSuchNamespaceError):
+            return []
+        available = {field.name for field in target.schema().fields}
+        if scope_filter and any(col not in available for col in scope_filter):
+            return []
+        arrow_tbl = self.pyiceberg_writer.scan_table(
+            self.schema,
+            table,
+            row_filter=scope_filter,
+        )
+        out: list[dict[str, Any]] = []
+        for raw in arrow_tbl.to_pylist():
+            row = dict(raw)
+            for k, v in tuple(row.items()):
+                if isinstance(v, datetime) and v.tzinfo is not None:
+                    row[k] = _naive_utc(v)
+            out.append(row)
+        return out
+
+    def _ensure_pyiceberg_contract(self, table: str) -> None:
+        contracts = WHOSCORED_ALL_TABLE_CONTRACTS[table]
+        part_spec = _whoscored_partition_spec(table)
+        if isinstance(self.writer, WhoScoredWriter):
+            self.writer.ensure_whoscored_table(
+                self.schema,
+                table,
+                contracts,
+                partition_spec=part_spec,
+            )
+            return
+        helper = WhoScoredWriter(
+            catalog=self.catalog,
+            pyiceberg_writer=self.pyiceberg_writer,
+        )
+        helper.ensure_whoscored_table(
+            self.schema,
+            table,
+            contracts,
+            partition_spec=part_spec,
+        )
+
+    def _write_pyiceberg_table(
+        self,
+        table: str,
+        frame_or_rows: pd.DataFrame | Sequence[Mapping[str, Any]],
+        *,
+        mode: WriteMode = "append",
+        natural_key: Sequence[str] = (),
+        scope_filter: Mapping[str, Any] | None = None,
+        min_replace_ratio: float = 1e-9,
+        allow_empty_replace: bool = False,
+        dedup_policy: DedupPolicy = "keep_last",
+        batch_id: Optional[str] = None,
+    ) -> None:
+        df = (
+            frame_or_rows
+            if isinstance(frame_or_rows, pd.DataFrame)
+            else pd.DataFrame(list(frame_or_rows))
+        )
+        contracts = WHOSCORED_ALL_TABLE_CONTRACTS.get(table)
+        part_spec = _whoscored_partition_spec(table)
+        writer_obj = (
+            self.writer
+            if isinstance(self.writer, WhoScoredWriter)
+            else WhoScoredWriter(
+                catalog=self.catalog,
+                pyiceberg_writer=self.pyiceberg_writer,
+            )
+        )
+        writer_obj.write_dataframe(
+            df,
+            database=self.schema,
+            table=table,
+            partition_spec=part_spec,
+            mode=mode,
+            source="whoscored",
+            natural_key=natural_key,
+            scope_filter=scope_filter,
+            min_replace_ratio=min_replace_ratio,
+            allow_empty_replace=allow_empty_replace,
+            dedup_policy=dedup_policy,
+            column_contracts=contracts,
+            batch_id=batch_id,
+        )
+
+    def _delete_pyiceberg_rows(self, table: str, predicate: Any) -> None:
+        from pyiceberg.exceptions import (
+            CommitFailedException,
+            NoSuchNamespaceError,
+            NoSuchTableError,
+        )
+
+        pywriter = self.pyiceberg_writer
+        for attempt in range(pywriter._max_commit_retries):
+            try:
+                target = pywriter.load_table(self.schema, table)
+            except (NoSuchTableError, NoSuchNamespaceError):
+                return
+            try:
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message="Delete operation did not match any records",
+                        category=UserWarning,
+                    )
+                    target.delete(
+                        predicate,
+                        snapshot_properties={
+                            "dpf.source": "whoscored",
+                            "dpf.operation": "delete-superseded",
+                        },
+                    )
+                return
+            except CommitFailedException:
+                if attempt >= pywriter._max_commit_retries - 1:
+                    raise
+                delay = min(
+                    pywriter._retry_cap_seconds,
+                    pywriter._retry_base_seconds * (2**attempt),
+                )
+                delay += random.uniform(0.0, pywriter._retry_base_seconds)
+                pywriter._sleep(delay)
+
+    def _latest_scope_batches_by_group(
+        self, league: str, season: str
+    ) -> dict[str, dict[str, Any]]:
+        rows = self._scan_projected(
+            SCOPE_MANIFEST_TABLE,
+            (
+                "entity_group",
+                "batch_id",
+                "entity_counts_json",
+                "dataset_states_json",
+                "payload_sha256",
+                "raw_uris_json",
+                "parser_version",
+                "completed_at",
+                "_ingested_at",
+            ),
+            scope_filter={"league": league, "season": season, "state": "success"},
+        )
+        best: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for row in rows:
+            group = str(row.get("entity_group") or "")
+            rank = (
+                _nl(row.get("completed_at")),
+                _nl(row.get("_ingested_at")),
+                _nl(row.get("batch_id")),
+            )
+            prev = best.get(group)
+            if prev is None or rank > prev[0]:
+                best[group] = (rank, row)
+        return {g: pair[1] for g, pair in best.items()}
+
+    def _latest_scope_table_manifest(
+        self, league: str, season: str, table: str
+    ) -> Optional[dict[str, Any]]:
+        rows = self._scan_projected(
+            SCOPE_MANIFEST_TABLE,
+            (
+                "entity_group",
+                "batch_id",
+                "entity_counts_json",
+                "dataset_states_json",
+                "payload_sha256",
+                "raw_uris_json",
+                "parser_version",
+                "completed_at",
+                "_ingested_at",
+            ),
+            scope_filter={"league": league, "season": season, "state": "success"},
+        )
+        if table in SCOPE_STAGE_FEED_TABLES:
+            matching = [
+                r for r in rows if _json_has_key(r.get("entity_counts_json"), table)
+            ]
+            if not matching:
+                return None
+            return max(
+                matching,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+        by_group = self._latest_scope_batches_by_group(league, season)
+        matching = [
+            r
+            for r in by_group.values()
+            if _json_has_key(r.get("entity_counts_json"), table)
+        ]
+        if not matching:
+            return None
+        return max(
+            matching,
+            key=lambda r: (
+                _nl(r.get("completed_at")),
+                _nl(r.get("_ingested_at")),
+                _nl(r.get("batch_id")),
+            ),
+        )
+
+    def _current_schedule_rows_pyiceberg(
+        self, league: str, season: str, columns: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        by_group = self._latest_scope_batches_by_group(league, season)
+        visible_batches = {
+            str(r["batch_id"])
+            for r in by_group.values()
+            if r.get("batch_id") is not None
+        }
+        proj_cols = tuple(dict.fromkeys([*columns, "_scope_batch_id", "_ingested_at", "game_id"]))
+        raw_rows = self._scan_projected(
+            "whoscored_schedule",
+            proj_cols,
+            scope_filter={"league": league, "season": season},
+        )
+        if visible_batches:
+            visible = [
+                r for r in raw_rows if r.get("_scope_batch_id") in visible_batches
+            ]
+        else:
+            visible = [r for r in raw_rows if r.get("_scope_batch_id") is None]
+        # Deduplicate per game_id by _ingested_at DESC (rn = 1)
+        by_game: dict[Any, tuple[tuple[int, Any], dict[str, Any]]] = {}
+        null_games: list[dict[str, Any]] = []
+        for row in visible:
+            gid = row.get("game_id")
+            if gid is None:
+                null_games.append(row)
+                continue
+            key = int(gid)
+            rank = _nl(row.get("_ingested_at"))
+            prev = by_game.get(key)
+            if prev is None or rank > prev[0]:
+                by_game[key] = (rank, row)
+        return [pair[1] for pair in by_game.values()] + null_games
+
+    def _latest_match_manifests_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        success_only: bool = False,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, int]]:
+        cols = (
+            "game_id",
+            "state",
+            "batch_id",
+            "_batch_id",
+            "raw_uri",
+            "payload_sha256",
+            "parser_version",
+            "availability_version",
+            "attempt_no",
+            "retry_after",
+            "failure_code",
+            "fetched_at",
+            "completed_at",
+            "_ingested_at",
+            "entity_counts_json",
+            "events_count",
+            "lineups_count",
+        )
+        rows = self._scan_projected(
+            MATCH_MANIFEST_TABLE,
+            cols,
+            scope_filter={"league": league, "season": season},
+        )
+        na_counts: dict[int, int] = {}
+        best: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for row in rows:
+            raw_gid = row.get("game_id")
+            if raw_gid is None:
+                continue
+            gid = int(raw_gid)
+            if row.get("state") == "not_available":
+                na_counts[gid] = na_counts.get(gid, 0) + 1
+            if success_only:
+                b = row.get("batch_id")
+                if (
+                    row.get("state") != "success"
+                    or not isinstance(b, str)
+                    or not b.startswith("ws2-")
+                    or row.get("raw_uri") is None
+                ):
+                    continue
+            ts = (
+                row.get("completed_at")
+                or row.get("fetched_at")
+                or row.get("_ingested_at")
+            )
+            rank = (
+                _nl(ts),
+                _nl(row.get("batch_id")),
+                _nl(row.get("_batch_id")),
+            )
+            prev = best.get(gid)
+            if prev is None or rank > prev[0]:
+                best[gid] = (rank, row)
+        return {gid: pair[1] for gid, pair in best.items()}, na_counts
+
+    def _latest_preview_manifests_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        success_only: bool = False,
+    ) -> dict[int, dict[str, Any]]:
+        cols = (
+            "game_id",
+            "state",
+            "batch_id",
+            "_batch_id",
+            "raw_uri",
+            "parser_version",
+            "availability_version",
+            "attempt_no",
+            "retry_after",
+            "fetched_at",
+            "completed_at",
+            "_ingested_at",
+            "missing_players_count",
+            "entity_counts_json",
+            "dataset_statuses_json",
+        )
+        rows = self._scan_projected(
+            PREVIEW_MANIFEST_TABLE,
+            cols,
+            scope_filter={"league": league, "season": season},
+        )
+        best: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for row in rows:
+            raw_gid = row.get("game_id")
+            if raw_gid is None:
+                continue
+            gid = int(raw_gid)
+            if success_only:
+                b = row.get("batch_id")
+                if (
+                    row.get("state") != "success"
+                    or not isinstance(b, str)
+                    or not b.startswith("wsp2-")
+                    or row.get("raw_uri") is None
+                ):
+                    continue
+                rank = (
+                    _nl(
+                        row.get("completed_at")
+                        or row.get("fetched_at")
+                        or row.get("_ingested_at")
+                    ),
+                    _nl(b),
+                    _nl(row.get("_batch_id")),
+                )
+            else:
+                rank = (
+                    _nl(
+                        row.get("completed_at")
+                        or row.get("fetched_at")
+                        or row.get("_ingested_at")
+                    ),
+                    str(row.get("batch_id") or ""),
+                    _nl(row.get("_batch_id")),
+                )
+            prev = best.get(gid)
+            if prev is None or rank > prev[0]:
+                best[gid] = (rank, row)
+        return {gid: pair[1] for gid, pair in best.items()}
+
+    def _profile_manifest_indexes_pyiceberg(
+        self,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+        snap_id = self._iceberg_snapshot_id(PROFILE_MANIFEST_TABLE)
+        if snap_id is None:
+            return {}, {}
+        cached = self._profile_manifest_cache
+        if cached is not None and cached[0] == snap_id:
+            return cached[1], cached[2]
+
+        cols = (
+            "player_id",
+            "state",
+            "completed_at",
+            "fetched_at",
+            "_ingested_at",
+            "_profile_batch_id",
+            "_batch_id",
+            "raw_uri",
+            "payload_sha256",
+            "parser_version",
+            "availability_version",
+            "failure_code",
+            "http_status",
+            "retry_after",
+        )
+        rows = self._scan_projected(PROFILE_MANIFEST_TABLE, cols)
+        best_candidate: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        best_fetched: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for row in rows:
+            raw_pid = row.get("player_id")
+            if raw_pid is None:
+                continue
+            pid = int(raw_pid)
+            cand_rank = (
+                _nl(
+                    row.get("completed_at")
+                    or row.get("fetched_at")
+                    or row.get("_ingested_at")
+                ),
+                str(row.get("_profile_batch_id") or ""),
+                str(row.get("_batch_id") or ""),
+            )
+            prev_c = best_candidate.get(pid)
+            if prev_c is None or cand_rank > prev_c[0]:
+                best_candidate[pid] = (cand_rank, row)
+
+            fetch_rank = (
+                _nl(row.get("fetched_at")),
+                _nl(row.get("_ingested_at")),
+                _nl(row.get("_batch_id")),
+            )
+            prev_f = best_fetched.get(pid)
+            if prev_f is None or fetch_rank > prev_f[0]:
+                best_fetched[pid] = (fetch_rank, row)
+
+        by_cand = {pid: pair[1] for pid, pair in best_candidate.items()}
+        by_fetch = {pid: pair[1] for pid, pair in best_fetched.items()}
+        self._profile_manifest_cache = (snap_id, by_cand, by_fetch)
+        return by_cand, by_fetch
+
+    def _roster_player_ids_pyiceberg(
+        self, scopes: Sequence[WhoScoredScope]
+    ) -> set[int]:
+        selected = tuple(
+            dict.fromkeys((s.competition_id, s.season_id) for s in scopes)
+        )
+        player_ids: set[int] = set()
+        for league, season in selected:
+            scope = {"league": league, "season": season}
+            match_success, _ = self._latest_match_manifests_pyiceberg(
+                league, season, success_only=True
+            )
+            match_batches = {
+                gid: str(m["batch_id"]) for gid, m in match_success.items()
+            }
+            for tbl in (
+                "whoscored_lineups",
+                "whoscored_player_match_stats",
+                "whoscored_events",
+            ):
+                for row in self._scan_projected(
+                    tbl, ("game_id", "player_id", "_game_batch_id"), scope_filter=scope
+                ):
+                    if row.get("player_id") is None or row.get("game_id") is None:
+                        continue
+                    gid = int(row["game_id"])
+                    gb = row.get("_game_batch_id")
+                    if (gb is not None and match_batches.get(gid) == gb) or (
+                        gb is None and gid not in match_batches
+                    ):
+                        player_ids.add(int(row["player_id"]))
+
+            for row in self._scan_projected(
+                "whoscored_substitutions",
+                ("game_id", "player_id", "related_player_id", "_game_batch_id"),
+                scope_filter=scope,
+            ):
+                if row.get("game_id") is None:
+                    continue
+                gid = int(row["game_id"])
+                gb = row.get("_game_batch_id")
+                if (gb is not None and match_batches.get(gid) == gb) or (
+                    gb is None and gid not in match_batches
+                ):
+                    if row.get("player_id") is not None:
+                        player_ids.add(int(row["player_id"]))
+                    if row.get("related_player_id") is not None:
+                        player_ids.add(int(row["related_player_id"]))
+
+            stage_manifest = self._latest_scope_table_manifest(
+                league, season, "whoscored_player_stage_stats"
+            )
+            stage_batch = (
+                str(stage_manifest["batch_id"])
+                if stage_manifest and stage_manifest.get("batch_id")
+                else None
+            )
+            for row in self._scan_projected(
+                "whoscored_player_stage_stats",
+                ("player_id", "_scope_batch_id"),
+                scope_filter=scope,
+            ):
+                if row.get("player_id") is None:
+                    continue
+                sb = row.get("_scope_batch_id")
+                if (stage_batch is not None and sb == stage_batch) or (
+                    stage_batch is None and sb is None
+                ):
+                    player_ids.add(int(row["player_id"]))
+
+            preview_success = self._latest_preview_manifests_pyiceberg(
+                league, season, success_only=True
+            )
+            preview_batches = {
+                gid: str(m["batch_id"]) for gid, m in preview_success.items()
+            }
+            for tbl in ("whoscored_missing_players", "whoscored_preview_lineups"):
+                for row in self._scan_projected(
+                    tbl,
+                    ("game_id", "player_id", "_preview_batch_id"),
+                    scope_filter=scope,
+                ):
+                    if row.get("player_id") is None or row.get("game_id") is None:
+                        continue
+                    gid = int(row["game_id"])
+                    pb = row.get("_preview_batch_id")
+                    if (pb is not None and preview_batches.get(gid) == pb) or (
+                        pb is None and gid not in preview_batches
+                    ):
+                        player_ids.add(int(row["player_id"]))
+        return player_ids
 
     def close(self) -> None:
         resources: list[Any] = []
@@ -2118,6 +2985,9 @@ class WhoScoredRepository:
             columns = WHOSCORED_BUSINESS_COLUMN_CONTRACTS[table]
         except KeyError as exc:
             raise ValueError(f"unknown WhoScored business table {table!r}") from exc
+        if self.uses_pyiceberg:
+            self._ensure_pyiceberg_contract(table)
+            return
         column_sql = ",\n                    ".join(
             f'"{name}" {data_type}' for name, data_type in columns.items()
         )
@@ -2179,6 +3049,9 @@ class WhoScoredRepository:
             "whoscored_stages",
         ):
             self._ensure_business_table_contract(table)
+        if self.uses_pyiceberg:
+            self._ensure_pyiceberg_contract(CATALOG_MANIFEST_TABLE)
+            return
         self.trino._execute(
             f"""
             CREATE TABLE IF NOT EXISTS {self._catalog_manifest} (
@@ -2259,6 +3132,11 @@ class WhoScoredRepository:
             )
 
     def _ensure_scope_schema(self, *, create_views: bool) -> None:
+        if self.uses_pyiceberg:
+            self._ensure_pyiceberg_contract(SCOPE_MANIFEST_TABLE)
+            for table in sorted(SCOPE_DATASET_TABLES):
+                self._ensure_business_table_contract(table)
+            return
         self.trino._execute(
             f"""
             CREATE TABLE IF NOT EXISTS {self._scope_manifest} (
@@ -2355,6 +3233,12 @@ class WhoScoredRepository:
         self._ensure_scope_schema(create_views=create_views)
         for table in MATCH_DATASET_TABLES.values():
             self._ensure_business_table_contract(table)
+        if self.uses_pyiceberg:
+            self._ensure_pyiceberg_contract(MATCH_MANIFEST_TABLE)
+            self._ensure_preview_schema()
+            self._ensure_business_table_contract(EVENT_TYPE_DICTIONARY_TABLE)
+            self._ensure_profile_schema(create_views=create_views)
+            return
         self.trino._execute(
             f"""
             CREATE TABLE IF NOT EXISTS {self._manifest} (
@@ -2454,6 +3338,51 @@ class WhoScoredRepository:
         return "|".join("" if part is None else str(part) for part in parts)
 
     def _read_catalog_manifest(self, batch_id: str) -> dict[str, Any]:
+        if self.uses_pyiceberg:
+            matched = self._scan_projected(
+                CATALOG_MANIFEST_TABLE,
+                (
+                    "competitions_count",
+                    "seasons_count",
+                    "stages_count",
+                    "payload_sha256",
+                    "parser_version",
+                    "schema_fingerprint",
+                    "raw_inputs_json",
+                    "raw_provenance_sha256",
+                    "discovery_mode",
+                    "as_of_date",
+                    "parent_catalog_batch_id",
+                    "parent_catalog_payload_sha256",
+                    "parent_catalog_raw_provenance_sha256",
+                ),
+                scope_filter={"batch_id": batch_id, "state": "success"},
+            )
+            if not matched:
+                raise BatchConflict(f"catalog {batch_id} success manifest is missing")
+            if len(matched) != 1:
+                raise BatchConflict(f"catalog {batch_id} manifest shape is invalid")
+            item = matched[0]
+            return {
+                "batch_id": batch_id,
+                "competitions_count": item["competitions_count"],
+                "seasons_count": item["seasons_count"],
+                "stages_count": item["stages_count"],
+                "payload_sha256": str(item["payload_sha256"] or ""),
+                "parser_version": str(item["parser_version"] or ""),
+                "schema_fingerprint": str(item["schema_fingerprint"] or ""),
+                "raw_inputs_json": str(item["raw_inputs_json"] or ""),
+                "raw_provenance_sha256": str(item["raw_provenance_sha256"] or ""),
+                "discovery_mode": str(item["discovery_mode"] or ""),
+                "as_of_date": item["as_of_date"],
+                "parent_catalog_batch_id": str(item["parent_catalog_batch_id"] or ""),
+                "parent_catalog_payload_sha256": str(
+                    item["parent_catalog_payload_sha256"] or ""
+                ),
+                "parent_catalog_raw_provenance_sha256": str(
+                    item["parent_catalog_raw_provenance_sha256"] or ""
+                ),
+            }
         rows = self.trino.execute_query(
             f"SELECT competitions_count, seasons_count, stages_count, "
             "payload_sha256, parser_version, schema_fingerprint, raw_inputs_json, "
@@ -2574,38 +3503,89 @@ class WhoScoredRepository:
                     f"catalog lineage cycle detected at batch {parent_batch_id}"
                 )
             if lineage_manifests is None:
-                rows = self.trino.execute_query(
-                    f"SELECT batch_id, payload_sha256, parser_version, "
-                    "raw_inputs_json, raw_provenance_sha256, discovery_mode, "
-                    "as_of_date, parent_catalog_batch_id, "
-                    "parent_catalog_payload_sha256, "
-                    "parent_catalog_raw_provenance_sha256, "
-                    "COUNT(*) OVER (PARTITION BY batch_id) AS _identity_count "
-                    f"FROM {self._catalog_manifest} WHERE state = 'success'"
-                )
-                lineage_manifests = {}
-                for row in rows:
-                    if len(row) != 11:
-                        raise BatchConflict("catalog lineage manifest shape is invalid")
-                    candidate_batch_id = str(row[0] or "")
-                    if (
-                        not candidate_batch_id
-                        or candidate_batch_id in lineage_manifests
-                    ):
-                        continue
-                    lineage_manifests[candidate_batch_id] = {
-                        "batch_id": candidate_batch_id,
-                        "payload_sha256": str(row[1] or ""),
-                        "parser_version": str(row[2] or ""),
-                        "raw_inputs_json": str(row[3] or ""),
-                        "raw_provenance_sha256": str(row[4] or ""),
-                        "discovery_mode": str(row[5] or ""),
-                        "as_of_date": row[6],
-                        "parent_catalog_batch_id": str(row[7] or ""),
-                        "parent_catalog_payload_sha256": str(row[8] or ""),
-                        "parent_catalog_raw_provenance_sha256": str(row[9] or ""),
-                        "identity_count": int(row[10]),
-                    }
+                if self.uses_pyiceberg:
+                    scanned = self._scan_projected(
+                        CATALOG_MANIFEST_TABLE,
+                        (
+                            "batch_id",
+                            "payload_sha256",
+                            "parser_version",
+                            "raw_inputs_json",
+                            "raw_provenance_sha256",
+                            "discovery_mode",
+                            "as_of_date",
+                            "parent_catalog_batch_id",
+                            "parent_catalog_payload_sha256",
+                            "parent_catalog_raw_provenance_sha256",
+                        ),
+                        scope_filter={"state": "success"},
+                    )
+                    counts_by_batch: dict[str, int] = {}
+                    for item in scanned:
+                        cbid = str(item.get("batch_id") or "")
+                        if cbid:
+                            counts_by_batch[cbid] = counts_by_batch.get(cbid, 0) + 1
+                    lineage_manifests = {}
+                    for item in scanned:
+                        cbid = str(item.get("batch_id") or "")
+                        if not cbid or cbid in lineage_manifests:
+                            continue
+                        lineage_manifests[cbid] = {
+                            "batch_id": cbid,
+                            "payload_sha256": str(item.get("payload_sha256") or ""),
+                            "parser_version": str(item.get("parser_version") or ""),
+                            "raw_inputs_json": str(item.get("raw_inputs_json") or ""),
+                            "raw_provenance_sha256": str(
+                                item.get("raw_provenance_sha256") or ""
+                            ),
+                            "discovery_mode": str(item.get("discovery_mode") or ""),
+                            "as_of_date": item.get("as_of_date"),
+                            "parent_catalog_batch_id": str(
+                                item.get("parent_catalog_batch_id") or ""
+                            ),
+                            "parent_catalog_payload_sha256": str(
+                                item.get("parent_catalog_payload_sha256") or ""
+                            ),
+                            "parent_catalog_raw_provenance_sha256": str(
+                                item.get("parent_catalog_raw_provenance_sha256") or ""
+                            ),
+                            "identity_count": counts_by_batch[cbid],
+                        }
+                else:
+                    rows = self.trino.execute_query(
+                        f"SELECT batch_id, payload_sha256, parser_version, "
+                        "raw_inputs_json, raw_provenance_sha256, discovery_mode, "
+                        "as_of_date, parent_catalog_batch_id, "
+                        "parent_catalog_payload_sha256, "
+                        "parent_catalog_raw_provenance_sha256, "
+                        "COUNT(*) OVER (PARTITION BY batch_id) AS _identity_count "
+                        f"FROM {self._catalog_manifest} WHERE state = 'success'"
+                    )
+                    lineage_manifests = {}
+                    for row in rows:
+                        if len(row) != 11:
+                            raise BatchConflict(
+                                "catalog lineage manifest shape is invalid"
+                            )
+                        candidate_batch_id = str(row[0] or "")
+                        if (
+                            not candidate_batch_id
+                            or candidate_batch_id in lineage_manifests
+                        ):
+                            continue
+                        lineage_manifests[candidate_batch_id] = {
+                            "batch_id": candidate_batch_id,
+                            "payload_sha256": str(row[1] or ""),
+                            "parser_version": str(row[2] or ""),
+                            "raw_inputs_json": str(row[3] or ""),
+                            "raw_provenance_sha256": str(row[4] or ""),
+                            "discovery_mode": str(row[5] or ""),
+                            "as_of_date": row[6],
+                            "parent_catalog_batch_id": str(row[7] or ""),
+                            "parent_catalog_payload_sha256": str(row[8] or ""),
+                            "parent_catalog_raw_provenance_sha256": str(row[9] or ""),
+                            "identity_count": int(row[10]),
+                        }
             parent = lineage_manifests.get(parent_batch_id)
             if parent is None:
                 raise BatchConflict(
@@ -2716,16 +3696,61 @@ class WhoScoredRepository:
             kind: len(tuple(datasets.get(kind, ())))
             for kind in ("competitions", "seasons", "stages")
         }
-        existing_manifest = self.trino.execute_query(
-            f"SELECT competitions_count, seasons_count, stages_count, "
-            "payload_sha256, parser_version, schema_fingerprint, raw_inputs_json, "
-            "raw_provenance_sha256, discovery_mode, as_of_date, "
-            "parent_catalog_batch_id, parent_catalog_payload_sha256, "
-            "parent_catalog_raw_provenance_sha256 "
-            f"FROM {self._catalog_manifest} "
-            f"WHERE batch_id = {_sql_string(discovery_batch_id)} "
-            "AND state = 'success' ORDER BY completed_at DESC LIMIT 1"
-        )
+        if self.uses_pyiceberg:
+            matched_manifests = self._scan_projected(
+                CATALOG_MANIFEST_TABLE,
+                (
+                    "competitions_count",
+                    "seasons_count",
+                    "stages_count",
+                    "payload_sha256",
+                    "parser_version",
+                    "schema_fingerprint",
+                    "raw_inputs_json",
+                    "raw_provenance_sha256",
+                    "discovery_mode",
+                    "as_of_date",
+                    "parent_catalog_batch_id",
+                    "parent_catalog_payload_sha256",
+                    "parent_catalog_raw_provenance_sha256",
+                    "completed_at",
+                ),
+                scope_filter={"batch_id": discovery_batch_id, "state": "success"},
+            )
+            if matched_manifests:
+                latest_m = max(
+                    matched_manifests, key=lambda r: _nl(r.get("completed_at"))
+                )
+                existing_manifest = [
+                    (
+                        latest_m["competitions_count"],
+                        latest_m["seasons_count"],
+                        latest_m["stages_count"],
+                        latest_m["payload_sha256"],
+                        latest_m["parser_version"],
+                        latest_m["schema_fingerprint"],
+                        latest_m["raw_inputs_json"],
+                        latest_m["raw_provenance_sha256"],
+                        latest_m["discovery_mode"],
+                        latest_m["as_of_date"],
+                        latest_m["parent_catalog_batch_id"],
+                        latest_m["parent_catalog_payload_sha256"],
+                        latest_m["parent_catalog_raw_provenance_sha256"],
+                    )
+                ]
+            else:
+                existing_manifest = []
+        else:
+            existing_manifest = self.trino.execute_query(
+                f"SELECT competitions_count, seasons_count, stages_count, "
+                "payload_sha256, parser_version, schema_fingerprint, raw_inputs_json, "
+                "raw_provenance_sha256, discovery_mode, as_of_date, "
+                "parent_catalog_batch_id, parent_catalog_payload_sha256, "
+                "parent_catalog_raw_provenance_sha256 "
+                f"FROM {self._catalog_manifest} "
+                f"WHERE batch_id = {_sql_string(discovery_batch_id)} "
+                "AND state = 'success' ORDER BY completed_at DESC LIMIT 1"
+            )
         if existing_manifest:
             stored = tuple(int(value) for value in existing_manifest[0][:3])
             wanted = tuple(
@@ -2753,11 +3778,20 @@ class WhoScoredRepository:
                     f"catalog manifest {discovery_batch_id} identity differs from parser output"
                 )
             for kind, count in expected.items():
-                rows = self.trino.execute_query(
-                    f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_{kind} "
-                    f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
-                )
-                physical = int(rows[0][0]) if rows else 0
+                if self.uses_pyiceberg:
+                    physical = len(
+                        self._scan_projected(
+                            f"whoscored_{kind}",
+                            ("record_key",),
+                            scope_filter={"_catalog_batch_id": discovery_batch_id},
+                        )
+                    )
+                else:
+                    rows = self.trino.execute_query(
+                        f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_{kind} "
+                        f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
+                    )
+                    physical = int(rows[0][0]) if rows else 0
                 if physical != count:
                     raise BatchConflict(
                         f"catalog {kind} batch {discovery_batch_id}: "
@@ -2765,6 +3799,8 @@ class WhoScoredRepository:
                     )
             return discovery_batch_id
 
+        if self.uses_pyiceberg:
+            self._ensure_catalog_schema(create_views=False)
         for kind in ("competitions", "seasons", "stages"):
             source_rows = [dict(row) for row in datasets.get(kind, ())]
             keys: dict[str, str] = {}
@@ -2795,12 +3831,21 @@ class WhoScoredRepository:
                     f"catalog {kind} has duplicate records: "
                     f"raw={expected[kind]}, unique={len(materialised)}"
                 )
-            existing_rows = self.trino.execute_query(
-                f"SELECT COUNT(*) FROM "
-                f"{self.catalog}.{self.schema}.whoscored_{kind} "
-                f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
-            )
-            existing_count = int(existing_rows[0][0]) if existing_rows else 0
+            if self.uses_pyiceberg:
+                existing_count = len(
+                    self._scan_projected(
+                        f"whoscored_{kind}",
+                        ("record_key",),
+                        scope_filter={"_catalog_batch_id": discovery_batch_id},
+                    )
+                )
+            else:
+                existing_rows = self.trino.execute_query(
+                    f"SELECT COUNT(*) FROM "
+                    f"{self.catalog}.{self.schema}.whoscored_{kind} "
+                    f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
+                )
+                existing_count = int(existing_rows[0][0]) if existing_rows else 0
             if existing_count == expected[kind]:
                 continue
             if existing_count:
@@ -2811,23 +3856,42 @@ class WhoScoredRepository:
                 )
             if not materialised:
                 continue
-            self.writer.write_dataframe(
-                self._normalise_frame_types(
-                    pd.DataFrame(materialised), table=f"whoscored_{kind}"
-                ),
-                database=self.schema,
-                table=f"whoscored_{kind}",
-                source="whoscored",
-                # One PyIceberg Parquet append per table: ~135 chunked Trino
-                # VALUES inserts throttled by the shared TrinoBudget made the
-                # weekly discovery time out (2h) on a cold cache.
-                bulk_arrow=True,
+            normalized_cat_df = self._normalise_frame_types(
+                pd.DataFrame(materialised), table=f"whoscored_{kind}"
             )
-            rows = self.trino.execute_query(
-                f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_{kind} "
-                f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
-            )
-            physical = int(rows[0][0]) if rows else 0
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    f"whoscored_{kind}",
+                    normalized_cat_df,
+                    mode="upsert_scope",
+                    natural_key=("_catalog_batch_id", "record_key"),
+                    scope_filter={"_catalog_batch_id": discovery_batch_id},
+                    dedup_policy="fail_on_conflict",
+                    batch_id=discovery_batch_id,
+                )
+                physical = len(
+                    self._scan_projected(
+                        f"whoscored_{kind}",
+                        ("record_key",),
+                        scope_filter={"_catalog_batch_id": discovery_batch_id},
+                    )
+                )
+            else:
+                self.writer.write_dataframe(
+                    normalized_cat_df,
+                    database=self.schema,
+                    table=f"whoscored_{kind}",
+                    source="whoscored",
+                    # One PyIceberg Parquet append per table: ~135 chunked Trino
+                    # VALUES inserts throttled by the shared TrinoBudget made the
+                    # weekly discovery time out (2h) on a cold cache.
+                    bulk_arrow=True,
+                )
+                rows = self.trino.execute_query(
+                    f"SELECT COUNT(*) FROM {self.catalog}.{self.schema}.whoscored_{kind} "
+                    f"WHERE _catalog_batch_id = {_sql_string(discovery_batch_id)}"
+                )
+                physical = int(rows[0][0]) if rows else 0
             if physical != expected[kind]:
                 raise BatchConflict(
                     f"catalog {kind} batch {discovery_batch_id}: "
@@ -2835,42 +3899,53 @@ class WhoScoredRepository:
                 )
 
         now = _utc_now()
-        self.writer.write_dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "batch_id": discovery_batch_id,
-                        "payload_sha256": payload_sha256,
-                        "raw_uri": raw_uri,
-                        "raw_inputs_json": raw_inputs_json,
-                        "raw_provenance_sha256": raw_provenance_sha256,
-                        "discovery_mode": discovery_mode,
-                        "as_of_date": as_of_date,
-                        "parent_catalog_batch_id": parent_catalog_batch_id,
-                        "parent_catalog_payload_sha256": (
-                            parent_catalog_payload_sha256
-                        ),
-                        "parent_catalog_raw_provenance_sha256": (
-                            parent_catalog_raw_provenance_sha256
-                        ),
-                        "parser_version": PARSER_VERSION,
-                        "state": "success",
-                        "competitions_count": expected["competitions"],
-                        "seasons_count": expected["seasons"],
-                        "stages_count": expected["stages"],
-                        "quarantined_count": len(catalog.quarantined),
-                        "schema_fingerprint": fingerprint,
-                        "started_at": now,
-                        "completed_at": now,
-                        "error": None,
-                        "_entity_type": "catalog_manifest",
-                    }
-                ]
-            ),
-            database=self.schema,
-            table=CATALOG_MANIFEST_TABLE,
-            source="whoscored",
+        manifest_df = pd.DataFrame(
+            [
+                {
+                    "batch_id": discovery_batch_id,
+                    "payload_sha256": payload_sha256,
+                    "raw_uri": raw_uri,
+                    "raw_inputs_json": raw_inputs_json,
+                    "raw_provenance_sha256": raw_provenance_sha256,
+                    "discovery_mode": discovery_mode,
+                    "as_of_date": as_of_date,
+                    "parent_catalog_batch_id": parent_catalog_batch_id,
+                    "parent_catalog_payload_sha256": (
+                        parent_catalog_payload_sha256
+                    ),
+                    "parent_catalog_raw_provenance_sha256": (
+                        parent_catalog_raw_provenance_sha256
+                    ),
+                    "parser_version": PARSER_VERSION,
+                    "state": "success",
+                    "competitions_count": expected["competitions"],
+                    "seasons_count": expected["seasons"],
+                    "stages_count": expected["stages"],
+                    "quarantined_count": len(catalog.quarantined),
+                    "schema_fingerprint": fingerprint,
+                    "started_at": now,
+                    "completed_at": now,
+                    "error": None,
+                    "_entity_type": "catalog_manifest",
+                }
+            ]
         )
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(
+                CATALOG_MANIFEST_TABLE,
+                manifest_df,
+                mode="upsert_scope",
+                natural_key=("batch_id", "state"),
+                scope_filter={"batch_id": discovery_batch_id},
+                batch_id=discovery_batch_id,
+            )
+        else:
+            self.writer.write_dataframe(
+                manifest_df,
+                database=self.schema,
+                table=CATALOG_MANIFEST_TABLE,
+                source="whoscored",
+            )
         return discovery_batch_id
 
     def load_discovered_catalog(
@@ -2887,36 +3962,81 @@ class WhoScoredRepository:
         internally consistent SHA-256 identity. They are never accepted by a
         normal current-catalog read.
         """
-        if not self.trino.table_exists(self.schema, CATALOG_MANIFEST_TABLE):
-            raise LookupError("WhoScored discovered catalog is not initialized")
-        batch_filter = (
-            "" if batch_id is None else f"AND batch_id = {_sql_string(batch_id)} "
-        )
-        manifests = self.trino.execute_query(
-            f"SELECT batch_id FROM {self._catalog_manifest} "
-            f"WHERE state = 'success' {batch_filter}"
-            "ORDER BY completed_at DESC, _ingested_at DESC, batch_id DESC LIMIT 1"
-        )
-        if not manifests:
-            raise LookupError("WhoScored discovered catalog has no successful snapshot")
-        batch_id = str(manifests[0][0])
-        manifest = self._read_catalog_manifest(batch_id)
-        datasets: dict[str, list[dict[str, Any]]] = {}
-        for kind in ("competitions", "seasons", "stages"):
-            rows = self.trino.execute_query(
-                f"SELECT payload_json FROM "
-                f"{self.catalog}.{self.schema}.whoscored_{kind} "
-                f"WHERE _catalog_batch_id = {_sql_string(batch_id)} ORDER BY record_key"
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(CATALOG_MANIFEST_TABLE):
+                raise LookupError("WhoScored discovered catalog is not initialized")
+            filter_map: dict[str, Any] = {"state": "success"}
+            if batch_id is not None:
+                filter_map["batch_id"] = batch_id
+            manifest_candidates = self._scan_projected(
+                CATALOG_MANIFEST_TABLE,
+                ("batch_id", "completed_at", "_ingested_at"),
+                scope_filter=filter_map,
             )
-            decoded: list[dict[str, Any]] = []
-            for (payload,) in rows:
-                value = json.loads(str(payload))
-                if not isinstance(value, dict):
-                    raise BatchConflict(
-                        f"catalog {kind}/{batch_id} contains a non-object payload"
-                    )
-                decoded.append(value)
-            datasets[kind] = decoded
+            if not manifest_candidates:
+                raise LookupError(
+                    "WhoScored discovered catalog has no successful snapshot"
+                )
+            chosen = max(
+                manifest_candidates,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            batch_id = str(chosen["batch_id"])
+            manifest = self._read_catalog_manifest(batch_id)
+            datasets = {}
+            for kind in ("competitions", "seasons", "stages"):
+                scanned_rows = self._scan_projected(
+                    f"whoscored_{kind}",
+                    ("record_key", "payload_json"),
+                    scope_filter={"_catalog_batch_id": batch_id},
+                )
+                scanned_rows.sort(key=lambda r: str(r.get("record_key") or ""))
+                decoded = []
+                for item in scanned_rows:
+                    value = json.loads(str(item["payload_json"]))
+                    if not isinstance(value, dict):
+                        raise BatchConflict(
+                            f"catalog {kind}/{batch_id} contains a non-object payload"
+                        )
+                    decoded.append(value)
+                datasets[kind] = decoded
+        else:
+            if not self.trino.table_exists(self.schema, CATALOG_MANIFEST_TABLE):
+                raise LookupError("WhoScored discovered catalog is not initialized")
+            batch_filter = (
+                "" if batch_id is None else f"AND batch_id = {_sql_string(batch_id)} "
+            )
+            manifests = self.trino.execute_query(
+                f"SELECT batch_id FROM {self._catalog_manifest} "
+                f"WHERE state = 'success' {batch_filter}"
+                "ORDER BY completed_at DESC, _ingested_at DESC, batch_id DESC LIMIT 1"
+            )
+            if not manifests:
+                raise LookupError(
+                    "WhoScored discovered catalog has no successful snapshot"
+                )
+            batch_id = str(manifests[0][0])
+            manifest = self._read_catalog_manifest(batch_id)
+            datasets = {}
+            for kind in ("competitions", "seasons", "stages"):
+                rows = self.trino.execute_query(
+                    f"SELECT payload_json FROM "
+                    f"{self.catalog}.{self.schema}.whoscored_{kind} "
+                    f"WHERE _catalog_batch_id = {_sql_string(batch_id)} ORDER BY record_key"
+                )
+                decoded = []
+                for (payload,) in rows:
+                    value = json.loads(str(payload))
+                    if not isinstance(value, dict):
+                        raise BatchConflict(
+                            f"catalog {kind}/{batch_id} contains a non-object payload"
+                        )
+                    decoded.append(value)
+                datasets[kind] = decoded
         datasets = canonical_catalog_rows(datasets)
         catalog = WhoScoredCatalog.from_rows(datasets)
         actual = tuple(
@@ -2983,22 +4103,81 @@ class WhoScoredRepository:
         allow_legacy_parser_for_full_history: bool = False,
     ) -> dict[str, Any]:
         """Return verifiable provenance for one exact or latest snapshot."""
-        if not self.trino.table_exists(self.schema, CATALOG_MANIFEST_TABLE):
-            raise LookupError("WhoScored discovered catalog is not initialized")
-        batch_filter = (
-            "" if batch_id is None else f"AND batch_id = {_sql_string(batch_id)} "
-        )
-        rows = self.trino.execute_query(
-            f"SELECT batch_id, payload_sha256, parser_version, raw_uri, "
-            "raw_inputs_json, completed_at, discovery_mode, "
-            "raw_provenance_sha256, as_of_date, parent_catalog_batch_id, "
-            "parent_catalog_payload_sha256, "
-            "parent_catalog_raw_provenance_sha256, "
-            "COUNT(*) OVER (PARTITION BY batch_id) AS _identity_count "
-            f"FROM {self._catalog_manifest} WHERE state = 'success' "
-            f"{batch_filter}"
-            "ORDER BY completed_at DESC, _ingested_at DESC, batch_id DESC LIMIT 1"
-        )
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(CATALOG_MANIFEST_TABLE):
+                raise LookupError("WhoScored discovered catalog is not initialized")
+            filter_map: dict[str, Any] = {"state": "success"}
+            if batch_id is not None:
+                filter_map["batch_id"] = batch_id
+            scanned = self._scan_projected(
+                CATALOG_MANIFEST_TABLE,
+                (
+                    "batch_id",
+                    "payload_sha256",
+                    "parser_version",
+                    "raw_uri",
+                    "raw_inputs_json",
+                    "completed_at",
+                    "_ingested_at",
+                    "discovery_mode",
+                    "raw_provenance_sha256",
+                    "as_of_date",
+                    "parent_catalog_batch_id",
+                    "parent_catalog_payload_sha256",
+                    "parent_catalog_raw_provenance_sha256",
+                ),
+                scope_filter=filter_map,
+            )
+            if not scanned:
+                raise LookupError(
+                    "WhoScored discovered catalog has no successful snapshot"
+                )
+            chosen = max(
+                scanned,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            chosen_bid = str(chosen["batch_id"])
+            id_count = sum(
+                1 for r in scanned if str(r.get("batch_id") or "") == chosen_bid
+            )
+            rows = [
+                (
+                    chosen["batch_id"],
+                    chosen["payload_sha256"],
+                    chosen["parser_version"],
+                    chosen["raw_uri"],
+                    chosen["raw_inputs_json"],
+                    chosen["completed_at"],
+                    chosen["discovery_mode"],
+                    chosen["raw_provenance_sha256"],
+                    chosen["as_of_date"],
+                    chosen["parent_catalog_batch_id"],
+                    chosen["parent_catalog_payload_sha256"],
+                    chosen["parent_catalog_raw_provenance_sha256"],
+                    id_count,
+                )
+            ]
+        else:
+            if not self.trino.table_exists(self.schema, CATALOG_MANIFEST_TABLE):
+                raise LookupError("WhoScored discovered catalog is not initialized")
+            batch_filter = (
+                "" if batch_id is None else f"AND batch_id = {_sql_string(batch_id)} "
+            )
+            rows = self.trino.execute_query(
+                f"SELECT batch_id, payload_sha256, parser_version, raw_uri, "
+                "raw_inputs_json, completed_at, discovery_mode, "
+                "raw_provenance_sha256, as_of_date, parent_catalog_batch_id, "
+                "parent_catalog_payload_sha256, "
+                "parent_catalog_raw_provenance_sha256, "
+                "COUNT(*) OVER (PARTITION BY batch_id) AS _identity_count "
+                f"FROM {self._catalog_manifest} WHERE state = 'success' "
+                f"{batch_filter}"
+                "ORDER BY completed_at DESC, _ingested_at DESC, batch_id DESC LIMIT 1"
+            )
         if not rows:
             raise LookupError("WhoScored discovered catalog has no successful snapshot")
         row = rows[0]
@@ -3076,6 +4255,9 @@ class WhoScoredRepository:
         """Create the append-only preview payload and its logical commit log."""
         for table in PREVIEW_DATASET_TABLES.values():
             self._ensure_business_table_contract(table)
+        if self.uses_pyiceberg:
+            self._ensure_pyiceberg_contract(PREVIEW_MANIFEST_TABLE)
+            return
 
         self.trino._execute(
             f"""
@@ -3131,6 +4313,14 @@ class WhoScoredRepository:
                 )
 
     def _ensure_profile_schema(self, *, create_views: bool = True) -> None:
+        if self.uses_pyiceberg:
+            self._ensure_business_table_contract(PROFILE_VERSIONS_TABLE)
+            self._ensure_pyiceberg_contract(PROFILE_MANIFEST_TABLE)
+            self._ensure_business_table_contract(
+                "whoscored_player_stage_participations"
+            )
+            self._ensure_business_table_contract("whoscored_player_characteristics")
+            return
         versions = f"{self.catalog}.{self.schema}.{PROFILE_VERSIONS_TABLE}"
         manifest = f"{self.catalog}.{self.schema}.{PROFILE_MANIFEST_TABLE}"
         self._ensure_business_table_contract(PROFILE_VERSIONS_TABLE)
@@ -3413,6 +4603,88 @@ class WhoScoredRepository:
             LIMIT {limit}
             """
 
+    def _evaluate_profile_candidates_pyiceberg(
+        self,
+        *,
+        scopes: Sequence[WhoScoredScope],
+        once: bool = False,
+        now: Optional[datetime] = None,
+    ) -> list[int]:
+        selected = tuple(
+            dict.fromkeys((scope.competition_id, scope.season_id) for scope in scopes)
+        )
+        if not selected:
+            return []
+        roster_ids = self._roster_player_ids_pyiceberg(scopes)
+        if not roster_ids:
+            return []
+        latest_by_player, _ = self._profile_manifest_indexes_pyiceberg()
+        moment = _naive_utc(now) or _utc_now()
+        epoch = datetime(1970, 1, 1)
+        refresh_cutoff = moment - timedelta(days=PROFILE_REFRESH_DAYS)
+
+        ranked: list[tuple[int, datetime, int]] = []
+        for pid in roster_ids:
+            m = latest_by_player.get(pid)
+            eligible = False
+            if m is None:
+                eligible = True
+            else:
+                st = m.get("state")
+                pbatch = m.get("_profile_batch_id")
+                fetched = _naive_utc(m.get("fetched_at")) or epoch
+                if st == "success":
+                    needs_refresh = False if once else (fetched <= refresh_cutoff)
+                    if (
+                        pbatch is None
+                        or not str(pbatch).startswith("wspr2-")
+                        or m.get("raw_uri") is None
+                        or m.get("payload_sha256") is None
+                        or m.get("parser_version") != PARSER_VERSION
+                        or needs_refresh
+                    ):
+                        eligible = True
+                elif st == "retryable":
+                    retry_after = _naive_utc(m.get("retry_after")) or epoch
+                    if retry_after <= moment:
+                        eligible = True
+                elif st == "parse_failed":
+                    if m.get("parser_version") != PARSER_VERSION:
+                        eligible = True
+                elif st == "not_available":
+                    http_status = (
+                        int(m["http_status"])
+                        if m.get("http_status") is not None
+                        else 0
+                    )
+                    if (
+                        m.get("parser_version") != PARSER_VERSION
+                        or m.get("availability_version") != MATCH_AVAILABILITY_VERSION
+                        or m.get("failure_code") is None
+                        or (
+                            m.get("raw_uri") is None
+                            and http_status not in (404, 410)
+                        )
+                    ):
+                        eligible = True
+            if not eligible:
+                continue
+            if m is None:
+                prio = 0
+                cand_fetched = epoch
+            else:
+                pbatch = m.get("_profile_batch_id")
+                prio = (
+                    1
+                    if (pbatch is None or not str(pbatch).startswith("wspr2-"))
+                    else 2
+                )
+                cand_fetched = _naive_utc(m.get("fetched_at")) or epoch
+            ranked.append((prio, cand_fetched, pid))
+
+        ranked.sort()
+        return [pid for _prio, _fetched, pid in ranked]
+
     def list_profile_parser_replays(self, player_ids: Iterable[int]) -> set[int]:
         """Players whose latest attempt holds page bytes of another parser.
 
@@ -3420,7 +4692,22 @@ class WhoScoredRepository:
         rereads the raw cache regardless of its age instead of the source.
         """
         ids = sorted({int(value) for value in player_ids})
-        if not ids or not self.trino.table_exists(self.schema, PROFILE_MANIFEST_TABLE):
+        if not ids:
+            return set()
+        if self.uses_pyiceberg:
+            _, latest_fetched = self._profile_manifest_indexes_pyiceberg()
+            replays: set[int] = set()
+            for pid in ids:
+                m = latest_fetched.get(pid)
+                if (
+                    m is not None
+                    and m.get("state") in {"success", "parse_failed"}
+                    and m.get("raw_uri") is not None
+                    and m.get("parser_version") != PARSER_VERSION
+                ):
+                    replays.add(pid)
+            return replays
+        if not self.trino.table_exists(self.schema, PROFILE_MANIFEST_TABLE):
             return set()
         rows = self.trino.execute_query(
             "SELECT player_id FROM ("
@@ -3440,11 +4727,18 @@ class WhoScoredRepository:
         scopes: Sequence[WhoScoredScope],
         limit: int = 500,
         once: bool = False,
+        now: Optional[datetime] = None,
     ) -> list[int]:
         """Return a bounded prefix of the canonical daily candidate set."""
 
         if int(limit) < 0:
             raise ValueError("profile candidate limit must be non-negative")
+        if int(limit) == 0 or not scopes:
+            return []
+        if self.uses_pyiceberg:
+            return self._evaluate_profile_candidates_pyiceberg(
+                scopes=scopes, once=once, now=now
+            )[: int(limit)]
         query = self._profile_candidate_query(
             catalog=self.catalog,
             schema=self.schema,
@@ -3463,6 +4757,7 @@ class WhoScoredRepository:
         *,
         scopes: Sequence[WhoScoredScope],
         hard_cap: int = MAX_DAILY_PROFILE_CANDIDATES,
+        now: Optional[datetime] = None,
     ) -> ProfileCandidateSnapshot:
         """Freeze every currently due profile or fail before source traffic.
 
@@ -3474,6 +4769,19 @@ class WhoScoredRepository:
 
         if type(hard_cap) is not int or not 1 <= hard_cap <= 3_000:
             raise ValueError("profile candidate hard cap must be in 1..3000")
+        if self.uses_pyiceberg:
+            candidates = self._evaluate_profile_candidates_pyiceberg(
+                scopes=scopes, once=False, now=now
+            )
+            count = len(candidates)
+            if count > hard_cap:
+                raise ProfileCandidateCapacityExceeded(count=count, hard_cap=hard_cap)
+            player_ids_tuple = tuple(sorted(candidates))
+            return ProfileCandidateSnapshot(
+                player_ids=player_ids_tuple,
+                count=count,
+                payload_sha256=profile_candidate_payload_sha256(player_ids_tuple),
+            )
         query = self._profile_candidate_query(
             catalog=self.catalog,
             schema=self.schema,
@@ -3531,6 +4839,8 @@ class WhoScoredRepository:
         )
         if not selected:
             return []
+        if self.uses_pyiceberg:
+            return sorted(self._roster_player_ids_pyiceberg(scopes))
         roster = f"{self.catalog}.{self.schema}.whoscored_player_roster"
         scope_filter = " OR ".join(
             f"(league = {_sql_string(league)} AND season = {_sql_string(season)})"
@@ -3630,8 +4940,12 @@ class WhoScoredRepository:
     def write_profile_failure_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
         if not rows:
             return
+        df = pd.DataFrame(rows).astype({"http_status": "Int64"})
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(PROFILE_MANIFEST_TABLE, df, mode="append")
+            return
         self.writer.write_dataframe(
-            pd.DataFrame(rows).astype({"http_status": "Int64"}),
+            df,
             database=self.schema,
             table=PROFILE_MANIFEST_TABLE,
             partition_spec=[("player_id", "bucket(32)")],
@@ -3653,43 +4967,107 @@ class WhoScoredRepository:
         digest = event_type_dictionary_sha256(event_types)
         table = f"{self.catalog}.{self.schema}.{EVENT_TYPE_DICTIONARY_TABLE}"
         if self._event_type_dictionaries is None:
-            rows = self.trino.execute_query(
-                f"SELECT DISTINCT dictionary_sha256 FROM {table}"
-            )
-            self._event_type_dictionaries = {str(row[0]) for row in rows}
+            if self.uses_pyiceberg:
+                existing_dicts = self._scan_projected(
+                    EVENT_TYPE_DICTIONARY_TABLE, ("dictionary_sha256",)
+                )
+                self._event_type_dictionaries = {
+                    str(r["dictionary_sha256"])
+                    for r in existing_dicts
+                    if r.get("dictionary_sha256") is not None
+                }
+            else:
+                rows = self.trino.execute_query(
+                    f"SELECT DISTINCT dictionary_sha256 FROM {table}"
+                )
+                self._event_type_dictionaries = {str(row[0]) for row in rows}
         if digest in self._event_type_dictionaries:
             return False
-        self.writer.write_dataframe(
-            self._normalise_frame_types(
-                pd.DataFrame(
-                    [
-                        {
-                            "dictionary_sha256": digest,
-                            "event_type_code": int(code),
-                            "event_type_name": str(name),
-                            "first_seen_game_id": int(game_id),
-                            "parser_version": parser_version,
-                            "source_raw_json": canonical_json({str(name): int(code)}),
-                            "source_schema_fingerprint": schema_fingerprint(
-                                {str(name): int(code)}
-                            ),
-                            "_entity_type": "event_type_dictionary",
-                        }
-                        for name, code in sorted(
-                            event_types.items(), key=lambda item: item[1]
-                        )
-                    ]
-                ),
-                table=EVENT_TYPE_DICTIONARY_TABLE,
+        dict_df = self._normalise_frame_types(
+            pd.DataFrame(
+                [
+                    {
+                        "dictionary_sha256": digest,
+                        "event_type_code": int(code),
+                        "event_type_name": str(name),
+                        "first_seen_game_id": int(game_id),
+                        "parser_version": parser_version,
+                        "source_raw_json": canonical_json({str(name): int(code)}),
+                        "source_schema_fingerprint": schema_fingerprint(
+                            {str(name): int(code)}
+                        ),
+                        "_entity_type": "event_type_dictionary",
+                    }
+                    for name, code in sorted(
+                        event_types.items(), key=lambda item: item[1]
+                    )
+                ]
             ),
-            database=self.schema,
             table=EVENT_TYPE_DICTIONARY_TABLE,
-            source="whoscored",
         )
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(
+                EVENT_TYPE_DICTIONARY_TABLE,
+                dict_df,
+                mode="upsert_scope",
+                natural_key=("dictionary_sha256", "event_type_code"),
+                scope_filter={"dictionary_sha256": digest},
+                batch_id=f"dict-{digest[:16]}",
+            )
+        else:
+            self.writer.write_dataframe(
+                dict_df,
+                database=self.schema,
+                table=EVENT_TYPE_DICTIONARY_TABLE,
+                source="whoscored",
+            )
         self._event_type_dictionaries.add(digest)
         return True
 
-    def _profile_characteristic_counts(self, quoted_batches: str) -> dict[str, int]:
+    def _profile_batch_counts_pyiceberg(
+        self, table: str, batch_ids: Sequence[str]
+    ) -> dict[str, int]:
+        wanted = set(batch_ids)
+        if not wanted or not self._iceberg_table_exists(table):
+            return {}
+        counts: dict[str, int] = {}
+        for item in self._scan_projected(table, ("_profile_batch_id",)):
+            bid = item.get("_profile_batch_id")
+            if bid in wanted:
+                sbid = str(bid)
+                counts[sbid] = counts.get(sbid, 0) + 1
+        return counts
+
+    def _profile_version_identities_pyiceberg(
+        self, batch_ids: Sequence[str]
+    ) -> list[tuple[str, int, str, str, int]]:
+        wanted = set(batch_ids)
+        if not wanted or not self._iceberg_table_exists(PROFILE_VERSIONS_TABLE):
+            return []
+        grouped: dict[tuple[str, int, str, str], int] = {}
+        for item in self._scan_projected(
+            PROFILE_VERSIONS_TABLE,
+            ("_profile_batch_id", "player_id", "payload_sha256", "parser_version"),
+        ):
+            bid = item.get("_profile_batch_id")
+            if bid not in wanted:
+                continue
+            key = (
+                str(bid),
+                int(item["player_id"]),
+                str(item["payload_sha256"]),
+                str(item["parser_version"]),
+            )
+            grouped[key] = grouped.get(key, 0) + 1
+        return [(*key, count) for key, count in grouped.items()]
+
+    def _profile_characteristic_counts(
+        self, quoted_batches: str, *, batch_ids: Optional[Sequence[str]] = None
+    ) -> dict[str, int]:
+        if self.uses_pyiceberg:
+            return self._profile_batch_counts_pyiceberg(
+                "whoscored_player_characteristics", batch_ids or ()
+            )
         if not self.trino.table_exists(
             self.schema, "whoscored_player_characteristics"
         ):
@@ -3746,12 +5124,17 @@ class WhoScoredRepository:
         quoted_batches = ",".join(_sql_string(value) for value in batch_ids)
         versions = f"{self.catalog}.{self.schema}.{PROFILE_VERSIONS_TABLE}"
         manifest = f"{self.catalog}.{self.schema}.{PROFILE_MANIFEST_TABLE}"
-        physical_rows = self.trino.execute_query(
-            f"SELECT _profile_batch_id, player_id, payload_sha256, "
-            f"parser_version, COUNT(*) FROM {versions} "
-            f"WHERE _profile_batch_id IN ({quoted_batches}) "
-            "GROUP BY _profile_batch_id, player_id, payload_sha256, parser_version"
-        )
+        if self.uses_pyiceberg:
+            physical_rows: Sequence[Any] = self._profile_version_identities_pyiceberg(
+                batch_ids
+            )
+        else:
+            physical_rows = self.trino.execute_query(
+                f"SELECT _profile_batch_id, player_id, payload_sha256, "
+                f"parser_version, COUNT(*) FROM {versions} "
+                f"WHERE _profile_batch_id IN ({quoted_batches}) "
+                "GROUP BY _profile_batch_id, player_id, payload_sha256, parser_version"
+            )
         physical: dict[str, int] = {}
         for row in physical_rows:
             batch_id = str(row[0])
@@ -3769,13 +5152,42 @@ class WhoScoredRepository:
             if count > 1:
                 raise BatchConflict(f"profile batch {batch_id} has {count} rows")
 
-        success_rows = self.trino.execute_query(
-            f"SELECT _profile_batch_id, player_id, payload_sha256, "
-            "parser_version, MAX(COALESCE(participations_count, 0)) "
-            f"FROM {manifest} WHERE _profile_batch_id IN ({quoted_batches}) "
-            "AND state = 'success' GROUP BY _profile_batch_id, player_id, "
-            "payload_sha256, parser_version"
-        )
+        if self.uses_pyiceberg:
+            wanted_set = set(batch_ids)
+            grouped_success: dict[tuple[str, int, str, str], int] = {}
+            for item in self._scan_projected(
+                PROFILE_MANIFEST_TABLE,
+                (
+                    "_profile_batch_id",
+                    "player_id",
+                    "payload_sha256",
+                    "parser_version",
+                    "participations_count",
+                ),
+                scope_filter={"state": "success"},
+            ):
+                bid = item.get("_profile_batch_id")
+                if bid not in wanted_set:
+                    continue
+                skey = (
+                    str(bid),
+                    int(item["player_id"]),
+                    str(item["payload_sha256"]),
+                    str(item["parser_version"]),
+                )
+                pcount = int(item.get("participations_count") or 0)
+                grouped_success[skey] = max(grouped_success.get(skey, 0), pcount)
+            success_rows: Sequence[Any] = [
+                (*skey, pcount) for skey, pcount in grouped_success.items()
+            ]
+        else:
+            success_rows = self.trino.execute_query(
+                f"SELECT _profile_batch_id, player_id, payload_sha256, "
+                "parser_version, MAX(COALESCE(participations_count, 0)) "
+                f"FROM {manifest} WHERE _profile_batch_id IN ({quoted_batches}) "
+                "AND state = 'success' GROUP BY _profile_batch_id, player_id, "
+                "payload_sha256, parser_version"
+            )
         successes: dict[str, int] = {}
         for row in success_rows:
             batch_id = str(row[0])
@@ -3790,7 +5202,11 @@ class WhoScoredRepository:
                 )
             successes[batch_id] = int(row[4])
         participation_counts: dict[str, int] = {}
-        if self.trino.table_exists(
+        if self.uses_pyiceberg:
+            participation_counts = self._profile_batch_counts_pyiceberg(
+                "whoscored_player_stage_participations", batch_ids
+            )
+        elif self.trino.table_exists(
             self.schema, "whoscored_player_stage_participations"
         ):
             participation_rows_existing = self.trino.execute_query(
@@ -3805,7 +5221,7 @@ class WhoScoredRepository:
         # A batch identity pins the payload and parser, so a commit without
         # characteristics has nothing to write or verify.
         characteristic_counts = (
-            self._profile_characteristic_counts(quoted_batches)
+            self._profile_characteristic_counts(quoted_batches, batch_ids=batch_ids)
             if any(commit.characteristics for commit in ordered)
             else {}
         )
@@ -3898,39 +5314,57 @@ class WhoScoredRepository:
                 participation_rows.append(row)
 
         if version_rows:
-            self.writer.write_dataframe(
-                self._normalise_frame_types(
-                    pd.DataFrame(version_rows), table=PROFILE_VERSIONS_TABLE
-                ),
-                database=self.schema,
-                table=PROFILE_VERSIONS_TABLE,
-                partition_spec=[("player_id", "bucket(32)")],
-                source="whoscored",
+            norm_versions = self._normalise_frame_types(
+                pd.DataFrame(version_rows), table=PROFILE_VERSIONS_TABLE
             )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    PROFILE_VERSIONS_TABLE, norm_versions, mode="append"
+                )
+            else:
+                self.writer.write_dataframe(
+                    norm_versions,
+                    database=self.schema,
+                    table=PROFILE_VERSIONS_TABLE,
+                    partition_spec=[("player_id", "bucket(32)")],
+                    source="whoscored",
+                )
         if participation_rows:
-            self.writer.write_dataframe(
-                self._normalise_frame_types(
-                    pd.DataFrame(participation_rows),
-                    table="whoscored_player_stage_participations",
-                ),
-                database=self.schema,
+            norm_parts = self._normalise_frame_types(
+                pd.DataFrame(participation_rows),
                 table="whoscored_player_stage_participations",
-                partition_spec=[("player_id", "bucket(32)")],
-                source="whoscored",
             )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    "whoscored_player_stage_participations", norm_parts, mode="append"
+                )
+            else:
+                self.writer.write_dataframe(
+                    norm_parts,
+                    database=self.schema,
+                    table="whoscored_player_stage_participations",
+                    partition_spec=[("player_id", "bucket(32)")],
+                    source="whoscored",
+                )
         if characteristic_rows:
-            self.writer.write_dataframe(
-                self._normalise_frame_types(
-                    pd.DataFrame(characteristic_rows),
-                    table="whoscored_player_characteristics",
-                ),
-                database=self.schema,
+            norm_chars = self._normalise_frame_types(
+                pd.DataFrame(characteristic_rows),
                 table="whoscored_player_characteristics",
-                partition_spec=[("player_id", "bucket(32)")],
-                source="whoscored",
             )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    "whoscored_player_characteristics", norm_chars, mode="append"
+                )
+            else:
+                self.writer.write_dataframe(
+                    norm_chars,
+                    database=self.schema,
+                    table="whoscored_player_characteristics",
+                    partition_spec=[("player_id", "bucket(32)")],
+                    source="whoscored",
+                )
             verified_characteristics = self._profile_characteristic_counts(
-                quoted_batches
+                quoted_batches, batch_ids=batch_ids
             )
             for commit in ordered:
                 actual = verified_characteristics.get(commit.batch_id, 0)
@@ -3940,12 +5374,15 @@ class WhoScoredRepository:
                         f"{actual}, expected {len(commit.characteristics)}"
                     )
 
-        verified_rows = self.trino.execute_query(
-            f"SELECT _profile_batch_id, player_id, payload_sha256, "
-            f"parser_version, COUNT(*) FROM {versions} "
-            f"WHERE _profile_batch_id IN ({quoted_batches}) "
-            "GROUP BY _profile_batch_id, player_id, payload_sha256, parser_version"
-        )
+        if self.uses_pyiceberg:
+            verified_rows = self._profile_version_identities_pyiceberg(batch_ids)
+        else:
+            verified_rows = self.trino.execute_query(
+                f"SELECT _profile_batch_id, player_id, payload_sha256, "
+                f"parser_version, COUNT(*) FROM {versions} "
+                f"WHERE _profile_batch_id IN ({quoted_batches}) "
+                "GROUP BY _profile_batch_id, player_id, payload_sha256, parser_version"
+            )
         verified: dict[str, int] = {}
         for row in verified_rows:
             batch_id = str(row[0])
@@ -3971,7 +5408,19 @@ class WhoScoredRepository:
                     f"profile {identity} physical count is "
                     f"{verified.get(commit.batch_id, 0)}"
                 )
-        if self.trino.table_exists(
+        if self.uses_pyiceberg:
+            verified_participations = self._profile_batch_counts_pyiceberg(
+                "whoscored_player_stage_participations", batch_ids
+            )
+            for commit in ordered:
+                expected = len(commit.participations)
+                actual = verified_participations.get(commit.batch_id, 0)
+                if actual != expected:
+                    raise BatchConflict(
+                        f"profile {commit.player_id} participation count is "
+                        f"{actual}, expected {expected}"
+                    )
+        elif self.trino.table_exists(
             self.schema, "whoscored_player_stage_participations"
         ):
             rows = self.trino.execute_query(
@@ -3996,16 +5445,32 @@ class WhoScoredRepository:
         # duplicating the physical version.  It must also supersede a newer
         # retryable/parse_failed attempt which recovered to the same payload.
         # Conversely, a retry after that heartbeat must remain idempotent.
-        player_ids_sql = ",".join(str(int(commit.player_id)) for commit in ordered)
-        latest_rows = self.trino.execute_query(
-            "SELECT player_id, payload_sha256, parser_version, state, "
-            "_profile_batch_id, fetched_at FROM ("
-            "SELECT m.*, ROW_NUMBER() OVER (PARTITION BY player_id "
-            "ORDER BY fetched_at DESC, _ingested_at DESC, _batch_id DESC) AS rn "
-            f"FROM {manifest} m WHERE player_id IN ({player_ids_sql})"
-            ") WHERE rn = 1"
-        )
-        latest_by_player = {int(row[0]): row for row in latest_rows}
+        if self.uses_pyiceberg:
+            _, latest_fetched_map = self._profile_manifest_indexes_pyiceberg()
+            latest_by_player: dict[int, Sequence[Any]] = {}
+            for commit in ordered:
+                pid = int(commit.player_id)
+                item = latest_fetched_map.get(pid)
+                if item is not None:
+                    latest_by_player[pid] = (
+                        pid,
+                        item.get("payload_sha256"),
+                        item.get("parser_version"),
+                        item.get("state"),
+                        item.get("_profile_batch_id"),
+                        item.get("fetched_at"),
+                    )
+        else:
+            player_ids_sql = ",".join(str(int(commit.player_id)) for commit in ordered)
+            latest_rows = self.trino.execute_query(
+                "SELECT player_id, payload_sha256, parser_version, state, "
+                "_profile_batch_id, fetched_at FROM ("
+                "SELECT m.*, ROW_NUMBER() OVER (PARTITION BY player_id "
+                "ORDER BY fetched_at DESC, _ingested_at DESC, _batch_id DESC) AS rn "
+                f"FROM {manifest} m WHERE player_id IN ({player_ids_sql})"
+                ") WHERE rn = 1"
+            )
+            latest_by_player = {int(row[0]): row for row in latest_rows}
         refresh_cutoff = now - timedelta(days=PROFILE_REFRESH_DAYS)
 
         manifest_rows: list[dict[str, Any]] = []
@@ -4068,16 +5533,23 @@ class WhoScoredRepository:
                 }
             )
         if manifest_rows:
-            self.writer.write_dataframe(
-                pd.DataFrame(manifest_rows),
-                database=self.schema,
-                table=PROFILE_MANIFEST_TABLE,
-                partition_spec=[("player_id", "bucket(32)")],
-                source="whoscored",
-            )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    PROFILE_MANIFEST_TABLE, manifest_rows, mode="append"
+                )
+            else:
+                self.writer.write_dataframe(
+                    pd.DataFrame(manifest_rows),
+                    database=self.schema,
+                    table=PROFILE_MANIFEST_TABLE,
+                    partition_spec=[("player_id", "bucket(32)")],
+                    source="whoscored",
+                )
         return tuple(commit.batch_id for commit in ordered)
 
     def _create_current_views(self) -> None:
+        if self.uses_pyiceberg:
+            return
         latest = f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest"
         latest_success = (
             f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest_success"
@@ -4217,6 +5689,7 @@ class WhoScoredRepository:
         include_all_completed: bool = False,
         include_exact_count: bool = False,
         lane: Optional[str] = None,
+        now: Optional[datetime] = None,
     ) -> list[MatchCandidate]:
         """Return completed games without a successful manifest commit.
 
@@ -4253,12 +5726,6 @@ class WhoScoredRepository:
             raise ValueError("unknown match lane")
         if lane is not None and (match_ids is not None or include_success or include_all_completed):
             raise ValueError("lane requires journal candidate policy")
-        lane_filter = ""
-        if lane is not None:
-            operator = "<" if lane == "history" else ">="
-            lane_filter = (f" AND s.date {operator} CAST("
-                           "CURRENT_TIMESTAMP - INTERVAL '7' DAY AS TIMESTAMP)")
-        latest = f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest"
         explicit_ids = match_ids is not None
         ids = [int(value) for value in (match_ids or [])]
         if explicit_ids and not ids:
@@ -4266,6 +5733,31 @@ class WhoScoredRepository:
         if include_success and not ids and not include_all_completed:
             raise ValueError("include_success requires explicit match_ids")
         daily = not explicit_ids and not include_success and not include_all_completed
+        if limit is not None and int(limit) < 0:
+            raise ValueError("match candidate limit must be non-negative")
+
+        if self.uses_pyiceberg:
+            return self._list_match_candidates_pyiceberg(
+                league,
+                season,
+                ids=ids,
+                explicit_ids=explicit_ids,
+                limit=limit,
+                include_success=include_success,
+                include_failed=include_failed,
+                include_all_completed=include_all_completed,
+                include_exact_count=include_exact_count,
+                lane=lane,
+                daily=daily,
+                now=now,
+            )
+
+        lane_filter = ""
+        if lane is not None:
+            operator = "<" if lane == "history" else ">="
+            lane_filter = (f" AND s.date {operator} CAST("
+                           "CURRENT_TIMESTAMP - INTERVAL '7' DAY AS TIMESTAMP)")
+        latest = f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest"
         id_filter = ""
         if ids:
             id_filter = (
@@ -4273,8 +5765,6 @@ class WhoScoredRepository:
                 + ",".join(str(value) for value in ids)
                 + ")"
             )
-        if limit is not None and int(limit) < 0:
-            raise ValueError("match candidate limit must be non-negative")
         limit_sql = f" LIMIT {int(limit)}" if limit is not None else ""
         # ``COUNT(*) OVER ()`` evaluates before ``LIMIT``, so every returned row
         # carries the exact pre-truncation backlog size (identical on each row).
@@ -4549,14 +6039,613 @@ class WhoScoredRepository:
             for row in rows
         ]
 
+    def _list_match_candidates_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        ids: Sequence[int],
+        explicit_ids: bool,
+        limit: Optional[int],
+        include_success: bool,
+        include_failed: bool,
+        include_all_completed: bool,
+        include_exact_count: bool,
+        lane: Optional[str],
+        daily: bool,
+        now: Optional[datetime],
+    ) -> list[MatchCandidate]:
+        moment = _naive_utc(now) or _utc_now()
+        epoch = datetime(1970, 1, 1)
+        id_set = set(ids)
+        sched_rows = self._current_schedule_rows_pyiceberg(
+            league,
+            season,
+            (
+                "game_id",
+                "league",
+                "season",
+                "game",
+                "date",
+                "status",
+                "match_is_opta",
+                "is_lineup_confirmed",
+                "home_score",
+                "away_score",
+                "stage_id",
+            ),
+        )
+        if not sched_rows:
+            return []
+        latest_by_game, na_counts = self._latest_match_manifests_pyiceberg(
+            league, season
+        )
+
+        stage_info: dict[Any, tuple[str, Optional[datetime]]] = {}
+        if daily:
+            by_stage: dict[Any, list[dict[str, Any]]] = {}
+            for s in sched_rows:
+                sid = int(s["stage_id"]) if s.get("stage_id") is not None else None
+                by_stage.setdefault(sid, []).append(s)
+            for sid, grp in by_stage.items():
+                success_cnt = 0
+                confirmed_na_cnt = 0
+                played_confirmed_cnt = 0
+                last_na_at: Optional[datetime] = None
+                for s in grp:
+                    st_val = int(s["status"]) if s.get("status") is not None else None
+                    conf = s.get("is_lineup_confirmed") is True
+                    if st_val == 6 and conf:
+                        played_confirmed_cnt += 1
+                    raw_gid = s.get("game_id")
+                    m = (
+                        latest_by_game.get(int(raw_gid))
+                        if raw_gid is not None
+                        else None
+                    )
+                    if m is None:
+                        continue
+                    m_st = m.get("state")
+                    if m_st == "success":
+                        success_cnt += 1
+                    elif m_st == "not_available":
+                        if conf:
+                            confirmed_na_cnt += 1
+                        na_ts = _naive_utc(
+                            m.get("fetched_at") or m.get("completed_at")
+                        )
+                        if na_ts is not None and (
+                            last_na_at is None or na_ts > last_na_at
+                        ):
+                            last_na_at = na_ts
+                threshold = 1 if played_confirmed_cnt <= 1 else 2
+                if success_cnt > 0:
+                    avail = "available"
+                elif confirmed_na_cnt >= threshold:
+                    avail = "unavailable"
+                else:
+                    avail = "unknown"
+                stage_info[sid] = (avail, last_na_at)
+
+        lane_cutoff = moment - timedelta(days=7)
+        grace_cutoff = moment - timedelta(hours=3)
+        eligible: list[dict[str, Any]] = []
+        for s in sched_rows:
+            if s.get("game_id") is None:
+                continue
+            gid = int(s["game_id"])
+            if id_set and gid not in id_set:
+                continue
+            kickoff = _naive_utc(s.get("date"))
+            if lane is not None:
+                if kickoff is None:
+                    continue
+                if lane == "history" and not (kickoff < lane_cutoff):
+                    continue
+                if lane == "current" and not (kickoff >= lane_cutoff):
+                    continue
+            st_val = int(s["status"]) if s.get("status") is not None else None
+            if daily:
+                if not (st_val == 6 and s.get("is_lineup_confirmed") is True):
+                    continue
+            else:
+                if not (
+                    st_val == 6
+                    or (
+                        st_val == 1
+                        and s.get("home_score") is not None
+                        and s.get("away_score") is not None
+                        and kickoff is not None
+                        and kickoff <= grace_cutoff
+                    )
+                ):
+                    continue
+
+            m = latest_by_game.get(gid)
+            m_state = str(m.get("state") or "") if m is not None else ""
+            m_attempt = (
+                int(m["attempt_no"])
+                if (m is not None and m.get("attempt_no") is not None)
+                else 0
+            )
+
+            if include_all_completed:
+                if not explicit_ids:
+                    if m_state == "retryable" and m_attempt >= int(
+                        DAILY_RETRYABLE_MAX_ATTEMPTS
+                    ):
+                        continue
+                    if (
+                        m_state == "terminal"
+                        and str(m.get("failure_code") or "") == "truncated"
+                    ):
+                        continue
+            elif not include_success:
+                ok = False
+                if m is None:
+                    ok = True
+                elif m_state == "success":
+                    b = m.get("batch_id")
+                    if (
+                        b is None
+                        or not str(b).startswith("ws2-")
+                        or m.get("raw_uri") is None
+                        or m.get("payload_sha256") is None
+                        or m.get("parser_version") != PARSER_VERSION
+                    ):
+                        ok = True
+                elif m_state == "retryable":
+                    retry_after = _naive_utc(m.get("retry_after")) or epoch
+                    if retry_after <= moment and (
+                        not daily or m_attempt < int(DAILY_RETRYABLE_MAX_ATTEMPTS)
+                    ):
+                        ok = True
+                elif m_state == "parse_failed":
+                    if (
+                        m.get("parser_version") != PARSER_VERSION
+                        or m.get("availability_version") != MATCH_AVAILABILITY_VERSION
+                        or str(m.get("payload_sha256") or "")
+                        in _RECOVERABLE_PARSE_FAILED_SHA256S
+                    ):
+                        ok = True
+                if not ok and daily and m_state == "not_available":
+                    ok = True
+                if not ok and include_failed and m_state in {
+                    "terminal",
+                    "parse_failed",
+                }:
+                    ok = True
+                if not ok:
+                    continue
+
+            sid = int(s["stage_id"]) if s.get("stage_id") is not None else None
+            attempt_no = (m_attempt + 1) if m_state == "retryable" else 1
+            prev_failure = (
+                (
+                    str(m["failure_code"])
+                    if (m is not None and m.get("failure_code") is not None)
+                    else None
+                )
+                if m_state in {"retryable", "terminal"}
+                else None
+            )
+            p_replay = bool(
+                daily
+                and m is not None
+                and m_state in {"success", "parse_failed"}
+                and m.get("parser_version") != PARSER_VERSION
+            )
+            eligible.append(
+                {
+                    "game_id": gid,
+                    "league": str(s.get("league") or league),
+                    "season": str(s.get("season") or season),
+                    "game": str(s.get("game") or ""),
+                    "kickoff": kickoff,
+                    "status": int(st_val if st_val is not None else 0),
+                    "match_is_opta": _coerce_bool(s.get("match_is_opta")),
+                    "attempt_no": attempt_no,
+                    "previous_failure_code": prev_failure,
+                    "parser_replay": p_replay,
+                    "stage_id": sid,
+                    "manifest": m,
+                    "m_state": m_state,
+                }
+            )
+
+        if daily:
+            na_reprobe_cutoff = moment - timedelta(
+                hours=int(NOT_AVAILABLE_REPROBE_HOURS)
+            )
+            stage_reprobe_cutoff = moment - timedelta(days=int(STAGE_REPROBE_DAYS))
+            eligible_by_stage: dict[Any, list[dict[str, Any]]] = {}
+            for item in eligible:
+                eligible_by_stage.setdefault(item["stage_id"], []).append(item)
+
+            probe_ranks: dict[int, int] = {}
+            for sid, grp in eligible_by_stage.items():
+                st_avail, _ = stage_info.get(sid, ("unknown", None))
+                grp_sorted = sorted(
+                    grp,
+                    key=lambda item: (
+                        (
+                            0
+                            if (
+                                lane == "history"
+                                and st_avail == "unknown"
+                                and item["m_state"] == "not_available"
+                            )
+                            else 1
+                        ),
+                        _nl(item["kickoff"]),
+                        int(item["game_id"]),
+                    ),
+                    reverse=True,
+                )
+                for rank_idx, item in enumerate(grp_sorted, start=1):
+                    probe_ranks[int(item["game_id"])] = rank_idx
+
+            filtered: list[dict[str, Any]] = []
+            for item in eligible:
+                gid = int(item["game_id"])
+                sid = item["stage_id"]
+                m = item["manifest"]
+                m_state = item["m_state"]
+                st_avail, st_last_attempt = stage_info.get(sid, ("unknown", None))
+                game_reprobe_due = m_state != "not_available" or (
+                    na_counts.get(gid, 0) <= 1
+                    and (_naive_utc(m.get("fetched_at") if m else None) or epoch)
+                    <= na_reprobe_cutoff
+                )
+                game_unprobed = m_state != "not_available"
+                rank = probe_ranks[gid]
+                if (st_avail == "available" and game_reprobe_due) or (
+                    st_avail != "available"
+                    and rank == 1
+                    and (
+                        st_last_attempt is None
+                        or st_last_attempt <= stage_reprobe_cutoff
+                        or (
+                            lane == "history"
+                            and st_avail == "unknown"
+                            and game_unprobed
+                        )
+                    )
+                ):
+                    filtered.append(item)
+            filtered.sort(
+                key=lambda item: (_nl(item["kickoff"]), int(item["game_id"])),
+                reverse=True,
+            )
+        else:
+            filtered = sorted(
+                eligible,
+                key=lambda item: (
+                    (1, epoch)
+                    if item["kickoff"] is None
+                    else (0, item["kickoff"]),
+                    int(item["game_id"]),
+                ),
+            )
+
+        total_count = len(filtered) if include_exact_count else None
+        if limit is not None:
+            filtered = filtered[: int(limit)]
+        return [
+            MatchCandidate(
+                game_id=int(item["game_id"]),
+                league=item["league"],
+                season=item["season"],
+                game=item["game"],
+                kickoff=item["kickoff"],
+                status=int(item["status"]),
+                match_is_opta=item["match_is_opta"],
+                attempt_no=int(item["attempt_no"]),
+                previous_failure_code=item["previous_failure_code"],
+                parser_replay=bool(item["parser_replay"]),
+                exact_candidate_count=total_count,
+            )
+            for item in filtered
+        ]
+
+    def _history_coverage_pyiceberg(
+        self,
+        *,
+        refresh: bool = False,
+        now: Optional[datetime] = None,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        moment = _naive_utc(now) or _utc_now()
+        minute_bucket = moment.replace(second=0, microsecond=0)
+        snaps = (
+            self._iceberg_snapshot_id(SCOPE_MANIFEST_TABLE),
+            self._iceberg_snapshot_id("whoscored_schedule"),
+            self._iceberg_snapshot_id(MATCH_MANIFEST_TABLE),
+        )
+        cached = self._history_coverage_cache
+        if (
+            not refresh
+            and cached is not None
+            and cached[0] == snaps
+            and cached[1] == minute_bucket
+        ):
+            return {k: dict(v) for k, v in cached[2].items()}
+
+        pub_rows = self._scan_projected(
+            SCOPE_MANIFEST_TABLE,
+            (
+                "league",
+                "season",
+                "entity_group",
+                "batch_id",
+                "entity_counts_json",
+                "dataset_states_json",
+                "completed_at",
+                "_ingested_at",
+            ),
+            scope_filter={"state": "success"},
+        )
+        if not pub_rows:
+            self._history_coverage_cache = (snaps, minute_bucket, {})
+            return {}
+
+        pubs_by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in pub_rows:
+            lg = str(row.get("league") or "")
+            sn = str(row.get("season") or "")
+            if lg and sn:
+                pubs_by_scope.setdefault((lg, sn), []).append(row)
+
+        scopes: dict[tuple[str, str], tuple[set[str], Any]] = {}
+        for scope_key, srows in pubs_by_scope.items():
+            sched_pubs = [
+                r
+                for r in srows
+                if _json_has_key(r.get("entity_counts_json"), "whoscored_schedule")
+            ]
+            if not sched_pubs:
+                continue
+            by_group: dict[str, tuple[tuple[Any, ...], str]] = {}
+            for r in srows:
+                grp = str(r.get("entity_group") or "")
+                rank = (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                )
+                prev = by_group.get(grp)
+                if prev is None or rank > prev[0]:
+                    by_group[grp] = (rank, str(r.get("batch_id") or ""))
+            visible_batches = {pair[1] for pair in by_group.values() if pair[1]}
+            best_sched = max(
+                sched_pubs,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            scopes[scope_key] = (
+                visible_batches,
+                best_sched.get("dataset_states_json"),
+            )
+
+        if not scopes:
+            self._history_coverage_cache = (snaps, minute_bucket, {})
+            return {}
+
+        all_sched = self._scan_projected(
+            "whoscored_schedule",
+            (
+                "league",
+                "season",
+                "game_id",
+                "date",
+                "status",
+                "is_lineup_confirmed",
+                "stage_id",
+                "_scope_batch_id",
+                "_ingested_at",
+            ),
+        )
+        sched_by_scope: dict[tuple[str, str], dict[Any, tuple[Any, dict[str, Any]]]] = {
+            k: {} for k in scopes
+        }
+        for r in all_sched:
+            sk = (str(r.get("league") or ""), str(r.get("season") or ""))
+            if sk not in scopes:
+                continue
+            if str(r.get("_scope_batch_id") or "") not in scopes[sk][0]:
+                continue
+            gid = int(r["game_id"]) if r.get("game_id") is not None else None
+            rank = _nl(r.get("_ingested_at"))
+            bucket = sched_by_scope[sk]
+            prev_s = bucket.get(gid)
+            if prev_s is None or rank > prev_s[0]:
+                bucket[gid] = (rank, r)
+
+        all_attempts = self._scan_projected(
+            MATCH_MANIFEST_TABLE,
+            (
+                "league",
+                "season",
+                "game_id",
+                "state",
+                "batch_id",
+                "_batch_id",
+                "raw_uri",
+                "payload_sha256",
+                "completed_at",
+                "fetched_at",
+                "_ingested_at",
+            ),
+        )
+        negatives_by_game: dict[tuple[str, str, int], int] = {}
+        best_attempt: dict[tuple[str, str, int], tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for r in all_attempts:
+            if r.get("game_id") is None:
+                continue
+            sk = (str(r.get("league") or ""), str(r.get("season") or ""))
+            if sk not in scopes:
+                continue
+            gk = (sk[0], sk[1], int(r["game_id"]))
+            if r.get("state") == "not_available":
+                negatives_by_game[gk] = negatives_by_game.get(gk, 0) + 1
+            rank = (
+                _nl(
+                    r.get("completed_at")
+                    or r.get("fetched_at")
+                    or r.get("_ingested_at")
+                ),
+                _nl(r.get("batch_id")),
+                _nl(r.get("_batch_id")),
+            )
+            prev_a = best_attempt.get(gk)
+            if prev_a is None or rank > prev_a[0]:
+                best_attempt[gk] = (rank, r)
+
+        cutoff_7d = moment - timedelta(days=7)
+        cutoff_30d = moment - timedelta(days=30)
+        cutoff_1d = moment - timedelta(days=1)
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for (lg, sn), (_vis, checked_json) in scopes.items():
+            deduped_games = [
+                pair[1] for pair in sched_by_scope[(lg, sn)].values()
+            ] or [
+                {
+                    "game_id": None,
+                    "date": None,
+                    "status": None,
+                    "is_lineup_confirmed": None,
+                    "stage_id": None,
+                }
+            ]
+            by_stage: dict[Any, list[dict[str, Any]]] = {}
+            for g in deduped_games:
+                sid = int(g["stage_id"]) if g.get("stage_id") is not None else None
+                by_stage.setdefault(sid, []).append(g)
+
+            closeable = 0
+            closed = 0
+            unknown_stages = 0
+            closed_day = 0
+            deferred_stages = 0
+            stage_ids_list: list[int] = []
+
+            for sid, stage_games in by_stage.items():
+                if sid is not None:
+                    stage_ids_list.append(sid)
+                historical_games = 0
+                deferred_games = 0
+                successes = 0
+                absent = 0
+                confirmed_cnt = 0
+                covered_games = 0
+                final_absent = 0
+                covered_day = 0
+                absent_day = 0
+
+                for g in stage_games:
+                    gid = int(g["game_id"]) if g.get("game_id") is not None else None
+                    att = (
+                        best_attempt[(lg, sn, gid)][1]
+                        if (gid is not None and (lg, sn, gid) in best_attempt)
+                        else None
+                    )
+                    state = str(att.get("state") or "") if att is not None else ""
+                    negs = (
+                        negatives_by_game.get((lg, sn, gid), 0)
+                        if gid is not None
+                        else 0
+                    )
+                    closed_at = (
+                        _naive_utc(att.get("completed_at") or att.get("fetched_at"))
+                        if att is not None
+                        else None
+                    )
+                    status_6 = (
+                        g.get("status") is not None and int(g["status"]) == 6
+                    )
+                    lineup_conf = g.get("is_lineup_confirmed") is True
+                    confirmed = bool(status_6 and lineup_conf)
+                    g_date = _naive_utc(g.get("date"))
+                    past_week = bool(g_date is not None and g_date < cutoff_7d)
+                    recent = bool(g_date is not None and g_date > cutoff_30d)
+                    b_id = att.get("batch_id") if att is not None else None
+                    covered = bool(
+                        state == "success"
+                        and isinstance(b_id, str)
+                        and b_id.startswith("ws2-")
+                        and att is not None
+                        and att.get("raw_uri") is not None
+                        and att.get("payload_sha256") is not None
+                    )
+
+                    if confirmed:
+                        confirmed_cnt += 1
+                    if confirmed and past_week:
+                        historical_games += 1
+                    if status_6 and not lineup_conf and past_week and recent:
+                        deferred_games += 1
+                    if state == "success":
+                        successes += 1
+                    if state == "not_available" and lineup_conf:
+                        absent += 1
+                    if confirmed and past_week and covered:
+                        covered_games += 1
+                        if closed_at is not None and closed_at >= cutoff_1d:
+                            covered_day += 1
+                    if (
+                        confirmed
+                        and past_week
+                        and state == "not_available"
+                        and negs >= 2
+                    ):
+                        final_absent += 1
+                        if closed_at is not None and closed_at >= cutoff_1d:
+                            absent_day += 1
+
+                absent_needed = 1 if confirmed_cnt <= 1 else 2
+                if successes > 0 or absent < absent_needed:
+                    closeable += historical_games
+                closed += covered_games + (final_absent if successes > 0 else 0)
+                if successes == 0 and absent < absent_needed and historical_games > 0:
+                    unknown_stages += 1
+                closed_day += covered_day + (absent_day if successes > 0 else 0)
+                if deferred_games > 0:
+                    deferred_stages += 1
+
+            out[(lg, sn)] = {
+                "schedule_ready": True,
+                "closeable": closeable,
+                "closed": closed,
+                "unknown_stages": unknown_stages,
+                "closed_day": closed_day,
+                "stage_ids": tuple(sorted(stage_ids_list)),
+                "checked_stage_ids": _checked_schedule_stage_ids(checked_json),
+                "deferred_stages": deferred_stages,
+            }
+
+        self._history_coverage_cache = (
+            snaps,
+            minute_bucket,
+            {k: dict(v) for k, v in out.items()},
+        )
+        return out
+
     def history_coverage(
-        self, *, refresh: bool = False
+        self,
+        *,
+        refresh: bool = False,
+        now: Optional[datetime] = None,
     ) -> dict[tuple[str, str], dict[str, Any]]:
         """Journal coverage, independent of due-attempt selection and leases.
 
         Unknown stages and delayed/exhausted retries remain debt. Only source
         evidence can remove unavailable stages from the closeable denominator.
         """
+        if self.uses_pyiceberg:
+            return self._history_coverage_pyiceberg(refresh=refresh, now=now)
         prefix = f"{self.catalog}.{self.schema}"
         # A stage with a single played game is resolved by one negative.
         sql = f"""
@@ -4678,6 +6767,14 @@ class WhoScoredRepository:
         ids = sorted({int(value) for value in match_ids})
         if not ids:
             return {}
+        if self.uses_pyiceberg:
+            latest_by_game, _ = self._latest_match_manifests_pyiceberg(league, season)
+            return {
+                gid: str(latest_by_game[gid]["state"])
+                for gid in ids
+                if gid in latest_by_game
+                and latest_by_game[gid].get("state") is not None
+            }
         latest = f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest"
         rows = self.trino.execute_query(
             f"SELECT CAST(game_id AS BIGINT), state FROM {latest} "
@@ -4688,6 +6785,44 @@ class WhoScoredRepository:
         return {int(row[0]): str(row[1]) for row in rows}
 
     def latest_source_season_id(self, league: str, season: str) -> Optional[int]:
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(
+                "whoscored_seasons"
+            ) or not self._iceberg_table_exists(CATALOG_MANIFEST_TABLE):
+                return None
+            manifests = self._scan_projected(
+                CATALOG_MANIFEST_TABLE,
+                ("batch_id", "completed_at", "_ingested_at"),
+                scope_filter={"state": "success"},
+            )
+            if not manifests:
+                return None
+            latest_cat = max(
+                manifests,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            cat_batch = str(latest_cat["batch_id"])
+            season_rows = [
+                r
+                for r in self._scan_projected(
+                    "whoscored_seasons",
+                    ("source_season_id", "_ingested_at"),
+                    scope_filter={
+                        "_catalog_batch_id": cat_batch,
+                        "competition_id": league,
+                        "season_id": season,
+                    },
+                )
+                if r.get("source_season_id") is not None
+            ]
+            if not season_rows:
+                return None
+            best = max(season_rows, key=lambda r: _nl(r.get("_ingested_at")))
+            return int(best["source_season_id"])
         if not self.trino.table_exists(self.schema, "whoscored_seasons"):
             return None
         rows = self.trino.execute_query(
@@ -4702,6 +6837,20 @@ class WhoScoredRepository:
     def _scope_batch_count(
         self, table: str, *, league: str, season: str, batch_id: str
     ) -> int:
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(table):
+                return 0
+            return len(
+                self._scan_projected(
+                    table,
+                    ("_scope_batch_id",),
+                    scope_filter={
+                        "league": league,
+                        "season": season,
+                        "_scope_batch_id": batch_id,
+                    },
+                )
+            )
         if not self.trino.table_exists(self.schema, table):
             return 0
         rows = self.trino.execute_query(
@@ -4713,6 +6862,13 @@ class WhoScoredRepository:
         return int(rows[0][0]) if rows else 0
 
     def _published_schedule_game_ids(self, league: str, season: str) -> set[int]:
+        if self.uses_pyiceberg:
+            rows = self._current_schedule_rows_pyiceberg(
+                league, season, ("game_id",)
+            )
+            return {
+                int(r["game_id"]) for r in rows if r.get("game_id") is not None
+            }
         rows = self.trino.execute_query(
             f"SELECT game_id FROM {self.catalog}.{self.schema}.whoscored_schedule_current "
             f"WHERE league = {_sql_string(league)} AND season = {_sql_string(season)}"
@@ -4730,6 +6886,37 @@ class WhoScoredRepository:
 
     def latest_schedule_stage_ids(self, league: str, season: str) -> tuple[int, ...]:
         """Stages checked (including empty/absent) by the latest published schedule."""
+        if self.uses_pyiceberg:
+            scanned = [
+                r
+                for r in self._scan_projected(
+                    SCOPE_MANIFEST_TABLE,
+                    (
+                        "batch_id",
+                        "entity_counts_json",
+                        "dataset_states_json",
+                        "completed_at",
+                        "_ingested_at",
+                    ),
+                    scope_filter={
+                        "league": league,
+                        "season": season,
+                        "state": "success",
+                    },
+                )
+                if _json_has_key(r.get("entity_counts_json"), "whoscored_schedule")
+            ]
+            if not scanned:
+                return ()
+            best = max(
+                scanned,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            return _checked_schedule_stage_ids(best.get("dataset_states_json"))
         rows = self.trino.execute_query(
             f"SELECT dataset_states_json FROM {self._scope_manifest} "
             f"WHERE league = {_sql_string(league)} AND season = {_sql_string(season)} "
@@ -4742,6 +6929,52 @@ class WhoScoredRepository:
         self, league: str, season: str
     ) -> Optional[dict[str, Any]]:
         """Read the latest committed stage feeds, including pre-split seasons."""
+        if self.uses_pyiceberg:
+            scanned = [
+                r
+                for r in self._scan_projected(
+                    SCOPE_MANIFEST_TABLE,
+                    (
+                        "batch_id",
+                        "raw_uris_json",
+                        "payload_sha256",
+                        "parser_version",
+                        "entity_counts_json",
+                        "dataset_states_json",
+                        "completed_at",
+                        "_ingested_at",
+                    ),
+                    scope_filter={
+                        "league": league,
+                        "season": season,
+                        "state": "success",
+                    },
+                )
+                if any(
+                    _json_has_key(r.get("entity_counts_json"), tbl)
+                    for tbl in STAGE_XG_CATEGORIES
+                )
+            ]
+            if not scanned:
+                return None
+            best = max(
+                scanned,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
+            states = _json_obj(best.get("dataset_states_json"))
+            return {
+                "batch_id": str(best["batch_id"]),
+                "raw_uris": json.loads(str(best["raw_uris_json"])),
+                "payload_sha256": str(best["payload_sha256"]),
+                "parser_version": str(best["parser_version"]),
+                "feed_states": states.get("__feeds__", {}),
+                "feed_checks": states.get("__feed_checks__", {}),
+                "feed_policy": states.get("__feed_policy__"),
+            }
         rows = self.trino.execute_query(
             "SELECT batch_id, raw_uris_json, payload_sha256, parser_version, "
             f"dataset_states_json FROM {self._scope_manifest} "
@@ -4767,6 +7000,34 @@ class WhoScoredRepository:
             "feed_policy": states.get("__feed_policy__"),
         }
 
+    def _current_stage_feed_rows_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        table: str,
+        columns: Sequence[str],
+        extra_filter: Mapping[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        manifest = self._latest_scope_table_manifest(league, season, table)
+        stage_batch = (
+            str(manifest["batch_id"])
+            if manifest and manifest.get("batch_id") is not None
+            else None
+        )
+        scope_filter: dict[str, Any] = {
+            "league": league,
+            "season": season,
+            **(extra_filter or {}),
+        }
+        if stage_batch is not None:
+            scope_filter["_scope_batch_id"] = stage_batch
+        proj = tuple(dict.fromkeys([*columns, "_scope_batch_id"]))
+        scanned = self._scan_projected(table, proj, scope_filter=scope_filter)
+        if stage_batch is None:
+            return [r for r in scanned if r.get("_scope_batch_id") is None]
+        return scanned
+
     def published_stage_xg_counts(
         self, league: str, season: str, *, stage_ids: Iterable[int]
     ) -> dict[tuple[int, str], int]:
@@ -4774,6 +7035,25 @@ class WhoScoredRepository:
         requested = {int(stage_id) for stage_id in stage_ids}
         counts: dict[tuple[int, str], int] = {}
         if not requested:
+            return counts
+        if self.uses_pyiceberg:
+            for table, category in STAGE_XG_CATEGORIES.items():
+                if not self._iceberg_table_exists(table):
+                    continue
+                rows = self._current_stage_feed_rows_pyiceberg(
+                    league,
+                    season,
+                    table=table,
+                    columns=("stage_id", "source_category"),
+                    extra_filter={"source_category": category},
+                )
+                for r in rows:
+                    if r.get("stage_id") is None:
+                        continue
+                    sid = int(r["stage_id"])
+                    if sid in requested:
+                        key = (sid, str(r.get("source_category") or category))
+                        counts[key] = counts.get(key, 0) + 1
             return counts
         for table, category in STAGE_XG_CATEGORIES.items():
             if not self.trino.table_exists(self.schema, table):
@@ -4802,6 +7082,73 @@ class WhoScoredRepository:
         """Page published xG business rows without loading a season snapshot."""
         if table not in STAGE_XG_CATEGORIES:
             raise ValueError(f"unsupported WhoScored xG table {table!r}")
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(table):
+                return
+            if batch_id is not None:
+                pub_rows = [
+                    r
+                    for r in self._scan_projected(
+                        SCOPE_MANIFEST_TABLE,
+                        ("batch_id", "entity_counts_json"),
+                        scope_filter={
+                            "league": league,
+                            "season": season,
+                            "batch_id": batch_id,
+                            "state": "success",
+                        },
+                    )
+                    if _json_has_key(r.get("entity_counts_json"), table)
+                ]
+                if not pub_rows:
+                    raise BatchConflict(
+                        f"scope batch {batch_id}/{table} is not published for {league}/{season}"
+                    )
+            target = self.pyiceberg_writer.load_table(self.schema, table)
+            columns = [
+                str(field.name)
+                for field in target.schema().fields
+                if not str(field.name).startswith("_")
+                and str(field.name) != "batch_schema_fingerprint"
+            ]
+            if not columns or "entity_key" not in columns:
+                raise BatchConflict(
+                    f"{table} lacks the xG entity_key read contract"
+                )
+            requested_ids = {int(value) for value in stage_ids}
+            if not requested_ids:
+                return
+            category = STAGE_XG_CATEGORIES[table]
+            proj = tuple(dict.fromkeys([*columns, "stage_id"]))
+            if batch_id is not None:
+                scanned = self._scan_projected(
+                    table,
+                    proj,
+                    scope_filter={
+                        "league": league,
+                        "season": season,
+                        "source_category": category,
+                        "_scope_batch_id": batch_id,
+                    },
+                )
+            else:
+                scanned = self._current_stage_feed_rows_pyiceberg(
+                    league,
+                    season,
+                    table=table,
+                    columns=proj,
+                    extra_filter={"source_category": category},
+                )
+            matched = [
+                r
+                for r in scanned
+                if r.get("stage_id") is not None
+                and int(r["stage_id"]) in requested_ids
+            ]
+            matched.sort(key=lambda r: str(r.get("entity_key") or ""))
+            for r in matched:
+                yield {col: r.get(col) for col in columns}
+            return
         if not self.trino.table_exists(self.schema, table):
             return
         if batch_id is not None:
@@ -4880,15 +7227,37 @@ class WhoScoredRepository:
                     )
                 key = (int(row["stage_id"]), category)
                 new_counts[key] = new_counts.get(key, 0) + 1
-            if not self.trino.table_exists(self.schema, table):
-                continue
-            previous = self.trino.execute_query(
-                f"SELECT stage_id, source_category, COUNT(*) "
-                f"FROM {self.catalog}.{self.schema}.{table}_current "
-                f"WHERE league = {_sql_string(league)} "
-                f"AND season = {_sql_string(season)} "
-                f"AND source_category = {_sql_string(category)} GROUP BY stage_id, source_category"
-            )
+            if self.uses_pyiceberg:
+                if not self._iceberg_table_exists(table):
+                    continue
+                prev_counts: dict[tuple[int, str], int] = {}
+                for r in self._current_stage_feed_rows_pyiceberg(
+                    league,
+                    season,
+                    table=table,
+                    columns=("stage_id", "source_category"),
+                    extra_filter={"source_category": category},
+                ):
+                    if r.get("stage_id") is None:
+                        continue
+                    pk = (
+                        int(r["stage_id"]),
+                        str(r.get("source_category") or category),
+                    )
+                    prev_counts[pk] = prev_counts.get(pk, 0) + 1
+                previous = [
+                    (sid, cat, cnt) for (sid, cat), cnt in prev_counts.items()
+                ]
+            else:
+                if not self.trino.table_exists(self.schema, table):
+                    continue
+                previous = self.trino.execute_query(
+                    f"SELECT stage_id, source_category, COUNT(*) "
+                    f"FROM {self.catalog}.{self.schema}.{table}_current "
+                    f"WHERE league = {_sql_string(league)} "
+                    f"AND season = {_sql_string(season)} "
+                    f"AND source_category = {_sql_string(category)} GROUP BY stage_id, source_category"
+                )
             for stage_id, old_category, old_count in previous:
                 new_count = new_counts.get((int(stage_id), str(old_category)), 0)
                 if new_count < int(old_count):
@@ -4903,13 +7272,46 @@ class WhoScoredRepository:
         self, league: str, season: str, *, batch_id: str
     ) -> None:
         """Retry post-publication xG cleanup without fetching or publishing."""
-        rows = self.trino.execute_query(
-            f"SELECT entity_counts_json, dataset_states_json FROM {self._scope_manifest} "
-            f"WHERE league = {_sql_string(league)} "
-            f"AND season = {_sql_string(season)} "
-            f"AND batch_id = {_sql_string(batch_id)} AND state = 'success' "
-            "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
-        )
+        if self.uses_pyiceberg:
+            scanned = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                (
+                    "entity_counts_json",
+                    "dataset_states_json",
+                    "completed_at",
+                    "_ingested_at",
+                ),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "batch_id": batch_id,
+                    "state": "success",
+                },
+            )
+            if scanned:
+                best = max(
+                    scanned,
+                    key=lambda r: (
+                        _nl(r.get("completed_at")),
+                        _nl(r.get("_ingested_at")),
+                    ),
+                )
+                rows = [
+                    (
+                        best.get("entity_counts_json"),
+                        best.get("dataset_states_json"),
+                    )
+                ]
+            else:
+                rows = []
+        else:
+            rows = self.trino.execute_query(
+                f"SELECT entity_counts_json, dataset_states_json FROM {self._scope_manifest} "
+                f"WHERE league = {_sql_string(league)} "
+                f"AND season = {_sql_string(season)} "
+                f"AND batch_id = {_sql_string(batch_id)} AND state = 'success' "
+                "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
+            )
         if not rows:
             raise BatchConflict(
                 f"scope stage batch {batch_id} is not published for {league}/{season}"
@@ -4931,6 +7333,18 @@ class WhoScoredRepository:
 
     def has_physical_legacy_rows(self, league: str, season: str) -> bool:
         """Return True when the scope partition still has pre-V2 rows (0 manifest polls)."""
+        if self.uses_pyiceberg:
+            for table, batch_col in _LEGACY_SCOPE_TABLE_BATCH_COLUMNS.items():
+                if not self._iceberg_table_exists(table):
+                    continue
+                scanned = self._scan_projected(
+                    table,
+                    (batch_col,),
+                    scope_filter={"league": league, "season": season},
+                )
+                if any(r.get(batch_col) is None for r in scanned):
+                    return True
+            return False
         tables = tuple(
             (table, batch_col)
             for table, batch_col in _LEGACY_SCOPE_TABLE_BATCH_COLUMNS.items()
@@ -4948,6 +7362,205 @@ class WhoScoredRepository:
         ]
         rows = self.trino.execute_query("SELECT " + " OR ".join(checks))
         return bool(rows and rows[0] and rows[0][0])
+
+    def _cleanup_legacy_scope_matches_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        dry_run: bool = False,
+    ) -> dict[str, dict[str, int]]:
+        from pyiceberg.expressions import And, EqualTo, In, IsNull
+
+        match_ready = self._iceberg_table_exists(
+            "whoscored_matches"
+        ) and self._iceberg_table_exists(MATCH_MANIFEST_TABLE)
+        preview_ready = self._iceberg_table_exists(PREVIEW_MANIFEST_TABLE)
+        eligible_tables: list[str] = []
+        if match_ready:
+            for table in ("whoscored_events", "whoscored_lineups"):
+                if self._iceberg_table_exists(table):
+                    eligible_tables.append(table)
+        if preview_ready and self._iceberg_table_exists(
+            "whoscored_missing_players"
+        ):
+            eligible_tables.append("whoscored_missing_players")
+        legacy_tables = tuple(eligible_tables)
+        if not legacy_tables:
+            return {}
+
+        scope_filter = {"league": league, "season": season}
+        with self._commit_locks(
+            (
+                f"scope:{league}:{season}:legacy",
+                f"scope:{league}:{season}:matches",
+                f"scope:{league}:{season}:previews",
+            )
+        ):
+            scanned_by_table: dict[str, list[dict[str, Any]]] = {}
+            candidates: list[str] = []
+            for tbl in legacy_tables:
+                bcol = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[tbl]
+                rows = self._scan_projected(
+                    tbl, ("game_id", bcol), scope_filter=scope_filter
+                )
+                if any(r.get(bcol) is None for r in rows):
+                    candidates.append(tbl)
+                    scanned_by_table[tbl] = rows
+            if not candidates:
+                return {}
+
+            match_success: Optional[dict[int, dict[str, Any]]] = None
+            matches_pairs: Optional[set[tuple[int, str]]] = None
+            preview_success: Optional[dict[int, dict[str, Any]]] = None
+
+            def _verified_games_for(
+                target_table: str, rows: Sequence[dict[str, Any]]
+            ) -> set[int]:
+                nonlocal match_success, matches_pairs, preview_success
+                bcol = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[target_table]
+                if target_table == "whoscored_missing_players":
+                    if preview_success is None:
+                        preview_success = (
+                            self._latest_preview_manifests_pyiceberg(
+                                league, season, success_only=True
+                            )
+                        )
+                    pair_counts: dict[tuple[int, str], int] = {}
+                    for r in rows:
+                        if r.get("game_id") is None or r.get(bcol) is None:
+                            continue
+                        pk = (int(r["game_id"]), str(r[bcol]))
+                        pair_counts[pk] = pair_counts.get(pk, 0) + 1
+                    verified: set[int] = set()
+                    for gid, m in preview_success.items():
+                        bid = str(m["batch_id"])
+                        mpc = m.get("missing_players_count")
+                        cnt = pair_counts.get((gid, bid), 0)
+                        if (
+                            mpc == 0
+                            or (mpc is not None and int(mpc) > 0 and cnt >= int(mpc))
+                            or (mpc is None and cnt >= 1)
+                        ):
+                            verified.add(gid)
+                    return verified
+
+                if match_success is None:
+                    match_success, _ = self._latest_match_manifests_pyiceberg(
+                        league, season, success_only=True
+                    )
+                if matches_pairs is None:
+                    matches_pairs = {
+                        (int(r["game_id"]), str(r["_game_batch_id"]))
+                        for r in self._scan_projected(
+                            "whoscored_matches",
+                            ("game_id", "_game_batch_id"),
+                            scope_filter=scope_filter,
+                        )
+                        if r.get("game_id") is not None
+                        and r.get("_game_batch_id") is not None
+                    }
+                target_pairs = {
+                    (int(r["game_id"]), str(r[bcol]))
+                    for r in rows
+                    if r.get("game_id") is not None and r.get(bcol) is not None
+                }
+                verified = set()
+                for gid, m in match_success.items():
+                    bid = str(m["batch_id"])
+                    if (gid, bid) in matches_pairs and (gid, bid) in target_pairs:
+                        verified.add(gid)
+                return verified
+
+            def _audit_py(
+                tables: Sequence[str], *, rescan: bool
+            ) -> tuple[
+                dict[str, tuple[int, int, int]], dict[str, set[int]]
+            ]:
+                counts_out: dict[str, tuple[int, int, int]] = {}
+                verified_out: dict[str, set[int]] = {}
+                for tbl in tables:
+                    bcol = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[tbl]
+                    rows = (
+                        self._scan_projected(
+                            tbl, ("game_id", bcol), scope_filter=scope_filter
+                        )
+                        if rescan
+                        else scanned_by_table[tbl]
+                    )
+                    ver = _verified_games_for(tbl, rows)
+                    verified_out[tbl] = ver
+                    leg_total = 0
+                    rep_total = 0
+                    v2_total = 0
+                    for r in rows:
+                        if r.get(bcol) is None:
+                            leg_total += 1
+                            if (
+                                r.get("game_id") is not None
+                                and int(r["game_id"]) in ver
+                            ):
+                                rep_total += 1
+                        else:
+                            v2_total += 1
+                    counts_out[tbl] = (leg_total, rep_total, v2_total)
+                return counts_out, verified_out
+
+            before, verified_by_tbl = _audit_py(candidates, rescan=False)
+            to_delete = [
+                tbl for tbl in candidates if before.get(tbl, (0, 0, 0))[1] > 0
+            ]
+            if dry_run or not to_delete:
+                return {
+                    tbl: {
+                        "legacy_before": before[tbl][0],
+                        "replaceable": before[tbl][1],
+                        "deleted": 0,
+                        "legacy_after": before[tbl][0],
+                        "v2_rows": before[tbl][2],
+                    }
+                    for tbl in candidates
+                    if dry_run or before[tbl][1] > 0
+                }
+
+            for tbl in to_delete:
+                bcol = _LEGACY_SCOPE_TABLE_BATCH_COLUMNS[tbl]
+                ver_ids = sorted(verified_by_tbl[tbl])
+                if not ver_ids:
+                    continue
+                self._delete_pyiceberg_rows(
+                    tbl,
+                    And(
+                        EqualTo("league", league),
+                        EqualTo("season", season),
+                        IsNull(bcol),
+                        In("game_id", ver_ids),
+                    ),
+                )
+
+            after, _ = _audit_py(to_delete, rescan=True)
+            summary: dict[str, dict[str, int]] = {}
+            for tbl in to_delete:
+                leg_before, rep_before, v2_before = before[tbl]
+                leg_after, rep_after, v2_after = after[tbl]
+                if v2_after < v2_before:
+                    raise BatchConflict(
+                        f"legacy cleanup {league}/{season}/{tbl} shrank V2 rows: "
+                        f"before={v2_before}, after={v2_after}"
+                    )
+                if rep_after != 0:
+                    raise BatchConflict(
+                        f"legacy cleanup {league}/{season}/{tbl} left "
+                        f"{rep_after} replaceable legacy rows"
+                    )
+                summary[tbl] = {
+                    "legacy_before": leg_before,
+                    "replaceable": rep_before,
+                    "deleted": max(0, leg_before - leg_after),
+                    "legacy_after": leg_after,
+                    "v2_rows": v2_after,
+                }
+            return summary
 
     def cleanup_legacy_scope_matches(
         self,
@@ -4974,6 +7587,10 @@ class WhoScoredRepository:
         if optimize and not re.fullmatch(r"[1-9][0-9]*[dhms]", retention_threshold):
             raise ValueError(
                 f"invalid Iceberg retention_threshold {retention_threshold!r}"
+            )
+        if self.uses_pyiceberg:
+            return self._cleanup_legacy_scope_matches_pyiceberg(
+                league, season, dry_run=dry_run
             )
         match_ready = self.trino.table_exists(
             self.schema, "whoscored_matches"
@@ -5153,6 +7770,67 @@ class WhoScoredRepository:
         Legacy rows and unpublished concurrent attempts are never candidates.
         """
         table = "whoscored_player_stage_stats"
+        if self.uses_pyiceberg:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            latest_manifest = self._latest_scope_table_manifest(
+                league, season, table
+            )
+            if (
+                not latest_manifest
+                or str(latest_manifest.get("batch_id") or "") != batch_id
+            ):
+                return
+            kept = self._scope_batch_count(
+                table, league=league, season=season, batch_id=batch_id
+            )
+            if kept != expected:
+                raise BatchConflict(
+                    f"scope batch {batch_id}/{table}: kept={kept}, expected={expected}"
+                )
+            manifest_rows = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                ("batch_id", "entity_counts_json"),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "state": "success",
+                },
+            )
+            superseded_batches = sorted(
+                {
+                    str(r["batch_id"])
+                    for r in manifest_rows
+                    if r.get("batch_id")
+                    and str(r["batch_id"]) != batch_id
+                    and _json_has_key(r.get("entity_counts_json"), table)
+                }
+            )
+            if superseded_batches:
+                latest_now = self._latest_scope_table_manifest(
+                    league, season, table
+                )
+                if (
+                    latest_now
+                    and str(latest_now.get("batch_id") or "") == batch_id
+                ):
+                    self._delete_pyiceberg_rows(
+                        table,
+                        And(
+                            EqualTo("league", league),
+                            EqualTo("season", season),
+                            In("_scope_batch_id", superseded_batches),
+                        ),
+                    )
+            kept = self._scope_batch_count(
+                table, league=league, season=season, batch_id=batch_id
+            )
+            if kept != expected:
+                raise BatchConflict(
+                    f"scope batch {batch_id}/{table}: cleanup kept={kept}, expected={expected}"
+                )
+            return
+
         latest_sql = (
             f"SELECT batch_id FROM {self._scope_manifest} "
             f"WHERE league = {_sql_string(league)} AND season = {_sql_string(season)} "
@@ -5189,9 +7867,73 @@ class WhoScoredRepository:
             )
 
     def _published_scope_game_rows(
-        self, *, table: str, league: str, season: str, previous_filter: str
+        self,
+        *,
+        table: str,
+        league: str,
+        season: str,
+        previous_filter: str,
+        stage_feed_tables: Sequence[str] = (),
+        entity_group: str = "",
     ) -> tuple[str, dict[str, int]]:
         """Batch id and rows per game of the latest published snapshot of ``table``."""
+        if self.uses_pyiceberg:
+            manifest_rows = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                (
+                    "batch_id",
+                    "entity_group",
+                    "entity_counts_json",
+                    "completed_at",
+                    "_ingested_at",
+                ),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "state": "success",
+                },
+            )
+            if stage_feed_tables:
+                matching = [
+                    r
+                    for r in manifest_rows
+                    if any(
+                        _json_has_key(r.get("entity_counts_json"), t)
+                        for t in stage_feed_tables
+                    )
+                ]
+            else:
+                matching = [
+                    r
+                    for r in manifest_rows
+                    if str(r.get("entity_group") or "") == entity_group
+                ]
+            if not matching:
+                return "", {}
+            best = max(
+                matching,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                ),
+            )
+            batch_id = str(best.get("batch_id") or "")
+            if not batch_id:
+                return "", {}
+            game_counts: dict[str, int] = {}
+            for r in self._scan_projected(
+                table,
+                ("game_id",),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "_scope_batch_id": batch_id,
+                },
+            ):
+                gk = str(r.get("game_id"))
+                game_counts[gk] = game_counts.get(gk, 0) + 1
+            return batch_id, game_counts
+
         published = self.trino.execute_query(
             f"SELECT batch_id FROM {self._scope_manifest} "
             f"WHERE league = {_sql_string(league)} "
@@ -5497,14 +8239,40 @@ class WhoScoredRepository:
             identity_fields["checked_stage_ids"] = checked_stage_ids
         identity = self._canonical_json(identity_fields)
         batch_id = "wss2-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
-        already = self.trino.execute_query(
-            f"SELECT entity_counts_json, dataset_states_json FROM {self._scope_manifest} "
-            f"WHERE league = {_sql_string(league)} "
-            f"AND season = {_sql_string(season)} "
-            f"AND entity_group = {_sql_string(entity_group)} "
-            f"AND batch_id = {_sql_string(batch_id)} AND state = 'success' "
-            "ORDER BY completed_at DESC LIMIT 1"
-        )
+        if self.uses_pyiceberg:
+            already_scanned = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                ("entity_counts_json", "dataset_states_json", "completed_at"),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "entity_group": entity_group,
+                    "batch_id": batch_id,
+                    "state": "success",
+                },
+            )
+            if already_scanned:
+                best_already = max(
+                    already_scanned,
+                    key=lambda r: _nl(r.get("completed_at")),
+                )
+                already = [
+                    (
+                        best_already.get("entity_counts_json"),
+                        best_already.get("dataset_states_json"),
+                    )
+                ]
+            else:
+                already = []
+        else:
+            already = self.trino.execute_query(
+                f"SELECT entity_counts_json, dataset_states_json FROM {self._scope_manifest} "
+                f"WHERE league = {_sql_string(league)} "
+                f"AND season = {_sql_string(season)} "
+                f"AND entity_group = {_sql_string(entity_group)} "
+                f"AND batch_id = {_sql_string(batch_id)} AND state = 'success' "
+                "ORDER BY completed_at DESC LIMIT 1"
+            )
         if already:
             stored = json.loads(str(already[0][0]))
             if stored != counts:
@@ -5558,13 +8326,55 @@ class WhoScoredRepository:
             if stage_feed_tables
             else f"entity_group = {_sql_string(entity_group)}"
         )
-        previous_rows = self.trino.execute_query(
-            f"SELECT entity_counts_json FROM {self._scope_manifest} "
-            f"WHERE league = {_sql_string(league)} "
-            f"AND season = {_sql_string(season)} "
-            f"AND {previous_filter} AND state = 'success' "
-            "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
-        )
+        if self.uses_pyiceberg:
+            prev_scanned = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                (
+                    "entity_group",
+                    "entity_counts_json",
+                    "completed_at",
+                    "_ingested_at",
+                ),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "state": "success",
+                },
+            )
+            if stage_feed_tables:
+                prev_matching = [
+                    r
+                    for r in prev_scanned
+                    if any(
+                        _json_has_key(r.get("entity_counts_json"), t)
+                        for t in stage_feed_tables
+                    )
+                ]
+            else:
+                prev_matching = [
+                    r
+                    for r in prev_scanned
+                    if str(r.get("entity_group") or "") == entity_group
+                ]
+            if prev_matching:
+                best_prev = max(
+                    prev_matching,
+                    key=lambda r: (
+                        _nl(r.get("completed_at")),
+                        _nl(r.get("_ingested_at")),
+                    ),
+                )
+                previous_rows = [(best_prev.get("entity_counts_json"),)]
+            else:
+                previous_rows = []
+        else:
+            previous_rows = self.trino.execute_query(
+                f"SELECT entity_counts_json FROM {self._scope_manifest} "
+                f"WHERE league = {_sql_string(league)} "
+                f"AND season = {_sql_string(season)} "
+                f"AND {previous_filter} AND state = 'success' "
+                "ORDER BY completed_at DESC, _ingested_at DESC LIMIT 1"
+            )
         previous = json.loads(str(previous_rows[0][0])) if previous_rows else {}
         if feed_policy == STAGE_XG_FEED_POLICY:
             self._guard_stage_xg_completeness(
@@ -5596,6 +8406,8 @@ class WhoScoredRepository:
                             league=league,
                             season=season,
                             previous_filter=previous_filter,
+                            stage_feed_tables=stage_feed_tables,
+                            entity_group=entity_group,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -5669,19 +8481,31 @@ class WhoScoredRepository:
                 )
                 if existing_count == counts[table]:
                     continue
-                if existing_count:
+                if existing_count and (not self.uses_pyiceberg or not counts[table]):
                     # No success manifest references this exact batch (the early
                     # return above already handled that case). A previous chunked
                     # attempt therefore left a hidden physical orphan. Remove only
                     # that unpublished batch and replay it from deterministic raw
                     # inputs. The player table lock also serializes this DELETE
                     # with PyIceberg appends for other concurrently running scopes.
-                    self.trino._execute(
-                        f"DELETE FROM {self.catalog}.{self.schema}.{table} "
-                        f"WHERE league = {_sql_string(league)} "
-                        f"AND season = {_sql_string(season)} "
-                        f"AND _scope_batch_id = {_sql_string(batch_id)}"
-                    )
+                    if self.uses_pyiceberg:
+                        from pyiceberg.expressions import And, EqualTo
+
+                        self._delete_pyiceberg_rows(
+                            table,
+                            And(
+                                EqualTo("league", league),
+                                EqualTo("season", season),
+                                EqualTo("_scope_batch_id", batch_id),
+                            ),
+                        )
+                    else:
+                        self.trino._execute(
+                            f"DELETE FROM {self.catalog}.{self.schema}.{table} "
+                            f"WHERE league = {_sql_string(league)} "
+                            f"AND season = {_sql_string(season)} "
+                            f"AND _scope_batch_id = {_sql_string(batch_id)}"
+                        )
                     remaining = self._scope_batch_count(
                         table, league=league, season=season, batch_id=batch_id
                     )
@@ -5693,8 +8517,10 @@ class WhoScoredRepository:
                 if not counts[table]:
                     continue
                 pending: list[dict[str, Any]] = []
+                chunk_idx = 0
 
                 def write_pending() -> None:
+                    nonlocal chunk_idx
                     if not pending:
                         return
                     frame = pd.DataFrame(pending)
@@ -5722,17 +8548,44 @@ class WhoScoredRepository:
                             )
                     normalized = self._normalise_frame_types(frame, table=table)
                     del frame
-                    self.writer.write_dataframe(
-                        normalized,
-                        database=self.schema,
-                        table=table,
-                        partition_spec=[
-                            ("league", "identity"),
-                            ("season", "identity"),
-                        ],
-                        source="whoscored",
-                        bulk_arrow=(table in _SCOPE_BULK_ARROW_TABLES),
-                    )
+                    if self.uses_pyiceberg:
+                        if chunk_idx == 0:
+                            # First chunk atomically replaces any partial orphan
+                            # for (league, season, _scope_batch_id) via replace_scope.
+                            self._write_pyiceberg_table(
+                                table,
+                                normalized,
+                                mode="replace_scope",
+                                natural_key=(distinct_keys[table],),
+                                scope_filter={
+                                    "league": league,
+                                    "season": season,
+                                    "_scope_batch_id": batch_id,
+                                },
+                                min_replace_ratio=1e-12,
+                                batch_id=batch_id,
+                            )
+                        else:
+                            self._write_pyiceberg_table(
+                                table,
+                                normalized,
+                                mode="append",
+                                scope_filter={"league": league, "season": season},
+                                batch_id=batch_id,
+                            )
+                    else:
+                        self.writer.write_dataframe(
+                            normalized,
+                            database=self.schema,
+                            table=table,
+                            partition_spec=[
+                                ("league", "identity"),
+                                ("season", "identity"),
+                            ],
+                            source="whoscored",
+                            bulk_arrow=(table in _SCOPE_BULK_ARROW_TABLES),
+                        )
+                    chunk_idx += 1
 
                 written = 0
                 for source in source_rows:
@@ -5769,35 +8622,57 @@ class WhoScoredRepository:
         )
         with self._commit_locks(publish_lock):
             now = _utc_now()
-            self.writer.write_dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "league": league,
-                            "season": season,
-                            "entity_group": entity_group,
-                            "batch_id": batch_id,
-                            "payload_sha256": payload_sha256,
-                            "raw_uris_json": self._canonical_json(
-                                sorted(set(raw_uris))
-                            ),
-                            "parser_version": PARSER_VERSION,
-                            "state": "success",
-                            "entity_counts_json": self._canonical_json(counts),
-                            "dataset_states_json": self._canonical_json(dataset_states),
-                            "schema_fingerprint": schema_fingerprint,
-                            "started_at": now,
-                            "completed_at": now,
-                            "error": None,
-                            "_entity_type": "scope_manifest",
-                        }
-                    ]
-                ),
-                database=self.schema,
-                table=SCOPE_MANIFEST_TABLE,
-                partition_spec=[("league", "identity"), ("season", "identity")],
-                source="whoscored",
+            scope_manifest_df = pd.DataFrame(
+                [
+                    {
+                        "league": league,
+                        "season": season,
+                        "entity_group": entity_group,
+                        "batch_id": batch_id,
+                        "payload_sha256": payload_sha256,
+                        "raw_uris_json": self._canonical_json(
+                            sorted(set(raw_uris))
+                        ),
+                        "parser_version": PARSER_VERSION,
+                        "state": "success",
+                        "entity_counts_json": self._canonical_json(counts),
+                        "dataset_states_json": self._canonical_json(dataset_states),
+                        "schema_fingerprint": schema_fingerprint,
+                        "started_at": now,
+                        "completed_at": now,
+                        "error": None,
+                        "_entity_type": "scope_manifest",
+                    }
+                ]
             )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    SCOPE_MANIFEST_TABLE,
+                    scope_manifest_df,
+                    mode="upsert_scope",
+                    natural_key=(
+                        "league",
+                        "season",
+                        "entity_group",
+                        "batch_id",
+                        "state",
+                    ),
+                    scope_filter={
+                        "league": league,
+                        "season": season,
+                        "entity_group": entity_group,
+                        "batch_id": batch_id,
+                    },
+                    batch_id=batch_id,
+                )
+            else:
+                self.writer.write_dataframe(
+                    scope_manifest_df,
+                    database=self.schema,
+                    table=SCOPE_MANIFEST_TABLE,
+                    partition_spec=[("league", "identity"), ("season", "identity")],
+                    source="whoscored",
+                )
             if (
                 feed_policy == STAGE_XG_FEED_POLICY
                 and "whoscored_player_stage_stats" in counts
@@ -5829,6 +8704,49 @@ class WhoScoredRepository:
         ids = sorted({int(value) for value in game_ids})
         if not batch_id or not ids:
             return [], [], ""
+        columns = sorted(
+            set(WHOSCORED_BUSINESS_COLUMN_CONTRACTS["whoscored_match_incidents"])
+            - _SCOPE_STORAGE_COLUMNS.keys()
+        )
+        if self.uses_pyiceberg:
+            manifests = self._scan_projected(
+                SCOPE_MANIFEST_TABLE,
+                ("payload_sha256", "raw_uris_json", "completed_at"),
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "batch_id": batch_id,
+                    "state": "success",
+                },
+            )
+            if not manifests:
+                return [], [], ""
+            best = max(manifests, key=lambda r: _nl(r.get("completed_at")))
+            payload_sha256 = str(best.get("payload_sha256") or "")
+            try:
+                raw_uris = [
+                    str(uri)
+                    for uri in json.loads(str(best.get("raw_uris_json") or "[]"))
+                ]
+            except (TypeError, ValueError):
+                raw_uris = []
+            id_set = set(ids)
+            scanned = self._scan_projected(
+                "whoscored_match_incidents",
+                columns,
+                scope_filter={
+                    "league": league,
+                    "season": season,
+                    "_scope_batch_id": batch_id,
+                },
+            )
+            retained = [
+                {col: r.get(col) for col in columns}
+                for r in scanned
+                if r.get("game_id") is not None and int(r["game_id"]) in id_set
+            ]
+            return retained, raw_uris, payload_sha256
+
         manifest = self.trino.execute_query(
             f"SELECT payload_sha256, raw_uris_json FROM {self._scope_manifest} "
             f"WHERE league = {_sql_string(league)} "
@@ -5843,10 +8761,6 @@ class WhoScoredRepository:
             raw_uris = [str(uri) for uri in json.loads(str(manifest[0][1] or "[]"))]
         except (TypeError, ValueError):
             raw_uris = []
-        columns = sorted(
-            set(WHOSCORED_BUSINESS_COLUMN_CONTRACTS["whoscored_match_incidents"])
-            - _SCOPE_STORAGE_COLUMNS.keys()
-        )
         id_filter = ", ".join(str(value) for value in ids)
         rows = self.trino.execute_query(
             f"SELECT {', '.join(columns)} "
@@ -5870,6 +8784,7 @@ class WhoScoredRepository:
         match_ids: Optional[Iterable[int]] = None,
         force_replay: bool = False,
         historical: bool = False,
+        now: Optional[datetime] = None,
     ) -> list[dict[str, Any]]:
         """Return only unseen, parser-stale, or due-for-retry preview pages."""
         if limit is not None and int(limit) < 0:
@@ -5881,6 +8796,103 @@ class WhoScoredRepository:
             return []
         if force_replay and not ids:
             raise ValueError("preview force_replay requires explicit match_ids")
+        if historical and force_replay:
+            raise ValueError(
+                "historical previews use journal policy, not force replay"
+            )
+        if self.uses_pyiceberg:
+            moment = _naive_utc(now) or _utc_now()
+            epoch = datetime(1970, 1, 1)
+            id_set = set(ids)
+            sched_rows = self._current_schedule_rows_pyiceberg(
+                league,
+                season,
+                (
+                    "game_id",
+                    "game",
+                    "date",
+                    "home_team",
+                    "away_team",
+                    "has_preview",
+                ),
+            )
+            if not sched_rows:
+                return []
+            latest_by_game = self._latest_preview_manifests_pyiceberg(
+                league, season
+            )
+            min_window = moment - timedelta(hours=48)
+            max_window = moment + timedelta(hours=3)
+            hist_cutoff = moment - timedelta(days=7)
+            refresh_grace = moment - timedelta(hours=3)
+            refresh_cutoff = moment - timedelta(hours=PREVIEW_REFRESH_HOURS)
+            candidates: list[dict[str, Any]] = []
+            for s in sched_rows:
+                if s.get("has_preview") is not True or s.get("game_id") is None:
+                    continue
+                gid = int(s["game_id"])
+                if id_set and gid not in id_set:
+                    continue
+                kickoff = _naive_utc(s.get("date"))
+                if historical:
+                    if kickoff is None or not (kickoff < hist_cutoff):
+                        continue
+                elif not force_replay:
+                    if kickoff is None or not (min_window <= kickoff <= max_window):
+                        continue
+                m = latest_by_game.get(gid)
+                m_state = str(m.get("state") or "") if m is not None else ""
+                force_refresh = bool(
+                    m is not None
+                    and m_state == "success"
+                    and m.get("parser_version") == PARSER_VERSION
+                    and kickoff is not None
+                    and kickoff >= refresh_grace
+                    and (_naive_utc(m.get("fetched_at")) or epoch) <= refresh_cutoff
+                )
+                if not force_replay:
+                    ok = False
+                    if m is None:
+                        ok = True
+                    elif m_state == "retryable":
+                        if (_naive_utc(m.get("retry_after")) or epoch) <= moment:
+                            ok = True
+                    elif m_state == "success":
+                        if m.get("parser_version") != PARSER_VERSION or force_refresh:
+                            ok = True
+                    elif m_state == "parse_failed":
+                        if m.get("parser_version") != PARSER_VERSION:
+                            ok = True
+                    elif m_state == "not_available":
+                        if m.get("availability_version") != MATCH_AVAILABILITY_VERSION:
+                            ok = True
+                    if not ok:
+                        continue
+                attempt_no = (
+                    int(m.get("attempt_no") or 0) + 1
+                    if (m is not None and m_state == "retryable")
+                    else 1
+                )
+                candidates.append(
+                    {
+                        "game_id": gid,
+                        "game": str(s.get("game") or ""),
+                        "date": kickoff,
+                        "home_team": s.get("home_team"),
+                        "away_team": s.get("away_team"),
+                        "attempt_no": attempt_no,
+                        "force_refresh": force_refresh,
+                    }
+                )
+            candidates.sort(
+                key=lambda item: (
+                    (1, epoch) if item["date"] is None else (0, item["date"]),
+                    int(item["game_id"]),
+                )
+            )
+            if limit is not None:
+                candidates = candidates[: int(limit)]
+            return candidates
         id_filter = (
             " AND CAST(s.game_id AS BIGINT) IN ("
             + ",".join(str(value) for value in ids)
@@ -6079,8 +9091,12 @@ class WhoScoredRepository:
     def write_preview_failure_rows(self, rows: Sequence[Mapping[str, Any]]) -> None:
         if not rows:
             return
+        df = pd.DataFrame(rows).astype({"http_status": "Int64"})
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(PREVIEW_MANIFEST_TABLE, df, mode="append")
+            return
         self.writer.write_dataframe(
-            pd.DataFrame(rows).astype({"http_status": "Int64"}),
+            df,
             database=self.schema,
             table=PREVIEW_MANIFEST_TABLE,
             partition_spec=[("league", "identity"), ("season", "identity")],
@@ -6100,7 +9116,35 @@ class WhoScoredRepository:
         cached = self._published_preview_datasets_cache.get(identity)
         if cached is None:
             cached = frozenset()
-            if self.trino.table_exists(self.schema, PREVIEW_MANIFEST_TABLE):
+            if self.uses_pyiceberg:
+                if self._iceberg_table_exists(PREVIEW_MANIFEST_TABLE):
+                    scanned = self._scan_projected(
+                        PREVIEW_MANIFEST_TABLE,
+                        (
+                            "dataset_statuses_json",
+                            "entity_counts_json",
+                            "missing_players_count",
+                            "completed_at",
+                        ),
+                        scope_filter={
+                            "league": commit.league,
+                            "season": commit.season,
+                            "game_id": int(commit.game_id),
+                            "state": "success",
+                        },
+                    )
+                    if scanned:
+                        best = max(
+                            scanned, key=lambda r: _nl(r.get("completed_at"))
+                        )
+                        cached = self._preview_datasets_with_rows(
+                            (
+                                best.get("dataset_statuses_json"),
+                                best.get("entity_counts_json"),
+                                best.get("missing_players_count"),
+                            )
+                        )
+            elif self.trino.table_exists(self.schema, PREVIEW_MANIFEST_TABLE):
                 rows = self.trino.execute_query(
                     "SELECT dataset_statuses_json, entity_counts_json, "
                     f"missing_players_count FROM {self._preview_manifest} "
@@ -6222,9 +9266,38 @@ class WhoScoredRepository:
         self._prepare_preview_commit(commit)
 
     def _preview_physical_counts(
-        self, table: str, batch_ids: Sequence[str]
+        self,
+        table: str,
+        batch_ids: Sequence[str],
+        *,
+        scopes: Optional[Sequence[tuple[str, str]]] = None,
     ) -> dict[str, int]:
-        if not batch_ids or not self.trino.table_exists(self.schema, table):
+        if not batch_ids:
+            return {}
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(table):
+                return {}
+            wanted = set(batch_ids)
+            counts: dict[str, int] = {}
+            if scopes:
+                for league, season in dict.fromkeys(scopes):
+                    for r in self._scan_projected(
+                        table,
+                        ("_preview_batch_id",),
+                        scope_filter={"league": league, "season": season},
+                    ):
+                        bid = r.get("_preview_batch_id")
+                        if bid in wanted:
+                            sbid = str(bid)
+                            counts[sbid] = counts.get(sbid, 0) + 1
+            else:
+                for r in self._scan_projected(table, ("_preview_batch_id",)):
+                    bid = r.get("_preview_batch_id")
+                    if bid in wanted:
+                        sbid = str(bid)
+                        counts[sbid] = counts.get(sbid, 0) + 1
+            return counts
+        if not self.trino.table_exists(self.schema, table):
             return {}
         values = ",".join(_sql_string(value) for value in batch_ids)
         rows = self.trino.execute_query(
@@ -6268,13 +9341,35 @@ class WhoScoredRepository:
             prepared[commit.batch_id] = (commit, datasets, counts, fingerprint)
 
         batch_ids = list(prepared)
-        quoted = ",".join(_sql_string(value) for value in batch_ids)
-        manifest_rows = self.trino.execute_query(
-            "SELECT batch_id, missing_players_count, entity_counts_json, "
-            f"COUNT(*) FROM {self._preview_manifest} "
-            f"WHERE batch_id IN ({quoted}) AND state = 'success' "
-            "GROUP BY batch_id, missing_players_count, entity_counts_json"
+        preview_scopes = tuple(
+            dict.fromkeys((c.league, c.season) for c in ordered)
         )
+        if self.uses_pyiceberg:
+            wanted_batches = set(batch_ids)
+            manifest_rows = []
+            for lg, sn in preview_scopes:
+                for r in self._scan_projected(
+                    PREVIEW_MANIFEST_TABLE,
+                    ("batch_id", "missing_players_count", "entity_counts_json"),
+                    scope_filter={"league": lg, "season": sn, "state": "success"},
+                ):
+                    if r.get("batch_id") in wanted_batches:
+                        manifest_rows.append(
+                            (
+                                r["batch_id"],
+                                r.get("missing_players_count"),
+                                r.get("entity_counts_json"),
+                                1,
+                            )
+                        )
+        else:
+            quoted = ",".join(_sql_string(value) for value in batch_ids)
+            manifest_rows = self.trino.execute_query(
+                "SELECT batch_id, missing_players_count, entity_counts_json, "
+                f"COUNT(*) FROM {self._preview_manifest} "
+                f"WHERE batch_id IN ({quoted}) AND state = 'success' "
+                "GROUP BY batch_id, missing_players_count, entity_counts_json"
+            )
         manifests: dict[str, dict[str, int]] = {}
         for row in manifest_rows:
             batch_id = str(row[0])
@@ -6289,7 +9384,17 @@ class WhoScoredRepository:
             {name for _, datasets, _, _ in prepared.values() for name in datasets}
         )
         physical = {
-            name: self._preview_physical_counts(PREVIEW_DATASET_TABLES[name], batch_ids)
+            name: (
+                self._preview_physical_counts(
+                    PREVIEW_DATASET_TABLES[name],
+                    batch_ids,
+                    scopes=preview_scopes,
+                )
+                if self.uses_pyiceberg
+                else self._preview_physical_counts(
+                    PREVIEW_DATASET_TABLES[name], batch_ids
+                )
+            )
             for name in names
         }
         frames: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
@@ -6337,18 +9442,34 @@ class WhoScoredRepository:
         for name, rows in frames.items():
             if not rows:
                 continue
-            self.writer.write_dataframe(
-                self._normalise_frame_types(
-                    pd.DataFrame(rows), table=PREVIEW_DATASET_TABLES[name]
-                ),
-                database=self.schema,
-                table=PREVIEW_DATASET_TABLES[name],
-                partition_spec=[("league", "identity"), ("season", "identity")],
-                source="whoscored",
+            norm_df = self._normalise_frame_types(
+                pd.DataFrame(rows), table=PREVIEW_DATASET_TABLES[name]
             )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    PREVIEW_DATASET_TABLES[name], norm_df, mode="append"
+                )
+            else:
+                self.writer.write_dataframe(
+                    norm_df,
+                    database=self.schema,
+                    table=PREVIEW_DATASET_TABLES[name],
+                    partition_spec=[("league", "identity"), ("season", "identity")],
+                    source="whoscored",
+                )
 
         verified = {
-            name: self._preview_physical_counts(PREVIEW_DATASET_TABLES[name], batch_ids)
+            name: (
+                self._preview_physical_counts(
+                    PREVIEW_DATASET_TABLES[name],
+                    batch_ids,
+                    scopes=preview_scopes,
+                )
+                if self.uses_pyiceberg
+                else self._preview_physical_counts(
+                    PREVIEW_DATASET_TABLES[name], batch_ids
+                )
+            )
             for name in names
         }
         now = _utc_now()
@@ -6361,30 +9482,50 @@ class WhoScoredRepository:
         }
         latest_by_game: dict[tuple[str, str, int], Sequence[Any]] = {}
         if historical_batches:
-            wanted = " OR ".join(
-                "(league = "
-                f"{_sql_string(commit.league)} AND season = "
-                f"{_sql_string(commit.season)} AND game_id = {int(commit.game_id)})"
-                for batch_id, (
-                    commit,
-                    _datasets,
-                    _counts,
-                    _fingerprint,
-                ) in prepared.items()
-                if batch_id in historical_batches
-            )
-            latest_rows = self.trino.execute_query(
-                "SELECT league, season, game_id, batch_id, state, fetched_at FROM ("
-                "SELECT m.*, ROW_NUMBER() OVER ("
-                "PARTITION BY league, season, game_id "
-                "ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC, "
-                "COALESCE(batch_id, '') DESC, _batch_id DESC) AS rn "
-                f"FROM {self._preview_manifest} m WHERE {wanted}"
-                ") WHERE rn = 1"
-            )
-            latest_by_game = {
-                (str(row[0]), str(row[1]), int(row[2])): row for row in latest_rows
-            }
+            if self.uses_pyiceberg:
+                hist_scopes = dict.fromkeys(
+                    (commit.league, commit.season)
+                    for batch_id, (commit, _, _, _) in prepared.items()
+                    if batch_id in historical_batches
+                )
+                for lg, sn in hist_scopes:
+                    for gid, m in self._latest_preview_manifests_pyiceberg(
+                        lg, sn
+                    ).items():
+                        latest_by_game[(lg, sn, gid)] = (
+                            lg,
+                            sn,
+                            gid,
+                            m.get("batch_id"),
+                            m.get("state"),
+                            m.get("fetched_at"),
+                        )
+            else:
+                wanted = " OR ".join(
+                    "(league = "
+                    f"{_sql_string(commit.league)} AND season = "
+                    f"{_sql_string(commit.season)} AND game_id = {int(commit.game_id)})"
+                    for batch_id, (
+                        commit,
+                        _datasets,
+                        _counts,
+                        _fingerprint,
+                    ) in prepared.items()
+                    if batch_id in historical_batches
+                )
+                latest_rows = self.trino.execute_query(
+                    "SELECT league, season, game_id, batch_id, state, fetched_at FROM ("
+                    "SELECT m.*, ROW_NUMBER() OVER ("
+                    "PARTITION BY league, season, game_id "
+                    "ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC, "
+                    "COALESCE(batch_id, '') DESC, _batch_id DESC) AS rn "
+                    f"FROM {self._preview_manifest} m WHERE {wanted}"
+                    ") WHERE rn = 1"
+                )
+                latest_by_game = {
+                    (str(row[0]), str(row[1]), int(row[2])): row
+                    for row in latest_rows
+                }
         refresh_cutoff = now - timedelta(hours=PREVIEW_REFRESH_HOURS)
         manifest_frame: list[dict[str, Any]] = []
         for batch_id, (commit, _datasets, counts, fingerprint) in prepared.items():
@@ -6449,13 +9590,20 @@ class WhoScoredRepository:
                 }
             )
         if manifest_frame:
-            self.writer.write_dataframe(
-                pd.DataFrame(manifest_frame),
-                database=self.schema,
-                table=PREVIEW_MANIFEST_TABLE,
-                partition_spec=[("league", "identity"), ("season", "identity")],
-                source="whoscored",
-            )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    PREVIEW_MANIFEST_TABLE,
+                    pd.DataFrame(manifest_frame),
+                    mode="append",
+                )
+            else:
+                self.writer.write_dataframe(
+                    pd.DataFrame(manifest_frame),
+                    database=self.schema,
+                    table=PREVIEW_MANIFEST_TABLE,
+                    partition_spec=[("league", "identity"), ("season", "identity")],
+                    source="whoscored",
+                )
             for row in manifest_frame:
                 identity = (row["league"], row["season"], int(row["game_id"]))
                 self._published_preview_datasets_cache[identity] = (
@@ -6638,27 +9786,52 @@ class WhoScoredRepository:
         guarded = [commit for commit in commits if self._is_completed_match(commit)]
         if not guarded:
             return {}
-        values = ",".join(
-            "("
-            + ",".join(
-                (
-                    _sql_string(commit.league),
-                    _sql_string(commit.season),
-                    str(int(commit.game_id)),
+        if self.uses_pyiceberg:
+            rows = []
+            by_scope: dict[tuple[str, str], set[int]] = {}
+            for commit in guarded:
+                by_scope.setdefault((commit.league, commit.season), set()).add(
+                    int(commit.game_id)
                 )
+            for (lg, sn), gids in by_scope.items():
+                success_by_game, _ = self._latest_match_manifests_pyiceberg(
+                    lg, sn, success_only=True
+                )
+                for gid in gids:
+                    m = success_by_game.get(gid)
+                    if m is not None:
+                        rows.append(
+                            (
+                                lg,
+                                sn,
+                                gid,
+                                m.get("entity_counts_json"),
+                                m.get("events_count"),
+                                m.get("lineups_count"),
+                            )
+                        )
+        else:
+            values = ",".join(
+                "("
+                + ",".join(
+                    (
+                        _sql_string(commit.league),
+                        _sql_string(commit.season),
+                        str(int(commit.game_id)),
+                    )
+                )
+                + ")"
+                for commit in guarded
             )
-            + ")"
-            for commit in guarded
-        )
-        rows = self.trino.execute_query(
-            "WITH wanted(league, season, game_id) AS (VALUES "
-            f"{values}) SELECT m.league, m.season, m.game_id, "
-            "m.entity_counts_json, m.events_count, m.lineups_count "
-            "FROM wanted w JOIN "
-            f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest_success m "
-            "ON m.league = w.league AND m.season = w.season "
-            "AND m.game_id = w.game_id"
-        )
+            rows = self.trino.execute_query(
+                "WITH wanted(league, season, game_id) AS (VALUES "
+                f"{values}) SELECT m.league, m.season, m.game_id, "
+                "m.entity_counts_json, m.events_count, m.lineups_count "
+                "FROM wanted w JOIN "
+                f"{self.catalog}.{self.schema}.whoscored_match_ingest_latest_success m "
+                "ON m.league = w.league AND m.season = w.season "
+                "AND m.game_id = w.game_id"
+            )
         result: dict[tuple[str, str, int], dict[str, int]] = {}
         for league, season, game_id, payload, events_count, lineups_count in rows:
             try:
@@ -6728,13 +9901,32 @@ class WhoScoredRepository:
 
         # Query only after every incoming pin matches. Ambiguous or malformed
         # published provenance must never turn a regression into an approval.
-        rows = self.trino.execute_query(
-            "SELECT batch_id, payload_sha256, raw_uri, parser_version, entity_counts_json "
-            f"FROM {self.catalog}.{self.schema}.whoscored_match_ingest_latest_success "
-            f"WHERE league = {_sql_string(commit.league)} "
-            f"AND season = {_sql_string(commit.season)} "
-            f"AND game_id = {int(commit.game_id)}"
-        )
+        if self.uses_pyiceberg:
+            success_by_game, _ = self._latest_match_manifests_pyiceberg(
+                commit.league, commit.season, success_only=True
+            )
+            m = success_by_game.get(int(commit.game_id))
+            rows = (
+                [
+                    (
+                        m.get("batch_id"),
+                        m.get("payload_sha256"),
+                        m.get("raw_uri"),
+                        m.get("parser_version"),
+                        m.get("entity_counts_json"),
+                    )
+                ]
+                if m is not None
+                else []
+            )
+        else:
+            rows = self.trino.execute_query(
+                "SELECT batch_id, payload_sha256, raw_uri, parser_version, entity_counts_json "
+                f"FROM {self.catalog}.{self.schema}.whoscored_match_ingest_latest_success "
+                f"WHERE league = {_sql_string(commit.league)} "
+                f"AND season = {_sql_string(commit.season)} "
+                f"AND game_id = {int(commit.game_id)}"
+            )
         if len(rows) != 1 or len(rows[0]) != 5:
             return False
         batch, raw, uri, parser, payload = rows[0]
@@ -6758,7 +9950,24 @@ class WhoScoredRepository:
     def _match_physical_counts(
         self, table: str, batch_ids: Sequence[str], *, league: str, season: str
     ) -> dict[str, int]:
-        if not batch_ids or not self.trino.table_exists(self.schema, table):
+        if not batch_ids:
+            return {}
+        if self.uses_pyiceberg:
+            if not self._iceberg_table_exists(table):
+                return {}
+            wanted = set(batch_ids)
+            counts: dict[str, int] = {}
+            for r in self._scan_projected(
+                table,
+                ("_game_batch_id",),
+                scope_filter={"league": league, "season": season},
+            ):
+                bid = r.get("_game_batch_id")
+                if bid in wanted:
+                    sbid = str(bid)
+                    counts[sbid] = counts.get(sbid, 0) + 1
+            return counts
+        if not self.trino.table_exists(self.schema, table):
             return {}
         values = ",".join(_sql_string(value) for value in batch_ids)
         # league/season are the partition columns: prune the scan to them.
@@ -6796,6 +10005,14 @@ class WhoScoredRepository:
         failure has an unknown commit outcome; retrying it could append the
         same physical batch twice, so it propagates.
         """
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(
+                table,
+                frame,
+                mode="append",
+                scope_filter={"league": league, "season": season},
+            )
+            return
 
         from pyiceberg.exceptions import CommitFailedException
 
@@ -6883,13 +10100,43 @@ class WhoScoredRepository:
                 )
 
         batch_ids = list(prepared)
-        quoted = ",".join(_sql_string(value) for value in batch_ids)
-        manifest_rows = self.trino.execute_query(
-            f"SELECT batch_id, events_count, lineups_count, entity_counts_json, "
-            "COUNT(*) FROM "
-            f"{self._manifest} WHERE batch_id IN ({quoted}) AND state = 'success' "
-            "GROUP BY batch_id, events_count, lineups_count, entity_counts_json"
-        )
+        batch_ids_by_scope: dict[tuple[str, str], list[str]] = {}
+        for batch_id, (commit, _datasets, _counts, _fingerprint) in prepared.items():
+            batch_ids_by_scope.setdefault((commit.league, commit.season), []).append(
+                batch_id
+            )
+        if self.uses_pyiceberg:
+            manifest_rows = []
+            for (lg, sn), scope_bids in batch_ids_by_scope.items():
+                wanted_bids = set(scope_bids)
+                for r in self._scan_projected(
+                    MATCH_MANIFEST_TABLE,
+                    (
+                        "batch_id",
+                        "events_count",
+                        "lineups_count",
+                        "entity_counts_json",
+                    ),
+                    scope_filter={"league": lg, "season": sn, "state": "success"},
+                ):
+                    if r.get("batch_id") in wanted_bids:
+                        manifest_rows.append(
+                            (
+                                r["batch_id"],
+                                r.get("events_count"),
+                                r.get("lineups_count"),
+                                r.get("entity_counts_json"),
+                                1,
+                            )
+                        )
+        else:
+            quoted = ",".join(_sql_string(value) for value in batch_ids)
+            manifest_rows = self.trino.execute_query(
+                f"SELECT batch_id, events_count, lineups_count, entity_counts_json, "
+                "COUNT(*) FROM "
+                f"{self._manifest} WHERE batch_id IN ({quoted}) AND state = 'success' "
+                "GROUP BY batch_id, events_count, lineups_count, entity_counts_json"
+            )
         manifests: dict[str, dict[str, int]] = {}
         for row in manifest_rows:
             batch_id = str(row[0])
@@ -6907,11 +10154,6 @@ class WhoScoredRepository:
         names = sorted(
             {name for _, datasets, _, _ in prepared.values() for name in datasets}
         )
-        batch_ids_by_scope: dict[tuple[str, str], list[str]] = {}
-        for batch_id, (commit, _datasets, _counts, _fingerprint) in prepared.items():
-            batch_ids_by_scope.setdefault((commit.league, commit.season), []).append(
-                batch_id
-            )
         physical = {
             name: self._match_physical_counts_by_scope(
                 MATCH_DATASET_TABLES[name], batch_ids_by_scope
@@ -6979,24 +10221,39 @@ class WhoScoredRepository:
         }
         new_manifests: list[dict[str, Any]] = []
         now = _utc_now()
-        wanted = " OR ".join(
-            "(league = "
-            f"{_sql_string(commit.league)} AND season = "
-            f"{_sql_string(commit.season)} AND game_id = {int(commit.game_id)})"
-            for commit in ordered
-        )
-        latest_rows = self.trino.execute_query(
-            "SELECT league, season, game_id, batch_id, state, fetched_at FROM ("
-            "SELECT m.*, ROW_NUMBER() OVER ("
-            "PARTITION BY league, season, game_id "
-            "ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC, "
-            "batch_id DESC, _batch_id DESC) AS rn "
-            f"FROM {self._manifest} m WHERE {wanted}"
-            ") WHERE rn = 1"
-        )
-        latest_by_game = {
-            (str(row[0]), str(row[1]), int(row[2])): row for row in latest_rows
-        }
+        if self.uses_pyiceberg:
+            latest_by_game: dict[tuple[str, str, int], Sequence[Any]] = {}
+            for lg, sn in batch_ids_by_scope:
+                latest_scope, _ = self._latest_match_manifests_pyiceberg(lg, sn)
+                for gid, m in latest_scope.items():
+                    latest_by_game[(lg, sn, gid)] = (
+                        lg,
+                        sn,
+                        gid,
+                        m.get("batch_id"),
+                        m.get("state"),
+                        m.get("fetched_at"),
+                    )
+        else:
+            wanted = " OR ".join(
+                "(league = "
+                f"{_sql_string(commit.league)} AND season = "
+                f"{_sql_string(commit.season)} AND game_id = {int(commit.game_id)})"
+                for commit in ordered
+            )
+            latest_rows = self.trino.execute_query(
+                "SELECT league, season, game_id, batch_id, state, fetched_at FROM ("
+                "SELECT m.*, ROW_NUMBER() OVER ("
+                "PARTITION BY league, season, game_id "
+                "ORDER BY COALESCE(completed_at, fetched_at, _ingested_at) DESC, "
+                "batch_id DESC, _batch_id DESC) AS rn "
+                f"FROM {self._manifest} m WHERE {wanted}"
+                ") WHERE rn = 1"
+            )
+            latest_by_game = {
+                (str(row[0]), str(row[1]), int(row[2])): row
+                for row in latest_rows
+            }
         refresh_cutoff = now - timedelta(days=MATCH_REFRESH_DAYS)
         for batch_id, (commit, _datasets, counts, fingerprint) in prepared.items():
             for name, expected in counts.items():
@@ -7063,13 +10320,20 @@ class WhoScoredRepository:
                 }
             )
         if new_manifests:
-            self.writer.write_dataframe(
-                pd.DataFrame(new_manifests),
-                database=self.schema,
-                table=MATCH_MANIFEST_TABLE,
-                partition_spec=[("league", "identity"), ("season", "identity")],
-                source="whoscored",
-            )
+            if self.uses_pyiceberg:
+                self._write_pyiceberg_table(
+                    MATCH_MANIFEST_TABLE,
+                    pd.DataFrame(new_manifests),
+                    mode="append",
+                )
+            else:
+                self.writer.write_dataframe(
+                    pd.DataFrame(new_manifests),
+                    database=self.schema,
+                    table=MATCH_MANIFEST_TABLE,
+                    partition_spec=[("league", "identity"), ("season", "identity")],
+                    source="whoscored",
+                )
         return tuple(commit.batch_id for commit in ordered)
 
     def record_failure(self, failure: ManifestFailure) -> Optional[str]:
@@ -7147,8 +10411,12 @@ class WhoScoredRepository:
         """Append built match failure manifest rows in one write."""
         if not rows:
             return
+        df = pd.DataFrame([dict(row) for row in rows])
+        if self.uses_pyiceberg:
+            self._write_pyiceberg_table(MATCH_MANIFEST_TABLE, df, mode="append")
+            return
         self.writer.write_dataframe(
-            pd.DataFrame([dict(row) for row in rows]),
+            df,
             database=self.schema,
             table=MATCH_MANIFEST_TABLE,
             partition_spec=[("league", "identity"), ("season", "identity")],
@@ -7161,6 +10429,38 @@ class WhoScoredRepository:
         Age is the newest Iceberg snapshot commit of the stage; a stage without
         snapshots is left alone.  Returns the dropped table names.
         """
+        if self.uses_pyiceberg:
+            from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+
+            try:
+                catalog = self.pyiceberg_writer._open_catalog()
+                identifiers = sorted(catalog.list_tables(self.schema))
+            except NoSuchNamespaceError:
+                return []
+            cutoff_ms = int(
+                (
+                    datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+                ).timestamp()
+                * 1000
+            )
+            dropped: list[str] = []
+            for ident in identifiers:
+                table_name = str(ident[-1] if isinstance(ident, tuple) else ident)
+                if not re.match(r"^whoscored_.*__stg_", table_name):
+                    continue
+                try:
+                    target = self.pyiceberg_writer.load_table(
+                        self.schema, table_name
+                    )
+                except (NoSuchTableError, NoSuchNamespaceError):
+                    continue
+                snap = target.current_snapshot()
+                if snap is None or snap.timestamp_ms >= cutoff_ms:
+                    continue
+                catalog.drop_table(f"{self.schema}.{table_name}")
+                dropped.append(table_name)
+            return dropped
+
         rows = self.trino.execute_query(
             "SELECT table_name FROM "
             f"{self.catalog}.information_schema.tables "
@@ -7169,7 +10469,7 @@ class WhoScoredRepository:
             "ORDER BY table_name"
         )
         cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
-        dropped: list[str] = []
+        dropped = []
         for (table,) in rows:
             table = str(table)
             snapshot_rows = self.trino.execute_query(
