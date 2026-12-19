@@ -747,6 +747,7 @@ def write_schedule_rows(rows: list[dict]) -> str:
     import pandas as pd
 
     from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
     from scrapers.sofascore.scraper import SofaScoreScraper
     from scrapers.sofascore.writer_lock import bronze_writer_lock
 
@@ -760,10 +761,11 @@ def write_schedule_rows(rows: list[dict]) -> str:
     with SofaScoreScraper() as scraper:
         # Keep the shared writer and its metadata/schema/atomic-write guards.
         # Only this dedicated schedule writer uses a scoped MERGE (#1836).
-        writer = scraper._iceberg_writer
-        writer._trino_manager = ScheduleTrinoTableManager(
-            host=writer.trino_host, port=writer.trino_port, catalog=writer.catalog,
-        )
+        if not use_pyiceberg_bronze_writer():
+            writer = scraper._iceberg_writer
+            writer._trino_manager = ScheduleTrinoTableManager(
+                host=writer.trino_host, port=writer.trino_port, catalog=writer.catalog,
+            )
         frame = scraper._add_metadata(pd.DataFrame(rows), "schedule")
         batches = [frame]
         if not frame.empty:

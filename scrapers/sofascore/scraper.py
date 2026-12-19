@@ -136,6 +136,77 @@ class SofaScoreScraper(SoccerdataScraper):
                     f"enabled={tournament.enabled}; {reasons}"
                 )
 
+    def save_to_iceberg(
+        self,
+        df,
+        table_name: str,
+        partition_cols: Optional[List[str]] = None,
+        database: str = 'bronze',
+        replace_partitions: Optional[List[str]] = None,
+        min_replace_ratio: Optional[float] = None,
+        replace_guard_key: Optional[str] = None,
+        natural_keys: Optional[List[str]] = None,
+    ) -> str:
+        uses_pyiceberg = getattr(self._iceberg_writer, 'uses_pyiceberg', None)
+        is_pyiceberg = (
+            uses_pyiceberg(database=database, table=table_name)
+            if callable(uses_pyiceberg)
+            else False
+        )
+        if is_pyiceberg is not True:
+            return super().save_to_iceberg(
+                df=df,
+                table_name=table_name,
+                partition_cols=partition_cols,
+                database=database,
+                replace_partitions=replace_partitions,
+                min_replace_ratio=min_replace_ratio,
+                replace_guard_key=replace_guard_key,
+                natural_keys=natural_keys,
+            )
+
+        if df.empty:
+            logger.warning(f"Empty DataFrame, skipping save to {table_name}")
+            return f"iceberg.{database}.{table_name}"
+        if natural_keys and replace_partitions:
+            raise ValueError(
+                "natural_keys and replace_partitions are mutually exclusive"
+            )
+        if min_replace_ratio is not None:
+            if not 0.0 < min_replace_ratio <= 1.0:
+                raise ValueError(
+                    f"min_replace_ratio must be in (0, 1], got {min_replace_ratio!r}"
+                )
+            if not replace_partitions:
+                raise ValueError(
+                    "min_replace_ratio requires replace_partitions; refusing to "
+                    "'guard' a plain append (it would still accumulate duplicates)."
+                )
+            if replace_guard_key is not None and replace_guard_key not in df.columns:
+                raise ValueError(
+                    f"replace_guard_key={replace_guard_key!r} not in DataFrame columns"
+                )
+
+        partition_spec = (
+            [(col, 'identity') for col in partition_cols]
+            if partition_cols
+            else None
+        )
+        table_path = self._iceberg_writer.write_dataframe(
+            df=df,
+            database=database,
+            table=table_name,
+            partition_spec=partition_spec,
+            source=self.SOURCE_NAME,
+            merge_keys=natural_keys,
+            replace_partitions=replace_partitions,
+            min_replace_ratio=min_replace_ratio,
+            replace_guard_key=replace_guard_key,
+        )
+        self._stats['tables_written'].append(table_path)
+        logger.info(f"Saved {len(df)} rows to {table_path}")
+        return table_path
+
     @staticmethod
     def _flatten_lineup_side(
         match_id: str,
