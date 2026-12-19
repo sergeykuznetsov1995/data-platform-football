@@ -996,6 +996,41 @@ def test_persist_matches_preflights_late_target_value_coercion() -> None:
     assert secret not in str(captured.value)
     assert manager.writes == []
 
+    # Also reject Unicode non-ASCII digits (e.g. "²") and int64 overflow before any write.
+    for bad_int in ("²", "2²", 1e25, "99999999999999999999999"):
+        bad_item = _match_item(
+            "value-preflight",
+            {
+                "match_events": DatasetParseResult(
+                    "match_events",
+                    DatasetStatus.AVAILABLE,
+                    frame=pd.DataFrame({"match_id": ["value-preflight"]}),
+                ),
+                "match_player_stats": DatasetParseResult(
+                    "match_player_stats",
+                    DatasetStatus.AVAILABLE,
+                    frame=pd.DataFrame(
+                        {
+                            "match_id": ["value-preflight"],
+                            "numeric_metric": [bad_int],
+                        }
+                    ),
+                ),
+            },
+        )
+        with pytest.raises(ValueError) as bad_exc:
+            typed.FBrefTypedBronzeWriter(manager).persist_matches([bad_item])
+        assert "numeric_metric" in str(bad_exc.value)
+        assert "BIGINT" in str(bad_exc.value)
+        assert "²" not in str(bad_exc.value)
+        assert manager.writes == []
+
+    for overflow_int in (2**63, -(2**63) - 1):
+        with pytest.raises(ValueError, match="out of range"):
+            typed._validate_scalar_for_field(
+                overflow_int, pa.field("numeric_metric", pa.int64())
+            )
+
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
@@ -1825,7 +1860,8 @@ def test_match_does_not_clear_disabled_or_unparsed_datasets() -> None:
     assert set(availability["dataset"]) == {
         "lineups", "match_player_stats"
     }
-    assert availability_call["natural_key"] == ("match_id", "dataset")
+    assert availability_call["mode"] == "append"
+    assert availability_call["natural_key"] == ()
 
 
 @pytest.mark.unit

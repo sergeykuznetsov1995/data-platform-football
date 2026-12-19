@@ -975,3 +975,69 @@ def test_all_silver_season_routes_write_readback_and_idempotently_skip_on_sql_ca
 
     assert len(expected_tables) == 9
     _assert_zero_staging_tables(catalog_factory)
+
+
+def test_new_match_availability_append_never_triggers_unfiltered_full_table_scan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Appending new matches must use scoped match_id probe + natural_key=() append (0 full-table scans)."""
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx = TypedSourceContext("9", "2025-2026")
+
+    # Seed first match so bronze.fbref_dataset_availability exists with data files.
+    first_item = TypedMatchPersistItem(
+        parsed=MatchParseResult(
+            parser_version="test",
+            parsed_at="2026-08-08T00:00:00+00:00",
+            status=DatasetStatus.AVAILABLE,
+            datasets={
+                "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+            },
+        ),
+        match_id="m0000001",
+        context=ctx,
+        run_id="run-1",
+        target_identity="fbref:match:m0000001",
+    )
+    writer.persist_matches([first_item])
+
+    # Spy on table.scan(...) for fbref_dataset_availability: every scan MUST carry a non-AlwaysTrue row_filter.
+    orig_load_table = pywriter.load_table
+
+    def _guarded_load_table(database: str, table: str):
+        tbl = orig_load_table(database, table)
+        if table == MATCH_AVAILABILITY_TABLE:
+            orig_scan = tbl.scan
+
+            def _checked_scan(*args, **kwargs):
+                row_filter = kwargs.get("row_filter")
+                assert row_filter is not None, (
+                    "Unfiltered full-table scan on fbref_dataset_availability!"
+                )
+                return orig_scan(*args, **kwargs)
+
+            monkeypatch.setattr(tbl, "scan", _checked_scan)
+        return tbl
+
+    monkeypatch.setattr(pywriter, "load_table", _guarded_load_table)
+
+    second_item = TypedMatchPersistItem(
+        parsed=MatchParseResult(
+            parser_version="test",
+            parsed_at="2026-08-08T01:00:00+00:00",
+            status=DatasetStatus.AVAILABLE,
+            datasets={
+                "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+            },
+        ),
+        match_id="m0000002",
+        context=ctx,
+        run_id="run-2",
+        target_identity="fbref:match:m0000002",
+    )
+    writer.persist_matches([second_item])
+    assert pywriter.scan_table(
+        "bronze", MATCH_AVAILABILITY_TABLE, row_filter={"match_id": "m0000002"}
+    ).num_rows == 1

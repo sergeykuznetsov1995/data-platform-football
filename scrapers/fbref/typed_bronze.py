@@ -35,6 +35,7 @@ from scrapers.base.pyiceberg_writer import (
     PyIcebergBronzeWriter,
     WriteResult,
     WriteSpec,
+    deduplicate_rows,
 )
 from scrapers.fbref.bronze import (
     arrow_type_to_trino_name,
@@ -1231,6 +1232,14 @@ def parse_season_stats_html(
         soup.decompose()
 
 
+def _integer_bounds(pa_type: pa.DataType) -> tuple[int, int]:
+    bit_width = int(getattr(pa_type, "bit_width", 64))
+    if pa.types.is_unsigned_integer(pa_type):
+        return (0, (1 << bit_width) - 1)
+    half = 1 << (bit_width - 1)
+    return (-half, half - 1)
+
+
 def _validate_scalar_for_field(value: Any, field: pa.Field) -> None:
     """Secret-safe preflight checking value coercibility without echoing raw strings."""
 
@@ -1243,21 +1252,31 @@ def _validate_scalar_for_field(value: Any, field: pa.Field) -> None:
             raise ValueError(
                 f"Column {field.name!r} ({trino_name}) rejects boolean value"
             )
+        parsed_int: Optional[int] = None
         if isinstance(value, int):
-            return
-        if isinstance(value, float):
-            if math.isfinite(value) and value.is_integer():
-                return
-            raise ValueError(
-                f"Column {field.name!r} ({trino_name}) rejects non-integral float"
-            )
-        if isinstance(value, str):
+            parsed_int = value
+        elif isinstance(value, float):
+            if not (math.isfinite(value) and value.is_integer()):
+                raise ValueError(
+                    f"Column {field.name!r} ({trino_name}) rejects non-integral float"
+                )
+            parsed_int = int(value)
+        elif isinstance(value, str):
             text = value.strip()
-            if text and (text.isdigit() or (text[0] in "+-" and text[1:].isdigit())):
-                return
-        raise ValueError(
-            f"Column {field.name!r} ({trino_name}) cannot coerce {type(value).__name__}"
-        )
+            if text and text.isascii():
+                digits = text[1:] if text[0] in "+-" else text
+                if digits and digits.isdigit():
+                    parsed_int = int(text, 10)
+        if parsed_int is None:
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) cannot coerce {type(value).__name__}"
+            )
+        low, high = _integer_bounds(target_type)
+        if not (low <= parsed_int <= high):
+            raise ValueError(
+                f"Column {field.name!r} ({trino_name}) integer value out of range"
+            )
+        return
     if pa.types.is_floating(target_type):
         if isinstance(value, bool):
             raise ValueError(
@@ -2134,22 +2153,35 @@ class FBrefTypedBronzeWriter:
                 new_rows.extend(rows_by_match.get(mid, []))
 
         if new_rows:
+            deduped_new_rows = deduplicate_rows(
+                new_rows,
+                ("match_id", "dataset"),
+                ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+            )
             append_spec = WriteSpec(
                 database=self.schema,
                 table=MATCH_AVAILABILITY_TABLE,
                 mode="append",
-                natural_key=("match_id", "dataset"),
+                natural_key=(),
                 scope_filter={},
                 source="fbref",
                 batch_id=batch_id,
                 compare_ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
             )
-            call_pyiceberg_io(
+            append_res: WriteResult = call_pyiceberg_io(
                 f"append {self.schema}.{MATCH_AVAILABILITY_TABLE}",
                 lambda: self.pyiceberg_writer.commit_batch(
-                    new_rows, append_spec
+                    deduped_new_rows, append_spec
                 ),
             )
+            if (
+                not append_res.skipped_idempotent
+                and append_res.rows_written != len(deduped_new_rows)
+            ):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {MATCH_AVAILABILITY_TABLE}: "
+                    f"written={append_res.rows_written}, expected={len(deduped_new_rows)}"
+                )
 
         for mid in upsert_ids:
             match_rows = rows_by_match.get(mid, [])
@@ -2163,12 +2195,20 @@ class FBrefTypedBronzeWriter:
                 batch_id=batch_id,
                 compare_ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
             )
-            call_pyiceberg_io(
+            upsert_res: WriteResult = call_pyiceberg_io(
                 f"upsert_scope {self.schema}.{MATCH_AVAILABILITY_TABLE}",
                 lambda r=match_rows, sp=upsert_spec: self.pyiceberg_writer.commit_batch(
                     r, sp
                 ),
             )
+            if (
+                not upsert_res.skipped_idempotent
+                and upsert_res.rows_written < upsert_res.rows_deduped
+            ):
+                raise TypedBronzePersistenceError(
+                    f"Row count mismatch for {MATCH_AVAILABILITY_TABLE}: "
+                    f"written={upsert_res.rows_written}, expected>={upsert_res.rows_deduped}"
+                )
 
     def persist_matches(
         self, items: Sequence[TypedMatchPersistItem]
@@ -2225,10 +2265,14 @@ class FBrefTypedBronzeWriter:
             min_replace_ratio=1e-9,
             allow_empty_replace=True,
         )
-        call_pyiceberg_io(
+        null_res: WriteResult = call_pyiceberg_io(
             f"replace_scope null_season {self.schema}.{table}",
             lambda: self.pyiceberg_writer.commit_batch(combined, spec),
         )
+        if not null_res.skipped_idempotent and null_res.rows_written != len(combined):
+            raise TypedBronzePersistenceError(
+                f"Incomplete write for {table}: {null_res.rows_written} of {len(combined)}"
+            )
 
     def persist_table_snapshot(
         self,

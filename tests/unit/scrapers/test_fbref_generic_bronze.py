@@ -699,3 +699,51 @@ def test_persist_pages_preserves_distinct_page_kinds_and_ignores_legacy_trino_ma
 
     manifests = pywriter.tables[("bronze", PAGE_MANIFEST_TABLE)].to_pylist()
     assert {row["page_kind"] for row in manifests} == {"squad", "schedule"}
+
+
+def test_generic_merge_filters_all_four_observation_columns_and_rejects_null_scope():
+    import pandas as pd
+
+    recorded_filters: list[dict] = []
+
+    class _TrackingWriter(InMemoryPyIcebergWriter):
+        def scan_keys(self, database, table, columns, scope_filter=None):
+            recorded_filters.append(dict(scope_filter or {}))
+            return super().scan_keys(database, table, columns, scope_filter=scope_filter)
+
+        def scan_keys_in(self, database, table, columns, *, in_filters):
+            recorded_filters.append(dict(in_filters))
+            return super().scan_keys_in(database, table, columns, in_filters=in_filters)
+
+    pywriter = _TrackingWriter()
+    writer = FBrefGenericBronzeWriter(pywriter)
+    writer.persist_pages([_page_item("one"), _page_item("two")])
+
+    assert recorded_filters
+    for flt in recorded_filters:
+        assert set(flt.keys()) == {
+            "page_kind",
+            "target_id",
+            "content_hash",
+            "parser_version",
+        }
+
+    # Null observation scope column must raise GenericPersistenceError, not coerce to "None".
+    bad_df = pd.DataFrame(
+        [
+            {
+                "page_kind": "season",
+                "target_id": None,
+                "content_hash": "abc",
+                "parser_version": "v1",
+                "canonical_url": "https://fbref.com/test",
+            }
+        ]
+    )
+    with pytest.raises(GenericPersistenceError, match="target_id"):
+        writer._merge_dataframe(
+            PAGE_MANIFEST_TABLE,
+            bad_df,
+            keys=("page_kind", "target_id", "content_hash", "parser_version"),
+            staging_token="tok",
+        )

@@ -629,16 +629,19 @@ class FBrefGenericBronzeWriter:
         grouped_by_scope: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
         ordered_scopes: list[tuple[str, str, str, str]] = []
         for row in rows:
-            scope_tuple = tuple(str(row[col]) for col in _OBSERVATION_SCOPE_COLUMNS)
-            if len(scope_tuple) != 4 or any(not part for part in scope_tuple):
-                raise GenericPersistenceError(
-                    f"Missing observation scope columns in {table}"
-                )
+            scope_parts: list[str] = []
+            for col in _OBSERVATION_SCOPE_COLUMNS:
+                raw_part = row.get(col)
+                if raw_part is None or not str(raw_part).strip():
+                    raise GenericPersistenceError(
+                        f"Missing observation scope column {col!r} in {table}"
+                    )
+                scope_parts.append(str(raw_part))
             s_key = (
-                scope_tuple[0],
-                scope_tuple[1],
-                scope_tuple[2],
-                scope_tuple[3],
+                scope_parts[0],
+                scope_parts[1],
+                scope_parts[2],
+                scope_parts[3],
             )
             if s_key not in grouped_by_scope:
                 ordered_scopes.append(s_key)
@@ -652,6 +655,8 @@ class FBrefGenericBronzeWriter:
             in_filters={
                 "page_kind": [s[0] for s in ordered_scopes],
                 "target_id": [s[1] for s in ordered_scopes],
+                "content_hash": [s[2] for s in ordered_scopes],
+                "parser_version": [s[3] for s in ordered_scopes],
             },
             select_columns=_OBSERVATION_SCOPE_COLUMNS,
         )
@@ -699,10 +704,18 @@ class FBrefGenericBronzeWriter:
                 batch_id=staging_token,
                 compare_ignore_columns=GENERIC_COMPARE_IGNORE_COLUMNS,
             )
-            call_pyiceberg_io(
+            upsert_res: WriteResult = call_pyiceberg_io(
                 f"upsert_scope {self.schema}.{table}",
                 lambda r=scope_rows, sp=spec: self.pyiceberg_writer.commit_batch(r, sp),
             )
+            if (
+                not upsert_res.skipped_idempotent
+                and upsert_res.rows_written < upsert_res.rows_deduped
+            ):
+                raise GenericPersistenceError(
+                    f"Row count mismatch for {table}: "
+                    f"written={upsert_res.rows_written}, expected>={upsert_res.rows_deduped}"
+                )
 
         return len(rows)
 
