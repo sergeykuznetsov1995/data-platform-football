@@ -1,0 +1,841 @@
+"""Offline SqlCatalog unit tests for Zero-Trino FotMob C1 inputs materialization (#2729)."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
+from pyiceberg.catalog.sql import SqlCatalog
+import pytest
+
+from scrapers.base import trino_manager as base_trino
+from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+from scrapers.fotmob import c1_inputs as c1
+from scrapers.fotmob.trino_instrumentation import FotMobIcebergWriter
+
+
+pytestmark = pytest.mark.unit
+
+DAY1 = date(2026, 11, 13)
+DAY2 = date(2026, 11, 14)
+
+
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 11, 15, 12, 0, 0, tzinfo=tz)
+
+
+@pytest.fixture(autouse=True)
+def _forbid_trino_and_freeze_clock(monkeypatch):
+    monkeypatch.setattr(
+        base_trino.TrinoTableManager,
+        "_create_connection",
+        lambda self: pytest.fail("Zero-Trino C1 refresh must not connect to Trino"),
+    )
+    monkeypatch.setattr(c1, "datetime", _FrozenDatetime)
+
+
+@pytest.fixture
+def sql_catalog(tmp_path: Path) -> SqlCatalog:
+    wh = tmp_path / "wh"
+    wh.mkdir()
+    return SqlCatalog(
+        "test_c1_sql_catalog",
+        **{
+            "uri": f"sqlite:///{tmp_path / 'catalog.db'}",
+            "warehouse": f"file://{wh}",
+        },
+    )
+
+
+@pytest.fixture
+def writer(sql_catalog: SqlCatalog) -> FotMobIcebergWriter:
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: sql_catalog,
+    )
+    return FotMobIcebergWriter(run_id="c1-test", pyiceberg_writer=pywriter)
+
+
+def _seed_c1_sources(writer: FotMobIcebergWriter) -> None:
+    # Match 5001: kickoff 2026-11-12T18:00:00Z -> deadline = 2026-11-13 20:00:00 (DAY1)
+    # Unfinished window: [deadline - 23h, deadline) = [2026-11-12 21:00:00, 2026-11-13 20:00:00)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                # Unfinished observation inside [deadline - 23h, deadline)
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": False,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-1",
+                    "_observed_at": datetime(2026, 11, 12, 22, 0, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 22, 1, 0),
+                },
+                # Finished observation (current calendar batch)
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-2",
+                    "_observed_at": datetime(2026, 11, 12, 23, 30, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 31, 0),
+                },
+                # Sibling competition 55 on the same deadline_day (DAY1)
+                {
+                    "competition_id": 55,
+                    "source_season_key": "2026/2027",
+                    "match_id": 6001,
+                    "utc_time": "2026-11-12T19:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-55-1",
+                    "_observed_at": datetime(2026, 11, 12, 23, 45, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 46, 0),
+                },
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "_target_batch_id": "b-m-5001",
+                    "_observed_at": datetime(2026, 11, 13, 0, 10, 0),
+                    "_ingested_at": datetime(2026, 11, 13, 0, 12, 0),
+                },
+                {
+                    "competition_id": "55",
+                    "source_season_key": "2026/2027",
+                    "match_id": 6001,
+                    "utc_time": "2026-11-12T19:00:00Z",
+                    "_target_batch_id": "b-m-6001",
+                    "_observed_at": datetime(2026, 11, 13, 0, 20, 0),
+                    "_ingested_at": datetime(2026, 11, 13, 0, 21, 0),
+                },
+            ]
+        ),
+        "bronze",
+        c1.PAYLOADS,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+    ts = datetime(2026, 11, 12, 12, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "47",
+                    "decision": "included",
+                    "observed_at": ts,
+                    "_target_batch_id": "b-sc-47",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "competition_id": "55",
+                    "decision": "included",
+                    "observed_at": ts,
+                    "_target_batch_id": "b-sc-55",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                },
+            ]
+        ),
+        "bronze",
+        c1.SCOPE,
+        partition_spec=[("competition_id", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "is_latest": True,
+                    "_target_batch_id": "b-se-47",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "competition_id": "55",
+                    "source_season_key": "2026/2027",
+                    "is_latest": True,
+                    "_target_batch_id": "b-se-55",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                },
+            ]
+        ),
+        "bronze",
+        c1.SEASONS,
+        partition_spec=[("competition_id", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r0",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-47-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": datetime(2026, 11, 12, 22, 1, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 22, 1, 0),
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-47-2",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": datetime(2026, 11, 12, 23, 31, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 31, 0),
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-55",
+                    "competition_id": "55",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-55-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": datetime(2026, 11, 12, 23, 46, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 46, 0),
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_profile",
+                    "target_key": "tk-sc-47",
+                    "competition_id": "47",
+                    "batch_id": "b-sc-47",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_profile",
+                    "target_key": "tk-sc-55",
+                    "competition_id": "55",
+                    "batch_id": "b-sc-55",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_seasons",
+                    "target_key": "tk-se-47",
+                    "competition_id": "47",
+                    "batch_id": "b-se-47",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_seasons",
+                    "target_key": "tk-se-55",
+                    "competition_id": "55",
+                    "batch_id": "b-se-55",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "na-1",
+                    "target_type": "match",
+                    "target_key": "tk-m-5001",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "5001",
+                    "batch_id": "b-na-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "not_available",
+                    "error_code": "source_data_not_found",
+                    "completed_at": datetime(2026, 11, 12, 23, 35, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 35, 0),
+                },
+                {
+                    "run_id": "na-2",
+                    "target_type": "match",
+                    "target_key": "tk-m-5001",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "5001",
+                    "batch_id": "b-na-2",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "not_available",
+                    "error_code": "source_data_not_found",
+                    "completed_at": datetime(2026, 11, 12, 23, 55, 0),
+                    "_ingested_at": datetime(2026, 11, 12, 23, 55, 0),
+                },
+                {
+                    "run_id": "r2",
+                    "target_type": "match",
+                    "target_key": "tk-m-5001",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "5001",
+                    "batch_id": "b-m-5001",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": datetime(2026, 11, 13, 0, 12, 0),
+                    "_ingested_at": datetime(2026, 11, 13, 0, 12, 0),
+                },
+                {
+                    "run_id": "r2",
+                    "target_type": "match",
+                    "target_key": "tk-m-6001",
+                    "competition_id": "55",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "6001",
+                    "batch_id": "b-m-6001",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": datetime(2026, 11, 13, 0, 21, 0),
+                    "_ingested_at": datetime(2026, 11, 13, 0, 21, 0),
+                },
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+
+def _read_c1_rows(writer: FotMobIcebergWriter) -> list[dict]:
+    return (
+        writer._get_pyiceberg_writer()
+        .scan_table("bronze", "fotmob_c1_inputs")
+        .to_pylist()
+    )
+
+
+def test_c1_refuses_unbootstrapped_refresh(writer: FotMobIcebergWriter):
+    with pytest.raises(RuntimeError, match="C1 requires an approved bootstrap"):
+        c1.refresh(writer)
+
+
+def test_c1_bootstrap_and_incremental_noop_on_sql_catalog(writer: FotMobIcebergWriter):
+    _seed_c1_sources(writer)
+
+    boot = c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    assert boot["seasons"] == 2
+
+    rows = _read_c1_rows(writer)
+    inputs = {r["match_id"]: r for r in rows if r["kind"] == "input"}
+    assert set(inputs) == {"5001", "6001"}
+
+    m5001 = inputs["5001"]
+    assert m5001["deadline_day"] == DAY1
+    assert m5001["deadline"] == datetime(2026, 11, 13, 20, 0, 0)
+    assert m5001["first_ingested"] == datetime(2026, 11, 13, 0, 12, 0)
+    assert m5001["na_runs"] == 2
+    assert m5001["na_spread_s"] == 1200
+    assert m5001["success_count"] == 1
+    assert m5001["first_ft"] == datetime(2026, 11, 12, 23, 30, 0)
+    assert m5001["saw_unfinished"] == 1
+    assert m5001["complete"] is True
+
+    days = sorted(r["deadline_day"] for r in rows if r["kind"] == "day")
+    assert days == [DAY1, DAY2]
+
+    # Follow-up incremental refresh with 0 source changes touches 0 seasons and preserves sibling inputs.
+    noop = c1.refresh(writer)
+    assert noop["seasons"] == 0
+    rows_after = _read_c1_rows(writer)
+    inputs_after = {r["match_id"]: r for r in rows_after if r["kind"] == "input"}
+    assert set(inputs_after) == {"5001", "6001"}
+    assert inputs_after["5001"]["generation"] == boot["generation"]
+
+
+def test_c1_incremental_cancellation_deletes_old_input_preserving_siblings(
+    writer: FotMobIcebergWriter,
+):
+    _seed_c1_sources(writer)
+    boot = c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+
+    # Cancel match 5001 in a new calendar batch for competition 47; competition 55 is untouched.
+    ts_cancel = datetime(2026, 11, 14, 10, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": False,
+                    "cancelled": True,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-cancel",
+                    "_observed_at": ts_cancel,
+                    "_ingested_at": ts_cancel,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-cancel",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-47-cancel",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_cancel,
+                    "_ingested_at": ts_cancel,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    delta = c1.refresh(writer)
+    assert delta["seasons"] == 1
+    rows = _read_c1_rows(writer)
+    inputs = {r["match_id"]: r for r in rows if r["kind"] == "input"}
+    # Cancelled 5001 is deleted (not left behind or stored with complete=False), while 6001 survives untouched!
+    assert set(inputs) == {"6001"}
+    assert inputs["6001"]["generation"] == boot["generation"]
+    assert all(r["complete"] is True for r in rows)
+
+
+def test_c1_shared_match_id_cross_season_closure_on_sql_catalog(
+    writer: FotMobIcebergWriter,
+):
+    _seed_c1_sources(writer)
+    # Also add match 5001 into a secondary competition/stage (88, "2026/2027").
+    ts = datetime(2026, 11, 12, 23, 30, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 88,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-88-1",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "88",
+                    "decision": "included",
+                    "observed_at": ts,
+                    "_target_batch_id": "b-sc-88",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.SCOPE,
+        partition_spec=[("competition_id", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "88",
+                    "source_season_key": "2026/2027",
+                    "is_latest": True,
+                    "_target_batch_id": "b-se-88",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.SEASONS,
+        partition_spec=[("competition_id", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r1",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-88",
+                    "competition_id": "88",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-88-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_profile",
+                    "target_key": "tk-sc-88",
+                    "competition_id": "88",
+                    "batch_id": "b-sc-88",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_seasons",
+                    "target_key": "tk-se-88",
+                    "competition_id": "88",
+                    "batch_id": "b-se-88",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+
+    # Append a second match success manifest ONLY under competition 47 for shared match_id 5001.
+    ts2 = datetime(2026, 11, 13, 6, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r3",
+                    "target_type": "match",
+                    "target_key": "tk-m-5001",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "5001",
+                    "batch_id": "b-m-5001",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts2,
+                    "_ingested_at": ts2,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    delta = c1.refresh(writer)
+    # Fixed-point closure expands from (47, 2026/2027) via match_id=5001 to (88, 2026/2027), leaving (55, 2026/2027) untouched.
+    assert delta["seasons"] == 2
+    shared_rows = [
+        r for r in _read_c1_rows(writer) if r["kind"] == "input" and r["match_id"] == "5001"
+    ]
+    assert {r["competition_id"] for r in shared_rows} == {"47", "88"}
+    assert all(r["success_count"] == 2 for r in shared_rows)
+
+
+def test_c1_split_checkpoint_roundtrip_and_shrink_cleanup_on_sql_catalog(
+    writer: FotMobIcebergWriter,
+):
+    _seed_c1_sources(writer)
+    ts = datetime(2026, 11, 12, 12, 0, 0)
+    # Seed 1,500 season rows so checkpoint_json exceeds 32 KB and splits into checkpoint_part rows.
+    many_seasons = [
+        {
+            "competition_id": "47",
+            "source_season_key": f"season-long-key-{idx:04d}-padding",
+            "is_latest": False,
+            "_target_batch_id": "b-se-many",
+            "_observed_at": ts,
+            "_ingested_at": ts,
+        }
+        for idx in range(1500)
+    ]
+    writer.write_dataframe(
+        pd.DataFrame(many_seasons),
+        "bronze",
+        c1.SEASONS,
+        partition_spec=[("competition_id", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-many",
+                    "target_type": "competition_seasons",
+                    "target_key": "tk-se-many",
+                    "competition_id": "47",
+                    "batch_id": "b-se-many",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    controls_big = c1._read_controls_pyiceberg(writer._get_pyiceberg_writer())
+    parts_big = [r for r in controls_big if r[3] == "checkpoint_part"]
+    assert len(parts_big) >= 2
+    parsed_big = c1._read_checkpoint(controls_big)
+    assert len(parsed_big["seasons_latest"]) >= 1502
+
+    # Incremental refresh reads the split checkpoint cleanly.
+    assert c1.refresh(writer)["seasons"] == 0
+
+
+def test_c1_seamless_upgrade_from_trino_16hex_checkpoint_without_full_rebuild(
+    writer: FotMobIcebergWriter,
+):
+    from pyiceberg.expressions import EqualTo
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+    from scrapers.base.pyiceberg_writer import rows_to_aligned_arrow
+    from scrapers.fotmob.trino_instrumentation import coerce_rows_for_arrow_schema
+
+    _seed_c1_sources(writer)
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+
+    pywriter = writer._get_pyiceberg_writer()
+    controls = c1._read_controls_pyiceberg(pywriter)
+    ckpt = c1._read_checkpoint(controls)
+    # Replace 64-char SHA-256 digests with synthetic 16-char Trino checksums.
+    for tbl_name in (c1.MATCHES, c1.PAYLOADS):
+        ckpt["files"][tbl_name] = [
+            [cid, sk, "0123456789abcdef"] for cid, sk, _ in ckpt["files"][tbl_name]
+        ]
+    ckpt_json = json.dumps(ckpt, sort_keys=True)
+    gen = c1.hashlib.sha256(ckpt_json.encode()).hexdigest()
+    c1_tbl = pywriter.load_table("bronze", "fotmob_c1_inputs")
+    pa_schema = schema_to_pyarrow(c1_tbl.schema())
+    ctrl_row = coerce_rows_for_arrow_schema(
+        [
+            {
+                "deadline_day": c1.CONTROL_DAY,
+                "kind": "checkpoint",
+                "generation": gen,
+                "complete": True,
+                "checkpoint_json": ckpt_json,
+                "published_at": datetime(2026, 11, 14, 0, 0, 0),
+            }
+        ],
+        pa_schema,
+    )
+    with c1_tbl.transaction() as tx:
+        tx.delete(EqualTo("deadline_day", c1.CONTROL_DAY))
+        tx.append(rows_to_aligned_arrow(ctrl_row, pa_schema))
+
+    # Case 1: Unchanged snapshots -> 0 seasons rebuilt, checkpoint upgraded to 64-char SHA-256!
+    upgraded = c1.refresh(writer)
+    assert upgraded["seasons"] == 0
+    upgraded_ckpt = c1._read_checkpoint(c1._read_controls_pyiceberg(pywriter))
+    assert all(
+        len(digest) == 64
+        for tbl_name in (c1.MATCHES, c1.PAYLOADS)
+        for _, _, digest in upgraded_ckpt["files"][tbl_name]
+    )
+
+    # Case 2: Re-inject 16-char Trino checksums AND append a future match (deadline_day > last_day)
+    # in competition 47 so old_sid != new_sid AND future_days touched_filter is exercised!
+    trino_ckpt_2 = json.loads(json.dumps(upgraded_ckpt))
+    for tbl_name in (c1.MATCHES, c1.PAYLOADS):
+        trino_ckpt_2["files"][tbl_name] = [
+            [cid, sk, "fedcba9876543210"] for cid, sk, _ in trino_ckpt_2["files"][tbl_name]
+        ]
+    ckpt2_json = json.dumps(trino_ckpt_2, sort_keys=True)
+    gen2 = c1.hashlib.sha256(ckpt2_json.encode()).hexdigest()
+    c1_tbl = pywriter.load_table("bronze", "fotmob_c1_inputs")
+    pa_schema = schema_to_pyarrow(c1_tbl.schema())
+    with c1_tbl.transaction() as tx:
+        tx.delete(EqualTo("deadline_day", c1.CONTROL_DAY))
+        tx.append(
+            rows_to_aligned_arrow(
+                coerce_rows_for_arrow_schema(
+                    [
+                        {
+                            "deadline_day": c1.CONTROL_DAY,
+                            "kind": "checkpoint",
+                            "generation": gen2,
+                            "complete": True,
+                            "checkpoint_json": ckpt2_json,
+                            "published_at": datetime(2026, 11, 14, 1, 0, 0),
+                        }
+                    ],
+                    pa_schema,
+                ),
+                pa_schema,
+            )
+        )
+
+    ts_future = datetime(2026, 11, 14, 2, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-future",
+                    "_observed_at": ts_future,
+                    "_ingested_at": ts_future,
+                },
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5099,
+                    "utc_time": "2026-11-25T18:00:00Z",
+                    "finished": False,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-future",
+                    "_observed_at": ts_future,
+                    "_ingested_at": ts_future,
+                },
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-future",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-47-future",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_future,
+                    "_ingested_at": ts_future,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    # Only (47, 2026/2027) changed; (55, 2026/2027) was NOT falsely rebuilt!
+    moved_upgrade = c1.refresh(writer)
+    assert moved_upgrade["seasons"] == 1
+    future_inputs = {
+        r["match_id"]: r for r in _read_c1_rows(writer) if r["kind"] == "input"
+    }
+    assert set(future_inputs) == {"5001", "5099", "6001"}
+    assert future_inputs["5099"]["deadline_day"] == date(2026, 11, 26)
+
+
+def test_c1_lock_hold_overrun_fails_closed_before_commit(
+    monkeypatch,
+    writer: FotMobIcebergWriter,
+):
+    _seed_c1_sources(writer)
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    before_controls = c1._read_controls_pyiceberg(writer._get_pyiceberg_writer())
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(c1, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(c1, "C1_MAX_LOCK_HOLD_SECONDS", 10.0)
+
+    @contextmanager
+    def slow_lock():
+        yield SimpleNamespace(check=lambda: setattr(clock, "now", clock.now + 20.0))
+
+    with pytest.raises(c1.C1LockHoldOverrun):
+        c1.refresh(writer, writer_lock=slow_lock)
+
+    after_controls = c1._read_controls_pyiceberg(writer._get_pyiceberg_writer())
+    assert after_controls == before_controls

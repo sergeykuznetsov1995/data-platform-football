@@ -93,23 +93,48 @@ from .transport import FetchOutcome, FetchResult, FotMobTransport, canonicalize_
 # backfill driver for an infrastructure hiccup (observed 2026-07-14: a Trino
 # restart marked a player target as drift with an empty unknown-path list).
 _INFRA_EXCEPTION_MODULES = frozenset(
-    {"trino", "requests", "urllib3", "botocore", "boto3", "http", "socket", "ssl"}
+    {
+        "trino",
+        "requests",
+        "urllib3",
+        "botocore",
+        "boto3",
+        "http",
+        "socket",
+        "ssl",
+        "sqlalchemy",
+    }
+)
+_INFRA_EXCEPTION_BASE_NAMES = frozenset(
+    {
+        "TrinoError",
+        "RESTError",
+        "CommitFailedException",
+        "CommitStateUnknownException",
+        "WaitingForLockException",
+    }
 )
 
 
 def _failure_status(exc: BaseException) -> ManifestStatus:
     """Drift means the source changed shape; infrastructure faults retry."""
 
+    # Writer-lock contention or lease loss is never a target parse/drift outcome;
+    # let it unwind straight to the outer wave runner without a second commit.
+    if any(base.__name__ == "WriterLockBusy" for base in type(exc).__mro__):
+        raise exc
     if isinstance(exc, OSError):
         return ManifestStatus.RETRYABLE_FAILURE
     root_module = type(exc).__module__.split(".", 1)[0]
     if root_module in _INFRA_EXCEPTION_MODULES:
         return ManifestStatus.RETRYABLE_FAILURE
     # Name matched against the whole MRO (not just the leaf class), so
-    # subclasses of the platform's TrinoError still classify as infrastructure.
-    # The name check (rather than an import) avoids coupling this module to
-    # trino_manager, but must not silently regress when the error is wrapped.
-    if any(base.__name__ == "TrinoError" for base in type(exc).__mro__):
+    # subclasses of TrinoError or PyIceberg catalog/commit errors still classify
+    # as infrastructure without masking ArrowInvalid/ValidationError drift.
+    if any(
+        base.__name__ in _INFRA_EXCEPTION_BASE_NAMES
+        for base in type(exc).__mro__
+    ):
         return ManifestStatus.RETRYABLE_FAILURE
     return ManifestStatus.SCHEMA_DRIFT
 

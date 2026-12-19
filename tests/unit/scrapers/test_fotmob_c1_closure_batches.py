@@ -1053,48 +1053,190 @@ def test_refresh_stages_candidates_on_the_unleased_staging_manager(monkeypatch):
     assert staging.writes[1].startswith("DROP TABLE IF EXISTS " + c1.PREFIX + "fotmob_c1_candidates__stg_")
 
 
-def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch):
+def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch, tmp_path):
+    import pandas as pd
+    from pyiceberg.catalog.sql import SqlCatalog
     from scrapers.base import trino_manager as base
     from scrapers.fotmob import trino_instrumentation as instrumentation
 
-    pair = ("10", "2026/27")
-    database = ClosureManager([pair], changed={pair})
-    monkeypatch.delenv("TRINO_SRC_FOTMOB_PASSWORD", raising=False)
-    monkeypatch.delenv("TRINO_PASSWORD", raising=False)
-    monkeypatch.delenv("TRINO_USER", raising=False)
-    monkeypatch.setenv("TRINO_PORT", "8080")
-    monkeypatch.setattr(base, "TRINO_AVAILABLE", True)
-    monkeypatch.setattr(base, "trino", SimpleNamespace(
-        dbapi=SimpleNamespace(connect=lambda **kwargs: pytest.fail("no real connection")),
-        auth=SimpleNamespace(BasicAuthentication=lambda user, password: None),
-    ), raising=False)
-    # The real instrumentation keeps its lease latch; only the transport is replaced.
-    monkeypatch.setattr(base.TrinoTableManager, "_execute",
-                        lambda self, sql, fetch=False, params=None, **_: database.execute_query(sql))
-    monkeypatch.setattr(instrumentation.FotMobTrinoTableManager, "_execute_guarded",
-                        lambda self, sql, fetch, params: database.execute_query(sql))
+    monkeypatch.setattr(
+        base.TrinoTableManager,
+        "_create_connection",
+        lambda self: pytest.fail("no Trino connection in PyIceberg C1 run_refresh"),
+    )
     monkeypatch.setattr(c1, "datetime", FrozenDatetime)
-    monkeypatch.setattr(c1, "partition_fingerprints", lambda _, table: database.files[table])
-    monkeypatch.setattr(c1, "scope_decisions", lambda *_: dict(database.scope_decisions))
-    monkeypatch.setattr(c1, "seasons_latest", lambda *_: dict(database.seasons_latest))
-    monkeypatch.setattr(c1, "manifest_changes", lambda *_: iter(()))
 
-    current, moved = dict(database.current), {**database.current, c1.MANIFEST: 555}
-    checkpoint = json.loads(database.controls[0][-1])
-    state = SimpleNamespace(committed=False)
-    monkeypatch.setattr(c1, "snapshots", lambda _: dict(moved if state.committed else current))
-    execute_query = database.execute_query
+    wh = tmp_path / "wh"
+    wh.mkdir()
+    cat = SqlCatalog(
+        "c1_retry_test",
+        **{"uri": f"sqlite:///{tmp_path / 'cat.db'}", "warehouse": f"file://{wh}"},
+    )
+    seed_writer = instrumentation.FotMobIcebergWriter(
+        run_id="seed", catalog_factory=lambda: cat
+    )
+    ts = datetime(2026, 11, 13, 18, 0, 0)
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 10,
+                    "source_season_key": "2026/27",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-1",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+    )
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "10",
+                    "source_season_key": "2026/27",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "_target_batch_id": "b-m-1",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.PAYLOADS,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+    )
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "10",
+                    "decision": "included",
+                    "observed_at": ts,
+                    "_target_batch_id": "b-sc-1",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.SCOPE,
+        partition_spec=[("competition_id", "identity")],
+    )
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": "10",
+                    "source_season_key": "2026/27",
+                    "is_latest": True,
+                    "_target_batch_id": "b-se-1",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        c1.SEASONS,
+        partition_spec=[("competition_id", "identity")],
+    )
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r1",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls",
+                    "competition_id": "10",
+                    "source_season_key": "2026/27",
+                    "batch_id": "b-ls-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_profile",
+                    "target_key": "tk-sc",
+                    "competition_id": "10",
+                    "batch_id": "b-sc-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "competition_seasons",
+                    "target_key": "tk-se",
+                    "competition_id": "10",
+                    "batch_id": "b-se-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+                {
+                    "run_id": "r1",
+                    "target_type": "match",
+                    "target_key": "tk-m",
+                    "competition_id": "10",
+                    "source_season_key": "2026/27",
+                    "entity_id": "5001",
+                    "batch_id": "b-m-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts,
+                    "_ingested_at": ts,
+                },
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+    )
 
-    def concurrent_c1_publishes_under_the_lease(sql):
-        result = execute_query(sql)
-        if sql.startswith("INSERT INTO ") and not state.committed:
-            # The wave committed and another C1 run published it under a lost lease.
-            state.committed = True
-            database.controls = [(None, None, None, "checkpoint", "concurrent", True,
-                                  json.dumps({**checkpoint, "snapshots": moved}))]
-        return result
+    c1.refresh(seed_writer, first_day=DAY, last_day=DAY)
 
-    database.execute_query = concurrent_c1_publishes_under_the_lease
+    # Simulate a new wave observation before run_refresh runs.
+    seed_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r2",
+                    "target_type": "match",
+                    "target_key": "tk-m",
+                    "competition_id": "10",
+                    "source_season_key": "2026/27",
+                    "entity_id": "5001",
+                    "batch_id": "b-m-1",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts + timedelta(minutes=10),
+                    "_ingested_at": ts + timedelta(minutes=10),
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+    )
 
     class Authority:
         held = False
@@ -1102,15 +1244,25 @@ def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch)
         def check(self):
             assert self.held, "a released lease must not be probed"
 
-    authority, leases, managers = Authority(), [], []
-    construction = instrumentation.FotMobTrinoTableManager.__init__
+    concurrent_writer = instrumentation.FotMobIcebergWriter(
+        run_id="concurrent-c1", catalog_factory=lambda: cat
+    )
+    authority, leases, writers = Authority(), [], []
+    orig_init = instrumentation.FotMobIcebergWriter.__init__
 
     def built(self, **kwargs):
-        construction(self, **kwargs)
-        managers.append(self)
+        kwargs["catalog_factory"] = lambda: cat
+        orig_init(self, **kwargs)
+        writers.append(self)
+
+    state = SimpleNamespace(concurrent_published=False)
 
     @contextmanager
     def writer_lock():
+        if not state.concurrent_published:
+            # Another C1 run published concurrently right before our first lease!
+            state.concurrent_published = True
+            c1.refresh(concurrent_writer)
         authority.held = True
         leases.append(None)
         try:
@@ -1118,23 +1270,17 @@ def test_run_refresh_retry_stages_candidates_after_a_leased_attempt(monkeypatch)
         finally:
             authority.held = False
 
-    monkeypatch.setattr(instrumentation.FotMobTrinoTableManager, "__init__", built)
+    monkeypatch.setattr(instrumentation.FotMobIcebergWriter, "__init__", built)
     monkeypatch.setattr(c1, "wait_for_wave", lambda: None)
     monkeypatch.setattr(c1, "build_writer_lock", lambda: writer_lock)
 
-    # 28.11 01:30 UTC: the first publication failed under its lease; the retry
-    # then failed with WriterLockBusy on its candidate table. That first failure
-    # is now a concurrent C1 publication under a lost lease.
     result = c1.run_refresh(dag_run=SimpleNamespace(conf={}))
 
     assert result["rows"] > 0 and not authority.held
     assert len(leases) == 2
-    assert sum(sql.startswith("MERGE INTO ") for sql in database.writes) == 1
-    assert sum(sql.startswith("CREATE TABLE ") and "fotmob_c1_candidates__stg_" in sql
-               for sql in database.writes) == 2
-    # The refresh manager latched after its lease; the staging manager never leases.
-    assert [manager._authority_required for manager in managers] == [True, False]
-    assert all(manager._write_authority is None for manager in managers)
+    assert len(writers) == 1
+    assert writers[0]._authority_required is True
+    assert writers[0]._write_authority is None
 
 
 @pytest.fixture
