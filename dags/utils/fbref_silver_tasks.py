@@ -1443,6 +1443,18 @@ def should_rebuild_unpartitioned(
 # ---------------------------------------------------------------------------
 
 
+def _parse_show_create_partitioning(ddl: str) -> set[str]:
+    match = re.search(
+        r"partitioning\s*=\s*ARRAY\s*\[([^\]]+)\]",
+        ddl,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return set()
+    entries = re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))
+    return {entry.strip().lower() for entry in entries if entry.strip()}
+
+
 def _describe_table_schema(
     conn: Any,
     catalog: str,
@@ -1470,6 +1482,18 @@ def _describe_table_schema(
             if "partition key" in extra:
                 partition_cols.add(col_name)
     if expected_partition_col and has_extra:
+        # Trino Iceberg connector leaves DESCRIBE Extra blank; fall back to SHOW CREATE TABLE.
+        if not partition_cols:
+            ddl_rows = (
+                _execute(
+                    conn,
+                    f"SHOW CREATE TABLE {catalog}.{schema}.{table_name}",
+                    fetch=True,
+                )
+                or []
+            )
+            ddl = "\n".join(str(r[0]) for r in ddl_rows if r and r[0])
+            partition_cols = _parse_show_create_partitioning(ddl)
         if expected_partition_col.lower() not in partition_cols:
             _raise_task_error(
                 f"{catalog}.{schema}.{table_name}: expected partition key "

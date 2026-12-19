@@ -595,6 +595,7 @@ class TestHybridMaterialization:
                 [],
                 [(100, 0)],
                 [("source_competition_id", "varchar", "", ""), ("season", "varchar", "", "")],
+                [("CREATE TABLE iceberg.silver.fbref_schedule (source_competition_id varchar, season varchar) WITH (format = 'PARQUET')",)],
                 [],  # finally DROP stage
             ]
         )
@@ -610,6 +611,51 @@ class TestHybridMaterialization:
         assert not any(
             sql.startswith("DELETE FROM iceberg.silver.fbref_schedule ") for sql in executed
         )
+
+    def test_describe_table_schema_checks_show_create_for_iceberg_partitioning(
+        self,
+    ):
+        conn_ok, _, executed_ok = _mock_conn(
+            [
+                [("source_competition_id", "varchar", "", ""), ("season", "varchar", "", "")],
+                [
+                    (
+                        "CREATE TABLE iceberg.silver.fbref_matches (\n"
+                        "  source_competition_id varchar,\n"
+                        "  season varchar\n"
+                        ") WITH (\n"
+                        "  format = 'PARQUET',\n"
+                        "  format_version = 2,\n"
+                        "  partitioning = ARRAY['season']\n"
+                        ")",
+                    )
+                ],
+            ]
+        )
+        cols = mod._describe_table_schema(
+            conn_ok,
+            "iceberg",
+            "silver",
+            "fbref_matches",
+            expected_partition_col="season",
+        )
+        assert cols == [("source_competition_id", "varchar"), ("season", "varchar")]
+        assert any("SHOW CREATE TABLE iceberg.silver.fbref_matches" in q for q in executed_ok)
+
+        conn_bad, _, _ = _mock_conn(
+            [
+                [("source_competition_id", "varchar", "", ""), ("season", "varchar", "", "")],
+                [("CREATE TABLE iceberg.silver.fbref_matches (...) WITH (partitioning = ARRAY['other'])",)],
+            ]
+        )
+        with pytest.raises(_task_errors(), match="expected partition key 'season', got \\['other'\\]"):
+            mod._describe_table_schema(
+                conn_bad,
+                "iceberg",
+                "silver",
+                "fbref_matches",
+                expected_partition_col="season",
+            )
 
     def test_unpartitioned_skips_when_unchanged_and_rebuilds_when_dirty(
         self, monkeypatch
