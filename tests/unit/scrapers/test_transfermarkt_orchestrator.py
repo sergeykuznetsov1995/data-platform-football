@@ -771,31 +771,24 @@ def test_r8_offline_replay_requires_every_request_and_eligible_record(case, tmp_
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_squad_memberships').fetchone() == (38,)
 
 
-def test_offline_native_connection_submits_once(tmp_path, monkeypatch):
-    from inspect import signature
-    from unittest.mock import Mock
-
+def test_offline_write_options_uses_zero_trino_pyiceberg_writer(tmp_path, monkeypatch):
     import trino.dbapi
 
     from dags.scripts import run_transfermarkt_core as cli
-    from scrapers.transfermarkt import writer
+    from scrapers.transfermarkt.writer import TransfermarktIcebergWriter
 
-    connect = Mock()
-    monkeypatch.setattr(trino.dbapi, 'connect', connect)
-    writer_mock = Mock()
-    monkeypatch.setattr(writer, 'TransfermarktIcebergWriter', writer_mock)
-    monkeypatch.delenv('TRINO_PASSWORD', raising=False)
+    monkeypatch.setattr(
+        trino.dbapi,
+        'connect',
+        lambda **kwargs: pytest.fail(f'Trino must not be called: {kwargs}'),
+    )
     args = cli._parser().parse_args(['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1',
                                      '--season', '2627', '--write', '--trino-host', 'offline.invalid',
                                      '--trino-port', '8080', '--trino-user', 'replay'])
-    cli._write_options(args)['connection_factory']()
-    writer_mock.assert_called_once_with(trino_host='offline.invalid', trino_port=8080, trino_user='replay')
-    expected = dict(host='offline.invalid', port=8080, user='replay', catalog='iceberg', schema='bronze',
-                    http_scheme='http', auth=None, request_timeout=300.0,
-                    session_properties={'enable_dynamic_filtering': 'false'}, max_attempts=1)
-    if 'legacy_prepared_statements' in signature(trino.dbapi.Connection).parameters:
-        expected['legacy_prepared_statements'] = False
-    connect.assert_called_once_with(**expected)
+    opts = cli._write_options(args)
+    assert 'connection_factory' not in opts
+    assert isinstance(opts['writer'], TransfermarktIcebergWriter)
+    assert opts['writer'].is_pyiceberg_writer is True
 
 
 def test_offline_load_records_rejects_path_traversal_and_live_wires_lease_provider(tmp_path, monkeypatch):

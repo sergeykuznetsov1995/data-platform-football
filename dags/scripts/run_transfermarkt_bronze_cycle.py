@@ -144,7 +144,13 @@ def _parse(scope, store, *, universe, started_at, write_options):
                   extracted_at=batch_time)
     report = run.run(plan, **write_options)
     replay.assert_consumed()
-    failure = cli.completion_error(report, write_options.get('connection_factory'))
+    writer_opt = write_options.get('writer')
+    verifier = (
+        writer_opt
+        if getattr(writer_opt, 'is_pyiceberg_writer', False) or hasattr(writer_opt, 'scan_keys')
+        else write_options.get('connection_factory')
+    )
+    failure = cli.completion_error(report, verifier)
     if failure:
         raise ValueError(f'{plan.scope_id}: {failure}')
     return report

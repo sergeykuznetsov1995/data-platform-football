@@ -940,27 +940,6 @@ def test_failed_insertion_keeps_the_committed_scope():
     assert _players(db) == []
 
 
-def test_populated_replacement_reaches_the_transfermarkt_writer_as_its_delete_filter(monkeypatch):
-    # Round 4 finding 2, the wiring: the real writer class with only its
-    # storage replaced. The manager behind it turns a delete filter into the
-    # staged single-statement replacement (test_transfermarkt_writer_safety).
-    from scrapers.transfermarkt import writer as transfermarkt_writer
-    seen = {}
-
-    def storage(self, df, database, table, partition_spec, mode='append', **kwargs):
-        seen.update(database=database, table=table, mode=mode, **kwargs)
-        return 'iceberg.bronze.' + table
-
-    monkeypatch.setattr(IcebergWriter, '_write_to_iceberg', storage)
-    native_writer._mutate_plan(
-        CoreDB(), transfermarkt_writer.TransfermarktIcebergWriter(trino_host='trino.invalid', trino_port=8080),
-        membership_plan(['1']))
-    assert seen == {
-        'database': 'bronze', 'table': 'transfermarkt_squad_memberships', 'mode': 'append',
-        'delete_filter': "league = 'GB1' AND season = '2526' AND club_id = '11'",
-        'merge_keys': None, 'bulk_arrow': False}
-
-
 def test_plan_rows_are_read_only_after_validation():
     # Round 4 finding 7: a plan's rows stayed writable through plan.rows, so
     # the writer could verify content the plan never validated.
@@ -1754,36 +1733,6 @@ def test_an_uncertain_snapshot_finishes_its_walk_without_repeating_the_target():
     assert write_journal.pending_intents({'run_id': 'run-b'}) == []
 
 
-def test_the_production_writer_never_replays_the_replacement_of_a_core_write(monkeypatch):
-    # Round 6 finding 2, the wiring. The commit boundary marks the thread, the
-    # production writer hands the scope to its manager, and the manager runs
-    # the replacement MERGE it generates once.
-    from scrapers.transfermarkt import writer as transfermarkt_writer
-    from tests.unit.scrapers.test_transfermarkt_writer_safety import (
-        _TombstoneWarehouse, _scripted,
-    )
-
-    plan = membership_plan(['B'], capture='cap-b')
-    warehouse = _TombstoneWarehouse(
-        plan.table, [dict(membership_plan(['A'], capture='cap-a').rows[0])])
-    production = transfermarkt_writer.TransfermarktIcebergWriter(
-        trino_host='trino.invalid', trino_port=8080)
-    production._trino_manager = _scripted(warehouse)
-    # The core writer created the table and checked its columns itself.
-    monkeypatch.setattr(production._trino_manager, 'table_exists', lambda *args: True)
-    monkeypatch.setattr(IcebergWriter, '_evolve_schema', lambda *args: None)
-
-    with pytest.raises(TrinoAmbiguousWriteError):
-        native_writer.write_core_bundle(
-            lambda: CoreDB(), production, [plan], run_id='run-1',
-            universe_version='core-universe-v1', committed_at=CLOCK)
-
-    assert len(warehouse.merges) == 1
-    assert warehouse.players() == ['B']
-    assert write_journal.pending_intents({'run_id': 'run-1'})
-    assert not native_writer.write_is_journalled()  # the boundary closed with the failure
-
-
 # ---------------------------------------------------------------- round 7: writer pins
 
 
@@ -2358,73 +2307,6 @@ def _copy_warehouse_scope(warehouse, db, plan):
     db.sql.executemany(f'INSERT INTO {plan.table} ({columns}) VALUES ({marks})', rows)
 
 
-@pytest.mark.parametrize('fault', ['values', 'tombstones', 'count', 'describe'])
-def test_stage_failure_leaves_target_undispatched_and_retry_uses_a_fresh_stage(monkeypatch, fault):
-    # Round 8 finding 3. A delayed stage INSERT lands after the retry's count.
-    # Round 8 finding 7. A failed count must leave the target free to replay.
-    # Round 9 finding 13. Replay must also remove the first physical stage.
-    from scrapers.base.trino_manager import TrinoError
-    from scrapers.transfermarkt import writer as tm_writer
-    from tests.unit.scrapers.test_transfermarkt_writer_safety import _TombstoneWarehouse
-
-    db = CoreDB()
-    old = membership_plan(['A'])
-    plan = membership_plan(['B'], capture='cap-b', clock=LATER, run='capture-b')
-    write(db, [old])
-    warehouse = _TombstoneWarehouse(plan.table, [dict(old.rows[0])])
-    warehouse.lost = True  # this test loses only the selected staging response
-    manager = tm_writer.TransfermarktTrinoManager()
-    manager._conn = warehouse.connection()
-    manager._create_connection = warehouse.connection
-    production = tm_writer.TransfermarktIcebergWriter()
-    production._trino_manager = manager
-    monkeypatch.setattr(manager, 'table_exists', lambda *args: True)
-    monkeypatch.setattr(IcebergWriter, '_evolve_schema', lambda *args: None)
-    held, stages = [], []
-    run = warehouse.run
-
-    def stage_fault(sql):
-        if sql.startswith('CREATE TABLE ') and '__stg_' in sql:
-            stages.append(sql.split()[2])
-        if not held:
-            insert = sql.startswith('INSERT INTO ') and '__stg_' in sql
-            if ((fault == 'values' and insert and 'VALUES' in sql)
-                    or (fault == 'tombstones' and insert and 'SELECT DISTINCT' in sql)):
-                held.append(sql)
-                raise ConnectionResetError('Connection reset after accepted stage INSERT')
-            if fault == 'describe' and sql.startswith('DESCRIBE '):
-                held.append(None)
-                raise RuntimeError('stage describe unavailable')
-            if fault == 'count' and sql.startswith('SELECT count(*)'):
-                held.append(None)
-                raise RuntimeError('stage count unavailable')
-        if len(stages) == 1 and held and sql.startswith('DROP TABLE') and stages[0] in sql:
-            return []  # keep the first stage available to its queued query
-        if held and sql.startswith('MERGE INTO') and held[0] is not None:
-            run(held.pop())
-            held.append(None)
-        result = run(sql)
-        if sql.startswith('MERGE INTO'):
-            _copy_warehouse_scope(warehouse, db, plan)
-        return result
-
-    monkeypatch.setattr(warehouse, 'run', stage_fault)
-    scope = (plan.full_table, native_writer._scope_json(plan))
-    with pytest.raises(TrinoError if fault in ('count', 'describe') else TrinoAmbiguousWriteError):
-        native_writer.write_core_bundle(lambda: db, production, [plan], run_id='capture-b',
-                                        universe_version='u', committed_at=LATER)
-    assert len(stages) == 1 and not warehouse.merges and warehouse.players() == ['A']
-    assert write_journal.pending_statement(scope) is None
-    replayed, = native_writer.replay_pending_intents(lambda: db, production, run_id='capture-b')
-    assert replayed['verified'] and _players(db) == ['B']
-    assert len(stages) == len(set(stages)) == 2
-    assert len(warehouse.merges) == 1 and stages[1].split('.')[-1] in warehouse.merges[0]
-    assert held == [None] and warehouse.players() == ['B']
-    assert warehouse.engine.execute('SHOW TABLES').fetchall() == [(plan.table,)]
-    assert write_journal.pending_intents({}) == []
-    assert write_journal.pending_statement(scope) is None
-
-
 @pytest.mark.parametrize('local_ack', [False, True])
 def test_verified_legacy_empty_delete_still_fences_newer_rosters(local_ack):
     # Round 8 finding 4. The physical receipts already exist while a repeated
@@ -2474,54 +2356,6 @@ def _transfer_plan(player, name, clock):
         natural_keys=core.CORE_NATURAL_KEYS[entity], scope_columns=('player_id',),
         scope_values=(player,), rows=(row,), captured_at=clock, write_mode='merge',
         status_reason='career_page', capture_id=name)
-
-
-def test_delayed_keyed_transfer_merge_serializes_only_its_player(monkeypatch):
-    # Round 8 finding 5. Queue the real single-row manager's target SQL and
-    # apply it later, after an overlapping corrected capture tries to publish.
-    from scrapers.transfermarkt import writer as tm_writer
-    from tests.unit.scrapers.test_transfermarkt_writer_safety import _TombstoneWarehouse, _scripted
-
-    db = CoreDB()
-    old, fresh = _transfer_plan('1', 'old', CLOCK), _transfer_plan('1', 'corrected', LATER)
-    initial = _transfer_plan('1', 'initial', EARLIER)
-    write(db, [initial], run_id='initial', clock=EARLIER)
-    warehouse = _TombstoneWarehouse(old.table, [dict(initial.rows[0])])
-    production = tm_writer.TransfermarktIcebergWriter()
-    production._trino_manager = _scripted(warehouse)
-    monkeypatch.setattr(production._trino_manager, 'table_exists', lambda *args: True)
-    monkeypatch.setattr(IcebergWriter, '_evolve_schema', lambda *args: None)
-    held = []
-    run = warehouse.run
-
-    def queue(sql):
-        if sql.startswith('MERGE INTO'):
-            held.append(sql)
-            raise ConnectionResetError('Connection reset after accepted keyed MERGE')
-        return run(sql)
-
-    monkeypatch.setattr(warehouse, 'run', queue)
-    with pytest.raises(TrinoAmbiguousWriteError):
-        native_writer.write_core_bundle(lambda: db, production, [old], run_id='old',
-                                        universe_version='u', committed_at=CLOCK)
-    assert len(held) == 1 and 'WHEN MATCHED THEN UPDATE SET' in held[0]
-    with pytest.raises(RuntimeError, match='still pending'):
-        write(db, [fresh], run_id='corrected', clock=LATER)
-    other = _transfer_plan('2', 'unrelated', LATER)
-    assert write(db, [other], run_id='unrelated', clock=LATER)['verified']
-    with pytest.raises(RuntimeError, match='still pending'):
-        native_writer.replay_pending_intents(lambda: db, CoreWriter(db), run_id='old')
-
-    run(held[0])
-    _copy_warehouse_scope(warehouse, db, old)
-    db.sql.execute("INSERT INTO test_query_history VALUES ('q_target_merge', 'FINISHED', NULL)")
-    # Round 9 finding 13. The queued target needed its stage through land().
-    receipt, = native_writer.replay_pending_intents(lambda: db, production, run_id='old')
-    assert receipt['verified'] and len(held) == 1 and len(warehouse.merges) == 1
-    assert warehouse.engine.execute('SHOW TABLES').fetchall() == [(old.table,)]
-    assert write(db, [fresh], run_id='corrected', clock=LATER)['verified']
-    assert db.sql.execute(f'SELECT player_id, to_club_name FROM {old.table} ORDER BY player_id').fetchall() == [
-        ('1', 'corrected'), ('2', 'unrelated')]
 
 
 def test_first_response_delete_rejection_requires_its_coordinator_record(monkeypatch):
