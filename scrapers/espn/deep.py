@@ -496,40 +496,48 @@ def _build_deep_plan_query(live_targets, now, probe_editions, full_editions):
 
 def _load_deep_plan_pyiceberg(pywriter, live_targets, now, probe_editions, full_editions):
     """Single PyIceberg scan of espn_match for live_debt and deep probe/full candidates."""
+    from pyiceberg.exceptions import NoSuchTableError
     from pyiceberg.expressions import IsNull
 
     needed = {(slug, int(year)) for slug, year in (*probe_editions, *full_editions)}
     full_set = {(slug, int(year)) for slug, year in full_editions}
     if not needed:
-        if live_debt(pywriter, live_targets, now) != 0:
+        try:
+            debt = live_debt(pywriter, live_targets, now)
+        except NoSuchTableError as exc:
+            raise LaneClosed("live debt or unknown live state") from exc
+        if debt != 0:
             raise LaneClosed("live debt or unknown live state")
         return {}
 
     target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
-    records = scan_pyiceberg_rows(
-        pywriter,
-        BRONZE_DATABASE,
-        MATCH_TABLE,
-        columns=(
-            "competition_slug",
-            "season_year",
-            "event_id",
-            "home_team_id",
-            "away_team_id",
-            "deep_state",
-            "lineup_state",
-            "played_final",
-            "first_published_at",
-            "duplicate_of",
-            "kickoff",
-            "disposition",
-            "terminal_nonplayed",
-            "status",
-            "status_checked_at",
-        ),
-        row_filter_expr=IsNull("duplicate_of"),
-        missing_ok=True,
-    )
+    try:
+        records = scan_pyiceberg_rows(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            columns=(
+                "competition_slug",
+                "season_year",
+                "event_id",
+                "home_team_id",
+                "away_team_id",
+                "deep_state",
+                "lineup_state",
+                "played_final",
+                "first_published_at",
+                "duplicate_of",
+                "kickoff",
+                "disposition",
+                "terminal_nonplayed",
+                "status",
+                "status_checked_at",
+            ),
+            row_filter_expr=IsNull("duplicate_of"),
+            missing_ok=False,
+        )
+    except NoSuchTableError as exc:
+        raise LaneClosed("live debt or unknown live state") from exc
     grouped: dict[tuple[str, int], list[dict]] = {}
     for rec in records:
         if is_live_debt_match_row(rec, target_set, since_naive, until_naive):
@@ -701,7 +709,13 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
         if force_debt or last_debt_check is None or (now - last_debt_check) >= debt_refresh_interval:
             pywriter = extract_pyiceberg_writer(trino)
             if pywriter is not None:
-                if live_debt(pywriter, targets, now) != 0:
+                from pyiceberg.exceptions import NoSuchTableError
+
+                try:
+                    debt = live_debt(pywriter, targets, now)
+                except NoSuchTableError as exc:
+                    raise LaneClosed("live debt or unknown live state") from exc
+                if debt != 0:
                     raise LaneClosed("live debt or unknown live state")
             else:
                 debt = trino.execute_query(render_live_debt_sql(targets, now))

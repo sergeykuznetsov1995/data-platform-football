@@ -943,3 +943,205 @@ def test_combine_or_expressions_handles_1500_editions_without_recursion_error(tm
     kinds = {ed: {401221001: first_kind} for ed in editions}
     done = grouped_wave._journalled(writer, kinds)
     assert done[("eng.1", 2020)] == {}
+
+
+def test_attempt_journal_pyiceberg_scopes_by_run_and_lane_and_falls_back_to_attempt_id(
+    tmp_path, monkeypatch
+):
+    writer = _make_writer(tmp_path, subdir="attempts_scope")
+    conn = writer.connection
+    pyw = writer.pyiceberg_writer
+    aj = attempts.AttemptJournal(tmp_path / "attempts.sqlite3")
+    now = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
+
+    # Pre-seed a sibling row in the same lane with a different run_id to prove it stays untouched.
+    sibling_id = aj.begin(
+        run_id="run-existing",
+        task_id="task-existing",
+        requested_at=now,
+        origin="https://site.web.api.espn.com",
+        endpoint="summary",
+        lane="live",
+        step=0,
+    )
+    assert aj.flush(conn, lane="live", measured=False) == 1
+
+    # Record:
+    # - two rows sharing run_id="run-multi" on distinct lanes ("live" vs "history")
+    # - one row with run_id=None and one row with run_id="" on lane="live"
+    multi_live = aj.begin(
+        run_id="run-multi",
+        task_id="t1",
+        requested_at=now,
+        origin="https://site.web.api.espn.com",
+        endpoint="summary",
+        lane="live",
+        step=0,
+    )
+    multi_hist = aj.begin(
+        run_id="run-multi",
+        task_id="t2",
+        requested_at=now,
+        origin="https://site.web.api.espn.com",
+        endpoint="summary",
+        lane="history",
+        step=0,
+    )
+    no_run_none = aj.begin(
+        run_id=None,
+        task_id="t3",
+        requested_at=now,
+        origin="https://site.web.api.espn.com",
+        endpoint="summary",
+        lane="live",
+        step=0,
+    )
+    no_run_empty = aj.begin(
+        run_id="",
+        task_id="t4",
+        requested_at=now,
+        origin="https://site.web.api.espn.com",
+        endpoint="summary",
+        lane="live",
+        step=0,
+    )
+
+    recorded_scopes: list[dict[str, str]] = []
+    orig_commit = pyw.commit_batch
+
+    def spy_commit(rows, spec):
+        if spec.table == attempts.ATTEMPT_TABLE_NAME:
+            recorded_scopes.append(dict(spec.scope_filter))
+        return orig_commit(rows, spec)
+
+    monkeypatch.setattr(pyw, "commit_batch", spy_commit)
+
+    assert aj.flush(conn, measured=False) == 4
+    assert {"run_id": "run-multi", "lane": "live"} in recorded_scopes
+    assert {"run_id": "run-multi", "lane": "history"} in recorded_scopes
+    assert {"attempt_id": no_run_none} in recorded_scopes
+    assert {"attempt_id": no_run_empty} in recorded_scopes
+    assert all(scope != {"lane": "live"} for scope in recorded_scopes)
+    assert all(scope != {"lane": "history"} for scope in recorded_scopes)
+
+    stored = {
+        r["attempt_id"]: r
+        for r in pyw.scan_table("ops", attempts.ATTEMPT_TABLE_NAME).to_pylist()
+    }
+    assert set(stored) == {sibling_id, multi_live, multi_hist, no_run_none, no_run_empty}
+    assert stored[sibling_id]["run_id"] == "run-existing"
+
+
+def test_mark_duplicates_acquires_edition_lock_with_state_dir(tmp_path, monkeypatch):
+    import hashlib
+
+    writer = _make_writer(tmp_path, subdir="mark_dup_lock")
+    lock_root = tmp_path / "state"
+    qual_payload = _match_payload(990001, "11", slug="eng.1_qual", year=2020)
+    bronze_writer.write_tournament_batch(
+        bronze_writer.TournamentBatch("eng.1_qual", 2020, [qual_payload]),
+        trino=writer,
+        state_dir=lock_root,
+    )
+
+    lock_calls: list[tuple[str, int, object]] = []
+    orig_edition_lock = history.edition_lock
+
+    def tracking_lock(slug, year, state_dir=None):
+        lock_calls.append((slug, year, state_dir))
+        return orig_edition_lock(slug, year, state_dir)
+
+    monkeypatch.setattr(history, "edition_lock", tracking_lock)
+    history.mark_duplicates(
+        writer, "eng.1:2020", "eng.1_qual", 2020, [990001], state_dir=lock_root
+    )
+
+    assert lock_calls == [("eng.1_qual", 2020, lock_root)]
+    expected_lock = (
+        lock_root
+        / "edition-locks"
+        / f"{hashlib.sha256(b'eng.1_qual:2020').hexdigest()}.lock"
+    )
+    assert expected_lock.exists()
+
+    rows = writer.pyiceberg_writer.scan_table(
+        "bronze",
+        "espn_match",
+        row_filter={"competition_slug": "eng.1_qual", "season_year": 2020},
+    ).to_pylist()
+    assert len(rows) == 1 and rows[0]["duplicate_of"] == "eng.1:2020"
+
+    # Verify reparse_raw passes state_dir through to mark_duplicates.
+    corpus_dir = tmp_path / "reparse_qual"
+    _, manifest, editions, store, _ = build_reparse_corpus(corpus_dir)
+    reparse_lock_root = tmp_path / "reparse_state"
+    reparse_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        reparse_raw,
+        "duplicate_owners",
+        lambda *_a, **_kw: ({}, {("eng.1_qual", 2020): [990001]}),
+    )
+    monkeypatch.setattr(
+        reparse_raw,
+        "mark_duplicates",
+        lambda *_a, **kw: reparse_calls.append(dict(kw)),
+    )
+    report = reparse_raw.run(
+        manifest,
+        editions,
+        store=store,
+        trino=writer,
+        batch_size=1,
+        code_sha="a" * 40,
+        state_dir=reparse_lock_root,
+    )
+    assert report["matches"][0]["outcome"] == "written"
+    assert reparse_calls == [{"state_dir": reparse_lock_root}]
+
+
+def test_live_debt_and_deep_plan_fail_closed_when_match_table_missing(tmp_path):
+    from pyiceberg.exceptions import NoSuchTableError
+
+    writer = EspnIcebergWriter(
+        catalog_factory=_sql_catalog_factory(tmp_path, subdir="empty_catalog"),
+        retry_base_seconds=0.0,
+        retry_cap_seconds=0.0,
+        sleep=lambda _s: None,
+    )
+    pyw = writer.pyiceberg_writer
+
+    with pytest.raises(NoSuchTableError):
+        history.live_debt(writer, ["eng.1"], NOW)
+    with pytest.raises(NoSuchTableError):
+        history._load_type_match_state(writer, ["eng.1"], NOW, "eng.1", 2025, [1001])
+
+    with pytest.raises(deep.LaneClosed, match="live debt or unknown live state"):
+        deep._load_deep_plan_pyiceberg(pyw, ["eng.1"], NOW, [], [])
+    with pytest.raises(deep.LaneClosed, match="live debt or unknown live state"):
+        deep._load_deep_plan_pyiceberg(pyw, ["eng.1"], NOW, [("eng.1", 2025)], [])
+
+    denom = Denominator({"eng.1": _denominator_with(**{"eng.1": 2025}).row("eng.1")})
+    deep_client = HistoryClient({})
+    deep_client.gate = SimpleNamespace(
+        lane="history",
+        purpose="deep",
+        state_path=tmp_path / "gate.json",
+        admission_check=None,
+        sleep_fn=None,
+        snapshot=lambda: {},
+    )
+    deep_client.before_attempt = None
+    deep_client.sleep_fn = None
+
+    deep_report = deep.run_deep(
+        client=deep_client,
+        trino=writer,
+        conn=writer.connection,
+        denominator=denom,
+        run_id="deep-missing-tbl",
+        deadline=NOW + timedelta(minutes=5),
+        stop_file=tmp_path / "history.off",
+        now_fn=lambda: NOW,
+    )
+    assert deep_report["reason"] == "live debt or unknown live state"
+    assert deep_report["completed"] == 0

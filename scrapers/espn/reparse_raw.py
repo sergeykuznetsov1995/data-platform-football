@@ -608,7 +608,14 @@ def run(
         # Publish the owner before hiding qualifying rows. A retry also repairs
         # an interruption between publication and marking the duplicates.
         for (other_slug, other_year), ids in sorted(retake.items()):
-            mark_duplicates(trino, f"{slug}:{year}", other_slug, other_year, ids)
+            mark_duplicates(
+                trino,
+                f"{slug}:{year}",
+                other_slug,
+                other_year,
+                ids,
+                state_dir=state_dir,
+            )
         report["receipts"].append(asdict(receipt))
         for _, record in ready:
             record["outcome"] = "written"
