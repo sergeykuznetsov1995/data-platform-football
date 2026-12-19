@@ -251,6 +251,16 @@ def _build_timestamp_lt_filter(
     return None
 
 
+def _release_arrow_memory() -> None:
+    """Ask PyArrow's memory pool to return unused arena pages between chunked scans."""
+    try:
+        import pyarrow as pa
+
+        pa.default_memory_pool().release_unused()
+    except Exception:
+        pass
+
+
 def _iter_projected_batches(
     pywriter: PyIcebergBronzeWriter,
     database: str,
@@ -342,6 +352,8 @@ def _iter_projected_batches(
                                 )
                                 for col in req_cols
                             }
+                    del chunk, arrow_scan
+                    _release_arrow_memory()
                 return
 
         # Fallback for minimal mock catalogs without real PyIceberg metadata/plan_files.
@@ -575,9 +587,11 @@ def _iter_latest_schedule_records(
                             _consume_batch(best, n, cols)
                     yield from _yield_best(best)
                     best.clear()
+                    _release_arrow_memory()
 
                 pending_tasks: list[Any] = []
-                for part_tasks in by_part.values():
+                for part_key in list(by_part.keys()):
+                    part_tasks = by_part.pop(part_key)
                     if pending_tasks and len(pending_tasks) + len(part_tasks) > chunk_limit:
                         yield from _flush_partition_group(pending_tasks)
                         pending_tasks = []
@@ -632,39 +646,51 @@ def _latest_schedule_records(
     return None if stream is None else list(stream)
 
 
-def read_schedule_sweep_partitions(
+def read_schedule_sweep_state(
     window_hours: int,
     *,
+    seasons: Collection[str],
     grace_hours: int = 6,
+    recent_days: Optional[int] = None,
     pywriter: Optional[PyIcebergBronzeWriter] = None,
     now_ts: Optional[float] = None,
 ) -> tuple[
     dict[tuple[str, str], Optional[int]],
     set[tuple[str, str]],
     set[tuple[str, str]],
+    dict[tuple[str, str], Optional[int]],
+    dict[tuple[str, str], Optional[int]],
 ]:
-    """Return ``(known, due, played)`` partitions of ``bronze.sofascore_schedule``."""
+    """Compute ``(known, due, played, overdue, recent_debt)`` in a single schedule pass."""
     writer = _resolve_writer(pywriter)
     now = float(now_ts) if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    allowed_seasons = {str(s) for s in seasons}
     records = _iter_latest_schedule_records(
         writer,
         ss_only=True,
         extra_columns=("status_type", "start_timestamp"),
     )
     if records is None:
-        return {}, set(), set()
+        return {}, set(), set(), {}, {}
 
     grace_cutoff = now - float(grace_hours) * 3600.0
     due_low = now - float(int(window_hours)) * 3600.0
     due_high = now + 6.0 * 3600.0
+    recent_cutoff = (
+        now - float(recent_days) * 86400.0 if recent_days is not None else None
+    )
 
     newest_by_part: dict[tuple[str, str], Optional[float]] = {}
     owed_by_part: dict[tuple[str, str], int] = defaultdict(int)
     seen_parts: set[tuple[str, str]] = set()
     due: set[tuple[str, str]] = set()
+    oldest_overdue: dict[tuple[str, str], float] = {}
+    oldest_recent: dict[tuple[str, str], float] = {}
 
     for rec in records:
-        part = (rec["league"], rec["season"])
+        lg = rec["league"]
+        sn = rec["season"]
+        part = (lg, sn)
         seen_parts.add(part)
         newest_by_part.setdefault(part, None)
 
@@ -685,6 +711,22 @@ def read_schedule_sweep_partitions(
         if start_ts is not None and due_low <= start_ts <= due_high:
             due.add(part)
 
+        if (
+            allowed_seasons
+            and sn in allowed_seasons
+            and start_ts is not None
+            and start_ts < grace_cutoff
+            and status != "finished"
+            and status not in _UNPLAYED_OWED_EXCLUDED
+        ):
+            prev_ov = oldest_overdue.get(part)
+            if prev_ov is None or start_ts < prev_ov:
+                oldest_overdue[part] = start_ts
+            if recent_cutoff is None or start_ts >= recent_cutoff:
+                prev_rc = oldest_recent.get(part)
+                if prev_rc is None or start_ts < prev_rc:
+                    oldest_recent[part] = start_ts
+
     known: dict[tuple[str, str], Optional[int]] = {}
     played: set[tuple[str, str]] = set()
     for part in seen_parts:
@@ -694,6 +736,34 @@ def read_schedule_sweep_partitions(
             played.add(part)
             known[part] = int(newest) if newest is not None else None
 
+    overdue = {part: int(ts) for part, ts in oldest_overdue.items()}
+    recent_debt = (
+        {part: int(ts) for part, ts in oldest_recent.items()}
+        if overdue
+        else {}
+    )
+    return known, due, played, overdue, recent_debt
+
+
+def read_schedule_sweep_partitions(
+    window_hours: int,
+    *,
+    grace_hours: int = 6,
+    pywriter: Optional[PyIcebergBronzeWriter] = None,
+    now_ts: Optional[float] = None,
+) -> tuple[
+    dict[tuple[str, str], Optional[int]],
+    set[tuple[str, str]],
+    set[tuple[str, str]],
+]:
+    """Return ``(known, due, played)`` partitions of ``bronze.sofascore_schedule``."""
+    known, due, played, _overdue, _recent = read_schedule_sweep_state(
+        window_hours,
+        seasons=(),
+        grace_hours=grace_hours,
+        pywriter=pywriter,
+        now_ts=now_ts,
+    )
     return known, due, played
 
 

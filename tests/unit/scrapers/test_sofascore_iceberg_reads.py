@@ -1097,3 +1097,32 @@ def test_schedule_partition_dedup_prunes_non_ss_and_seasons(tmp_path: Path, monk
         ("ENG-Premier League", "2627", "30", "notstarted"),
     }
     assert sorted(opened_files) == [2, 2]
+
+    # Single-pass read_schedule_sweep_state returns exact parity with individual readers in 1 scan
+    scan_calls = 0
+    orig_iter_sched = iceberg_reads._iter_latest_schedule_records
+
+    def counting_iter_sched(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_iter_sched(*args, **kwargs)
+
+    monkeypatch.setattr(iceberg_reads, "_iter_latest_schedule_records", counting_iter_sched)
+    known, due, played, ov_all, ov_rec = iceberg_reads.read_schedule_sweep_state(
+        36,
+        seasons={"2425", "2627"},
+        grace_hours=6,
+        recent_days=7,
+        pywriter=pywriter,
+        now_ts=now,
+    )
+    assert scan_calls == 1
+    assert (known, due, played) == iceberg_reads.read_schedule_sweep_partitions(
+        36, grace_hours=6, pywriter=pywriter, now_ts=now
+    )
+    assert ov_all == iceberg_reads.read_overdue_schedule_partitions(
+        seasons={"2425", "2627"}, grace_hours=6, pywriter=pywriter, now_ts=now
+    )
+    assert ov_rec == iceberg_reads.read_overdue_schedule_partitions(
+        seasons={"2425", "2627"}, grace_hours=6, recent_days=7, pywriter=pywriter, now_ts=now
+    )
