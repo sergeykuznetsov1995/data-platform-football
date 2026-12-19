@@ -1465,6 +1465,43 @@ class FBrefTypedBronzeWriter:
         self._cached_table_schema(table)
         return dict(self._table_columns[table])
 
+    def _partition_scope_for_context(
+        self, table: str, context: TypedSourceContext
+    ) -> Dict[str, Any]:
+        cols = self._cached_table_columns(table)
+        scope: Dict[str, Any] = {}
+        if (
+            cols.get("league", "").strip().upper().startswith(("VARCHAR", "CHAR"))
+            and context.league
+        ):
+            scope["league"] = str(context.league)
+        if (
+            cols.get("season", "").strip().upper()
+            in {"BIGINT", "INTEGER", "INT", "SMALLINT", "TINYINT"}
+            and context.season is not None
+        ):
+            scope["season"] = int(context.season)
+        return scope
+
+    def _table_snapshot_partition_scope(
+        self,
+        table: str,
+        *,
+        season_id: Optional[str],
+        context: Optional[TypedSourceContext],
+    ) -> Dict[str, Any]:
+        if context is not None:
+            return self._partition_scope_for_context(table, context)
+        year = _legacy_season_year(season_id)
+        cols = self._cached_table_columns(table)
+        if (
+            year is not None
+            and cols.get("season", "").strip().upper()
+            in {"BIGINT", "INTEGER", "INT", "SMALLINT", "TINYINT"}
+        ):
+            return {"season": int(year)}
+        return {}
+
     def _ensure_table(
         self,
         table: str,
@@ -1620,6 +1657,7 @@ class FBrefTypedBronzeWriter:
             target_schema=target_schema,
         )
         scope = {
+            **self._partition_scope_for_context(table, context),
             "source_competition_id": str(context.source_competition_id),
             "source_season_id": str(context.source_season_id),
         }
@@ -1705,6 +1743,7 @@ class FBrefTypedBronzeWriter:
             target_schema=target_schema,
         )
         scope = {
+            **self._partition_scope_for_context(table, context),
             "source_competition_id": str(context.source_competition_id),
             "source_season_id": str(context.source_season_id),
         }
@@ -2021,6 +2060,11 @@ class FBrefTypedBronzeWriter:
             availability_rows, availability_schema
         )
 
+        match_contexts = {
+            str(validated.item.match_id): validated.item.context
+            for validated in items
+        }
+
         for write in prepared.table_writes:
             if write.table in absent_clear_tables:
                 continue
@@ -2028,6 +2072,7 @@ class FBrefTypedBronzeWriter:
                 table=write.table,
                 rows=normalized_by_table.get(write.table, []),
                 affected_match_ids=write.affected_match_ids,
+                match_contexts=match_contexts,
                 batch_id=write.batch_id,
             )
 
@@ -2037,9 +2082,44 @@ class FBrefTypedBronzeWriter:
         self._commit_match_availability_table(
             rows=availability_rows,
             batch_match_ids=prepared.batch_match_ids,
+            match_contexts=match_contexts,
             batch_id=prepared.batch_id,
         )
         return [dict(item_counts) for item_counts in prepared.counts]
+
+    def _scan_existing_match_ids(
+        self,
+        *,
+        table: str,
+        match_ids: Sequence[str],
+        match_contexts: Mapping[str, TypedSourceContext],
+    ) -> set[str]:
+        grouped: dict[tuple[tuple[str, Any], ...], list[str]] = {}
+        for mid in match_ids:
+            part_items = tuple(
+                sorted(
+                    self._partition_scope_for_context(
+                        table, match_contexts[mid]
+                    ).items()
+                )
+            )
+            grouped.setdefault(part_items, []).append(mid)
+
+        existing_ids: set[str] = set()
+        for part_items, group_mids in grouped.items():
+            in_filters: Dict[str, Sequence[Any]] = {
+                col: [val] for col, val in part_items
+            }
+            in_filters["match_id"] = group_mids
+            existing_tuples = scan_existing_tuples_for_in_filter(
+                self.pyiceberg_writer,
+                self.schema,
+                table,
+                in_filters=in_filters,
+                select_columns=("match_id",),
+            )
+            existing_ids.update(t[0] for t in existing_tuples)
+        return existing_ids
 
     def _commit_match_dataset_table(
         self,
@@ -2047,16 +2127,14 @@ class FBrefTypedBronzeWriter:
         table: str,
         rows: list[dict[str, Any]],
         affected_match_ids: Sequence[str],
+        match_contexts: Mapping[str, TypedSourceContext],
         batch_id: str,
     ) -> None:
-        existing_tuples = scan_existing_tuples_for_in_filter(
-            self.pyiceberg_writer,
-            self.schema,
-            table,
-            in_filters={"match_id": affected_match_ids},
-            select_columns=("match_id",),
+        existing_ids = self._scan_existing_match_ids(
+            table=table,
+            match_ids=affected_match_ids,
+            match_contexts=match_contexts,
         )
-        existing_ids = {t[0] for t in existing_tuples}
 
         rows_by_match: dict[str, list[dict[str, Any]]] = {
             mid: [] for mid in affected_match_ids
@@ -2098,12 +2176,16 @@ class FBrefTypedBronzeWriter:
 
         for mid in replace_ids:
             match_rows = rows_by_match.get(mid, [])
+            replace_scope = {
+                **self._partition_scope_for_context(table, match_contexts[mid]),
+                "match_id": mid,
+            }
             replace_spec = WriteSpec(
                 database=self.schema,
                 table=table,
                 mode="replace_scope",
                 natural_key=(),
-                scope_filter={"match_id": mid},
+                scope_filter=replace_scope,
                 source="fbref",
                 batch_id=batch_id,
                 min_replace_ratio=1e-9,
@@ -2126,16 +2208,14 @@ class FBrefTypedBronzeWriter:
         *,
         rows: list[dict[str, Any]],
         batch_match_ids: Sequence[str],
+        match_contexts: Mapping[str, TypedSourceContext],
         batch_id: str,
     ) -> None:
-        existing_tuples = scan_existing_tuples_for_in_filter(
-            self.pyiceberg_writer,
-            self.schema,
-            MATCH_AVAILABILITY_TABLE,
-            in_filters={"match_id": batch_match_ids},
-            select_columns=("match_id",),
+        existing_ids = self._scan_existing_match_ids(
+            table=MATCH_AVAILABILITY_TABLE,
+            match_ids=batch_match_ids,
+            match_contexts=match_contexts,
         )
-        existing_ids = {t[0] for t in existing_tuples}
 
         rows_by_match: dict[str, list[dict[str, Any]]] = {
             mid: [] for mid in batch_match_ids
@@ -2185,12 +2265,18 @@ class FBrefTypedBronzeWriter:
 
         for mid in upsert_ids:
             match_rows = rows_by_match.get(mid, [])
+            upsert_scope = {
+                **self._partition_scope_for_context(
+                    MATCH_AVAILABILITY_TABLE, match_contexts[mid]
+                ),
+                "match_id": mid,
+            }
             upsert_spec = WriteSpec(
                 database=self.schema,
                 table=MATCH_AVAILABILITY_TABLE,
                 mode="upsert_scope",
                 natural_key=("match_id", "dataset"),
-                scope_filter={"match_id": mid},
+                scope_filter=upsert_scope,
                 source="fbref",
                 batch_id=batch_id,
                 compare_ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
@@ -2336,6 +2422,11 @@ class FBrefTypedBronzeWriter:
                 )
                 return {dataset: 0}
             non_null_scope = {
+                **self._table_snapshot_partition_scope(
+                    table,
+                    season_id=season_id,
+                    context=context,
+                ),
                 "source_target_id": source_target_id,
                 "source_season_id": str(season_id),
             }
@@ -2421,6 +2512,11 @@ class FBrefTypedBronzeWriter:
             return {dataset: len(rows)}
 
         non_null_scope = {
+            **self._table_snapshot_partition_scope(
+                table,
+                season_id=season_id,
+                context=context,
+            ),
             "source_target_id": source_target_id,
             "source_season_id": str(season_id),
         }
