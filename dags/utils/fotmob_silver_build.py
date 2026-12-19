@@ -21,7 +21,7 @@ one contract.
   calendar and the cards of every season key the batch's matches carry
   (``keys(S)``: a split-season card lies under the parent key).
 * Global tables (9) are rebuilt whole when their signal changes, optionally in
-  ``mod(<key>, N)`` buckets (players do not fit the 2 GB query limit).
+  ``mod(<key>, N)`` buckets (players do not fit the 3 GB query limit).
 * Build state is written after each batch, so a failed run resumes where it
   stopped.  Both slots start empty: the first two runs are full builds.  The
   state carries the sha256 of the template: compatible changes clear and
@@ -146,11 +146,14 @@ DEFAULT_BUCKETS = {
 }
 # Merged by the DAG over silver_tasks._PARTITION_STAGED_SESSION_PROPERTIES.
 SESSION_PROPERTIES = {
-    'query_max_memory': '2GB',
-    'query_max_total_memory': '2GB',
+    'query_max_memory': '3GB',
+    'query_max_total_memory': '5GB',
     'query_max_run_time': '30m',
     'enable_dynamic_filtering': 'false',
 }
+
+_MATCH_KEY_BEGIN = '-- fotmob_match_key:begin'
+_MATCH_KEY_END = '-- fotmob_match_key:end'
 
 _MEMORY_ERROR = re.compile(
     r'EXCEEDED_LOCAL_MEMORY_LIMIT|EXCEEDED_GLOBAL_MEMORY_LIMIT|exceeded .*memory limit', re.I,
@@ -176,7 +179,7 @@ class BuildConfig:
     competitions: tuple[int, ...] = ()
     season_prefixes: tuple[str, ...] = ()
     tables: tuple[str, ...] = ALL_TABLES
-    max_partitions_per_batch: int = 10
+    max_partitions_per_batch: int = 30
     entity_buckets: dict[str, int] | None = None
     full_rebuild: bool = False
 
@@ -289,6 +292,36 @@ def wrap_select(sql: str, where: str = 'TRUE') -> str:
 def _partition_where(comp: int, keys: Iterable[str], *, text_competition: bool = False) -> str:
     competition = _str(int(comp)) if text_competition else _int(comp)
     return f'competition_id = {competition} AND source_season_key IN ({_in(keys)})'
+
+
+def _group_items_by_comp(items: Iterable[tuple[int, str]]) -> list[tuple[int, list[str]]]:
+    grouped: dict[int, set[str]] = {}
+    for comp, key in items:
+        grouped.setdefault(int(comp), set()).add(str(key))
+    return [(comp, sorted(grouped[comp])) for comp in sorted(grouped)]
+
+
+def _partitions_where(items: Iterable[tuple[int, str]], *, text_competition: bool = False) -> str:
+    grouped = _group_items_by_comp(items)
+    if not grouped:
+        raise ValueError('items must not be empty')
+    if len(grouped) == 1:
+        comp, keys = grouped[0]
+        return _partition_where(comp, keys, text_competition=text_competition)
+    return '(' + ' OR '.join(
+        f'({_partition_where(comp, keys, text_competition=text_competition)})'
+        for comp, keys in grouped
+    ) + ')'
+
+
+def _competitions_where(comps: Iterable[int], *, text_competition: bool = False) -> str:
+    ordered = sorted({int(c) for c in comps})
+    if not ordered:
+        raise ValueError('competitions must not be empty')
+    render = (lambda c: _str(c)) if text_competition else _int
+    if len(ordered) == 1:
+        return f'competition_id = {render(ordered[0])}'
+    return f'competition_id IN ({", ".join(render(c) for c in ordered)})'
 
 
 def _competition_filter(view: str, competitions: Iterable[int]) -> str:
@@ -506,6 +539,19 @@ def _delete_state(cur, cfg: BuildConfig, slot: str, tables: Iterable[str],
     _run(cur, f'DELETE FROM {cfg.build_state_table}\nWHERE {where}')
 
 
+def _delete_state_items(cur, cfg: BuildConfig, slot: str, table: str,
+                        items: Iterable[tuple[int, str]]) -> None:
+    items_list = list(items)
+    if not items_list:
+        return
+    where = (
+        f'slot = {_str(slot)}\n'
+        f'  AND table_name = {_str(table)}\n'
+        f'  AND {_partitions_where(items_list)}'
+    )
+    _run(cur, f'DELETE FROM {cfg.build_state_table}\nWHERE {where}')
+
+
 def write_build_state(cur, cfg: BuildConfig, slot: str, table: str, comp: int | None,
                       signals: dict, run_id: str) -> None:
     """Replace the state rows of ``signals`` (``{key: signal}``; global: ``{None: signal}``)."""
@@ -524,6 +570,40 @@ def write_build_state(cur, cfg: BuildConfig, slot: str, table: str, comp: int | 
             rows=_int(rows), sha=sha, run=_str(run_id),
         )
         for key, (observed, ingested, rows) in sorted(signals.items(), key=lambda kv: str(kv[0]))
+    )
+    _run(cur, (
+        f'INSERT INTO {cfg.build_state_table} (slot, table_name, competition_id, '
+        'source_season_key, signal_max_observed_at, signal_max_ingested_at, signal_rows, '
+        'sql_sha, built_at, run_id)\n'
+        f'VALUES\n{values}'
+    ))
+
+
+def write_build_state_items(cur, cfg: BuildConfig, slot: str, table: str,
+                          batch_signals: dict[tuple[int, str], Signal], run_id: str, *,
+                          existing_keys: set[tuple[int, str]] | None = None) -> None:
+    """Replace state rows for ``{(comp, key): signal}`` in one batch."""
+    if not batch_signals:
+        return
+    if existing_keys is None:
+        _delete_state_items(cur, cfg, slot, table, batch_signals)
+    else:
+        to_delete = [k for k in batch_signals if k in existing_keys]
+        if to_delete:
+            _delete_state_items(cur, cfg, slot, table, to_delete)
+
+    def stamp(value):
+        return 'NULL' if value is None else f'TIMESTAMP {_str(value)}'
+    sha = _str(template_sha(cfg, table))
+    values = ',\n'.join(
+        '    ({slot}, {table}, {comp}, {key}, {observed}, {ingested}, {rows}, {sha}, '
+        'CURRENT_TIMESTAMP, {run})'.format(
+            slot=_str(slot), table=_str(table),
+            comp=_int(comp), key=_str(key),
+            observed=stamp(observed), ingested=stamp(ingested),
+            rows=_int(rows), sha=sha, run=_str(run_id),
+        )
+        for (comp, key), (observed, ingested, rows) in sorted(batch_signals.items())
     )
     _run(cur, (
         f'INSERT INTO {cfg.build_state_table} (slot, table_name, competition_id, '
@@ -563,44 +643,241 @@ def ensure_slot_table(cur, cfg: BuildConfig, table: str, slot: str) -> bool:
     return True
 
 
-def _batch_sql(cfg: BuildConfig, table: str, comp: int, batch: list, parts: dict) -> str:
+def match_stage_table(cfg: BuildConfig, slot: str) -> str:
+    ops_schema = cfg.build_state_table.rsplit('.', 1)[0]
+    return f'{ops_schema}.fotmob_silver_match_stage_{slot}'
+
+
+def render_match_stage_sql(sql_dir: Path, *, calendar_scope: str, payload_scope: str,
+                           output_where: str) -> str:
+    """Render shared ``match_base`` extraction once for a match wave."""
+    sql = render_scoped_sql(
+        MATCH_TABLES[0], sql_dir,
+        calendar_scope=calendar_scope, payload_scope=payload_scope,
+    )
+    if _MATCH_KEY_BEGIN not in sql or _MATCH_KEY_END not in sql:
+        raise ValueError(f'{MATCH_TABLES[0]}: missing match_key markers')
+    after_begin = sql.split(_MATCH_KEY_BEGIN, 1)[1]
+    block = after_begin.split(_MATCH_KEY_END, 1)[0].strip()
+    if not block.endswith(','):
+        raise ValueError(f'{MATCH_TABLES[0]}: unexpected match_key block ending')
+    block = block[:-1].rstrip()
+    return f'WITH\n{block}\nSELECT * FROM match_base\nWHERE {output_where}'
+
+
+def render_staged_match_sql(table: str, sql_dir: Path, stage_table: str, output_where: str) -> str:
+    """Render one match template reading pre-materialized ``match_base`` from ``stage_table``."""
+    sql = render_scoped_sql(
+        table, sql_dir, calendar_scope='FALSE', payload_scope='FALSE',
+    )
+    if _MATCH_KEY_BEGIN not in sql or _MATCH_KEY_END not in sql:
+        raise ValueError(f'{table}: missing match_key markers')
+    before, rest = sql.split(_MATCH_KEY_BEGIN, 1)
+    _, after = rest.split(_MATCH_KEY_END, 1)
+    staged_cte = f'match_base AS (\n    SELECT * FROM {stage_table}\n    WHERE {output_where}\n),'
+    return f'{before}{staged_cte}{after}'
+
+
+def _batch_sql_items(cfg: BuildConfig, table: str, items: list[tuple[int, str]],
+                     targets: dict) -> str:
+    output_where = _partitions_where(items)
+    comps = sorted({comp for comp, _ in items})
     if table in MATCH_TABLES:
-        card_keys = set().union(*(parts[key][0] for key in batch))
+        card_items = [
+            (comp, card_key)
+            for comp, key in items
+            for card_key in targets[comp][key][0]
+        ]
         sql = render_scoped_sql(
             table, cfg.sql_dir,
-            calendar_scope=f'competition_id = {_int(comp)}',
-            payload_scope=_partition_where(comp, card_keys, text_competition=True),
+            calendar_scope=_competitions_where(comps),
+            payload_scope=_partitions_where(card_items, text_competition=True),
         )
     elif table in HEATMAP_TABLES:
-        card_keys = set().union(*(parts[key][0] for key in batch))
+        card_items = [
+            (comp, card_key)
+            for comp, key in items
+            for card_key in targets[comp][key][0]
+        ]
         sql = render_scoped_sql(
             table, cfg.sql_dir,
-            calendar_scope=f'competition_id = {_int(comp)}',
-            payload_scope=_partition_where(comp, card_keys, text_competition=True),
-            heatmap_scope=_partition_where(comp, card_keys, text_competition=False),
+            calendar_scope=_competitions_where(comps),
+            payload_scope=_partitions_where(card_items, text_competition=True),
+            heatmap_scope=_partitions_where(card_items, text_competition=False),
         )
     else:
-        sql = render_scoped_sql(table, cfg.sql_dir, season_scope=_partition_where(comp, batch))
-    return wrap_select(sql, _partition_where(comp, batch))
+        sql = render_scoped_sql(table, cfg.sql_dir, season_scope=output_where)
+    return wrap_select(sql, output_where)
 
 
-def _build_batch(cur, cfg: BuildConfig, table: str, slot: str, comp: int, batch: list,
-                 parts: dict, run_id: str, log: Callable[[str], Any]) -> int:
+def _drop_vanished_partitions(cur, cfg: BuildConfig, table: str, slot: str,
+                              targets: dict, state: dict,
+                              log: Callable[[str], Any]) -> int:
+    in_scope = (lambda c: c in cfg.competitions) if cfg.competitions else (lambda c: True)
+    gone = sorted(
+        (comp, key) for comp, key in state
+        if comp is not None and in_scope(comp) and cfg.season_in_scope(key)
+        and key not in targets.get(comp, {})
+    )
+    if not gone:
+        return 0
+    rebuilt = 0
+    size = int(cfg.max_partitions_per_batch)
+    for start in range(0, len(gone), size):
+        wave_gone = gone[start:start + size]
+        log(f'{table}: dropping {len(wave_gone)} vanished partition(s): {wave_gone}')
+        _run(cur, f'DELETE FROM {_relation(cfg, table, slot)}\n'
+                  f'WHERE {_partitions_where(wave_gone)}')
+        _delete_state_items(cur, cfg, slot, table, wave_gone)
+        for item in wave_gone:
+            state.pop(item, None)
+        rebuilt += len(wave_gone)
+    return rebuilt
+
+
+def _dirty_items(cfg: BuildConfig, targets: dict, state: dict) -> list[tuple[int, str]]:
+    in_scope = (lambda c: c in cfg.competitions) if cfg.competitions else (lambda c: True)
+    return sorted(
+        (comp, key)
+        for comp in sorted(targets) if in_scope(comp)
+        for key, (_, signal) in sorted(targets[comp].items())
+        if cfg.season_in_scope(key) and state.get((comp, key)) != signal
+    )
+
+
+def _build_batch_items(cur, cfg: BuildConfig, table: str, slot: str,
+                       items: list[tuple[int, str]], targets: dict, state: dict,
+                       run_id: str, log: Callable[[str], Any]) -> int:
     relation = _relation(cfg, table, slot)
+    output_where = _partitions_where(items)
     try:
-        _run(cur, f'DELETE FROM {relation}\nWHERE {_partition_where(comp, batch)}')
-        _run(cur, f'INSERT INTO {relation}\n{_batch_sql(cfg, table, comp, batch, parts)}')
+        _run(cur, f'DELETE FROM {relation}\nWHERE {output_where}')
+        _run(cur, f'INSERT INTO {relation}\n{_batch_sql_items(cfg, table, items, targets)}')
     except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
-        if len(batch) == 1 or not _is_memory_error(exc):
+        if len(items) == 1 or not _is_memory_error(exc):
             raise
-        half = len(batch) // 2
-        log(f'{table} {comp}: memory limit on {len(batch)} partitions, splitting in half')
+        half = len(items) // 2
+        log(f'{table}: memory limit on {len(items)} partitions, splitting in half')
         return (
-            _build_batch(cur, cfg, table, slot, comp, batch[:half], parts, run_id, log)
-            + _build_batch(cur, cfg, table, slot, comp, batch[half:], parts, run_id, log)
+            _build_batch_items(cur, cfg, table, slot, items[:half], targets, state, run_id, log)
+            + _build_batch_items(cur, cfg, table, slot, items[half:], targets, state, run_id, log)
         )
-    write_build_state(cur, cfg, slot, table, comp, {key: parts[key][1] for key in batch}, run_id)
-    return len(batch)
+    batch_signals = {item: targets[item[0]][item[1]][1] for item in items}
+    write_build_state_items(
+        cur, cfg, slot, table, batch_signals, run_id, existing_keys=set(state),
+    )
+    state.update(batch_signals)
+    return len(items)
+
+
+def _insert_match_from_stage(cur, cfg: BuildConfig, table: str, slot: str, stage_table: str,
+                             items: list[tuple[int, str]], targets: dict, state: dict,
+                             run_id: str, log: Callable[[str], Any]) -> int:
+    relation = _relation(cfg, table, slot)
+    output_where = _partitions_where(items)
+    select = wrap_select(
+        render_staged_match_sql(table, cfg.sql_dir, stage_table, output_where),
+        output_where,
+    )
+    try:
+        _run(cur, f'DELETE FROM {relation}\nWHERE {output_where}')
+        _run(cur, f'INSERT INTO {relation}\n{select}')
+    except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+        if len(items) == 1 or not _is_memory_error(exc):
+            raise
+        half = len(items) // 2
+        log(f'{table}: memory limit on {len(items)} staged partitions, splitting in half')
+        return (
+            _insert_match_from_stage(
+                cur, cfg, table, slot, stage_table, items[:half], targets, state, run_id, log,
+            )
+            + _insert_match_from_stage(
+                cur, cfg, table, slot, stage_table, items[half:], targets, state, run_id, log,
+            )
+        )
+    batch_signals = {item: targets[item[0]][item[1]][1] for item in items}
+    write_build_state_items(
+        cur, cfg, slot, table, batch_signals, run_id, existing_keys=set(state),
+    )
+    state.update(batch_signals)
+    return len(items)
+
+
+def _build_match_wave_staged(
+    cur, cfg: BuildConfig, slot: str, stage_table: str,
+    wave_items: list[tuple[int, str]],
+    tables_in_wave: list[tuple[str, list[tuple[int, str]]]],
+    targets: dict, states: dict[str, dict], run_id: str,
+    log: Callable[[str], Any],
+) -> dict[str, int]:
+    output_where = _partitions_where(wave_items)
+    comps = sorted({comp for comp, _ in wave_items})
+    card_items = [
+        (comp, card_key)
+        for comp, key in wave_items
+        for card_key in targets[comp][key][0]
+    ]
+    stage_sql = render_match_stage_sql(
+        cfg.sql_dir,
+        calendar_scope=_competitions_where(comps),
+        payload_scope=_partitions_where(card_items, text_competition=True),
+        output_where=output_where,
+    )
+    try:
+        _run(cur, f"CREATE OR REPLACE TABLE {stage_table}\nWITH (format = 'PARQUET')\nAS\n{stage_sql}")
+    except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+        if len(wave_items) == 1 or not _is_memory_error(exc):
+            raise
+        half = len(wave_items) // 2
+        log(f'match stage: memory limit on {len(wave_items)} partitions, splitting in half')
+        counts: dict[str, int] = {}
+        for sub_items in (wave_items[:half], wave_items[half:]):
+            sub_set = set(sub_items)
+            sub_tables = [
+                (t, [p for p in t_items if p in sub_set])
+                for t, t_items in tables_in_wave
+            ]
+            sub_tables = [(t, pts) for t, pts in sub_tables if pts]
+            if not sub_tables:
+                continue
+            if len(sub_tables) == 1:
+                t, pts = sub_tables[0]
+                counts[t] = counts.get(t, 0) + _build_batch_items(
+                    cur, cfg, t, slot, pts, targets, states[t], run_id, log,
+                )
+            else:
+                sub_counts = _build_match_wave_staged(
+                    cur, cfg, slot, stage_table, sub_items, sub_tables,
+                    targets, states, run_id, log,
+                )
+                for t, c in sub_counts.items():
+                    counts[t] = counts.get(t, 0) + c
+        return counts
+
+    counts = {}
+    for t, t_items in tables_in_wave:
+        counts[t] = _insert_match_from_stage(
+            cur, cfg, t, slot, stage_table, t_items, targets, states[t], run_id, log,
+        )
+    return counts
+
+
+def _drop_stage_table(cur, stage_table: str) -> None:
+    try:
+        _run(cur, f'DROP TABLE IF EXISTS {stage_table}')
+    except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+        if type(exc).__name__ == 'AdmissionClosed':
+            return
+        try:
+            if __package__:
+                from .fotmob_silver_admission import AdmissionClosed
+            else:
+                from utils.fotmob_silver_admission import AdmissionClosed
+            if isinstance(exc, AdmissionClosed):
+                return
+        except ImportError:
+            pass
+        raise
 
 
 def build_context_table(cur, cfg: BuildConfig, table: str, slot: str, run_id: str, *,
@@ -610,29 +887,13 @@ def build_context_table(cur, cfg: BuildConfig, table: str, slot: str, run_id: st
     if ensure_slot_table(cur, cfg, table, slot):
         state = {}
     targets = context_targets(cur, cfg, table, cache)
-    in_scope = (lambda c: c in cfg.competitions) if cfg.competitions else (lambda c: True)
-    rebuilt = 0
-    for comp in sorted(set(targets) | {c for c, _ in state if c is not None and in_scope(c)}):
-        parts = {
-            key: value for key, value in targets.get(comp, {}).items()
-            if cfg.season_in_scope(key)
-        }
-        gone = sorted(
-            key for c, key in state
-            if c == comp and cfg.season_in_scope(key) and key not in parts
+    rebuilt = _drop_vanished_partitions(cur, cfg, table, slot, targets, state, log)
+    changed = _dirty_items(cfg, targets, state)
+    size = int(cfg.max_partitions_per_batch)
+    for start in range(0, len(changed), size):
+        rebuilt += _build_batch_items(
+            cur, cfg, table, slot, changed[start:start + size], targets, state, run_id, log,
         )
-        if gone:
-            log(f'{table} {comp}: dropping vanished partitions {gone}')
-            _run(cur, f'DELETE FROM {_relation(cfg, table, slot)}\n'
-                      f'WHERE {_partition_where(comp, gone)}')
-            _delete_state(cur, cfg, slot, [table], comp, gone)
-            rebuilt += len(gone)
-        changed = sorted(key for key, (_, signal) in parts.items() if state.get((comp, key)) != signal)
-        size = int(cfg.max_partitions_per_batch)
-        for start in range(0, len(changed), size):
-            rebuilt += _build_batch(
-                cur, cfg, table, slot, comp, changed[start:start + size], parts, run_id, log,
-            )
     return rebuilt
 
 
@@ -688,16 +949,92 @@ WHERE slot = {_str(slot)}
     ))
 
 
+def _build_match_family(cur, cfg: BuildConfig, match_tables: tuple[str, ...],
+                        slot: str, run_id: str, *, spec: SlotSpec, expected_revision: int,
+                        cache: dict, log: Callable[[str], Any]) -> int:
+    state = assert_reader_revision(cur, spec, expected_revision)
+    if inactive_slot(state) != slot:
+        raise RuntimeError(f'slot {slot} is not inactive (reader on {state.active_slot})')
+    mark_build(cur, cfg, slot, run_id)
+
+    targets = context_targets(cur, cfg, match_tables[0], cache)
+    states: dict[str, dict] = {}
+    rebuilt_by_table = {t: 0 for t in match_tables}
+    dirty_by_table: dict[str, set[tuple[int, str]]] = {}
+    for t in match_tables:
+        state = assert_reader_revision(cur, spec, expected_revision)
+        if inactive_slot(state) != slot:
+            raise RuntimeError(f'slot {slot} is not inactive (reader on {state.active_slot})')
+        t_state = _slot_state(cur, cfg, t, slot, log)
+        if ensure_slot_table(cur, cfg, t, slot):
+            t_state = {}
+        rebuilt_by_table[t] += _drop_vanished_partitions(cur, cfg, t, slot, targets, t_state, log)
+        states[t] = t_state
+        dirty_by_table[t] = set(_dirty_items(cfg, targets, t_state))
+
+    all_dirty = sorted(set().union(*dirty_by_table.values()))
+    stage_table = match_stage_table(cfg, slot)
+    stage_created = False
+    size = int(cfg.max_partitions_per_batch)
+    succeeded = False
+    try:
+        for start in range(0, len(all_dirty), size):
+            wave_items = all_dirty[start:start + size]
+            state = assert_reader_revision(cur, spec, expected_revision)
+            if inactive_slot(state) != slot:
+                raise RuntimeError(f'slot {slot} is not inactive (reader on {state.active_slot})')
+            tables_in_wave = [
+                (t, [p for p in wave_items if p in dirty_by_table[t]])
+                for t in match_tables
+            ]
+            tables_in_wave = [(t, t_items) for t, t_items in tables_in_wave if t_items]
+            if len(tables_in_wave) == 1:
+                t, t_items = tables_in_wave[0]
+                rebuilt_by_table[t] += _build_batch_items(
+                    cur, cfg, t, slot, t_items, targets, states[t], run_id, log,
+                )
+            else:
+                stage_created = True
+                counts = _build_match_wave_staged(
+                    cur, cfg, slot, stage_table, wave_items, tables_in_wave,
+                    targets, states, run_id, log,
+                )
+                for t, cnt in counts.items():
+                    rebuilt_by_table[t] += cnt
+        succeeded = True
+    finally:
+        if stage_created:
+            if succeeded:
+                _drop_stage_table(cur, stage_table)
+            else:
+                try:
+                    _drop_stage_table(cur, stage_table)
+                except Exception:  # noqa: BLE001 - preserve original failure
+                    pass
+
+    for t in match_tables:
+        log(f'{t}: rebuilt {rebuilt_by_table[t]} in slot {slot}')
+    return sum(rebuilt_by_table.values())
+
+
 def build_family(cur, cfg: BuildConfig, family: str, slot: str, run_id: str, *,
                  expected_revision: int, log: Callable[[str], Any] = _LOG.info) -> int:
     """Build one family into ``slot``; stop if readers moved. Return units rebuilt."""
     spec = slot_spec(cfg)
     prepare_reader_views(cur, spec, expected_revision=expected_revision)
-    validate_template_schemas(cur, cfg)
+    family_tables = tuple(t for t in FAMILIES[family] if t in cfg.tables)
+    validate_template_schemas(cur, cfg, tables=family_tables)
     drain_readers(cur)
     cache: dict = {}
+    if family == 'match':
+        if not family_tables:
+            return 0
+        return _build_match_family(
+            cur, cfg, family_tables, slot, run_id,
+            spec=spec, expected_revision=expected_revision, cache=cache, log=log,
+        )
     rebuilt = 0
-    for index, table in enumerate(t for t in FAMILIES[family] if t in cfg.tables):
+    for index, table in enumerate(family_tables):
         state = assert_reader_revision(cur, spec, expected_revision)
         if inactive_slot(state) != slot:
             raise RuntimeError(f'slot {slot} is not inactive (reader on {state.active_slot})')
@@ -712,7 +1049,8 @@ def build_family(cur, cfg: BuildConfig, family: str, slot: str, run_id: str, *,
     return rebuilt
 
 
-def validate_template_schemas(cur, cfg: BuildConfig) -> None:
+def validate_template_schemas(cur, cfg: BuildConfig, *,
+                              tables: Iterable[str] | None = None) -> None:
     """Analyze SELECT output without scanning Bronze; reject implicit migrations.
 
     Names, types and order must match; positional INSERT alone misses renames.
@@ -722,7 +1060,8 @@ def validate_template_schemas(cur, cfg: BuildConfig) -> None:
         return re.sub(r'\bvarchar\(\d+\)', 'varchar', value)
 
     catalog, schema = cfg.schema.split('.')
-    for table in cfg.tables:
+    target_tables = cfg.tables if tables is None else tuple(tables)
+    for table in target_tables:
         sql = wrap_select(render_scoped_sql(
             table, cfg.sql_dir, calendar_scope='FALSE', payload_scope='FALSE',
             heatmap_scope='FALSE', season_scope='FALSE', entity_scope='FALSE',
@@ -816,6 +1155,10 @@ def prepare_run(cur, cfg: BuildConfig) -> dict:
     validate_template_schemas(cur, cfg)
     drain_readers(cur)
     assert_reader_revision(cur, spec, state.revision)
+    stage_table = match_stage_table(cfg, slot)
+    stage_schema, stage_name = stage_table.rsplit('.', 1)
+    if _table_exists(cur, stage_schema, stage_name):
+        _drop_stage_table(cur, stage_table)
     if cfg.full_rebuild:
         clear_slot(cur, cfg, slot)
     return {'active_slot': state.active_slot, 'revision': state.revision, 'build_slot': slot}

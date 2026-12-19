@@ -34,9 +34,10 @@ def _config(params: Dict[str, Any]) -> build.BuildConfig:
     (e.g. ``["2026"]``) limits context partitions while preserving existing
     partitions outside those prefixes for incremental expansion (#2694).
     """
-    batch_size = int(params.get("max_partitions_per_batch") or 10)
-    if not 1 <= batch_size <= 10:
-        raise ValueError("production FotMob Silver batches must contain 1–10 partitions")
+    raw_batch = params.get("max_partitions_per_batch")
+    batch_size = 30 if raw_batch is None or raw_batch == "" else int(raw_batch)
+    if not 1 <= batch_size <= 50:
+        raise ValueError("production FotMob Silver batches must contain 1–50 partitions")
     raw_prefixes = params.get("season_prefixes") or ()
     if isinstance(raw_prefixes, str) or not isinstance(raw_prefixes, (list, tuple)):
         raise ValueError("season_prefixes must be a list of non-empty strings")
@@ -71,7 +72,7 @@ def _cursor():
         session_properties={**_PARTITION_STAGED_SESSION_PROPERTIES, **build.SESSION_PROPERTIES}
     )
     try:
-        yield AdmittedCursor(conn.cursor())
+        yield AdmittedCursor(conn.cursor(), probe_ttl_seconds=15.0)
     finally:
         conn.close()
 
@@ -120,7 +121,7 @@ with DAG(
     max_active_tasks=1,
     tags=["transform", "fotmob", "silver", "football", "trino"],
     params={
-        "max_partitions_per_batch": Param(default=10, type="integer", minimum=1, maximum=10),
+        "max_partitions_per_batch": Param(default=30, type="integer", minimum=1, maximum=50),
         "season_prefixes": Param(
             default=[], type="array",
             description="Optional source_season_key prefixes to limit context partitions, e.g. [\"2026\"]; empty = all seasons",
@@ -157,9 +158,10 @@ with DAG(
       on that slot), the abandoned slot is then cleared and rebuilt in full by the next build.
     * Both physical schemas remain in place. Incompatible SQL schema changes fail before data writes
       and require an explicit migration.
-    * Every query is admitted only at 00:30–02:45 MSK with at most five foreign
-      RUNNING queries. Busy/closed admission fails the run; completed batches
-      remain available for the next nightly resume. No partial publication.
+    * Every statement is gated to 00:30–02:45 MSK; the foreign RUNNING query probe (<= 5)
+      is cached for up to 15s (always refreshed on reader-state mutations). Busy/closed
+      admission fails the run; completed waves remain available for the next nightly resume.
+      No partial publication.
     * No schedule until #2021 authorization; not triggered by ingest.
     """,
 ) as dag:
