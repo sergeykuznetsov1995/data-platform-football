@@ -685,7 +685,11 @@ def test_persist_matches_mixed_write_clear_skip_uses_only_exact_table_scope() ->
     assert lineup_calls[0]["mode"] == "append"
     assert set(lineup_calls[0]["frame"]["match_id"]) == {"match-write"}
     assert lineup_calls[1]["mode"] == "replace_scope"
-    assert lineup_calls[1]["scope_filter"] == {"match_id": "match-clear"}
+    assert lineup_calls[1]["scope_filter"] == {
+        "league": "ENG-Premier League",
+        "season": 2025,
+        "match_id": "match-clear",
+    }
     assert lineup_calls[1]["frame"].empty
     assert all(
         call["scope_filter"].get("match_id") != "match-skip"
@@ -1155,6 +1159,8 @@ def test_schedule_parse_and_retry_are_source_idempotent() -> None:
         manager.writes[0]["scope_filter"]
         == manager.writes[1]["scope_filter"]
         == {
+            "league": "New Cup",
+            "season": 2025,
             "source_competition_id": "new-cup",
             "source_season_id": "edition-42",
         }
@@ -1358,6 +1364,8 @@ def test_empty_like_schedule_replaces_source_partition_with_zero_rows(
     assert call["frame"].empty
     assert call["mode"] == "replace_scope"
     assert call["scope_filter"] == {
+        "league": "ENG-Premier League",
+        "season": 2025,
         "source_competition_id": "9",
         "source_season_id": "2025-2026",
     }
@@ -1524,7 +1532,12 @@ def test_match_compatibility_tables_commit_availability_marker_last() -> None:
         target_identity="match:0701e218",
     )
     assert all(
-        call["scope_filter"] == {"match_id": "0701e218"}
+        call["scope_filter"]
+        == {
+            "league": "ENG-Premier League",
+            "season": 2025,
+            "match_id": "0701e218",
+        }
         for call in manager.writes
     )
     assert manager.writes[-1]["mode"] == "upsert_scope"
@@ -1975,6 +1988,8 @@ def test_season_standard_page_reuses_existing_pure_finders() -> None:
         call["mode"] == "replace_scope"
         and call["scope_filter"]
         == {
+            "league": "ENG-Premier League",
+            "season": 2025,
             "source_competition_id": "9",
             "source_season_id": "2025-2026",
         }

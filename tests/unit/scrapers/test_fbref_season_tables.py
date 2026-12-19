@@ -481,6 +481,7 @@ def test_persist_table_snapshot_commits_directly_without_staging_tables():
     spec, _tbl, res = manager.commits[0]
     assert spec.mode == "replace_scope"
     assert spec.scope_filter == {
+        "season": 2026,
         "source_target_id": TARGET,
         "source_season_id": "2026",
     }

@@ -1041,3 +1041,413 @@ def test_new_match_availability_append_never_triggers_unfiltered_full_table_scan
     assert pywriter.scan_table(
         "bronze", MATCH_AVAILABILITY_TABLE, row_filter={"match_id": "m0000002"}
     ).num_rows == 1
+
+
+def _partition_data_files(
+    pywriter: PyIcebergBronzeWriter, table: str, row_filter
+) -> set[str]:
+    tbl = pywriter.load_table("bronze", table)
+    return {
+        task.file.file_path
+        for task in tbl.scan(row_filter=row_filter).plan_files()
+    }
+
+
+def _spy_plan_files(monkeypatch, pywriter: PyIcebergBronzeWriter, watched_tables: set[str]):
+    """Record every `row_filter` and planned file path on watched Iceberg tables."""
+
+    records: list[tuple[str, object, set[str]]] = []
+    orig_load_table = pywriter.load_table
+
+    def _guarded_load_table(database: str, table: str):
+        tbl = orig_load_table(database, table)
+        if table in watched_tables:
+            orig_scan = tbl.scan
+
+            def _checked_scan(*args, **kwargs):
+                row_filter = kwargs.get("row_filter")
+                scan = orig_scan(*args, **kwargs)
+                orig_plan = scan.plan_files
+
+                def _recorded_plan():
+                    tasks = list(orig_plan())
+                    records.append(
+                        (table, row_filter, {t.file.file_path for t in tasks})
+                    )
+                    return tasks
+
+                monkeypatch.setattr(scan, "plan_files", _recorded_plan)
+                return scan
+
+            monkeypatch.setattr(tbl, "scan", _checked_scan)
+        return tbl
+
+    monkeypatch.setattr(pywriter, "load_table", _guarded_load_table)
+    return records
+
+
+def test_match_repromotion_prunes_by_league_and_season_on_sql_catalog(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Re-promoting matches (single & multi-partition batch) never plans other partitions."""
+
+    from pyiceberg.expressions import And, EqualTo
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx_ita = TypedSourceContext("11", "2026", competition_name="ITA-Serie A")
+    ctx_eng = TypedSourceContext("9", "2025-2026")
+
+    def _match(mid: str, ctx: TypedSourceContext, player: str, status: DatasetStatus = DatasetStatus.EMPTY):
+        return TypedMatchPersistItem(
+            parsed=MatchParseResult(
+                parser_version="test",
+                parsed_at="2026-08-08T00:00:00+00:00",
+                status=DatasetStatus.AVAILABLE,
+                datasets={
+                    "lineups": DatasetParseResult(
+                        "lineups",
+                        DatasetStatus.AVAILABLE,
+                        frame=pd.DataFrame(
+                            [{"match_id": mid, "player": player, "team": "T"}]
+                        ),
+                    ),
+                    "match_events": DatasetParseResult("match_events", status),
+                },
+            ),
+            match_id=mid,
+            context=ctx,
+            run_id=f"run-{mid}-{player}",
+            target_identity=f"fbref:match:{mid}",
+        )
+
+    writer.persist_matches(
+        [
+            _match("m_ita_1", ctx_ita, "Alpha"),
+            _match("m_ita_2", ctx_ita, "Beta"),
+            _match("m_eng_1", ctx_eng, "Gamma"),
+        ]
+    )
+    ita_lineup_files = _partition_data_files(
+        pywriter,
+        "fbref_lineups",
+        And(EqualTo("league", ctx_ita.league), EqualTo("season", ctx_ita.season)),
+    )
+    eng_lineup_files = _partition_data_files(
+        pywriter,
+        "fbref_lineups",
+        And(EqualTo("league", ctx_eng.league), EqualTo("season", ctx_eng.season)),
+    )
+    eng_avail_files = _partition_data_files(
+        pywriter,
+        MATCH_AVAILABILITY_TABLE,
+        And(EqualTo("league", ctx_eng.league), EqualTo("season", ctx_eng.season)),
+    )
+    assert ita_lineup_files and eng_lineup_files and eng_avail_files
+    assert ita_lineup_files.isdisjoint(eng_lineup_files)
+
+    watched = {"fbref_lineups", MATCH_AVAILABILITY_TABLE}
+    records = _spy_plan_files(monkeypatch, pywriter, watched)
+
+    # 1. Single-partition re-promotion must never touch ENG-Premier League files.
+    writer.persist_matches([_match("m_ita_1", ctx_ita, "AlphaUpdated", DatasetStatus.EMPTY)])
+    assert records
+    for table, row_filter, files in records:
+        text = str(row_filter)
+        assert "league" in text and "season" in text, f"Missing partition predicate on {table}: {text}"
+        if table == "fbref_lineups":
+            assert files.isdisjoint(eng_lineup_files), f"Touched ENG lineup files: {files & eng_lineup_files}"
+        else:
+            assert files.isdisjoint(eng_avail_files), f"Touched ENG availability files: {files & eng_avail_files}"
+
+    # 2. Multi-partition batch re-promotion groups scans by exact (league, season) without cross-product.
+    records.clear()
+    writer.persist_matches(
+        [
+            _match("m_ita_1", ctx_ita, "AlphaV3", DatasetStatus.EMPTY),
+            _match("m_eng_1", ctx_eng, "GammaV2", DatasetStatus.EMPTY),
+        ]
+    )
+    assert records
+    for table, row_filter, files in records:
+        text = str(row_filter)
+        assert "league" in text and "season" in text, f"Missing partition predicate on {table}: {text}"
+        # Every scan belongs to strictly one partition.
+        assert not (
+            ctx_ita.league in text and ctx_eng.league in text
+        ), f"Cross-partition scan on {table}: {text}"
+        if table == "fbref_lineups" and ctx_ita.league in text:
+            assert files.isdisjoint(eng_lineup_files)
+        if table == "fbref_lineups" and ctx_eng.league in text:
+            assert files.isdisjoint(ita_lineup_files)
+
+    # Neighbor m_ita_2 and updated rows in both partitions remain intact.
+    all_lineups = {
+        (r["league"], r["season"], r["match_id"], r["player"])
+        for r in pywriter.scan_table("bronze", "fbref_lineups").to_pylist()
+    }
+    assert all_lineups == {
+        (ctx_ita.league, ctx_ita.season, "m_ita_1", "AlphaV3"),
+        (ctx_ita.league, ctx_ita.season, "m_ita_2", "Beta"),
+        (ctx_eng.league, ctx_eng.season, "m_eng_1", "GammaV2"),
+    }
+
+
+def test_squad_roster_prunes_by_season_and_preserves_multileague_and_null_league_rows(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`fbref_squad_roster` (context=None) prunes by `season` only, preserving multi-league & NULL-league rows."""
+
+    from pyiceberg.expressions import EqualTo
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+
+    def _roster_result(season_id: str, rows: list[dict[str, object]]) -> DatasetParseResult:
+        return DatasetParseResult(
+            dataset="squad_roster",
+            status=DatasetStatus.AVAILABLE,
+            frame=pd.DataFrame(
+                [
+                    {
+                        "source_table_id": "stats_standard_9",
+                        "source_table_caption": "Standard Stats",
+                        "source_row_index": idx,
+                        "source_competition_id": r["comp_id"],
+                        "source_season_id": season_id,
+                        "squad_id": "aaa00001",
+                        "player_id": r["player_id"],
+                        "player": r["player"],
+                        "nationality": None,
+                        "position": "MF",
+                        "age": "24",
+                        "shirtnumber": None,
+                        "games": pd.array([10], dtype="Int64")[0],
+                        "games_starts": pd.array([8], dtype="Int64")[0],
+                        "minutes": pd.array([720], dtype="Int64")[0],
+                    }
+                    for idx, r in enumerate(rows)
+                ]
+            ),
+        )
+
+    # Seed season 2023-2024 (2023) and season 2024-2025 (2024) with a multi-league + NULL-league squad.
+    writer.persist_table_snapshot(
+        _roster_result("2023-2024", [{"comp_id": "9", "player_id": "p_old", "player": "Old"}]),
+        source_target_id="fbref:squad:aaa:2324",
+        season_id="2023-2024",
+        context=None,
+        run_id="r-2324",
+    )
+    writer.persist_table_snapshot(
+        _roster_result("2024-2025", [{"comp_id": "9", "player_id": "p_sib", "player": "Sibling"}]),
+        source_target_id="fbref:squad:bbb:2425",
+        season_id="2024-2025",
+        context=None,
+        run_id="r-2425-sib",
+    )
+    writer.persist_table_snapshot(
+        _roster_result(
+            "2024-2025",
+            [
+                {"comp_id": "9", "player_id": "p1", "player": "LeagueOne"},
+                {"comp_id": "8", "player_id": "p2", "player": "EuroOne"},
+                {"comp_id": None, "player_id": "p3", "player": "DomesticCupNullLeague"},
+            ],
+        ),
+        source_target_id="fbref:squad:aaa:2425",
+        season_id="2024-2025",
+        context=None,
+        run_id="r-2425-a1",
+    )
+
+    files_2023 = _partition_data_files(pywriter, SQUAD_ROSTER_TABLE, EqualTo("season", 2023))
+    assert files_2023
+
+    records = _spy_plan_files(monkeypatch, pywriter, {SQUAD_ROSTER_TABLE})
+
+    # Update squad in 2024-2025 (multi-league + NULL league).
+    writer.persist_table_snapshot(
+        _roster_result(
+            "2024-2025",
+            [
+                {"comp_id": "9", "player_id": "p1", "player": "LeagueUpdated"},
+                {"comp_id": "8", "player_id": "p2", "player": "EuroOne"},
+                {"comp_id": None, "player_id": "p3", "player": "DomesticCupNullLeague"},
+            ],
+        ),
+        source_target_id="fbref:squad:aaa:2425",
+        season_id="2024-2025",
+        context=None,
+        run_id="r-2425-a2",
+    )
+    assert records
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "season" in text and "league" not in text, f"Unexpected squad filter: {text}"
+        assert files.isdisjoint(files_2023), f"Planned 2023-2024 files: {files & files_2023}"
+
+    # Clear squad in 2024-2025 must also prune by season=2024 only.
+    records.clear()
+    writer.persist_table_snapshot(
+        DatasetParseResult("squad_roster", DatasetStatus.EMPTY),
+        source_target_id="fbref:squad:aaa:2425",
+        season_id="2024-2025",
+        context=None,
+        run_id="r-2425-clear",
+    )
+    assert records
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "season" in text and "league" not in text, f"Unexpected squad clear filter: {text}"
+        assert files.isdisjoint(files_2023)
+
+    remaining = {
+        (r["source_target_id"], r["season"], r["league"], r["player"])
+        for r in pywriter.scan_table("bronze", SQUAD_ROSTER_TABLE).to_pylist()
+    }
+    assert remaining == {
+        ("fbref:squad:aaa:2324", 2023, "ENG-Premier League", "Old"),
+        ("fbref:squad:bbb:2425", 2024, "ENG-Premier League", "Sibling"),
+    }
+
+
+def test_standings_schedule_and_season_stats_prune_partitions_and_handle_opaque_season(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`replace_scope` for standings/schedule/season_stats prunes by `(league, season)` and handles `season=None`."""
+
+    from pyiceberg.expressions import And, EqualTo
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx_eng = TypedSourceContext("9", "2025-2026")
+    ctx_esp = TypedSourceContext("12", "2024-2025")
+    ctx_cal = TypedSourceContext("9", "2025")
+    ctx_opaque = TypedSourceContext("999", "opaque-edition", competition_name="Opaque Cup")
+    assert ctx_opaque.season is None
+
+    # 1. Schedule: seed two partitions + same-year calendar neighbor + opaque season.
+    def _sched(ctx: TypedSourceContext, home: str) -> DatasetParseResult:
+        return DatasetParseResult(
+            dataset="schedule",
+            status=DatasetStatus.AVAILABLE,
+            frame=pd.DataFrame([{"home": home, "away": "Away"}]),
+        )
+
+    writer.persist_schedule(_sched(ctx_eng, "Arsenal"), context=ctx_eng, run_id="s1", target_identity="t1")
+    writer.persist_schedule(_sched(ctx_cal, "ArsenalCal"), context=ctx_cal, run_id="s2", target_identity="t2")
+    writer.persist_schedule(_sched(ctx_esp, "Barcelona"), context=ctx_esp, run_id="s3", target_identity="t3")
+    writer.persist_schedule(_sched(ctx_opaque, "OpaqueFC"), context=ctx_opaque, run_id="s4", target_identity="t4")
+
+    esp_sched_files = _partition_data_files(
+        pywriter,
+        "fbref_schedule",
+        And(EqualTo("league", ctx_esp.league), EqualTo("season", ctx_esp.season)),
+    )
+    records = _spy_plan_files(monkeypatch, pywriter, {"fbref_schedule"})
+    writer.persist_schedule(_sched(ctx_eng, "ArsenalV2"), context=ctx_eng, run_id="s5", target_identity="t1")
+    assert records
+    saw_source_season = False
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "name='league'" in text and "name='season'" in text
+        if "name='source_season_id'" in text:
+            saw_source_season = True
+        assert files.isdisjoint(esp_sched_files)
+    assert saw_source_season
+
+    # Opaque edition succeeds without None in scope_filter.
+    records.clear()
+    writer.persist_schedule(_sched(ctx_opaque, "OpaqueFCV2"), context=ctx_opaque, run_id="s6", target_identity="t4")
+    assert records
+    for _table, row_filter, _files in records:
+        text = str(row_filter)
+        assert "name='league'" in text and "name='source_season_id'" in text
+        assert "name='season'" not in text and "None" not in text
+
+    sched_rows = {
+        (r["source_competition_id"], r["source_season_id"], r["home"])
+        for r in pywriter.scan_table("bronze", "fbref_schedule").to_pylist()
+    }
+    assert sched_rows == {
+        ("9", "2025-2026", "ArsenalV2"),
+        ("9", "2025", "ArsenalCal"),
+        ("12", "2024-2025", "Barcelona"),
+        ("999", "opaque-edition", "OpaqueFCV2"),
+    }
+
+    # 2. Standings & season_stats prune by (league, season).
+    def _standings(comp_id: str, season_id: str, league: str, season: int, team: str) -> DatasetParseResult:
+        return DatasetParseResult(
+            dataset="standings",
+            status=DatasetStatus.AVAILABLE,
+            frame=pd.DataFrame(
+                [
+                    {
+                        "source_table_id": f"results{comp_id}_overall",
+                        "source_table_caption": "Table",
+                        "source_row_index": 0,
+                        "source_competition_id": comp_id,
+                        "source_season_id": season_id,
+                        "league": league,
+                        "season": season,
+                        "team": team,
+                        "team_id": team,
+                        "rank": 1,
+                        "games": 10,
+                        "wins": 7,
+                        "ties": 2,
+                        "losses": 1,
+                        "goals_for": 20,
+                        "goals_against": 8,
+                        "goal_diff": 12,
+                        "points": 23,
+                        "points_avg": 2.3,
+                        "xg_for": 19.0,
+                        "xg_against": 9.0,
+                        "xg_diff": 10.0,
+                        "notes": None,
+                    }
+                ]
+            ),
+        )
+
+    def _player_stats(player: str) -> dict[str, DatasetParseResult]:
+        return {
+            "player_stats": DatasetParseResult(
+                dataset="player_stats",
+                status=DatasetStatus.AVAILABLE,
+                frame=pd.DataFrame([{"player_id": player, "player": player, "stat_type": "standard"}]),
+            )
+        }
+
+    writer.persist_table_snapshot(_standings("9", "2025-2026", ctx_eng.league, ctx_eng.season, "t_eng"), source_target_id="st-eng", season_id="2025-2026", context=ctx_eng, run_id="st1")
+    writer.persist_table_snapshot(_standings("12", "2024-2025", ctx_esp.league, ctx_esp.season, "t_esp"), source_target_id="st-esp", season_id="2024-2025", context=ctx_esp, run_id="st2")
+    esp_st_files = _partition_data_files(
+        pywriter,
+        "fbref_standings",
+        And(EqualTo("league", ctx_esp.league), EqualTo("season", ctx_esp.season)),
+    )
+    records = _spy_plan_files(monkeypatch, pywriter, {"fbref_standings", "fbref_player_stats"})
+    writer.persist_table_snapshot(_standings("9", "2025-2026", ctx_eng.league, ctx_eng.season, "t_eng_2"), source_target_id="st-eng", season_id="2025-2026", context=ctx_eng, run_id="st3")
+    assert records
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "league" in text and "season" in text
+        assert files.isdisjoint(esp_st_files)
+
+    writer.persist_season_stats(_player_stats("p_eng"), context=ctx_eng, run_id="ps1", target_identity="ps-eng")
+    writer.persist_season_stats(_player_stats("p_esp"), context=ctx_esp, run_id="ps2", target_identity="ps-esp")
+    esp_ps_files = _partition_data_files(
+        pywriter,
+        "fbref_player_stats",
+        And(EqualTo("league", ctx_esp.league), EqualTo("season", ctx_esp.season)),
+    )
+    records.clear()
+    writer.persist_season_stats(_player_stats("p_eng_2"), context=ctx_eng, run_id="ps3", target_identity="ps-eng")
+    assert records
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "league" in text and "season" in text
+        assert files.isdisjoint(esp_ps_files)
