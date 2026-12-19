@@ -738,3 +738,280 @@ def test_stale_merge_and_equal_clock_conflict_and_missing_table_classifier(tmp_p
             universe_version="u1",
             committed_at="2026-12-19T10:00:00.000000+00:00",
         )
+
+
+def test_scraper_compat_deadline_schema_evolution_batch_id_and_timestamp_types(tmp_path):
+    from types import SimpleNamespace
+    from pyiceberg.types import TimestampType
+    from dags.utils import transfermarkt_current_write as cw
+    from scrapers.base.base_scraper import BaseScraper, ReplaceGuardError
+    from scrapers.transfermarkt.writer import (
+        TransfermarktIcebergWriter,
+        discovery_competitions_arrow_schema,
+        discovery_editions_arrow_schema,
+        ensure_discovery_tables,
+    )
+
+    py_writer = _make_pyiceberg_writer(tmp_path, "scraper_compat")
+    tm_writer = TransfermarktIcebergWriter(pyiceberg_writer=py_writer)
+
+    # 1. Discovery Bronze schemas must use naive UTC TimestampType (timestamp(6)), not TimestamptzType
+    assert discovery_competitions_arrow_schema().field("discovered_at").type.tz is None
+    assert discovery_editions_arrow_schema().field("fetched_at").type.tz is None
+    ensure_discovery_tables(py_writer)
+    comp_ice_schema = py_writer.load_table(BRONZE_DB, "transfermarkt_competitions").schema()
+    for ts_col in ("discovered_at", "fetched_at", "_ingested_at"):
+        assert isinstance(comp_ice_schema.find_field(ts_col).field_type, TimestampType)
+
+    # 2. _current_writer_deadline works on TransfermarktIcebergWriter and enforces 30s budget
+    clock_now = [100.0]
+    dummy_scraper = SimpleNamespace(
+        _iceberg_writer=tm_writer,
+        _current_deadline_monotonic=120.0,  # 20s left <= 30s -> must refuse write
+        _current_clock=lambda: clock_now[0],
+        _http_client=SimpleNamespace(),
+    )
+    df_init = pd.DataFrame(
+        {
+            "competition_id": ["GB1", "GB1", "GB1", "GB1"],
+            "edition_id": ["2025", "2025", "2025", "2025"],
+            "player_id": ["1", "2", "3", "4"],
+            "fetched_at": pd.to_datetime(["2026-12-19T10:00:00Z"] * 4, utc=True),
+            "_batch_id": ["batch-1"] * 4,
+        }
+    )
+    with cw._current_writer_deadline(dummy_scraper):
+        with pytest.raises(cw.CurrentWriteError, match="prohibits another writer"):
+            tm_writer.write_dataframe(df_init, database=BRONZE_DB, table="custom_roster")
+
+    dummy_scraper._current_deadline_monotonic = 200.0  # 100s left -> succeeds
+    with cw._current_writer_deadline(dummy_scraper):
+        tm_writer.write_dataframe(df_init, database=BRONZE_DB, table="custom_roster")
+
+    # Verify timestamp column landed as naive TimestampType, not TimestamptzType
+    roster_schema = py_writer.load_table(BRONZE_DB, "custom_roster").schema()
+    assert isinstance(roster_schema.find_field("fetched_at").field_type, TimestampType)
+
+    # 3. _batch_id update on unchanged business payload + schema evolution adding a new nullable column
+    df_rebatch = df_init.copy()
+    df_rebatch["_batch_id"] = "batch-2"
+    df_rebatch["new_context_col"] = [None, "loan", None, None]
+    tm_writer.write_dataframe(
+        df_rebatch,
+        database=BRONZE_DB,
+        table="custom_roster",
+        delete_filter="competition_id = 'GB1' AND edition_id = '2025'",
+    )
+    persisted = py_writer.scan_table(BRONZE_DB, "custom_roster").to_pylist()
+    assert {r["_batch_id"] for r in persisted} == {"batch-2"}
+    assert {r["new_context_col"] for r in persisted} == {None, "loan"}
+
+    # 4. Unmatched delete_filter rows or unscoped mode='overwrite' must fail closed (never wipe scope)
+    with pytest.raises(ValueError, match="unscoped full-table overwrite"):
+        tm_writer.write_dataframe(
+            df_rebatch, database=BRONZE_DB, table="custom_roster", mode="overwrite"
+        )
+    with pytest.raises(ValueError, match="matched 0 rows"):
+        tm_writer.write_dataframe(
+            df_rebatch,
+            database=BRONZE_DB,
+            table="custom_roster",
+            delete_filter="competition_id = 'ES1' AND edition_id = '2025'",
+        )
+    assert py_writer.scan_table(BRONZE_DB, "custom_roster").num_rows == 4
+
+    # 5. BaseScraper._enforce_replace_guard works Zero-Trino via table_exists + _get_trino_manager()
+    class _DummyTMScraper(BaseScraper):
+        SOURCE_NAME = "transfermarkt"
+
+        def __init__(self):
+            self._iceberg_writer = tm_writer
+            self._stats = {"tables_written": []}
+
+        def scrape_all(self):
+            return {}
+
+    s = _DummyTMScraper()
+    df_shrunk = df_rebatch.iloc[:1].copy()  # 1 player vs 4 existing -> 0.25 < 0.8
+    with pytest.raises(ReplaceGuardError, match="distinct player_id"):
+        s.save_to_iceberg(
+            df_shrunk,
+            "custom_roster",
+            database=BRONZE_DB,
+            replace_partitions=["competition_id", "edition_id"],
+            min_replace_ratio=0.8,
+            replace_guard_key="player_id",
+        )
+
+
+def test_multiscope_single_capture_replay_and_historical_observation_clock_merge(tmp_path):
+    from scrapers.transfermarkt import injury_sections, native_writer
+    from scrapers.transfermarkt.writer import build_pages_rows, write_core_bundle_pyiceberg
+
+    py_writer = _make_pyiceberg_writer(tmp_path, "multiscope_and_hist")
+
+    # 1. Two scopes sharing one source_capture_id with different row counts must replay idempotently
+    from dataclasses import replace as dc_replace
+
+    shared_cap = hashlib.sha256(b"shared-multi-scope-capture").hexdigest()
+    clock = "2026-12-19T10:00:00.000000+00:00"
+    rep_body = json.dumps(
+        {
+            "success": True,
+            "data": [
+                {
+                    "id": "101",
+                    "attributes": {"consultantAgencyId": 55},
+                    "clubAssignments": [{"clubId": 11, "type": "current"}],
+                },
+                {
+                    "id": "102",
+                    "attributes": {"consultantAgencyId": 77},
+                    "clubAssignments": [{"clubId": 11, "type": "current"}],
+                },
+            ],
+        }
+    ).encode("utf-8")
+    rep_capture = SourceCapture(
+        url="https://tmapi.transfermarkt.technology/players?ids[]=101&ids[]=102",
+        endpoint="representation",
+        body=rep_body,
+        capture_id=shared_cap,
+        body_hash=hashlib.sha256(rep_body).hexdigest(),
+        captured_at=clock,
+    )
+    rep_scope = ScopeContext(
+        league="GB1",
+        season="2526",
+        scope_id="gb1-rep",
+        cycle_id="cycle-rep",
+        edition_id="2025",
+    )
+    rep_outcomes = sections.extract_representation_observations(
+        rep_capture,
+        rep_scope,
+        expected_ids=("101", "102"),
+        extracted_at=clock,
+        universe_version="u1",
+    )
+    out2_empty = dc_replace(
+        rep_outcomes[1],
+        status="observed_empty",
+        status_reason="representation:empty",
+        rows=(),
+        proof="representation:empty:102",
+    )
+    p1 = core.plan_for_outcome(
+        rep_outcomes[0], captured_at=clock, scope_values={"player_id": "101"}
+    )
+    p2 = core.plan_for_outcome(
+        out2_empty, captured_at=clock, scope_values={"player_id": "102"}
+    )
+    run_id = rep_outcomes[0].run_id
+    assert len(p1.rows) != len(p2.rows)
+
+    write_core_bundle_pyiceberg(
+        py_writer, [p1, p2], run_id=run_id, universe_version="u1", committed_at=clock
+    )
+    # Replaying the exact multi-scope packet must succeed without expected_rows cross-scope collision
+    rep = write_core_bundle_pyiceberg(
+        py_writer, [p1, p2], run_id=run_id, universe_version="u1", committed_at=clock
+    )
+    assert rep["verified"] is True
+
+    # 2. Out-of-order historical replay on an _OBSERVATION_CLOCK_ENTITIES table must succeed
+    inj_raw = safe_gzip_decompress(
+        (FIXTURES / "injury_sections" / "player_28003_injury.json.gz").read_bytes()
+    )
+
+    def _inj_plan(obs_clock: str, tag: str):
+        cap = SourceCapture(
+            url="https://tmapi.transfermarkt.technology/player/28003/injury",
+            endpoint="player_injury_history",
+            body=inj_raw,
+            capture_id=hashlib.sha256(tag.encode()).hexdigest(),
+            body_hash=hashlib.sha256(inj_raw).hexdigest(),
+            captured_at=obs_clock,
+        )
+        sc = ScopeContext(
+            league="MLS1",
+            season="2627",
+            scope_id="mls-28003",
+            cycle_id=f"cycle-{tag}",
+            player_id="28003",
+            edition_id="2026",
+        )
+        out = injury_sections.extract(
+            (cap,), sc, extracted_at=obs_clock, universe_version="u1"
+        )[0]
+        return (
+            core.plan_for_outcome(
+                out, captured_at=obs_clock, scope_values={"player_id": "28003"}
+            ),
+            out.run_id,
+        )
+
+    newer_inj, newer_run = _inj_plan("2026-12-19T12:00:00.000000+00:00", "newer-inj")
+    older_inj, older_run = _inj_plan("2026-12-18T12:00:00.000000+00:00", "older-inj")
+    write_core_bundle_pyiceberg(
+        py_writer,
+        [newer_inj],
+        run_id=newer_run,
+        universe_version="u1",
+        committed_at="2026-12-19T12:00:00.000000+00:00",
+    )
+    # Historical observation-clock capture must accumulate via upsert_scope without StaleTransfermarktWrite
+    hist_ack = write_core_bundle_pyiceberg(
+        py_writer,
+        [older_inj],
+        run_id=older_run,
+        universe_version="u1",
+        committed_at="2026-12-18T12:00:00.000000+00:00",
+    )
+    assert hist_ack["verified"] is True
+
+    # 3. build_pages_rows rows_sha256 matches native_writer._page_digest(..., 8)
+    att_p1 = (FIXTURES / "attendance" / "page_1.html").read_bytes()
+    att_p2 = (FIXTURES / "attendance" / "page_2.html").read_bytes()
+    att_url = "https://www.transfermarkt.com/premier-league/besucherzahlen/wettbewerb/GB1/saison_id/2025"
+    att_cap1 = SourceCapture(
+        url=att_url,
+        endpoint="attendance",
+        body=att_p1,
+        capture_id=hashlib.sha256(b"att-1").hexdigest(),
+        body_hash=hashlib.sha256(att_p1).hexdigest(),
+        captured_at=clock,
+    )
+    att_cap2 = SourceCapture(
+        url=att_url + "?page=2",
+        endpoint="attendance",
+        body=att_p2,
+        capture_id=hashlib.sha256(b"att-2").hexdigest(),
+        body_hash=hashlib.sha256(att_p2).hexdigest(),
+        captured_at=clock,
+    )
+    att_out = sections.extract_attendance_observations(
+        (att_cap1, att_cap2),
+        ScopeContext(
+            league="GB1",
+            season="2526",
+            scope_id="gb1-att",
+            cycle_id="c-att",
+            edition_id="2025",
+        ),
+        start_url=att_url,
+        competition_id="GB1",
+        edition_id="2025",
+        extracted_at=clock,
+        universe_version="u1",
+    )[0]
+    att_plan = core.plan_for_outcome(
+        att_out,
+        captured_at=clock,
+        scope_values={"competition_id": "GB1", "edition_id": "2025"},
+    )
+    p1_rows = [dict(r) for r in att_plan.rows if r["source_capture_id"] == att_cap1.capture_id]
+    prow = build_pages_rows(att_plan, receipt_id="rid-1", acknowledged_at=clock)[0]
+    assert prow["rows_sha256"] == native_writer._page_digest(
+        att_plan, att_plan.pages[0], p1_rows, 8
+    )

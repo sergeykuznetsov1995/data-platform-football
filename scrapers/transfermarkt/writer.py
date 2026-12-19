@@ -234,14 +234,14 @@ def core_pages_arrow_schema() -> pa.Schema:
 
 
 def discovery_competitions_arrow_schema() -> pa.Schema:
-    """Build canonical PyArrow schema for bronze.transfermarkt_competitions."""
+    """Build canonical PyArrow schema for bronze.transfermarkt_competitions (naive UTC timestamp(6))."""
     timestamps = frozenset({"discovered_at", "fetched_at", "_ingested_at"})
     fields: list[pa.Field] = []
     for col in DISCOVERY_COMPETITION_COLUMNS:
         if col == "active":
             pa_type: pa.DataType = pa.bool_()
         elif col in timestamps:
-            pa_type = pa.timestamp("us", tz="UTC")
+            pa_type = pa.timestamp("us")
         else:
             pa_type = pa.string()
         fields.append(pa.field(col, pa_type, nullable=True))
@@ -249,7 +249,7 @@ def discovery_competitions_arrow_schema() -> pa.Schema:
 
 
 def discovery_editions_arrow_schema() -> pa.Schema:
-    """Build canonical PyArrow schema for bronze.transfermarkt_competition_editions."""
+    """Build canonical PyArrow schema for bronze.transfermarkt_competition_editions (naive UTC timestamp(6))."""
     timestamps = frozenset({"discovered_at", "fetched_at", "_ingested_at"})
     dates = frozenset({"start_date", "end_date"})
     booleans = frozenset({"active", "current"})
@@ -262,7 +262,7 @@ def discovery_editions_arrow_schema() -> pa.Schema:
         elif col == "participant_count":
             pa_type = pa.int64()
         elif col in timestamps:
-            pa_type = pa.timestamp("us", tz="UTC")
+            pa_type = pa.timestamp("us")
         else:
             pa_type = pa.string()
         fields.append(pa.field(col, pa_type, nullable=True))
@@ -377,9 +377,8 @@ def build_pages_rows(
     pages_count = len(plan.pages)
     ack_ts = native_writer._timestamp(acknowledged_at).isoformat(timespec="microseconds")
     page_rows: list[dict[str, Any]] = []
-    for page_number, (page_url, cap_id, cap_clock, cap_hash, _next_url) in enumerate(
-        plan.pages, start=1
-    ):
+    for page_number, page in enumerate(plan.pages, start=1):
+        page_url, cap_id, cap_clock, cap_hash, _next_url = page
         cap_rows = rows_by_capture.get(cap_id, [])
         page_rows.append(
             {
@@ -395,7 +394,7 @@ def build_pages_rows(
                 ),
                 "source_body_hash": cap_hash,
                 "row_count": len(cap_rows),
-                "rows_sha256": _canonical_rows_digest(cap_rows, plan.natural_keys),
+                "rows_sha256": native_writer._page_digest(plan, page, cap_rows, 8),
                 "acknowledged_at": ack_ts,
             }
         )
@@ -517,11 +516,30 @@ def _guard_plan_freshness_pyiceberg(
     expected_hash = expected_evidence[1] if expected_evidence else None
 
     if plan.write_mode == "replace":
+        planned_pages: dict[Any, tuple[Any, str, str]] = {}
+        planned_by_page_num: dict[int, tuple[Any, str, str]] = {}
+        if plan.pages:
+            for page_num, (page_url, cap_id, cap_clock, cap_hash, _next) in enumerate(
+                plan.pages, start=1
+            ):
+                entry = (
+                    native_writer._timestamp(cap_clock),
+                    str(cap_id),
+                    str(cap_hash),
+                )
+                planned_pages[native_writer._source_page_key(plan, page_url)] = entry
+                planned_by_page_num[page_num] = entry
+
+        bronze_cols = (
+            ("source_url", "captured_at", "source_capture_id", "source_body_hash")
+            if plan.pages
+            else ("captured_at", "source_capture_id", "source_body_hash")
+        )
         try:
             existing_clocks = py_writer.scan_keys(
                 BRONZE_DB,
                 plan.table,
-                ("captured_at", "source_capture_id", "source_body_hash"),
+                bronze_cols,
                 scope_filter=scope_filter,
             )
         except Exception as exc:
@@ -536,20 +554,45 @@ def _guard_plan_freshness_pyiceberg(
                 if raw_clock is None:
                     continue
                 existing_clock = native_writer._timestamp(raw_clock)
-                if existing_clock > incoming_clock:
-                    raise StaleTransfermarktWrite(
-                        f"newer capture already committed to {plan.table}"
+                if plan.pages:
+                    row_url = row.get("source_url")
+                    pkey = (
+                        native_writer._source_page_key(plan, str(row_url))
+                        if row_url
+                        else None
                     )
-                if (
-                    not plan.pages
-                    and existing_clock == incoming_clock
-                    and expected_hash
-                    and row.get("source_body_hash")
-                    and str(row["source_body_hash"]) != str(expected_hash)
-                ):
-                    raise StaleTransfermarktWrite(
-                        f"conflicting equal-clock capture already committed to {plan.table}"
-                    )
+                    if pkey in planned_pages:
+                        inc_pclock, inc_cap_id, inc_phash = planned_pages[pkey]
+                        if existing_clock > inc_pclock:
+                            raise StaleTransfermarktWrite(
+                                f"newer capture already committed to {plan.table}"
+                            )
+                        if (
+                            existing_clock == inc_pclock
+                            and row.get("source_body_hash")
+                            and str(row["source_body_hash"]) != inc_phash
+                        ):
+                            raise StaleTransfermarktWrite(
+                                f"conflicting equal-clock capture already committed to {plan.table}"
+                            )
+                    elif existing_clock > incoming_clock:
+                        raise StaleTransfermarktWrite(
+                            f"newer capture already committed to {plan.table}"
+                        )
+                else:
+                    if existing_clock > incoming_clock:
+                        raise StaleTransfermarktWrite(
+                            f"newer capture already committed to {plan.table}"
+                        )
+                    if (
+                        existing_clock == incoming_clock
+                        and expected_hash
+                        and row.get("source_body_hash")
+                        and str(row["source_body_hash"]) != str(expected_hash)
+                    ):
+                        raise StaleTransfermarktWrite(
+                            f"conflicting equal-clock capture already committed to {plan.table}"
+                        )
 
         # Also check empty/multi-page receipts recorded for this exact scope.
         try:
@@ -577,32 +620,38 @@ def _guard_plan_freshness_pyiceberg(
                 if raw_clock is None:
                     continue
                 existing_clock = native_writer._timestamp(raw_clock)
-                if existing_clock > incoming_clock:
+                if not plan.pages:
+                    if existing_clock > incoming_clock:
+                        raise StaleTransfermarktWrite(
+                            f"newer capture receipt already recorded for {plan.table}"
+                        )
+                    if (
+                        existing_clock == incoming_clock
+                        and expected_hash
+                        and row.get("source_body_hash")
+                        and str(row["source_body_hash"]) != str(expected_hash)
+                    ):
+                        raise StaleTransfermarktWrite(
+                            f"conflicting equal-clock capture receipt already recorded for {plan.table}"
+                        )
+                elif existing_clock > incoming_clock:
                     raise StaleTransfermarktWrite(
                         f"newer capture receipt already recorded for {plan.table}"
                     )
-                if (
-                    not plan.pages
-                    and existing_clock == incoming_clock
-                    and expected_hash
-                    and row.get("source_body_hash")
-                    and str(row["source_body_hash"]) != str(expected_hash)
-                ):
-                    raise StaleTransfermarktWrite(
-                        f"conflicting equal-clock capture receipt already recorded for {plan.table}"
-                    )
 
         if plan.pages and scope_receipt_ids:
-            incoming_pages_by_url = {
-                str(page_url): (native_writer._timestamp(cap_clock), str(cap_hash))
-                for page_url, _cap_id, cap_clock, cap_hash, _next_url in plan.pages
-            }
             for rid in scope_receipt_ids:
                 try:
                     existing_pages = py_writer.scan_keys(
                         OPS_DB,
                         CORE_PAGES_TABLE_NAME,
-                        ("source_url", "captured_at", "source_body_hash"),
+                        (
+                            "page_number",
+                            "source_url",
+                            "source_capture_id",
+                            "captured_at",
+                            "source_body_hash",
+                        ),
                         scope_filter={"receipt_id": rid},
                     )
                 except Exception as exc:
@@ -610,32 +659,51 @@ def _guard_plan_freshness_pyiceberg(
                         break
                     raise
                 for prow in existing_pages.to_pylist():
-                    purl = str(prow.get("source_url") or "")
                     raw_pclock = prow.get("captured_at")
-                    if purl not in incoming_pages_by_url or raw_pclock is None:
+                    if raw_pclock is None:
                         continue
-                    inc_pclock, inc_phash = incoming_pages_by_url[purl]
+                    purl = str(prow.get("source_url") or "")
+                    matched_entry = None
+                    if purl:
+                        try:
+                            pkey = native_writer._source_page_key(plan, purl)
+                            matched_entry = planned_pages.get(pkey)
+                        except Exception:
+                            matched_entry = None
+                    if matched_entry is None and prow.get("page_number") is not None:
+                        matched_entry = planned_by_page_num.get(int(prow["page_number"]))
+                    if matched_entry is None:
+                        continue
+                    inc_pclock, inc_cap_id, inc_phash = matched_entry
                     ex_pclock = native_writer._timestamp(raw_pclock)
                     if ex_pclock > inc_pclock:
                         raise StaleTransfermarktWrite(
                             f"newer page capture already recorded for {plan.table}"
                         )
-                    if (
-                        ex_pclock == inc_pclock
-                        and prow.get("source_body_hash")
-                        and str(prow["source_body_hash"]) != inc_phash
-                    ):
-                        raise StaleTransfermarktWrite(
-                            f"conflicting equal-clock page capture already recorded for {plan.table}"
+                    if ex_pclock == inc_pclock:
+                        same_cap = (
+                            str(prow.get("source_capture_id") or "") == inc_cap_id
+                            and str(prow.get("source_body_hash") or "") == inc_phash
                         )
+                        if not same_cap and (
+                            prow.get("source_body_hash") or prow.get("source_capture_id")
+                        ):
+                            raise StaleTransfermarktWrite(
+                                f"conflicting equal-clock page capture already recorded for {plan.table}"
+                            )
     else:
+        is_capture_pinned = native_writer._capture_pinned(plan)
         if plan.rows:
+            nk_cols = tuple(plan.natural_keys)
             incoming_by_key = {
-                _normalize_key_tuple(row, plan.natural_keys): row for row in plan.rows
+                native_writer._key_cells(
+                    tuple(row.get(c) for c in nk_cols), nk_cols
+                ): row
+                for row in plan.rows
             }
             scan_cols = tuple(
                 dict.fromkeys(
-                    (*plan.natural_keys, "captured_at", "source_capture_id", "source_body_hash")
+                    (*nk_cols, "captured_at", "source_capture_id", "source_body_hash")
                 )
             )
             try:
@@ -652,9 +720,23 @@ def _guard_plan_freshness_pyiceberg(
                     raise
             if existing_merge is not None and existing_merge.num_rows > 0:
                 for row in existing_merge.to_pylist():
-                    key_tuple = _normalize_key_tuple(row, plan.natural_keys)
-                    inc_row = incoming_by_key.get(key_tuple)
-                    if inc_row is None or row.get("captured_at") is None:
+                    key_cells = native_writer._key_cells(
+                        tuple(row.get(c) for c in nk_cols), nk_cols
+                    )
+                    inc_row = incoming_by_key.get(key_cells)
+                    if inc_row is None:
+                        continue
+                    if (
+                        is_capture_pinned
+                        and "source_capture_id" not in nk_cols
+                        and row.get("source_capture_id")
+                        and inc_row.get("source_capture_id")
+                        and str(row["source_capture_id"]) != str(inc_row["source_capture_id"])
+                    ):
+                        raise RuntimeError(
+                            f"core natural key is owned by another capture: {plan.table}"
+                        )
+                    if row.get("captured_at") is None:
                         continue
                     ex_clock = native_writer._timestamp(row["captured_at"])
                     inc_clock = native_writer._timestamp(
@@ -674,7 +756,11 @@ def _guard_plan_freshness_pyiceberg(
                             f"conflicting equal-clock capture already committed for key in {plan.table}"
                         )
 
-        if plan.entity not in native_writer._MULTI_CAPTURE_MERGE_ENTITIES:
+        non_monotonic_merge = (
+            native_writer._MULTI_CAPTURE_MERGE_ENTITIES
+            | native_writer._OBSERVATION_CLOCK_ENTITIES
+        )
+        if plan.entity not in non_monotonic_merge:
             try:
                 existing_merge_receipts = py_writer.scan_keys(
                     OPS_DB,
@@ -710,13 +796,13 @@ def _guard_plan_freshness_pyiceberg(
                             f"conflicting equal-clock capture receipt already recorded for {plan.table}"
                         )
 
-    # Check source_capture_id body-hash consistency across receipts if already recorded.
+    # Check source_capture_id body-hash consistency globally, and expected_rows within the same scope.
     if plan.capture_id and expected_hash:
         try:
             cap_receipts = py_writer.scan_keys(
                 OPS_DB,
                 CORE_RECEIPTS_TABLE_NAME,
-                ("source_body_hash", "expected_rows"),
+                ("source_body_hash", "expected_rows", "scope_values_json", "plan_sha256"),
                 scope_filter={"source_capture_id": plan.capture_id, "entity": plan.entity},
             )
         except Exception as exc:
@@ -725,15 +811,24 @@ def _guard_plan_freshness_pyiceberg(
             else:
                 raise
         if cap_receipts is not None and cap_receipts.num_rows > 0:
-            for body_hash, exp_rows in zip(
-                cap_receipts["source_body_hash"].to_pylist(),
-                cap_receipts["expected_rows"].to_pylist(),
-            ):
+            resolved_plan_sha = (
+                plan.plan_sha256()
+                if plan.entity in native_writer._PAGE_OWNED_ROWS_ENTITIES
+                else None
+            )
+            for row in cap_receipts.to_pylist():
+                body_hash = row.get("source_body_hash")
+                exp_rows = row.get("expected_rows")
+                rec_scope = str(row.get("scope_values_json") or "")
+                rec_plan_sha = str(row.get("plan_sha256") or "")
                 if body_hash and str(body_hash) != str(expected_hash):
                     raise RuntimeError(
                         f"capture_evidence_conflict for {plan.capture_id} in {plan.table}"
                     )
-                if exp_rows is not None and int(exp_rows) != len(plan.rows):
+                same_unit = rec_scope == scope_values_json and (
+                    resolved_plan_sha is None or rec_plan_sha == resolved_plan_sha
+                )
+                if same_unit and exp_rows is not None and int(exp_rows) != len(plan.rows):
                     raise RuntimeError(
                         f"core replay differs from committed capture: {plan.table}"
                     )
@@ -1011,13 +1106,183 @@ def _sanitize_dataframe_arrow_schema(arrow_schema: pa.Schema) -> pa.Schema:
         elif pa.types.is_date(ftype):
             pa_type = pa.date32()
         elif pa.types.is_timestamp(ftype):
-            pa_type = pa.timestamp("us", tz=ftype.tz)
+            # All Bronze Transfermarkt timestamps are naive UTC timestamp(6) (TimestampType).
+            pa_type = pa.timestamp("us")
         elif pa.types.is_binary(ftype) or pa.types.is_large_binary(ftype):
             pa_type = pa.binary()
         else:
             pa_type = pa.string()
         fields.append(pa.field(field.name, pa_type, nullable=True))
     return pa.schema(fields)
+
+
+def _is_null_scalar(value: Any) -> bool:
+    import pandas as pd
+
+    if value is None or value is pd.NaT:
+        return True
+    return isinstance(value, float) and math.isnan(value)
+
+
+def _dataframe_to_raw_arrow(df) -> pa.Table:
+    """Convert pandas DataFrame to PyArrow normalizing tz-aware timestamps to naive UTC us."""
+    import pandas as pd
+
+    work = df.copy()
+    if "first_seen_at" in work.columns:
+        stamps = pd.to_datetime(work["first_seen_at"], utc=True)
+        work["first_seen_at"] = stamps.dt.tz_localize(None).astype("datetime64[us]")
+    for col in work.columns:
+        if pd.api.types.is_datetime64_any_dtype(work[col]):
+            if hasattr(work[col], "dt") and work[col].dt.tz is not None:
+                work[col] = work[col].dt.tz_convert("UTC").dt.tz_localize(None)
+            work[col] = work[col].astype("datetime64[us]")
+    try:
+        return pa.Table.from_pandas(work, preserve_index=False)
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        for col in work.columns:
+            if work[col].dtype != object:
+                continue
+            try:
+                pa.array(work[col])
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                work[col] = work[col].map(
+                    lambda v: None if _is_null_scalar(v) else str(v)
+                )
+        return pa.Table.from_pandas(work, preserve_index=False)
+
+
+def _coerce_scope_to_iceberg_table(
+    target_tbl: Any,
+    scope: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Coerce parsed delete_filter scalar values to match target Iceberg field types."""
+    from pyiceberg.types import BooleanType, IntegerType, LongType, StringType
+
+    fields_by_name = {f.name: f.field_type for f in target_tbl.schema().fields}
+    coerced: dict[str, Any] = {}
+    for col, val in scope.items():
+        ftype = fields_by_name.get(col)
+        if val is None or ftype is None:
+            coerced[col] = val
+        elif isinstance(ftype, StringType):
+            coerced[col] = str(val)
+        elif isinstance(ftype, (IntegerType, LongType)) and not isinstance(val, bool):
+            coerced[col] = int(val)
+        elif isinstance(ftype, BooleanType):
+            if isinstance(val, str):
+                coerced[col] = val.lower() in {"true", "1"}
+            else:
+                coerced[col] = bool(val)
+        else:
+            coerced[col] = val
+    return coerced
+
+
+def _scope_value_matches(row_val: Any, scope_val: Any) -> bool:
+    nr = _normalize_scalar(row_val)
+    ns = _normalize_scalar(scope_val)
+    if nr == ns and type(nr) is type(ns):
+        return True
+    if nr is None or ns is None or isinstance(nr, bool) or isinstance(ns, bool):
+        return False
+    if isinstance(nr, (int, str)) and isinstance(ns, (int, str)):
+        return str(nr) == str(ns)
+    return nr == ns
+
+
+_PARTITION_COUNT_RE = re.compile(
+    r"^\s*SELECT\s+count\(\s*(?:\*|DISTINCT\s+([A-Za-z_][A-Za-z0-9_]*))\s*\)\s+"
+    r"FROM\s+[A-Za-z0-9_]+\.([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s+"
+    r"WHERE\s+(.+?)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+class _NoopDeadlineCursor:
+    def execute(self, *args, **kwargs):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def close(self):
+        return None
+
+
+class _NoopDeadlineConnection:
+    def cursor(self):
+        return _NoopDeadlineCursor()
+
+    def close(self):
+        return None
+
+
+class _PyIcebergPartitionManagerShim:
+    """Zero-Trino compatibility shim for BaseScraper._count_existing_partition & _current_writer_deadline."""
+
+    def __init__(self, py_writer: PyIcebergBronzeWriter, catalog: str = "iceberg") -> None:
+        self._pyiceberg_writer = py_writer
+        self.catalog = catalog
+        self._conn = None
+        self._CONNECT_RETRIES = 1
+        self._COMMIT_RETRIES = 1
+        self._default_factory = _NoopDeadlineConnection
+        self._create_connection = self._default_factory
+
+    def check_deadline(self) -> None:
+        if self._create_connection is not self._default_factory:
+            conn = self._create_connection()
+            if hasattr(conn, "close"):
+                conn.close()
+
+    def execute_query(self, query: str) -> list[tuple[int]]:
+        self.check_deadline()
+        match = _PARTITION_COUNT_RE.match(query)
+        if not match:
+            raise NotImplementedError(
+                f"Zero-Trino TransfermarktIcebergWriter refuses arbitrary SQL: {query!r}"
+            )
+        distinct_col, database, table, where_clause = match.groups()
+        try:
+            target_tbl = self._pyiceberg_writer.load_table(database, table)
+        except Exception as exc:
+            if is_missing_iceberg_table_error(exc):
+                return [(0,)]
+            raise
+
+        schema_fields = target_tbl.schema().fields
+        if not schema_fields:
+            return [(0,)]
+        probe_col = distinct_col or schema_fields[0].name
+        scopes = _parse_delete_filter_scopes(where_clause)
+        deduped_scopes: list[dict[str, Any]] = []
+        seen_scope_keys: set[tuple[tuple[str, Any], ...]] = set()
+        for raw_scope in scopes:
+            c_scope = _coerce_scope_to_iceberg_table(target_tbl, raw_scope)
+            skey = tuple(sorted(c_scope.items()))
+            if skey not in seen_scope_keys:
+                seen_scope_keys.add(skey)
+                deduped_scopes.append(c_scope)
+
+        if distinct_col:
+            distinct_vals: set[Any] = set()
+            for c_scope in deduped_scopes:
+                arr = self._pyiceberg_writer.scan_keys(
+                    database, table, (distinct_col,), scope_filter=c_scope
+                )
+                for val in arr[distinct_col].to_pylist():
+                    if val is not None:
+                        distinct_vals.add(_normalize_scalar(val))
+            return [(len(distinct_vals),)]
+
+        total_rows = 0
+        for c_scope in deduped_scopes:
+            arr = self._pyiceberg_writer.scan_keys(
+                database, table, (probe_col,), scope_filter=c_scope
+            )
+            total_rows += arr.num_rows
+        return [(total_rows,)]
 
 
 def _known_table_schema(database: str, table: str) -> pa.Schema | None:
@@ -1086,17 +1351,38 @@ class TransfermarktIcebergWriter:
         self.pyiceberg_writer = pyiceberg_writer or PyIcebergBronzeWriter(
             catalog_factory=catalog_factory
         )
+        self._partition_shim = _PyIcebergPartitionManagerShim(
+            self.pyiceberg_writer, catalog=catalog
+        )
+
+    def _get_trino_manager(self) -> _PyIcebergPartitionManagerShim:
+        """Return Zero-Trino shim for BaseScraper._count_existing_partition and deadline binding."""
+        return self._partition_shim
+
+    def namespace_exists(self, database: str) -> bool:
+        self._partition_shim.check_deadline()
+        try:
+            self.pyiceberg_writer.catalog.list_tables(database)
+            return True
+        except Exception as exc:
+            if is_missing_iceberg_table_error(exc):
+                return False
+            raise
+
+    def table_exists(self, database: str, table: str) -> bool:
+        self._partition_shim.check_deadline()
+        try:
+            self.pyiceberg_writer.load_table(database, table)
+            return True
+        except Exception as exc:
+            if is_missing_iceberg_table_error(exc):
+                return False
+            raise
 
     @staticmethod
     def dataframe_to_arrow(df) -> pa.Table:
         """Convert a pandas DataFrame into a sanitized PyArrow Table preserving TM date/timestamp types."""
-        import pandas as pd
-
-        work = df.copy()
-        if "first_seen_at" in work.columns:
-            stamps = pd.to_datetime(work["first_seen_at"], utc=True)
-            work["first_seen_at"] = stamps.dt.tz_localize(None)
-        raw_table = pa.Table.from_pandas(work, preserve_index=False)
+        raw_table = _dataframe_to_raw_arrow(df)
         target_schema = _sanitize_dataframe_arrow_schema(raw_table.schema)
         from scrapers.base.pyiceberg_writer import rows_to_aligned_arrow
 
@@ -1105,34 +1391,68 @@ class TransfermarktIcebergWriter:
     def _pandas_to_arrow(self, df) -> pa.Table:
         return self.dataframe_to_arrow(df)
 
+    def _desired_schema_for_dataframe(
+        self,
+        database: str,
+        table: str,
+        raw_arrow: pa.Table,
+    ) -> pa.Schema:
+        sanitized_df_schema = _sanitize_dataframe_arrow_schema(raw_arrow.schema)
+        known = _known_table_schema(database, table)
+        if known is None:
+            return sanitized_df_schema
+        known_names = set(known.names)
+        extra_fields = [f for f in sanitized_df_schema if f.name not in known_names]
+        if not extra_fields:
+            return known
+        return pa.schema([*list(known), *extra_fields])
+
     def _ensure_target_table(
         self,
         database: str,
         table: str,
         df,
         partition_spec: Sequence[tuple[str, str]] | None = None,
-    ) -> None:
+        *,
+        raw_arrow: pa.Table | None = None,
+    ) -> Any:
+        arrow_for_schema = raw_arrow if raw_arrow is not None else _dataframe_to_raw_arrow(df)
+        desired_schema = self._desired_schema_for_dataframe(
+            database, table, arrow_for_schema
+        )
         try:
-            self.pyiceberg_writer.load_table(database, table)
-            return
+            target_tbl = self.pyiceberg_writer.load_table(database, table)
         except Exception as exc:
             if not is_missing_iceberg_table_error(exc):
                 raise
-        schema = _known_table_schema(database, table)
-        df_cols = set(getattr(df, "columns", ()))
-        if schema is None or not df_cols.issubset(set(schema.names)):
-            schema = _sanitize_dataframe_arrow_schema(
-                pa.Table.from_pandas(df, preserve_index=False).schema
+            partition_cols = tuple(
+                col for col, transform in (partition_spec or ()) if transform == "identity"
             )
-        partition_cols = tuple(
-            col for col, transform in (partition_spec or ()) if transform == "identity"
-        )
-        self.pyiceberg_writer.ensure_table(
-            database,
-            table,
-            schema,
-            partition_columns=partition_cols,
-        )
+            self.pyiceberg_writer.ensure_table(
+                database,
+                table,
+                desired_schema,
+                partition_columns=partition_cols,
+            )
+            return self.pyiceberg_writer.load_table(database, table)
+
+        existing_lower = {f.name.lower() for f in target_tbl.schema().fields}
+        missing_arrow_fields = [
+            desired_schema.field(col)
+            for col in arrow_for_schema.column_names
+            if col.lower() not in existing_lower
+        ]
+        if missing_arrow_fields:
+            missing_ice_schema = self.pyiceberg_writer._arrow_schema_to_iceberg(
+                pa.schema(missing_arrow_fields)
+            )
+            with target_tbl.update_schema() as update:
+                for ice_field in missing_ice_schema.fields:
+                    update.add_column(
+                        ice_field.name, ice_field.field_type, required=False
+                    )
+            target_tbl = self.pyiceberg_writer.load_table(database, table)
+        return target_tbl
 
     def write_dataframe(self, df=None, **kwargs) -> str:
         """Write a DataFrame to Iceberg via PyIcebergBronzeWriter without Trino."""
@@ -1146,7 +1466,9 @@ class TransfermarktIcebergWriter:
         source = str(kwargs.get("source", "transfermarkt"))
         delete_filter = kwargs.get("delete_filter")
         merge_keys = tuple(kwargs.get("merge_keys") or kwargs.get("natural_keys") or ())
-        min_replace_ratio = float(kwargs.get("min_replace_ratio") or 0.9)
+        raw_min_ratio = kwargs.get("min_replace_ratio")
+        min_replace_ratio = float(raw_min_ratio) if raw_min_ratio is not None else 1e-9
+        allow_empty_replace_flag = bool(kwargs.get("allow_empty_replace", False))
         partition_spec = kwargs.get("partition_spec")
         table_fqn = f"iceberg.{database}.{table}"
 
@@ -1156,15 +1478,20 @@ class TransfermarktIcebergWriter:
                     "empty full-table overwrite is ambiguous; use an explicit "
                     "delete_filter replacement"
                 )
-            if delete_filter and bool(kwargs.get("allow_empty_replace", False)):
+            if delete_filter and allow_empty_replace_flag:
+                self._partition_shim.check_deadline()
                 lock_ctx = transfermarkt_write_lock_context()
                 with lock_ctx():
-                    if df is not None:
+                    target_tbl = (
                         self._ensure_target_table(
                             database, table, df, partition_spec=partition_spec
                         )
+                        if df is not None
+                        else self.pyiceberg_writer.load_table(database, table)
+                    )
                     known_nk = merge_keys or _known_natural_key(database, table)
-                    for scope in _parse_delete_filter_scopes(str(delete_filter)):
+                    for raw_scope in _parse_delete_filter_scopes(str(delete_filter)):
+                        scope = _coerce_scope_to_iceberg_table(target_tbl, raw_scope)
                         self.pyiceberg_writer.commit_batch(
                             (),
                             WriteSpec(
@@ -1176,12 +1503,19 @@ class TransfermarktIcebergWriter:
                                 source=source,
                                 min_replace_ratio=min_replace_ratio,
                                 allow_empty_replace=True,
+                                compare_ignore_columns=(),
                             ),
                         )
             return table_fqn
 
+        if mode == "overwrite" and not delete_filter:
+            raise ValueError(
+                "unscoped full-table overwrite is forbidden; supply an explicit delete_filter"
+            )
+
+        self._partition_shim.check_deadline()
         lock_ctx = transfermarkt_write_lock_context()
-        arrow_tbl = pa.Table.from_pandas(df, preserve_index=False)
+        arrow_tbl = _dataframe_to_raw_arrow(df)
         rows = arrow_tbl.to_pylist()
         if merge_keys:
             known_nk = merge_keys
@@ -1197,19 +1531,50 @@ class TransfermarktIcebergWriter:
             batch_id = str(rows[0]["_batch_id"])
 
         with lock_ctx():
-            self._ensure_target_table(database, table, df, partition_spec=partition_spec)
+            target_tbl = self._ensure_target_table(
+                database,
+                table,
+                df,
+                partition_spec=partition_spec,
+                raw_arrow=arrow_tbl,
+            )
 
             if delete_filter:
-                scopes = _parse_delete_filter_scopes(str(delete_filter))
+                raw_scopes = _parse_delete_filter_scopes(str(delete_filter))
+                scopes: list[dict[str, Any]] = []
+                seen_skeys: set[tuple[tuple[str, Any], ...]] = set()
+                for raw_scope in raw_scopes:
+                    c_scope = _coerce_scope_to_iceberg_table(target_tbl, raw_scope)
+                    skey = tuple(sorted(c_scope.items()))
+                    if skey not in seen_skeys:
+                        seen_skeys.add(skey)
+                        scopes.append(c_scope)
+
+                matched_indices: set[int] = set()
+                scoped_batches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
                 for scope in scopes:
-                    scoped_rows = [
-                        row
-                        for row in rows
+                    scoped_rows: list[dict[str, Any]] = []
+                    for idx, row in enumerate(rows):
                         if all(
-                            _normalize_scalar(row.get(k)) == _normalize_scalar(v)
+                            k in row and _scope_value_matches(row.get(k), v)
                             for k, v in scope.items()
+                        ):
+                            matched_indices.add(idx)
+                            scoped_rows.append(row)
+                    if not scoped_rows and not allow_empty_replace_flag:
+                        raise ValueError(
+                            f"delete_filter scope {scope!r} matched 0 rows in non-empty "
+                            "DataFrame without allow_empty_replace=True"
                         )
-                    ]
+                    scoped_batches.append((scope, scoped_rows))
+
+                if len(matched_indices) != len(rows):
+                    raise ValueError(
+                        f"delete_filter {delete_filter!r} left "
+                        f"{len(rows) - len(matched_indices)} unmatched DataFrame row(s)"
+                    )
+
+                for scope, scoped_rows in scoped_batches:
                     self.pyiceberg_writer.commit_batch(
                         scoped_rows,
                         WriteSpec(
@@ -1221,7 +1586,10 @@ class TransfermarktIcebergWriter:
                             source=source,
                             batch_id=batch_id,
                             min_replace_ratio=min_replace_ratio,
-                            allow_empty_replace=len(scoped_rows) == 0,
+                            allow_empty_replace=(
+                                allow_empty_replace_flag and len(scoped_rows) == 0
+                            ),
+                            compare_ignore_columns=(),
                         ),
                     )
                 return table_fqn
@@ -1235,7 +1603,10 @@ class TransfermarktIcebergWriter:
                         skey = tuple(_normalize_scalar(row[col]) for col in scope_cols)
                         grouped.setdefault(skey, []).append(row)
                         scope_by_key.setdefault(
-                            skey, {col: row[col] for col in scope_cols}
+                            skey,
+                            _coerce_scope_to_iceberg_table(
+                                target_tbl, {col: row[col] for col in scope_cols}
+                            ),
                         )
                     for skey, group_rows in grouped.items():
                         self.pyiceberg_writer.commit_batch(
@@ -1248,6 +1619,7 @@ class TransfermarktIcebergWriter:
                                 scope_filter=scope_by_key[skey],
                                 source=source,
                                 batch_id=batch_id,
+                                compare_ignore_columns=(),
                             ),
                         )
                     return table_fqn

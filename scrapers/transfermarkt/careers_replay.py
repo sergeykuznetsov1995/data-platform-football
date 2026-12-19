@@ -225,12 +225,18 @@ def scope_plan_from_plan_item(item: PlanItem, *, cycle_id: str) -> CoreScopePlan
     if isinstance(explicit, Mapping):
         from dags.scripts import run_transfermarkt_core as core_cli
 
+        raw_explicit_cycle = str(explicit.get("cycle_id") or "")
+        resolved_cycle = (
+            cycle_id
+            if (not raw_explicit_cycle or raw_explicit_cycle == "adhoc") and cycle_id
+            else raw_explicit_cycle
+        )
         return core_cli.build_scope_plan(
             league=canonical_bronze_league(str(explicit["league"])),
             season=str(explicit["season"]),
             edition_id=str(explicit.get("edition_id") or "") or None,
             scope_id=str(explicit.get("scope_id") or item.scope.get("scope_id") or item.item_id),
-            cycle_id=str(explicit.get("cycle_id") or cycle_id),
+            cycle_id=resolved_cycle,
             clubs=tuple(explicit.get("clubs") or ()),
             players=tuple(explicit.get("players") or ()),
             coaches=tuple(explicit.get("coaches") or ()),
@@ -856,10 +862,10 @@ def _flush_careers_chunk(
                     ),
                 )
                 commits_executed += 1
-                rows_written_by_entity[entity] += res.rows_written
                 if res.rows_written < expected_new:
                     # Pre-existing rows without receipts were present; run scoped upsert/replace
                     # so changed payloads are never silently dropped by append dedup.
+                    fallback_written = 0
                     for item in fresh_items:
                         for nplan in item.native_plans:
                             if nplan.entity != entity or not nplan.rows:
@@ -870,7 +876,12 @@ def _flush_careers_chunk(
                                 batch_id=f"{batch_prefix}-{item.plan.player_id}-{entity}-upsert",
                             )
                             commits_executed += 1
-                            rows_written_by_entity[entity] += up_written
+                            fallback_written += up_written
+                    rows_written_by_entity[entity] += max(
+                        res.rows_written, fallback_written
+                    )
+                else:
+                    rows_written_by_entity[entity] += res.rows_written
 
         all_receipts: list[dict[str, Any]] = []
         for item in chunk:

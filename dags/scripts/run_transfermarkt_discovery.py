@@ -1444,7 +1444,7 @@ def _execute_once(
     approval_mode = _approval_mode(args)
     if approval_mode == "one_shot" and args.byte_cap_bytes != HARD_PROVIDER_BYTE_BUDGET:
         raise DiscoveryRunnerError("one-shot discovery keeps the 15 MiB cap")
-    # The previous canonical snapshot is read (Trino, read-only) before any
+    # The previous canonical snapshot is read (PyIceberg scan_keys, read-only) before any
     # paid I/O: it sizes the budget, picks the mode and is what unreadable
     # competitions are carried from.
     requested_previous = args.previous_snapshot_id or None
