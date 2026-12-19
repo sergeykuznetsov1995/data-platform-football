@@ -1198,3 +1198,15 @@ class TestRevisionLog:
             assert [r[0] for r in rows] == ["run-new", "run-old"]
         finally:
             con.close()
+
+    def test_coerce_utc_datetime_strips_datetime_subclasses(self):
+        class NaiveSubDatetime(datetime):
+            def __sub__(self, other):
+                res = super().__sub__(other)
+                return res.replace(tzinfo=None) if isinstance(res, datetime) else res
+
+        sub_dt = NaiveSubDatetime(2026, 12, 19, 9, 15, 0, tzinfo=timezone.utc)
+        coerced = mod._coerce_utc_datetime(sub_dt)
+        assert type(coerced) is datetime
+        assert coerced.tzinfo == timezone.utc
+        assert (coerced - timedelta(hours=48)).tzinfo == timezone.utc
