@@ -893,3 +893,207 @@ def test_resolve_player_ids_respects_custom_non_pyiceberg_writer_parity(monkeypa
 
     with pytest.raises(RuntimeError, match="expected trino fallback"):
         scraper._resolve_player_ids_from_bronze("SS-17", "2526")
+
+
+@pytest.mark.unit
+def test_iter_projected_batches_chunks_plan_files_and_prunes_history_scans(
+    tmp_path: Path, monkeypatch
+):
+    """Streaming scans must bound in-flight FileScanTasks and push down July/partition predicates."""
+    import pyiceberg.io.pyarrow as pio
+    from scrapers.sofascore import iceberg_reads
+
+    pywriter = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+
+    # Write 5 separate data files into bronze.sofascore_match_stats across June, July, Aug, Sep
+    stats_schema = pa.schema(
+        [
+            pa.field("league", pa.string()),
+            pa.field("season", pa.string()),
+            pa.field("match_id", pa.string()),
+            pa.field("statistic_key", pa.string()),
+            pa.field("_ingested_at", pa.timestamp("us")),
+        ]
+    )
+    pywriter.ensure_table("bronze", "sofascore_match_stats", stats_schema, partition_columns=("league", "season"))
+    stats_batches = [
+        # June + July on m_june -> min is June -> must NOT be in July cohort
+        [{"league": "SS-17", "season": "2526", "match_id": "m_june", "statistic_key": "k1", "_ingested_at": datetime(2026, 6, 30, 23, 0)}],
+        [{"league": "SS-17", "season": "2526", "match_id": "m_june", "statistic_key": "k2", "_ingested_at": datetime(2026, 7, 2, 10, 0)}],
+        # July + Sep on m_july -> min is July -> MUST be in July cohort even with Sep pruned
+        [{"league": "SS-17", "season": "2526", "match_id": "m_july", "statistic_key": "k1", "_ingested_at": datetime(2026, 7, 15, 12, 0)}],
+        [{"league": "SS-17", "season": "2526", "match_id": "m_july", "statistic_key": "k2", "_ingested_at": datetime(2026, 9, 1, 12, 0)}],
+        # August-only on m_aug -> file must be pruned by _ingested_at < 2026-08-01
+        [{"league": "SS-8", "season": "2627", "match_id": "m_aug", "statistic_key": "k1", "_ingested_at": datetime(2026, 8, 5, 12, 0)}],
+    ]
+    for idx, rows in enumerate(stats_batches):
+        pywriter.commit_batch(
+            rows,
+            WriteSpec(
+                database="bronze",
+                table="sofascore_match_stats",
+                mode="append",
+                natural_key=("league", "season", "match_id", "statistic_key"),
+                scope_filter={},
+                source="sofascore",
+                batch_id=f"stats-b{idx}",
+            ),
+        )
+
+    # 1. Verify _iter_projected_batches chunks plan_files() by task_batch_size=2
+    chunk_sizes: list[int] = []
+    orig_to_rb = pio.ArrowScan.to_record_batches
+
+    def spy_to_rb(self, tasks):
+        task_list = list(tasks)
+        chunk_sizes.append(len(task_list))
+        return orig_to_rb(self, task_list)
+
+    monkeypatch.setattr(pio.ArrowScan, "to_record_batches", spy_to_rb)
+    stream = iceberg_reads._iter_projected_batches(
+        pywriter,
+        "bronze",
+        "sofascore_match_stats",
+        ("league", "season", "match_id"),
+        task_batch_size=2,
+    )
+    assert stream is not None
+    total_rows = sum(n for n, _cols in stream)
+    assert total_rows == 5
+    assert chunk_sizes == [2, 2, 1]
+
+    # 2. Seed events (one in SS-17/2526, one in unrelated SS-99/1819) and verify pushdown pruning
+    ev_schema = pa.schema(
+        [
+            pa.field("league", pa.string()),
+            pa.field("season", pa.string()),
+            pa.field("match_id", pa.string()),
+        ]
+    )
+    pywriter.ensure_table("bronze", "sofascore_events", ev_schema, partition_columns=("league", "season"))
+    for idx, row in enumerate(
+        [
+            {"league": "SS-17", "season": "2526", "match_id": "m_july"},
+            {"league": "SS-99", "season": "1819", "match_id": "m_old"},
+        ]
+    ):
+        pywriter.commit_batch(
+            [row],
+            WriteSpec(
+                database="bronze",
+                table="sofascore_events",
+                mode="append",
+                natural_key=("league", "season", "match_id"),
+                scope_filter={},
+                source="sofascore",
+                batch_id=f"ev-b{idx}",
+            ),
+        )
+
+    planned_counts: list[int] = []
+
+    def spy_to_rb_counts(self, tasks):
+        task_list = list(tasks)
+        planned_counts.append(len(task_list))
+        return orig_to_rb(self, task_list)
+
+    monkeypatch.setattr(pio.ArrowScan, "to_record_batches", spy_to_rb_counts)
+    scope_rows, july_rows = iceberg_reads.read_history_inventory_rows(
+        aliases_map={"SS-17": 17, "SS-8": 8, "SS-99": 99},
+        pywriter=pywriter,
+    )
+    assert scope_rows == []
+    # Only m_july is in the July cohort, with has_event=True; m_june and m_aug excluded
+    assert july_rows == [(17, "2526", "m_july", True, False, None, None)]
+    # match_stats pruned the Aug and Sep files (3 of 5 files scanned), events pruned SS-99/1819 (1 of 2 files)
+    assert planned_counts == [3, 1]
+
+
+@pytest.mark.unit
+def test_schedule_partition_dedup_prunes_non_ss_and_seasons(tmp_path: Path, monkeypatch):
+    """Schedule streaming dedups per partition, skips non-SS partitions, and pushes down season filters."""
+    import pyiceberg.io.pyarrow as pio
+    from scrapers.sofascore import iceberg_reads
+
+    pywriter = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    sched_schema = pa.schema(
+        [
+            pa.field("league", pa.string()),
+            pa.field("season", pa.string()),
+            pa.field("game_id", pa.string()),
+            pa.field("status_type", pa.string()),
+            pa.field("start_timestamp", pa.float64()),
+            pa.field("_ingested_at", pa.timestamp("us")),
+        ]
+    )
+    pywriter.ensure_table(
+        "bronze",
+        "sofascore_schedule",
+        sched_schema,
+        partition_columns=("league", "season"),
+    )
+    now = 1_760_000_000.0
+    t_old = datetime(2026, 12, 18, 10, 0)
+    t_new = datetime(2026, 12, 19, 10, 0)
+    # 4 separate files: 2 in SS-17/2627 (same game_id updated from notstarted -> finished),
+    # 1 in SS-17/2425 (historical season), 1 in legacy ENG-Premier League/2627 (non-SS).
+    batches = [
+        [{"league": "SS-17", "season": "2627", "game_id": "10", "status_type": "notstarted", "start_timestamp": now - 10 * 3600, "_ingested_at": t_old}],
+        [{"league": "SS-17", "season": "2627", "game_id": "10", "status_type": "finished", "start_timestamp": now - 10 * 3600, "_ingested_at": t_new}],
+        [{"league": "SS-17", "season": "2425", "game_id": "20", "status_type": "notstarted", "start_timestamp": now - 10 * 3600, "_ingested_at": t_new}],
+        [{"league": "ENG-Premier League", "season": "2627", "game_id": "30", "status_type": "notstarted", "start_timestamp": now - 10 * 3600, "_ingested_at": t_new}],
+    ]
+    for idx, rows in enumerate(batches):
+        pywriter.commit_batch(
+            rows,
+            WriteSpec(
+                database="bronze",
+                table="sofascore_schedule",
+                mode="append",
+                natural_key=("league", "season", "game_id", "status_type"),
+                scope_filter={},
+                source="sofascore",
+                batch_id=f"sched-b{idx}",
+            ),
+        )
+
+    orig_to_rb = pio.ArrowScan.to_record_batches
+    opened_files: list[int] = []
+
+    def spy_to_rb(self, tasks):
+        task_list = list(tasks)
+        opened_files.append(len(task_list))
+        return orig_to_rb(self, task_list)
+
+    monkeypatch.setattr(pio.ArrowScan, "to_record_batches", spy_to_rb)
+
+    # read_overdue_schedule_partitions(seasons={"2627"}):
+    # - prunes 2425 at Iceberg level (In("season", ["2627"]))
+    # - skips ENG-Premier League partition before opening S3 file (ss_only=True)
+    # - deduplicates both files of SS-17/2627 together so game 10 resolves to "finished" (not overdue)
+    overdue = iceberg_reads.read_overdue_schedule_partitions(
+        seasons={"2627"},
+        grace_hours=6,
+        pywriter=pywriter,
+        now_ts=now,
+    )
+    assert overdue == {}
+    assert opened_files == [2]
+
+    # Verify ss_only=False still reads ENG-Premier League and all 3 partitions across bounded chunks
+    opened_files.clear()
+    all_recs = list(
+        iceberg_reads._iter_latest_schedule_records(
+            pywriter,
+            ss_only=False,
+            extra_columns=("status_type",),
+            task_batch_size=2,
+        )
+        or ()
+    )
+    assert {(r["league"], r["season"], r["game_id"], r["status_type"]) for r in all_recs} == {
+        ("SS-17", "2627", "10", "finished"),
+        ("SS-17", "2425", "20", "notstarted"),
+        ("ENG-Premier League", "2627", "30", "notstarted"),
+    }
+    assert sorted(opened_files) == [2, 2]
