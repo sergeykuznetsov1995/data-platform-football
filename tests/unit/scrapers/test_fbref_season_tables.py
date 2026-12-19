@@ -5,7 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from scrapers.base.trino_manager import TrinoTableManager
+from scrapers.base.pyiceberg_writer import WriteResult, WriteSpec
 from scrapers.fbref.match_parser import DatasetStatus
 from scrapers.fbref.season_tables import parse_squad_roster_html, parse_standings_html
 from scrapers.fbref.typed_bronze import (
@@ -14,6 +14,7 @@ from scrapers.fbref.typed_bronze import (
     TypedSourceContext,
     parse_season_stats_html,
 )
+from tests.unit.scrapers.test_fbref_generic_bronze import InMemoryPyIcebergWriter
 
 
 ATLAS = (
@@ -286,57 +287,46 @@ def test_standings_from_another_competition_or_edition_do_not_clear_target(adver
     assert parsed.status == DatasetStatus.ERROR
 
 
-class LocalTables(TrinoTableManager):
-    """Execute the writer's actual MERGE with SQL tables, including an ambiguous-commit replay."""
+class LocalTables(InMemoryPyIcebergWriter):
+    """Pure-PyArrow PyIcebergBronzeWriter test double with short-write fault injection."""
 
-    def __init__(self):
-        super().__init__(catalog="memory")
-        self.db = pytest.importorskip("duckdb").connect()
-        self.db.execute("CREATE SCHEMA bronze")
-        self.short_stage = False
-        self.merges = []
+    def __init__(self) -> None:
+        super().__init__()
+        self.short_write = False
 
-    def table_exists(self, schema, table):
-        return bool(
-            self.db.execute(
-                "SELECT 1 FROM information_schema.tables WHERE table_schema=? AND table_name=?",
-                [schema, table],
-            ).fetchall()
+    def commit_batch(self, rows: list[dict], spec: WriteSpec) -> WriteResult:
+        if self.short_write and rows:
+            return WriteResult(
+                f"iceberg.{spec.database}.{spec.table}",
+                spec.mode,
+                len(rows),
+                len(rows),
+                0,
+                0,
+                False,
+                self._snapshot_seq,
+                spec.batch_id or "short-write",
+            )
+        return super().commit_batch(rows, spec)
+
+    def select_rows(
+        self,
+        table: str,
+        columns: tuple[str, ...],
+        *,
+        sort_by: tuple[str, ...],
+    ) -> list[tuple]:
+        key = ("bronze", table)
+        if key not in self.tables:
+            return []
+        rows = self.tables[key].to_pylist()
+        rows.sort(
+            key=lambda r: tuple(
+                (r.get(col) is None, "" if r.get(col) is None else r.get(col))
+                for col in sort_by
+            )
         )
-
-    def create_iceberg_table(self, schema, table, columns, partition_columns=None):
-        fields = ", ".join(f'"{name}" {kind}' for name, kind in columns.items())
-        self.db.execute(f"CREATE TABLE {schema}.{table} ({fields})")
-
-    def get_table_columns(self, schema, table):
-        return {
-            row[0]: row[1]
-            for row in self.db.execute(f"DESCRIBE {schema}.{table}").fetchall()
-        }
-
-    def insert_dataframe(self, schema, table, df, *, column_types):
-        frame = df.iloc[:0] if self.short_stage else df
-        self.db.register("candidate", frame)
-        self.db.execute(f"INSERT INTO {schema}.{table} SELECT * FROM candidate")
-        return len(frame)
-
-    def execute_query(self, sql):
-        return self.db.execute(sql).fetchall()
-
-    def _execute_replacement(self, sql):
-        self.db.execute(sql)
-        self.db.execute(sql)
-        self.merges.append(sql)
-
-    def drop_table(self, schema, table, if_exists=True):
-        self.db.execute(f"DROP TABLE {schema}.{table}")
-
-    def insert_dataframe_atomic(
-        self, schema, table, df, *, delete_filter, single_statement_replace
-    ):
-        assert df.empty and single_statement_replace
-        self.db.execute(f"DELETE FROM {schema}.{table} WHERE {delete_filter}")
-        return 0
+        return [tuple(r.get(col) for col in columns) for r in rows]
 
 
 def test_scope_replacement_is_idempotent_with_nulls_and_does_not_delete_another_edition_or_target():
@@ -357,9 +347,10 @@ def test_scope_replacement_is_idempotent_with_nulls_and_does_not_delete_another_
         )
 
     def players():
-        return manager.execute_query(
-            "SELECT source_target_id, source_season_id, player FROM bronze.fbref_squad_roster "
-            "ORDER BY source_target_id,source_season_id,player"
+        return manager.select_rows(
+            "fbref_squad_roster",
+            ("source_target_id", "source_season_id", "player"),
+            sort_by=("source_target_id", "source_season_id", "player"),
         )
 
     a = ("1234abcd", "One")
@@ -376,13 +367,13 @@ def test_scope_replacement_is_idempotent_with_nulls_and_does_not_delete_another_
     assert players() == expected
     assert save("<html><body><p>Roster not published</p></body></html>") == {}
     assert players() == expected
-    manager.short_stage = True
-    with pytest.raises(TypedBronzePersistenceError, match="Incomplete stage"):
+    manager.short_write = True
+    with pytest.raises(TypedBronzePersistenceError, match="Incomplete write"):
         save(_roster([a]))
     assert players() == expected
+    manager.short_write = False
     assert save(_roster([])) == {"squad_roster": 0}
     assert players() == expected[:2]
-    manager.short_stage = False
     save(_roster([a], season=None))
     save(_roster([b], season=None))
     assert (TARGET, None, "Two") in players()
@@ -406,9 +397,16 @@ def test_standings_replace_only_the_original_overview_or_standalone_target():
         )
 
     def ranks():
-        return manager.execute_query(
-            "SELECT source_target_id, source_competition_id, source_season_id, team_id, rank "
-            "FROM bronze.fbref_standings ORDER BY source_target_id"
+        return manager.select_rows(
+            "fbref_standings",
+            (
+                "source_target_id",
+                "source_competition_id",
+                "source_season_id",
+                "team_id",
+                "rank",
+            ),
+            sort_by=("source_target_id",),
         )
 
     save(STANDING, overview)
@@ -455,48 +453,15 @@ def test_table_only_roster_edition_replays_the_same_target_and_preserves_its_oth
     save("2025", ["One", "Two"])
     save("2025", ["Two"])
     assert save("2025", ["Two"]) == {"squad_roster": 1}
-    assert manager.execute_query(
-        "SELECT source_target_id, source_season_id, season, player FROM bronze.fbref_squad_roster "
-        "ORDER BY source_season_id, player"
+    assert manager.select_rows(
+        "fbref_squad_roster",
+        ("source_target_id", "source_season_id", "season", "player"),
+        sort_by=("source_season_id", "player"),
     ) == [(TARGET, "2024", 2024, "Former"), (TARGET, "2025", 2025, "Two")]
 
 
-def test_persist_table_snapshot_falls_back_to_execute_committing_when_replacement_hook_missing():
-    base = LocalTables()
-    committed: list[str] = []
-
-    class LegacyCommittingManager:
-        catalog = base.catalog
-
-        def table_exists(self, schema, table):
-            return base.table_exists(schema, table)
-
-        def arrow_schema_to_trino(self, schema):
-            return base.arrow_schema_to_trino(schema)
-
-        def create_iceberg_table(self, schema, table, columns, partition_columns=None):
-            return base.create_iceberg_table(schema, table, columns, partition_columns)
-
-        def get_table_columns(self, schema, table):
-            return base.get_table_columns(schema, table)
-
-        def add_column(self, schema, table, column, column_type):
-            return base.add_column(schema, table, column, column_type)
-
-        def insert_dataframe(self, schema, table, df, *, column_types):
-            return base.insert_dataframe(schema, table, df, column_types=column_types)
-
-        def execute_query(self, sql):
-            return base.execute_query(sql)
-
-        def _execute_committing(self, sql):
-            committed.append(sql)
-            base.db.execute(sql)
-
-        def drop_table(self, schema, table, if_exists=True):
-            return base.drop_table(schema, table, if_exists=if_exists)
-
-    manager = LegacyCommittingManager()
+def test_persist_table_snapshot_commits_directly_without_staging_tables():
+    manager = LocalTables()
     writer = FBrefTypedBronzeWriter(manager)
     url = f"https://fbref.com/en/squads/{SQUAD_ID}/Atlas-Stats"
     parsed, season = parse_squad_roster_html(
@@ -509,63 +474,19 @@ def test_persist_table_snapshot_falls_back_to_execute_committing_when_replacemen
         context=None,
         source_target_id=TARGET,
         season_id=season,
-        run_id="legacy-committing",
+        run_id="direct-pyiceberg",
     ) == {"squad_roster": 2}
-    assert len(committed) == 1
-    assert "MERGE INTO" in committed[0]
-    assert manager.execute_query(
-        "SELECT player FROM bronze.fbref_squad_roster ORDER BY player"
+    assert list(manager.tables) == [("bronze", "fbref_squad_roster")]
+    assert len(manager.commits) == 1
+    spec, _tbl, res = manager.commits[0]
+    assert spec.mode == "replace_scope"
+    assert spec.scope_filter == {
+        "source_target_id": TARGET,
+        "source_season_id": "2026",
+    }
+    assert res.rows_written == 2
+    assert manager.select_rows(
+        "fbref_squad_roster",
+        ("player",),
+        sort_by=("player",),
     ) == [("One",), ("Two",)]
-
-
-def test_persist_table_snapshot_falls_back_to_execute_query_when_committing_hooks_missing():
-    base = LocalTables()
-    executed: list[str] = []
-
-    class MinimalQueryManager:
-        catalog = base.catalog
-
-        def table_exists(self, schema, table):
-            return base.table_exists(schema, table)
-
-        def arrow_schema_to_trino(self, schema):
-            return base.arrow_schema_to_trino(schema)
-
-        def create_iceberg_table(self, schema, table, columns, partition_columns=None):
-            return base.create_iceberg_table(schema, table, columns, partition_columns)
-
-        def get_table_columns(self, schema, table):
-            return base.get_table_columns(schema, table)
-
-        def add_column(self, schema, table, column, column_type):
-            return base.add_column(schema, table, column, column_type)
-
-        def insert_dataframe(self, schema, table, df, *, column_types):
-            return base.insert_dataframe(schema, table, df, column_types=column_types)
-
-        def execute_query(self, sql):
-            executed.append(sql)
-            return base.execute_query(sql)
-
-        def drop_table(self, schema, table, if_exists=True):
-            return base.drop_table(schema, table, if_exists=if_exists)
-
-    manager = MinimalQueryManager()
-    writer = FBrefTypedBronzeWriter(manager)
-    url = f"https://fbref.com/en/squads/{SQUAD_ID}/Atlas-Stats"
-    parsed, season = parse_squad_roster_html(
-        _roster([("1234abcd", "One")]),
-        squad_id=SQUAD_ID,
-        canonical_url=url,
-    )
-    assert writer.persist_table_snapshot(
-        parsed,
-        context=None,
-        source_target_id=TARGET,
-        season_id=season,
-        run_id="minimal-query",
-    ) == {"squad_roster": 1}
-    assert any("MERGE INTO" in sql for sql in executed)
-    assert base.execute_query(
-        "SELECT player FROM bronze.fbref_squad_roster ORDER BY player"
-    ) == [("One",)]
