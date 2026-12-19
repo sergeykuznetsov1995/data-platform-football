@@ -29,6 +29,7 @@ Verdicts come from findings + the SANCTIONED registry (kept in sync with charter
 
 Usage:
     python scripts/audit_silver_charter.py                       # Layer A, all files
+    python scripts/audit_silver_charter.py --source espn --check # Layer A gate for one source
     python scripts/audit_silver_charter.py --table sofascore_team_match
     python scripts/audit_silver_charter.py --output /tmp/silver_audit.md
     python scripts/audit_silver_charter.py --schema              # + Layer B (needs Trino)
@@ -49,6 +50,7 @@ SILVER_SQL_DIR = REPO_ROOT / 'dags' / 'sql' / 'silver'
 CORE_SCHEMAS = {
     'fotmob': REPO_ROOT / 'configs' / 'medallion' / 'fotmob_silver' / 'core_schema.yaml',  # #2016
     'clubelo': REPO_ROOT / 'configs' / 'medallion' / 'clubelo_silver' / 'core_schema.yaml',  # #2041
+    'espn': REPO_ROOT / 'configs' / 'medallion' / 'espn_silver' / 'core_schema.yaml',  # #2703
 }
 
 # Fallback files (`*_empty.sql`) materialize an *existing* Silver table with a
@@ -345,20 +347,41 @@ def render(per_table: dict[str, list[dict]], output: Path) -> None:
     output.write_text('\n'.join(L) + '\n', encoding='utf-8')
 
 
+def filter_sql_files(
+    files: list[Path],
+    *,
+    source: str | None = None,
+    table: str | None = None,
+) -> list[Path]:
+    """Filter Silver SQL files by source prefix and/or exact table stem."""
+    selected = files
+    if source:
+        selected = [
+            f for f in selected
+            if source_of(f.name.replace('.sql.j2', '').replace('.sql', '')) == source
+        ]
+    if table:
+        selected = [
+            f for f in selected
+            if f.name.replace('.sql.j2', '').replace('.sql', '') == table
+        ]
+    return selected
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument('--output', default=f'/tmp/silver_charter_audit_{datetime.now(timezone.utc):%Y-%m-%d}.md')
+    p.add_argument('--source', default=None, choices=SOURCE_PREFIXES,
+                   help='audit only tables of this source prefix')
     p.add_argument('--table', default=None, help='audit only this table stem')
     p.add_argument('--schema', action='store_true', help='also run Layer B (needs Trino)')
     p.add_argument('--check', action='store_true',
                    help='gate mode: Layer A only, exit 1 on unsanctioned ERROR (#372)')
     args = p.parse_args()
 
-    files = silver_sql_files()
-    if args.table:
-        files = [f for f in files if f.name.replace('.sql.j2', '').replace('.sql', '') == args.table]
-        if not files:
-            sys.exit(f'no silver SQL file for table {args.table!r}')
+    files = filter_sql_files(silver_sql_files(), source=args.source, table=args.table)
+    if args.table and not files:
+        sys.exit(f'no silver SQL file for table {args.table!r}')
 
     cores = load_core_schemas()
     per_table: dict[str, list[dict]] = {}
@@ -368,6 +391,15 @@ def main() -> None:
 
     # --check: Layer A gate (no Trino, no report file). Exit 1 on unsanctioned ERROR.
     if args.check:
+        checked_core_sources = (
+            [args.source] if args.source in CORE_SCHEMAS
+            else ([] if args.source else sorted(CORE_SCHEMAS))
+        )
+        missing_cores = [src for src in checked_core_sources if not core_tables(cores, src)]
+        if missing_cores:
+            print('Silver Charter gate FAILED — empty or missing registered core schema(s): '
+                  + ', '.join(missing_cores), file=sys.stderr)
+            sys.exit(1)
         offenders = {stem: fs for stem, fs in per_table.items()
                      if has_unsanctioned_error(stem, fs)}
         if offenders:

@@ -1,0 +1,362 @@
+# ESPN Silver — аналитическое ядро из 7 таблиц (#2703, эпик #2702). Правила — README.md рядом.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py), SQL dags/sql/silver/espn_*.sql (#2704, #2705),
+# инкрементальный раннер (#2706) и тест tests/unit/configs/test_espn_silver_core_schema.py.
+# Единственный источник: 5 нативных таблиц Bronze контура espn-live (espn_match, espn_team_stats,
+# espn_match_lineup, espn_match_events, espn_plays), партиционированных по (competition_slug, season_year).
+# from: <bronze_table>.<column> | <bronze_table>.<json_column>:<JSONPath> | derived: <правило>.
+# conform: try — приведение текста к числу через TRY_CAST (сырой двойник *_raw или JSON сохраняется рядом;
+# отдельной колонки _conform_issues_json нет).
+# timing: identity | pre_match | post_match | metadata — анти-утечка признаков для ML на всех 7 таблицах.
+version: 1
+source: espn
+context_columns: [competition_slug, season_year]
+lineage_columns:            # общие для всех 7 таблиц, в tables.*.columns не повторяются (_silver_created_at добавляет раннер)
+  - {name: _bronze_batch_id, type: VARCHAR, from: _batch_id}
+  - {name: _bronze_fetched_at, type: "TIMESTAMP(6)", from: _source_fetched_at}
+  - {name: _bronze_ingested_at, type: "TIMESTAMP(6)", from: _ingested_at}
+  - {name: _parser_version, type: VARCHAR, from: parser_version}
+  - {name: _raw_uri, type: VARCHAR, from: raw_uri}
+xref_contract:              # будущий контракт миграции xref_{match,team,player} и Gold (вне эпика #2702, после разморозки #2676)
+  context_bridge:
+    competition_key: competition_slug
+    season_key: season_slug
+    partition_columns: [competition_slug, season_year]
+    edition_dedup_filter: "is_duplicate_edition = false"
+  entity_sources:
+    xref_match:
+      table: espn_matches
+      columns: [competition_slug, season_year, season_slug, event_id, match_date, kickoff_utc, home_team_id, home_team_name, away_team_id, away_team_name, is_duplicate_edition]
+    xref_team:
+      table: espn_matches
+      columns: [competition_slug, season_year, season_slug, home_team_id, home_team_name, away_team_id, away_team_name]
+    xref_player:
+      table: espn_match_lineups
+      columns: [competition_slug, season_year, event_id, team_id, team_name, athlete_id, player_name, position, jersey_number]
+  gold_consumers_deferred:
+    fct_lineup:
+      tables: [espn_match_lineups, espn_matches]
+      lineup_columns: [competition_slug, season_year, event_id, team_id, athlete_id, player_name, jersey_number, position, formation_place, starter, subbed_in, subbed_out, sub_in_minute, sub_out_minute, replaced_athlete_id]
+      match_columns: [competition_slug, season_year, season_slug, event_id, match_date, is_duplicate_edition]
+    dim_venue:
+      table: espn_matches
+      columns: [competition_slug, season_year, season_slug, event_id, home_team_id, home_team_name, venue_id, venue_name, attendance]
+tables:
+  espn_matches:
+    scope: context
+    task: 2704
+    grain: "одна карточка матча в турнир-сезоне ESPN (все строки Bronze 1-в-1 без бизнес-фильтров)"
+    natural_key: [competition_slug, season_year, event_id]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "все строки iceberg.bronze.espn_match 1-в-1 после канонической дедупликации по (competition_slug, season_year, event_id): сыгранные, будущие, отменённые, withdrawn/moved и duplicate_of сохраняются с явными булевыми флагами (бизнес-фильтрация остаётся в Gold)"
+    notes: "attendance=0 уже приведён к NULL в Bronze (#1502); поля Summary (формации, судьи, даты/стадии сезона, таймы) равны NULL у ещё не скачанных SCHEDULED-матчей"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_match.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_match.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_match.event_id", timing: identity}
+      - {name: season_slug, type: VARCHAR, nullable: false, from: "derived: если season_start_date и season_end_date не NULL: LPAD(CAST(MOD(YEAR(season_start_date), 100) AS VARCHAR), 2, '0') || LPAD(CAST(MOD(YEAR(season_end_date), 100) AS VARCHAR), 2, '0') при YEAR(season_start_date) <> YEAR(season_end_date), иначе LPAD(CAST(YEAR(season_start_date) AS VARCHAR), 4, '0'); fallback при NULL-датах сезона: сравнение MIN(YEAR(kickoff)) и MAX(YEAR(kickoff)) по партиции (competition_slug, season_year), иначе LPAD(CAST(season_year AS VARCHAR), 4, '0')", timing: pre_match, rule: "'2526' для сезона через Новый год, '2026' для календарного сезона"}
+      - {name: match_date, type: DATE, nullable: true, from: "derived: CAST(espn_match.kickoff AS DATE)", timing: pre_match}
+      - {name: kickoff_utc, type: "TIMESTAMP(6)", nullable: true, from: "espn_match.kickoff", timing: pre_match, rule: "naive UTC timestamp по конвенции платформы"}
+      - {name: kickoff_confirmed, type: BOOLEAN, nullable: true, from: "espn_match.kickoff_confirmed", timing: pre_match, rule: "false при timeValid=false или placeholder времени на весь тур"}
+      - {name: season_type_id, type: INTEGER, nullable: true, from: "espn_match.season_type_id", timing: pre_match, rule: "из Summary (#2108); NULL до загрузки Summary"}
+      - {name: season_type_name, type: VARCHAR, nullable: true, from: "espn_match.season_type_name", timing: pre_match, rule: "из Summary (#2108); NULL до загрузки Summary"}
+      - {name: stage_slug, type: VARCHAR, nullable: true, from: "espn_match.stage_slug", timing: pre_match, rule: "header.season.slug из Summary (#2108); NULL до загрузки Summary"}
+      - {name: group_name, type: VARCHAR, nullable: true, from: "espn_match.group_name", timing: pre_match, rule: "группа турнира из Summary (#2108); NULL если нет группы или до Summary"}
+      - {name: season_start_date, type: DATE, nullable: true, from: "espn_match.season_start_date", timing: pre_match, rule: "начало окна издания турнира (#2108)"}
+      - {name: season_end_date, type: DATE, nullable: true, from: "espn_match.season_end_date", timing: pre_match, rule: "конец окна издания турнира (#2108)"}
+      - {name: leg, type: INTEGER, nullable: true, from: "espn_match.leg", timing: pre_match, rule: "номер матча двухматчевой серии (из Summary)"}
+      - {name: home_team_id, type: BIGINT, nullable: true, from: "espn_match.home_team_id", timing: pre_match}
+      - {name: home_team_name, type: VARCHAR, nullable: true, from: "espn_match.home_team", timing: pre_match}
+      - {name: away_team_id, type: BIGINT, nullable: true, from: "espn_match.away_team_id", timing: pre_match}
+      - {name: away_team_name, type: VARCHAR, nullable: true, from: "espn_match.away_team", timing: pre_match}
+      - {name: home_formation, type: VARCHAR, nullable: true, from: "espn_match.home_formation", timing: pre_match, rule: "стартовая схема хозяев; в ESPN заполняется из Summary (NULL у SCHEDULED)"}
+      - {name: away_formation, type: VARCHAR, nullable: true, from: "espn_match.away_formation", timing: pre_match, rule: "стартовая схема гостей; в ESPN заполняется из Summary (NULL у SCHEDULED)"}
+      - {name: venue_id, type: BIGINT, nullable: true, from: "espn_match.venue_id", timing: pre_match}
+      - {name: venue_name, type: VARCHAR, nullable: true, from: "espn_match.venue", timing: pre_match}
+      - {name: referee_name, type: VARCHAR, nullable: true, from: "espn_match.referee", timing: pre_match, rule: "главный судья; в ESPN заполняется из Summary (NULL у SCHEDULED)"}
+      - {name: status, type: VARCHAR, nullable: true, from: "espn_match.status", timing: post_match}
+      - {name: terminal, type: BOOLEAN, nullable: true, from: "espn_match.terminal", timing: post_match}
+      - {name: played_final, type: BOOLEAN, nullable: true, from: "espn_match.played_final", timing: post_match}
+      - {name: terminal_nonplayed, type: BOOLEAN, nullable: true, from: "espn_match.terminal_nonplayed", timing: post_match}
+      - {name: home_score, type: INTEGER, nullable: true, from: "espn_match.home_score", timing: post_match, rule: "NULL, пока played_final != true"}
+      - {name: away_score, type: INTEGER, nullable: true, from: "espn_match.away_score", timing: post_match, rule: "NULL, пока played_final != true"}
+      - {name: home_score_h1, type: INTEGER, nullable: true, from: "espn_match.home_score_h1", timing: post_match}
+      - {name: away_score_h1, type: INTEGER, nullable: true, from: "espn_match.away_score_h1", timing: post_match}
+      - {name: home_score_h2, type: INTEGER, nullable: true, from: "espn_match.home_score_h2", timing: post_match}
+      - {name: away_score_h2, type: INTEGER, nullable: true, from: "espn_match.away_score_h2", timing: post_match}
+      - {name: home_score_et, type: INTEGER, nullable: true, from: "espn_match.home_score_et", timing: post_match}
+      - {name: away_score_et, type: INTEGER, nullable: true, from: "espn_match.away_score_et", timing: post_match}
+      - {name: home_shootout, type: INTEGER, nullable: true, from: "espn_match.home_shootout", timing: post_match}
+      - {name: away_shootout, type: INTEGER, nullable: true, from: "espn_match.away_shootout", timing: post_match}
+      - {name: home_aggregate, type: INTEGER, nullable: true, from: "espn_match.home_aggregate", timing: post_match}
+      - {name: away_aggregate, type: INTEGER, nullable: true, from: "espn_match.away_aggregate", timing: post_match}
+      - {name: advance_team_id, type: BIGINT, nullable: true, from: "espn_match.advance_team_id", timing: post_match}
+      - {name: attendance, type: BIGINT, nullable: true, from: "espn_match.attendance", timing: post_match, rule: "0 из источника уже превращён в NULL в Bronze (#1502)"}
+      - {name: status_map_version, type: VARCHAR, nullable: true, from: "espn_match.status_map_version", timing: metadata}
+      - {name: disposition, type: VARCHAR, nullable: true, from: "espn_match.disposition", timing: metadata, rule: "captured | valid_empty | source_malformed | lineup_anomaly | withdrawn | moved | NULL до Summary"}
+      - {name: reason, type: VARCHAR, nullable: true, from: "espn_match.reason", timing: metadata}
+      - {name: lineup_state, type: VARCHAR, nullable: true, from: "espn_match.lineup_state", timing: metadata}
+      - {name: team_stats_state, type: VARCHAR, nullable: true, from: "espn_match.team_stats_state", timing: metadata}
+      - {name: events_state, type: VARCHAR, nullable: true, from: "espn_match.events_state", timing: metadata}
+      - {name: deep_state, type: VARCHAR, nullable: true, from: "espn_match.deep_state", timing: metadata}
+      - {name: parse_state, type: VARCHAR, nullable: true, from: "espn_match.parse_state", timing: metadata}
+      - {name: duplicate_of, type: VARCHAR, nullable: true, from: "espn_match.duplicate_of", timing: metadata, rule: "'<slug>:<year>' основного издания при дублировании event_id между турнирами"}
+      - {name: is_duplicate_edition, type: BOOLEAN, nullable: false, from: "derived: espn_match.duplicate_of IS NOT NULL", timing: metadata}
+      - {name: has_lineup, type: BOOLEAN, nullable: false, from: "derived: COALESCE(espn_match.lineup_state = 'captured', false)", timing: metadata}
+      - {name: has_team_stats, type: BOOLEAN, nullable: false, from: "derived: COALESCE(espn_match.team_stats_state = 'captured', false)", timing: metadata}
+      - {name: has_events, type: BOOLEAN, nullable: false, from: "derived: COALESCE(espn_match.events_state = 'captured', false)", timing: metadata}
+      - {name: has_deep_completed, type: BOOLEAN, nullable: false, from: "derived: COALESCE(espn_match.deep_state = 'completed', false)", timing: metadata}
+      - {name: first_fetched_at, type: "TIMESTAMP(6)", nullable: true, from: "espn_match.first_fetched_at", timing: metadata}
+      - {name: rechecked_at, type: "TIMESTAMP(6)", nullable: true, from: "espn_match.rechecked_at", timing: metadata}
+      - {name: first_published_at, type: "TIMESTAMP(6)", nullable: true, from: "espn_match.first_published_at", timing: metadata}
+      - {name: status_checked_at, type: "TIMESTAMP(6)", nullable: true, from: "espn_match.status_checked_at", timing: metadata}
+    raw_json:
+      - {name: officials_json, type: VARCHAR, nullable: true, from: "espn_match.officials_json", timing: pre_match, holds: "полный список судей матча из Summary gameInfo.officials (#2108)"}
+      - {name: anomalies_json, type: VARCHAR, nullable: true, from: "espn_match.anomalies", timing: metadata, holds: "JSON-массив классов аномалий состава Summary (starters_not_11, contradictory_flags и др.)"}
+
+  espn_match_teams:
+    scope: context
+    task: 2704
+    grain: "одна сторона матча (home/away): 28 статов Summary и метаданные конверта deep"
+    natural_key: [competition_slug, season_year, event_id, team_id]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_team_stats, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "iceberg.bronze.espn_team_stats после дедупликации по (competition_slug, season_year, event_id, team_id), ограждённая наличием родительского матча (competition_slug, season_year, event_id) в iceberg.bronze.espn_match"
+    notes: "22 счётчика приведены DOUBLE -> INTEGER; 5 долей 0..1 (cross_pct, longball_pct, pass_pct, shot_pct, tackle_pct) умножены на 100.0 к единой шкале процентов 0..100 рядом с possession_pct; массив $.statistics из deep_stats_json развёрнут в espn_match_team_deep_stats"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_team_stats.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_team_stats.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_team_stats.event_id", timing: identity}
+      - {name: team_id, type: BIGINT, nullable: false, from: "espn_team_stats.team_id", timing: identity}
+      - {name: team_name, type: VARCHAR, nullable: true, from: "espn_team_stats.team", timing: pre_match}
+      - {name: side, type: VARCHAR, nullable: false, from: "espn_team_stats.home_away", timing: pre_match, rule: "'home' | 'away'"}
+      - {name: is_home, type: BOOLEAN, nullable: false, from: "derived: espn_team_stats.home_away = 'home'", timing: pre_match}
+      - {name: formation, type: VARCHAR, nullable: true, from: "espn_team_stats.formation", timing: pre_match}
+      - {name: possession_pct, type: DOUBLE, nullable: true, from: "espn_team_stats.possession_pct", timing: post_match, rule: "шкала процентов 0..100"}
+      - {name: pass_pct, type: DOUBLE, nullable: true, from: "derived: espn_team_stats.pass_pct * 100.0", timing: post_match, rule: "доля 0..1 из Bronze приведена к шкале 0..100"}
+      - {name: shot_pct, type: DOUBLE, nullable: true, from: "derived: espn_team_stats.shot_pct * 100.0", timing: post_match, rule: "доля 0..1 из Bronze приведена к шкале 0..100"}
+      - {name: cross_pct, type: DOUBLE, nullable: true, from: "derived: espn_team_stats.cross_pct * 100.0", timing: post_match, rule: "доля 0..1 из Bronze приведена к шкале 0..100"}
+      - {name: longball_pct, type: DOUBLE, nullable: true, from: "derived: espn_team_stats.longball_pct * 100.0", timing: post_match, rule: "доля 0..1 из Bronze приведена к шкале 0..100"}
+      - {name: tackle_pct, type: DOUBLE, nullable: true, from: "derived: espn_team_stats.tackle_pct * 100.0", timing: post_match, rule: "доля 0..1 из Bronze приведена к шкале 0..100"}
+      - {name: total_shots, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_shots) AS INTEGER)", timing: post_match}
+      - {name: shots_on_target, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.shots_on_target) AS INTEGER)", timing: post_match}
+      - {name: blocked_shots, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.blocked_shots) AS INTEGER)", timing: post_match}
+      - {name: penalty_kick_goals, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.penalty_kick_goals) AS INTEGER)", timing: post_match}
+      - {name: penalty_kick_shots, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.penalty_kick_shots) AS INTEGER)", timing: post_match}
+      - {name: total_passes, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_passes) AS INTEGER)", timing: post_match}
+      - {name: accurate_passes, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.accurate_passes) AS INTEGER)", timing: post_match}
+      - {name: total_crosses, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_crosses) AS INTEGER)", timing: post_match}
+      - {name: accurate_crosses, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.accurate_crosses) AS INTEGER)", timing: post_match}
+      - {name: total_long_balls, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_long_balls) AS INTEGER)", timing: post_match}
+      - {name: accurate_long_balls, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.accurate_long_balls) AS INTEGER)", timing: post_match}
+      - {name: total_tackles, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_tackles) AS INTEGER)", timing: post_match}
+      - {name: effective_tackles, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.effective_tackles) AS INTEGER)", timing: post_match}
+      - {name: interceptions, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.interceptions) AS INTEGER)", timing: post_match}
+      - {name: total_clearance, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.total_clearance) AS INTEGER)", timing: post_match}
+      - {name: effective_clearance, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.effective_clearance) AS INTEGER)", timing: post_match}
+      - {name: saves, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.saves) AS INTEGER)", timing: post_match}
+      - {name: won_corners, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.won_corners) AS INTEGER)", timing: post_match}
+      - {name: offsides, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.offsides) AS INTEGER)", timing: post_match}
+      - {name: fouls_committed, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.fouls_committed) AS INTEGER)", timing: post_match}
+      - {name: yellow_cards, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.yellow_cards) AS INTEGER)", timing: post_match}
+      - {name: red_cards, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_team_stats.red_cards) AS INTEGER)", timing: post_match}
+      - {name: team_stats_state, type: VARCHAR, nullable: true, from: "espn_team_stats.team_stats_state", timing: metadata}
+      - {name: has_deep_stats, type: BOOLEAN, nullable: false, from: "derived: espn_team_stats.deep_stats_json IS NOT NULL", timing: metadata}
+      - {name: deep_parser_version, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.parser_version", timing: metadata}
+      - {name: deep_has_xg, type: BOOLEAN, nullable: true, from: "espn_team_stats.deep_stats_json:$.has_xg", timing: metadata, rule: "true при подтверждённом xG сезона, false при отсутствии xG, NULL при неподтверждённых нулях или до deep"}
+      - {name: deep_players_state, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.players_state", timing: metadata, rule: "pending | completed | not_applicable; NULL до первой стадии deep"}
+    raw_json:
+      - {name: deep_unused_athlete_ids_json, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.unused", timing: post_match, holds: "JSON-массив athlete_id невышедших запасных команды из core roster (Stage 2 deep)"}
+      - {name: deep_manifest_json, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.manifest", timing: metadata, holds: "манифест raw-ответов первой стадии deep (plays и командная статистика Core)"}
+      - {name: deep_roster_manifest_json, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.roster_manifest", timing: metadata, holds: "манифест raw-ответов второй стадии deep (core roster и статистика игроков команды)"}
+
+  espn_match_lineups:
+    scope: context
+    task: 2704
+    grain: "один игрок в заявке команды на матч (основа или запас, 15 статов Summary)"
+    natural_key: [competition_slug, season_year, event_id, team_id, athlete_id]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_match_lineup, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "iceberg.bronze.espn_match_lineup после дедупликации по (competition_slug, season_year, event_id, team_id, athlete_id), ограждённая наличием родительского матча в iceberg.bronze.espn_match"
+    notes: "jersey и formation_place приводятся через TRY_CAST с сохранением *_raw; минуты замен разбираются из clock.displayValue в substitutions_json (с fallback на sub_in/sub_out) в основную и компенсированную минуты + *_raw; deep_stats_json разворачивается в espn_match_player_deep_stats"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_match_lineup.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_match_lineup.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_match_lineup.event_id", timing: identity}
+      - {name: team_id, type: BIGINT, nullable: false, from: "espn_match_lineup.team_id", timing: identity}
+      - {name: athlete_id, type: BIGINT, nullable: false, from: "espn_match_lineup.athlete_id", timing: identity}
+      - {name: team_name, type: VARCHAR, nullable: true, from: "espn_match_lineup.team", timing: pre_match}
+      - {name: side, type: VARCHAR, nullable: false, from: "espn_match_lineup.home_away", timing: pre_match, rule: "'home' | 'away'"}
+      - {name: is_home, type: BOOLEAN, nullable: false, from: "derived: espn_match_lineup.home_away = 'home'", timing: pre_match}
+      - {name: player_name, type: VARCHAR, nullable: true, from: "espn_match_lineup.player", timing: pre_match}
+      - {name: jersey_number, type: INTEGER, nullable: true, from: "derived: TRY_CAST(TRIM(espn_match_lineup.jersey) AS INTEGER)", conform: try, timing: pre_match}
+      - {name: jersey_raw, type: VARCHAR, nullable: true, from: "espn_match_lineup.jersey", timing: pre_match}
+      - {name: position, type: VARCHAR, nullable: true, from: "espn_match_lineup.position", timing: pre_match}
+      - {name: formation_place, type: INTEGER, nullable: true, from: "derived: TRY_CAST(TRIM(espn_match_lineup.formation_place) AS INTEGER)", conform: try, timing: pre_match}
+      - {name: formation_place_raw, type: VARCHAR, nullable: true, from: "espn_match_lineup.formation_place", timing: pre_match}
+      - {name: starter, type: BOOLEAN, nullable: true, from: "espn_match_lineup.starter", timing: pre_match}
+      - {name: subbed_in, type: BOOLEAN, nullable: true, from: "espn_match_lineup.subbed_in", timing: post_match}
+      - {name: subbed_out, type: BOOLEAN, nullable: true, from: "espn_match_lineup.subbed_out", timing: post_match}
+      - {name: sub_in_minute, type: INTEGER, nullable: true, from: "derived: основная минута выхода на поле из clock.displayValue в substitutions_json (fallback на sub_in, исключая 'start'/'end')", conform: try, timing: post_match}
+      - {name: sub_in_added_minute, type: INTEGER, nullable: true, from: "derived: компенсированная минута (+N) выхода на поле из clock.displayValue в substitutions_json или sub_in ('45''+2''' -> 2; иначе NULL)", conform: try, timing: post_match}
+      - {name: sub_in_raw, type: VARCHAR, nullable: true, from: "espn_match_lineup.sub_in", timing: post_match, rule: "'start' у стартового состава, строка минуты у вышедшего на замену, иначе NULL"}
+      - {name: sub_out_minute, type: INTEGER, nullable: true, from: "derived: основная минута ухода с поля из clock.displayValue в substitutions_json (fallback на sub_out, исключая 'start'/'end')", conform: try, timing: post_match}
+      - {name: sub_out_added_minute, type: INTEGER, nullable: true, from: "derived: компенсированная минута (+N) ухода с поля из clock.displayValue в substitutions_json или sub_out ('90''+3''' -> 3; иначе NULL)", conform: try, timing: post_match}
+      - {name: sub_out_raw, type: VARCHAR, nullable: true, from: "espn_match_lineup.sub_out", timing: post_match, rule: "'end' у доигравших до конца, строка минуты у заменённых, иначе NULL"}
+      - {name: replaced_athlete_id, type: BIGINT, nullable: true, from: "espn_match_lineup.replaced_athlete_id", timing: post_match, rule: "партнёр по замене из subbedInFor/subbedOutFor (#2108)"}
+      - {name: appearances, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.appearances) AS INTEGER)", timing: post_match}
+      - {name: sub_ins, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.sub_ins) AS INTEGER)", timing: post_match}
+      - {name: total_goals, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.total_goals) AS INTEGER)", timing: post_match}
+      - {name: goal_assists, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.goal_assists) AS INTEGER)", timing: post_match}
+      - {name: own_goals, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.own_goals) AS INTEGER)", timing: post_match}
+      - {name: total_shots, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.total_shots) AS INTEGER)", timing: post_match}
+      - {name: shots_on_target, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.shots_on_target) AS INTEGER)", timing: post_match}
+      - {name: fouls_committed, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.fouls_committed) AS INTEGER)", timing: post_match}
+      - {name: fouls_suffered, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.fouls_suffered) AS INTEGER)", timing: post_match}
+      - {name: offsides, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.offsides) AS INTEGER)", timing: post_match}
+      - {name: yellow_cards, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.yellow_cards) AS INTEGER)", timing: post_match}
+      - {name: red_cards, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.red_cards) AS INTEGER)", timing: post_match}
+      - {name: saves, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.saves) AS INTEGER)", timing: post_match}
+      - {name: shots_faced, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.shots_faced) AS INTEGER)", timing: post_match}
+      - {name: goals_conceded, type: INTEGER, nullable: true, from: "derived: CAST(ROUND(espn_match_lineup.goals_conceded) AS INTEGER)", timing: post_match}
+      - {name: lineup_anomaly, type: BOOLEAN, nullable: false, from: "derived: COALESCE(espn_match_lineup.lineup_anomaly, false)", timing: metadata}
+      - {name: has_deep_stats, type: BOOLEAN, nullable: false, from: "derived: espn_match_lineup.deep_stats_json IS NOT NULL", timing: metadata}
+    raw_json:
+      - {name: substitutions_json, type: VARCHAR, nullable: true, from: "espn_match_lineup.substitutions_json", timing: post_match, holds: "сырые объекты замен игрока из Summary (subbedIn, subbedOut, subbedInFor, subbedOutFor, plays)"}
+
+  espn_match_events:
+    scope: context
+    task: 2704
+    grain: "одно событие матча из Summary (key_event или строка commentary)"
+    natural_key: [competition_slug, season_year, event_id, kind, event_key]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_match_events, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "iceberg.bronze.espn_match_events после дедупликации по (competition_slug, season_year, event_id, kind, event_key), ограждённая наличием родительского матча в iceberg.bronze.espn_match"
+    notes: "commentary часто не несёт team_id и athlete_ids (пустой массив []); полный массив участников сохраняется в athlete_ids_json"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_match_events.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_match_events.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_match_events.event_id", timing: identity}
+      - {name: kind, type: VARCHAR, nullable: false, from: "espn_match_events.kind", timing: identity, rule: "'key_event' | 'commentary'"}
+      - {name: event_key, type: VARCHAR, nullable: false, from: "espn_match_events.event_key", timing: identity, rule: "play_id для key_event; sequence (fallback на play_id) для commentary"}
+      - {name: play_id, type: VARCHAR, nullable: true, from: "espn_match_events.play_id", timing: post_match}
+      - {name: sequence, type: BIGINT, nullable: true, from: "espn_match_events.sequence", timing: post_match}
+      - {name: period, type: INTEGER, nullable: true, from: "espn_match_events.period", timing: post_match}
+      - {name: clock_seconds, type: DOUBLE, nullable: true, from: "espn_match_events.clock_value", timing: post_match}
+      - {name: clock_display, type: VARCHAR, nullable: true, from: "espn_match_events.clock_display", timing: post_match}
+      - {name: minute, type: INTEGER, nullable: true, from: "derived: TRY_CAST(NULLIF(regexp_extract(espn_match_events.clock_display, '^(\\d+)', 1), '') AS INTEGER)", conform: try, timing: post_match}
+      - {name: added_minute, type: INTEGER, nullable: true, from: "derived: TRY_CAST(NULLIF(regexp_extract(espn_match_events.clock_display, '\\+(\\d+)', 1), '') AS INTEGER)", conform: try, timing: post_match}
+      - {name: team_id, type: BIGINT, nullable: true, from: "espn_match_events.team_id", timing: post_match}
+      - {name: primary_athlete_id, type: BIGINT, nullable: true, from: "derived: TRY_CAST(json_extract_scalar(espn_match_events.athlete_ids, '$[0]') AS BIGINT)", conform: try, timing: post_match}
+      - {name: secondary_athlete_id, type: BIGINT, nullable: true, from: "derived: TRY_CAST(json_extract_scalar(espn_match_events.athlete_ids, '$[1]') AS BIGINT)", conform: try, timing: post_match}
+      - {name: type_id, type: VARCHAR, nullable: true, from: "espn_match_events.type_id", timing: post_match}
+      - {name: type_text, type: VARCHAR, nullable: true, from: "espn_match_events.type_text", timing: post_match}
+      - {name: text, type: VARCHAR, nullable: true, from: "espn_match_events.text", timing: post_match}
+      - {name: x, type: DOUBLE, nullable: true, from: "espn_match_events.x", timing: post_match}
+      - {name: y, type: DOUBLE, nullable: true, from: "espn_match_events.y", timing: post_match}
+      - {name: scoring_play, type: BOOLEAN, nullable: true, from: "espn_match_events.scoring_play", timing: post_match}
+      - {name: red_card, type: BOOLEAN, nullable: true, from: "espn_match_events.red_card", timing: post_match}
+      - {name: yellow_card, type: BOOLEAN, nullable: true, from: "espn_match_events.yellow_card", timing: post_match}
+      - {name: penalty_kick, type: BOOLEAN, nullable: true, from: "espn_match_events.penalty_kick", timing: post_match}
+      - {name: own_goal, type: BOOLEAN, nullable: true, from: "espn_match_events.own_goal", timing: post_match}
+      - {name: home_score, type: INTEGER, nullable: true, from: "espn_match_events.home_score", timing: post_match}
+      - {name: away_score, type: INTEGER, nullable: true, from: "espn_match_events.away_score", timing: post_match}
+    raw_json:
+      - {name: athlete_ids_json, type: VARCHAR, nullable: true, from: "espn_match_events.athlete_ids", timing: post_match, holds: "полный JSON-массив нативных athlete_id участников события Summary"}
+
+  espn_match_plays:
+    scope: context
+    task: 2705
+    grain: "одно детальное действие play-by-play из ESPN Core (full-турниры)"
+    natural_key: [competition_slug, season_year, event_id, play_id]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_plays, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "iceberg.bronze.espn_plays после дедупликации по (competition_slug, season_year, event_id, play_id), ограждённая родительским матчем в iceberg.bronze.espn_match со статусом deep_state = 'completed'"
+    notes: "flags_json распакован полностью в 5 BOOLEAN колонок без сырого остатка; участники разбираются из id или $ref (.../athletes/<id>?...) в participants_json с сохранением сырого массива; маска NULL для xg/xgot при неподтверждённом xG уже наложена в Bronze"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_plays.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_plays.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_plays.event_id", timing: identity}
+      - {name: play_id, type: VARCHAR, nullable: false, from: "espn_plays.play_id", timing: identity}
+      - {name: period, type: INTEGER, nullable: true, from: "espn_plays.period", timing: post_match}
+      - {name: clock_seconds, type: DOUBLE, nullable: true, from: "espn_plays.clock_value", timing: post_match}
+      - {name: clock_display, type: VARCHAR, nullable: true, from: "espn_plays.clock_display", timing: post_match}
+      - {name: minute, type: INTEGER, nullable: true, from: "derived: TRY_CAST(NULLIF(regexp_extract(espn_plays.clock_display, '^(\\d+)', 1), '') AS INTEGER)", conform: try, timing: post_match}
+      - {name: added_minute, type: INTEGER, nullable: true, from: "derived: TRY_CAST(NULLIF(regexp_extract(espn_plays.clock_display, '\\+(\\d+)', 1), '') AS INTEGER)", conform: try, timing: post_match}
+      - {name: team_id, type: BIGINT, nullable: true, from: "espn_plays.team_id", timing: post_match}
+      - {name: type_id, type: VARCHAR, nullable: true, from: "espn_plays.type_id", timing: post_match}
+      - {name: type_text, type: VARCHAR, nullable: true, from: "espn_plays.type_text", timing: post_match}
+      - {name: text, type: VARCHAR, nullable: true, from: "espn_plays.text", timing: post_match}
+      - {name: primary_athlete_id, type: BIGINT, nullable: true, from: "derived: TRY_CAST(COALESCE(json_extract_scalar(espn_plays.participants_json, '$[0].athlete.id'), NULLIF(regexp_extract(json_extract_scalar(espn_plays.participants_json, '$[0].athlete[\"$ref\"]'), '/athletes/(\\d+)', 1), '')) AS BIGINT)", conform: try, timing: post_match}
+      - {name: primary_participant_type, type: VARCHAR, nullable: true, from: "espn_plays.participants_json:$[0].type", timing: post_match}
+      - {name: secondary_athlete_id, type: BIGINT, nullable: true, from: "derived: TRY_CAST(COALESCE(json_extract_scalar(espn_plays.participants_json, '$[1].athlete.id'), NULLIF(regexp_extract(json_extract_scalar(espn_plays.participants_json, '$[1].athlete[\"$ref\"]'), '/athletes/(\\d+)', 1), '')) AS BIGINT)", conform: try, timing: post_match}
+      - {name: secondary_participant_type, type: VARCHAR, nullable: true, from: "espn_plays.participants_json:$[1].type", timing: post_match}
+      - {name: scoring_play, type: BOOLEAN, nullable: true, from: "espn_plays.flags_json:$.scoringPlay", timing: post_match}
+      - {name: red_card, type: BOOLEAN, nullable: true, from: "espn_plays.flags_json:$.redCard", timing: post_match}
+      - {name: yellow_card, type: BOOLEAN, nullable: true, from: "espn_plays.flags_json:$.yellowCard", timing: post_match}
+      - {name: penalty_kick, type: BOOLEAN, nullable: true, from: "espn_plays.flags_json:$.penaltyKick", timing: post_match}
+      - {name: own_goal, type: BOOLEAN, nullable: true, from: "espn_plays.flags_json:$.ownGoal", timing: post_match}
+      - {name: x, type: DOUBLE, nullable: true, from: "espn_plays.x", timing: post_match}
+      - {name: y, type: DOUBLE, nullable: true, from: "espn_plays.y", timing: post_match}
+      - {name: x2, type: DOUBLE, nullable: true, from: "espn_plays.x2", timing: post_match}
+      - {name: y2, type: DOUBLE, nullable: true, from: "espn_plays.y2", timing: post_match}
+      - {name: goal_y, type: DOUBLE, nullable: true, from: "espn_plays.goal_y", timing: post_match}
+      - {name: goal_z, type: DOUBLE, nullable: true, from: "espn_plays.goal_z", timing: post_match}
+      - {name: xg, type: DOUBLE, nullable: true, from: "espn_plays.xg", timing: post_match, rule: "NULL в сезонах без подтверждённого xG (has_xg != true); 0.0 сохраняется только при has_xg = true"}
+      - {name: xgot, type: DOUBLE, nullable: true, from: "espn_plays.xgot", timing: post_match, rule: "NULL в сезонах без подтверждённого xG (has_xg != true); 0.0 сохраняется только при has_xg = true"}
+    raw_json:
+      - {name: participants_json, type: VARCHAR, nullable: true, from: "espn_plays.participants_json", timing: post_match, holds: "полный JSON-массив участников play-действия Core (вкл. 3+ участников и оригинальные $ref-ссылки)"}
+
+  espn_match_team_deep_stats:
+    scope: context
+    task: 2705
+    grain: "одна глубокая командная метрика Core в матче: команда x категория x показатель (146–154 метрик)"
+    natural_key: [competition_slug, season_year, event_id, team_id, stat_category, stat_name]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_team_stats, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "дедуплицированная по (competition_slug, season_year, event_id, team_id) строка iceberg.bronze.espn_team_stats с deep_stats_json IS NOT NULL, ограждённая espn_match.deep_state = 'completed', развёрнутая через CROSS JOIN UNNEST по $.statistics.splits.categories[*].stats[*]"
+    notes: "включает категории defensive, general, goalKeeping, offensive (в т.ч. командные expectedGoals, expectedGoalsConceded, bigChanceCreated, finalThirdEntries); при has_xg != true значения expected* замаскированы в NULL; _parser_version берёт COALESCE($.parser_version, parser_version)"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_team_stats.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_team_stats.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_team_stats.event_id", timing: identity}
+      - {name: team_id, type: BIGINT, nullable: false, from: "espn_team_stats.team_id", timing: identity}
+      - {name: stat_category, type: VARCHAR, nullable: false, from: "espn_team_stats.deep_stats_json:$.statistics.splits.categories[*].name", timing: identity, rule: "defensive | general | goalKeeping | offensive"}
+      - {name: stat_name, type: VARCHAR, nullable: false, from: "espn_team_stats.deep_stats_json:$.statistics.splits.categories[*].stats[*].name", timing: identity}
+      - {name: side, type: VARCHAR, nullable: false, from: "espn_team_stats.home_away", timing: pre_match, rule: "'home' | 'away'"}
+      - {name: stat_abbreviation, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.statistics.splits.categories[*].stats[*].abbreviation", timing: post_match}
+      - {name: stat_value, type: DOUBLE, nullable: true, from: "espn_team_stats.deep_stats_json:$.statistics.splits.categories[*].stats[*].value", timing: post_match, rule: "NULL на всех expected*/xg/xa/xgot при has_xg != true; реальные 0.0 сохранены при has_xg = true"}
+      - {name: stat_display_value, type: VARCHAR, nullable: true, from: "espn_team_stats.deep_stats_json:$.statistics.splits.categories[*].stats[*].displayValue", timing: post_match}
+      - {name: has_xg, type: BOOLEAN, nullable: true, from: "espn_team_stats.deep_stats_json:$.has_xg", timing: metadata}
+    raw_json: []
+
+  espn_match_player_deep_stats:
+    scope: context
+    task: 2705
+    grain: "одна глубокая метрика сыгравшего игрока Core в матче: игрок x категория x показатель (разреженный каталог 83–146+ метрик)"
+    natural_key: [competition_slug, season_year, event_id, team_id, athlete_id, stat_category, stat_name]
+    partitioning: [competition_slug, season_year]
+    sources: [espn_match_lineup, espn_team_stats, espn_match]
+    dedup_order: ["_ingested_at DESC", "_source_fetched_at DESC", "_batch_id DESC"]
+    row_source: "дедуплицированная по (competition_slug, season_year, event_id, team_id, athlete_id) строка iceberg.bronze.espn_match_lineup с deep_stats_json IS NOT NULL, ограждённая завершённой второй стадией deep (espn_match.deep_state = 'completed' и оба конверта espn_team_stats матча имеют $.players_state = 'completed'), развёрнутая через CROSS JOIN UNNEST по $.statistics.splits.categories[*].stats[*]"
+    notes: "без потерь разворачивает разреженный каталог ESPN Core (матрица 146/117 принята в #1513, 0/30 расхождений ключей с raw S3); невышедшие запасные отсутствуют по определению и перечислены в espn_match_teams.deep_unused_athlete_ids_json; _parser_version берёт COALESCE($.parser_version, parser_version), _raw_uri — COALESCE($.manifest.raw_uri, raw_uri)"
+    columns:
+      - {name: competition_slug, type: VARCHAR, nullable: false, from: "espn_match_lineup.competition_slug", timing: identity}
+      - {name: season_year, type: INTEGER, nullable: false, from: "espn_match_lineup.season_year", timing: identity}
+      - {name: event_id, type: BIGINT, nullable: false, from: "espn_match_lineup.event_id", timing: identity}
+      - {name: team_id, type: BIGINT, nullable: false, from: "espn_match_lineup.team_id", timing: identity}
+      - {name: athlete_id, type: BIGINT, nullable: false, from: "espn_match_lineup.athlete_id", timing: identity}
+      - {name: stat_category, type: VARCHAR, nullable: false, from: "espn_match_lineup.deep_stats_json:$.statistics.splits.categories[*].name", timing: identity, rule: "defensive | general | goalKeeping | offensive"}
+      - {name: stat_name, type: VARCHAR, nullable: false, from: "espn_match_lineup.deep_stats_json:$.statistics.splits.categories[*].stats[*].name", timing: identity}
+      - {name: side, type: VARCHAR, nullable: false, from: "espn_match_lineup.home_away", timing: pre_match, rule: "'home' | 'away'"}
+      - {name: stat_abbreviation, type: VARCHAR, nullable: true, from: "espn_match_lineup.deep_stats_json:$.statistics.splits.categories[*].stats[*].abbreviation", timing: post_match}
+      - {name: stat_value, type: DOUBLE, nullable: true, from: "espn_match_lineup.deep_stats_json:$.statistics.splits.categories[*].stats[*].value", timing: post_match, rule: "NULL на всех expected*/xg/xa/xgot при has_xg != true; реальные 0.0 сохранены при has_xg = true"}
+      - {name: stat_display_value, type: VARCHAR, nullable: true, from: "espn_match_lineup.deep_stats_json:$.statistics.splits.categories[*].stats[*].displayValue", timing: post_match}
+      - {name: has_xg, type: BOOLEAN, nullable: true, from: "espn_match_lineup.deep_stats_json:$.has_xg", timing: metadata}
+    raw_json: []

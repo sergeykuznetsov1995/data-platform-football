@@ -244,10 +244,10 @@ class TestFotmobCoreLayerA:
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo; other sources opt in with their own schema file.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo'}
+        # #2016 FotMob, #2041 ClubElo, #2703 ESPN; other sources opt in with their own schema file.
+        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn'}
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo'):
+        for src in ('fotmob', 'clubelo', 'espn'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -327,3 +327,76 @@ class TestClubeloCoreLayerA:
         f = tmp_path / 'sofascore_clubs.sql'
         f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_league_table\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, {'clubelo': _CLUBELO_CORE})] == ['R5']
+
+
+# ---- Charter §8: ESPN core schema (#2703) -----------------------------------
+
+_ESPN_CORE = mod.load_core_schemas()['espn']
+
+
+def _espn_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared ESPN table: declared + raw_json + lineage + runner."""
+    spec = _ESPN_CORE['tables'][table]
+    cols = [(c['name'], c['type'].lower()) for c in spec['columns']]
+    cols += [(r['name'], r.get('type', 'VARCHAR').lower()) for r in spec.get('raw_json', [])]
+    cols += [(c['name'], c['type'].lower()) for c in _ESPN_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestEspnCoreSchema:
+    """Layer B against the real 7-table ESPN schema: context (competition_slug, season_year)."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'espn': _ESPN_CORE})
+
+    def test_all_7_declared_tables_clean_without_league_season(self):
+        assert len(_ESPN_CORE['tables']) == 7
+        for table in _ESPN_CORE['tables']:
+            assert self._schema(table, _espn_cols(table)) == [], table
+
+    def test_no_legacy_espn_sanctioned_exceptions(self):
+        assert not any(t.startswith('espn_') for t in mod.SANCTIONED)
+
+    def test_missing_context_column_is_error(self):
+        cols = _espn_cols('espn_matches', drop=('season_year',))
+        rules = {(f['rule'], f['sev']) for f in self._schema('espn_matches', cols)}
+        assert ('S1', 'ERROR') in rules and ('S4', 'ERROR') in rules
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'double' if n == 'total_shots' else t) for n, t in _espn_cols('espn_match_teams')]
+        found = self._schema('espn_match_teams', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _espn_cols('espn_match_plays', extra=[('extra_col', 'varchar')])
+        found = self._schema('espn_match_plays', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+
+class TestEspnCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql'
+        f.write_text('SELECT event_id FROM iceberg.bronze.espn_match\n')
+        return mod.audit_file(f, {'espn': _ESPN_CORE})
+
+    def test_all_7_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _ESPN_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_undeclared_espn_file_is_unsanctioned_error(self, tmp_path):
+        for bad in ('espn_lineup', 'espn_matchsheet', 'espn_extra'):
+            found = self._audit(tmp_path, bad)
+            assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
+            assert mod.has_unsanctioned_error(bad, found), bad
+
+    def test_filter_sql_files_by_source(self, tmp_path):
+        files = [
+            tmp_path / 'espn_matches.sql',
+            tmp_path / 'espn_match_plays.sql',
+            tmp_path / 'fotmob_matches.sql.j2',
+            tmp_path / 'xref_match.sql',
+        ]
+        espn_only = mod.filter_sql_files(files, source='espn')
+        assert [f.name for f in espn_only] == ['espn_matches.sql', 'espn_match_plays.sql']
+        assert mod.filter_sql_files([tmp_path / 'fotmob_matches.sql.j2'], source='espn') == []
