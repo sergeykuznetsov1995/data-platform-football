@@ -2960,6 +2960,73 @@ def test_supervised_browser_session_is_fsynced_before_create_and_after_destroy(
 
 
 @pytest.mark.unit
+def test_supervised_drop_detaches_session_on_error_and_releases_nonexistent_session(
+    tmp_path,
+    monkeypatch,
+):
+    from scrapers.base.flaresolverr_client import FlareSolverrError
+
+    owner = "b" * 24
+    ledger_path = tmp_path / "supervised-drop.jsonl"
+    monkeypatch.setenv(transport_module.SUPERVISOR_SESSION_OWNER_ENV, owner)
+    monkeypatch.setenv(
+        transport_module.SUPERVISOR_RESOURCE_LEDGER_ENV,
+        str(ledger_path),
+    )
+
+    class FlakySupervisedFS(FakeFSClient):
+        def __init__(self):
+            super().__init__(
+                {"html": CF_HTML.decode(), "status": 403},
+                {"html": OK_HTML.decode(), "status": 200, "cookies": [], "userAgent": "x"},
+            )
+            self.fail_first_destroy_for: str | None = None
+            self.missing_sessions: set[str] = set()
+
+        def create_session(self, session_id, proxy_url=None):
+            if not self.created and "missing" in session_id:
+                raise FlareSolverrError("create failed before registration")
+            super().create_session(session_id, proxy_url=proxy_url)
+            if len(self.created) == 1:
+                self.fail_first_destroy_for = session_id
+
+        def destroy_session_strict(self, session_id):
+            self.destroyed.append(session_id)
+            if session_id in self.missing_sessions:
+                raise FlareSolverrError("Error: The session doesn't exist.")
+            if self.fail_first_destroy_for == session_id:
+                self.fail_first_destroy_for = None
+                raise FlareSolverrError("transient 502 during destroy")
+
+    direct = FakeHTTPSession(FakeHTTPResponse(403, CF_HTML, {"cf-ray": "x"}))
+    fs = FlakySupervisedFS()
+    transport, _ = _transport(direct, direct_fs=fs, attempts=2)
+
+    # Attempt 1 gets CF 403 -> drops session_1 -> destroy_session_strict raises transient 502.
+    # Attempt 2 MUST detach session_1 and create a brand-new session_2 (not reuse session_1!).
+    result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+    assert result.content == OK_HTML
+    assert len(fs.created) == 2
+    s1, s2 = fs.created[0][0], fs.created[1][0]
+    assert s1 != s2
+
+    # s1 destroy failed transiently, so s1 must NOT be marked released yet.
+    events_mid = [json.loads(line) for line in ledger_path.read_text().splitlines()]
+    released_mid = {e["session_id"] for e in events_mid if e["event"] == "released"}
+    assert s1 not in released_mid
+
+    # Now s1 was already reaped on server ("The session doesn't exist."); close()
+    # retries pending supervised releases and releases both s1 and s2.
+    fs.missing_sessions.add(s1)
+    transport.close()
+
+    events_end = [json.loads(line) for line in ledger_path.read_text().splitlines()]
+    released_end = {e["session_id"] for e in events_end if e["event"] == "released"}
+    assert released_end == {s1, s2}
+    assert transport._browser_sessions == {}
+
+
+@pytest.mark.unit
 def test_ordinary_destroy_error_remains_best_effort_and_untracks_session(caplog):
     class FailDestroyFS(FakeFSClient):
         def destroy_session(self, session_id):

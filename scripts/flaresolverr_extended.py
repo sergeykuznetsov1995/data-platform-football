@@ -53,6 +53,8 @@ import logging
 import os
 import re
 import secrets
+import shutil
+import stat
 import sys
 import threading
 import time
@@ -571,10 +573,24 @@ _UPSTREAM_SESSIONS_STORAGE_SHA256 = (
 _UPSTREAM_CONTROLLER_V1_SHA256 = (
     "343f1dcf39ef7fcd684a6cc152e828469d8e25e7ec94faa463cf1ee4edcba69d"
 )
+# Exact ``inspect.getsource(utils.get_webdriver)`` digest from
+# ghcr.io/flaresolverr/flaresolverr:v3.4.6.
+_UPSTREAM_GET_WEBDRIVER_SHA256 = (
+    "3ef4d1ee0818db05482526ac7e5221e7527f45ef534354b06ea86d5e2e5df4f0"
+)
 _MEDIA_PATCH_MARKER = "_whoscored_disable_media_extension"
 _STORAGE_PROXY_MARKER = "_whoscored_capacity_lifecycle_proxy"
 _SAFE_CONTROLLER_MARKER = "_whoscored_safe_v1_controller"
 _SAFE_LOG_FACTORY_MARKER = "_whoscored_safe_log_factory"
+_BROWSER_TMP_PATCH_MARKER = "_whoscored_browser_tmp_hardening"
+_UC_CHROME_PATCH_MARKER = "_whoscored_uc_chrome_hardening"
+BROWSER_COMPONENT_HARDENING_ARGS = (
+    "--disable-component-update",
+    "--disable-background-networking",
+)
+STALE_TMP_ARTIFACT_MAX_AGE_SECONDS = 900.0
+DEFAULT_MAX_SESSION_IDLE_SECONDS = 1800.0
+_MAX_SESSION_IDLE_ENV = "FLARESOLVERR_MAX_SESSION_IDLE_SECONDS"
 _SENSITIVE_VARIANT_DEPTH = 2
 _MAX_SENSITIVE_VARIANTS_PER_VALUE = 64
 _CAPACITY_OWNER_RE = re.compile(r"\A[a-z0-9]{16,32}\Z")
@@ -835,6 +851,180 @@ def _install_disable_media_extension(
     upstream_service._evil_logic = extended_evil_logic
 
 
+class BrowserTmpHardeningError(RuntimeError):
+    """The pinned upstream browser launcher cannot be hardened safely."""
+
+
+def _entry_newest_mtime(path: Path, initial_mtime: float) -> float:
+    newest = initial_mtime
+    try:
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for name in (*dirs, *files):
+                try:
+                    st = os.lstat(os.path.join(root, name))
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return newest
+
+
+def _sweep_stale_chromium_tmp(
+    tmp_root: Path,
+    *,
+    now: float,
+    max_age_seconds: float = STALE_TMP_ARTIFACT_MAX_AGE_SECONDS,
+    protected_paths: set[str] | None = None,
+) -> int:
+    """Remove abandoned Chromium updater scratch files and empty profile skeletons."""
+
+    removed = 0
+    protected = set(protected_paths or ())
+    try:
+        with os.scandir(tmp_root) as scan_it:
+            entries = list(scan_it)
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.name.startswith(".org.chromium.Chromium"):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            target = os.readlink(os.path.join(entry.path, "SingletonSocket"))
+        except OSError:
+            continue
+        target_parent = os.path.dirname(target)
+        if target_parent:
+            protected.add(target_parent)
+            protected.add(str(tmp_root / os.path.basename(target_parent)))
+    for entry in entries:
+        name = entry.name
+        if (
+            name in {"whoscored-chromedriver", ".X11-unix"}
+            or (name.startswith(".X") and name.endswith("-lock"))
+        ):
+            continue
+        entry_path = Path(entry.path)
+        if str(entry_path) in protected:
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if name.startswith(".org.chromium.Chromium"):
+            newest_mtime = (
+                _entry_newest_mtime(entry_path, st.st_mtime)
+                if stat.S_ISDIR(st.st_mode)
+                else st.st_mtime
+            )
+            if now - newest_mtime < max_age_seconds:
+                continue
+            try:
+                if stat.S_ISDIR(st.st_mode):
+                    shutil.rmtree(entry_path, ignore_errors=False)
+                else:
+                    os.unlink(entry_path)
+                removed += 1
+            except OSError:
+                continue
+        elif name.startswith("tmp") and stat.S_ISDIR(st.st_mode):
+            if now - st.st_mtime < max_age_seconds:
+                continue
+            try:
+                with os.scandir(entry_path) as sub_it:
+                    is_empty = next(sub_it, None) is None
+                if is_empty:
+                    os.rmdir(entry_path)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _install_browser_tmp_hardening(
+    utils_module: Any,
+    *,
+    version: str,
+    tmp_root: Path = Path("/tmp"),
+    clock: Any = time.time,
+) -> None:
+    """Disable Chromium Component Updater downloads and sweep stale /tmp scratch."""
+
+    if version != PINNED_FLARESOLVERR_VERSION:
+        raise BrowserTmpHardeningError(
+            f"Unsupported FlareSolverr version {version!r}; expected "
+            f"{PINNED_FLARESOLVERR_VERSION!r}."
+        )
+    original_get_webdriver = getattr(utils_module, "get_webdriver", None)
+    if not callable(original_get_webdriver):
+        raise BrowserTmpHardeningError("Upstream utils.get_webdriver is unavailable.")
+    expected_marker = (PINNED_FLARESOLVERR_VERSION, _UPSTREAM_GET_WEBDRIVER_SHA256)
+    marker = getattr(original_get_webdriver, _BROWSER_TMP_PATCH_MARKER, None)
+    if marker is not None:
+        if marker != expected_marker:
+            raise BrowserTmpHardeningError(
+                "An incompatible browser /tmp hardening patch is already installed."
+            )
+        return
+    try:
+        source = inspect.getsource(original_get_webdriver)
+        signature = inspect.signature(original_get_webdriver)
+    except (OSError, TypeError, ValueError) as exc:
+        raise BrowserTmpHardeningError(
+            "Could not inspect upstream utils.get_webdriver."
+        ) from exc
+    if hashlib.sha256(source.encode("utf-8")).hexdigest() != (
+        _UPSTREAM_GET_WEBDRIVER_SHA256
+    ):
+        raise BrowserTmpHardeningError(
+            "Upstream utils.get_webdriver does not match pinned FlareSolverr 3.4.6."
+        )
+    params = tuple(signature.parameters.values())
+    if len(params) != 1 or params[0].name != "proxy":
+        raise BrowserTmpHardeningError(
+            "Upstream utils.get_webdriver signature does not match pinned contract."
+        )
+    uc_module = getattr(utils_module, "uc", None)
+    original_chrome = getattr(uc_module, "Chrome", None)
+    if uc_module is None or not callable(original_chrome):
+        raise BrowserTmpHardeningError("Upstream undetected_chromedriver is unavailable.")
+
+    if getattr(original_chrome, _UC_CHROME_PATCH_MARKER, None) is None:
+        @functools.wraps(original_chrome)
+        def hardened_uc_chrome(*args: Any, **kwargs: Any) -> Any:
+            options = kwargs.get("options")
+            if options is None and args:
+                options = args[0]
+            add_argument = getattr(options, "add_argument", None)
+            if callable(add_argument):
+                existing = set(getattr(options, "arguments", ()) or ())
+                for extra_arg in BROWSER_COMPONENT_HARDENING_ARGS:
+                    if extra_arg not in existing:
+                        add_argument(extra_arg)
+                        existing.add(extra_arg)
+            return original_chrome(*args, **kwargs)
+
+        setattr(hardened_uc_chrome, _UC_CHROME_PATCH_MARKER, expected_marker)
+        uc_module.Chrome = hardened_uc_chrome
+
+    @functools.wraps(original_get_webdriver)
+    def hardened_get_webdriver(proxy: Any = None) -> Any:
+        _sweep_stale_chromium_tmp(tmp_root, now=float(clock()))
+        try:
+            return original_get_webdriver(proxy)
+        except BaseException:
+            _sweep_stale_chromium_tmp(tmp_root, now=float(clock()))
+            raise
+
+    setattr(hardened_get_webdriver, _BROWSER_TMP_PATCH_MARKER, expected_marker)
+    utils_module.get_webdriver = hardened_get_webdriver
+
+
 class CapacitySessionLifecycleError(RuntimeError):
     """The pinned capacity-session lifecycle contract cannot be guaranteed."""
 
@@ -1072,9 +1262,20 @@ def _install_safe_v1_controller(upstream_service: Any, *, version: str) -> None:
             "Pinned upstream /v1 controller dependencies are unavailable."
         )
 
+    @contextmanager
+    def _maybe_active_v1_session(req: Any):
+        storage = getattr(upstream_service, "SESSIONS_STORAGE", None)
+        active_fn = getattr(storage, "active_request", None)
+        req_session = getattr(req, "session", None)
+        if callable(active_fn) and isinstance(req_session, str) and req_session:
+            with active_fn(req_session):
+                yield
+        else:
+            yield
+
     @functools.wraps(original)
     def safe_controller(req: Any) -> Any:
-        with _sensitive_request_scope(req):
+        with _sensitive_request_scope(req), _maybe_active_v1_session(req):
             start_ts = int(time.time() * 1_000)
             logging.info("Incoming request => POST /v1")
             try:
@@ -1104,6 +1305,17 @@ def _install_safe_v1_controller(upstream_service: Any, *, version: str) -> None:
     upstream_service.controller_v1_endpoint = safe_controller
 
 
+def _max_session_idle_seconds_from_env() -> float:
+    raw = os.environ.get(_MAX_SESSION_IDLE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_SESSION_IDLE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_SESSION_IDLE_SECONDS
+    return value if value >= 0 else DEFAULT_MAX_SESSION_IDLE_SECONDS
+
+
 class _TrackingSessionsStorage:
     """Thread-safe owner lifecycle tracking around pinned SessionsStorage."""
 
@@ -1113,6 +1325,8 @@ class _TrackingSessionsStorage:
         *,
         platform_version_getter: Any,
         execution_locks: Any | None = None,
+        monotonic: Any = time.monotonic,
+        max_idle_seconds: float | None = None,
     ) -> None:
         self._delegate = delegate
         self._platform_version_getter = platform_version_getter
@@ -1120,6 +1334,12 @@ class _TrackingSessionsStorage:
         # import) so lifecycle cleanup and paced XHR execution use the exact
         # same per-session lease.
         self._execution_locks = execution_locks or _SESSION_LOCKS
+        self._monotonic = monotonic
+        self._max_idle_seconds = (
+            _max_session_idle_seconds_from_env()
+            if max_idle_seconds is None
+            else float(max_idle_seconds)
+        )
         self._state_lock = threading.RLock()
         self._session_locks_guard = threading.Lock()
         self._session_locks: dict[str, threading.RLock] = {}
@@ -1127,12 +1347,16 @@ class _TrackingSessionsStorage:
         self._states: dict[str, _OwnerLifecycleState] = {}
         self._retained_destroy: dict[str, Any] = {}
         self._scheduled_destroy: set[str] = set()
+        self._last_activity: dict[str, float] = {}
+        self._active_requests: dict[str, int] = {}
         setattr(
             self,
             _STORAGE_PROXY_MARKER,
             (PINNED_FLARESOLVERR_VERSION, _UPSTREAM_SESSIONS_STORAGE_SHA256),
         )
+        now = float(self._monotonic())
         for session_id in delegate.session_ids():
+            self._last_activity[session_id] = now
             owner = _capacity_owner(session_id)
             if owner is not None:
                 self._state(owner).active.add(session_id)
@@ -1188,15 +1412,111 @@ class _TrackingSessionsStorage:
     def session_ids(self) -> list[str]:
         return self._delegate.session_ids()
 
+    def touch(self, session_id: Any) -> None:
+        if not isinstance(session_id, str) or not session_id:
+            return
+        with self._state_lock:
+            if self._delegate.exists(session_id):
+                self._last_activity[session_id] = float(self._monotonic())
+
+    @contextmanager
+    def active_request(self, session_id: Any):
+        if not isinstance(session_id, str) or not session_id:
+            yield
+            return
+        with self._state_lock:
+            self._active_requests[session_id] = (
+                self._active_requests.get(session_id, 0) + 1
+            )
+            if self._delegate.exists(session_id):
+                self._last_activity[session_id] = float(self._monotonic())
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                remaining = self._active_requests.get(session_id, 1) - 1
+                if remaining <= 0:
+                    self._active_requests.pop(session_id, None)
+                else:
+                    self._active_requests[session_id] = remaining
+                if self._delegate.exists(session_id):
+                    self._last_activity[session_id] = float(self._monotonic())
+
+    def _still_idle_locked(self, session_id: str, expected_session: Any) -> bool:
+        if expected_session is None or self._max_idle_seconds <= 0:
+            return False
+        now = float(self._monotonic())
+        with self._state_lock:
+            return (
+                self._delegate.sessions.get(session_id) is expected_session
+                and self._active_requests.get(session_id, 0) <= 0
+                and (now - self._last_activity.get(session_id, now))
+                > self._max_idle_seconds
+            )
+
+    def _start_idle_eviction_threads(
+        self, targets: list[tuple[str, Any]]
+    ) -> None:
+        def evict_one(session_id: str, expected_session: Any) -> None:
+            try:
+                with self._hold_session_lock(session_id):
+                    with self._execution_locks.acquire(session_id, self, None):
+                        if not self._still_idle_locked(session_id, expected_session):
+                            return
+                        self._destroy_under_locks(session_id)
+            except BaseException:
+                logging.warning("Idle browser session eviction failed")
+            finally:
+                with self._state_lock:
+                    self._scheduled_destroy.discard(session_id)
+
+        for session_id, expected_session in targets:
+            threading.Thread(
+                target=evict_one,
+                args=(session_id, expected_session),
+                name="idle-session-eviction",
+                daemon=True,
+            ).start()
+
+    def evict_idle_sessions(
+        self, *, exclude_session_id: str | None = None
+    ) -> list[str]:
+        if self._max_idle_seconds <= 0:
+            return []
+        now = float(self._monotonic())
+        with self._state_lock:
+            pairs = [
+                (sid, self._delegate.sessions.get(sid))
+                for sid in self._delegate.session_ids()
+                if sid != exclude_session_id
+                and sid not in self._scheduled_destroy
+                and sid not in self._retained_destroy
+                and self._active_requests.get(sid, 0) <= 0
+                and (now - self._last_activity.get(sid, now)) > self._max_idle_seconds
+            ]
+            pairs = [(sid, sess) for sid, sess in pairs if sess is not None]
+            targets = [sid for sid, _ in pairs]
+            if targets:
+                self._scheduled_destroy.update(targets)
+        if pairs:
+            self._start_idle_eviction_threads(pairs)
+        return targets
+
     def create(
         self,
         session_id: str | None = None,
         proxy: dict[str, Any] | None = None,
         force_new: bool | None = False,
     ) -> tuple[Any, bool]:
+        self.evict_idle_sessions(exclude_session_id=session_id)
         owner = _capacity_owner(session_id)
         if session_id is None:
-            return self._delegate.create(session_id, proxy, force_new)
+            session, fresh = self._delegate.create(session_id, proxy, force_new)
+            sid = getattr(session, "session_id", None)
+            if isinstance(sid, str) and sid:
+                with self._state_lock:
+                    self._last_activity[sid] = float(self._monotonic())
+            return session, fresh
         if owner is None:
             # Named ordinary sessions use the same re-entrant lifecycle lock.
             # In particular, never let delegate.create(force_new=True) call
@@ -1205,8 +1525,13 @@ class _TrackingSessionsStorage:
                 if force_new:
                     self.destroy(session_id)
                 if self._delegate.exists(session_id):
+                    with self._state_lock:
+                        self._last_activity[session_id] = float(self._monotonic())
                     return self._delegate.sessions[session_id], False
-                return self._delegate.create(session_id, proxy, False)
+                session, fresh = self._delegate.create(session_id, proxy, False)
+                with self._state_lock:
+                    self._last_activity[session_id] = float(self._monotonic())
+                return session, fresh
         with self._hold_session_lock(session_id):
             if force_new:
                 self.destroy(session_id)
@@ -1214,6 +1539,7 @@ class _TrackingSessionsStorage:
                 session = self._delegate.sessions[session_id]
                 with self._state_lock:
                     self._state(owner).active.add(session_id)
+                    self._last_activity[session_id] = float(self._monotonic())
                 return session, False
             with self._state_lock:
                 state = self._state(owner)
@@ -1237,6 +1563,7 @@ class _TrackingSessionsStorage:
                     state.failed_create.add(session_id)
                     if self._delegate.sessions.get(session_id) is not None:
                         state.active.add(session_id)
+                        self._last_activity[session_id] = float(self._monotonic())
                     state.failure_generation += 1
                 raise
             with self._state_lock:
@@ -1244,55 +1571,64 @@ class _TrackingSessionsStorage:
                 state.pending_create.discard(session_id)
                 state.failed_create.discard(session_id)
                 state.active.add(session_id)
+                self._last_activity[session_id] = float(self._monotonic())
             return session, fresh
 
-    def destroy(self, session_id: str) -> bool:
+    def _destroy_under_locks(self, session_id: str) -> bool:
         owner = _capacity_owner(session_id)
         if owner is None:
-            with self._hold_session_lock(session_id):
-                with self._execution_locks.acquire(session_id, self, None):
-                    return self._delegate.destroy(session_id)
+            destroyed = self._delegate.destroy(session_id)
+            with self._state_lock:
+                self._last_activity.pop(session_id, None)
+            return destroyed
+        with self._state_lock:
+            state = self._state(owner)
+            session = self._retained_destroy.get(session_id)
+            if session is None:
+                session = self._delegate.sessions.pop(session_id, None)
+            if session is None:
+                state.active.discard(session_id)
+                state.pending_destroy.discard(session_id)
+                self._last_activity.pop(session_id, None)
+                return False
+            state.active.discard(session_id)
+            state.failed_destroy.discard(session_id)
+            state.pending_destroy.add(session_id)
+            self._retained_destroy[session_id] = session
+        try:
+            if self._platform_version_getter() == "nt":
+                session.driver.close()
+            session.driver.quit()
+        except BaseException:
+            with self._state_lock:
+                state = self._state(owner)
+                state.pending_destroy.discard(session_id)
+                state.failed_destroy.add(session_id)
+                state.failure_generation += 1
+            raise
+        with self._state_lock:
+            state = self._state(owner)
+            state.pending_destroy.discard(session_id)
+            state.failed_destroy.discard(session_id)
+            self._retained_destroy.pop(session_id, None)
+            self._last_activity.pop(session_id, None)
+        return True
+
+    def destroy(self, session_id: str) -> bool:
         with self._hold_session_lock(session_id):
             # Wait for any active launch/collection before removing the
             # session from upstream storage or calling close/quit.  Cleanup is
             # scheduled on a daemon thread, so this does not block its HTTP
             # acknowledgement.
             with self._execution_locks.acquire(session_id, self, None):
-                with self._state_lock:
-                    state = self._state(owner)
-                    session = self._retained_destroy.get(session_id)
-                    if session is None:
-                        session = self._delegate.sessions.pop(session_id, None)
-                    if session is None:
-                        state.active.discard(session_id)
-                        state.pending_destroy.discard(session_id)
-                        return False
-                    state.active.discard(session_id)
-                    state.failed_destroy.discard(session_id)
-                    state.pending_destroy.add(session_id)
-                    self._retained_destroy[session_id] = session
-                try:
-                    if self._platform_version_getter() == "nt":
-                        session.driver.close()
-                    session.driver.quit()
-                except BaseException:
-                    with self._state_lock:
-                        state = self._state(owner)
-                        state.pending_destroy.discard(session_id)
-                        state.failed_destroy.add(session_id)
-                        state.failure_generation += 1
-                    raise
-                with self._state_lock:
-                    state = self._state(owner)
-                    state.pending_destroy.discard(session_id)
-                    state.failed_destroy.discard(session_id)
-                    self._retained_destroy.pop(session_id, None)
-        return True
+                return self._destroy_under_locks(session_id)
 
     def get(self, session_id: str, ttl: Any = None) -> tuple[Any, bool]:
+        self.touch(session_id)
         session, fresh = self.create(session_id)
         if ttl is not None and not fresh and session.lifetime() > ttl:
             session, fresh = self.create(session_id, force_new=True)
+        self.touch(session_id)
         return session, fresh
 
     def _start_cleanup_threads(self, targets: list[str]) -> None:
@@ -2417,7 +2753,13 @@ def handle_xhr_request(
         # consume one unchanged end-to-end deadline.
         deadline = request_started + request_data.timeout_ms / 1_000.0
         deadline_epoch_ms = start_ms + request_data.timeout_ms
-        with lock_registry.acquire(
+        active_fn = getattr(storage, "active_request", None)
+        active_ctx = (
+            active_fn(request_data.session)
+            if callable(active_fn)
+            else contextmanager(lambda: (yield))()
+        )
+        with active_ctx, lock_registry.acquire(
             request_data.session,
             storage,
             max(0.0, deadline - time.monotonic()),
@@ -2439,6 +2781,9 @@ def handle_xhr_request(
                     "The requested WhoScored browser session no longer exists.",
                     http_status=404,
                 )
+            touch = getattr(storage, "touch", None)
+            if callable(touch):
+                touch(request_data.session)
             browser_request = XhrRequest(
                 url=request_data.url,
                 session=request_data.session,
@@ -2524,7 +2869,13 @@ def handle_xhr_batch_request(
 
         deadline = request_started + request_data.timeout_ms / 1_000.0
         deadline_epoch_ms = start_ms + request_data.timeout_ms
-        with lock_registry.acquire(
+        active_fn = getattr(storage, "active_request", None)
+        active_ctx = (
+            active_fn(request_data.session)
+            if callable(active_fn)
+            else contextmanager(lambda: (yield))()
+        )
+        with active_ctx, lock_registry.acquire(
             request_data.session,
             storage,
             max(0.0, deadline - time.monotonic()),
@@ -2546,6 +2897,9 @@ def handle_xhr_batch_request(
                     "The requested WhoScored browser session no longer exists.",
                     http_status=404,
                 )
+            touch = getattr(storage, "touch", None)
+            if callable(touch):
+                touch(request_data.session)
             browser_request = XhrBatchRequest(
                 urls=request_data.urls,
                 session=request_data.session,
@@ -2647,6 +3001,10 @@ def create_app(
     )
     _install_disable_media_extension(
         flaresolverr_service,
+        version=upstream_version,
+    )
+    _install_browser_tmp_hardening(
+        utils,
         version=upstream_version,
     )
 
@@ -2852,6 +3210,10 @@ def main() -> None:
     )
     _install_disable_media_extension(
         flaresolverr_service,
+        version=upstream_version,
+    )
+    _install_browser_tmp_hardening(
+        utils,
         version=upstream_version,
     )
     utils.get_current_platform()

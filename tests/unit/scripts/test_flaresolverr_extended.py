@@ -259,6 +259,18 @@ def _pin_function_source(monkeypatch, function):
     monkeypatch.setattr(ext, "_UPSTREAM_EVIL_LOGIC_SHA256", digest)
 
 
+def _stock_like_get_webdriver_stub(proxy=None):
+    return proxy
+
+
+def _fake_utils_module():
+    utils = ModuleType("utils")
+    utils.get_flaresolverr_version = lambda: "3.4.6"
+    utils.get_webdriver = _stock_like_get_webdriver_stub
+    utils.uc = SimpleNamespace(Chrome=lambda *a, **kw: None)
+    return utils
+
+
 def _pin_lifecycle_sources(monkeypatch, service):
     storage_digest = hashlib.sha256(
         inspect.getsource(type(service.SESSIONS_STORAGE)).encode("utf-8")
@@ -266,8 +278,12 @@ def _pin_lifecycle_sources(monkeypatch, service):
     controller_digest = hashlib.sha256(
         inspect.getsource(service.controller_v1_endpoint).encode("utf-8")
     ).hexdigest()
+    webdriver_digest = hashlib.sha256(
+        inspect.getsource(_stock_like_get_webdriver_stub).encode("utf-8")
+    ).hexdigest()
     monkeypatch.setattr(ext, "_UPSTREAM_SESSIONS_STORAGE_SHA256", storage_digest)
     monkeypatch.setattr(ext, "_UPSTREAM_CONTROLLER_V1_SHA256", controller_digest)
+    monkeypatch.setattr(ext, "_UPSTREAM_GET_WEBDRIVER_SHA256", webdriver_digest)
 
 
 def _media_request(*, disable_media=True, configured=False):
@@ -832,8 +848,7 @@ def test_paid_create_app_protects_all_v1_routes_and_leaves_identity_read_only(
     bottle.abort = abort
     upstream = ModuleType("flaresolverr")
     upstream.app = app
-    utils = ModuleType("utils")
-    utils.get_flaresolverr_version = lambda: "3.4.6"
+    utils = _fake_utils_module()
     monkeypatch.setitem(sys.modules, "bottle", bottle)
     monkeypatch.setitem(sys.modules, "flaresolverr", upstream)
     monkeypatch.setitem(sys.modules, "flaresolverr_service", service)
@@ -961,8 +976,7 @@ def test_create_app_installs_media_patch_before_registering_route(monkeypatch):
     bottle.response = SimpleNamespace()
     upstream = ModuleType("flaresolverr")
     upstream.app = app
-    utils = ModuleType("utils")
-    utils.get_flaresolverr_version = lambda: "3.4.6"
+    utils = _fake_utils_module()
     monkeypatch.setitem(sys.modules, "bottle", bottle)
     monkeypatch.setitem(sys.modules, "flaresolverr", upstream)
     monkeypatch.setitem(sys.modules, "flaresolverr_service", service)
@@ -2565,3 +2579,262 @@ def test_tracking_storage_destroy_evicts_session_lock_entry():
     assert storage.destroy(session_id) is True
     assert session_id not in storage._session_locks
     assert storage._session_lock_refs == {}
+
+
+def test_browser_tmp_hardening_disables_component_updater_and_sweeps_stale_tmp(
+    tmp_path, monkeypatch
+):
+    import os
+
+    now = 10_000.0
+    stale_mtime = now - 1_200.0
+    fresh_mtime = now - 10.0
+
+    stale_fetcher = tmp_path / ".org.chromium.Chromium.chrome_url_fetcher_.abc123"
+    stale_fetcher.mkdir()
+    crx = stale_fetcher / "oimompecagnajdejgnnjijobebaeigek_4.10.3112.0.crx3"
+    crx.write_bytes(b"x" * 1024)
+    os.utime(crx, (stale_mtime, stale_mtime))
+    os.utime(stale_fetcher, (stale_mtime, stale_mtime))
+
+    stale_unpacker = tmp_path / ".org.chromium.Chromium.chrome_Unpacker_BeginUnzipping.xyz"
+    stale_unpacker.mkdir()
+    os.utime(stale_unpacker, (stale_mtime, stale_mtime))
+
+    stale_empty_profile = tmp_path / "tmp_empty01"
+    stale_empty_profile.mkdir()
+    os.utime(stale_empty_profile, (stale_mtime, stale_mtime))
+
+    fresh_fetcher = tmp_path / ".org.chromium.Chromium.chrome_url_fetcher_.fresh1"
+    fresh_fetcher.mkdir()
+    fresh_file = fresh_fetcher / "partial.crx3"
+    fresh_file.write_bytes(b"y" * 64)
+    os.utime(fresh_file, (fresh_mtime, fresh_mtime))
+    os.utime(fresh_fetcher, (fresh_mtime, fresh_mtime))
+
+    active_non_empty_profile = tmp_path / "tmp_active01"
+    (active_non_empty_profile / "Default").mkdir(parents=True)
+    (active_non_empty_profile / "Default" / "Cookies").write_bytes(b"sqlite")
+    active_scoped_dir = tmp_path / ".org.chromium.Chromium.scoped_dir.LIVE01"
+    active_scoped_dir.mkdir()
+    singleton_cookie = active_scoped_dir / "SingletonCookie"
+    singleton_cookie.write_text("cookie", encoding="utf-8")
+    os.symlink(
+        str(active_scoped_dir / "SingletonSocket"),
+        str(active_non_empty_profile / "SingletonSocket"),
+    )
+    os.utime(singleton_cookie, (stale_mtime, stale_mtime))
+    os.utime(active_scoped_dir, (stale_mtime, stale_mtime))
+    os.utime(active_non_empty_profile, (stale_mtime, stale_mtime))
+
+    dead_scoped_dir = tmp_path / ".org.chromium.Chromium.scoped_dir.DEAD02"
+    dead_scoped_dir.mkdir()
+    os.utime(dead_scoped_dir, (stale_mtime, stale_mtime))
+
+    chromedriver_bin = tmp_path / "whoscored-chromedriver"
+    chromedriver_bin.write_bytes(b"ELF")
+    os.utime(chromedriver_bin, (stale_mtime, stale_mtime))
+
+    x11_dir = tmp_path / ".X11-unix"
+    x11_dir.mkdir()
+    os.utime(x11_dir, (stale_mtime, stale_mtime))
+
+    launched_options = []
+
+    class _FakeChromeOptions:
+        def __init__(self):
+            self.arguments = []
+
+        def add_argument(self, arg: str):
+            self.arguments.append(arg)
+
+    def _fake_uc_chrome(*, options=None, **_kwargs):
+        launched_options.append(list(options.arguments) if options is not None else [])
+        return SimpleNamespace(user_data_dir=str(active_non_empty_profile), quit=lambda: None)
+
+    def _stock_like_get_webdriver(proxy: dict = None):
+        del proxy
+        opts = fake_utils.uc.ChromeOptions()
+        opts.add_argument("--no-sandbox")
+        return fake_utils.uc.Chrome(options=opts)
+
+    fake_utils = SimpleNamespace(
+        get_flaresolverr_version=lambda: "3.4.6",
+        get_webdriver=_stock_like_get_webdriver,
+        uc=SimpleNamespace(ChromeOptions=_FakeChromeOptions, Chrome=_fake_uc_chrome),
+    )
+    digest = hashlib.sha256(
+        inspect.getsource(fake_utils.get_webdriver).encode("utf-8")
+    ).hexdigest()
+    monkeypatch.setattr(ext, "_UPSTREAM_GET_WEBDRIVER_SHA256", digest, raising=False)
+
+    ext._install_browser_tmp_hardening(
+        fake_utils,
+        version="3.4.6",
+        tmp_root=tmp_path,
+        clock=lambda: now,
+    )
+    # Idempotent re-install must succeed cleanly.
+    ext._install_browser_tmp_hardening(
+        fake_utils,
+        version="3.4.6",
+        tmp_root=tmp_path,
+        clock=lambda: now,
+    )
+
+    fake_utils.get_webdriver()
+
+    assert len(launched_options) == 1
+    assert "--disable-component-update" in launched_options[0]
+    assert "--disable-background-networking" in launched_options[0]
+    assert launched_options[0].count("--disable-component-update") == 1
+
+    assert not stale_fetcher.exists()
+    assert not stale_unpacker.exists()
+    assert not stale_empty_profile.exists()
+    assert not dead_scoped_dir.exists()
+    assert fresh_fetcher.exists()
+    assert active_non_empty_profile.exists()
+    assert active_scoped_dir.exists()
+    assert chromedriver_bin.exists()
+    assert x11_dir.exists()
+
+
+def test_browser_tmp_hardening_fails_closed_on_version_or_digest_mismatch(monkeypatch):
+    def _unexpected_get_webdriver(proxy=None):
+        return proxy
+
+    fake_utils = SimpleNamespace(
+        get_webdriver=_unexpected_get_webdriver,
+        uc=SimpleNamespace(Chrome=lambda **_kw: None),
+    )
+    with pytest.raises(ext.BrowserTmpHardeningError):
+        ext._install_browser_tmp_hardening(fake_utils, version="3.5.0")
+    with pytest.raises(ext.BrowserTmpHardeningError):
+        ext._install_browser_tmp_hardening(fake_utils, version="3.4.6")
+
+def test_tracking_storage_evicts_abandoned_idle_sessions_and_keeps_active_ones():
+    now = [1_000.0]
+    drivers: dict[str, FakeDriver] = {}
+
+    def make_driver(_proxy):
+        drv = FakeDriver()
+        drivers[f"d{len(drivers)}"] = drv
+        return drv
+
+    base_storage = LifecycleStorage(make_driver)
+    storage = ext._TrackingSessionsStorage(
+        base_storage,
+        platform_version_getter=lambda: "linux",
+        execution_locks=ext._SessionLocks(),
+        monotonic=lambda: now[0],
+        max_idle_seconds=1_800.0,
+    )
+
+    orphan_session, _ = storage.create("ws-orphan-worker0")
+    active_session, _ = storage.create("ws-active-worker1")
+
+    # At t=2000s, ws-active-worker1 is used; ws-orphan-worker0 stays untouched.
+    now[0] = 2_000.0
+    storage.get("ws-active-worker1")
+
+    # At t=2900s, ws-orphan-worker0 has been idle 1900s (> 1800s), while
+    # ws-active-worker1 has been idle only 900s (< 1800s).
+    now[0] = 2_900.0
+    storage.create("ws-new-worker2")
+
+    assert orphan_session.driver.quit_started.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
+    while storage.exists("ws-orphan-worker0") and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert not storage.exists("ws-orphan-worker0")
+    assert orphan_session.driver.quit_calls == 1
+    assert storage.exists("ws-active-worker1")
+    assert active_session.driver.quit_calls == 0
+    assert storage.exists("ws-new-worker2")
+
+
+def test_idle_eviction_never_self_evicts_get_force_new_or_active_request():
+    now = [1_000.0]
+    created_drivers: list[tuple[str, object, FakeDriver]] = []
+
+    def make_driver(proxy):
+        drv = FakeDriver()
+        created_drivers.append((f"d{len(created_drivers)}", proxy, drv))
+        return drv
+
+    storage = ext._TrackingSessionsStorage(
+        LifecycleStorage(make_driver),
+        platform_version_getter=lambda: "linux",
+        execution_locks=ext._SessionLocks(),
+        monotonic=lambda: now[0],
+        max_idle_seconds=1_800.0,
+    )
+
+    # 1. Existing proxied session crosses max_idle_seconds, then get() uses it:
+    # must NOT self-evict or recreate without proxy.
+    s_get, _ = storage.create("ws-proxied-get", proxy={"url": "http://127.0.0.1:9999"})
+    now[0] = 3_000.0
+    returned_session, fresh = storage.get("ws-proxied-get")
+    time.sleep(0.05)
+    assert fresh is False
+    assert returned_session is s_get
+    assert storage.exists("ws-proxied-get")
+    assert s_get.driver.quit_calls == 0
+
+    # 2. Existing idle session recreated with create(..., force_new=True):
+    # old driver quits once, replacement session must NOT be killed by background eviction.
+    s_recreate_old, _ = storage.create("ws-recreate", proxy={"url": "http://127.0.0.1:9999"})
+    now[0] = 5_000.0
+    s_recreate_new, fresh_new = storage.create(
+        "ws-recreate", proxy={"url": "http://127.0.0.1:9999"}, force_new=True
+    )
+    time.sleep(0.05)
+    assert fresh_new is True
+    assert s_recreate_new is not s_recreate_old
+    assert s_recreate_old.driver.quit_calls == 1
+    assert s_recreate_new.driver.quit_calls == 0
+    assert storage.exists("ws-recreate")
+
+    # 3. Session actively executing a long /v1 request (active_request context)
+    # must NOT be evicted when another worker creates a session mid-flight.
+    s_inflight, _ = storage.create("ws-inflight")
+    with storage.active_request("ws-inflight"):
+        now[0] = 8_000.0
+        # Keep ws-proxied-get and ws-recreate fresh so we isolate ws-inflight.
+        storage.touch("ws-proxied-get")
+        storage.touch("ws-recreate")
+        storage.create("ws-other")
+        time.sleep(0.05)
+        assert storage.exists("ws-inflight")
+        assert s_inflight.driver.quit_calls == 0
+    # Exiting active_request refreshes _last_activity to 8000.0, so at 8100.0 it stays alive.
+    now[0] = 8_100.0
+    storage.evict_idle_sessions()
+    time.sleep(0.05)
+    assert storage.exists("ws-inflight")
+    assert s_inflight.driver.quit_calls == 0
+
+
+def test_create_app_fails_closed_when_utils_get_webdriver_missing(monkeypatch):
+    service = _fake_upstream_service(_stock_like_evil_logic)
+    service.SESSIONS_STORAGE = FakeStorage()
+    _pin_function_source(monkeypatch, service._evil_logic)
+    _pin_lifecycle_sources(monkeypatch, service)
+    monkeypatch.setattr(ext, "_install_safe_logging", lambda: None)
+
+    bottle = ModuleType("bottle")
+    bottle.request = SimpleNamespace()
+    bottle.response = SimpleNamespace()
+    upstream = ModuleType("flaresolverr")
+    upstream.app = SimpleNamespace(get=lambda _p: lambda f: f, post=lambda _p: lambda f: f)
+    incomplete_utils = ModuleType("utils")
+    incomplete_utils.get_flaresolverr_version = lambda: "3.4.6"
+    monkeypatch.setitem(sys.modules, "bottle", bottle)
+    monkeypatch.setitem(sys.modules, "flaresolverr", upstream)
+    monkeypatch.setitem(sys.modules, "flaresolverr_service", service)
+    monkeypatch.setitem(sys.modules, "utils", incomplete_utils)
+
+    with pytest.raises(ext.BrowserTmpHardeningError):
+        ext.create_app()

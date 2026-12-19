@@ -24,12 +24,14 @@ were removed after the resumable backfill/replay paths superseded them.
 from __future__ import annotations
 
 import argparse
+import contextvars
 import datetime as datetime_lib
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -173,6 +175,10 @@ def _parse_run_slot(value: str) -> datetime_lib.datetime:
 HISTORY_STATE_PATH = "/opt/airflow/logs/whoscored-history.sqlite3"
 HISTORY_MAX_WORKERS = 4
 HISTORY_WORKER_TIMEOUT_SECONDS = 2640.0
+HISTORY_WORKER_TERM_GRACE_SECONDS = 5.0
+_HISTORY_WORKER_SUPERVISION: contextvars.ContextVar[
+    Optional[Mapping[int, tuple[str, str]]]
+] = contextvars.ContextVar("_HISTORY_WORKER_SUPERVISION", default=None)
 
 
 def _history_workers(value: str) -> int:
@@ -1764,18 +1770,58 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
             return index == 0
         return history_state.share(key, count) == index
 
-    report["history"] = history.run_chunk(
-        catalog=catalog, repository=repository, checkpoint=checkpoint,
-        service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
-        current_running=history_state.current_running, consume=consume,
-        collect_traffic=collect_traffic, owns=owns,
-    )
+    with _sigterm_unwinds():
+        report["history"] = history.run_chunk(
+            catalog=catalog, repository=repository, checkpoint=checkpoint,
+            service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
+            current_running=history_state.current_running, consume=consume,
+            collect_traffic=collect_traffic, owns=owns,
+        )
     pace = report["history"].get("pace")
     if pace:
         logger.log(logging.WARNING if pace["alert"] else logging.INFO, pace["text"])
 
 
+@contextmanager
+def _sigterm_unwinds():
+    """Convert SIGTERM into SystemExit so active service contexts close sessions."""
+    if (
+        not hasattr(signal, "SIGTERM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+    prev = signal.getsignal(signal.SIGTERM)
+    if prev in (signal.SIG_IGN, None):
+        yield
+        return
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + int(signum))
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
 def _spawn_history_worker(args, index: int, count: int, output: str):
+    from scrapers.whoscored.transport import (
+        SUPERVISOR_RESOURCE_LEDGER_ENV,
+        SUPERVISOR_SESSION_OWNER_ENV,
+    )
+
+    supervision = _HISTORY_WORKER_SUPERVISION.get()
+    child_env = None
+    if supervision is not None and index in supervision:
+        owner, ledger_path = supervision[index]
+        child_env = {
+            **os.environ,
+            SUPERVISOR_SESSION_OWNER_ENV: owner,
+            SUPERVISOR_RESOURCE_LEDGER_ENV: ledger_path,
+        }
     return subprocess.Popen(
         [
             sys.executable,
@@ -1790,6 +1836,7 @@ def _spawn_history_worker(args, index: int, count: int, output: str):
             "--output",
             output,
         ],
+        env=child_env,
         start_new_session=True,
     )
 
@@ -1844,7 +1891,7 @@ def _reap_history_workers(processes: Sequence[Any]) -> None:
                 except OSError:
                     pass
         try:
-            process.wait(timeout=2.0)
+            process.wait(timeout=HISTORY_WORKER_TERM_GRACE_SECONDS)
         except Exception:
             pass
         if callable(poll) and poll() is not None:
@@ -1883,11 +1930,84 @@ def _history_workers_for_pool(requested: int) -> int:
     return count
 
 
+def _unreleased_supervised_sessions(ledger_path: Path) -> list[str]:
+    try:
+        raw_lines = ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    owned: list[str] = []
+    released: set[str] = set()
+    for line in raw_lines:
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            not isinstance(entry, Mapping)
+            or entry.get("resource") != "flaresolverr_session"
+        ):
+            continue
+        session_id = entry.get("session_id")
+        event = entry.get("event")
+        if not isinstance(session_id, str) or not session_id:
+            continue
+        if event == "owned" and session_id not in owned:
+            owned.append(session_id)
+        elif event == "released":
+            released.add(session_id)
+    return [sid for sid in owned if sid not in released]
+
+
+def _cleanup_history_worker_sessions(owner: str, ledger_path: Path) -> None:
+    try:
+        unreleased = _unreleased_supervised_sessions(ledger_path)
+        if not unreleased:
+            return
+        from scrapers.whoscored.transport import FlareSolverrClient
+
+        flaresolverr_url = (
+            os.environ.get("FLARESOLVERR_URL", "http://flaresolverr:8191").strip()
+            or "http://flaresolverr:8191"
+        )
+        client = FlareSolverrClient(url=flaresolverr_url, default_timeout=10.0)
+        try:
+            try:
+                client.session.post(
+                    f"{client.url}/v1/whoscored/capacity-sessions/cleanup",
+                    json={"owner": owner},
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Capacity session owner cleanup call failed (%s)",
+                    type(exc).__name__,
+                )
+            for session_id in unreleased:
+                try:
+                    client.destroy_session(session_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Supervised history session destroy failed (%s)",
+                        type(exc).__name__,
+                    )
+        finally:
+            client.close()
+    finally:
+        ledger_path.unlink(missing_ok=True)
+
+
 def _run_history_workers(args, report, count):
     """Wait for every worker; one failure never discards the others' work."""
     outputs = [f"{args.output}.worker-{index}.json" for index in range(count)]
-    for output in outputs:
+    supervision = {
+        index: (secrets.token_hex(12), f"{output}.resources.jsonl")
+        for index, output in enumerate(outputs)
+    }
+    for index, output in enumerate(outputs):
         Path(output).unlink(missing_ok=True)
+        Path(supervision[index][1]).unlink(missing_ok=True)
     # Keep each started child as soon as it exists: a later spawn failure
     # must still wait for, and merge, the workers already running.
     processes = []
@@ -1901,29 +2021,38 @@ def _run_history_workers(args, report, count):
         and threading.current_thread() is threading.main_thread()
     ):
         def _handle_sigterm(signum: int, _frame: Any) -> None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             raise SystemExit(128 + int(signum))
 
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
         installed_sigterm = True
     try:
-        for index, output in enumerate(outputs):
-            try:
-                processes.append(_spawn_history_worker(args, index, count, output))
-            except Exception as exc:
-                spawn_error = (index, exc)
-                break
+        token = _HISTORY_WORKER_SUPERVISION.set(supervision)
+        try:
+            for index, output in enumerate(outputs):
+                try:
+                    processes.append(_spawn_history_worker(args, index, count, output))
+                except Exception as exc:
+                    spawn_error = (index, exc)
+                    break
+        finally:
+            _HISTORY_WORKER_SUPERVISION.reset(token)
         for index, (process, output) in enumerate(zip(processes, outputs)):
             remaining = max(0.001, deadline - time.monotonic())
             try:
                 code = _wait_history_worker(process, timeout_seconds=remaining)
             except subprocess.TimeoutExpired:
                 _reap_history_workers([process])
+                owner, ledger_file = supervision[index]
+                _cleanup_history_worker_sessions(owner, Path(ledger_file))
                 _worker_failed(
                     report,
                     f"history worker {index} timed out waiting for completion",
                 )
                 workers.append({"worker": index, "reason": "timeout", "attempted": 0})
                 continue
+            owner, ledger_file = supervision[index]
+            _cleanup_history_worker_sessions(owner, Path(ledger_file))
             try:
                 child = json.loads(Path(output).read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -1954,10 +2083,14 @@ def _run_history_workers(args, report, count):
             try:
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 _reap_history_workers(processes)
+                for owner, ledger_file in supervision.values():
+                    _cleanup_history_worker_sessions(owner, Path(ledger_file))
             finally:
                 signal.signal(signal.SIGTERM, prev_sigterm)
         else:
             _reap_history_workers(processes)
+            for owner, ledger_file in supervision.values():
+                _cleanup_history_worker_sessions(owner, Path(ledger_file))
     if spawn_error is not None:
         index, exc = spawn_error
         _worker_failed(report, f"history worker {index} could not start: "

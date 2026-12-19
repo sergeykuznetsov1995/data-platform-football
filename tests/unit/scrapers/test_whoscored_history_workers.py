@@ -313,3 +313,191 @@ def test_spawn_failure_still_merges_the_workers_already_running(tmp_path, monkey
     assert [s["scope"] for s in report["scopes"]] == ["L0=2526"]
     assert report["rows"] == 10
     assert any("worker 1 could not start: OSError" in e for e in report["errors"])
+
+
+def test_history_chunk_sigterm_unwinds_active_service_context(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    kwargs, s, repo, args = _worker_env(tmp_path, monkeypatch, {})
+    ctx = multiprocessing.get_context("fork")
+    closed_queue = ctx.Queue()
+
+    def run_in_child():
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+        class _ServiceCtx:
+            def __enter__(self):
+                return kwargs["service_cls"].__enter__()
+
+            def __exit__(self, exc_type, exc, tb):
+                closed_queue.put(exc_type.__name__ if exc_type is not None else "None")
+                return False
+
+        def send_sigterm_during_sync(*_a, **_kw):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        service = kwargs["service_cls"].__enter__()
+        service.sync_matches.side_effect = send_sigterm_during_sync
+        runner._run_history_chunk(
+            args,
+            lambda *_a, **_kw: _ServiceCtx(),
+            runner._new_report("history", []),
+            repo,
+            kwargs["checkpoint"],
+            (state.share(s.scope.spec, 3), 3),
+        )
+
+    proc = ctx.Process(target=run_in_child)
+    proc.start()
+    proc.join(timeout=10)
+    assert not proc.is_alive()
+    assert not closed_queue.empty(), (
+        f"SIGTERM killed worker (exitcode={proc.exitcode}) without unwinding service __exit__"
+    )
+    assert closed_queue.get_nowait() == "SystemExit"
+    assert proc.exitcode == 128 + int(signal.SIGTERM)
+
+
+def test_timed_out_sigkilled_worker_browser_session_is_cleaned_up_by_parent(
+    tmp_path, monkeypatch
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import subprocess
+    import sys
+    import threading
+
+    active_sessions: set[str] = set()
+    cleaned_owners: list[str] = []
+    destroyed_sessions: list[str] = []
+    guard = threading.Lock()
+
+    class _StubFlareSolverrHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path == "/v1":
+                cmd = payload.get("cmd")
+                sid = payload.get("session")
+                with guard:
+                    if cmd == "sessions.create":
+                        active_sessions.add(sid)
+                        body = {"status": "ok", "session": sid}
+                    elif cmd == "sessions.destroy":
+                        destroyed_sessions.append(sid)
+                        active_sessions.discard(sid)
+                        body = {"status": "ok", "message": "The session has been removed."}
+                    else:
+                        body = {"status": "ok", "solution": {"status": 200, "response": "<html></html>"}}
+                encoded = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+            elif self.path == "/v1/whoscored/capacity-sessions/cleanup":
+                owner = payload.get("owner", "")
+                with guard:
+                    cleaned_owners.append(owner)
+                    prefix = f"ws-cap-{owner}-"
+                    for sid in list(active_sessions):
+                        if sid.startswith(prefix):
+                            active_sessions.discard(sid)
+                encoded = json.dumps({"status": "ok", "cleanup_scheduled": True}).encode("utf-8")
+                self.send_response(200)
+            else:
+                encoded = b'{"status":"error"}'
+                self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubFlareSolverrHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    fs_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    # Child script creates a real supervised WhoScoredTransport browser session,
+    # ignores SIGTERM (simulating a wedged C/network call), and waits for SIGKILL.
+    repo_root = str(Path(__file__).resolve().parents[3])
+    child_script = tmp_path / "wedged_worker.py"
+    ready_file = tmp_path / "session_ready.txt"
+    child_script.write_text(
+        f"import os, signal, sys, time\nsys.path.insert(0, {repo_root!r})\n"
+        "from pathlib import Path\n"
+        "from scrapers.whoscored.transport import FlareSolverrClient, TransportContext, WhoScoredTransport\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "class _CF403:\n"
+        "    def get(self, *a, **kw):\n"
+        "        return type('R', (), {'status_code': 403, 'content': b'<title>Just a moment...</title>', 'headers': {'cf-ray': '1'}, 'url': a[0]})()\n"
+        "    def close(self): pass\n"
+        f"t = WhoScoredTransport(flaresolverr_url={fs_url!r}, direct_http_session=_CF403(), direct_fs_client=FlareSolverrClient(url={fs_url!r}), context=TransportContext(), direct_http_attempts=1, direct_browser_attempts=1, direct_http_retry_backoff_seconds=0.0, browser_retry_backoff_seconds=0.0, browser_retry_jitter_seconds=0.0, source_circuit_wait=False)\n"
+        "t.fetch('https://www.whoscored.com/Matches/1/Live')\n"
+        f"Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("FLARESOLVERR_URL", fs_url)
+    monkeypatch.setenv("WHOSCORED_HISTORY_WORKER_TIMEOUT_SECONDS", "5.0")
+    monkeypatch.setattr(runner, "HISTORY_WORKER_TERM_GRACE_SECONDS", 0.1, raising=False)
+
+    orig_wait = runner._wait_history_worker
+
+    def wait_after_session_ready(process, *, timeout_seconds):
+        import time as _time
+
+        # Give the real subprocess up to 8s to finish imports and register its
+        # supervised session even under heavy CI CPU load, then trigger timeout.
+        wait_deadline = _time.monotonic() + 8.0
+        while not ready_file.is_file() and _time.monotonic() < wait_deadline:
+            if process.poll() is not None:
+                break
+            _time.sleep(0.02)
+        return orig_wait(
+            process,
+            timeout_seconds=0.05 if ready_file.is_file() else timeout_seconds,
+        )
+
+    monkeypatch.setattr(runner, "_wait_history_worker", wait_after_session_ready)
+
+    real_popen = subprocess.Popen
+
+    def spawn_wedged(args, index, count, output):
+        # Delegate through the real _spawn_history_worker env preparation by
+        # intercepting Popen's command while keeping its exact env/session flags.
+        def redirected_popen(_cmd, **popen_kwargs):
+            if index == 0:
+                return real_popen(
+                    [sys.executable, str(child_script)],
+                    **popen_kwargs,
+                )
+            Path(output).write_text(json.dumps(_child(index)), encoding="utf-8")
+            return real_popen([sys.executable, "-c", "pass"], **popen_kwargs)
+
+        monkeypatch.setattr(subprocess, "Popen", redirected_popen)
+        try:
+            return orig_spawn(args, index, count, output)
+        finally:
+            monkeypatch.setattr(subprocess, "Popen", real_popen)
+
+    orig_spawn = runner._spawn_history_worker
+    monkeypatch.setattr(runner, "_spawn_history_worker", spawn_wedged)
+
+    try:
+        report = runner._new_report("history", [])
+        args = SimpleNamespace(
+            output=str(tmp_path / "history_out.json"),
+            split_lanes="true",
+            transport_policy="direct_only",
+        )
+        runner._run_history_workers(args, report, 2)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert ready_file.is_file(), "child worker never created its supervised browser session"
+    assert active_sessions == set(), f"orphaned browser sessions leaked: {active_sessions}"
+    assert len(cleaned_owners) >= 1
+    assert len(destroyed_sessions) >= 1
+    assert list(tmp_path.glob("*.resources.jsonl")) == []
