@@ -1161,3 +1161,40 @@ class TestRevisionLog:
             ]
         finally:
             con.close()
+
+    def test_scope_generations_sql_uses_output_aliases_in_order_by(self):
+        sql = mod._SCOPE_GENERATIONS_SQL
+        assert "ORDER BY exported_at DESC, control_run_id DESC" in sql
+        order_tail = sql.split("ORDER BY", 1)[1]
+        assert "TRIM(" not in order_tail
+        assert "MAX(" not in order_tail
+
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE SCHEMA bronze")
+            con.execute(
+                """
+                CREATE TABLE bronze.fbref_target_scope (
+                    source VARCHAR,
+                    control_run_id VARCHAR,
+                    scope_hash VARCHAR,
+                    exported_at TIMESTAMP,
+                    eligible_male BOOLEAN
+                )
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO bronze.fbref_target_scope VALUES
+                ('fbref', 'run-old', 'h1', TIMESTAMP '2026-12-18 20:00:00', true),
+                ('fbref', 'run-new', 'h2', TIMESTAMP '2026-12-19 09:00:00', true)
+                """
+            )
+            duck_sql = (
+                sqlglot.transpile(sql, read="trino", write="duckdb")[0]
+                .replace("iceberg.bronze.", "bronze.")
+            )
+            rows = con.execute(duck_sql).fetchall()
+            assert [r[0] for r in rows] == ["run-new", "run-old"]
+        finally:
+            con.close()

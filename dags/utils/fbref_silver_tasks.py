@@ -851,7 +851,7 @@ GROUP BY TRIM(control_run_id)
 HAVING COUNT_IF(eligible_male = true) > 0
    AND COUNT(DISTINCT NULLIF(TRIM(scope_hash), '')) = 1
    AND COUNT_IF(scope_hash IS NULL OR TRIM(scope_hash) = '') = 0
-ORDER BY MAX(exported_at) DESC, TRIM(control_run_id) DESC
+ORDER BY exported_at DESC, control_run_id DESC
 LIMIT 2
 """.strip()
 
