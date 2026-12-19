@@ -1,0 +1,228 @@
+{%- set _control_run_id_sql = "'" ~ (control_run_id | string | trim | replace("'", "''")) ~ "'" -%}
+{%- set _has_season_filter = (season_slugs is defined and season_slugs) -%}
+{%- if _has_season_filter -%}
+{%- set _ns = namespace(slugs=[], years=[], all_mapped=true) -%}
+{%- for _raw_slug in season_slugs -%}
+    {%- set _s = _raw_slug | string | trim -%}
+    {%- if _s -%}
+        {%- set _ = _ns.slugs.append("'" ~ (_s | replace("'", "''")) ~ "'") -%}
+        {%- if _s | length == 4 and _s.isdigit() -%}
+            {%- set _n = _s | int -%}
+            {%- set _yy = _s[:2] | int -%}
+            {%- set _zz = _s[2:] | int -%}
+            {%- set _matched = namespace(any=false) -%}
+            {%- if ((_yy + 1) % 100) == _zz -%}
+                {%- set _start = (1900 + _yy) if _yy >= 80 else (2000 + _yy) -%}
+                {%- if _start not in _ns.years -%}{%- set _ = _ns.years.append(_start) -%}{%- endif -%}
+                {%- set _matched.any = true -%}
+            {%- endif -%}
+            {%- if 1900 <= _n <= 2099 -%}
+                {%- if _n not in _ns.years -%}{%- set _ = _ns.years.append(_n) -%}{%- endif -%}
+                {%- set _matched.any = true -%}
+            {%- endif -%}
+            {%- if not _matched.any -%}{%- set _ns.all_mapped = false -%}{%- endif -%}
+        {%- else -%}
+            {%- set _ns.all_mapped = false -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set _has_season_filter = (_ns.slugs | length > 0) -%}
+{%- set _season_slugs_sql = _ns.slugs | join(', ') -%}
+{%- set _season_years_sql = (_ns.years | sort | map('string') | join(', ')) if (_ns.all_mapped and (_ns.years | length > 0)) else '' -%}
+{%- endif -%}
+{%- macro season_slug_expr(col) -%}
+CASE
+    WHEN REGEXP_LIKE(TRIM({{ col }}), '^\d{4}[-–]\d{4}$')
+        THEN SUBSTR(TRIM({{ col }}), 3, 2) || SUBSTR(TRIM({{ col }}), 8, 2)
+    ELSE TRIM({{ col }})
+END
+{%- endmacro -%}
+{%- macro bronze_season_filter(alias) -%}
+{%- if _has_season_filter -%}
+{%- if _season_years_sql %}
+      AND {{ alias }}.season IN ({{ _season_years_sql }})
+{%- endif %}
+      AND {{ season_slug_expr(alias ~ '.source_season_id') }} IN ({{ _season_slugs_sql }})
+{%- endif -%}
+{%- endmacro -%}
+-- silver.fbref_match_keeper_stats — матчевая статистика вратарей FBref (#2714, эпик #2712).
+-- Схема-истина: configs/medallion/fbref_silver/core_schema.yaml (tables.fbref_match_keeper_stats).
+-- Pure SELECT: DDL/партиционирование по [season] и _silver_created_at добавляет раннер.
+WITH
+target_scope AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        season,
+        legacy_league,
+        competition_name
+    FROM (
+        SELECT
+            NULLIF(TRIM(s.source_competition_id), '') AS source_competition_id,
+            NULLIF(TRIM(s.source_season_id), '') AS source_season_id,
+            {{ season_slug_expr('s.source_season_id') }} AS season,
+            NULLIF(TRIM(s.legacy_league), '') AS legacy_league,
+            NULLIF(TRIM(s.competition_name), '') AS competition_name,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    NULLIF(TRIM(s.source_competition_id), ''),
+                    NULLIF(TRIM(s.source_season_id), '')
+                ORDER BY
+                    CASE WHEN s.scope_kind = 'canonical' THEN 0 ELSE 1 END ASC,
+                    s.exported_at DESC
+            ) AS scope_rn
+        FROM iceberg.bronze.fbref_target_scope s
+        WHERE s.source = 'fbref'
+          AND s.control_run_id = {{ _control_run_id_sql }}
+          AND s.eligible_male = true
+          AND NULLIF(TRIM(s.source_competition_id), '') IS NOT NULL
+          AND NULLIF(TRIM(s.source_season_id), '') IS NOT NULL
+          {%- if _has_season_filter %}
+          AND {{ season_slug_expr('s.source_season_id') }} IN ({{ _season_slugs_sql }})
+          {%- endif %}
+    ) d
+    WHERE scope_rn = 1
+),
+match_spine AS (
+    SELECT
+        NULLIF(TRIM(b.source_competition_id), '') AS source_competition_id,
+        NULLIF(TRIM(b.source_season_id), '') AS source_season_id,
+        NULLIF(TRIM(b.match_id), '') AS match_id
+    FROM iceberg.bronze.fbref_match_team_stats b
+    INNER JOIN target_scope ts
+      ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+     AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+    WHERE NULLIF(TRIM(b.match_id), '') IS NOT NULL
+      {{- bronze_season_filter('b') }}
+    UNION
+    SELECT
+        NULLIF(TRIM(b.source_competition_id), '') AS source_competition_id,
+        NULLIF(TRIM(b.source_season_id), '') AS source_season_id,
+        NULLIF(TRIM(b.match_id), '') AS match_id
+    FROM iceberg.bronze.fbref_match_meta b
+    INNER JOIN target_scope ts
+      ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+     AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+    WHERE NULLIF(TRIM(b.match_id), '') IS NOT NULL
+      {{- bronze_season_filter('b') }}
+    UNION
+    SELECT
+        NULLIF(TRIM(b.source_competition_id), '') AS source_competition_id,
+        NULLIF(TRIM(b.source_season_id), '') AS source_season_id,
+        NULLIF(TRIM(b.match_id), '') AS match_id
+    FROM iceberg.bronze.fbref_dataset_availability b
+    INNER JOIN target_scope ts
+      ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+     AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+    WHERE NULLIF(TRIM(b.match_id), '') IS NOT NULL
+      {{- bronze_season_filter('b') }}
+),
+dedup AS (
+    SELECT
+        source_competition_id,
+        source_season_id,
+        match_id,
+        team_side,
+        player_key,
+        league,
+        season,
+        team,
+        player_id,
+        player_name,
+        nation_code,
+        nation_raw,
+        age_years,
+        age_days,
+        age_raw,
+        minutes,
+        shots_on_target_against,
+        goals_against,
+        saves,
+        save_pct,
+        _batch_id,
+        _ingested_at,
+        _source
+    FROM (
+        SELECT
+            sp.source_competition_id,
+            sp.source_season_id,
+            sp.match_id,
+            LOWER(TRIM(b.team_side)) AS team_side,
+            COALESCE(NULLIF(TRIM(b.player_id), ''), 'name:' || TRIM(b.player)) AS player_key,
+            COALESCE(
+                NULLIF(TRIM(b.league), ''),
+                ts.legacy_league,
+                ts.competition_name,
+                'FBREF-' || sp.source_competition_id
+            ) AS league,
+            ts.season,
+            NULLIF(TRIM(b.team), '') AS team,
+            NULLIF(TRIM(b.player_id), '') AS player_id,
+            TRIM(b.player) AS player_name,
+            NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.nation, '')), '([A-Z]{3})$', 1), '') AS nation_code,
+            b.nation AS nation_raw,
+            TRY_CAST(
+                NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.age, '')), '^(\d+)(?:-(\d+))?$', 1), '')
+                AS INTEGER
+            ) AS age_years,
+            TRY_CAST(
+                NULLIF(REGEXP_EXTRACT(TRIM(COALESCE(b.age, '')), '^(\d+)-(\d+)$', 2), '')
+                AS INTEGER
+            ) AS age_days,
+            b.age AS age_raw,
+            TRY_CAST(b.min AS INTEGER) AS minutes,
+            TRY_CAST(b."shot stopping_sota" AS INTEGER) AS shots_on_target_against,
+            TRY_CAST(b."shot stopping_ga" AS INTEGER) AS goals_against,
+            TRY_CAST(b."shot stopping_saves" AS INTEGER) AS saves,
+            TRY_CAST(b."shot stopping_save%" AS DOUBLE) AS save_pct,
+            b._batch_id,
+            b._ingested_at,
+            b._source,
+            ROW_NUMBER() OVER (
+                PARTITION BY
+                    sp.source_competition_id,
+                    sp.source_season_id,
+                    sp.match_id,
+                    LOWER(TRIM(b.team_side)),
+                    COALESCE(NULLIF(TRIM(b.player_id), ''), 'name:' || TRIM(b.player))
+                ORDER BY b._ingested_at DESC, b._batch_id DESC
+            ) AS rn
+        FROM iceberg.bronze.fbref_match_keeper_stats b
+        INNER JOIN target_scope ts
+          ON ts.source_competition_id = NULLIF(TRIM(b.source_competition_id), '')
+         AND ts.source_season_id = NULLIF(TRIM(b.source_season_id), '')
+        INNER JOIN match_spine sp
+          ON sp.source_competition_id = ts.source_competition_id
+         AND sp.source_season_id = ts.source_season_id
+         AND sp.match_id = NULLIF(TRIM(b.match_id), '')
+        WHERE NULLIF(TRIM(b.team_side), '') IS NOT NULL
+          AND NULLIF(TRIM(b.player), '') IS NOT NULL
+          {{- bronze_season_filter('b') }}
+    ) d
+    WHERE rn = 1
+)
+SELECT
+    source_competition_id,
+    source_season_id,
+    match_id,
+    team_side,
+    player_key,
+    league,
+    season,
+    team,
+    player_id,
+    player_name,
+    nation_code,
+    nation_raw,
+    age_years,
+    age_days,
+    age_raw,
+    minutes,
+    shots_on_target_against,
+    goals_against,
+    saves,
+    save_pct,
+    _batch_id AS _bronze_batch_id,
+    _ingested_at AS _bronze_ingested_at,
+    _source AS _bronze_source
+FROM dedup

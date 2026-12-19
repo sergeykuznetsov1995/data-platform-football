@@ -80,6 +80,14 @@ def _load_medallion_config():
 def load_silver_sql(sql_path: Path) -> str:
     """Read a Silver SQL file, rendering Jinja-style ``.sql.j2`` templates."""
     if sql_path.suffix == ".j2":
+        if sql_path.name.startswith("fbref_"):
+            import jinja2
+
+            env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+            return env.from_string(sql_path.read_text(encoding="utf-8")).render(
+                control_run_id="00000000-0000-0000-0000-000000000000",
+                season_slugs=None,
+            )
         mc = _load_medallion_config()
         # Pass every known alias-VALUES context; render_sql_template ignores
         # unused keys, so one call covers team / referee / manager templates alike.
