@@ -856,3 +856,169 @@ def test_upsert_scope_all_arrow_types_null_handling_and_nan_rejection(tmp_path):
     assert by_id[10]["note"] == "populated"
     assert by_id[20]["xg_f64"] == 1.75
     assert by_id[20]["note"] == "neighbor"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("encoding", ["DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
+def test_delta_positional_delete_file_fallback_and_load_table_e2e(
+    tmp_path, monkeypatch, encoding
+):
+    """Trino Parquet v2 delta positional delete files work end-to-end via scan_table/load_table."""
+    from types import SimpleNamespace
+
+    import pyarrow.parquet as pq
+    import pyiceberg.io.pyarrow as pio
+    from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
+    from pyiceberg.manifest import DataFile, DataFileContent, FileFormat
+    from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC
+    from pyiceberg.schema import Schema
+    from pyiceberg.table import FileScanTask
+    from pyiceberg.table.name_mapping import create_mapping_from_schema
+    from pyiceberg.types import LongType, NestedField, StringType
+
+    from scrapers.base import pyiceberg_writer as mod
+
+    data_path = tmp_path / f"part-000-{encoding}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array([10, 20, 30, 40, 50], type=pa.int64()),
+                "name": pa.array(["a", "b", "c", "d", "e"], type=pa.string()),
+            }
+        ),
+        data_path,
+    )
+
+    delete_path = tmp_path / f"trino-pos-delete-{encoding}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "file_path": pa.array(
+                    [str(data_path), str(data_path), "s3://warehouse/other.parquet"],
+                    type=pa.string(),
+                ),
+                "pos": pa.array([1, 3, 0], type=pa.int64()),
+            }
+        ),
+        delete_path,
+        use_dictionary=False,
+        data_page_version="2.0",
+        column_encoding={"file_path": encoding},
+    )
+
+    io = PyArrowFileIO()
+    data_df = DataFile.from_args(
+        content=DataFileContent.DATA,
+        file_path=str(data_path),
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=5,
+        file_size_in_bytes=data_path.stat().st_size,
+    )
+    delete_df = DataFile.from_args(
+        content=DataFileContent.POSITION_DELETES,
+        file_path=str(delete_path),
+        file_format=FileFormat.PARQUET,
+        partition={},
+        record_count=3,
+        file_size_in_bytes=delete_path.stat().st_size,
+    )
+    data_df._spec_id = 0
+    delete_df._spec_id = 0
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "name", StringType(), required=False),
+    )
+    mapping = create_mapping_from_schema(schema)
+
+    class _FakeTable:
+        def scan(self, **kwargs):
+            task = FileScanTask(data_file=data_df, delete_files={delete_df})
+            arrow_scan = ArrowScan(
+                table_metadata=SimpleNamespace(
+                    schema=lambda: schema,
+                    format_version=2,
+                    name_mapping=lambda: mapping,
+                    specs=lambda: {0: UNPARTITIONED_PARTITION_SPEC},
+                    properties={},
+                ),
+                io=io,
+                projected_schema=schema,
+                row_filter=pio.AlwaysTrue(),
+            )
+            return SimpleNamespace(to_arrow=lambda: arrow_scan.to_table([task]))
+
+    class _FakeCatalog:
+        def load_table(self, identifier):
+            assert identifier == "bronze.sofascore_venue"
+            return _FakeTable()
+
+    # Reset install state so load_table() itself MUST install the compat wrapper
+    orig = getattr(pio._read_deletes, "__wrapped__", pio._read_deletes)
+    monkeypatch.setattr(pio, "_read_deletes", orig)
+    monkeypatch.setattr(mod, "_DELETE_COMPAT_INSTALLED", False)
+
+    writer = PyIcebergBronzeWriter(catalog_factory=lambda: _FakeCatalog())
+    result = writer.scan_table("bronze", "sofascore_venue")
+    assert result.column("id").to_pylist() == [10, 30, 50]
+    assert result.column("name").to_pylist() == ["a", "c", "e"]
+
+    # Idempotency: a second load_table() call keeps the exact same wrapper installed
+    wrapped = pio._read_deletes
+    writer.load_table("bronze", "sofascore_venue")
+    assert pio._read_deletes is wrapped
+
+
+@pytest.mark.unit
+def test_delta_length_delete_fallback_preserves_unrelated_oserror_and_empty_file(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import pyarrow.parquet as pq
+    import pyiceberg.io.pyarrow as pio
+    from pyiceberg.io.pyarrow import PyArrowFileIO
+    from pyiceberg.manifest import FileFormat
+
+    from scrapers.base import pyiceberg_writer as mod
+
+    empty_delete_path = tmp_path / "empty-pos-delete.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "file_path": pa.array([], type=pa.string()),
+                "pos": pa.array([], type=pa.int64()),
+            }
+        ),
+        empty_delete_path,
+        use_dictionary=False,
+        data_page_version="2.0",
+    )
+
+    seen_extra = []
+
+    def failing_orig(io, data_file, *args, **kwargs):
+        if args or kwargs:
+            seen_extra.append((args, kwargs))
+            return {"forwarded": True}
+        if data_file.file_path == str(empty_delete_path):
+            raise OSError("Not yet implemented: DecodeArrow of DictAccumulator for DeltaLengthByteArrayDecoder.")
+        raise OSError("S3 connection reset")
+
+    monkeypatch.setattr(pio, "_read_deletes", failing_orig)
+    monkeypatch.setattr(mod, "_DELETE_COMPAT_INSTALLED", False)
+    mod._ensure_pyiceberg_delta_delete_compat()
+
+    io = PyArrowFileIO()
+    assert (
+        pio._read_deletes(
+            io, SimpleNamespace(file_format=FileFormat.PARQUET, file_path=str(empty_delete_path))
+        )
+        == {}
+    )
+    assert pio._read_deletes(io, SimpleNamespace(), "extra", flag=True) == {"forwarded": True}
+    assert seen_extra == [(("extra",), {"flag": True})]
+    with pytest.raises(OSError, match="S3 connection reset"):
+        pio._read_deletes(
+            io, SimpleNamespace(file_format=FileFormat.PARQUET, file_path="/nonexistent.parquet")
+        )
