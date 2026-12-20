@@ -3147,6 +3147,11 @@ class _DeferredSeasonFieldsWriter:
         self._sink = sink
         self.catalog = catalog
 
+    def uses_pyiceberg(self, *, database: str, table: str) -> bool:
+        from scrapers.sofascore.iceberg_writer import BRONZE_PYICEBERG_TABLES
+
+        return database == "bronze" and table in BRONZE_PYICEBERG_TABLES
+
     def write_dataframe(
         self,
         df,
@@ -3746,7 +3751,10 @@ def _run_season_capture_engine(
             leagues=[league], seasons=[season]
         ) as scraper, lock_ctx:
             if use_deferred:
-                scraper._iceberg_writer = _DeferredSeasonFieldsWriter(deferred_writes)
+                scraper._iceberg_writer = _DeferredSeasonFieldsWriter(
+                    deferred_writes,
+                    catalog=getattr(scraper._iceberg_writer, "catalog", "iceberg"),
+                )
             # The season endpoints are one atomic logical capture. Even a
             # compatibility ``--entity schedule``/``league_table`` invocation
             # publishes both normalized datasets before their shared manifest

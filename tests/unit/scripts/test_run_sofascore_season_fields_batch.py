@@ -349,6 +349,9 @@ def test_dag_refresh_season_fields_uses_batched_outcomes_for_backoff(
     monkeypatch, tmp_path
 ):
     import subprocess
+    from tests.unit.dags.conftest import _install_airflow_stubs
+
+    _install_airflow_stubs()
     from dags import dag_refresh_sofascore_all_mens as refresh
 
     now = datetime(2026, 12, 20, 15, 0, tzinfo=timezone.utc)
@@ -435,3 +438,330 @@ def test_dag_refresh_season_fields_uses_batched_outcomes_for_backoff(
     assert stop_reason == "time_budget"
     assert len(timeout_outcomes) == 2
     assert all(o["status"] == "timeout" and o["exit_code"] is None for o in timeout_outcomes)
+
+
+@pytest.mark.unit
+def test_execute_season_fields_batch_end_to_end_real_overlays_and_deferred_writer(
+    monkeypatch, tmp_path
+):
+    """End-to-end multi-scope test exercising real render_scope_overlays,
+    prepare_workload_plan, run_capture(..., deferred_writes=...),
+    _DeferredSeasonFieldsWriter.uses_pyiceberg, and in-process medallion_config
+    switching across a split_year (SS-17/2627) and a single_year (SS-325/2026) scope.
+    """
+    import hashlib
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore import iceberg_writer as ss_writer_mod
+    from scrapers.sofascore.all_mens_campaign import _scope_digest
+    from scrapers.sofascore.raw_store import RawPayloadStore
+    from scrapers.sofascore.season_pipeline import (
+        build_cup_trees_spec,
+        build_participants_spec,
+        build_rounds_spec,
+        build_standings_total_spec,
+    )
+    from tests.unit.scripts.test_prepare_sofascore_workload import TOKEN
+
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(
+        TrinoTableManager,
+        "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    monkeypatch.setattr(
+        "utils.proxy_traffic.record_traffic_run", lambda *a, **kw: False
+    )
+    # Bypass Postgres season_capture_lock in offline unit test environment.
+    monkeypatch.setattr(
+        "scrapers.sofascore.writer_lock.season_capture_lock",
+        lambda *a, **kw: contextmanager(lambda: (yield True))(),
+    )
+
+    pywriter, writer, manifest_store = _make_local_iceberg(tmp_path)
+    monkeypatch.setattr(
+        ss_writer_mod,
+        "get_sofascore_pyiceberg_writer",
+        lambda **kw: pywriter,
+    )
+
+    repo_root = Path(__file__).resolve().parents[3]
+    policy_src = repo_root / "configs" / "sofascore" / "workload_policy.json"
+    artifact_path = tmp_path / "workload_policy.json"
+    artifact_bytes = policy_src.read_bytes()
+    artifact_path.write_bytes(artifact_bytes)
+    artifact_id = hashlib.sha256(artifact_bytes).hexdigest()
+
+    monkeypatch.setenv("SOFASCORE_PROXY_BUDGET_ARTIFACT_ID", artifact_id)
+    monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
+    freshness = "season-fields-" + datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    raw_dir = tmp_path / "raw_store"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_uri = raw_dir.as_uri()
+    raw_store = RawPayloadStore.from_uri(raw_uri)
+    fixtures_dir = repo_root / "tests" / "fixtures"
+    fixture_bodies = {
+        "standings_total": (fixtures_dir / "sofascore_season_76986_standings_total.json").read_bytes(),
+        "rounds": (fixtures_dir / "sofascore_season_76986_rounds.json").read_bytes(),
+        "cup_trees": (fixtures_dir / "sofascore_season_76986_cup_trees.json").read_bytes(),
+        "participants": (fixtures_dir / "sofascore_season_76986_participants.json").read_bytes(),
+    }
+
+    for tid, sid in ((17, 61627), (325, 90001)):
+        for builder in (
+            build_standings_total_spec,
+            build_rounds_spec,
+            build_cup_trees_spec,
+            build_participants_spec,
+        ):
+            spec = builder(
+                source_tournament_id=str(tid),
+                source_season_id=str(sid),
+                freshness_key=freshness,
+                paid_proxy=False,
+            )
+            raw_store.store_bytes(
+                spec.raw_target,
+                fixture_bodies[spec.key.endpoint],
+                request_url=spec.url,
+                http_status=200,
+                response_headers={"content-type": "application/json"},
+            )
+
+    def make_real_scope(
+        tid: int,
+        sid: int,
+        *,
+        name: str,
+        slug: str,
+        canonical: str,
+        season_format: str,
+        source_name: str,
+    ) -> dict:
+        scope = {
+            "snapshot_id": "s" * 64,
+            "campaign_id": "c" * 64,
+            "policy_id": "p" * 64,
+            "tournament_id": tid,
+            "source_season_id": sid,
+            "capture_key": f"SS-{tid}",
+            "name": name,
+            "slug": slug,
+            "page_path": f"football/test-country/{slug}",
+            "category": {"id": 1, "name": "TestCountry", "slug": "test-country"},
+            "kind": "league",
+            "classification": {
+                "sport": "football",
+                "gender": "male",
+                "age_group": "adult",
+                "team_level": "first_team",
+                "status": "source_confirmed_adult_men",
+                "exclusion_reasons": [],
+                "evidence": [
+                    {
+                        "type": "source_metadata",
+                        "endpoint": f"/unique-tournament/{tid}",
+                        "field": "gender",
+                        "value": "M",
+                    }
+                ],
+            },
+            "eligibility_review": {
+                "status": "approved",
+                "reviewed_by": "owner",
+                "reviewed_at": "2026-08-21T00:00:00Z",
+                "confirmed": {
+                    "sport": "football",
+                    "gender": "male",
+                    "age_group": "adult",
+                    "team_level": "first_team",
+                    "professional": True,
+                },
+            },
+            "source_name": source_name,
+            "canonical_season": canonical,
+            "season_format": season_format,
+            "team_count": 20,
+            "team_count_evidence": {
+                "count": 20,
+                "endpoint": f"/unique-tournament/{tid}/season/{sid}/standings/total",
+            },
+        }
+        scope["scope_digest"] = _scope_digest(scope)
+        scope["shared_source_season_ids"] = ()
+        return scope
+
+    scopes_by_pair = {
+        (17, 61627): make_real_scope(
+            17,
+            61627,
+            name="Premier League",
+            slug="premier-league",
+            canonical="2627",
+            season_format="split_year",
+            source_name="26/27",
+        ),
+        (325, 90001): make_real_scope(
+            325,
+            90001,
+            name="Brasileirao Serie A",
+            slug="brasileirao-serie-a",
+            canonical="2026",
+            season_format="single_year",
+            source_name="2026",
+        ),
+    }
+
+    monkeypatch.setattr(
+        batch_mod,
+        "load_exact_scope",
+        lambda *a, tournament_id, source_season_id, **kw: dict(
+            scopes_by_pair[(tournament_id, source_season_id)]
+        ),
+    )
+
+    env1 = {
+        **_make_env(tmp_path, 17, 61627, season="2627"),
+        "SOFASCORE_WORKLOAD_ARTIFACT": str(artifact_path),
+        "SOFASCORE_RAW_STORE_URI": raw_uri,
+    }
+    env2 = {
+        **_make_env(tmp_path, 325, 90001, season="2026"),
+        "SOFASCORE_WORKLOAD_ARTIFACT": str(artifact_path),
+        "SOFASCORE_RAW_STORE_URI": raw_uri,
+    }
+
+    lock_acquisitions = []
+
+    @contextmanager
+    def fake_lock():
+        lock_acquisitions.append(1)
+        yield True
+
+    summary = batch_mod.execute_season_fields_batch(
+        [env1, env2],
+        deadline_epoch=9999999999.0,
+        commit_deadline_epoch=9999999999.0,
+        manifest_store=manifest_store,
+        iceberg_writer=writer,
+        lock_factory=fake_lock,
+        dq_runner=lambda scope, phases, require_complete=False: {
+            "status": "success",
+            "checks": 65,
+            "violations": [],
+            "errors": [],
+        },
+    )
+
+    assert summary["stop_reason"] == "completed"
+    assert len(summary["outcomes"]) == 2
+    assert all(o["exit_code"] == 0 for o in summary["outcomes"]), summary["outcomes"]
+    assert all(o["league_table_rows"] == 4 and o["rounds_rows"] == 3 for o in summary["outcomes"])
+    assert len(lock_acquisitions) == 1
+
+    # Verify both split_year (SS-17/2627) and single_year (SS-325/2026) rows landed
+    # with exact canonical season labels in all 4 Bronze tables + ops manifest!
+    lt_rows = pywriter.scan_table("bronze", "sofascore_league_table").to_pylist()
+    rounds_rows = pywriter.scan_table("bronze", "sofascore_rounds").to_pylist()
+    cup_rows = pywriter.scan_table("bronze", "sofascore_cup_trees").to_pylist()
+    part_rows = pywriter.scan_table("bronze", "sofascore_participants").to_pylist()
+    manifest_rows = pywriter.scan_table("ops", "sofascore_capture_manifest").to_pylist()
+
+    assert {(r["league"], r["season"]) for r in lt_rows} == {("SS-17", "2627"), ("SS-325", "2026")}
+    assert {(r["league"], r["season"]) for r in rounds_rows} == {("SS-17", "2627"), ("SS-325", "2026")}
+    assert len(lt_rows) == 8
+    assert len(rounds_rows) == 6
+    assert len(cup_rows) == 4
+    assert len(part_rows) == 4
+    assert len(manifest_rows) == 8
+
+
+@pytest.mark.unit
+def test_execute_season_fields_batch_bounds_commit_lock_deadline_and_dq_details(
+    monkeypatch, tmp_path
+):
+    import os
+    from dags.scripts.run_sofascore_scope_cycle import SCOPE_DEADLINE_ENV
+
+    pywriter, writer, manifest_store = _make_local_iceberg(tmp_path)
+    envs = [_make_env(tmp_path, 17, 61627)]
+
+    monkeypatch.setattr(
+        batch_mod,
+        "load_exact_scope",
+        lambda *a, tournament_id, source_season_id, **kw: {
+            "snapshot_id": "s" * 64,
+            "campaign_id": "c" * 64,
+            "scope_digest": f"d-{tournament_id}",
+            "tournament_id": tournament_id,
+            "source_season_id": source_season_id,
+            "capture_key": f"SS-{tournament_id}",
+            "canonical_season": "2627",
+        },
+    )
+    monkeypatch.setattr(
+        batch_mod,
+        "render_scope_overlays",
+        lambda scope, dest: (
+            dest.mkdir(parents=True, exist_ok=True),
+            (dest / "t.json").write_text("{}", encoding="utf-8"),
+            (dest / "c.yaml").write_text("", encoding="utf-8"),
+            SimpleNamespace(registry_path=dest / "t.json", competitions_path=dest / "c.yaml"),
+        )[-1],
+    )
+    monkeypatch.setattr(
+        batch_mod,
+        "prepare_workload_plan",
+        lambda *, output_path, **kw: (output_path.write_text("{}", encoding="utf-8"), output_path)[-1],
+    )
+
+    def fake_run_capture(argv, *, manifest_store, deferred_writes):
+        out_file = Path(argv[argv.index("--output") + 1])
+        deferred_writes.append(
+            {
+                "df": pd.DataFrame([{"league": "SS-17", "season": "2627", "round_id": "1"}]),
+                "database": "bronze",
+                "table": "sofascore_rounds",
+                "partition_spec": [("league", "identity"), ("season", "identity")],
+                "mode": "append",
+                "add_metadata": True,
+                "source": "rounds",
+                "delete_filter": None,
+                "merge_keys": None,
+                "bulk_arrow": False,
+                "replace_partitions": ("league", "season"),
+                "min_replace_ratio": 0.9,
+                "replace_guard_key": None,
+            }
+        )
+        out_file.write_text(json.dumps({"rounds_rows": 1}))
+        return 0
+
+    monkeypatch.setattr(batch_mod, "run_capture", fake_run_capture)
+
+    observed_lock_deadline = []
+
+    @contextmanager
+    def checking_lock():
+        observed_lock_deadline.append(os.environ.get(SCOPE_DEADLINE_ENV))
+        yield True
+
+    summary = batch_mod.execute_season_fields_batch(
+        envs,
+        deadline_epoch=9999999990.0,
+        commit_deadline_epoch=9999999995.0,
+        manifest_store=manifest_store,
+        iceberg_writer=writer,
+        lock_factory=checking_lock,
+        dq_runner=lambda *a, **kw: {
+            "status": "failed",
+            "checks": 10,
+            "violations": [{"check": "standings_non_empty", "message": "0 rows"}],
+            "errors": [],
+        },
+    )
+
+    assert observed_lock_deadline == ["9999999995.0"]
+    assert os.environ.get(SCOPE_DEADLINE_ENV) is None
+    assert summary["outcomes"][0]["exit_code"] == 1
+    assert any("standings_non_empty: 0 rows" in e for e in summary["outcomes"][0]["errors"])

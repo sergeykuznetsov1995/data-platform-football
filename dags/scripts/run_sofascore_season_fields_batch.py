@@ -17,9 +17,11 @@ import logging
 import os
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import importlib
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 import pandas as pd
 
@@ -181,14 +183,93 @@ def _persist_scope_result(output_path: Path, result: dict[str, Any]) -> None:
         write_immutable(Path(directory) / "scope-attempts" / f"{attempt}.json", result)
 
 
+@contextmanager
+def _bind_scope_overlays(paths: Any) -> Iterator[None]:
+    """Rebind import-time medallion_config and SofaScoreCatalog globals for one scope overlay."""
+    from scrapers.sofascore import scraper as scraper_module
+    from scrapers.sofascore.catalog import SofaScoreCatalog
+
+    med_modules: list[tuple[Any, Any]] = []
+    for mod_name in ("dags.utils.medallion_config", "utils.medallion_config"):
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if all(mod is not existing for existing, _ in med_modules):
+            med_modules.append((mod, getattr(mod, "CONFIG_DIR", None)))
+
+    prev_catalog = scraper_module._SOFASCORE_CATALOG
+    prev_tmap = dict(scraper_module.SOFASCORE_TOURNAMENT_MAP)
+    prev_smap = dict(scraper_module.SOFASCORE_TOURNAMENT_SLUG)
+    medallion_dir = Path(paths.competitions_path).parent
+
+    try:
+        for mod, _ in med_modules:
+            mod.CONFIG_DIR = medallion_dir
+            reset = getattr(mod, "reset_cache", None)
+            if callable(reset):
+                reset()
+        try:
+            overlay_catalog = SofaScoreCatalog.load(paths.registry_path)
+        except Exception:
+            overlay_catalog = None
+        if overlay_catalog is not None:
+            scraper_module._SOFASCORE_CATALOG = overlay_catalog
+            scraper_module.SOFASCORE_TOURNAMENT_MAP.clear()
+            scraper_module.SOFASCORE_TOURNAMENT_MAP.update(
+                overlay_catalog.tournament_map(enabled_only=False)
+            )
+            scraper_module.SOFASCORE_TOURNAMENT_SLUG.clear()
+            scraper_module.SOFASCORE_TOURNAMENT_SLUG.update(
+                overlay_catalog.slug_map(enabled_only=False)
+            )
+        yield
+    finally:
+        for mod, prev_dir in med_modules:
+            if prev_dir is not None:
+                mod.CONFIG_DIR = prev_dir
+            reset = getattr(mod, "reset_cache", None)
+            if callable(reset):
+                reset()
+        scraper_module._SOFASCORE_CATALOG = prev_catalog
+        scraper_module.SOFASCORE_TOURNAMENT_MAP.clear()
+        scraper_module.SOFASCORE_TOURNAMENT_MAP.update(prev_tmap)
+        scraper_module.SOFASCORE_TOURNAMENT_SLUG.clear()
+        scraper_module.SOFASCORE_TOURNAMENT_SLUG.update(prev_smap)
+
+
+def _summarize_bronze_dq_failure(report: Any) -> str:
+    details: list[str] = []
+    if isinstance(report, Mapping):
+        for key in ("violations", "errors"):
+            for item in report.get(key) or []:
+                if isinstance(item, Mapping):
+                    details.append(
+                        f"{item.get('check') or item.get('table') or key}: "
+                        f"{item.get('message') or item.get('detail') or item}"
+                    )
+                else:
+                    details.append(str(item))
+    if details:
+        return "; ".join(details[:5])
+    if isinstance(report, Mapping):
+        return f"status={report.get('status')!r}"
+    return f"unexpected report {type(report).__name__}"
+
+
 def _isolate_replace_guard_failures(
     writer: SofaScoreIcebergWriter,
     staged: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], str]]]:
     """Pre-check replace_partitions min_replace_ratio per scope so one bad scope cannot fail the batch."""
+    from pyiceberg.exceptions import NoSuchTableError
+    from scrapers.sofascore.iceberg_writer import _is_null_like, _normalize_compare_value
+
     if not writer.uses_pyiceberg(database="bronze", table="sofascore_rounds"):
         return staged, []
 
+    rejected_indices: dict[int, str] = {}
+    seen_table_scopes: set[tuple[str, str, tuple[Any, ...]]] = set()
     replace_checks: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for idx, item in enumerate(staged):
         for w in item["writes"]:
@@ -196,37 +277,80 @@ def _isolate_replace_guard_failures(
                 df: pd.DataFrame = w["df"]
                 pcols = tuple(w["replace_partitions"])
                 sf = {col: str(df.iloc[0][col]) for col in pcols}
+                dedup_key = (
+                    str(w["database"]),
+                    str(w["table"]),
+                    tuple(_normalize_scalar(sf[c]) for c in pcols),
+                )
+                if dedup_key in seen_table_scopes:
+                    rejected_indices[idx] = (
+                        f"{REPLACE_GUARD_MARKER}: duplicate replace_partitions scope {sf} "
+                        f"for iceberg.{w['database']}.{w['table']}"
+                    )
+                    continue
+                seen_table_scopes.add(dedup_key)
                 replace_checks.append((idx, w, sf))
 
-    if not replace_checks:
+    if not replace_checks and not rejected_indices:
         return staged, []
 
     pywriter = writer._get_pyiceberg_writer()
-    rejected_indices: dict[int, str] = {}
-    by_table: dict[tuple[str, str, tuple[str, ...]], list[tuple[int, dict[str, Any], dict[str, Any]]]] = {}
+    by_table: dict[
+        tuple[str, str, tuple[str, ...]],
+        list[tuple[int, dict[str, Any], dict[str, Any]]],
+    ] = {}
     for idx, w, sf in replace_checks:
+        if idx in rejected_indices:
+            continue
         key = (w["database"], w["table"], tuple(w["replace_partitions"]))
         by_table.setdefault(key, []).append((idx, w, sf))
 
     for (database, table, pcols), entries in by_table.items():
         try:
             target = pywriter.load_table(database, table)
-        except Exception:
+        except NoSuchTableError:
             continue
+        guard_keys = {
+            str(w["replace_guard_key"])
+            for _, w, _ in entries
+            if w.get("replace_guard_key") is not None
+        }
+        select_cols = tuple(dict.fromkeys((*pcols, *sorted(guard_keys))))
         or_expr = _or_expressions([scope_filter_expression(sf) for _, _, sf in entries])
-        existing_arrow = target.scan(row_filter=or_expr, selected_fields=pcols).to_arrow()
+        existing_arrow = target.scan(
+            row_filter=or_expr, selected_fields=select_cols
+        ).to_arrow()
         counts_by_scope: dict[tuple[Any, ...], int] = {}
+        distinct_by_scope_key: dict[tuple[tuple[Any, ...], str], set[Any]] = {}
         if existing_arrow.num_rows > 0:
-            cols = {c: existing_arrow[c].to_pylist() for c in pcols}
+            cols = {c: existing_arrow[c].to_pylist() for c in select_cols}
             for r_i in range(existing_arrow.num_rows):
                 sk = tuple(_normalize_scalar(cols[c][r_i]) for c in pcols)
                 counts_by_scope[sk] = counts_by_scope.get(sk, 0) + 1
+                for gk in guard_keys:
+                    val = cols[gk][r_i]
+                    if not _is_null_like(val):
+                        distinct_by_scope_key.setdefault((sk, gk), set()).add(
+                            _normalize_compare_value(val)
+                        )
 
         for idx, w, sf in entries:
             sk = tuple(_normalize_scalar(sf[c]) for c in pcols)
-            ext_cnt = counts_by_scope.get(sk, 0)
             ratio = float(w["min_replace_ratio"])
-            new_cnt = len(w["df"])
+            gk = w.get("replace_guard_key")
+            if gk is not None:
+                ext_vals = distinct_by_scope_key.get((sk, str(gk)), set())
+                ext_cnt = len(ext_vals)
+                new_cnt = len(
+                    {
+                        _normalize_compare_value(v)
+                        for v in w["df"][str(gk)].tolist()
+                        if not _is_null_like(v)
+                    }
+                )
+            else:
+                ext_cnt = counts_by_scope.get(sk, 0)
+                new_cnt = len(w["df"])
             if ext_cnt > 0 and new_cnt < ratio * ext_cnt:
                 rejected_indices[idx] = (
                     f"{REPLACE_GUARD_MARKER}: iceberg.{database}.{table}: "
@@ -243,6 +367,7 @@ def execute_season_fields_batch(
     envs: Sequence[Mapping[str, str]],
     *,
     deadline_epoch: float,
+    commit_deadline_epoch: Optional[float] = None,
     manifest_store: Optional[ManifestStore] = None,
     iceberg_writer: Optional[SofaScoreIcebergWriter] = None,
     lock_factory=bronze_writer_lock,
@@ -253,6 +378,9 @@ def execute_season_fields_batch(
         manifest_store if manifest_store is not None else build_manifest_store("trino")
     )
     writer = iceberg_writer if iceberg_writer is not None else SofaScoreIcebergWriter()
+    use_deferred = bool(
+        writer.uses_pyiceberg(database="bronze", table="sofascore_rounds")
+    )
 
     outcomes_by_idx: dict[int, dict[str, Any]] = {}
     staged: list[dict[str, Any]] = []
@@ -281,6 +409,8 @@ def execute_season_fields_batch(
         output_dir.mkdir(parents=True, exist_ok=True)
         timeout_s = max(60, int(env.get("SOFASCORE_SCOPE_TIMEOUT_S", "600")))
         scope_deadline = time.time() + float(timeout_s)
+        if commit_deadline_epoch is not None:
+            scope_deadline = min(scope_deadline, float(commit_deadline_epoch))
 
         previous_env = {k: os.environ.get(k) for k in (*saved_env_keys, *env.keys())}
         result: dict[str, Any] = {
@@ -340,56 +470,61 @@ def execute_season_fields_batch(
             )
 
             trino_accounting.reset()
-            staging_store = _ScopedStagingManifestStore(backing_store)
-            plan_path = prepare_workload_plan(
-                dag_id="dag_refresh_sofascore_all_mens",
-                base_run_id=run_id,
-                phase="season_fields",
-                competition_seasons=[
-                    CompetitionSeason(
-                        str(scope["capture_key"]), str(scope["canonical_season"])
-                    )
-                ],
-                artifact_path=env["SOFASCORE_WORKLOAD_ARTIFACT"],
-                output_path=output_dir / "season_fields-plan.json",
-                raw_store_uri=scope.get("raw_store_uri"),
-                manifest_backend="trino",
-                manifest_store=staging_store,
-                force_replace=False,
-                allow_inactive_season=True,
-                season_freshness_key=None,
-                season_evidence="pages",
-                players_force=True,
+            staging_store = (
+                _ScopedStagingManifestStore(backing_store)
+                if use_deferred
+                else backing_store
             )
-
-            report_path = output_dir / "season_fields.json"
-            report_path.unlink(missing_ok=True)
-            argv = [
-                "--entity",
-                "season_fields",
-                "--league",
-                str(scope["capture_key"]),
-                "--canonical-season",
-                str(scope["canonical_season"]),
-                "--allow-inactive-season",
-                "--manifest-backend",
-                "trino",
-                "--workload-plan",
-                str(plan_path),
-                "--output",
-                str(report_path),
-            ]
-            if scope.get("raw_store_uri"):
-                argv.extend(["--raw-store-uri", str(scope["raw_store_uri"])])
-
-            scope_writes: list[dict[str, Any]] = []
-            code = int(
-                run_capture(
-                    argv,
+            with _bind_scope_overlays(paths):
+                plan_path = prepare_workload_plan(
+                    dag_id="dag_refresh_sofascore_all_mens",
+                    base_run_id=run_id,
+                    phase="season_fields",
+                    competition_seasons=[
+                        CompetitionSeason(
+                            str(scope["capture_key"]), str(scope["canonical_season"])
+                        )
+                    ],
+                    artifact_path=env["SOFASCORE_WORKLOAD_ARTIFACT"],
+                    output_path=output_dir / "season_fields-plan.json",
+                    raw_store_uri=scope.get("raw_store_uri"),
+                    manifest_backend="trino",
                     manifest_store=staging_store,
-                    deferred_writes=scope_writes,
+                    force_replace=False,
+                    allow_inactive_season=True,
+                    season_freshness_key=None,
+                    season_evidence="pages",
+                    players_force=True,
                 )
-            )
+
+                report_path = output_dir / "season_fields.json"
+                report_path.unlink(missing_ok=True)
+                argv = [
+                    "--entity",
+                    "season_fields",
+                    "--league",
+                    str(scope["capture_key"]),
+                    "--canonical-season",
+                    str(scope["canonical_season"]),
+                    "--allow-inactive-season",
+                    "--manifest-backend",
+                    "trino",
+                    "--workload-plan",
+                    str(plan_path),
+                    "--output",
+                    str(report_path),
+                ]
+                if scope.get("raw_store_uri"):
+                    argv.extend(["--raw-store-uri", str(scope["raw_store_uri"])])
+
+                scope_writes: list[dict[str, Any]] = []
+                code = int(
+                    run_capture(
+                        argv,
+                        manifest_store=staging_store,
+                        deferred_writes=scope_writes if use_deferred else None,
+                    )
+                )
             report = _phase_report(report_path)
             report.setdefault("trino_queries", trino_accounting.snapshot())
             phase_status = "success" if code == 0 else "failed"
@@ -429,7 +564,11 @@ def execute_season_fields_batch(
                     "output_path": output_path,
                     "scope_started": scope_started,
                     "writes": scope_writes,
-                    "dirty_manifests": list(staging_store.dirty_records.values()),
+                    "dirty_manifests": (
+                        list(staging_store.dirty_records.values())
+                        if isinstance(staging_store, _ScopedStagingManifestStore)
+                        else []
+                    ),
                 }
             )
         except Exception as exc:
@@ -459,6 +598,9 @@ def execute_season_fields_batch(
             item["writes"] or item["dirty_manifests"] for item in staged
         )
         if has_any_mutation:
+            prev_lock_deadline = os.environ.get(SCOPE_DEADLINE_ENV)
+            if commit_deadline_epoch is not None:
+                os.environ[SCOPE_DEADLINE_ENV] = str(float(commit_deadline_epoch))
             try:
                 with lock_factory():
                     valid_staged, guard_rejected = _isolate_replace_guard_failures(
@@ -566,6 +708,11 @@ def execute_season_fields_batch(
                         elapsed_s=res["elapsed_s"],
                     )
                 committed_items = []
+            finally:
+                if prev_lock_deadline is None:
+                    os.environ.pop(SCOPE_DEADLINE_ENV, None)
+                else:
+                    os.environ[SCOPE_DEADLINE_ENV] = prev_lock_deadline
         else:
             committed_items = staged
 
@@ -589,7 +736,9 @@ def execute_season_fields_batch(
             res["bronze_dq"] = dq_report
         if not (isinstance(dq_report, Mapping) and dq_report.get("status") == "success"):
             res["status"] = "failed"
-            res["errors"].append("Bronze DQ failed")
+            res["errors"].append(
+                f"Bronze DQ failed: {_summarize_bronze_dq_failure(dq_report)}"
+            )
             exit_code = 1
 
         _persist_scope_result(item["output_path"], res)
@@ -616,6 +765,13 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         help="Wall-clock epoch seconds after which no new scopes are started.",
     )
+    parser.add_argument(
+        "--commit-deadline-epoch",
+        required=False,
+        default=None,
+        type=float,
+        help="Optional hard wall-clock epoch seconds bounding Phase 2 writer lock wait.",
+    )
     return parser
 
 
@@ -626,6 +782,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary = execute_season_fields_batch(
         envs,
         deadline_epoch=float(args.deadline_epoch),
+        commit_deadline_epoch=(
+            float(args.commit_deadline_epoch)
+            if args.commit_deadline_epoch is not None
+            else None
+        ),
     )
     _atomic_json(Path(args.output), summary)
     return 0

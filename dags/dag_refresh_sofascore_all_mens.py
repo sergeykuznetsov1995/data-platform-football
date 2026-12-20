@@ -676,6 +676,7 @@ def _execute_season_fields_batch(
             json.dumps({"envs": list(envs)}, ensure_ascii=False),
             encoding="utf-8",
         )
+        commit_deadline_epoch = time.time() + max(60.0, float(total_timeout_s) - 30.0)
         command = [
             "/opt/legacy-scraper-venv/bin/python",
             "/opt/airflow/dags/scripts/run_sofascore_season_fields_batch.py",
@@ -685,6 +686,8 @@ def _execute_season_fields_batch(
             str(out_path),
             "--deadline-epoch",
             f"{capture_deadline_epoch:.3f}",
+            "--commit-deadline-epoch",
+            f"{commit_deadline_epoch:.3f}",
         ]
         try:
             returncode, stderr_text = _run_grouped_subprocess(
