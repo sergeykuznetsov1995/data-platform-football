@@ -1331,6 +1331,12 @@ def test_commit_upsert_scopes_batches_mixed_updates_pure_inserts_and_idempotency
     assert res_idem_plus_pure.committed is True
     assert res_idem_plus_pure.rows_written == 1
     assert calls == ["append"]
+    after_pure = writer.scan_table("bronze", "attendance").to_pylist()
+    assert len(after_pure) == 8
+    assert {(r["competition_id"], r["club_id"]): r["spectators"] for r in after_pure if r["competition_id"] in {"DE1", "NL1"}} == {
+        ("DE1", "27"): 75000,
+        ("NL1", "610"): 55000,
+    }
 
     # 5. Validation: duplicate scope filters and mismatched scope columns fail closed
     with pytest.raises(ValueError, match="duplicate scope_filter"):

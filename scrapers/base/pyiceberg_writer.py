@@ -753,7 +753,7 @@ class PyIcebergBronzeWriter:
         table: str,
         natural_key: Sequence[str],
         source: str,
-        batch_id: Optional[str] = None,
+        batch_id: str | None = None,
         dedup_policy: DedupPolicy = "keep_last",
         compare_ignore_columns: Sequence[str] = DEFAULT_COMPARE_IGNORE_COLUMNS,
     ) -> WriteResult:
@@ -812,10 +812,9 @@ class PyIcebergBronzeWriter:
                 ),
             )
 
-        scope_cols: Optional[tuple[str, ...]] = None
+        scope_cols: tuple[str, ...] | None = None
         prepared_scopes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
         rows_input = 0
-        rows_deduped = 0
         for raw_filter, raw_rows in scopes:
             if not raw_filter:
                 raise ValueError("upsert_scope requires a non-empty scope_filter")
@@ -848,7 +847,6 @@ class PyIcebergBronzeWriter:
                             f"upsert_scope row[{idx}] scope column {col!r} must not be null/NaN"
                         )
                 _normalize_key_tuple(row, nk_tuple)
-            rows_deduped += len(deduped)
             prepared_scopes.append((sf, deduped))
 
         assert scope_cols is not None
@@ -865,7 +863,6 @@ class PyIcebergBronzeWriter:
                     dedup_policy=dedup_policy,
                     compare_ignore_columns=tuple(compare_ignore_columns),
                     rows_input=rows_input,
-                    rows_deduped=rows_deduped,
                     table_fqn=table_fqn,
                 )
             except CommitFailedException as exc:
@@ -901,7 +898,6 @@ class PyIcebergBronzeWriter:
         dedup_policy: DedupPolicy,
         compare_ignore_columns: tuple[str, ...],
         rows_input: int,
-        rows_deduped: int,
         table_fqn: str,
     ) -> WriteResult:
         from pyiceberg.io.pyarrow import schema_to_pyarrow
