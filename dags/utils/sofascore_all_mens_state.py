@@ -106,6 +106,33 @@ def refresh_timeout_headroom(seconds_per_match: int) -> int:
         * (REFRESH_ALLOCATION_OVERRUN_FACTOR - 1)
         + REFRESH_RUNNER_STOP_MARGIN_SECONDS
     )
+
+
+def late_recheck_min_timeout_s(
+    match_count: int,
+    seconds_per_match: int = DEFAULT_REFRESH_SECONDS_PER_MATCH,
+) -> int:
+    """Minimum scope timeout so allocation 0 fits run_sofascore_scraper's stop margin (#2768)."""
+    first_batch = max(1, min(int(match_count), REFRESH_ALLOCATION_MATCHES))
+    return (
+        REFRESH_RUNNER_STOP_MARGIN_SECONDS
+        + REFRESH_SCOPE_OVERHEAD_SECONDS
+        + first_batch * int(seconds_per_match) * REFRESH_ALLOCATION_OVERRUN_FACTOR
+        + 60
+    )
+
+
+def late_recheck_recommended_timeout_s(
+    match_count: int,
+    seconds_per_match: int = DEFAULT_REFRESH_SECONDS_PER_MATCH,
+) -> int:
+    """Recommended scope timeout covering all allocations plus runner stop margin (#2768)."""
+    n = max(1, int(match_count))
+    estimate = REFRESH_SCOPE_OVERHEAD_SECONDS + n * int(seconds_per_match)
+    return max(
+        late_recheck_min_timeout_s(n, seconds_per_match),
+        int(estimate * 1.5) + REFRESH_RUNNER_STOP_MARGIN_SECONDS + 60,
+    )
 # Per-match byte ceiling of the SIGNED workload policy (``match_batch_25_*``:
 # ``hard_task_bytes`` 1 233 561 for 25 matches).  The policy file is signed and
 # is not edited here; the ceiling is derived from its own number.
@@ -1188,6 +1215,82 @@ def plan_season_fields_batch(
     return planned, unresolved
 
 
+def plan_late_recheck_batch(
+    snapshot: Mapping[str, Any],
+    candidates: Sequence[Any],
+    *,
+    scope_timeout_s: int,
+    snapshot_path: str = "/opt/airflow/runtime/sofascore/all-men/snapshot.json",
+    policy_path: str = "/opt/airflow/configs/sofascore/all_mens_campaign.json",
+    result_dir: str = DEFAULT_REFRESH_RESULT_DIR,
+    workload_artifact: str = (
+        "/opt/airflow/runtime/sofascore/proxy_budget_canary.json"
+    ),
+    dag_run_id: str = "manual",
+    task_env: Mapping[str, str] | None = None,
+) -> tuple[list[dict[str, str]], list[tuple[str, str, int]]]:
+    """#2768: scope-task envs for bounded post-maturity late-Opta rechecks."""
+
+    if (
+        isinstance(scope_timeout_s, bool)
+        or not isinstance(scope_timeout_s, int)
+        or scope_timeout_s <= 0
+    ):
+        raise CampaignPlanningError("scope_timeout_s must be a positive integer")
+    snapshot_id = str(snapshot.get("snapshot_id") or "")
+    if not snapshot_id or snapshot_id != _snapshot_digest(snapshot):
+        raise CampaignPlanningError("campaign snapshot digest mismatch")
+    campaign_id = str(snapshot.get("campaign_id") or "")
+    if not campaign_id:
+        raise CampaignPlanningError("campaign_id is missing")
+    by_sid: dict[tuple[str, int], tuple[int, Mapping[str, Any]]] = {}
+    for tournament_id, capture_key, seasons in _refresh_snapshot_tournaments(snapshot):
+        for season, season_id, _start_year, _canonical in _refresh_snapshot_seasons(
+            tournament_id, seasons, require_start_year=False
+        ):
+            by_sid.setdefault((capture_key, int(season_id)), (tournament_id, season))
+    lane_env = dict(task_env or {})
+    planned: list[dict[str, str]] = []
+    unresolved: list[tuple[str, str, int]] = []
+    for candidate in candidates:
+        league = str(candidate.league)
+        canonical = str(candidate.season)
+        sid = int(candidate.source_season_id)
+        match_ids = tuple(str(mid) for mid in candidate.match_ids)
+        if not match_ids:
+            continue
+        entry = by_sid.get((league, sid))
+        if entry is None:
+            logger.warning(
+                "late recheck scope %s/%s (season_id=%s) is not in snapshot; skipped",
+                league,
+                canonical,
+                sid,
+            )
+            unresolved.append((league, canonical, sid))
+            continue
+        tournament_id, season = entry
+        env = _scope_task_env(
+            "refresh",
+            snapshot_id=snapshot_id,
+            campaign_id=campaign_id,
+            tournament_id=tournament_id,
+            season=season,
+            lane_env=lane_env,
+            snapshot_path=snapshot_path,
+            policy_path=policy_path,
+            result_dir=result_dir,
+            workload_artifact=workload_artifact,
+            dag_run_id=dag_run_id,
+            part="recheck",
+        )
+        env["SOFASCORE_SCOPE_TIMEOUT_S"] = str(scope_timeout_s)
+        env["SOFASCORE_CAPTURE_KEY"] = league
+        env["SOFASCORE_RECHECK_MATCH_IDS_JSON"] = json.dumps(list(match_ids))
+        planned.append(env)
+    return planned, unresolved
+
+
 def plan_players_batch(
     snapshot: Mapping[str, Any],
     *,
@@ -1602,10 +1705,13 @@ __all__ = [
     "current_season_targets",
     "env_int",
     "is_quarantined_record",
+    "late_recheck_min_timeout_s",
+    "late_recheck_recommended_timeout_s",
     "mark_completed",
     "mark_completed_rejects",
     "mark_failed",
     "plan_historical_batch",
+    "plan_late_recheck_batch",
     "plan_players_batch",
     "plan_refresh_batch",
     "read_completed",

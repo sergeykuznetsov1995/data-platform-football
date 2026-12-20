@@ -438,6 +438,7 @@ def build_event_spec(
     endpoint: str,
     freshness_key: str,
     paid_proxy: bool,
+    allow_not_supported_404: bool = False,
 ) -> EndpointSpec:
     endpoint = str(endpoint)
     if endpoint not in EVENT_PATHS:
@@ -461,12 +462,15 @@ def build_event_spec(
         # Every event endpoint in the coverage contract is required for a
         # scheduled event, so before the final whistle a 404 means "not
         # published yet, retry later" and stays retryable. For a FINISHED
-        # match (freshness_key == 'final') the same 404 is the source stating
-        # it never published this endpoint and never will (#1039: historical
-        # seasons carry permanent lineups holes) — a terminal NOT_SUPPORTED
-        # that endpoint resume skips instead of retrying forever.
+        # match (freshness_key == 'final', or an explicit post-maturity repair
+        # recheck with allow_not_supported_404=True, #2768) the same 404 is the
+        # source stating it never published this endpoint and never will (#1039:
+        # historical seasons carry permanent lineups holes) — a terminal
+        # NOT_SUPPORTED that endpoint resume skips instead of retrying forever.
         not_supported_http_statuses=(
-            (404,) if str(freshness_key) == 'final' else ()
+            (404,)
+            if str(freshness_key) == 'final' or allow_not_supported_404
+            else ()
         ),
     )
 

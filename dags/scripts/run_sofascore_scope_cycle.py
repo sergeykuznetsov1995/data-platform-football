@@ -72,6 +72,23 @@ def _history_match_ids(environ=None) -> Optional[tuple[str, ...]]:
     return normalize_explicit_match_ids(values)
 
 
+def _recheck_match_ids(environ=None) -> Optional[tuple[str, ...]]:
+    """Read an explicit post-maturity recheck match universe (#2768)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("SOFASCORE_RECHECK_MATCH_IDS_JSON")
+    if raw is None:
+        return None
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SOFASCORE_RECHECK_MATCH_IDS_JSON must be a JSON array") from exc
+    if not isinstance(values, list):
+        raise ValueError("SOFASCORE_RECHECK_MATCH_IDS_JSON must be a JSON array")
+    from dags.scripts.prepare_sofascore_workload import normalize_explicit_match_ids
+
+    return normalize_explicit_match_ids(values)
+
+
 def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
@@ -227,6 +244,8 @@ def run_phase(
             players_force=True,
             **({"explicit_match_ids": scope["explicit_match_ids"]}
                if "explicit_match_ids" in scope else {}),
+            **({"recheck_match_ids": scope["recheck_match_ids"]}
+               if "recheck_match_ids" in scope else {}),
         )
     except PlayerEvidenceNotReady as exc:
         # #1374: the season's match evidence has not closed yet.  No plan was
@@ -353,10 +372,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "profiles are planned only for an already captured scope"
         )
     explicit_ids = _history_match_ids()
+    recheck_ids = _recheck_match_ids()
+    if explicit_ids is not None and recheck_ids is not None:
+        parser.error("history match IDs and recheck match IDs are mutually exclusive")
     if explicit_ids is not None and (
         args.phase != "matches" or args.season_evidence != "bronze" or args.force_replace
     ):
         parser.error("history match IDs require --phase matches --season-evidence bronze without --force-replace")
+    if recheck_ids is not None and (
+        args.phase != "matches" or args.season_evidence != "bronze" or not args.force_replace
+    ):
+        parser.error("recheck match IDs require --phase matches --season-evidence bronze with --force-replace")
     output_dir = Path(args.output_dir).resolve()
     output = Path(args.output).resolve()
     started = time.monotonic()
@@ -382,7 +408,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def _run_bronze_dq(status: str) -> bool:
         if scope is None or not result["phases"]:
             return True
-        require_complete = status == "success" and args.phase in {"matches", "all"}
+        # A subset post-maturity recheck (#2768) only revisits already-closed
+        # matches and must not fail full-season completeness when an unrelated
+        # match in the same active season finishes concurrently; all structural,
+        # PK, nullability and counter DQ checks still run unchanged.
+        require_complete = (
+            status == "success"
+            and args.phase in {"matches", "all"}
+            and recheck_ids is None
+        )
         try:
             report: Any = run_scope_bronze_dq(
                 scope, result["phases"], require_complete=require_complete
@@ -470,6 +504,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         })
         if explicit_ids is not None:
             scope["explicit_match_ids"] = explicit_ids
+        if recheck_ids is not None:
+            scope["recheck_match_ids"] = recheck_ids
         os.environ["SOFASCORE_REGISTRY_PATH"] = str(paths.registry_path)
         os.environ["MEDALLION_CONFIG_DIR"] = str(paths.competitions_path.parent)
         os.environ["SOFASCORE_RUN_ID"] = run_id

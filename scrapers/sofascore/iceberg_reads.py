@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -1596,3 +1597,384 @@ def record_sofascore_traffic_pyiceberg(
             "proxy_traffic: PyIceberg record_traffic_run skipped (non-fatal): %s", exc
         )
         return False
+
+
+def _is_contiguous_league_season_schedule(target: Any) -> bool:
+    """True only when ``_iter_latest_schedule_records`` streams one ``(league, season)`` at a time."""
+    from pyiceberg.transforms import IdentityTransform
+
+    can_dedup, _ = _schedule_partition_spec_info(target)
+    if not can_dedup or not hasattr(target, "io"):
+        return False
+    specs = getattr(getattr(target, "metadata", None), "partition_specs", None)
+    if not specs or len(specs) != 1:
+        return False
+    id_to_name = {f.field_id: f.name for f in target.schema().fields}
+    field_names = {
+        id_to_name.get(pf.source_id)
+        for pf in specs[0].fields
+        if isinstance(pf.transform, IdentityTransform)
+    }
+    if field_names != {"league", "season"}:
+        return False
+    return callable(getattr(target.scan(), "plan_files", None))
+
+
+def _extract_rejected_match_id(
+    league: str,
+    season: str,
+    natural_key: str,
+    row_json: Any,
+) -> Optional[str]:
+    """Extract canonical ``match_id`` from a match-phase rejected row without over-tokenizing."""
+    if not _is_null_like(row_json):
+        try:
+            payload = json.loads(str(row_json))
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, Mapping):
+            raw_mid = payload.get("match_id")
+            if raw_mid is None:
+                raw_mid = payload.get("game_id")
+            mid = _normalize_id_str(raw_mid)
+            if mid is not None:
+                return mid
+    parts = [part.strip() for part in natural_key.split("|")]
+    if len(parts) >= 3 and parts[0] == league and parts[1] == season and parts[2].isdigit():
+        return parts[2]
+    if parts and parts[0].isdigit():
+        return parts[0]
+    return None
+
+
+def _rejected_match_ids(
+    writer: PyIcebergBronzeWriter,
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]]]:
+    """Return ``(season_mismatch_keys, rejected_match_keys)`` from ``bronze.sofascore_rejected_rows``."""
+    from pyiceberg.exceptions import NoSuchTableError
+
+    season_mismatch: set[tuple[str, str, str]] = set()
+    rejected_matches: set[tuple[str, str, str]] = set()
+    try:
+        rej_target = writer.load_table("bronze", "sofascore_rejected_rows")
+    except NoSuchTableError:
+        return season_mismatch, rejected_matches
+    available_cols = {f.name for f in rej_target.schema().fields}
+    want_cols = [
+        col
+        for col in ("league", "season", "phase", "reason_code", "natural_key", "row_json")
+        if col in available_cols
+    ]
+    if not {"league", "season", "reason_code", "natural_key"}.issubset(available_cols):
+        return season_mismatch, rejected_matches
+    rejected_batches = _iter_projected_batches(
+        writer,
+        "bronze",
+        "sofascore_rejected_rows",
+        tuple(want_cols),
+    )
+    if rejected_batches is None:
+        return season_mismatch, rejected_matches
+    has_phase = "phase" in available_cols
+    has_row_json = "row_json" in available_cols
+    for r_count, r_cols in rejected_batches:
+        for idx in range(r_count):
+            lg = r_cols["league"][idx]
+            sn = r_cols["season"][idx]
+            nk = r_cols["natural_key"][idx]
+            rc = r_cols["reason_code"][idx]
+            if _is_null_like(lg) or _is_null_like(sn) or _is_null_like(nk):
+                continue
+            if has_phase and r_cols["phase"][idx] == "players":
+                continue
+            rc_s = "" if _is_null_like(rc) else str(rc)
+            if rc_s == "duplicate_natural_key":
+                continue
+            lg_s, sn_s, nk_s = str(lg), str(sn), str(nk)
+            if rc_s == "season_mismatch":
+                season_mismatch.add((lg_s, sn_s, nk_s))
+                continue
+            rj = r_cols["row_json"][idx] if has_row_json else None
+            mid = _extract_rejected_match_id(lg_s, sn_s, nk_s, rj)
+            if mid is not None:
+                rejected_matches.add((lg_s, sn_s, mid))
+    return season_mismatch, rejected_matches
+
+
+def read_late_postmatch_candidates(
+    *,
+    maturity_hours: int = 48,
+    lookback_days: Optional[int] = 14,
+    leagues: Optional[Collection[str]] = None,
+    seasons: Optional[Collection[str]] = None,
+    max_matches_per_scope: Optional[int] = None,
+    pywriter: Optional[PyIcebergBronzeWriter] = None,
+    now_ts: Optional[float] = None,
+) -> list[Any]:
+    """Find mature finished matches prematurely closed with HTTP 404 before maturity (#2768).
+
+    Streams ``bronze.sofascore_schedule`` partition-by-partition and pushes down
+    ``source_season_id`` onto ``ops.sofascore_capture_manifest`` so routine
+    14-day checks touch only active scopes with zero Trino queries and low
+    peak memory.
+    """
+    from pyiceberg.exceptions import NoSuchTableError
+    from pyiceberg.expressions import And
+
+    from scrapers.sofascore.late_postmatch_recheck import (
+        LATE_RECHECK_ENDPOINTS,
+        LateRecheckManifestRow,
+        LateRecheckScheduleRow,
+        parse_iso_timestamp,
+        select_late_postmatch_candidates,
+    )
+
+    if maturity_hours <= 0:
+        raise ValueError("maturity_hours must be positive")
+    if lookback_days is not None and lookback_days <= 0:
+        raise ValueError("lookback_days must be positive or None")
+
+    writer = _resolve_writer(pywriter)
+    now = float(now_ts) if now_ts is not None else datetime.now(timezone.utc).timestamp()
+    maturity_cutoff = now - float(maturity_hours) * 3600.0
+    lookback_cutoff = (
+        now - float(lookback_days) * 86400.0 if lookback_days is not None else None
+    )
+
+    allowed_leagues = {str(item) for item in leagues} if leagues else None
+    allowed_seasons = {str(item) for item in seasons} if seasons else None
+
+    sched_filter: Any = None
+    try:
+        sched_target = writer.load_table("bronze", "sofascore_schedule")
+    except NoSuchTableError:
+        return []
+    sched_fields = {f.name: f for f in sched_target.schema().fields}
+    filter_parts: list[Any] = []
+    if allowed_leagues:
+        ok_lg, lg_expr = _build_in_filter(sched_fields, "league", allowed_leagues)
+        if not ok_lg:
+            return []
+        filter_parts.append(lg_expr)
+    if allowed_seasons:
+        ok_sn, sn_expr = _build_in_filter(sched_fields, "season", allowed_seasons)
+        if not ok_sn:
+            return []
+        filter_parts.append(sn_expr)
+    if len(filter_parts) == 1:
+        sched_filter = filter_parts[0]
+    elif len(filter_parts) == 2:
+        sched_filter = And(filter_parts[0], filter_parts[1])
+
+    records = _iter_latest_schedule_records(
+        writer,
+        ss_only=True,
+        extra_columns=("season_id", "status_type", "start_timestamp"),
+        extra_filter_expr=sched_filter,
+    )
+    if records is None:
+        return []
+
+    # Buffer schedule rows per (league, season) partition ONLY when the table
+    # guarantees contiguous single-spec (league, season) identity streaming.
+    # Otherwise accumulate per partition so no scope is ever split mid-stream.
+    is_partitioned_schedule = _is_contiguous_league_season_schedule(sched_target)
+    kept_schedule_rows: list[LateRecheckScheduleRow] = []
+    eligible_sids: set[int] = set()
+    eligible_scopes: set[tuple[int, int]] = set()
+
+    current_part: Optional[tuple[str, str]] = None
+    part_rows: list[LateRecheckScheduleRow] = []
+    part_has_window_match = False
+    unpartitioned_rows: dict[tuple[str, str], list[LateRecheckScheduleRow]] = defaultdict(list)
+    unpartitioned_eligible: set[tuple[str, str]] = set()
+
+    def _flush_part() -> None:
+        nonlocal part_rows, part_has_window_match
+        if part_rows and part_has_window_match:
+            kept_schedule_rows.extend(part_rows)
+            for row in part_rows:
+                eligible_sids.add(row.source_season_id)
+                eligible_scopes.add((row.source_tournament_id, row.source_season_id))
+        part_rows = []
+        part_has_window_match = False
+
+    for rec in records:
+        if rec["status_type"] != "finished":
+            continue
+        lg = str(rec["league"])
+        sn = str(rec["season"])
+        if allowed_leagues and lg not in allowed_leagues:
+            continue
+        if allowed_seasons and sn not in allowed_seasons:
+            continue
+        if not lg.startswith("SS-") or not lg[3:].isdigit():
+            continue
+        tid = int(lg[3:])
+        sid = _normalize_exact_int(rec["season_id"])
+        gid = rec["game_id"]
+        start_ts = _normalize_float(rec["start_timestamp"])
+        if sid is None or gid is None or start_ts is None:
+            continue
+
+        part = (lg, sn)
+        row = LateRecheckScheduleRow(
+            league=lg,
+            season=sn,
+            source_tournament_id=tid,
+            source_season_id=sid,
+            match_id=str(gid),
+            start_timestamp=start_ts,
+        )
+        in_window = start_ts <= maturity_cutoff and (
+            lookback_cutoff is None or start_ts >= lookback_cutoff
+        )
+        if is_partitioned_schedule:
+            if current_part is not None and part != current_part:
+                _flush_part()
+            current_part = part
+            part_rows.append(row)
+            if in_window:
+                part_has_window_match = True
+        else:
+            unpartitioned_rows[part].append(row)
+            if in_window:
+                unpartitioned_eligible.add(part)
+    if is_partitioned_schedule:
+        _flush_part()
+    else:
+        for part in unpartitioned_eligible:
+            rows_for_part = unpartitioned_rows[part]
+            kept_schedule_rows.extend(rows_for_part)
+            for row in rows_for_part:
+                eligible_sids.add(row.source_season_id)
+                eligible_scopes.add((row.source_tournament_id, row.source_season_id))
+
+    if not kept_schedule_rows or not eligible_sids:
+        return []
+
+    # Exclude matches quarantined in bronze.sofascore_rejected_rows (both
+    # season_mismatch #1778 and any row-level DQ/schema rejection #1352 so a
+    # rejected match cannot loop on paid proxy across runs).
+    mismatched, rejected_tokens = _rejected_match_ids(writer)
+    if mismatched or rejected_tokens:
+        kept_schedule_rows = [
+            row
+            for row in kept_schedule_rows
+            if (row.league, row.season, f"{row.source_season_id}|{row.match_id}")
+            not in mismatched
+            and (row.league, row.season, row.match_id) not in rejected_tokens
+        ]
+        if not kept_schedule_rows:
+            return []
+
+    # Push down exact season_id filter to ops.sofascore_capture_manifest.
+    # Scan all event endpoints (still scoped only to active eligible_sids) so a
+    # mature post-48h repair-* schema_error on event/lineups/incidents is caught
+    # even when statistics/shotmap stayed 404.
+    try:
+        manifest_target = writer.load_table("ops", "sofascore_capture_manifest")
+    except NoSuchTableError:
+        return []
+    manifest_fields = {f.name: f for f in manifest_target.schema().fields}
+    ok_sid, sid_expr = _build_in_filter(
+        manifest_fields, "source_season_id", {str(sid) for sid in eligible_sids}
+    )
+    if not ok_sid:
+        return []
+    manifest_extra_filter = sid_expr
+
+    start_ts_by_match: dict[tuple[int, int, str], float] = {}
+    for srow in kept_schedule_rows:
+        mkey = (srow.source_tournament_id, srow.source_season_id, srow.match_id)
+        prev_st = start_ts_by_match.get(mkey)
+        if prev_st is None or srow.start_timestamp > prev_st:
+            start_ts_by_match[mkey] = srow.start_timestamp
+
+    maturity_s = float(maturity_hours) * 3600.0
+    manifest_rows: list[LateRecheckManifestRow] = []
+    mature_repair_excluded: set[tuple[int, int, str]] = set()
+    manifest_batches = _iter_projected_batches(
+        writer,
+        "ops",
+        "sofascore_capture_manifest",
+        (
+            "source_tournament_id",
+            "source_season_id",
+            "target_type",
+            "target_id",
+            "endpoint",
+            "freshness_key",
+            "status",
+            "http_status",
+            "updated_at",
+        ),
+        scope_filter={"target_type": "event"},
+        extra_filter_expr=manifest_extra_filter,
+    )
+    if manifest_batches is None:
+        return []
+    allowed_eps = frozenset(LATE_RECHECK_ENDPOINTS)
+    for m_count, m_cols in manifest_batches:
+        t_types = m_cols["target_type"]
+        f_keys = m_cols["freshness_key"]
+        eps = m_cols["endpoint"]
+        tids = m_cols["source_tournament_id"]
+        sids = m_cols["source_season_id"]
+        mids = m_cols["target_id"]
+        statuses = m_cols["status"]
+        http_statuses = m_cols["http_status"]
+        updated_ats = m_cols["updated_at"]
+        for idx in range(m_count):
+            if t_types[idx] != "event":
+                continue
+            fk = str(f_keys[idx]) if not _is_null_like(f_keys[idx]) else ""
+            if fk != "final" and not fk.startswith("repair-"):
+                continue
+            tid = _normalize_exact_int(tids[idx])
+            sid = _normalize_exact_int(sids[idx])
+            mid = _normalize_id_str(mids[idx])
+            if tid is None or sid is None or mid is None:
+                continue
+            if (tid, sid) not in eligible_scopes:
+                continue
+            status = statuses[idx]
+            if _is_null_like(status):
+                continue
+            updated_ts = parse_iso_timestamp(updated_ats[idx])
+            if updated_ts is None:
+                continue
+            if fk.startswith("repair-"):
+                start_ts = start_ts_by_match.get((tid, sid, mid))
+                if (
+                    start_ts is not None
+                    and updated_ts >= start_ts + maturity_s
+                    and str(status) == "schema_error"
+                ):
+                    mature_repair_excluded.add((tid, sid, mid))
+                continue
+            ep = eps[idx]
+            if ep not in allowed_eps:
+                continue
+            http_code = _normalize_exact_int(http_statuses[idx])
+            manifest_rows.append(
+                LateRecheckManifestRow(
+                    source_tournament_id=tid,
+                    source_season_id=sid,
+                    match_id=mid,
+                    endpoint=str(ep),
+                    status=str(status),
+                    http_status=http_code,
+                    updated_at_ts=updated_ts,
+                )
+            )
+
+    return select_late_postmatch_candidates(
+        kept_schedule_rows,
+        manifest_rows,
+        now_ts=now,
+        maturity_hours=maturity_hours,
+        lookback_days=lookback_days,
+        max_matches_per_scope=max_matches_per_scope,
+        excluded_matches=mature_repair_excluded,
+    )

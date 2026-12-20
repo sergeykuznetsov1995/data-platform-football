@@ -133,6 +133,27 @@ SEASON_FIELDS_RENEWAL_DAYS = state.env_int(
 SEASON_FIELDS_BACKOFF_HOURS = state.env_int(
     "SOFASCORE_SEASON_FIELDS_BACKOFF_HOURS", 6, 1, 168
 )
+# #2768: bounded post-maturity recheck for delayed Opta payloads (statistics,
+# shotmap, lineup ratings). Runs only in unused REFRESH_SCOPE_BUDGET time after
+# the normal refresh queue is empty; 0 scopes switches it off cleanly.
+LATE_RECHECK_MATURITY_HOURS = state.env_int(
+    "SOFASCORE_LATE_RECHECK_MATURITY_HOURS", 48, 12, 168
+)
+LATE_RECHECK_LOOKBACK_DAYS = state.env_int(
+    "SOFASCORE_LATE_RECHECK_LOOKBACK_DAYS", 14, 2, 90
+)
+LATE_RECHECK_MAX_SCOPES = state.env_int(
+    "SOFASCORE_LATE_RECHECK_MAX_SCOPES", 5, 0, 50
+)
+LATE_RECHECK_MAX_MATCHES = state.env_int(
+    "SOFASCORE_LATE_RECHECK_MAX_MATCHES", 30, 1, 200
+)
+LATE_RECHECK_SCOPE_TIMEOUT_S = state.env_int(
+    "SOFASCORE_LATE_RECHECK_SCOPE_TIMEOUT_S", 1200, 450, 3600
+)
+LATE_RECHECK_BACKOFF_HOURS = state.env_int(
+    "SOFASCORE_LATE_RECHECK_BACKOFF_HOURS", 24, 1, 168
+)
 if (
     REFRESH_FETCH_TIMEOUT
     + REFRESH_FETCH_RETRY_DELAY
@@ -1123,6 +1144,292 @@ def _refill_report_path(run_id: str) -> Path:
     return Path(RESULT_DIR) / f"refill-{safe_run}.json"
 
 
+def _late_recheck_backoff_path() -> Path:
+    return Path(RESULT_DIR) / "late-recheck-backoff.json"
+
+
+def _load_late_recheck_backoff() -> dict[str, str]:
+    try:
+        payload = json.loads(_late_recheck_backoff_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _late_postmatch_candidates(
+    *,
+    maturity_hours: int,
+    lookback_days: int,
+    max_matches_per_scope: int,
+) -> list[Any]:
+    from scrapers.sofascore.iceberg_reads import read_late_postmatch_candidates
+
+    return read_late_postmatch_candidates(
+        maturity_hours=maturity_hours,
+        lookback_days=lookback_days,
+        max_matches_per_scope=max_matches_per_scope,
+    )
+
+
+def _execute_late_recheck_scope(env: dict[str, str], deadline_epoch: float) -> dict[str, Any]:
+    """Run one bounded post-maturity recheck scope under force_replace (#2768)."""
+    remaining = min(float(env["SOFASCORE_SCOPE_TIMEOUT_S"]), deadline_epoch - time.time())
+    if remaining <= 0:
+        return {
+            "scope_key": env["SOFASCORE_SCOPE_KEY"],
+            "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
+            "status": "skipped",
+            "stop_reason": "time_budget",
+            "elapsed_s": 0.0,
+        }
+    command = [
+        "/opt/legacy-scraper-venv/bin/python",
+        "/opt/airflow/dags/scripts/run_sofascore_scope_cycle.py",
+        "--snapshot", env["SOFASCORE_CAMPAIGN_SNAPSHOT"],
+        "--tournament-id", env["SOFASCORE_TOURNAMENT_ID"],
+        "--source-season-id", env["SOFASCORE_SOURCE_SEASON_ID"],
+        "--expected-snapshot-id", env["SOFASCORE_EXPECTED_SNAPSHOT_ID"],
+        "--expected-campaign-id", env["SOFASCORE_EXPECTED_CAMPAIGN_ID"],
+        "--phase", "matches", "--season-evidence", "bronze", "--allow-pending-season",
+        "--registry-overlay", "--force-replace",
+        "--output-dir", env["SOFASCORE_SCOPE_OUTPUT_DIR"],
+        "--output", env["SOFASCORE_SCOPE_RESULT_PATH"],
+        "--workload-artifact", env["SOFASCORE_WORKLOAD_ARTIFACT"],
+        "--run-id", env["SOFASCORE_SCOPE_RUN_ID"],
+    ]
+    run_env = {
+        **os.environ,
+        **env,
+        "SOFASCORE_REFRESH_WINDOW_DEADLINE_EPOCH": str(int(deadline_epoch)),
+        "SOFASCORE_SCOPE_TIMEOUT_S": str(max(60, int(remaining))),
+        "AIRFLOW_CTX_DAG_ID": DAG_ID,
+        "AIRFLOW_CTX_TASK_ID": "refill_refresh_window",
+    }
+    started = time.monotonic()
+    try:
+        returncode, stderr_text = _run_grouped_subprocess(
+            command,
+            cwd="/opt/airflow",
+            env=run_env,
+            timeout=max(60.0, remaining),
+            capture_stderr=True,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "scope_key": env["SOFASCORE_SCOPE_KEY"],
+            "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
+            "exit_code": None,
+            "status": "timeout",
+            "errors": ["late recheck scope exceeded timeout"],
+            "elapsed_s": round(time.monotonic() - started, 1),
+        }
+    outcome: dict[str, Any] = {
+        "scope_key": env["SOFASCORE_SCOPE_KEY"],
+        "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
+        "exit_code": returncode,
+        "elapsed_s": round(time.monotonic() - started, 1),
+        "match_count": len(json.loads(env.get("SOFASCORE_RECHECK_MATCH_IDS_JSON") or "[]")),
+    }
+    try:
+        result = json.loads(Path(env["SOFASCORE_SCOPE_RESULT_PATH"]).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        result = None
+    if isinstance(result, dict):
+        for field in ("status", "errors", "bytes"):
+            if field in result:
+                outcome[field] = result[field]
+        dq = result.get("bronze_dq")
+        if isinstance(dq, dict):
+            outcome["bronze_dq_status"] = dq.get("status")
+    if returncode != 0:
+        outcome.setdefault("status", "failed")
+        outcome["stderr_tail"] = stderr_text.splitlines()[-5:]
+    else:
+        outcome.setdefault("status", "success")
+    return outcome
+
+
+def _run_late_postmatch_rechecks(
+    *,
+    run_id: str,
+    deadline_epoch: float,
+    remaining_budget_s: float,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Non-blocking post-maturity recheck inside leftover refresh scope budget (#2768)."""
+    try:
+        return _run_late_postmatch_rechecks_impl(
+            run_id=run_id,
+            deadline_epoch=deadline_epoch,
+            remaining_budget_s=remaining_budget_s,
+            as_of=as_of,
+        )
+    except Exception as exc:  # noqa: BLE001 — never fail primary refresh lane
+        return {"status": "error", "reason": f"unexpected_error: {type(exc).__name__}: {exc}"}
+
+
+def _run_late_postmatch_rechecks_impl(
+    *,
+    run_id: str,
+    deadline_epoch: float,
+    remaining_budget_s: float,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    from dataclasses import replace
+
+    from dags.scripts.run_sofascore_scope_cycle import _atomic_json
+    from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
+
+    if LATE_RECHECK_MAX_SCOPES <= 0:
+        return {"status": "skipped", "reason": "disabled"}
+    if not use_pyiceberg_bronze_writer():
+        return {"status": "skipped", "reason": "pyiceberg_disabled"}
+    min_needed_s = float(
+        state.late_recheck_min_timeout_s(1, REFRESH_SECONDS_PER_MATCH)
+    )
+    available_s = min(float(remaining_budget_s), deadline_epoch - time.time())
+    if available_s < min_needed_s:
+        return {
+            "status": "skipped",
+            "reason": "insufficient_budget",
+            "available_s": round(max(0.0, available_s), 1),
+            "min_needed_s": round(min_needed_s, 1),
+        }
+
+    now_dt = as_of or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    try:
+        candidates = _late_postmatch_candidates(
+            maturity_hours=LATE_RECHECK_MATURITY_HOURS,
+            lookback_days=LATE_RECHECK_LOOKBACK_DAYS,
+            max_matches_per_scope=LATE_RECHECK_MAX_MATCHES,
+        )
+    except Exception as exc:  # noqa: BLE001 — never fail primary refresh lane
+        return {"status": "error", "reason": f"census_failed: {exc}"}
+
+    if not candidates:
+        return {"status": "success", "reason": "no_candidates", "selected_scopes": 0, "outcomes": []}
+
+    backoff = _load_late_recheck_backoff()
+    selected = []
+    skipped_backoff: list[str] = []
+    remaining_matches = LATE_RECHECK_MAX_MATCHES
+    for cand in candidates:
+        if len(selected) >= LATE_RECHECK_MAX_SCOPES or remaining_matches <= 0:
+            break
+        bkey = f"{cand.league}|{cand.source_season_id}"
+        not_before = backoff.get(bkey)
+        if not_before:
+            try:
+                threshold = datetime.fromisoformat(str(not_before).replace("Z", "+00:00"))
+                if threshold.tzinfo is None:
+                    threshold = threshold.replace(tzinfo=timezone.utc)
+            except ValueError:
+                threshold = None
+            if threshold is not None and now_dt < threshold:
+                skipped_backoff.append(bkey)
+                continue
+        if len(cand.match_ids) > remaining_matches:
+            cand = replace(cand, match_ids=cand.match_ids[:remaining_matches])
+        selected.append(cand)
+        remaining_matches -= len(cand.match_ids)
+
+    if not selected:
+        return {
+            "status": "success",
+            "reason": "all_backed_off",
+            "selected_scopes": 0,
+            "skipped_backoff": len(skipped_backoff),
+            "outcomes": [],
+        }
+
+    try:
+        snapshot = state.read_refresh_snapshot(SNAPSHOT_PATH, policy_path=POLICY_PATH)
+        envs, unresolved = state.plan_late_recheck_batch(
+            snapshot,
+            selected,
+            scope_timeout_s=LATE_RECHECK_SCOPE_TIMEOUT_S,
+            snapshot_path=SNAPSHOT_PATH,
+            policy_path=POLICY_PATH,
+            result_dir=RESULT_DIR,
+            workload_artifact=WORKLOAD_ARTIFACT,
+            dag_run_id=f"{run_id}:recheck",
+            task_env=REFRESH_TASK_ENV,
+        )
+    except Exception as exc:  # noqa: BLE001 — never fail primary refresh lane
+        return {"status": "error", "reason": f"plan_failed: {exc}"}
+
+    started_wall = time.monotonic()
+    outcomes: list[dict[str, Any]] = []
+    stop_reason = "completed"
+    for env in envs:
+        elapsed_wall = time.monotonic() - started_wall
+        left_budget = float(remaining_budget_s) - elapsed_wall
+        left_wall = deadline_epoch - time.time()
+        match_ids = json.loads(env.get("SOFASCORE_RECHECK_MATCH_IDS_JSON") or "[]")
+        scope_min_s = float(
+            state.late_recheck_min_timeout_s(len(match_ids), REFRESH_SECONDS_PER_MATCH)
+        )
+        effective_left = min(left_budget, left_wall)
+        if effective_left < scope_min_s:
+            stop_reason = "time_budget"
+            break
+        recommended_s = state.late_recheck_recommended_timeout_s(
+            len(match_ids), REFRESH_SECONDS_PER_MATCH
+        )
+        scope_timeout_s = min(
+            max(LATE_RECHECK_SCOPE_TIMEOUT_S, int(scope_min_s)),
+            max(int(scope_min_s), recommended_s),
+            int(effective_left),
+        )
+        scope_env = {**env, "SOFASCORE_SCOPE_TIMEOUT_S": str(scope_timeout_s)}
+        cap_deadline = min(deadline_epoch, time.time() + left_budget)
+        try:
+            outcome = _execute_late_recheck_scope(scope_env, cap_deadline)
+        except Exception as exc:  # noqa: BLE001 — isolate subprocess errors
+            outcome = {
+                "scope_key": env.get("SOFASCORE_SCOPE_KEY"),
+                "run_id": env.get("SOFASCORE_SCOPE_RUN_ID"),
+                "exit_code": 1,
+                "status": "error",
+                "errors": [f"{type(exc).__name__}: {exc}"],
+            }
+        outcomes.append(outcome)
+        bkey = f"{env['SOFASCORE_CAPTURE_KEY']}|{env['SOFASCORE_SOURCE_SEASON_ID']}"
+        zero_progress_partial = (
+            outcome.get("status") == "partial"
+            and not int(outcome.get("bytes") or 0)
+        )
+        if outcome.get("exit_code") != 0 or zero_progress_partial:
+            backoff[bkey] = (
+                now_dt + timedelta(hours=LATE_RECHECK_BACKOFF_HOURS)
+            ).isoformat()
+        else:
+            backoff.pop(bkey, None)
+
+    try:
+        _atomic_json(_late_recheck_backoff_path(), backoff)
+    except OSError:
+        pass
+
+    return {
+        "status": "success",
+        "stop_reason": stop_reason,
+        "selected_scopes": len(selected),
+        "executed_scopes": len(outcomes),
+        "failed_scopes": sum(
+            1
+            for item in outcomes
+            if item.get("exit_code") != 0
+            or (item.get("status") == "partial" and not int(item.get("bytes") or 0))
+        ),
+        "skipped_backoff": len(skipped_backoff),
+        "unresolved": [f"{lg}|{sn}|{sid}" for lg, sn, sid in unresolved],
+        "outcomes": outcomes,
+    }
+
+
 def _failed_initial_report(context: dict[str, Any]) -> dict[str, Any]:
     """Retain paid attempts on a failed path without another census or refill."""
     from dags.scripts.run_sofascore_scope_cycle import _atomic_json
@@ -1194,14 +1501,26 @@ def _refill_refresh_window(**context: Any) -> dict[str, Any]:
            for ti in dag_run.get_task_instances()):
         return _failed_initial_report(context)
     items = context["ti"].xcom_pull(task_ids="plan_refresh_batch") or []
+    run_id = str(context.get("run_id") or "manual")
     if not items:
-        return {"status": "success", "stop_reason": "empty_initial_plan", "outcomes": []}
+        empty_deadline = task_started + (REFILL_TIMEOUT - REFILL_CENSUS_RESERVE).total_seconds()
+        empty_deadline = refill_deadline(empty_deadline, getattr(dag_run, "start_date", None))
+        late_recheck = _run_late_postmatch_rechecks(
+            run_id=run_id,
+            deadline_epoch=empty_deadline,
+            remaining_budget_s=REFRESH_SCOPE_BUDGET.total_seconds(),
+        )
+        return {
+            "status": "success",
+            "stop_reason": "empty_initial_plan",
+            "outcomes": [],
+            "late_recheck": late_recheck,
+        }
     outcomes = [_validate_refresh_scope(item["env"]) for item in items]
     deadline = min(float(item["env"]["SOFASCORE_REFRESH_WINDOW_DEADLINE_EPOCH"])
                    for item in items)
     deadline = refill_deadline(deadline, getattr(dag_run, "start_date", None))
     deadline = min(deadline, task_started + (REFILL_TIMEOUT - REFILL_CENSUS_RESERVE).total_seconds())
-    run_id = str(context.get("run_id") or "manual")
     queue_mode = _refresh_queue_mode(context)
     report_path = _refill_report_path(run_id)
     # A manual retry/clear must not silently recreate round 1 with changed
@@ -1261,6 +1580,22 @@ def _refill_refresh_window(**context: Any) -> dict[str, Any]:
         raise
     if report["status"] == "failed":
         raise AirflowException(f"refresh refill failed; see {report_path}")
+    if report.get("status") == "success" and report.get("stop_reason") == "empty_queue":
+        initial_used_s = sum(float(item.get("elapsed_s") or 0) for item in outcomes)
+        refill_used_s = max(
+            float(report.get("wall_elapsed_s") or 0),
+            float(report.get("elapsed_s") or 0),
+        )
+        remaining_budget_s = max(
+            0.0,
+            REFRESH_SCOPE_BUDGET.total_seconds() - initial_used_s - refill_used_s,
+        )
+        report["late_recheck"] = _run_late_postmatch_rechecks(
+            run_id=run_id,
+            deadline_epoch=deadline,
+            remaining_budget_s=remaining_budget_s,
+        )
+        _atomic_json(report_path, {**report, "run_id": run_id})
     if pending_state["rows"] is not None:
         _capture_refresh_evidence(context, pending_state["snapshot"], pending_state["rows"], [],
             "final", pending_state["observed_at"])
