@@ -41,6 +41,12 @@ BASE_FILES = {
     "scrapers/base/base_scraper.py": "BASE = 1\n",
     "scrapers/base/iceberg_writer.py": "class IcebergWriter:\n"
         "    def _get_trino_manager(self): pass\n",
+    "scrapers/base/pyiceberg_writer.py": "class WriteSpec:\n"
+        "    def __init__(self, *, database, table, mode, natural_key, scope_filter, source, batch_id=None, min_replace_ratio=0.9): pass\n"
+        "class PyIcebergBronzeWriter:\n"
+        "    def ensure_table(self, database, table, arrow_schema, *, partition_columns=()): pass\n"
+        "    def scan_keys(self, database, table, columns, scope_filter=None): pass\n"
+        "    def commit_batch(self, rows, spec): pass\n",
     "scrapers/base/trino_manager.py": "class TrinoTableManager:\n"
         "    def execute_query(self, sql, params=None): pass\n",
     "scrapers/base/flaresolverr_client.py": "class FlareSolverrClient:\n"
@@ -302,6 +308,31 @@ def test_trino_query_api_checked_before_writes(stand: Stand, required_params: bo
     assert stand.tree_text(MAIN) == ("VERSION = 1\n" if required_params else candidate)
     assert stand.accepted() == (stand.base if required_params else sha)
     assert stand.tree_text(path) == body
+    assert not (stand.state / "clubelo-inflight").exists()
+
+
+@pytest.mark.parametrize("broken_pyiceberg", [False, True])
+def test_pyiceberg_writer_api_checked_before_writes(stand: Stand, broken_pyiceberg: bool) -> None:
+    path = "scrapers/base/pyiceberg_writer.py"
+    body = BASE_FILES[path]
+    if broken_pyiceberg:
+        body = body.replace("partition_columns=()", "partition_spec=()")
+    (stand.tree / path).write_text(body)
+    candidate = (
+        "from scrapers.base.pyiceberg_writer import WriteSpec\n"
+        "class Store:\n"
+        "    def init_tbl(self, schema):\n"
+        "        self.writer.ensure_table('bronze', 't', schema, partition_columns=('rating_date',))\n"
+        "        return WriteSpec(database='bronze', table='t', mode='append', natural_key=(), scope_filter={}, source='clubelo')\n"
+    )
+    sha = stand.master({MAIN: candidate})
+    for args in [("--check",), ()]:
+        res = stand.run(*args)
+        assert res.returncode == (1 if broken_pyiceberg else 0), res.stdout + res.stderr
+        if broken_pyiceberg:
+            assert "ОТМЕНА: совместимость" in res.stdout
+    assert stand.tree_text(MAIN) == ("VERSION = 1\n" if broken_pyiceberg else candidate)
+    assert stand.accepted() == (stand.base if broken_pyiceberg else sha)
     assert not (stand.state / "clubelo-inflight").exists()
 
 

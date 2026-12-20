@@ -10,6 +10,7 @@ import re
 import sys
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -53,20 +54,26 @@ class FakeTrinoManager:
 
 
 class FakeWriter:
-    def __init__(self, trino):
-        self._trino_manager = trino
+    def __init__(self, initial_dates=()):
         self.created = []
         self.writes = []
+        self.dates = list(initial_dates)
 
-    def _get_trino_manager(self):
-        return self._trino_manager
-
-    def create_table_if_not_exists(self, database, table, schema):
+    def ensure_table(self, database, table, schema):
         self.created.append((database, table, schema))
 
-    def write_dataframe(self, df, database, table, **kwargs):
-        self.writes.append((df, database, table, kwargs))
-        return f"iceberg.{database}.{table}"
+    def scan_keys(self, database, table, columns):
+        assert (database, table, tuple(columns)) == (
+            "bronze",
+            "clubelo_github_elo_archive",
+            ("rating_date",),
+        )
+        return pa.table({"rating_date": pa.array(self.dates, type=pa.date32())})
+
+    def commit_batch(self, rows, spec):
+        self.writes.append((rows, spec))
+        self.dates = [r["rating_date"] for r in rows]
+        return len(rows)
 
 
 def test_parse_filters_strictly_at_cutoff_and_types_columns(tmp_path):
@@ -184,8 +191,7 @@ def test_load_archive_refuses_non_empty_table(tmp_path, capsys):
     csv_file.write_text(SAMPLE_CSV, encoding="utf-8")
     table, summary = mod.parse_and_validate_csv(csv_file, INGESTED, verify_pin=False)
 
-    trino = FakeTrinoManager([[(3,)]])
-    writer = FakeWriter(trino)
+    writer = FakeWriter(initial_dates=[dt.date(2000, 7, 1)] * 3)
 
     rc = mod.load_archive(writer, table, summary)
     assert rc == 1
@@ -199,18 +205,22 @@ def test_load_archive_writes_single_bulk_arrow_snapshot(tmp_path):
     csv_file.write_text(SAMPLE_CSV, encoding="utf-8")
     table, summary = mod.parse_and_validate_csv(csv_file, INGESTED, verify_pin=False)
 
-    trino = FakeTrinoManager([[(0,)], [(3, 2)]])
-    writer = FakeWriter(trino)
+    writer = FakeWriter()
 
     rc = mod.load_archive(writer, table, summary)
     assert rc == 0
     assert len(writer.created) == 1
     assert writer.created[0][:2] == ("bronze", "clubelo_github_elo_archive")
     assert len(writer.writes) == 1
-    df, db, tbl, kwargs = writer.writes[0]
-    assert (db, tbl) == ("bronze", "clubelo_github_elo_archive")
-    assert len(df) == 3
-    assert kwargs == {"mode": "append", "add_metadata": False, "bulk_arrow": True}
+    rows, spec = writer.writes[0]
+    assert (spec.database, spec.table, spec.mode, spec.source, spec.batch_id) == (
+        "bronze",
+        "clubelo_github_elo_archive",
+        "append",
+        "clubelo",
+        mod.BATCH_ID,
+    )
+    assert len(rows) == 3
 
 
 def test_verify_archive_pass_and_fail_cases(capsys):
@@ -242,7 +252,7 @@ def test_verify_archive_pass_and_fail_cases(capsys):
         [(1997.35,)],
         [(1997.35,)],
     ]
-    writer = FakeWriter(FakeTrinoManager(good_responses))
+    writer = FakeTrinoManager(good_responses)
     assert mod.verify_archive(writer) == 0
     assert capsys.readouterr().err == ""
 
@@ -250,7 +260,7 @@ def test_verify_archive_pass_and_fail_cases(capsys):
     bad_responses = [list(r) for r in good_responses]
     bad_responses[3] = [(123456789, "append", {})]
     bad_responses[4] = [(1900.00,)]
-    bad_writer = FakeWriter(FakeTrinoManager(bad_responses))
+    bad_writer = FakeTrinoManager(bad_responses)
     assert mod.verify_archive(bad_writer) == 1
     err = capsys.readouterr().err
     assert "dpf.source=None" in err

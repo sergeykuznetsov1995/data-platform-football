@@ -299,64 +299,43 @@ def test_api_source_is_not_implemented():
 class _Writer:
     def __init__(self, manifest=None):
         self.created, self.written, self.manifest = [], [], manifest or []
-        self.catalog = "iceberg"
         self.reads = []
 
-    def create_table_if_not_exists(self, database, table, schema):
-        self.created.append((database, table, schema))
+    def ensure_table(self, database, table, schema, *, partition_columns=()):
+        self.created.append((database, table, schema, partition_columns))
 
-    def _get_trino_manager(self):
-        writer = self
+    def scan_keys(self, database, table, columns, scope_filter=None):
+        assert (database, table) == ("bronze", history.MANIFEST_TABLE)
+        self.reads.append((database, table, tuple(columns)))
+        if not self.manifest:
+            fields = [history.SCHEMAS[table].field(col) for col in columns]
+            return pa.Table.from_arrays([pa.array([], type=f.type) for f in fields], schema=pa.schema(fields))
+        sub_schema = pa.schema([history.SCHEMAS[table].field(col) for col in columns])
+        return pa.Table.from_pylist([{col: r.get(col) for col in columns} for r in self.manifest], schema=sub_schema)
 
-        class Manager:
-            def execute_query(self, sql):
-                assert sql.endswith(" FROM iceberg.bronze.clubelo_history_manifest")
-                columns = [name.strip('"') for name in sql.removeprefix("SELECT ").removesuffix(
-                    " FROM iceberg.bronze.clubelo_history_manifest").split(", ")]
-                writer.reads.append(sql)
-                return [tuple(record[column] for column in columns) for record in writer.manifest]
-
-        return Manager()
-
-    def write_dataframe(self, frame, database, table, **kwargs):
-        self.written.append((database, table, frame, kwargs))
+    def commit_batch(self, rows, spec):
+        self.written.append((spec.database, spec.table, rows, spec))
 
 
-def test_iceberg_store_is_append_only_arrow_with_run_metadata():
+def test_iceberg_store_is_append_only_pyiceberg_with_run_metadata():
     writer = _Writer(_closed_except(CLUBS))
     store = history.IcebergHistoryStore(writer)
     store.ensure_tables()
-    assert [(d, t) for d, t, _ in writer.created] == [("bronze", t) for t in history.WRITE_ORDER]
+    assert [(d, t, p) for d, t, _, p in writer.created] == [("bronze", t, ()) for t in history.WRITE_ORDER]
     assert writer.created[0][2].field("body").type == pa.binary()
     assert store.closed_slugs() == set(QUEUE) - set(CLUBS)
-    # One query per read: a repeated query closed unread is a failed query for Trino (#2132).
-    assert writer.reads == ['SELECT "slug", "status", "fetched_at", "_ingested_at"'
-                            " FROM iceberg.bronze.clubelo_history_manifest"]
+    assert writer.reads == [("bronze", history.MANIFEST_TABLE, ("slug", "status", "fetched_at", "_ingested_at"))]
 
     _, mem, _, _ = _run(_answers(), CLUBS)
     store.append(history.POINT_TABLE, mem.rows(history.POINT_TABLE))
     store.append(history.MATCH_TABLE, [])
-    [(database, table, frame, kwargs)] = writer.written
+    [(database, table, rows, spec)] = writer.written
     assert (database, table) == ("bronze", "clubelo_club_elo_point")
-    assert kwargs == {"mode": "append", "add_metadata": False, "bulk_arrow": True}
-    assert list(frame.columns) == history.SCHEMAS[history.POINT_TABLE].names
-    assert set(frame["_batch_id"]) == {"test-batch"} and set(frame["_source"]) == {"clubelo_html"}
-
-
-def _through_real_writer_conversion(frame, table):
-    """What IcebergWriter does with the frame in bulk_arrow append mode."""
-    from pyiceberg.catalog import Catalog
-
-    from scrapers.base.iceberg_writer import IcebergWriter
-
-    target_schema = Catalog._convert_schema_if_needed(history.SCHEMAS[table])
-
-    class _Target:
-        def schema(self):
-            return target_schema
-
-    arrow = IcebergWriter()._pandas_to_arrow(frame)
-    return IcebergWriter._align_pyiceberg_arrow_table(arrow, target=_Target())
+    assert (spec.mode, spec.natural_key, dict(spec.scope_filter), spec.source, spec.batch_id) == (
+        "append", (), {}, "clubelo", "test-batch"
+    )
+    assert {r["_batch_id"] for r in rows} == {"test-batch"}
+    assert {r["_source"] for r in rows} == {"clubelo_html"}
 
 
 @pytest.mark.parametrize("extra", [
@@ -364,18 +343,33 @@ def _through_real_writer_conversion(frame, table):
     {"/Arsenal": redirect_response(), "/santos-fc_2": redirect_response(),
      "/riverplate": redirect_response(), "/lsapi-4199": [network_error()] * 3},  # manifest-only batch
 ])
-def test_store_frames_survive_the_real_arrow_conversion(extra):
+def test_store_frames_survive_real_sqlcatalog_append(tmp_path, monkeypatch, extra):
+    from pyiceberg.catalog.sql import SqlCatalog
+    import trino.dbapi
+    from scrapers.clubelo.trino_client import ClubEloIcebergWriter
+
+    monkeypatch.setattr(trino.dbapi, "connect", lambda **kw: pytest.fail("Trino must not be called"))
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    cat_db = tmp_path / "cat.db"
+    writer = ClubEloIcebergWriter(
+        catalog_factory=lambda: SqlCatalog("hist", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri())
+    )
     _, mem, _, _ = _run(_answers(**extra), CLUBS)
-    writer = _Writer()
     store = history.IcebergHistoryStore(writer)
+    store.ensure_tables()
     for table in history.WRITE_ORDER:
-        store.append(table, [r for r in mem.rows(table) if r.get("_batch_id") == "test-batch"])
-    assert writer.written
-    for _, table, frame, _ in writer.written:
-        aligned = _through_real_writer_conversion(frame, table)
-        assert aligned.num_rows == len(frame)
-        if table == history.MANIFEST_TABLE:
-            assert aligned.column("first_point").type == pa.date32()
+        batch_rows = [r for r in mem.rows(table) if r.get("_batch_id") == "test-batch"]
+        store.append(table, batch_rows)
+        if batch_rows:
+            loaded = writer.load_table("bronze", table)
+            assert loaded.schema().as_arrow().names == history.SCHEMAS[table].names
+            assert loaded.current_snapshot().summary.additional_properties["dpf.source"] == "clubelo"
+    assert store.known_slugs() == set(CLUBS)
+    if not extra:
+        assert store.closed_slugs() == set(CLUBS)
+    else:
+        assert store.closed_slugs() == {"Arsenal", "santos-fc_2", "riverplate"}
 
 
 @pytest.mark.parametrize("response", [
@@ -430,10 +424,11 @@ def test_known_slugs_on_an_empty_manifest():
     assert history.IcebergHistoryStore(writer).closed_slugs() == set()
     writer.manifest = [{"slug": slug} for slug in ("Arsenal", "riverplate", "Arsenal")]
     assert history.IcebergHistoryStore(writer).known_slugs() == {"Arsenal", "riverplate"}
-    table = " FROM iceberg.bronze.clubelo_history_manifest"
-    assert writer.reads == ['SELECT "slug"' + table,
-                           'SELECT "slug", "status", "fetched_at", "_ingested_at"' + table,
-                           'SELECT "slug"' + table]
+    assert writer.reads == [
+        ("bronze", history.MANIFEST_TABLE, ("slug",)),
+        ("bronze", history.MANIFEST_TABLE, ("slug", "status", "fetched_at", "_ingested_at")),
+        ("bronze", history.MANIFEST_TABLE, ("slug",)),
+    ]
 
 
 @pytest.mark.parametrize("interval,expected", [(None, 1.0), ("2", 2.0), ("1.5", 1.5)])

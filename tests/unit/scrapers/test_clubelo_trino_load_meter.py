@@ -549,9 +549,18 @@ def test_snapshots_are_attributed_by_the_committing_engine(tmp_path):
     assert (report["tables"][TABLE]["snapshots"], report["tables"][TABLE]["trino_snapshots"],
             report["tables"][TABLE]["catalog_snapshots"]) == (2, 0, 2)
     unattributed = {"unattributed_snapshot_or_output"}
-    # ClubElo's plain bulk append carries the source stamp (clubelo_raw_page).
+    # ClubElo's plain bulk append and PyIcebergBronzeWriter commits carry the source stamp (#2132, #2732).
     report = club.aggregate(root, DAY, monitor(tmp_path, {TABLE: [("append", "", "", "", "bulk-arrow-append", "clubelo")]}))
     assert report["verdict"] == "PASS" and report["tables"][TABLE]["catalog_snapshots"] == 1
+    for pyiceberg_rows in (
+        [("delete", "", "", "", "replace-scope", "clubelo"), ("append", "", "", "", "replace-scope", "clubelo")],
+        [("delete", "", "", "", "upsert-scope", "clubelo"), ("append", "", "", "", "upsert-scope", "clubelo")],
+        [("overwrite", "", "", "", "upsert-scope", "clubelo")],
+        [("append", "", "", "", "raw-first-append", "clubelo")],
+    ):
+        report = club.aggregate(root, DAY, monitor(tmp_path, {TABLE: pyiceberg_rows}))
+        assert report["verdict"] == "PASS", (pyiceberg_rows, report)
+        assert report["tables"][TABLE]["catalog_snapshots"] == len(pyiceberg_rows)
     # Missing evidence, not a verdict: a Trino commit whose query was not stored
     # and a Trino commit without its query id.
     for rows in ([trino_commit("20260301_120000_00009_wm2jf")], [("overwrite", "Trino", "src_clubelo", "", "")]):
@@ -560,7 +569,10 @@ def test_snapshots_are_attributed_by_the_committing_engine(tmp_path):
     # Not the source's output: an append without the source stamp, a shape no known
     # writer produces, another engine, another principal.
     for rows in ([("append", "", "", "", "")], [("append", "", "", "", "bulk-arrow-append", "other-source")],
-                 [("overwrite", "", "", "", "")], [("append", "spark-3.5", "bob", "", "")],
+                 [("overwrite", "", "", "", "")], [("overwrite", "", "", "", "upsert-scope", "other-source")],
+                 [("delete", "", "", "", "replace-scope", "")], [("delete", "", "", "", "unknown-op", "clubelo")],
+                 [("overwrite", "", "", "", "unknown-op", "clubelo")],
+                 [("append", "spark-3.5", "bob", "", "")],
                  [trino_commit("20260301_120000_00009_wm2jf", user="bob")]):
         report = club.aggregate(root, DAY, monitor(tmp_path, {TABLE: rows}))
         assert report["verdict"] == "VIOLATION" and "non_source_output" in report["violations"], rows

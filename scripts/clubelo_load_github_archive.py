@@ -115,9 +115,16 @@ def _ensure_repo_on_path() -> None:
 
 def _build_writer():
     _ensure_repo_on_path()
-    from scrapers.clubelo.trino_client import ClubEloIcebergWriter
+    from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
 
     return ClubEloIcebergWriter()
+
+
+def _build_trino_manager():
+    _ensure_repo_on_path()
+    from scrapers.clubelo.trino_client import ClubEloTrinoTableManager
+
+    return ClubEloTrinoTableManager()
 
 
 @contextlib.contextmanager
@@ -130,8 +137,28 @@ def _writer_session(writer=None):
         clean_exit = True
     finally:
         if owned:
-            manager = getattr(active, "_trino_manager", None)
-            closer = getattr(manager, "close", None)
+            closer = getattr(active, "close", None)
+            if callable(closer):
+                if clean_exit:
+                    closer()
+                else:
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+
+
+@contextlib.contextmanager
+def _trino_session(trino=None):
+    owned = trino is None
+    active = _build_trino_manager() if owned else trino
+    clean_exit = False
+    try:
+        yield active
+        clean_exit = True
+    finally:
+        if owned:
+            closer = getattr(active, "close", None)
             if callable(closer):
                 if clean_exit:
                     closer()
@@ -317,9 +344,11 @@ def load_archive(writer, arrow_table: pa.Table, summary: Dict[str, Any]) -> int:
 
     Refuses to write if the table already contains any rows.
     """
-    writer.create_table_if_not_exists(DATABASE, TABLE, SCHEMA)
-    trino = writer._get_trino_manager()
-    existing = trino.execute_query(f"SELECT count(*) FROM {FULL_TABLE}")[0][0]
+    _ensure_repo_on_path()
+    from scrapers.base.pyiceberg_writer import WriteSpec
+
+    writer.ensure_table(DATABASE, TABLE, SCHEMA)
+    existing = writer.scan_keys(DATABASE, TABLE, ("rating_date",)).num_rows
     if existing:
         state = (
             "complete"
@@ -334,19 +363,20 @@ def load_archive(writer, arrow_table: pa.Table, summary: Dict[str, Any]) -> int:
         )
         return 1
 
-    frame = arrow_table.to_pandas(date_as_object=True)
-    writer.write_dataframe(
-        frame,
-        DATABASE,
-        TABLE,
+    spec = WriteSpec(
+        database=DATABASE,
+        table=TABLE,
         mode="append",
-        add_metadata=False,
-        bulk_arrow=True,
+        natural_key=(),
+        scope_filter={},
+        source=EXPECTED_SNAPSHOT_SOURCE,
+        batch_id=BATCH_ID,
     )
+    writer.commit_batch(arrow_table.to_pylist(), spec)
 
-    loaded_rows, loaded_dates = trino.execute_query(
-        f"SELECT count(*), count(DISTINCT rating_date) FROM {FULL_TABLE}"
-    )[0]
+    loaded = writer.scan_keys(DATABASE, TABLE, ("rating_date",))
+    loaded_rows = loaded.num_rows
+    loaded_dates = len(set(loaded["rating_date"].to_pylist()))
     print(
         f"loaded: table={FULL_TABLE} rows={loaded_rows} (expected {arrow_table.num_rows}) "
         f"dates={loaded_dates} (expected {summary['dates']})"
@@ -357,9 +387,13 @@ def load_archive(writer, arrow_table: pa.Table, summary: Dict[str, Any]) -> int:
     return 0
 
 
-def verify_archive(writer) -> int:
+def verify_archive(trino_or_writer) -> int:
     """Run readback, DQ, snapshot-stamp, and legacy-parity checks."""
-    trino = writer._get_trino_manager()
+    trino = (
+        trino_or_writer._get_trino_manager()
+        if hasattr(trino_or_writer, "_get_trino_manager")
+        else trino_or_writer
+    )
     problems: list[str] = []
 
     (
@@ -563,8 +597,8 @@ def cmd_load(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(_args: argparse.Namespace) -> int:
-    with _writer_session() as writer:
-        return verify_archive(writer)
+    with _trino_session() as trino:
+        return verify_archive(trino)
 
 
 def main(argv=None) -> int:

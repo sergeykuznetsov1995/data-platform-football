@@ -37,10 +37,11 @@ import sys
 import time
 import uuid
 from datetime import date, datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 import pyarrow as pa
 
+from scrapers.base.pyiceberg_writer import WriteSpec
 from scrapers.clubelo.parse import LayoutChanged, page_h1, parse_club_page, parse_ranking_slugs
 from scrapers.clubelo.transport import (
     ClubEloBlocked,
@@ -163,13 +164,20 @@ SCHEMAS: Dict[str, pa.Schema] = {
 WRITE_ORDER = (RAW_TABLE, POINT_TABLE, MATCH_TABLE, MANIFEST_TABLE)
 
 
+def _batch_id_from_rows(rows: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    if not rows:
+        return None
+    batch_id = rows[0].get("_batch_id")
+    return batch_id if isinstance(batch_id, str) and batch_id.strip() else None
+
+
 class IcebergHistoryStore:
-    """Append-only writer of the four history tables (arrow → PyIceberg)."""
+    """Append-only writer of the four history tables via PyIcebergBronzeWriter (zero Trino)."""
 
     def __init__(self, writer=None, database: str = DATABASE) -> None:
         self._owns_writer = writer is None
         if writer is None:
-            from scrapers.clubelo.trino_client import ClubEloIcebergWriter
+            from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
 
             writer = ClubEloIcebergWriter()
         self.writer = writer
@@ -178,58 +186,49 @@ class IcebergHistoryStore:
     def close(self) -> None:
         if not self._owns_writer:
             return
-        manager = getattr(self.writer, "_trino_manager", None)
-        closer = getattr(manager, "close", None)
+        closer = getattr(self.writer, "close", None)
         if callable(closer):
             closer()
 
     def ensure_tables(self) -> None:
         for table in WRITE_ORDER:
-            self.writer.create_table_if_not_exists(self.database, table, SCHEMAS[table])
-
-    def _read(self, table: str, columns: List[str]):
-        """Whole columns of one table through Trino in a single query.
-
-        ``IcebergWriter.read_table`` repeats the query to learn the column
-        names and then closes that cursor unread. Trino reports the cancelled
-        repeat as a failed query, and the Trino meter refuses such a day
-        (#2132). The names are known here, so one fetch is enough. The
-        statement is the one ``read_table`` builds: validated table name and
-        the requested columns.
-        """
-        import pandas as pd
-
-        from scrapers.base.sql_validator import validate_catalog_qualified_name
-
-        manager = self.writer._get_trino_manager()
-        names = ", ".join(f'"{column}"' for column in columns)
-        table_ref = validate_catalog_qualified_name(self.writer.catalog, self.database, table)
-        rows = manager.execute_query(f"SELECT {names} FROM {table_ref}")
-        return pd.DataFrame(rows, columns=columns)
+            self.writer.ensure_table(self.database, table, SCHEMAS[table])
 
     def known_slugs(self) -> Set[str]:
         """Every slug that has any manifest row (done, no_page or failed)."""
 
-        frame = self._read(MANIFEST_TABLE, ["slug"])
-        # An empty table comes back as a DataFrame without columns (Sol r1 #2).
-        if not len(frame):
+        table = self.writer.scan_keys(self.database, MANIFEST_TABLE, ("slug",))
+        if table.num_rows == 0:
             return set()
-        return {slug for slug in frame["slug"] if isinstance(slug, str) and slug}
+        return {slug for slug in table["slug"].to_pylist() if isinstance(slug, str) and slug}
 
     def closed_slugs(self) -> Set[str]:
-        frame = self._read(MANIFEST_TABLE, ["slug", "status", "fetched_at", "_ingested_at"])
-        return closed_from_manifest(frame.to_dict("records"))
+        table = self.writer.scan_keys(
+            self.database,
+            MANIFEST_TABLE,
+            ("slug", "status", "fetched_at", "_ingested_at"),
+        )
+        if table.num_rows == 0:
+            return set()
+        return closed_from_manifest(table.to_pylist())
 
     def append(self, table: str, rows: List[Dict[str, Any]]) -> None:
         if not rows:
             return
-        # Type the rows by the table schema first: a plain DataFrame turns a
-        # column that is empty in this batch (dates of no_page/failed rows)
-        # into float NaN, which Arrow cannot cast to date32 (Sol r1 #1).
-        frame = pa.Table.from_pylist(rows, schema=SCHEMAS[table]).to_pandas(date_as_object=True)
-        self.writer.write_dataframe(
-            frame, self.database, table, mode="append", add_metadata=False, bulk_arrow=True
+        if table not in SCHEMAS:
+            raise KeyError(f"Unknown ClubElo history table: {table!r}")
+        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE
+
+        spec = WriteSpec(
+            database=self.database,
+            table=table,
+            mode="append",
+            natural_key=(),
+            scope_filter={},
+            source=SNAPSHOT_SOURCE,
+            batch_id=_batch_id_from_rows(rows),
         )
+        self.writer.commit_batch(rows, spec)
 
 
 def _manifest_ts_key(value: Any) -> tuple[int, datetime]:
