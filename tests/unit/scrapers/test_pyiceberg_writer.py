@@ -1207,3 +1207,232 @@ def test_upsert_scope_fast_append_retries_on_concurrent_same_key_commit(tmp_path
     final = seed_writer.scan_table("bronze", "attendance", row_filter=scope).to_pylist()
     assert len(final) == 2
     assert {r["club_id"]: r["spectators"] for r in final} == {"11": 60000, "985": 75000}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_commit_upsert_scopes_batches_mixed_updates_pure_inserts_and_idempotency(
+    tmp_path, monkeypatch, partitioned
+):
+    """Multi-scope upsert commits updates + pure inserts in 1 snapshot while skipping idempotent scopes."""
+    from pyiceberg.table import Table
+
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    part_cols = ("competition_id", "edition_id") if partitioned else ()
+    writer.ensure_table("bronze", "attendance", _TEST_SCHEMA, partition_columns=part_cols)
+
+    nk = ("competition_id", "edition_id", "club_id")
+    calls: list[str] = []
+    orig_append = Table.append
+    orig_overwrite = Table.overwrite
+
+    def spy_append(self, *args, **kwargs):
+        calls.append("append")
+        return orig_append(self, *args, **kwargs)
+
+    def spy_overwrite(self, *args, **kwargs):
+        calls.append("overwrite")
+        return orig_overwrite(self, *args, **kwargs)
+
+    monkeypatch.setattr(Table, "append", spy_append)
+    monkeypatch.setattr(Table, "overwrite", spy_overwrite)
+
+    # 1. Seed 4 scopes in ONE single fast-append commit (0 overwrites)
+    res_seed = writer.commit_upsert_scopes(
+        [
+            ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "11", 60000), _row("GB1", "2025", "631", 40000)]),
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 75000)]),
+            ({"competition_id": "ES1", "edition_id": "2025"}, [_row("ES1", "2025", "131", 80000)]),
+            ({"competition_id": "IT1", "edition_id": "2025"}, [_row("IT1", "2025", "5", 50000)]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="multi-seed",
+    )
+    assert res_seed.committed is True
+    assert res_seed.rows_written == 5
+    assert calls == ["append"]
+    snaps_after_seed = len(list(writer.load_table("bronze", "attendance").snapshots()))
+    assert snaps_after_seed == 1
+
+    # 2. Mixed multi-scope batch:
+    #    - GB1/2025: update 631 + preserve 11 (changed overlap)
+    #    - DE1/2025: exact repeat of 27 (idempotent skip)
+    #    - ES1/2025: disjoint pure insert of 418 (must preserve existing 131!)
+    #    - FR1/2025: brand-new scope (pure insert)
+    #    - IT1/2025: out-of-batch neighbor (must stay untouched!)
+    calls.clear()
+    res_mixed = writer.commit_upsert_scopes(
+        [
+            ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "631", 42500, batch_id="b-2")]),
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 75000, batch_id="b-2")]),
+            ({"competition_id": "ES1", "edition_id": "2025"}, [_row("ES1", "2025", "418", 81000, batch_id="b-2")]),
+            ({"competition_id": "FR1", "edition_id": "2025"}, [_row("FR1", "2025", "583", 48000, batch_id="b-2")]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="multi-mixed",
+    )
+    assert res_mixed.committed is True
+    assert res_mixed.rows_written == 3  # GB1:631 + ES1:418 + FR1:583 (DE1:27 skipped idempotently)
+    assert calls == ["overwrite"]
+
+    all_rows = writer.scan_table("bronze", "attendance").to_pylist()
+    assert {
+        (r["competition_id"], r["edition_id"], r["club_id"]): r["spectators"]
+        for r in all_rows
+    } == {
+        ("GB1", "2025", "11"): 60000,
+        ("GB1", "2025", "631"): 42500,
+        ("DE1", "2025", "27"): 75000,
+        ("ES1", "2025", "131"): 80000,
+        ("ES1", "2025", "418"): 81000,
+        ("FR1", "2025", "583"): 48000,
+        ("IT1", "2025", "5"): 50000,
+    }
+    assert len(all_rows) == 7
+
+    # 3. Exact repeat of multiple scopes -> 0 writes, 0 new snapshots
+    calls.clear()
+    snaps_before_idem = len(list(writer.load_table("bronze", "attendance").snapshots()))
+    res_idem = writer.commit_upsert_scopes(
+        [
+            ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "631", 42500, batch_id="b-3")]),
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 75000, batch_id="b-3")]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="multi-idem",
+    )
+    assert res_idem.skipped_idempotent is True
+    assert res_idem.rows_written == 0
+    assert calls == []
+    assert len(list(writer.load_table("bronze", "attendance").snapshots())) == snaps_before_idem
+
+    # 4. Idempotent overlap + pure insert -> fast-append ONLY (0 overwrite!)
+    calls.clear()
+    res_idem_plus_pure = writer.commit_upsert_scopes(
+        [
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 75000, batch_id="b-4")]),
+            ({"competition_id": "NL1", "edition_id": "2025"}, [_row("NL1", "2025", "610", 55000, batch_id="b-4")]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="multi-idem-pure",
+    )
+    assert res_idem_plus_pure.committed is True
+    assert res_idem_plus_pure.rows_written == 1
+    assert calls == ["append"]
+
+    # 5. Validation: duplicate scope filters and mismatched scope columns fail closed
+    with pytest.raises(ValueError, match="duplicate scope_filter"):
+        writer.commit_upsert_scopes(
+            [
+                ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "11", 60000)]),
+                ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "631", 40000)]),
+            ],
+            database="bronze",
+            table="attendance",
+            natural_key=nk,
+            source="sofascore",
+        )
+    with pytest.raises(ValueError, match="identical scope_filter columns"):
+        writer.commit_upsert_scopes(
+            [
+                ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "11", 60000)]),
+                ({"competition_id": "DE1"}, [_row("DE1", "2025", "27", 75000)]),
+            ],
+            database="bronze",
+            table="attendance",
+            natural_key=nk,
+            source="sofascore",
+        )
+
+
+@pytest.mark.unit
+def test_commit_upsert_scopes_retries_concurrent_commit_and_preserves_rows(tmp_path):
+    """Concurrent commit during commit_upsert_scopes triggers OCC retry and preserves all keys."""
+    base_factory = _sql_catalog_factory(tmp_path)
+    seed_writer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+    seed_writer.ensure_table(
+        "bronze",
+        "attendance",
+        _TEST_SCHEMA,
+        partition_columns=("competition_id", "edition_id"),
+    )
+    nk = ("competition_id", "edition_id", "club_id")
+    seed_writer.commit_upsert_scopes(
+        [
+            ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "11", 60000)]),
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 75000)]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="seed-occ",
+    )
+
+    injected = {"done": False}
+    sleeps: list[float] = []
+
+    class _RacingMultiCatalog:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def load_table(self, identifier):
+            tbl = self._inner.load_table(identifier)
+            if not injected["done"]:
+                injected["done"] = True
+                racer = PyIcebergBronzeWriter(catalog_factory=base_factory)
+                racer.commit_batch(
+                    [_row("GB1", "2025", "985", 70000, batch_id="racer")],
+                    WriteSpec(
+                        database="bronze",
+                        table="attendance",
+                        mode="upsert_scope",
+                        natural_key=nk,
+                        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+                        source="sofascore",
+                        batch_id="racer",
+                    ),
+                )
+            return tbl
+
+    racing = PyIcebergBronzeWriter(
+        catalog_factory=lambda: _RacingMultiCatalog(base_factory()),
+        max_commit_retries=3,
+        retry_base_seconds=0.01,
+        retry_cap_seconds=0.05,
+        sleep=lambda s: sleeps.append(s),
+    )
+    res = racing.commit_upsert_scopes(
+        [
+            ({"competition_id": "GB1", "edition_id": "2025"}, [_row("GB1", "2025", "11", 61000, batch_id="win")]),
+            ({"competition_id": "DE1", "edition_id": "2025"}, [_row("DE1", "2025", "27", 76000, batch_id="win")]),
+        ],
+        database="bronze",
+        table="attendance",
+        natural_key=nk,
+        source="sofascore",
+        batch_id="win",
+    )
+    assert len(sleeps) == 1
+    assert res.committed is True
+    final = seed_writer.scan_table("bronze", "attendance").to_pylist()
+    assert {(r["competition_id"], r["club_id"]): r["spectators"] for r in final} == {
+        ("GB1", "11"): 61000,
+        ("GB1", "985"): 70000,
+        ("DE1", "27"): 76000,
+    }
