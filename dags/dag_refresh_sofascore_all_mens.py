@@ -658,6 +658,95 @@ def _execute_season_fields_scope(env: dict[str, str]) -> dict[str, Any]:
     return outcome
 
 
+def _execute_season_fields_batch(
+    envs: Sequence[dict[str, str]],
+    *,
+    capture_deadline_epoch: float,
+    total_timeout_s: float,
+) -> tuple[list[dict[str, Any]], str]:
+    """Run all due season_fields scopes in one batch with a single Bronze writer-lock commit."""
+    if not envs:
+        return [], "completed"
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="sofascore-season-fields-batch-") as tmp_dir:
+        spec_path = Path(tmp_dir) / "batch-spec.json"
+        out_path = Path(tmp_dir) / "batch-out.json"
+        spec_path.write_text(
+            json.dumps({"envs": list(envs)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        command = [
+            "/opt/legacy-scraper-venv/bin/python",
+            "/opt/airflow/dags/scripts/run_sofascore_season_fields_batch.py",
+            "--batch-spec",
+            str(spec_path),
+            "--output",
+            str(out_path),
+            "--deadline-epoch",
+            f"{capture_deadline_epoch:.3f}",
+        ]
+        try:
+            returncode, stderr_text = _run_grouped_subprocess(
+                command,
+                cwd="/opt/airflow",
+                env={
+                    **os.environ,
+                    **REFRESH_TASK_ENV,
+                    "AIRFLOW_CTX_DAG_ID": DAG_ID,
+                    "AIRFLOW_CTX_TASK_ID": "refresh_season_fields",
+                },
+                timeout=max(60, int(total_timeout_s)),
+                capture_stderr=True,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed = round(time.monotonic() - started, 1)
+            return (
+                [
+                    {
+                        "scope_key": env["SOFASCORE_SCOPE_KEY"],
+                        "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
+                        "exit_code": None,
+                        "status": "timeout",
+                        "errors": ["season fields batch exceeded task timeout"],
+                        "elapsed_s": elapsed,
+                    }
+                    for env in envs
+                ],
+                "time_budget",
+            )
+
+        payload: Any = None
+        try:
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+
+        if isinstance(payload, dict) and isinstance(payload.get("outcomes"), list):
+            return (
+                list(payload["outcomes"]),
+                str(payload.get("stop_reason") or "completed"),
+            )
+
+        elapsed = round(time.monotonic() - started, 1)
+        tail = stderr_text.splitlines()[-5:] if stderr_text else []
+        return (
+            [
+                {
+                    "scope_key": env["SOFASCORE_SCOPE_KEY"],
+                    "run_id": env["SOFASCORE_SCOPE_RUN_ID"],
+                    "exit_code": returncode if returncode != 0 else 1,
+                    "status": "failed",
+                    "errors": ["season fields batch produced no readable summary"],
+                    "elapsed_s": elapsed,
+                    **({"stderr_tail": tail} if tail else {}),
+                }
+                for env in envs
+            ],
+            "completed",
+        )
+
+
 def _season_fields_report_path(run_id: str) -> Path:
     safe_run = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in run_id)
     return Path(RESULT_DIR) / f"season-fields-{safe_run}.json"
@@ -677,9 +766,13 @@ def _refresh_season_fields(**context: Any) -> dict[str, Any]:
 
     run_id = str(context.get("run_id") or "manual")
     as_of = datetime.now(timezone.utc)
-    deadline = time.monotonic() + (
+    capture_window_s = (
         SEASON_FIELDS_TIMEOUT - SEASON_FIELDS_SCOPE_TIMEOUT - timedelta(minutes=2)
     ).total_seconds()
+    capture_deadline_epoch = time.time() + capture_window_s
+    total_batch_timeout_s = max(
+        120.0, (SEASON_FIELDS_TIMEOUT - timedelta(minutes=2)).total_seconds()
+    )
     try:
         census = _season_fields_census()
     except Exception as exc:
@@ -706,14 +799,16 @@ def _refresh_season_fields(**context: Any) -> dict[str, Any]:
         dag_run_id=run_id,
         task_env=REFRESH_TASK_ENV,
     )
-    outcomes: list[dict[str, Any]] = []
-    stop_reason = "completed"
-    for env in envs:
-        if time.monotonic() >= deadline:
-            stop_reason = "time_budget"
-            break
-        outcome = _execute_season_fields_scope(env)
-        outcomes.append(outcome)
+    outcomes, stop_reason = _execute_season_fields_batch(
+        envs,
+        capture_deadline_epoch=capture_deadline_epoch,
+        total_timeout_s=total_batch_timeout_s,
+    )
+    env_by_scope_key = {env["SOFASCORE_SCOPE_KEY"]: env for env in envs}
+    for outcome in outcomes:
+        env = env_by_scope_key.get(str(outcome.get("scope_key") or ""))
+        if env is None:
+            continue
         key = (
             f"{env['SOFASCORE_CAPTURE_KEY']}"
             f"|{env['SOFASCORE_CANONICAL_SEASON']}"

@@ -149,7 +149,41 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to write the JSON summary report atomically.",
     )
+    parser.add_argument(
+        "--allow-during-refresh",
+        action="store_true",
+        help=(
+            "Permit --execute even while dag_refresh_sofascore_all_mens is active "
+            "(default: stop cleanly to avoid writer-lock contention)."
+        ),
+    )
     return parser
+
+
+def _is_refresh_dag_active(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True if dag_refresh_sofascore_all_mens currently has a running/queued DagRun."""
+    env = os.environ if environ is None else environ
+    raw_dsn = str(env.get("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN", "")).strip()
+    if not raw_dsn:
+        return False
+    from scrapers.sofascore.writer_lock import _writer_lock_dsn
+    import psycopg2
+
+    conn = psycopg2.connect(
+        _writer_lock_dsn(env),
+        connect_timeout=5,
+        options="-c statement_timeout=5000",
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM dag_run "
+                "WHERE dag_id = %s AND state IN ('running', 'queued')",
+                ("dag_refresh_sofascore_all_mens",),
+            )
+            return bool(cur.fetchone()[0])
+    finally:
+        conn.close()
 
 
 def _slice_candidates(
@@ -318,10 +352,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dag_run_id=run_id,
             task_env=task_env,
         )
-        outcomes = [_run_scope(env, timeout_s=args.scope_timeout_s) for env in envs]
+        outcomes: list[dict[str, Any]] = []
+        stopped_reason = "completed"
+        for env in envs:
+            if not args.allow_during_refresh and _is_refresh_dag_active():
+                stopped_reason = "refresh_dag_active"
+                break
+            outcomes.append(_run_scope(env, timeout_s=args.scope_timeout_s))
         failed = sum(1 for item in outcomes if item.get("exit_code") != 0)
         summary["run_id"] = run_id
         summary["unresolved"] = [f"{lg}|{sn}|{sid}" for lg, sn, sid in unresolved]
+        summary["stopped_reason"] = stopped_reason
         summary["outcomes"] = outcomes
         summary["failed_scopes"] = failed
         if failed > 0:
