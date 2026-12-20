@@ -1587,6 +1587,38 @@ def _signed_history_match_ids(
     return explicit_ids
 
 
+def _signed_recheck_match_ids(
+    workload_plan, workload_allocations, *, force_replace=False, offline_replay=False,
+):
+    """Authorize an explicit post-maturity recheck match universe (#2768)."""
+    from dags.scripts.run_sofascore_scope_cycle import _recheck_match_ids
+    from scrapers.sofascore.workload_runtime import target_ids
+
+    recheck_ids = _recheck_match_ids()
+    if recheck_ids is None:
+        return None
+    if workload_plan is None or not force_replace or offline_replay:
+        raise RuntimeError("recheck match IDs require a signed plan with force_replace and without offline_replay")
+    workload_plan.verify()
+    if any(
+        allocation not in workload_plan.allocations or allocation.scope != "match"
+        for allocation in workload_allocations
+    ):
+        raise RuntimeError("recheck allocations are absent from the signed workload plan")
+    signed_ids = tuple(sorted(
+        (target for allocation in workload_allocations for target in target_ids(allocation)),
+        key=int,
+    ))
+    if signed_ids != recheck_ids or not workload_plan.freshness_key("match").startswith("repair-"):
+        raise RuntimeError("recheck match IDs differ from the signed repair workload plan")
+    from dags.scripts.prepare_sofascore_workload import _scope_max_matches
+
+    scope_cap = _scope_max_matches()
+    if scope_cap is not None and len(recheck_ids) > scope_cap:
+        raise RuntimeError("recheck match IDs exceed SOFASCORE_SCOPE_MAX_MATCHES")
+    return recheck_ids
+
+
 def _control_matches(runtime, specs, allocations, schedule_ids, *, chronology_known):
     """Select at most three late targets already covered by signed allocations."""
     from scrapers.sofascore.workload_runtime import target_ids
@@ -1713,13 +1745,20 @@ def _run_match_capture(
             workload_plan, workload_allocations,
             force_replace=force_replace, offline_replay=offline_replay,
         )
+        recheck_ids = _signed_recheck_match_ids(
+            workload_plan, workload_allocations,
+            force_replace=force_replace, offline_replay=offline_replay,
+        )
+        if explicit_ids is not None and recheck_ids is not None:
+            raise RuntimeError("history match IDs and recheck match IDs are mutually exclusive")
+        active_explicit_ids = explicit_ids if explicit_ids is not None else recheck_ids
         match_ids = (
-            list(explicit_ids) if explicit_ids is not None
+            list(active_explicit_ids) if active_explicit_ids is not None
             else _resolve_match_ids_from_bronze(
                 league, season_short, None, source_season_id=source_season_id
             )
         )
-        if not match_ids and season_alias and explicit_ids is None:
+        if not match_ids and season_alias and active_explicit_ids is None:
             match_ids = _resolve_match_ids_from_bronze(
                 league, season_alias, None, source_season_id=source_season_id
             )
@@ -1863,6 +1902,7 @@ def _run_match_capture(
                 endpoint=endpoint,
                 freshness_key=freshness_key,
                 paid_proxy=True,
+                allow_not_supported_404=(recheck_ids is not None),
             )
             for match_id in match_ids
             for endpoint in EVENT_PATHS
@@ -1920,7 +1960,7 @@ def _run_match_capture(
             return 0
         control_ids, control_basis = _control_matches(
             capture_runtime, specs, workload_allocations, match_ids,
-            chronology_known=explicit_ids is None,
+            chronology_known=active_explicit_ids is None,
         )
         results["endpoint_availability"] = {
             "control_match_ids": list(control_ids),

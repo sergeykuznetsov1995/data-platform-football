@@ -536,6 +536,7 @@ def prepare_workload_plan(
     season_freshness_key: Optional[str] = None,
     season_evidence: str = "pages",
     explicit_match_ids: Optional[Sequence[str]] = None,
+    recheck_match_ids: Optional[Sequence[str]] = None,
 ) -> Path:
     """Snapshot local work, sign it, and atomically persist one phase plan.
 
@@ -545,6 +546,8 @@ def prepare_workload_plan(
     a pending season has no team pages and no measured team-count band.
     ``explicit_match_ids`` replaces schedule discovery for one history scope
     and signs the complete immutable list, including local replay-only targets.
+    ``recheck_match_ids`` (#2768) signs an explicit subset of finished matches
+    under ``force_replace=True`` (``repair-*``) for one post-maturity recheck.
     """
 
     if phase not in VALID_PHASES:
@@ -553,6 +556,8 @@ def prepare_workload_plan(
         raise ValueError(f"season_evidence must be one of {sorted(SEASON_EVIDENCE)}")
     if season_evidence == "bronze" and phase != "targets":
         raise ValueError("season_evidence=bronze is only valid for the targets phase")
+    if explicit_match_ids is not None and recheck_match_ids is not None:
+        raise ValueError("explicit_match_ids and recheck_match_ids are mutually exclusive")
     explicit_ids = None
     if explicit_match_ids is not None:
         explicit_ids = normalize_explicit_match_ids(explicit_match_ids)
@@ -563,6 +568,17 @@ def prepare_workload_plan(
         scope_cap = _scope_max_matches()
         if scope_cap is not None and len(explicit_ids) > scope_cap:
             raise ValueError("explicit_match_ids exceeds SOFASCORE_SCOPE_MAX_MATCHES")
+    recheck_ids = None
+    if recheck_match_ids is not None:
+        recheck_ids = normalize_explicit_match_ids(recheck_match_ids)
+        if phase != "targets" or season_evidence != "bronze":
+            raise ValueError("recheck_match_ids requires targets with bronze evidence")
+        if len(competition_seasons) != 1 or not force_replace:
+            raise ValueError("recheck_match_ids requires one scope with force_replace")
+        scope_cap = _scope_max_matches()
+        if scope_cap is not None and len(recheck_ids) > scope_cap:
+            raise ValueError("recheck_match_ids exceeds SOFASCORE_SCOPE_MAX_MATCHES")
+    signed_override_ids = explicit_ids if explicit_ids is not None else recheck_ids
     if not str(base_run_id).strip() or "::" in str(base_run_id):
         raise ValueError("base_run_id must be non-empty and cannot contain '::'")
     phase_run_id = f"{base_run_id}::{phase}"
@@ -602,7 +618,7 @@ def prepare_workload_plan(
             raise RuntimeError(
                 "existing immutable workload plan has different provenance"
             )
-        if explicit_ids is not None:
+        if signed_override_ids is not None:
             item = competition_seasons[0]
             allocations = allocations_for_partition(
                 existing, league=item.league,
@@ -612,7 +628,12 @@ def prepare_workload_plan(
                 (target for allocation in allocations for target in target_ids(allocation)),
                 key=int,
             ))
-            if signed_ids != explicit_ids or existing.freshness_key("match") != "final":
+            expected_freshness_ok = (
+                existing.freshness_key("match").startswith("repair-")
+                if recheck_ids is not None
+                else existing.freshness_key("match") == "final"
+            )
+            if signed_ids != signed_override_ids or not expected_freshness_ok:
                 raise RuntimeError("existing immutable workload plan has different explicit match IDs")
         return destination
     target_order: list[str] = []
@@ -814,8 +835,8 @@ def prepare_workload_plan(
         # by deadline, so it reads the deadlines along with the ids.
         scope_cap = _scope_max_matches() if phase == "targets" else None
         deadlines: dict[str, Optional[int]] = {}
-        if explicit_ids is not None:
-            matches = set(explicit_ids)
+        if signed_override_ids is not None:
+            matches = set(signed_override_ids)
         elif scope_cap is not None:
             deadlines = _finished_match_deadlines(
                 item.league, canonical, source_season.season_id
@@ -832,6 +853,7 @@ def prepare_workload_plan(
                     endpoint=endpoint,
                     freshness_key=match_freshness,
                     paid_proxy=True,
+                    allow_not_supported_404=(recheck_ids is not None),
                 )
                 for endpoint in EVENT_PATHS
             )
@@ -839,11 +861,11 @@ def prepare_workload_plan(
         # Sign the full explicit universe, including terminal and replay-only
         # targets absent from schedule. Runtime resumes endpoints normally.
         pending_matches = (
-            explicit_ids if explicit_ids is not None
+            signed_override_ids if signed_override_ids is not None
             else _pending_targets(runtime, matches, event_specs)
         )
         if phase == "targets":
-            if scope_cap is not None and explicit_ids is None:
+            if scope_cap is not None and signed_override_ids is None:
                 pending_matches = _cap_pending_matches(
                     _deadline_order(
                         pending_matches,
