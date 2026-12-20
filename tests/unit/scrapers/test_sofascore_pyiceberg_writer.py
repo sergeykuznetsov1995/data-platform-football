@@ -626,3 +626,141 @@ def test_schedule_refresh_write_schedule_rows_uses_pyiceberg_across_partitions(
         ]
     )
     assert len(list(pywriter.load_table("bronze", "sofascore_schedule").snapshots())) == snaps_before_repeat
+
+
+@pytest.mark.unit
+def test_multi_scope_replace_partitions_batches_transaction_and_enforces_guard(
+    monkeypatch, tmp_path
+):
+    scraper, pywriter = _make_pyiceberg_scraper(monkeypatch, tmp_path)
+
+    initial_rows = [
+        _sample_row_for_table("sofascore_rounds", league="SS-17", season="2627", idx=i)
+        for i in range(1, 11)
+    ] + [
+        _sample_row_for_table("sofascore_rounds", league="SS-8", season="2627", idx=i)
+        for i in range(1, 11)
+    ]
+    df1 = scraper._add_metadata(pd.DataFrame(initial_rows), "rounds")
+    scraper.save_to_iceberg(
+        df=df1,
+        table_name="sofascore_rounds",
+        partition_cols=["league", "season"],
+        replace_partitions=["league", "season"],
+        min_replace_ratio=0.9,
+    )
+    tbl = pywriter.load_table("bronze", "sofascore_rounds")
+    assert len(list(tbl.snapshots())) == 1
+    assert tbl.scan().to_arrow().num_rows == 20
+
+    # Idempotent repeat across both partitions must create zero new snapshots.
+    scraper.save_to_iceberg(
+        df=df1,
+        table_name="sofascore_rounds",
+        partition_cols=["league", "season"],
+        replace_partitions=["league", "season"],
+        min_replace_ratio=0.9,
+    )
+    assert len(list(pywriter.load_table("bronze", "sofascore_rounds").snapshots())) == 1
+
+    # Shrink one partition below 0.9 -> fails closed without mutating either partition.
+    shrunk_rows = [
+        _sample_row_for_table("sofascore_rounds", league="SS-17", season="2627", idx=i)
+        for i in range(1, 11)
+    ] + [
+        _sample_row_for_table("sofascore_rounds", league="SS-8", season="2627", idx=i)
+        for i in range(1, 5)
+    ]
+    with pytest.raises(ReplaceGuardError, match="sofascore_rounds"):
+        scraper.save_to_iceberg(
+            df=scraper._add_metadata(pd.DataFrame(shrunk_rows), "rounds"),
+            table_name="sofascore_rounds",
+            partition_cols=["league", "season"],
+            replace_partitions=["league", "season"],
+            min_replace_ratio=0.9,
+        )
+    assert pywriter.load_table("bronze", "sofascore_rounds").scan().to_arrow().num_rows == 20
+
+    # Valid update across both partitions replaces atomically in one transaction.
+    updated_rows = []
+    for r in initial_rows:
+        nr = dict(r)
+        nr["payload_value"] = f"{r['payload_value']}-v2"
+        updated_rows.append(nr)
+    scraper.save_to_iceberg(
+        df=scraper._add_metadata(pd.DataFrame(updated_rows), "rounds"),
+        table_name="sofascore_rounds",
+        partition_cols=["league", "season"],
+        replace_partitions=["league", "season"],
+        min_replace_ratio=0.9,
+    )
+    after_rows = pywriter.scan_table("bronze", "sofascore_rounds").to_pylist()
+    assert len(after_rows) == 20
+    assert all(str(r["payload_value"]).endswith("-v2") for r in after_rows)
+
+
+@pytest.mark.unit
+def test_pyiceberg_manifest_store_upsert_many_batches_multiple_scopes_in_one_snapshot(
+    monkeypatch, tmp_path
+):
+    from scrapers.sofascore.adapters import PyIcebergManifestStore
+    from scrapers.sofascore.manifest import EndpointManifest, ManifestKey, ManifestStatus
+
+    _block_trino(monkeypatch)
+    catalog_factory = _sql_catalog_factory(tmp_path)
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=catalog_factory,
+        max_commit_retries=3,
+        retry_base_seconds=0.0,
+        retry_cap_seconds=0.0,
+        sleep=lambda _s: None,
+    )
+    store = PyIcebergManifestStore(writer=pywriter, catalog_factory=catalog_factory)
+
+    def _rec(tid: str, sid: str, ep: str, h: str) -> EndpointManifest:
+        return EndpointManifest(
+            key=ManifestKey(
+                source_tournament_id=tid,
+                source_season_id=sid,
+                target_type="season",
+                target_id=sid,
+                endpoint=ep,
+                freshness_key="2026-12-20",
+            ),
+            status=ManifestStatus.SUCCESS,
+            run_id="run-1",
+            task_id="task-1",
+            attempts=1,
+            row_count=20,
+            http_status=200,
+            raw_blob_key=f"raw/{tid}/{sid}/{ep}.json.gz",
+            raw_content_hash=h,
+            updated_at="2026-12-20T12:00:00+00:00",
+        )
+
+    batch1 = [
+        _rec("17", "61627", "standings_total", "h1"),
+        _rec("8", "97268", "standings_total", "h2"),
+        _rec("23", "95836", "standings_total", "h3"),
+    ]
+    store.upsert_many(batch1)
+    manifest_tbl = pywriter.load_table("ops", "sofascore_capture_manifest")
+    assert len(list(manifest_tbl.snapshots())) == 1
+
+    # Updating 2 of the 3 scopes + adding 1 new scope commits in 1 single batch transaction
+    # (1 DELETE + 1 APPEND snapshot sharing one dpf.batch_id, vs 5 snapshots per-scope).
+    batch2 = [
+        _rec("17", "61627", "standings_total", "h1-new"),
+        _rec("8", "97268", "standings_total", "h2-new"),
+        _rec("35", "97464", "standings_total", "h4"),
+    ]
+    store.upsert_many(batch2)
+    manifest_tbl = pywriter.load_table("ops", "sofascore_capture_manifest")
+    snaps = list(manifest_tbl.snapshots())
+    assert len(snaps) == 3
+    batch2_ids = {s.summary.additional_properties.get("dpf.batch_id") for s in snaps[1:]}
+    assert len(batch2_ids) == 1
+    assert store.get(batch2[0].key).raw_content_hash == "h1-new"
+    assert store.get(batch2[1].key).raw_content_hash == "h2-new"
+    assert store.get(batch1[2].key).raw_content_hash == "h3"
+    assert store.get(batch2[2].key).raw_content_hash == "h4"

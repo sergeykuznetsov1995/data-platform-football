@@ -145,6 +145,8 @@ def _phase_report(path: Path) -> dict[str, Any]:
     # #1352: rows refused one by one instead of failing the phase.  #1358:
     # ``partial`` is a capture that stopped at its own ceiling.
     for field in (
+        "schedule_rows", "league_table_rows", "rounds_rows",
+        "cup_trees_rows", "participants_rows", "referee_profile_rows",
         "rejected_rows", "rejected_players", "rejected_endpoints", "partial",
         "endpoint_availability",
         "schedule_inventory",

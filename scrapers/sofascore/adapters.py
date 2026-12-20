@@ -492,6 +492,36 @@ class PyIcebergManifestStore(ManifestStore):
                 by_scope[scope] = []
             by_scope[scope].append(manifest_to_row(record))
 
+        if len(ordered_scopes) > 1:
+            scopes_payload = [
+                (
+                    {"source_tournament_id": tid, "source_season_id": sid},
+                    by_scope[(tid, sid)],
+                )
+                for tid, sid in ordered_scopes
+            ]
+            try:
+                self.writer.commit_upsert_scopes(
+                    scopes_payload,
+                    database=self.schema,
+                    table=self.table,
+                    natural_key=MANIFEST_KEY_COLUMNS,
+                    source="sofascore",
+                    compare_ignore_columns=(),
+                )
+            except NoSuchTableError:
+                self.ensure_table()
+                self.writer.commit_upsert_scopes(
+                    scopes_payload,
+                    database=self.schema,
+                    table=self.table,
+                    natural_key=MANIFEST_KEY_COLUMNS,
+                    source="sofascore",
+                    compare_ignore_columns=(),
+                )
+            self._index_commit(deduped.values())
+            return
+
         for tid, sid in ordered_scopes:
             spec = WriteSpec(
                 database=self.schema,

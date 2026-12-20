@@ -17,6 +17,11 @@ from scrapers.base.pyiceberg_writer import (
     CompletenessGuardError,
     PyIcebergBronzeWriter,
     WriteSpec,
+    _canonical_arrow_rows,
+    _normalize_scalar,
+    _or_expressions,
+    rows_to_aligned_arrow,
+    scope_filter_expression,
 )
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.sofascore.partition_keys import assert_canonical_leagues
@@ -528,6 +533,19 @@ class SofaScoreIcebergWriter(IcebergWriter):
             )
             return f"{self.catalog}.{database}.{table}"
 
+        if replace_partitions and len(scoped_batches) > 1:
+            self._commit_replace_scopes(
+                pywriter=pywriter,
+                database=database,
+                table=table,
+                scoped_batches=scoped_batches,
+                scope_cols=scope_cols,
+                source=effective_source,
+                min_replace_ratio=min_replace_ratio,
+                replace_guard_key=replace_guard_key,
+            )
+            return f"{self.catalog}.{database}.{table}"
+
         for scope_filter, scope_rows in scoped_batches:
             if replace_partitions:
                 self._commit_replace_scope(
@@ -634,3 +652,161 @@ class SofaScoreIcebergWriter(IcebergWriter):
             pywriter.commit_batch(scope_rows, spec)
         except CompletenessGuardError as exc:
             raise ReplaceGuardError(str(exc)) from exc
+
+    @staticmethod
+    def _commit_replace_scopes(
+        *,
+        pywriter: PyIcebergBronzeWriter,
+        database: str,
+        table: str,
+        scoped_batches: Sequence[tuple[dict[str, Any], list[dict[str, Any]]]],
+        scope_cols: tuple[str, ...],
+        source: str,
+        min_replace_ratio: float | None,
+        replace_guard_key: str | None,
+    ) -> None:
+        """Atomically replace multiple disjoint scopes in one Iceberg transaction."""
+        import random
+        import uuid
+        from pyiceberg.exceptions import CommitFailedException
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+        from scrapers.base.base_scraper import ReplaceGuardError
+
+        if min_replace_ratio is not None and (
+            isinstance(min_replace_ratio, bool)
+            or not isinstance(min_replace_ratio, (int, float))
+            or not math.isfinite(min_replace_ratio)
+            or not 0.0 < float(min_replace_ratio) <= 1.0
+        ):
+            raise ValueError(
+                f"min_replace_ratio must be in (0, 1], got {min_replace_ratio!r}"
+            )
+        effective_ratio = float(min_replace_ratio) if min_replace_ratio is not None else None
+        table_fqn = f"iceberg.{database}.{table}"
+        batch_id = f"pyiceberg-{uuid.uuid4().hex[:16]}"
+
+        for attempt in range(pywriter._max_commit_retries):
+            try:
+                target = pywriter.load_table(database, table)
+                target_pa_schema = schema_to_pyarrow(target.schema())
+                all_expr = _or_expressions(
+                    [scope_filter_expression(sf) for sf, _ in scoped_batches]
+                )
+                existing_raw = target.scan(row_filter=all_expr).to_arrow()
+                existing_aligned = existing_raw.select(target_pa_schema.names).cast(
+                    target_pa_schema
+                )
+                indices_by_scope: dict[tuple[Any, ...], list[int]] = {}
+                if existing_aligned.num_rows > 0:
+                    col_lists = {col: existing_aligned[col].to_pylist() for col in scope_cols}
+                    for idx in range(existing_aligned.num_rows):
+                        sk = tuple(
+                            _normalize_scalar(col_lists[col][idx]) for col in scope_cols
+                        )
+                        indices_by_scope.setdefault(sk, []).append(idx)
+
+                delete_filters: list[dict[str, Any]] = []
+                append_tables: list[pa.Table] = []
+
+                for scope_filter, scope_rows in scoped_batches:
+                    if not scope_rows:
+                        raise ReplaceGuardError(
+                            f"{table_fqn}: empty replacement refused for scope {dict(scope_filter)}"
+                        )
+                    sk = tuple(_normalize_scalar(scope_filter[col]) for col in scope_cols)
+                    ext_indices = indices_by_scope.get(sk, [])
+                    existing_count = len(ext_indices)
+                    ext_scope_arrow = (
+                        existing_aligned.take(pa.array(ext_indices, type=pa.int64()))
+                        if existing_count > 0
+                        else None
+                    )
+
+                    if replace_guard_key is not None and effective_ratio is not None:
+                        if ext_scope_arrow is not None:
+                            existing_values = {
+                                _normalize_compare_value(v)
+                                for v in ext_scope_arrow[replace_guard_key].to_pylist()
+                                if not _is_null_like(v)
+                            }
+                            if existing_values:
+                                new_values = {
+                                    _normalize_compare_value(row.get(replace_guard_key))
+                                    for row in scope_rows
+                                    if not _is_null_like(row.get(replace_guard_key))
+                                }
+                                if len(new_values) < effective_ratio * len(existing_values):
+                                    raise ReplaceGuardError(
+                                        f"new={len(new_values)} distinct {replace_guard_key} < "
+                                        f"{effective_ratio:.0%} of existing={len(existing_values)} "
+                                        f"for {database}.{table} ({scope_filter})"
+                                    )
+                    elif (
+                        effective_ratio is not None
+                        and existing_count > 0
+                        and len(scope_rows) < effective_ratio * existing_count
+                    ):
+                        raise ReplaceGuardError(
+                            f"{table_fqn}: replacement has {len(scope_rows)} rows < "
+                            f"{effective_ratio:.0%} of existing {existing_count} rows "
+                            f"for scope {dict(scope_filter)}"
+                        )
+
+                    inc_arrow = rows_to_aligned_arrow(scope_rows, target_pa_schema)
+                    if (
+                        ext_scope_arrow is not None
+                        and existing_count == inc_arrow.num_rows
+                        and _canonical_arrow_rows(
+                            ext_scope_arrow,
+                            ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+                        )
+                        == _canonical_arrow_rows(
+                            inc_arrow,
+                            ignore_columns=DEFAULT_COMPARE_IGNORE_COLUMNS,
+                        )
+                    ):
+                        continue
+
+                    if existing_count > 0:
+                        delete_filters.append(scope_filter)
+                    if inc_arrow.num_rows > 0:
+                        append_tables.append(inc_arrow)
+
+                if not delete_filters and not append_tables:
+                    return
+
+                props = {
+                    "dpf.source": source,
+                    "dpf.operation": "replace-scopes-batch",
+                    "dpf.batch_id": batch_id,
+                }
+                with target.transaction() as tx:
+                    if delete_filters:
+                        del_expr = _or_expressions(
+                            [scope_filter_expression(sf) for sf in delete_filters]
+                        )
+                        tx.delete(del_expr, snapshot_properties=props)
+                    if append_tables:
+                        merged_inc = (
+                            append_tables[0]
+                            if len(append_tables) == 1
+                            else pa.concat_tables(append_tables)
+                        )
+                        tx.append(merged_inc, snapshot_properties=props)
+                return
+            except CommitFailedException as exc:
+                if attempt >= pywriter._max_commit_retries - 1:
+                    raise
+                delay = min(
+                    pywriter._retry_cap_seconds,
+                    pywriter._retry_base_seconds * (2**attempt),
+                ) + random.uniform(0.0, pywriter._retry_base_seconds)
+                logger.warning(
+                    "Iceberg commit conflict for %s (attempt %d/%d), retrying in %.2fs: %s",
+                    table_fqn,
+                    attempt + 1,
+                    pywriter._max_commit_retries,
+                    delay,
+                    exc,
+                )
+                pywriter._sleep(delay)

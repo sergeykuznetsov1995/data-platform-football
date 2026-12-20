@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from numbers import Integral, Real
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -3140,6 +3140,58 @@ def _capture_identity(league, season, source_tournament_id, source_season_id):
     )
 
 
+class _DeferredSeasonFieldsWriter:
+    """In-memory sink capturing Bronze publications for multi-scope batch commits."""
+
+    def __init__(self, sink: list[dict[str, Any]], catalog: str = "iceberg") -> None:
+        self._sink = sink
+        self.catalog = catalog
+
+    def uses_pyiceberg(self, *, database: str, table: str) -> bool:
+        from scrapers.sofascore.iceberg_writer import BRONZE_PYICEBERG_TABLES
+
+        return database == "bronze" and table in BRONZE_PYICEBERG_TABLES
+
+    def write_dataframe(
+        self,
+        df,
+        database: str,
+        table: str,
+        partition_spec=None,
+        mode: str = "append",
+        add_metadata: bool = True,
+        source: str | None = None,
+        delete_filter: str | None = None,
+        merge_keys=None,
+        bulk_arrow: bool = False,
+        *,
+        replace_partitions=None,
+        min_replace_ratio: float | None = None,
+        replace_guard_key: str | None = None,
+    ) -> str:
+        if df is not None and not df.empty:
+            self._sink.append(
+                {
+                    "df": df.copy(),
+                    "database": database,
+                    "table": table,
+                    "partition_spec": list(partition_spec) if partition_spec else None,
+                    "mode": mode,
+                    "add_metadata": add_metadata,
+                    "source": source,
+                    "delete_filter": delete_filter,
+                    "merge_keys": tuple(merge_keys) if merge_keys else None,
+                    "bulk_arrow": bulk_arrow,
+                    "replace_partitions": (
+                        tuple(replace_partitions) if replace_partitions else None
+                    ),
+                    "min_replace_ratio": min_replace_ratio,
+                    "replace_guard_key": replace_guard_key,
+                }
+            )
+        return f"{self.catalog}.{database}.{table}"
+
+
 def _save_publication(scraper, results, **kwargs):
     """Record the existing successful save return without another storage read."""
     location = scraper.save_to_iceberg(**kwargs)
@@ -3290,6 +3342,7 @@ def _run_season_capture_engine(
     workload_plan=None,
     workload_allocations=(),
     season_fields: bool = False,
+    deferred_writes: Optional[ list[dict[str, Any]] ] = None,
 ) -> int:
     """Materialize schedule/standings through the canonical raw manifest.
 
@@ -3687,12 +3740,21 @@ def _run_season_capture_engine(
                 "offline season replay did not cover every required endpoint"
             )
 
+        from contextlib import nullcontext
         from scrapers.sofascore.writer_lock import bronze_writer_lock
+
+        use_deferred = bool(season_fields and deferred_writes is not None)
+        lock_ctx = nullcontext() if use_deferred else bronze_writer_lock()
 
         # D5: both MERGEs under one writer-lock span; the manifest stays outside.
         with SofaScoreScraper(
             leagues=[league], seasons=[season]
-        ) as scraper, bronze_writer_lock():
+        ) as scraper, lock_ctx:
+            if use_deferred:
+                scraper._iceberg_writer = _DeferredSeasonFieldsWriter(
+                    deferred_writes,
+                    catalog=getattr(scraper._iceberg_writer, "catalog", "iceberg"),
+                )
             # The season endpoints are one atomic logical capture. Even a
             # compatibility ``--entity schedule``/``league_table`` invocation
             # publishes both normalized datasets before their shared manifest
@@ -3837,6 +3899,7 @@ def _run_legacy(
     force_replace: bool = False,
     entity: str = "all",
     offline_replay: bool = False,
+    deferred_writes: Optional[list[dict[str, Any]]] = None,
 ) -> int:
     """Run schedule/standings through the canonical raw-first engine."""
     return _run_season_capture_engine(
@@ -3850,6 +3913,7 @@ def _run_legacy(
         workload_plan=workload_plan,
         workload_allocations=workload_allocations,
         season_fields=entity == ENTITY_SEASON_FIELDS,
+        deferred_writes=deferred_writes,
     )
 
 
@@ -3946,7 +4010,7 @@ def _load_runtime_workload_plan(
     return plan, allocations
 
 
-def main(argv=None, *, manifest_store=None):
+def main(argv=None, *, manifest_store=None, deferred_writes=None):
     parser = _StrictArgumentParser(description="Run SofaScore scraper")
     parser.add_argument(
         "--entity",
@@ -4320,6 +4384,7 @@ def main(argv=None, *, manifest_store=None):
             offline_replay=args.offline_replay,
             workload_plan=workload_plan,
             workload_allocations=workload_allocations,
+            deferred_writes=deferred_writes,
         )
     finally:
         # Runners flush at their success boundaries; this covers every early
