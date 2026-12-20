@@ -33,12 +33,14 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 import fcntl
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from scrapers.base.iceberg_writer import IcebergWriter
 from scrapers.base.pyiceberg_writer import (
     DedupPolicy,
     PyIcebergBronzeWriter,
     WriteMode,
+    scope_filter_expression,
 )
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.whoscored.trino import (
@@ -1321,6 +1323,91 @@ _PLAYER_BUCKET_TABLES = frozenset(
     }
 )
 
+_SCOPE_MANIFEST_CACHE_COLUMNS: tuple[str, ...] = (
+    "league",
+    "season",
+    "entity_group",
+    "batch_id",
+    "entity_counts_json",
+    "dataset_states_json",
+    "payload_sha256",
+    "raw_uris_json",
+    "parser_version",
+    "completed_at",
+    "_ingested_at",
+)
+
+_MATCH_MANIFEST_CACHE_COLUMNS: tuple[str, ...] = (
+    "league",
+    "season",
+    "game_id",
+    "state",
+    "batch_id",
+    "_batch_id",
+    "raw_uri",
+    "payload_sha256",
+    "parser_version",
+    "availability_version",
+    "attempt_no",
+    "retry_after",
+    "failure_code",
+    "fetched_at",
+    "completed_at",
+    "_ingested_at",
+    "entity_counts_json",
+    "events_count",
+    "lineups_count",
+)
+
+_PREVIEW_MANIFEST_CACHE_COLUMNS: tuple[str, ...] = (
+    "league",
+    "season",
+    "game_id",
+    "state",
+    "batch_id",
+    "_batch_id",
+    "raw_uri",
+    "parser_version",
+    "availability_version",
+    "attempt_no",
+    "retry_after",
+    "fetched_at",
+    "completed_at",
+    "_ingested_at",
+    "missing_players_count",
+    "entity_counts_json",
+    "dataset_statuses_json",
+)
+
+_VISIBLE_SCHEDULE_CACHE_COLUMNS: tuple[str, ...] = (
+    "league",
+    "season",
+    "game_id",
+    "game",
+    "date",
+    "status",
+    "match_is_opta",
+    "is_lineup_confirmed",
+    "home_score",
+    "away_score",
+    "stage_id",
+    "home_team",
+    "away_team",
+    "has_preview",
+    "_scope_batch_id",
+    "_ingested_at",
+)
+
+_ROSTER_BUSINESS_TABLES: tuple[str, ...] = (
+    "whoscored_lineups",
+    "whoscored_player_match_stats",
+    "whoscored_events",
+    "whoscored_substitutions",
+    "whoscored_player_stage_stats",
+    "whoscored_missing_players",
+    "whoscored_preview_lineups",
+)
+
 
 def _whoscored_partition_spec(table: str) -> Optional[tuple[tuple[str, str], ...]]:
     if table in _UNPARTITIONED_TABLES:
@@ -2182,6 +2269,53 @@ class WhoScoredRepository:
                 dict[tuple[str, str], dict[str, Any]],
             ]
         ] = None
+        self._scope_manifest_snap_id: Optional[int] = None
+        self._scope_manifest_all_loaded: bool = False
+        self._scope_manifest_by_scope: dict[
+            tuple[str, str], list[dict[str, Any]]
+        ] = {}
+        self._match_manifest_snap_id: Optional[int] = None
+        self._match_manifest_all_loaded: bool = False
+        self._match_manifest_by_scope: dict[
+            tuple[str, str],
+            tuple[
+                dict[int, dict[str, Any]],
+                dict[int, dict[str, Any]],
+                dict[int, int],
+            ],
+        ] = {}
+        self._preview_manifest_snap_id: Optional[int] = None
+        self._preview_manifest_all_loaded: bool = False
+        self._preview_manifest_by_scope: dict[
+            tuple[str, str],
+            tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]],
+        ] = {}
+        self._schedule_cache_snaps: Optional[
+            tuple[Optional[int], Optional[int]]
+        ] = None
+        self._schedule_cache_all_visible_loaded: bool = False
+        self._schedule_visible_batches_by_scope: dict[
+            tuple[str, str], set[str]
+        ] = {}
+        self._schedule_rows_by_scope: dict[
+            tuple[str, str], list[dict[str, Any]]
+        ] = {}
+        self._roster_scope_cache: dict[
+            tuple[str, str],
+            tuple[str, tuple[Optional[int], ...], frozenset[int]],
+        ] = {}
+        self._history_roster_cache: Any = None
+        self._history_roster_clock: Optional[Callable[[], float]] = None
+
+    def bind_history_roster_cache(
+        self,
+        cache: Any,
+        *,
+        now: Optional[Callable[[], float]] = None,
+    ) -> None:
+        """Attach a persistent HistoryState roster cache during a history chunk."""
+        self._history_roster_cache = cache
+        self._history_roster_clock = now if cache is not None else None
 
     @property
     def pyiceberg_writer(self) -> PyIcebergBronzeWriter:
@@ -2202,15 +2336,79 @@ class WhoScoredRepository:
         except (NoSuchTableError, NoSuchNamespaceError):
             return False
 
-    def _iceberg_snapshot_id(self, table: str) -> Optional[int]:
+    def _load_table_with_snapshot_id(
+        self, table: str
+    ) -> tuple[Any, Optional[int]]:
         from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
 
         try:
             target = self.pyiceberg_writer.load_table(self.schema, table)
         except (NoSuchTableError, NoSuchNamespaceError):
-            return None
+            return None, None
         snap = target.current_snapshot()
-        return int(snap.snapshot_id) if snap is not None else 0
+        return target, (int(snap.snapshot_id) if snap is not None else 0)
+
+    def _iceberg_snapshot_id(self, table: str) -> Optional[int]:
+        _, snap_id = self._load_table_with_snapshot_id(table)
+        return snap_id
+
+    @staticmethod
+    def _normalize_arrow_timestamps(arrow_tbl: pa.Table) -> pa.Table:
+        for idx, field in enumerate(arrow_tbl.schema):
+            if pa.types.is_timestamp(field.type) and field.type.tz is not None:
+                col = arrow_tbl.column(idx)
+                if field.type.tz != "UTC":
+                    col = col.cast(pa.timestamp(field.type.unit, tz="UTC"))
+                arrow_tbl = arrow_tbl.set_column(
+                    idx, field.name, col.cast(pa.timestamp(field.type.unit))
+                )
+        return arrow_tbl
+
+    @classmethod
+    def _arrow_to_rows(
+        cls, arrow_tbl: pa.Table, missing: Sequence[str] = ()
+    ) -> list[dict[str, Any]]:
+        normalized = cls._normalize_arrow_timestamps(arrow_tbl)
+        for col in missing:
+            normalized = normalized.append_column(
+                col, pa.nulls(normalized.num_rows, type=pa.null())
+            )
+        return normalized.to_pylist()
+
+    @classmethod
+    def _scan_target_projected_arrow(
+        cls,
+        target: Any,
+        columns: Sequence[str],
+        *,
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> tuple[Optional[pa.Table], list[str], list[str], int]:
+        available = {field.name for field in target.schema().fields}
+        if scope_filter and any(col not in available for col in scope_filter):
+            return None, [], [], 0
+        requested = list(dict.fromkeys(columns))
+        present = [col for col in requested if col in available]
+        missing = [col for col in requested if col not in available]
+        row_filter = (
+            scope_filter_expression(scope_filter) if scope_filter else None
+        )
+        if present:
+            scan = (
+                target.scan(
+                    row_filter=row_filter, selected_fields=tuple(present)
+                )
+                if row_filter is not None
+                else target.scan(selected_fields=tuple(present))
+            )
+            arrow_tbl = scan.to_arrow().select(present)
+            return arrow_tbl, requested, missing, arrow_tbl.num_rows
+        scan = (
+            target.scan(row_filter=row_filter)
+            if row_filter is not None
+            else target.scan()
+        )
+        num_rows = scan.to_arrow().num_rows
+        return None, requested, missing, num_rows
 
     def _scan_projected(
         self,
@@ -2219,44 +2417,50 @@ class WhoScoredRepository:
         *,
         scope_filter: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
+        target, _ = self._load_table_with_snapshot_id(table)
+        if target is None:
+            return []
+        arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
+            target, columns, scope_filter=scope_filter
+        )
+        if arrow_tbl is None:
+            if num_rows == 0:
+                return []
+            template = {col: None for col in missing}
+            return [dict(template) for _ in range(num_rows)]
+        return self._arrow_to_rows(arrow_tbl, missing)
 
-        try:
-            target = self.pyiceberg_writer.load_table(self.schema, table)
-        except (NoSuchTableError, NoSuchNamespaceError):
-            return []
-        available = {field.name for field in target.schema().fields}
-        if scope_filter and any(col not in available for col in scope_filter):
-            return []
+    def _scan_unique_arrow_columns(
+        self,
+        table: str,
+        columns: Sequence[str],
+        *,
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> dict[str, list[Any]]:
         requested = list(dict.fromkeys(columns))
-        present = [col for col in requested if col in available]
-        if present:
-            arrow_tbl = self.pyiceberg_writer.scan_keys(
-                self.schema,
-                table,
-                present,
-                scope_filter=scope_filter,
+        target, _ = self._load_table_with_snapshot_id(table)
+        if target is None:
+            return {col: [] for col in requested}
+        arrow_tbl, _req, _missing, num_rows = self._scan_target_projected_arrow(
+            target, requested, scope_filter=scope_filter
+        )
+        if arrow_tbl is None:
+            return {col: [None] * num_rows for col in requested}
+        arrow_tbl = self._normalize_arrow_timestamps(arrow_tbl)
+        if arrow_tbl.num_rows > 0:
+            arrow_tbl = arrow_tbl.group_by(
+                list(arrow_tbl.column_names)
+            ).aggregate([])
+        present_names = set(arrow_tbl.column_names)
+        row_count = arrow_tbl.num_rows
+        return {
+            col: (
+                arrow_tbl[col].to_pylist()
+                if col in present_names
+                else [None] * row_count
             )
-            raw_rows = arrow_tbl.to_pylist()
-        else:
-            arrow_tbl = self.pyiceberg_writer.scan_table(
-                self.schema,
-                table,
-                row_filter=scope_filter,
-            )
-            raw_rows = [{} for _ in range(arrow_tbl.num_rows)]
-
-        missing = [col for col in requested if col not in available]
-        out: list[dict[str, Any]] = []
-        for raw in raw_rows:
-            row = dict(raw)
-            for k, v in tuple(row.items()):
-                if isinstance(v, datetime) and v.tzinfo is not None:
-                    row[k] = _naive_utc(v)
-            for col in missing:
-                row[col] = None
-            out.append(row)
-        return out
+            for col in requested
+        }
 
     def _scan_full(
         self,
@@ -2264,28 +2468,21 @@ class WhoScoredRepository:
         *,
         scope_filter: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        from pyiceberg.exceptions import NoSuchNamespaceError, NoSuchTableError
-
-        try:
-            target = self.pyiceberg_writer.load_table(self.schema, table)
-        except (NoSuchTableError, NoSuchNamespaceError):
+        target, _ = self._load_table_with_snapshot_id(table)
+        if target is None:
             return []
         available = {field.name for field in target.schema().fields}
         if scope_filter and any(col not in available for col in scope_filter):
             return []
-        arrow_tbl = self.pyiceberg_writer.scan_table(
-            self.schema,
-            table,
-            row_filter=scope_filter,
+        row_filter = (
+            scope_filter_expression(scope_filter) if scope_filter else None
         )
-        out: list[dict[str, Any]] = []
-        for raw in arrow_tbl.to_pylist():
-            row = dict(raw)
-            for k, v in tuple(row.items()):
-                if isinstance(v, datetime) and v.tzinfo is not None:
-                    row[k] = _naive_utc(v)
-            out.append(row)
-        return out
+        scan = (
+            target.scan(row_filter=row_filter)
+            if row_filter is not None
+            else target.scan()
+        )
+        return self._arrow_to_rows(scan.to_arrow())
 
     def _ensure_pyiceberg_contract(self, table: str) -> None:
         contracts = WHOSCORED_ALL_TABLE_CONTRACTS[table]
@@ -2391,24 +2588,84 @@ class WhoScoredRepository:
                 delay += random.uniform(0.0, pywriter._retry_base_seconds)
                 pywriter._sleep(delay)
 
+    def _scope_manifest_all_scopes(
+        self,
+    ) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        target, snap_id = self._load_table_with_snapshot_id(SCOPE_MANIFEST_TABLE)
+        if target is None or snap_id is None:
+            return {}
+        if self._scope_manifest_snap_id != snap_id:
+            self._scope_manifest_snap_id = snap_id
+            self._scope_manifest_all_loaded = False
+            self._scope_manifest_by_scope = {}
+        if self._scope_manifest_all_loaded:
+            return self._scope_manifest_by_scope
+
+        arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
+            target,
+            _SCOPE_MANIFEST_CACHE_COLUMNS,
+            scope_filter={"state": "success"},
+        )
+        if arrow_tbl is None:
+            rows = (
+                []
+                if num_rows == 0
+                else [{col: None for col in missing} for _ in range(num_rows)]
+            )
+        else:
+            rows = self._arrow_to_rows(arrow_tbl, missing)
+        by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            lg = row.get("league")
+            sn = row.get("season")
+            if lg is not None and sn is not None:
+                lg_s, sn_s = str(lg), str(sn)
+                if lg_s and sn_s:
+                    by_scope.setdefault((lg_s, sn_s), []).append(row)
+        self._scope_manifest_by_scope = by_scope
+        self._scope_manifest_all_loaded = True
+        return by_scope
+
+    def _scope_manifest_rows_for_scope(
+        self, league: str, season: str
+    ) -> list[dict[str, Any]]:
+        target, snap_id = self._load_table_with_snapshot_id(SCOPE_MANIFEST_TABLE)
+        if target is None or snap_id is None:
+            return []
+        if self._scope_manifest_snap_id != snap_id:
+            self._scope_manifest_snap_id = snap_id
+            self._scope_manifest_all_loaded = False
+            self._scope_manifest_by_scope = {}
+        scope_key = (league, season)
+        if scope_key in self._scope_manifest_by_scope:
+            return self._scope_manifest_by_scope[scope_key]
+        if self._scope_manifest_all_loaded:
+            return []
+
+        arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
+            target,
+            _SCOPE_MANIFEST_CACHE_COLUMNS,
+            scope_filter={
+                "league": league,
+                "season": season,
+                "state": "success",
+            },
+        )
+        if arrow_tbl is None:
+            rows = (
+                []
+                if num_rows == 0
+                else [{col: None for col in missing} for _ in range(num_rows)]
+            )
+        else:
+            rows = self._arrow_to_rows(arrow_tbl, missing)
+        self._scope_manifest_by_scope[scope_key] = rows
+        return rows
+
     def _latest_scope_batches_by_group(
         self, league: str, season: str
     ) -> dict[str, dict[str, Any]]:
-        rows = self._scan_projected(
-            SCOPE_MANIFEST_TABLE,
-            (
-                "entity_group",
-                "batch_id",
-                "entity_counts_json",
-                "dataset_states_json",
-                "payload_sha256",
-                "raw_uris_json",
-                "parser_version",
-                "completed_at",
-                "_ingested_at",
-            ),
-            scope_filter={"league": league, "season": season, "state": "success"},
-        )
+        rows = self._scope_manifest_rows_for_scope(league, season)
         best: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         for row in rows:
             group = str(row.get("entity_group") or "")
@@ -2420,39 +2677,27 @@ class WhoScoredRepository:
             prev = best.get(group)
             if prev is None or rank > prev[0]:
                 best[group] = (rank, row)
-        return {g: pair[1] for g, pair in best.items()}
+        return {g: dict(pair[1]) for g, pair in best.items()}
 
     def _latest_scope_table_manifest(
         self, league: str, season: str, table: str
     ) -> Optional[dict[str, Any]]:
-        rows = self._scan_projected(
-            SCOPE_MANIFEST_TABLE,
-            (
-                "entity_group",
-                "batch_id",
-                "entity_counts_json",
-                "dataset_states_json",
-                "payload_sha256",
-                "raw_uris_json",
-                "parser_version",
-                "completed_at",
-                "_ingested_at",
-            ),
-            scope_filter={"league": league, "season": season, "state": "success"},
-        )
+        rows = self._scope_manifest_rows_for_scope(league, season)
         if table in SCOPE_STAGE_FEED_TABLES:
             matching = [
                 r for r in rows if _json_has_key(r.get("entity_counts_json"), table)
             ]
             if not matching:
                 return None
-            return max(
-                matching,
-                key=lambda r: (
-                    _nl(r.get("completed_at")),
-                    _nl(r.get("_ingested_at")),
-                    _nl(r.get("batch_id")),
-                ),
+            return dict(
+                max(
+                    matching,
+                    key=lambda r: (
+                        _nl(r.get("completed_at")),
+                        _nl(r.get("_ingested_at")),
+                        _nl(r.get("batch_id")),
+                    ),
+                )
             )
         by_group = self._latest_scope_batches_by_group(league, season)
         matching = [
@@ -2462,36 +2707,21 @@ class WhoScoredRepository:
         ]
         if not matching:
             return None
-        return max(
-            matching,
-            key=lambda r: (
-                _nl(r.get("completed_at")),
-                _nl(r.get("_ingested_at")),
-                _nl(r.get("batch_id")),
-            ),
+        return dict(
+            max(
+                matching,
+                key=lambda r: (
+                    _nl(r.get("completed_at")),
+                    _nl(r.get("_ingested_at")),
+                    _nl(r.get("batch_id")),
+                ),
+            )
         )
 
-    def _current_schedule_rows_pyiceberg(
-        self, league: str, season: str, columns: Sequence[str]
+    @staticmethod
+    def _deduplicate_visible_schedule_rows(
+        visible: Iterable[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        by_group = self._latest_scope_batches_by_group(league, season)
-        visible_batches = {
-            str(r["batch_id"])
-            for r in by_group.values()
-            if r.get("batch_id") is not None
-        }
-        proj_cols = tuple(dict.fromkeys([*columns, "_scope_batch_id", "_ingested_at", "game_id"]))
-        raw_rows = self._scan_projected(
-            "whoscored_schedule",
-            proj_cols,
-            scope_filter={"league": league, "season": season},
-        )
-        if visible_batches:
-            visible = [
-                r for r in raw_rows if r.get("_scope_batch_id") in visible_batches
-            ]
-        else:
-            visible = [r for r in raw_rows if r.get("_scope_batch_id") is None]
         # Deduplicate per game_id by _ingested_at DESC (rn = 1)
         by_game: dict[Any, tuple[tuple[int, Any], dict[str, Any]]] = {}
         null_games: list[dict[str, Any]] = []
@@ -2507,39 +2737,76 @@ class WhoScoredRepository:
                 by_game[key] = (rank, row)
         return [pair[1] for pair in by_game.values()] + null_games
 
-    def _latest_match_manifests_pyiceberg(
-        self,
-        league: str,
-        season: str,
-        *,
-        success_only: bool = False,
-    ) -> tuple[dict[int, dict[str, Any]], dict[int, int]]:
-        cols = (
-            "game_id",
-            "state",
-            "batch_id",
-            "_batch_id",
-            "raw_uri",
-            "payload_sha256",
-            "parser_version",
-            "availability_version",
-            "attempt_no",
-            "retry_after",
-            "failure_code",
-            "fetched_at",
-            "completed_at",
-            "_ingested_at",
-            "entity_counts_json",
-            "events_count",
-            "lineups_count",
+    def _current_schedule_rows_pyiceberg(
+        self, league: str, season: str, columns: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        scope_key = (league, season)
+        can_use_cache = set(columns).issubset(_VISIBLE_SCHEDULE_CACHE_COLUMNS)
+        if can_use_cache:
+            cur_snaps = (
+                self._iceberg_snapshot_id(SCOPE_MANIFEST_TABLE),
+                self._iceberg_snapshot_id("whoscored_schedule"),
+            )
+            if self._schedule_cache_snaps != cur_snaps:
+                self._schedule_cache_snaps = cur_snaps
+                self._schedule_cache_all_visible_loaded = False
+                self._schedule_visible_batches_by_scope = {}
+                self._schedule_rows_by_scope = {}
+            elif scope_key in self._schedule_rows_by_scope:
+                return [dict(r) for r in self._schedule_rows_by_scope[scope_key]]
+            elif (
+                self._schedule_cache_all_visible_loaded
+                and scope_key in self._schedule_visible_batches_by_scope
+            ):
+                return []
+
+        by_group = self._latest_scope_batches_by_group(league, season)
+        visible_batches = {
+            str(r["batch_id"])
+            for r in by_group.values()
+            if r.get("batch_id") is not None
+        }
+        proj_cols = (
+            _VISIBLE_SCHEDULE_CACHE_COLUMNS
+            if can_use_cache
+            else tuple(
+                dict.fromkeys(
+                    [*columns, "_scope_batch_id", "_ingested_at", "game_id"]
+                )
+            )
         )
-        rows = self._scan_projected(
-            MATCH_MANIFEST_TABLE,
-            cols,
+        raw_rows = self._scan_projected(
+            "whoscored_schedule",
+            proj_cols,
             scope_filter={"league": league, "season": season},
         )
+        if visible_batches:
+            visible = [
+                r for r in raw_rows if r.get("_scope_batch_id") in visible_batches
+            ]
+        else:
+            visible = [r for r in raw_rows if r.get("_scope_batch_id") is None]
+        deduped = self._deduplicate_visible_schedule_rows(visible)
+        if can_use_cache:
+            if visible_batches:
+                self._schedule_visible_batches_by_scope[scope_key] = (
+                    visible_batches
+                )
+            self._schedule_rows_by_scope[scope_key] = deduped
+            return [dict(r) for r in deduped]
+        return deduped
+
+    @staticmethod
+    def _index_match_manifest_rows(
+        rows: Iterable[dict[str, Any]],
+    ) -> tuple[
+        dict[int, dict[str, Any]],
+        dict[int, dict[str, Any]],
+        dict[int, int],
+    ]:
         na_counts: dict[int, int] = {}
-        best: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        best_all: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        best_success: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         for row in rows:
             raw_gid = row.get("game_id")
             if raw_gid is None:
@@ -2547,15 +2814,6 @@ class WhoScoredRepository:
             gid = int(raw_gid)
             if row.get("state") == "not_available":
                 na_counts[gid] = na_counts.get(gid, 0) + 1
-            if success_only:
-                b = row.get("batch_id")
-                if (
-                    row.get("state") != "success"
-                    or not isinstance(b, str)
-                    or not b.startswith("ws2-")
-                    or row.get("raw_uri") is None
-                ):
-                    continue
             ts = (
                 row.get("completed_at")
                 or row.get("fetched_at")
@@ -2566,10 +2824,154 @@ class WhoScoredRepository:
                 _nl(row.get("batch_id")),
                 _nl(row.get("_batch_id")),
             )
-            prev = best.get(gid)
-            if prev is None or rank > prev[0]:
-                best[gid] = (rank, row)
-        return {gid: pair[1] for gid, pair in best.items()}, na_counts
+            prev_all = best_all.get(gid)
+            if prev_all is None or rank > prev_all[0]:
+                best_all[gid] = (rank, row)
+
+            b = row.get("batch_id")
+            if (
+                row.get("state") == "success"
+                and isinstance(b, str)
+                and b.startswith("ws2-")
+                and row.get("raw_uri") is not None
+            ):
+                prev_succ = best_success.get(gid)
+                if prev_succ is None or rank > prev_succ[0]:
+                    best_success[gid] = (rank, row)
+        return (
+            {gid: pair[1] for gid, pair in best_all.items()},
+            {gid: pair[1] for gid, pair in best_success.items()},
+            na_counts,
+        )
+
+    def _match_manifest_all_scopes(
+        self,
+    ) -> dict[
+        tuple[str, str],
+        tuple[
+            dict[int, dict[str, Any]],
+            dict[int, dict[str, Any]],
+            dict[int, int],
+        ],
+    ]:
+        target, snap_id = self._load_table_with_snapshot_id(MATCH_MANIFEST_TABLE)
+        if target is None or snap_id is None:
+            return {}
+        if self._match_manifest_snap_id != snap_id:
+            self._match_manifest_snap_id = snap_id
+            self._match_manifest_all_loaded = False
+            self._match_manifest_by_scope = {}
+        if self._match_manifest_all_loaded:
+            return self._match_manifest_by_scope
+
+        arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
+            target, _MATCH_MANIFEST_CACHE_COLUMNS
+        )
+        if arrow_tbl is None:
+            rows = (
+                []
+                if num_rows == 0
+                else [{col: None for col in missing} for _ in range(num_rows)]
+            )
+        else:
+            rows = self._arrow_to_rows(arrow_tbl, missing)
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in rows:
+            lg = row.get("league")
+            sn = row.get("season")
+            if lg is not None and sn is not None:
+                grouped.setdefault((str(lg), str(sn)), []).append(row)
+        indexed = {
+            sk: self._index_match_manifest_rows(srows)
+            for sk, srows in grouped.items()
+        }
+        self._match_manifest_by_scope = indexed
+        self._match_manifest_all_loaded = True
+        return indexed
+
+    def _latest_match_manifests_pyiceberg(
+        self,
+        league: str,
+        season: str,
+        *,
+        success_only: bool = False,
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, int]]:
+        target, snap_id = self._load_table_with_snapshot_id(MATCH_MANIFEST_TABLE)
+        if target is None or snap_id is None:
+            return {}, {}
+        if self._match_manifest_snap_id != snap_id:
+            self._match_manifest_snap_id = snap_id
+            self._match_manifest_all_loaded = False
+            self._match_manifest_by_scope = {}
+        scope_key = (league, season)
+        entry = self._match_manifest_by_scope.get(scope_key)
+        if entry is None:
+            if self._match_manifest_all_loaded:
+                return {}, {}
+            arrow_tbl, _req, missing, num_rows = (
+                self._scan_target_projected_arrow(
+                    target,
+                    _MATCH_MANIFEST_CACHE_COLUMNS,
+                    scope_filter={"league": league, "season": season},
+                )
+            )
+            if arrow_tbl is None:
+                rows = (
+                    []
+                    if num_rows == 0
+                    else [{col: None for col in missing} for _ in range(num_rows)]
+                )
+            else:
+                rows = self._arrow_to_rows(arrow_tbl, missing)
+            entry = self._index_match_manifest_rows(rows)
+            self._match_manifest_by_scope[scope_key] = entry
+        chosen = entry[1] if success_only else entry[0]
+        return {gid: dict(r) for gid, r in chosen.items()}, dict(entry[2])
+
+    @staticmethod
+    def _index_preview_manifest_rows(
+        rows: Iterable[dict[str, Any]],
+    ) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
+        best_all: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        best_success: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        for row in rows:
+            raw_gid = row.get("game_id")
+            if raw_gid is None:
+                continue
+            gid = int(raw_gid)
+            ts = (
+                row.get("completed_at")
+                or row.get("fetched_at")
+                or row.get("_ingested_at")
+            )
+            rank_all = (
+                _nl(ts),
+                str(row.get("batch_id") or ""),
+                _nl(row.get("_batch_id")),
+            )
+            prev_all = best_all.get(gid)
+            if prev_all is None or rank_all > prev_all[0]:
+                best_all[gid] = (rank_all, row)
+
+            b = row.get("batch_id")
+            if (
+                row.get("state") == "success"
+                and isinstance(b, str)
+                and b.startswith("wsp2-")
+                and row.get("raw_uri") is not None
+            ):
+                rank_succ = (
+                    _nl(ts),
+                    _nl(b),
+                    _nl(row.get("_batch_id")),
+                )
+                prev_succ = best_success.get(gid)
+                if prev_succ is None or rank_succ > prev_succ[0]:
+                    best_success[gid] = (rank_succ, row)
+        return (
+            {gid: pair[1] for gid, pair in best_all.items()},
+            {gid: pair[1] for gid, pair in best_success.items()},
+        )
 
     def _latest_preview_manifests_pyiceberg(
         self,
@@ -2578,72 +2980,82 @@ class WhoScoredRepository:
         *,
         success_only: bool = False,
     ) -> dict[int, dict[str, Any]]:
-        cols = (
-            "game_id",
-            "state",
-            "batch_id",
-            "_batch_id",
-            "raw_uri",
-            "parser_version",
-            "availability_version",
-            "attempt_no",
-            "retry_after",
-            "fetched_at",
-            "completed_at",
-            "_ingested_at",
-            "missing_players_count",
-            "entity_counts_json",
-            "dataset_statuses_json",
+        target, snap_id = self._load_table_with_snapshot_id(
+            PREVIEW_MANIFEST_TABLE
         )
-        rows = self._scan_projected(
-            PREVIEW_MANIFEST_TABLE,
-            cols,
-            scope_filter={"league": league, "season": season},
-        )
-        best: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
-        for row in rows:
-            raw_gid = row.get("game_id")
-            if raw_gid is None:
-                continue
-            gid = int(raw_gid)
-            if success_only:
-                b = row.get("batch_id")
-                if (
-                    row.get("state") != "success"
-                    or not isinstance(b, str)
-                    or not b.startswith("wsp2-")
-                    or row.get("raw_uri") is None
-                ):
-                    continue
-                rank = (
-                    _nl(
-                        row.get("completed_at")
-                        or row.get("fetched_at")
-                        or row.get("_ingested_at")
-                    ),
-                    _nl(b),
-                    _nl(row.get("_batch_id")),
+        if target is None or snap_id is None:
+            return {}
+        if self._preview_manifest_snap_id != snap_id:
+            self._preview_manifest_snap_id = snap_id
+            self._preview_manifest_all_loaded = False
+            self._preview_manifest_by_scope = {}
+        scope_key = (league, season)
+        entry = self._preview_manifest_by_scope.get(scope_key)
+        if entry is None:
+            if self._preview_manifest_all_loaded:
+                return {}
+            if self._history_roster_cache is not None:
+                arrow_tbl, _req, missing, num_rows = (
+                    self._scan_target_projected_arrow(
+                        target, _PREVIEW_MANIFEST_CACHE_COLUMNS
+                    )
                 )
+                if arrow_tbl is None:
+                    all_rows = (
+                        []
+                        if num_rows == 0
+                        else [
+                            {col: None for col in missing}
+                            for _ in range(num_rows)
+                        ]
+                    )
+                else:
+                    all_rows = self._arrow_to_rows(arrow_tbl, missing)
+                grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                for row in all_rows:
+                    lg = row.get("league")
+                    sn = row.get("season")
+                    if lg is not None and sn is not None:
+                        grouped.setdefault((str(lg), str(sn)), []).append(row)
+                self._preview_manifest_by_scope = {
+                    sk: self._index_preview_manifest_rows(srows)
+                    for sk, srows in grouped.items()
+                }
+                self._preview_manifest_all_loaded = True
+                entry = self._preview_manifest_by_scope.get(scope_key)
+                if entry is None:
+                    return {}
             else:
-                rank = (
-                    _nl(
-                        row.get("completed_at")
-                        or row.get("fetched_at")
-                        or row.get("_ingested_at")
-                    ),
-                    str(row.get("batch_id") or ""),
-                    _nl(row.get("_batch_id")),
+                arrow_tbl, _req, missing, num_rows = (
+                    self._scan_target_projected_arrow(
+                        target,
+                        _PREVIEW_MANIFEST_CACHE_COLUMNS,
+                        scope_filter={"league": league, "season": season},
+                    )
                 )
-            prev = best.get(gid)
-            if prev is None or rank > prev[0]:
-                best[gid] = (rank, row)
-        return {gid: pair[1] for gid, pair in best.items()}
+                if arrow_tbl is None:
+                    rows = (
+                        []
+                        if num_rows == 0
+                        else [
+                            {col: None for col in missing}
+                            for _ in range(num_rows)
+                        ]
+                    )
+                else:
+                    rows = self._arrow_to_rows(arrow_tbl, missing)
+                entry = self._index_preview_manifest_rows(rows)
+                self._preview_manifest_by_scope[scope_key] = entry
+        chosen = entry[1] if success_only else entry[0]
+        return {gid: dict(r) for gid, r in chosen.items()}
 
     def _profile_manifest_indexes_pyiceberg(
         self,
     ) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
-        snap_id = self._iceberg_snapshot_id(PROFILE_MANIFEST_TABLE)
-        if snap_id is None:
+        target, snap_id = self._load_table_with_snapshot_id(
+            PROFILE_MANIFEST_TABLE
+        )
+        if target is None or snap_id is None:
             return {}, {}
         cached = self._profile_manifest_cache
         if cached is not None and cached[0] == snap_id:
@@ -2665,7 +3077,17 @@ class WhoScoredRepository:
             "http_status",
             "retry_after",
         )
-        rows = self._scan_projected(PROFILE_MANIFEST_TABLE, cols)
+        arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
+            target, cols
+        )
+        if arrow_tbl is None:
+            rows = (
+                []
+                if num_rows == 0
+                else [{col: None for col in missing} for _ in range(num_rows)]
+            )
+        else:
+            rows = self._arrow_to_rows(arrow_tbl, missing)
         best_candidate: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         best_fetched: dict[int, tuple[tuple[Any, ...], dict[str, Any]]] = {}
         for row in rows:
@@ -2706,8 +3128,16 @@ class WhoScoredRepository:
         selected = tuple(
             dict.fromkeys((s.competition_id, s.season_id) for s in scopes)
         )
+        history_cache = self._history_roster_cache
+        history_clock = self._history_roster_clock
+        get_cached = getattr(history_cache, "get_scope_roster", None)
+        put_cached = getattr(history_cache, "put_scope_roster", None)
+        roster_snaps: Optional[tuple[Optional[int], ...]] = None
+
         player_ids: set[int] = set()
         for league, season in selected:
+            scope_key = (league, season)
+            spec = f"{league}={season}"
             scope = {"league": league, "season": season}
             match_success, _ = self._latest_match_manifests_pyiceberg(
                 league, season, success_only=True
@@ -2715,40 +3145,6 @@ class WhoScoredRepository:
             match_batches = {
                 gid: str(m["batch_id"]) for gid, m in match_success.items()
             }
-            for tbl in (
-                "whoscored_lineups",
-                "whoscored_player_match_stats",
-                "whoscored_events",
-            ):
-                for row in self._scan_projected(
-                    tbl, ("game_id", "player_id", "_game_batch_id"), scope_filter=scope
-                ):
-                    if row.get("player_id") is None or row.get("game_id") is None:
-                        continue
-                    gid = int(row["game_id"])
-                    gb = row.get("_game_batch_id")
-                    if (gb is not None and match_batches.get(gid) == gb) or (
-                        gb is None and gid not in match_batches
-                    ):
-                        player_ids.add(int(row["player_id"]))
-
-            for row in self._scan_projected(
-                "whoscored_substitutions",
-                ("game_id", "player_id", "related_player_id", "_game_batch_id"),
-                scope_filter=scope,
-            ):
-                if row.get("game_id") is None:
-                    continue
-                gid = int(row["game_id"])
-                gb = row.get("_game_batch_id")
-                if (gb is not None and match_batches.get(gid) == gb) or (
-                    gb is None and gid not in match_batches
-                ):
-                    if row.get("player_id") is not None:
-                        player_ids.add(int(row["player_id"]))
-                    if row.get("related_player_id") is not None:
-                        player_ids.add(int(row["related_player_id"]))
-
             stage_manifest = self._latest_scope_table_manifest(
                 league, season, "whoscored_player_stage_stats"
             )
@@ -2757,39 +3153,161 @@ class WhoScoredRepository:
                 if stage_manifest and stage_manifest.get("batch_id")
                 else None
             )
-            for row in self._scan_projected(
-                "whoscored_player_stage_stats",
-                ("player_id", "_scope_batch_id"),
-                scope_filter=scope,
-            ):
-                if row.get("player_id") is None:
-                    continue
-                sb = row.get("_scope_batch_id")
-                if (stage_batch is not None and sb == stage_batch) or (
-                    stage_batch is None and sb is None
-                ):
-                    player_ids.add(int(row["player_id"]))
-
             preview_success = self._latest_preview_manifests_pyiceberg(
                 league, season, success_only=True
             )
             preview_batches = {
                 gid: str(m["batch_id"]) for gid, m in preview_success.items()
             }
+            has_committed_batches = bool(
+                match_batches or stage_batch is not None or preview_batches
+            )
+            fingerprint = hashlib.sha256(
+                canonical_json(
+                    {
+                        "m": sorted(match_batches.items()),
+                        "s": stage_batch,
+                        "p": sorted(preview_batches.items()),
+                    }
+                ).encode("utf-8")
+            ).hexdigest()
+
+            if has_committed_batches and callable(get_cached):
+                now_ts = (
+                    float(history_clock())
+                    if callable(history_clock)
+                    else time.time()
+                )
+                persisted = get_cached(
+                    spec, fingerprint=fingerprint, now=now_ts
+                )
+                if persisted is not None:
+                    player_ids.update(persisted)
+                    continue
+
+            if roster_snaps is None:
+                roster_snaps = tuple(
+                    self._iceberg_snapshot_id(tbl)
+                    for tbl in _ROSTER_BUSINESS_TABLES
+                )
+            mem_entry = self._roster_scope_cache.get(scope_key)
+            if (
+                mem_entry is not None
+                and mem_entry[0] == fingerprint
+                and mem_entry[1] == roster_snaps
+            ):
+                scope_players = set(mem_entry[2])
+                if has_committed_batches and callable(put_cached):
+                    now_ts = (
+                        float(history_clock())
+                        if callable(history_clock)
+                        else time.time()
+                    )
+                    put_cached(
+                        spec,
+                        fingerprint=fingerprint,
+                        player_ids=scope_players,
+                        now=now_ts,
+                    )
+                player_ids.update(scope_players)
+                continue
+
+            scope_players = set()
+            for tbl in (
+                "whoscored_lineups",
+                "whoscored_player_match_stats",
+                "whoscored_events",
+            ):
+                cols = self._scan_unique_arrow_columns(
+                    tbl,
+                    ("game_id", "player_id", "_game_batch_id"),
+                    scope_filter=scope,
+                )
+                for raw_gid, raw_pid, gb in zip(
+                    cols["game_id"], cols["player_id"], cols["_game_batch_id"]
+                ):
+                    if raw_pid is None or raw_gid is None:
+                        continue
+                    gid = int(raw_gid)
+                    if (gb is not None and match_batches.get(gid) == gb) or (
+                        gb is None and gid not in match_batches
+                    ):
+                        scope_players.add(int(raw_pid))
+
+            sub_cols = self._scan_unique_arrow_columns(
+                "whoscored_substitutions",
+                ("game_id", "player_id", "related_player_id", "_game_batch_id"),
+                scope_filter=scope,
+            )
+            for raw_gid, raw_pid, raw_rel, gb in zip(
+                sub_cols["game_id"],
+                sub_cols["player_id"],
+                sub_cols["related_player_id"],
+                sub_cols["_game_batch_id"],
+            ):
+                if raw_gid is None:
+                    continue
+                gid = int(raw_gid)
+                if (gb is not None and match_batches.get(gid) == gb) or (
+                    gb is None and gid not in match_batches
+                ):
+                    if raw_pid is not None:
+                        scope_players.add(int(raw_pid))
+                    if raw_rel is not None:
+                        scope_players.add(int(raw_rel))
+
+            stage_cols = self._scan_unique_arrow_columns(
+                "whoscored_player_stage_stats",
+                ("player_id", "_scope_batch_id"),
+                scope_filter=scope,
+            )
+            for raw_pid, sb in zip(
+                stage_cols["player_id"], stage_cols["_scope_batch_id"]
+            ):
+                if raw_pid is None:
+                    continue
+                if (stage_batch is not None and sb == stage_batch) or (
+                    stage_batch is None and sb is None
+                ):
+                    scope_players.add(int(raw_pid))
+
             for tbl in ("whoscored_missing_players", "whoscored_preview_lineups"):
-                for row in self._scan_projected(
+                p_cols = self._scan_unique_arrow_columns(
                     tbl,
                     ("game_id", "player_id", "_preview_batch_id"),
                     scope_filter=scope,
+                )
+                for raw_gid, raw_pid, pb in zip(
+                    p_cols["game_id"],
+                    p_cols["player_id"],
+                    p_cols["_preview_batch_id"],
                 ):
-                    if row.get("player_id") is None or row.get("game_id") is None:
+                    if raw_pid is None or raw_gid is None:
                         continue
-                    gid = int(row["game_id"])
-                    pb = row.get("_preview_batch_id")
+                    gid = int(raw_gid)
                     if (pb is not None and preview_batches.get(gid) == pb) or (
                         pb is None and gid not in preview_batches
                     ):
-                        player_ids.add(int(row["player_id"]))
+                        scope_players.add(int(raw_pid))
+
+            self._roster_scope_cache[scope_key] = (
+                fingerprint,
+                roster_snaps,
+                frozenset(scope_players),
+            )
+            if has_committed_batches and callable(put_cached):
+                now_ts = (
+                    float(history_clock())
+                    if callable(history_clock)
+                    else time.time()
+                )
+                put_cached(
+                    spec,
+                    fingerprint=fingerprint,
+                    player_ids=scope_players,
+                    now=now_ts,
+                )
+            player_ids.update(scope_players)
         return player_ids
 
     def close(self) -> None:
@@ -6370,40 +6888,14 @@ class WhoScoredRepository:
         ):
             return {k: dict(v) for k, v in cached[2].items()}
 
-        pub_rows = self._scan_projected(
-            SCOPE_MANIFEST_TABLE,
-            (
-                "league",
-                "season",
-                "entity_group",
-                "batch_id",
-                "entity_counts_json",
-                "dataset_states_json",
-                "completed_at",
-                "_ingested_at",
-            ),
-            scope_filter={"state": "success"},
-        )
-        if not pub_rows:
+        pubs_by_scope = self._scope_manifest_all_scopes()
+        if not pubs_by_scope:
             self._history_coverage_cache = (snaps, minute_bucket, {})
             return {}
 
-        pubs_by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for row in pub_rows:
-            lg = str(row.get("league") or "")
-            sn = str(row.get("season") or "")
-            if lg and sn:
-                pubs_by_scope.setdefault((lg, sn), []).append(row)
-
+        all_visible_batches_by_scope: dict[tuple[str, str], set[str]] = {}
         scopes: dict[tuple[str, str], tuple[set[str], Any]] = {}
         for scope_key, srows in pubs_by_scope.items():
-            sched_pubs = [
-                r
-                for r in srows
-                if _json_has_key(r.get("entity_counts_json"), "whoscored_schedule")
-            ]
-            if not sched_pubs:
-                continue
             by_group: dict[str, tuple[tuple[Any, ...], str]] = {}
             for r in srows:
                 grp = str(r.get("entity_group") or "")
@@ -6414,8 +6906,21 @@ class WhoScoredRepository:
                 )
                 prev = by_group.get(grp)
                 if prev is None or rank > prev[0]:
-                    by_group[grp] = (rank, str(r.get("batch_id") or ""))
+                    b_val = r.get("batch_id")
+                    by_group[grp] = (
+                        rank,
+                        str(b_val) if b_val is not None else "",
+                    )
             visible_batches = {pair[1] for pair in by_group.values() if pair[1]}
+            if visible_batches:
+                all_visible_batches_by_scope[scope_key] = visible_batches
+            sched_pubs = [
+                r
+                for r in srows
+                if _json_has_key(r.get("entity_counts_json"), "whoscored_schedule")
+            ]
+            if not sched_pubs:
+                continue
             best_sched = max(
                 sched_pubs,
                 key=lambda r: (
@@ -6433,75 +6938,63 @@ class WhoScoredRepository:
             self._history_coverage_cache = (snaps, minute_bucket, {})
             return {}
 
-        all_sched = self._scan_projected(
-            "whoscored_schedule",
-            (
-                "league",
-                "season",
-                "game_id",
-                "date",
-                "status",
-                "is_lineup_confirmed",
-                "stage_id",
-                "_scope_batch_id",
-                "_ingested_at",
-            ),
-        )
-        sched_by_scope: dict[tuple[str, str], dict[Any, tuple[Any, dict[str, Any]]]] = {
-            k: {} for k in scopes
-        }
-        for r in all_sched:
-            sk = (str(r.get("league") or ""), str(r.get("season") or ""))
-            if sk not in scopes:
-                continue
-            if str(r.get("_scope_batch_id") or "") not in scopes[sk][0]:
-                continue
-            gid = int(r["game_id"]) if r.get("game_id") is not None else None
-            rank = _nl(r.get("_ingested_at"))
-            bucket = sched_by_scope[sk]
-            prev_s = bucket.get(gid)
-            if prev_s is None or rank > prev_s[0]:
-                bucket[gid] = (rank, r)
-
-        all_attempts = self._scan_projected(
-            MATCH_MANIFEST_TABLE,
-            (
-                "league",
-                "season",
-                "game_id",
-                "state",
-                "batch_id",
-                "_batch_id",
-                "raw_uri",
-                "payload_sha256",
-                "completed_at",
-                "fetched_at",
-                "_ingested_at",
-            ),
-        )
-        negatives_by_game: dict[tuple[str, str, int], int] = {}
-        best_attempt: dict[tuple[str, str, int], tuple[tuple[Any, ...], dict[str, Any]]] = {}
-        for r in all_attempts:
-            if r.get("game_id") is None:
-                continue
-            sk = (str(r.get("league") or ""), str(r.get("season") or ""))
-            if sk not in scopes:
-                continue
-            gk = (sk[0], sk[1], int(r["game_id"]))
-            if r.get("state") == "not_available":
-                negatives_by_game[gk] = negatives_by_game.get(gk, 0) + 1
-            rank = (
-                _nl(
-                    r.get("completed_at")
-                    or r.get("fetched_at")
-                    or r.get("_ingested_at")
-                ),
-                _nl(r.get("batch_id")),
-                _nl(r.get("_batch_id")),
+        sched_snaps = (snaps[0], snaps[1])
+        if (
+            self._schedule_cache_snaps == sched_snaps
+            and self._schedule_cache_all_visible_loaded
+        ):
+            deduped_sched_by_scope = self._schedule_rows_by_scope
+        else:
+            sched_target, actual_sched_snap = self._load_table_with_snapshot_id(
+                "whoscored_schedule"
             )
-            prev_a = best_attempt.get(gk)
-            if prev_a is None or rank > prev_a[0]:
-                best_attempt[gk] = (rank, r)
+            all_vis_union: set[str] = (
+                set().union(*all_visible_batches_by_scope.values())
+                if all_visible_batches_by_scope
+                else set()
+            )
+            visible_sched_rows: list[dict[str, Any]] = []
+            if sched_target is not None and all_vis_union:
+                arrow_tbl, _req, missing, _num_rows = (
+                    self._scan_target_projected_arrow(
+                        sched_target, _VISIBLE_SCHEDULE_CACHE_COLUMNS
+                    )
+                )
+                if (
+                    arrow_tbl is not None
+                    and arrow_tbl.num_rows > 0
+                    and "_scope_batch_id" in arrow_tbl.column_names
+                    and not pa.types.is_null(arrow_tbl["_scope_batch_id"].type)
+                ):
+                    mask = pc.is_in(
+                        arrow_tbl["_scope_batch_id"],
+                        value_set=pa.array(
+                            list(all_vis_union), type=pa.string()
+                        ),
+                    )
+                    arrow_tbl = arrow_tbl.filter(mask)
+                    visible_sched_rows = self._arrow_to_rows(arrow_tbl, missing)
+            raw_visible_by_scope: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for r in visible_sched_rows:
+                sk = (str(r.get("league") or ""), str(r.get("season") or ""))
+                scope_vis = all_visible_batches_by_scope.get(sk)
+                if scope_vis and str(r.get("_scope_batch_id") or "") in scope_vis:
+                    raw_visible_by_scope.setdefault(sk, []).append(r)
+            deduped_sched_by_scope = {
+                sk: self._deduplicate_visible_schedule_rows(rows)
+                for sk, rows in raw_visible_by_scope.items()
+            }
+            self._schedule_cache_snaps = (
+                self._scope_manifest_snap_id,
+                actual_sched_snap,
+            )
+            self._schedule_cache_all_visible_loaded = True
+            self._schedule_visible_batches_by_scope = (
+                all_visible_batches_by_scope
+            )
+            self._schedule_rows_by_scope = deduped_sched_by_scope
+
+        match_manifests_by_scope = self._match_manifest_all_scopes()
 
         cutoff_7d = moment - timedelta(days=7)
         cutoff_30d = moment - timedelta(days=30)
@@ -6509,17 +7002,28 @@ class WhoScoredRepository:
         out: dict[tuple[str, str], dict[str, Any]] = {}
 
         for (lg, sn), (_vis, checked_json) in scopes.items():
+            raw_deduped = deduped_sched_by_scope.get((lg, sn), [])
             deduped_games = [
-                pair[1] for pair in sched_by_scope[(lg, sn)].values()
-            ] or [
-                {
-                    "game_id": None,
-                    "date": None,
-                    "status": None,
-                    "is_lineup_confirmed": None,
-                    "stage_id": None,
-                }
+                r for r in raw_deduped if r.get("game_id") is not None
             ]
+            null_rows = [r for r in raw_deduped if r.get("game_id") is None]
+            if null_rows:
+                deduped_games.append(
+                    max(null_rows, key=lambda r: _nl(r.get("_ingested_at")))
+                )
+            if not deduped_games:
+                deduped_games = [
+                    {
+                        "game_id": None,
+                        "date": None,
+                        "status": None,
+                        "is_lineup_confirmed": None,
+                        "stage_id": None,
+                    }
+                ]
+            scope_attempts, _scope_succ, scope_negs = (
+                match_manifests_by_scope.get((lg, sn), ({}, {}, {}))
+            )
             by_stage: dict[Any, list[dict[str, Any]]] = {}
             for g in deduped_games:
                 sid = int(g["stage_id"]) if g.get("stage_id") is not None else None
@@ -6548,13 +7052,13 @@ class WhoScoredRepository:
                 for g in stage_games:
                     gid = int(g["game_id"]) if g.get("game_id") is not None else None
                     att = (
-                        best_attempt[(lg, sn, gid)][1]
-                        if (gid is not None and (lg, sn, gid) in best_attempt)
+                        scope_attempts.get(gid)
+                        if gid is not None
                         else None
                     )
                     state = str(att.get("state") or "") if att is not None else ""
                     negs = (
-                        negatives_by_game.get((lg, sn, gid), 0)
+                        scope_negs.get(gid, 0)
                         if gid is not None
                         else 0
                     )
@@ -6889,21 +7393,7 @@ class WhoScoredRepository:
         if self.uses_pyiceberg:
             scanned = [
                 r
-                for r in self._scan_projected(
-                    SCOPE_MANIFEST_TABLE,
-                    (
-                        "batch_id",
-                        "entity_counts_json",
-                        "dataset_states_json",
-                        "completed_at",
-                        "_ingested_at",
-                    ),
-                    scope_filter={
-                        "league": league,
-                        "season": season,
-                        "state": "success",
-                    },
-                )
+                for r in self._scope_manifest_rows_for_scope(league, season)
                 if _json_has_key(r.get("entity_counts_json"), "whoscored_schedule")
             ]
             if not scanned:
@@ -6932,24 +7422,7 @@ class WhoScoredRepository:
         if self.uses_pyiceberg:
             scanned = [
                 r
-                for r in self._scan_projected(
-                    SCOPE_MANIFEST_TABLE,
-                    (
-                        "batch_id",
-                        "raw_uris_json",
-                        "payload_sha256",
-                        "parser_version",
-                        "entity_counts_json",
-                        "dataset_states_json",
-                        "completed_at",
-                        "_ingested_at",
-                    ),
-                    scope_filter={
-                        "league": league,
-                        "season": season,
-                        "state": "success",
-                    },
-                )
+                for r in self._scope_manifest_rows_for_scope(league, season)
                 if any(
                     _json_has_key(r.get("entity_counts_json"), tbl)
                     for tbl in STAGE_XG_CATEGORIES

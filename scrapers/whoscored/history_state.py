@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import json
 import re
 import sqlite3
 import uuid
 from datetime import date
 from pathlib import Path
+from typing import Iterable
 
 from .catalog import CLASS_A_TOURNAMENT_IDS, PROBE_SCOPE_SPECS, CatalogSeason
 from .domain import SeasonFormat, base_season_id
@@ -25,7 +27,16 @@ DEFERRED_REFRESH_SECONDS = 24 * 3600
 LEASE_SECONDS = 3600
 # After browser-level Cloudflare evidence only worker 0 keeps working (#1481).
 DEGRADED_SECONDS = 3600
+# Content-addressed roster cache fallback TTL, staggered across scopes (2-3h).
+ROSTER_CACHE_SECONDS = 2 * 3600
+ROSTER_CACHE_JITTER_SECONDS = 3600
 TOP_FIVE = {2, 3, 4, 5, 22}
+
+
+def roster_cache_ttl(key: str) -> float:
+    """Staggered 2-3h fallback TTL so unchanged scopes never refresh in lockstep."""
+    jitter = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16) % ROSTER_CACHE_JITTER_SECONDS
+    return float(ROSTER_CACHE_SECONDS + jitter)
 
 def current_running() -> bool:
     from airflow.models.dagrun import DagRun
@@ -144,6 +155,13 @@ class HistoryState:
                 con.execute("ALTER TABLE scopes ADD COLUMN schedule_next_at REAL NOT NULL DEFAULT 0")
             con.execute("CREATE TABLE IF NOT EXISTS circuit (name TEXT PRIMARY KEY, "
                         "until REAL NOT NULL)")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS scope_rosters ("
+                "scope TEXT PRIMARY KEY, "
+                "fingerprint TEXT NOT NULL, "
+                "player_ids_json TEXT NOT NULL, "
+                "updated_at REAL NOT NULL)"
+            )
 
     @contextmanager
     def _connect(self):
@@ -223,3 +241,60 @@ class HistoryState:
         with self._connect() as con:
             row = con.execute("SELECT until FROM circuit WHERE name='degraded'").fetchone()
             return row is not None and row[0] > now
+
+    def get_scope_roster(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        now: float,
+        max_age_seconds: float | None = None,
+    ) -> set[int] | None:
+        ttl = roster_cache_ttl(key) if max_age_seconds is None else float(max_age_seconds)
+        if ttl <= 0:
+            return None
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT fingerprint, player_ids_json, updated_at "
+                "FROM scope_rosters WHERE scope=?",
+                (key,),
+            ).fetchone()
+        if row is None or row[0] != fingerprint:
+            return None
+        age = float(now) - float(row[2])
+        if age < 0 or age >= ttl:
+            return None
+        try:
+            values = json.loads(row[1])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(values, list):
+            return None
+        return {
+            int(v)
+            for v in values
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
+
+    def put_scope_roster(
+        self,
+        key: str,
+        *,
+        fingerprint: str,
+        player_ids: Iterable[int],
+        now: float,
+    ) -> None:
+        payload = json.dumps(
+            sorted({int(v) for v in player_ids}),
+            separators=(",", ":"),
+        )
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO scope_rosters(scope, fingerprint, player_ids_json, updated_at) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(scope) DO UPDATE SET "
+                "fingerprint=excluded.fingerprint, "
+                "player_ids_json=excluded.player_ids_json, "
+                "updated_at=excluded.updated_at",
+                (key, fingerprint, payload, float(now)),
+            )

@@ -1881,3 +1881,580 @@ def test_orphan_scope_batch_recovery_parser_replay_and_retry_caps(tmp_path):
     old_prof_fail["parser_version"] = "whoscored-parser-v8"
     repo.write_profile_failure_rows([old_prof_fail])
     assert repo.list_profile_parser_replays([777, 888]) == {777}
+
+
+@pytest.mark.unit
+def test_pyiceberg_arrow_timezone_normalization_and_snapshot_cache_invalidation(
+    tmp_path,
+):
+    aware_plus3 = datetime(
+        2026, 12, 20, 12, 30, 45, 123456, tzinfo=timezone(timedelta(hours=3))
+    )
+    tbl = pa.table(
+        {
+            "id": pa.array([1, 2], type=pa.int64()),
+            "ts_utc": pa.array(
+                [aware_plus3, None], type=pa.timestamp("us", tz="UTC")
+            ),
+            "ts_plus3": pa.array(
+                [aware_plus3, None], type=pa.timestamp("us", tz="+03:00")
+            ),
+        }
+    )
+    rows = WhoScoredRepository._arrow_to_rows(tbl, missing=("extra_col",))
+    expected_naive = datetime(2026, 12, 20, 9, 30, 45, 123456)
+    assert rows == [
+        {
+            "id": 1,
+            "ts_utc": expected_naive,
+            "ts_plus3": expected_naive,
+            "extra_col": None,
+        },
+        {
+            "id": 2,
+            "ts_utc": None,
+            "ts_plus3": None,
+            "extra_col": None,
+        },
+    ]
+
+    # Cross-instance snapshot-ID invalidation across all manifest + schedule caches.
+    factory = _make_catalog_factory(tmp_path)
+    repo_reader = WhoScoredRepository(catalog_factory=factory)
+    repo_writer = WhoScoredRepository(catalog_factory=factory)
+    repo_writer.ensure_schema()
+
+    now = datetime(2026, 12, 20, 10, 0)
+    league, season = "ENG-Premier League", "2526"
+    repo_writer.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="schedule",
+        datasets={
+            "whoscored_schedule": [
+                {
+                    "league": league,
+                    "season": season,
+                    "game_id": 9101,
+                    "game": "Arsenal-Chelsea",
+                    "date": now - timedelta(days=14),
+                    "status": 6,
+                    "is_lineup_confirmed": True,
+                    "match_is_opta": True,
+                    "has_preview": True,
+                    "stage_id": 10,
+                }
+            ]
+        },
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="1" * 64,
+        raw_uris=["s3://raw/sched1.json.gz"],
+        checked_stage_ids=[10],
+    )
+
+    # Warm all reader caches via history_coverage + candidate queries.
+    cov1 = repo_reader.history_coverage(now=now)
+    assert cov1[(league, season)]["closeable"] == 1
+    assert cov1[(league, season)]["closed"] == 0
+    assert [
+        c.game_id
+        for c in repo_reader.list_match_candidates(
+            league, season, lane="history", now=now
+        )
+    ] == [9101]
+    assert [
+        p["game_id"]
+        for p in repo_reader.list_preview_candidates(
+            league, season, historical=True, now=now
+        )
+    ] == [9101]
+
+    # Writer commits match + preview + expanded schedule; reader must immediately see new snapshots.
+    repo_writer.commit_matches(
+        [
+            _sample_match_commit(
+                league=league,
+                season=season,
+                game_id=9101,
+                payload_sha256="2" * 64,
+                kickoff=now - timedelta(days=14),
+                fetched_at=now - timedelta(days=13),
+            )
+        ]
+    )
+    repo_writer.commit_previews(
+        [
+            PreviewCommit(
+                game_id=9101,
+                league=league,
+                season=season,
+                game="Arsenal-Chelsea",
+                payload_sha256="3" * 64,
+                raw_uri="s3://raw/prev9101.html.gz",
+                missing_players=(),
+                transport_mode="direct",
+                fetched_at=now - timedelta(days=14),
+                kickoff=now - timedelta(days=14),
+                dataset_statuses={"missing_players": "empty"},
+            )
+        ]
+    )
+    assert (
+        repo_reader.list_match_candidates(
+            league, season, lane="history", now=now
+        )
+        == []
+    )
+    assert (
+        repo_reader.list_preview_candidates(
+            league, season, historical=True, now=now
+        )
+        == []
+    )
+    cov2 = repo_reader.history_coverage(now=now)
+    assert cov2[(league, season)]["closed"] == 1
+
+
+@pytest.mark.unit
+def test_pyiceberg_history_wave1_fast_scan_reaches_wave2_and_invalidates_on_new_batch(
+    tmp_path, monkeypatch
+):
+    from scrapers.whoscored import history_state as state
+
+    factory = _make_catalog_factory(tmp_path)
+    repo = WhoScoredRepository(catalog_factory=factory)
+    repo.ensure_schema()
+
+    moment = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
+    naive_now = moment.replace(tzinfo=None)
+
+    def _make_season(
+        comp_id: str,
+        season_id: str,
+        source_season_id: int,
+        stage_id: int,
+        start_d: date,
+        end_d: date,
+        active: bool,
+    ) -> CatalogSeason:
+        return CatalogSeason(
+            WhoScoredScope(comp_id, season_id, SeasonFormat.SPLIT_YEAR),
+            source_season_id=source_season_id,
+            source_label=f"{start_d.year}/{str(end_d.year)[-2:]}",
+            stage_ids=(stage_id,),
+            start=start_d,
+            end=end_d,
+            is_active=active,
+        )
+
+    s_eng_w1 = _make_season(
+        "ENG-Premier League",
+        "2526",
+        10901,
+        22001,
+        date(2025, 8, 1),
+        date(2026, 5, 30),
+        False,
+    )
+    s_esp_w1 = _make_season(
+        "ESP-La Liga",
+        "2526",
+        10902,
+        22002,
+        date(2025, 8, 1),
+        date(2026, 5, 30),
+        False,
+    )
+    s_eng_2425 = _make_season(
+        "ENG-Premier League",
+        "2425",
+        10801,
+        21001,
+        date(2024, 8, 1),
+        date(2025, 5, 30),
+        False,
+    )
+    s_eng_w2 = _make_season(
+        "ENG-Premier League",
+        "2324",
+        10701,
+        20001,
+        date(2023, 8, 1),
+        date(2024, 5, 30),
+        False,
+    )
+
+    catalog = WhoScoredCatalog(
+        (
+            CatalogCompetition(
+                "ENG-Premier League",
+                (s_eng_w1, s_eng_2425, s_eng_w2),
+                True,
+                tournament_id=2,
+            ),
+            CatalogCompetition(
+                "ESP-La Liga",
+                (s_esp_w1,),
+                True,
+                tournament_id=4,
+            ),
+        )
+    )
+
+    # Seed all 3 Wave-1 scopes as 100% closed (schedule + match + preview + finalized stage feeds).
+    for idx, season_obj in enumerate((s_eng_w1, s_esp_w1, s_eng_2425), start=1):
+        lg = season_obj.scope.competition_id
+        sn = season_obj.scope.season_id
+        sid = season_obj.stage_ids[0]
+        gid = 8100 + idx
+        ko = naive_now - timedelta(days=40 + idx)
+        repo.commit_scope_bundle(
+            league=lg,
+            season=sn,
+            entity_group="schedule",
+            datasets={
+                "whoscored_schedule": [
+                    {
+                        "league": lg,
+                        "season": sn,
+                        "game_id": gid,
+                        "game": f"Game-{gid}",
+                        "date": ko,
+                        "status": 6,
+                        "is_lineup_confirmed": True,
+                        "match_is_opta": True,
+                        "has_preview": True,
+                        "stage_id": sid,
+                    }
+                ]
+            },
+            distinct_keys={"whoscored_schedule": "game_id"},
+            payload_sha256=f"{idx}" * 64,
+            raw_uris=[f"s3://raw/sched-{gid}.json.gz"],
+            checked_stage_ids=[sid],
+        )
+        repo.commit_matches(
+            [
+                _sample_match_commit(
+                    league=lg,
+                    season=sn,
+                    game_id=gid,
+                    payload_sha256=f"{idx + 3}" * 64,
+                    kickoff=ko,
+                    fetched_at=ko + timedelta(days=1),
+                    player_ids=(101, 202),
+                )
+            ]
+        )
+        repo.commit_previews(
+            [
+                PreviewCommit(
+                    game_id=gid,
+                    league=lg,
+                    season=sn,
+                    game=f"Game-{gid}",
+                    payload_sha256=f"{idx + 6}" * 64,
+                    raw_uri=f"s3://raw/prev-{gid}.html.gz",
+                    missing_players=(),
+                    transport_mode="direct",
+                    fetched_at=ko,
+                    kickoff=ko,
+                    dataset_statuses={"missing_players": "empty"},
+                )
+            ]
+        )
+        with (
+            WhoScoredScopeRowSpool(
+                table="whoscored_team_stage_stats",
+                league=lg,
+                season=sn,
+                directory=str(tmp_path / f"ts-{idx}"),
+            ) as ts_spool,
+            WhoScoredScopeRowSpool(
+                table="whoscored_player_stage_stats",
+                league=lg,
+                season=sn,
+                directory=str(tmp_path / f"ps-{idx}"),
+            ) as ps_spool,
+        ):
+            ts_spool.append_entity_rows(
+                [
+                    {
+                        "league": lg,
+                        "season": sn,
+                        "stage_id": sid,
+                        "row_index": 0,
+                        "entity_type": "team",
+                        "source_category": "xg-teamstats",
+                        "team_id": 13,
+                        "stat": "xG",
+                        "numeric_value": 1.4,
+                    }
+                ]
+            )
+            ps_spool.append_entity_rows(
+                [
+                    {
+                        "league": lg,
+                        "season": sn,
+                        "stage_id": sid,
+                        "row_index": 0,
+                        "entity_type": "player",
+                        "source_category": "xg-stats",
+                        "player_id": 101,
+                        "stat": "xG",
+                        "numeric_value": 0.7,
+                    }
+                ]
+            )
+            repo.commit_scope_bundle(
+                league=lg,
+                season=sn,
+                entity_group="stages",
+                datasets={
+                    "whoscored_team_stage_stats": ts_spool,
+                    "whoscored_player_stage_stats": ps_spool,
+                },
+                distinct_keys={
+                    "whoscored_team_stage_stats": "entity_key",
+                    "whoscored_player_stage_stats": "entity_key",
+                },
+                payload_sha256=chr(ord("a") + idx) * 64,
+                raw_uris=[f"s3://raw/xg-{gid}.json.gz"],
+                feed_states={
+                    f"{sid}:team:xg-teamstats:summary": "available",
+                    f"{sid}:player:xg-stats:summary": "available",
+                },
+                feed_policy=STAGE_XG_FEED_POLICY,
+                feed_checks={
+                    str(sid): {
+                        "final": True,
+                        "checked_at": (moment - timedelta(days=2)).isoformat(),
+                    }
+                },
+            )
+
+    # Commit all 4 roster player profiles (101, 202 from lineups/events, 303, 304 from substitutions).
+    repo.commit_profiles(
+        [
+            ProfileCommit(
+                player_id=pid,
+                profile={
+                    "name": f"Player-{pid}",
+                    "current_team_id": 13,
+                    "current_team_name": "Arsenal",
+                    "shirt_number": 7,
+                    "age": 24,
+                    "date_of_birth": date(2002, 1, 1),
+                    "height_cm": 180,
+                    "nationality": "England",
+                    "country_code": "gb-eng",
+                    "positions": "FW",
+                },
+                payload_sha256=f"{pid:064x}"[-64:],
+                raw_uri=f"s3://raw/prof-{pid}.html.gz",
+                transport_mode="direct",
+                participations=(),
+                participations_status="empty",
+                characteristics=(),
+                fetched_at=naive_now - timedelta(days=1),
+            )
+            for pid in (101, 202, 303, 304)
+        ]
+    )
+
+    # Seed Wave-2 scope ENG-Premier League=2324 with 1 uncollected historical match (92324).
+    repo.commit_scope_bundle(
+        league="ENG-Premier League",
+        season="2324",
+        entity_group="schedule",
+        datasets={
+            "whoscored_schedule": [
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2324",
+                    "game_id": 92324,
+                    "game": "Arsenal-Liverpool",
+                    "date": datetime(2024, 2, 4, 16, 30),
+                    "status": 6,
+                    "is_lineup_confirmed": True,
+                    "match_is_opta": True,
+                    "has_preview": False,
+                    "stage_id": 20001,
+                }
+            ]
+        },
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="e" * 64,
+        raw_uris=["s3://raw/sched-2324.json.gz"],
+        checked_stage_ids=[20001],
+    )
+
+    checkpoint = state.HistoryState(tmp_path / "history.sqlite")
+    touched_services: list[tuple[str, str, list[int] | None]] = []
+
+    class FakeService:
+        def __init__(self, season_arg, *, catalog, repository):
+            self.season_arg = season_arg
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def probe_egress(self):
+            return None
+
+        def sync_matches(self, *, limit, lane):
+            touched_services.append((self.season_arg.scope.spec, "matches", None))
+            return SimpleNamespace(
+                attempted=1,
+                errors=[],
+                retryable=[],
+                terminal=[],
+                metadata={"match_candidates": {"remaining": 1}},
+            )
+
+        def sync_profiles(self, *, player_ids, limit, candidate_scopes):
+            touched_services.append(
+                (self.season_arg.scope.spec, "profiles", list(player_ids))
+            )
+            return SimpleNamespace(
+                attempted=len(player_ids),
+                errors=[],
+                retryable=[],
+                terminal=[],
+                metadata={},
+            )
+
+        def sync_stage_feeds(self):
+            return SimpleNamespace(
+                attempted=0,
+                skipped=0,
+                errors=[],
+                retryable=[],
+                terminal=[],
+                metadata={"stage_xg_checked": []},
+            )
+
+    # 1) Cold chunk: populates HistoryState.scope_rosters for all 3 Wave-1 scopes and reaches Wave 2!
+    repo_run1 = WhoScoredRepository(catalog_factory=factory)
+    out1 = history.run_chunk(
+        catalog=catalog,
+        repository=repo_run1,
+        checkpoint=checkpoint,
+        service_cls=FakeService,
+        enabled=lambda: True,
+        current_running=lambda: False,
+        consume=lambda _: None,
+        now=moment,
+    )
+    assert out1["scope"] == "ENG-Premier League=2324"
+    assert out1["wave"] == 2
+    assert out1["did_work"] is True
+    assert touched_services == [("ENG-Premier League=2324", "matches", None)]
+    assert repo_run1._history_roster_cache is None
+
+    # 2) Warm chunk after 1h lease cooldown (within 2-3h roster TTL) on a fresh repository instance:
+    #    ZERO business-table roster scans on unchanged Wave-1 scopes!
+    repo_run2 = WhoScoredRepository(catalog_factory=factory)
+    roster_scans_run2: list[tuple[str, dict]] = []
+    orig_scan_unique = repo_run2._scan_unique_arrow_columns
+
+    def _spy_scan_unique(table, columns, *, scope_filter=None):
+        roster_scans_run2.append((table, dict(scope_filter or {})))
+        return orig_scan_unique(table, columns, scope_filter=scope_filter)
+
+    monkeypatch.setattr(repo_run2, "_scan_unique_arrow_columns", _spy_scan_unique)
+    touched_services.clear()
+    moment_2 = moment + timedelta(seconds=state.COOLDOWN_SECONDS + 10)
+    out2 = history.run_chunk(
+        catalog=catalog,
+        repository=repo_run2,
+        checkpoint=checkpoint,
+        service_cls=FakeService,
+        enabled=lambda: True,
+        current_running=lambda: False,
+        consume=lambda _: None,
+        now=moment_2,
+    )
+    assert out2["scope"] == "ENG-Premier League=2324"
+    assert out2["wave"] == 2
+    wave1_scans = [
+        call
+        for call in roster_scans_run2
+        if call[1].get("season") in {"2526", "2425"}
+    ]
+    assert wave1_scans == []
+
+    # 3) New match batch committed on Wave-1 ENG-Premier League=2526 with new player 909:
+    #    manifest fingerprint changes immediately -> invalidates cached roster -> syncs player 909!
+    ko_new = naive_now - timedelta(days=20)
+    repo.commit_scope_bundle(
+        league="ENG-Premier League",
+        season="2526",
+        entity_group="schedule",
+        datasets={
+            "whoscored_schedule": [
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 8101,
+                    "game": "Game-8101",
+                    "date": naive_now - timedelta(days=41),
+                    "status": 6,
+                    "is_lineup_confirmed": True,
+                    "match_is_opta": True,
+                    "has_preview": True,
+                    "stage_id": 22001,
+                },
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 8199,
+                    "game": "Game-8199",
+                    "date": ko_new,
+                    "status": 6,
+                    "is_lineup_confirmed": True,
+                    "match_is_opta": True,
+                    "has_preview": False,
+                    "stage_id": 22001,
+                },
+            ]
+        },
+        distinct_keys={"whoscored_schedule": "game_id"},
+        payload_sha256="f" * 64,
+        raw_uris=["s3://raw/sched-8199.json.gz"],
+        checked_stage_ids=[22001],
+    )
+    repo.commit_matches(
+        [
+            _sample_match_commit(
+                league="ENG-Premier League",
+                season="2526",
+                game_id=8199,
+                payload_sha256="0" * 63 + "9",
+                kickoff=ko_new,
+                fetched_at=ko_new + timedelta(days=1),
+                player_ids=(101, 909),
+            )
+        ]
+    )
+
+    repo_run3 = WhoScoredRepository(catalog_factory=factory)
+    touched_services.clear()
+    moment_3 = moment_2 + timedelta(seconds=state.COOLDOWN_SECONDS + 10)
+    out3 = history.run_chunk(
+        catalog=catalog,
+        repository=repo_run3,
+        checkpoint=checkpoint,
+        service_cls=FakeService,
+        enabled=lambda: True,
+        current_running=lambda: False,
+        consume=lambda _: None,
+        now=moment_3,
+    )
+    assert out3["scope"] == "ENG-Premier League=2526"
+    assert out3["wave"] == 1
+    assert touched_services == [("ENG-Premier League=2526", "profiles", [909])]

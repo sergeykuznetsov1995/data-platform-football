@@ -932,3 +932,46 @@ def test_history_cleans_preview_legacy_rows_and_fails_closed_without_backlog_met
         league=s.scope.competition_id,
         season=s.scope.season_id,
     )
+
+
+def test_history_state_scope_roster_cache_fingerprint_and_ttl(tmp_path):
+    """#1488: HistoryState persists content-addressed scope rosters with staggered TTL."""
+    import sqlite3
+
+    db_path = tmp_path / "history.sqlite"
+    # Pre-seed an older HistoryState table layout without scope_rosters to verify migration.
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            "CREATE TABLE scopes (scope TEXT PRIMARY KEY, token TEXT, "
+            "lease_until REAL NOT NULL, next_at REAL NOT NULL, "
+            "duration REAL NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, "
+            "schedule_next_at REAL NOT NULL DEFAULT 0)"
+        )
+        con.execute("CREATE TABLE circuit (name TEXT PRIMARY KEY, until REAL NOT NULL)")
+
+    checkpoint = state.HistoryState(db_path)
+    spec = "ENG-Premier League=2526"
+    ttl = state.roster_cache_ttl(spec)
+    assert state.ROSTER_CACHE_SECONDS <= ttl < (
+        state.ROSTER_CACHE_SECONDS + state.ROSTER_CACHE_JITTER_SECONDS
+    )
+
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-1", now=1000.0) is None
+    checkpoint.put_scope_roster(spec, fingerprint="fp-1", player_ids=[202, 101, 202], now=1000.0)
+
+    # Exact fingerprint within TTL hits.
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-1", now=1000.0) == {101, 202}
+    assert checkpoint.get_scope_roster(
+        spec, fingerprint="fp-1", now=1000.0 + ttl - 1.0
+    ) == {101, 202}
+
+    # Fingerprint change invalidates immediately.
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-2", now=1001.0) is None
+
+    # Negative clock delta or expired TTL returns None.
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-1", now=999.0) is None
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-1", now=1000.0 + ttl) is None
+
+    # Upsert replaces fingerprint and player set cleanly.
+    checkpoint.put_scope_roster(spec, fingerprint="fp-2", player_ids=[303], now=2000.0)
+    assert checkpoint.get_scope_roster(spec, fingerprint="fp-2", now=2005.0) == {303}
