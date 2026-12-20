@@ -2647,7 +2647,7 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp
 
     real_add_metadata = SofaScoreScraper._add_metadata
     real_save = SofaScoreScraper.save_to_iceberg
-    real_commit = pywriter.commit_batch
+    real_commit_scopes = pywriter.commit_upsert_scopes
 
     def spy_add_metadata(self, frame, entity_type):
         metadata.append((entity_type, len(frame)))
@@ -2661,17 +2661,18 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp
             raise RuntimeError("second batch failed")
         return real_save(self, **kwargs)
 
-    def fast_commit(rows, spec):
+    def spy_commit_scopes(scopes, **kwargs):
         assert locked
-        batch_specs[-1].append(spec)
-        if len(batches) == 1 and len(batch_specs[-1]) == 1:
-            return real_commit(rows, spec)
+        batch_specs[-1].append((kwargs["natural_key"], [dict(sf) for sf, _ in scopes]))
+        if len(batches) == 1:
+            return real_commit_scopes(scopes, **kwargs)
+        total_rows = sum(len(r) for _, r in scopes)
         return WriteResult(
-            table_fqn=f"{spec.database}.{spec.table}",
-            mode=spec.mode,
-            rows_input=len(rows),
-            rows_deduped=len(rows),
-            rows_written=len(rows),
+            table_fqn=f"{kwargs['database']}.{kwargs['table']}",
+            mode="upsert_scope",
+            rows_input=total_rows,
+            rows_deduped=total_rows,
+            rows_written=total_rows,
             existing_scope_rows=0,
             skipped_idempotent=False,
             snapshot_id=1,
@@ -2680,7 +2681,7 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp
 
     monkeypatch.setattr(SofaScoreScraper, "_add_metadata", spy_add_metadata)
     monkeypatch.setattr(SofaScoreScraper, "save_to_iceberg", spy_save)
-    monkeypatch.setattr(pywriter, "commit_batch", fast_commit)
+    monkeypatch.setattr(pywriter, "commit_upsert_scopes", spy_commit_scopes)
     monkeypatch.setattr(writer_lock, "bronze_writer_lock", lock)
 
     pairs = [(f"SS-{i // 2 + 1}", str(2025 + i % 2)) for i in range(250)]
@@ -2707,13 +2708,10 @@ def test_schedule_merge_batches_bound_scope_and_stop_on_failure(monkeypatch, tmp
         assert list(batch[["league", "season"]].drop_duplicates().itertuples(
             index=False, name=None,
         )) == expected_pairs
-        assert [
-            (s.mode, s.natural_key, (s.scope_filter["league"], s.scope_filter["season"]))
-            for s in specs
-        ] == [
-            ("upsert_scope", ("league", "season", "game_id"), pair)
-            for pair in expected_pairs
-        ]
+        assert len(specs) == 1
+        nk, scope_filters = specs[0]
+        assert nk == ("league", "season", "game_id")
+        assert [(sf["league"], sf["season"]) for sf in scope_filters] == expected_pairs
     assert sorted(game for batch in batches for game in batch["game_id"]) == (
         list(range(200)) + list(range(250, 450)) if fail_second else list(range(500))
     )

@@ -512,6 +512,22 @@ class SofaScoreIcebergWriter(IcebergWriter):
         scoped_batches = _group_rows_by_scope(normalized_rows, scope_cols, target_pa_schema)
         effective_source = source or "sofascore"
 
+        if merge_keys and len(scoped_batches) > 1:
+            compare_ignore = (
+                ()
+                if database == "ops" and table == OPS_MANIFEST_TABLE
+                else DEFAULT_COMPARE_IGNORE_COLUMNS
+            )
+            pywriter.commit_upsert_scopes(
+                scoped_batches,
+                database=database,
+                table=table,
+                natural_key=tuple(merge_keys),
+                source=effective_source,
+                compare_ignore_columns=compare_ignore,
+            )
+            return f"{self.catalog}.{database}.{table}"
+
         for scope_filter, scope_rows in scoped_batches:
             if replace_partitions:
                 self._commit_replace_scope(

@@ -240,6 +240,24 @@ def scope_filter_expression(scope_filter: Mapping[str, Any]):
     return expr
 
 
+def _or_expressions(expressions: Sequence[Any]):
+    """Fold *expressions* into a balanced binary PyIceberg ``Or`` tree."""
+    from pyiceberg.expressions import Or
+
+    if not expressions:
+        raise ValueError("_or_expressions requires at least one expression")
+    level = list(expressions)
+    while len(level) > 1:
+        nxt: list[Any] = []
+        for idx in range(0, len(level), 2):
+            if idx + 1 < len(level):
+                nxt.append(Or(level[idx], level[idx + 1]))
+            else:
+                nxt.append(level[idx])
+        level = nxt
+    return level[0]
+
+
 def _convert_column_values(values: list[Any], field: pa.Field) -> pa.Array:
     """Convert a list of Python values strictly into *field.type*."""
     target_type = field.type
@@ -727,6 +745,448 @@ class PyIcebergBronzeWriter:
 
         raise RuntimeError(f"Exhausted commit retries for {table_fqn}")  # pragma: no cover
 
+    def commit_upsert_scopes(
+        self,
+        scopes: Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]],
+        *,
+        database: str,
+        table: str,
+        natural_key: Sequence[str],
+        source: str,
+        batch_id: str | None = None,
+        dedup_policy: DedupPolicy = "keep_last",
+        compare_ignore_columns: Sequence[str] = DEFAULT_COMPARE_IGNORE_COLUMNS,
+    ) -> WriteResult:
+        """Atomically upsert multiple disjoint scopes in a single Iceberg snapshot.
+
+        Eliminates N× per-partition catalog metadata deepcopies and manifest rewrites
+        when refreshing dozens or hundreds of partitions (e.g. ``sofascore_schedule``).
+        """
+        from pyiceberg.exceptions import CommitFailedException
+
+        if not database or not database.strip():
+            raise ValueError("database must not be empty")
+        if not table or not table.strip():
+            raise ValueError("table must not be empty")
+        if not source or not source.strip():
+            raise ValueError("source must not be empty")
+        nk_tuple = tuple(natural_key)
+        if not nk_tuple:
+            raise ValueError("upsert_scope requires a non-empty natural_key")
+        if any(not col or not col.strip() for col in nk_tuple):
+            raise ValueError("natural_key must not contain empty column names")
+        if dedup_policy not in {"keep_last", "fail_on_conflict"}:
+            raise ValueError(f"Unsupported dedup_policy: {dedup_policy!r}")
+
+        effective_batch_id = batch_id or f"pyiceberg-{uuid.uuid4().hex[:16]}"
+        table_fqn = f"iceberg.{database}.{table}"
+
+        if not scopes:
+            target = self.load_table(database, table)
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode="upsert_scope",
+                rows_input=0,
+                rows_deduped=0,
+                rows_written=0,
+                existing_scope_rows=0,
+                skipped_idempotent=True,
+                snapshot_id=self._current_snapshot_id(target),
+                batch_id=effective_batch_id,
+            )
+
+        if len(scopes) == 1:
+            only_filter, only_rows = scopes[0]
+            return self.commit_batch(
+                only_rows,
+                WriteSpec(
+                    database=database,
+                    table=table,
+                    mode="upsert_scope",
+                    natural_key=nk_tuple,
+                    scope_filter=dict(only_filter),
+                    source=source,
+                    batch_id=effective_batch_id,
+                    dedup_policy=dedup_policy,
+                    compare_ignore_columns=tuple(compare_ignore_columns),
+                ),
+            )
+
+        scope_cols: tuple[str, ...] | None = None
+        prepared_scopes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        rows_input = 0
+        for raw_filter, raw_rows in scopes:
+            if not raw_filter:
+                raise ValueError("upsert_scope requires a non-empty scope_filter")
+            sf = dict(raw_filter)
+            # Validate filter values upfront via scope_filter_expression.
+            scope_filter_expression(sf)
+            cols_here = tuple(sorted(sf))
+            if scope_cols is None:
+                scope_cols = cols_here
+            elif cols_here != scope_cols:
+                raise ValueError(
+                    f"commit_upsert_scopes requires identical scope_filter columns "
+                    f"across scopes: expected {scope_cols}, got {cols_here}"
+                )
+            rows_input += len(raw_rows)
+            deduped = deduplicate_rows(
+                raw_rows,
+                nk_tuple,
+                policy=dedup_policy,
+                ignore_columns=compare_ignore_columns,
+            )
+            for idx, row in enumerate(deduped):
+                for col in scope_cols:
+                    if col not in row:
+                        raise ValueError(
+                            f"upsert_scope row[{idx}] is missing scope column {col!r}"
+                        )
+                    if _normalize_scalar(row[col]) is None:
+                        raise ValueError(
+                            f"upsert_scope row[{idx}] scope column {col!r} must not be null/NaN"
+                        )
+                _normalize_key_tuple(row, nk_tuple)
+            prepared_scopes.append((sf, deduped))
+
+        assert scope_cols is not None
+        for attempt in range(self._max_commit_retries):
+            try:
+                return self._commit_upsert_scopes_once(
+                    prepared_scopes,
+                    scope_cols=scope_cols,
+                    database=database,
+                    table=table,
+                    natural_key=nk_tuple,
+                    source=source,
+                    batch_id=effective_batch_id,
+                    dedup_policy=dedup_policy,
+                    compare_ignore_columns=tuple(compare_ignore_columns),
+                    rows_input=rows_input,
+                    table_fqn=table_fqn,
+                )
+            except CommitFailedException as exc:
+                if attempt >= self._max_commit_retries - 1:
+                    raise
+                delay = min(
+                    self._retry_cap_seconds,
+                    self._retry_base_seconds * (2**attempt),
+                )
+                delay += random.uniform(0.0, self._retry_base_seconds)
+                logger.warning(
+                    "Iceberg commit conflict for %s (attempt %d/%d), retrying in %.2fs: %s",
+                    table_fqn,
+                    attempt + 1,
+                    self._max_commit_retries,
+                    delay,
+                    exc,
+                )
+                self._sleep(delay)
+
+        raise RuntimeError(f"Exhausted commit retries for {table_fqn}")  # pragma: no cover
+
+    def _commit_upsert_scopes_once(
+        self,
+        prepared_scopes: Sequence[tuple[dict[str, Any], list[dict[str, Any]]]],
+        *,
+        scope_cols: tuple[str, ...],
+        database: str,
+        table: str,
+        natural_key: tuple[str, ...],
+        source: str,
+        batch_id: str,
+        dedup_policy: DedupPolicy,
+        compare_ignore_columns: tuple[str, ...],
+        rows_input: int,
+        table_fqn: str,
+    ) -> WriteResult:
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        target = self.load_table(database, table)
+        target_pa_schema = schema_to_pyarrow(target.schema())
+        schema_cols = frozenset(target_pa_schema.names)
+
+        missing_scope = [col for col in scope_cols if col not in schema_cols]
+        if missing_scope:
+            raise ValueError(
+                f"upsert_scope scope_filter columns not in {table_fqn} schema: {missing_scope}"
+            )
+        missing_nk = [col for col in natural_key if col not in schema_cols]
+        if missing_nk:
+            raise ValueError(
+                f"upsert_scope natural_key columns not in {table_fqn} schema: {missing_nk}"
+            )
+
+        # Normalize scope keys via target schema and reject duplicate scopes.
+        seen_scope_keys: set[tuple[Any, ...]] = set()
+        non_empty_entries: list[
+            tuple[tuple[Any, ...], dict[str, Any], pa.Table, set[tuple[Any, ...]]]
+        ] = []
+        total_aligned_incoming = 0
+
+        for sf, deduped in prepared_scopes:
+            exp_vals: list[Any] = []
+            for col in scope_cols:
+                exp_norm = _normalize_scalar(
+                    _convert_column_values(
+                        [sf[col]], target_pa_schema.field(col)
+                    ).to_pylist()[0]
+                )
+                if exp_norm is None:
+                    raise ValueError(
+                        f"scope_filter column {col!r} must not coerce to null/NaN"
+                    )
+                exp_vals.append(exp_norm)
+            scope_key = tuple(exp_vals)
+            if scope_key in seen_scope_keys:
+                raise ValueError(
+                    f"commit_upsert_scopes received duplicate scope_filter {sf!r}"
+                )
+            seen_scope_keys.add(scope_key)
+
+            if not deduped:
+                continue
+
+            incoming_arrow = rows_to_aligned_arrow(deduped, target_pa_schema)
+            for col, exp_norm in zip(scope_cols, exp_vals):
+                actual_values = incoming_arrow[col].to_pylist()
+                for idx, raw_act in enumerate(actual_values):
+                    act_norm = _normalize_scalar(raw_act)
+                    if act_norm is None or act_norm != exp_norm:
+                        raise ValueError(
+                            f"upsert_scope row[{idx}] column {col!r}={act_norm!r} "
+                            f"does not match scope_filter={exp_norm!r}"
+                        )
+
+            incoming_arrow, incoming_key_set = _deduplicate_aligned_arrow(
+                incoming_arrow,
+                natural_key,
+                policy=dedup_policy,
+                ignore_columns=compare_ignore_columns,
+            )
+            total_aligned_incoming += incoming_arrow.num_rows
+            non_empty_entries.append((scope_key, sf, incoming_arrow, incoming_key_set))
+
+        if not non_empty_entries:
+            all_expr = _or_expressions(
+                [scope_filter_expression(sf) for sf, _ in prepared_scopes]
+            )
+            unique_nk = tuple(dict.fromkeys(natural_key))
+            existing_count = (
+                target.scan(row_filter=all_expr, selected_fields=unique_nk)
+                .to_arrow()
+                .num_rows
+            )
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode="upsert_scope",
+                rows_input=rows_input,
+                rows_deduped=0,
+                rows_written=0,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=True,
+                snapshot_id=self._current_snapshot_id(target),
+                batch_id=batch_id,
+            )
+
+        props = {
+            "dpf.source": source,
+            "dpf.operation": "upsert-scope",
+            "dpf.batch_id": batch_id,
+        }
+
+        probe_cols = tuple(dict.fromkeys((*scope_cols, *natural_key)))
+        batch_expr = _or_expressions(
+            [scope_filter_expression(sf) for _, sf, _, _ in non_empty_entries]
+        )
+        existing_keys_arrow = target.scan(
+            row_filter=batch_expr, selected_fields=probe_cols
+        ).to_arrow()
+        existing_count = existing_keys_arrow.num_rows
+
+        entries_by_scope = {
+            scope_key: (sf, inc_arrow, inc_keys)
+            for scope_key, sf, inc_arrow, inc_keys in non_empty_entries
+        }
+        overlap_scope_keys: set[tuple[Any, ...]] = set()
+        if existing_count > 0:
+            probe_schema = pa.schema(
+                [target_pa_schema.field(col) for col in probe_cols]
+            )
+            existing_keys_aligned = existing_keys_arrow.select(
+                list(probe_cols)
+            ).cast(probe_schema)
+            probe_data = {
+                col: existing_keys_aligned[col].to_pylist() for col in probe_cols
+            }
+            for idx in range(existing_count):
+                sk = tuple(
+                    _normalize_scalar(probe_data[col][idx]) for col in scope_cols
+                )
+                if sk in overlap_scope_keys:
+                    continue
+                entry = entries_by_scope.get(sk)
+                if entry is None:
+                    continue
+                nk_val = tuple(
+                    _normalize_scalar(probe_data[col][idx]) for col in natural_key
+                )
+                if nk_val in entry[2]:
+                    overlap_scope_keys.add(sk)
+
+        pure_insert_arrows: list[pa.Table] = []
+        overlap_entries: list[
+            tuple[tuple[Any, ...], dict[str, Any], pa.Table, set[tuple[Any, ...]]]
+        ] = []
+        for entry in non_empty_entries:
+            if entry[0] in overlap_scope_keys:
+                overlap_entries.append(entry)
+            else:
+                pure_insert_arrows.append(entry[2])
+
+        if not overlap_entries:
+            merged_append = (
+                pure_insert_arrows[0]
+                if len(pure_insert_arrows) == 1
+                else pa.concat_tables(pure_insert_arrows)
+            )
+            target.append(merged_append, snapshot_properties=props)
+            refreshed = self.load_table(database, table)
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode="upsert_scope",
+                rows_input=rows_input,
+                rows_deduped=total_aligned_incoming,
+                rows_written=merged_append.num_rows,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=False,
+                snapshot_id=self._current_snapshot_id(refreshed),
+                batch_id=batch_id,
+            )
+
+        overlap_expr = _or_expressions(
+            [scope_filter_expression(sf) for _, sf, _, _ in overlap_entries]
+        )
+        existing_overlap_raw = target.scan(row_filter=overlap_expr).to_arrow()
+        existing_overlap_aligned = existing_overlap_raw.select(
+            target_pa_schema.names
+        ).cast(target_pa_schema)
+
+        existing_indices_by_scope: dict[tuple[Any, ...], list[int]] = {}
+        if existing_overlap_aligned.num_rows > 0:
+            ov_scope_cols = {
+                col: existing_overlap_aligned[col].to_pylist() for col in scope_cols
+            }
+            for idx in range(existing_overlap_aligned.num_rows):
+                sk = tuple(
+                    _normalize_scalar(ov_scope_cols[col][idx]) for col in scope_cols
+                )
+                existing_indices_by_scope.setdefault(sk, []).append(idx)
+
+        ext_nk_data = {
+            col: existing_overlap_aligned[col].to_pylist()
+            for col in tuple(dict.fromkeys(natural_key))
+        }
+
+        changed_overlap_sfs: list[dict[str, Any]] = []
+        write_parts: list[pa.Table] = []
+        rows_written = 0
+
+        for sk, sf, inc_arrow, inc_key_set in overlap_entries:
+            scope_indices = existing_indices_by_scope.get(sk, ())
+            if not scope_indices:
+                pure_insert_arrows.append(inc_arrow)
+                continue
+
+            keep_indices: list[int] = []
+            replace_indices: list[int] = []
+            matched_keys: set[tuple[Any, ...]] = set()
+            for idx in scope_indices:
+                key = tuple(
+                    _normalize_scalar(ext_nk_data[col][idx]) for col in natural_key
+                )
+                if key in inc_key_set:
+                    replace_indices.append(idx)
+                    matched_keys.add(key)
+                else:
+                    keep_indices.append(idx)
+
+            if (
+                len(replace_indices) == inc_arrow.num_rows
+                and len(matched_keys) == inc_arrow.num_rows
+            ):
+                replaced_existing = existing_overlap_aligned.take(
+                    pa.array(replace_indices, type=pa.int64())
+                )
+                if _canonical_arrow_rows(
+                    replaced_existing, ignore_columns=compare_ignore_columns
+                ) == _canonical_arrow_rows(
+                    inc_arrow, ignore_columns=compare_ignore_columns
+                ):
+                    continue
+
+            changed_overlap_sfs.append(sf)
+            if keep_indices:
+                write_parts.append(
+                    existing_overlap_aligned.take(
+                        pa.array(keep_indices, type=pa.int64())
+                    )
+                )
+            write_parts.append(inc_arrow)
+            rows_written += inc_arrow.num_rows
+
+        for pure_arrow in pure_insert_arrows:
+            write_parts.append(pure_arrow)
+            rows_written += pure_arrow.num_rows
+
+        if not changed_overlap_sfs and not pure_insert_arrows:
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode="upsert_scope",
+                rows_input=rows_input,
+                rows_deduped=total_aligned_incoming,
+                rows_written=0,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=True,
+                snapshot_id=self._current_snapshot_id(target),
+                batch_id=batch_id,
+            )
+
+        merged_arrow = (
+            write_parts[0] if len(write_parts) == 1 else pa.concat_tables(write_parts)
+        )
+
+        if not changed_overlap_sfs:
+            target.append(merged_arrow, snapshot_properties=props)
+        else:
+            overwrite_expr = _or_expressions(
+                [scope_filter_expression(sf) for sf in changed_overlap_sfs]
+            )
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Delete operation did not match any records",
+                    category=UserWarning,
+                )
+                target.overwrite(
+                    merged_arrow,
+                    overwrite_filter=overwrite_expr,
+                    snapshot_properties=props,
+                )
+
+        refreshed = self.load_table(database, table)
+        return WriteResult(
+            table_fqn=table_fqn,
+            mode="upsert_scope",
+            rows_input=rows_input,
+            rows_deduped=total_aligned_incoming,
+            rows_written=rows_written,
+            existing_scope_rows=existing_count,
+            skipped_idempotent=False,
+            snapshot_id=self._current_snapshot_id(refreshed),
+            batch_id=batch_id,
+        )
+
     @staticmethod
     def _validate_replace_scope_alignment(
         rows: Sequence[Mapping[str, Any]],
@@ -923,6 +1383,59 @@ class PyIcebergBronzeWriter:
             ignore_columns=spec.compare_ignore_columns,
         )
 
+        props = {
+            "dpf.source": spec.source,
+            "dpf.operation": "upsert-scope",
+            "dpf.batch_id": batch_id,
+        }
+
+        unique_nk = tuple(dict.fromkeys(spec.natural_key))
+        existing_keys_arrow = target.scan(
+            row_filter=expr, selected_fields=unique_nk
+        ).to_arrow()
+        existing_count = existing_keys_arrow.num_rows
+
+        has_key_overlap = False
+        if existing_count > 0:
+            key_pa_schema = pa.schema(
+                [target_pa_schema.field(col) for col in unique_nk]
+            )
+            existing_keys_aligned = existing_keys_arrow.select(
+                list(unique_nk)
+            ).cast(key_pa_schema)
+            probe_cols = {
+                col: existing_keys_aligned[col].to_pylist()
+                for col in unique_nk
+            }
+            for idx in range(existing_count):
+                key = tuple(
+                    _normalize_scalar(probe_cols[col][idx])
+                    for col in spec.natural_key
+                )
+                if key in incoming_key_set:
+                    has_key_overlap = True
+                    break
+
+        if not has_key_overlap:
+            # Fast-append path: zero existing keys collide with incoming_arrow, so
+            # appending is semantically identical to rewriting the whole scope while
+            # avoiding full-width reads and manifest-wide target.overwrite() scans.
+            # Iceberg's AssertRefSnapshotId OCC check still rejects concurrent commits
+            # with CommitFailedException so the retry loop reloads and re-checks keys.
+            target.append(incoming_arrow, snapshot_properties=props)
+            refreshed = self.load_table(spec.database, spec.table)
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode=spec.mode,
+                rows_input=rows_input,
+                rows_deduped=incoming_arrow.num_rows,
+                rows_written=incoming_arrow.num_rows,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=False,
+                snapshot_id=self._current_snapshot_id(refreshed),
+                batch_id=batch_id,
+            )
+
         existing_raw = target.scan(row_filter=expr).to_arrow()
         existing_count = existing_raw.num_rows
 
@@ -980,11 +1493,6 @@ class PyIcebergBronzeWriter:
                 )
                 merged_arrow = pa.concat_tables([kept_existing, incoming_arrow])
 
-        props = {
-            "dpf.source": spec.source,
-            "dpf.operation": "upsert-scope",
-            "dpf.batch_id": batch_id,
-        }
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",

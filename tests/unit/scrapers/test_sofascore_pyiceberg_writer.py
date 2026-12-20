@@ -594,6 +594,8 @@ def test_schedule_refresh_write_schedule_rows_uses_pyiceberg_across_partitions(
         ]
     )
     assert out1 == "iceberg.bronze.sofascore_schedule"
+    # Multi-partition schedule batch must commit in a single atomic Iceberg snapshot, not 1 per partition.
+    assert len(list(pywriter.load_table("bronze", "sofascore_schedule").snapshots())) == 1
 
     out2 = refresh.write_schedule_rows(
         [
