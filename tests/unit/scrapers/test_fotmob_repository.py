@@ -567,10 +567,66 @@ def test_heatmap_identity_is_a_match_scoped_replace_target():
     assert TABLE_PARTITIONS[table] == ("competition_id", "source_season_key")
     assert CURRENT_VIEW_SPECS[table] == (
         "heatmap_identity",
-        ("match_id", "player_key"),
+        ("competition_id", "source_season_key", "match_id", "player_key"),
     )
     assert table in REPLACE_TARGET_CURRENT_TABLES
     assert REPLACE_TARGET_MANIFEST_IDENTITIES[table] == ("target_type", "entity_id")
+
+
+def test_competition_season_partitioned_current_views_prefix_partition_keys():
+    for table, partitions in TABLE_PARTITIONS.items():
+        if partitions == ("competition_id", "source_season_key") and table in CURRENT_VIEW_SPECS:
+            assert CURRENT_VIEW_SPECS[table][1][:2] == (
+                "competition_id",
+                "source_season_key",
+            )
+
+    heatmap_columns = {
+        "fotmob_heatmap_assets": [
+            "competition_id",
+            "source_season_key",
+            "match_id",
+            "_target_batch_id",
+            "_observed_at",
+            "_ingested_at",
+        ],
+        "fotmob_heatmap_points": [
+            "competition_id",
+            "source_season_key",
+            "match_id",
+            "player_id",
+            "point_index",
+            "_target_batch_id",
+            "_observed_at",
+            "_ingested_at",
+        ],
+        "fotmob_heatmap_player_identities": [
+            "competition_id",
+            "source_season_key",
+            "match_id",
+            "player_key",
+            "_target_batch_id",
+            "_observed_at",
+            "_ingested_at",
+        ],
+    }
+
+    class HeatmapViewTrino(ViewTrino):
+        def table_exists(self, schema, table):
+            return table in heatmap_columns
+
+        def get_table_columns(self, schema, table):
+            return heatmap_columns[table]
+
+    writer = ViewWriter()
+    writer.trino = HeatmapViewTrino()
+    created = FotMobRepository(writer=writer).ensure_current_views()
+
+    assert len(created) == 3
+    assert len(writer.trino.sql) == 3
+    for sql in writer.trino.sql:
+        normalized = " ".join(sql.split())
+        assert 'PARTITION BY r."competition_id", r."source_season_key", r."match_id"' in normalized
 
 
 def _scope_evidence(

@@ -952,14 +952,23 @@ CURRENT_VIEW_SPECS: dict[str, tuple[str, tuple[str, ...]]] = {
         "match",
         ("competition_id", "source_season_key", "match_id"),
     ),
-    "fotmob_heatmap_assets": ("heatmap", ("match_id",)),
+    "fotmob_heatmap_assets": (
+        "heatmap",
+        ("competition_id", "source_season_key", "match_id"),
+    ),
     "fotmob_heatmap_points": (
         "heatmap",
-        ("match_id", "player_id", "point_index"),
+        (
+            "competition_id",
+            "source_season_key",
+            "match_id",
+            "player_id",
+            "point_index",
+        ),
     ),
     "fotmob_heatmap_player_identities": (
         "heatmap_identity",
-        ("match_id", "player_key"),
+        ("competition_id", "source_season_key", "match_id", "player_key"),
     ),
     "fotmob_team_snapshots": ("team", ("team_id",)),
     "fotmob_squad_snapshots": (
