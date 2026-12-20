@@ -99,6 +99,48 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
     moment = clock()
     uses_pyiceberg = getattr(repository, "uses_pyiceberg", False) is True
     now_kwargs = {"now": moment} if uses_pyiceberg else {}
+    roster_binder = (
+        getattr(repository, "bind_history_roster_cache", None)
+        if uses_pyiceberg and isinstance(checkpoint, state.HistoryState)
+        else None
+    )
+    if callable(roster_binder):
+        roster_binder(checkpoint, now=lambda: clock().timestamp())
+    try:
+        return _run_chunk_with_repository(
+            catalog=catalog,
+            repository=repository,
+            checkpoint=checkpoint,
+            service_cls=service_cls,
+            enabled=enabled,
+            current_running=current_running,
+            consume=consume,
+            collect_traffic=collect_traffic,
+            clock=clock,
+            moment=moment,
+            now_kwargs=now_kwargs,
+            owns=owns,
+        )
+    finally:
+        if callable(roster_binder):
+            roster_binder(None)
+
+
+def _run_chunk_with_repository(
+    *,
+    catalog,
+    repository,
+    checkpoint,
+    service_cls,
+    enabled,
+    current_running,
+    consume,
+    collect_traffic,
+    clock,
+    moment,
+    now_kwargs,
+    owns,
+):
     scopes = inventory(catalog, repository, today=moment.date(), **now_kwargs)
     gate = state.first_wave_ready(scopes)
     eligible = [s for s in scopes if s["wave"] == 1 or (gate and s["wave"] == 2)]
