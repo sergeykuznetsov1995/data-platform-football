@@ -1790,3 +1790,202 @@ def test_proxy_filter_lease_provider_sets_trust_env_false_and_rejects_url_creds(
         assert client.trust_env is False
     finally:
         provider.close_session()
+
+
+@pytest.mark.unit
+def test_aws_202_exit_quarantine_retries_on_fresh_exit_and_stops_when_source_held():
+    class ExitAwareProvider(_FakeLeaseProvider):
+        def __init__(self, snapshots, *, stop_after=1):
+            super().__init__(snapshots)
+            self.stop_after = stop_after
+            self.exit_reports = []
+            self.hosts_seen = []
+
+        def acquire_request_permit(self, *, metadata, request_id, max_wait_seconds=60.0, host=None):
+            self.hosts_seen.append(host)
+            return f'permit-{len(self.hosts_seen)}'
+
+        def report_exit_refusal(self, *, status, challenge, host=None):
+            self.exit_reports.append((status, challenge, host))
+            stopped = len(self.exit_reports) >= self.stop_after
+            return {'recorded': True, 'quarantined': True, 'source_stopped': stopped}
+
+    waf_202 = _Response(
+        b'<script src="https://abc.awswaf.com/abc/challenge.js"></script>',
+        status=202,
+    )
+    ok_200 = _Response(b'{"ok": true}', status=200)
+
+    # 1st exit gets 202 (source_stopped=False) -> rotates exit & succeeds on attempt 2
+    p1 = ExitAwareProvider(
+        [LeaseTrafficSnapshot(up_bytes=10, down_bytes=64), LeaseTrafficSnapshot(up_bytes=10, down_bytes=12)],
+        stop_after=2,
+    )
+    c1 = TransfermarktHttpClient(
+        lease_provider=p1,
+        client_factory=_TlsFactory([waf_202, ok_200]),
+        traffic_ledger=SharedTrafficLedger(hard_provider_bytes=1_000_000, soft_provider_bytes=900_000),
+        sleep_fn=lambda _: None,
+    )
+    out1 = c1.fetch('https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/1', as_json=True)
+    assert out1.status is FetchStatus.OK
+    assert out1.value == {'ok': True}
+    assert p1.exit_reports == [(202, True, 'www.transfermarkt.com')]
+    assert p1.hosts_seen == ['www.transfermarkt.com', 'www.transfermarkt.com']
+
+    # When gateway reports source_stopped=True, client stops immediately without retrying
+    p2 = ExitAwareProvider(
+        [LeaseTrafficSnapshot(up_bytes=10, down_bytes=64), LeaseTrafficSnapshot(up_bytes=10, down_bytes=12)],
+        stop_after=1,
+    )
+    factory2 = _TlsFactory([waf_202, ok_200])
+    c2 = TransfermarktHttpClient(
+        lease_provider=p2,
+        client_factory=factory2,
+        traffic_ledger=SharedTrafficLedger(hard_provider_bytes=1_000_000, soft_provider_bytes=900_000),
+        sleep_fn=lambda _: None,
+    )
+    out2 = c2.fetch('https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/1', as_json=True, max_attempts=3)
+    assert out2.status is FetchStatus.BLOCKED
+    assert len(factory2.calls) == 1
+    assert p2.exit_reports == [(202, True, 'www.transfermarkt.com')]
+
+
+@pytest.mark.unit
+def test_proxy_filter_lease_provider_origin_routes_and_legacy_fallback():
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider
+
+    # Legacy gateway returns 407 non-JSON (require_lease on unknown /origin route) -> degrades cleanly
+    class _Plain407Response:
+        status_code = 407
+
+        def json(self):
+            raise ValueError('Proxy Authentication Required')
+
+    control_legacy = _ControlClient([
+        _ControlResponse(201, dict(id='lease', token='lease-secret', proxy_url='http://gateway:8900',
+                                  max_bytes=1000, expires_at=1000, stream_id='current-0')),
+        _Plain407Response(),  # /origin unrecognized -> require_lease 407
+        _ControlResponse(200, dict(granted=True, permit_id='b' * 64, permit_token='q' * 32)),
+        _ControlResponse(200, dict(consumed=True, permit_id='b' * 64)),
+        _ControlResponse(200, dict(recorded=True)),
+    ])
+    p_legacy = ProxyFilterLeaseProvider(
+        'http://gateway:8899',
+        control_client=control_legacy,
+        control_token=CONTROL_TOKEN,
+    )
+    p_legacy.acquire(
+        max_bytes=1000,
+        ttl_seconds=60,
+        metadata={**_metadata(), 'canonical_url': 'https://www.transfermarkt.com/x'},
+    )
+    pid = p_legacy.acquire_request_permit(
+        metadata=_metadata(), request_id='req-1', host='www.transfermarkt.com'
+    )
+    assert pid == 'b' * 64
+    assert p_legacy._origin_permits_supported is False
+    res = p_legacy.report_exit_refusal(status=202, challenge=True, host='www.transfermarkt.com')
+    assert res == {'recorded': True, 'quarantined': False, 'source_stopped': True}
+    assert control_legacy.calls[-1][1].endswith('/v1/transfermarkt/request-permits/site-block')
+
+    # Modern gateway handles /origin, /consume-origin, /exit-refusal directly
+    control_new = _ControlClient([
+        _ControlResponse(201, dict(id='lease', token='lease-secret', proxy_url='http://gateway:8900',
+                                  max_bytes=1000, expires_at=1000, stream_id='current-0')),
+        _ControlResponse(200, dict(granted=True, permit_id='c' * 64, permit_token='r' * 32)),
+        _ControlResponse(200, dict(consumed=True, permit_id='c' * 64)),
+        _ControlResponse(200, dict(recorded=True, quarantined=True, source_stopped=False, distinct_exits=1)),
+    ])
+    p_new = ProxyFilterLeaseProvider(
+        'http://gateway:8899',
+        control_client=control_new,
+        control_token=CONTROL_TOKEN,
+    )
+    p_new.acquire(
+        max_bytes=1000,
+        ttl_seconds=60,
+        metadata={**_metadata(), 'canonical_url': 'https://www.transfermarkt.com/x'},
+    )
+    p_new.acquire_request_permit(
+        metadata=_metadata(), request_id='req-2', host='www.transfermarkt.com'
+    )
+    res_new = p_new.report_exit_refusal(status=202, challenge=True, host='www.transfermarkt.com')
+    assert res_new['source_stopped'] is False and res_new['quarantined'] is True
+    assert control_new.calls[-1][1].endswith('/v1/transfermarkt/request-permits/exit-refusal')
+    assert control_new.calls[-1][2]['json']['host'] == 'www.transfermarkt.com'
+
+
+@pytest.mark.unit
+def test_tmapi_429_routes_feedback_with_tmapi_host_without_409_mismatch():
+    from scrapers.transfermarkt.client import ProxyFilterLeaseProvider
+
+    class _RoutingControlClient:
+        def __init__(self):
+            self.calls = []
+            self._lease_n = 0
+            self._permit_n = 0
+
+        def request(self, method, url, **kwargs):
+            self.calls.append((method, url, kwargs))
+            if url.endswith('/v1/leases'):
+                self._lease_n += 1
+                return _ControlResponse(
+                    201,
+                    dict(
+                        id=f'lease-{self._lease_n}',
+                        token=f'lease-secret-{self._lease_n}',
+                        proxy_url='http://gateway:8900',
+                        max_bytes=1000,
+                        expires_at=9999999999,
+                        stream_id='current-0',
+                    ),
+                )
+            if url.endswith('/v1/transfermarkt/request-permits/origin'):
+                self._permit_n += 1
+                pid = f'{self._permit_n:064x}'
+                return _ControlResponse(
+                    200,
+                    dict(granted=True, permit_id=pid, permit_token='s' * 32),
+                )
+            if url.endswith('/v1/transfermarkt/request-permits/consume-origin'):
+                pid = kwargs['json']['permit_id']
+                return _ControlResponse(200, dict(consumed=True, permit_id=pid))
+            if url.endswith('/v1/transfermarkt/request-permits/exit-refusal'):
+                return _ControlResponse(
+                    200,
+                    dict(recorded=True, quarantined=True, source_stopped=False, distinct_exits=0),
+                )
+            if '/v1/leases/' in url and url.endswith('/stats'):
+                return _ControlResponse(200, dict(up_bytes=10, down_bytes=20))
+            if '/v1/leases/' in url and url.endswith('/close'):
+                return _ControlResponse(200, dict(closed=True, up_bytes=10, down_bytes=20))
+            return _ControlResponse(404, dict(error='unexpected route'))
+
+        def close(self):
+            return None
+
+    control = _RoutingControlClient()
+    provider = ProxyFilterLeaseProvider(
+        'http://gateway:8899',
+        control_client=control,
+        control_token=CONTROL_TOKEN,
+    )
+    client = TransfermarktHttpClient(
+        lease_provider=provider,
+        client_factory=_TlsFactory([_Response(b'rate limited', status=429), _Response(b'{"data": []}', status=200)]),
+        traffic_ledger=SharedTrafficLedger(hard_provider_bytes=1_000_000, soft_provider_bytes=900_000),
+        lease_metadata=_metadata(),
+        sleep_fn=lambda _: None,
+    )
+    try:
+        out = client.fetch('https://tmapi.transfermarkt.technology/player/1/injury', as_json=True)
+    finally:
+        client.close()
+    assert out.status is FetchStatus.OK
+    exit_calls = [c for c in control.calls if c[1].endswith('/exit-refusal')]
+    assert len(exit_calls) == 1
+    assert exit_calls[0][2]['json']['host'] == 'tmapi.transfermarkt.technology'
+    assert exit_calls[0][2]['json']['status'] == 429
+    assert exit_calls[0][2]['json']['challenge'] is False
+    assert not any(c[1].endswith('/site-block') for c in control.calls)

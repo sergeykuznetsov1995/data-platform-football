@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -54,6 +55,7 @@ from scrapers.transfermarkt.writer import (
 DEFAULT_WAVE2_SNAPSHOT_ID = "tm-discovery-a2ebd091db6bf721bed2e0c0"
 DEFAULT_WAVE2_CAREERS_CYCLE_ID = "tm-wave2-careers-raw-20261218"
 FENCED_MV_PLAYER_IDS = frozenset({"192279", "262749"})
+logger = logging.getLogger(__name__)
 
 CAREER_REPLAY_ENTITIES: tuple[str, ...] = (
     "market_value_points",
@@ -585,6 +587,7 @@ class Wave2CareersReplaySummary:
     commits_executed: int
     parity_checked: int
     results: tuple[PlayerCareerReplayResult, ...]
+    players_invalid_complete: int = 0
 
 
 @dataclass(frozen=True)
@@ -647,6 +650,7 @@ def build_wave2_career_plans(
     ignore_progress: bool = False,
     upsert_existing: bool = False,
     limit: int | None = None,
+    invalid_players: list[str] | None = None,
 ) -> list[PlayerCareerCapturePlan]:
     """Build deterministic PlayerCareerCapturePlans from wave2-careers-raw-checkpoint.json."""
     if limit is not None and limit < 0:
@@ -687,9 +691,25 @@ def build_wave2_career_plans(
                 by_label[label] = (str(url), cap_id)
 
         if not (REQUIRED_TMAPI_CAREER_LABELS <= set(by_label)):
+            logger.warning(
+                "Skipping complete=True career checkpoint entry %s (%s): missing 200 TMAPI captures (have=%s)",
+                pid,
+                raw_league,
+                sorted(by_label),
+            )
+            if invalid_players is not None:
+                invalid_players.append(pid)
             continue
         has_mv = "market_value_points" in by_label and "transfer_events" in by_label
         if not has_mv and pid not in FENCED_MV_PLAYER_IDS:
+            logger.warning(
+                "Skipping complete=True career checkpoint entry %s (%s): missing 200 MV/transfer captures (have=%s)",
+                pid,
+                raw_league,
+                sorted(by_label),
+            )
+            if invalid_players is not None:
+                invalid_players.append(pid)
             continue
 
         if not upsert_existing and not ignore_progress:
@@ -805,6 +825,7 @@ def _flush_careers_chunk(
     existing_player_entities: Mapping[str, set[str]] | None = None,
 ) -> tuple[int, dict[str, int], int]:
     """Commit a chunk of parsed player careers to Bronze + ops receipts via PyIceberg."""
+    _ = (upsert_existing, existing_player_entities)
     if not chunk:
         return 0, {entity: 0 for entity in CAREER_REPLAY_ENTITIES}, 0
 
@@ -814,74 +835,58 @@ def _flush_careers_chunk(
     batch_prefix = (
         f"tm-wave2-careers-{chunk[0].plan.player_id}-{chunk[-1].plan.player_id}"
     )
-    existing_map = existing_player_entities or {}
-
-    if upsert_existing or len(chunk) == 1:
-        scoped_items = list(chunk)
-        fresh_items: list[_ParsedPlayerCareer] = []
-    else:
-        scoped_items = [
-            item for item in chunk if bool(existing_map.get(item.plan.player_id))
-        ]
-        fresh_items = [
-            item for item in chunk if not bool(existing_map.get(item.plan.player_id))
-        ]
 
     with lock_ctx():
         ensure_core_tables(writer, CAREER_REPLAY_ENTITIES)
 
-        for item in scoped_items:
-            for nplan in item.native_plans:
+        for entity in CAREER_REPLAY_ENTITIES:
+            merged_scopes: dict[
+                tuple[tuple[str, Any], ...], tuple[dict[str, Any], list[dict[str, Any]]]
+            ] = {}
+            replace_plans: list[tuple[str, native_writer.NativeWritePlan]] = []
+
+            for item in chunk:
+                for nplan in item.native_plans:
+                    if nplan.entity != entity:
+                        continue
+                    if nplan.write_mode == "replace":
+                        replace_plans.append((item.plan.player_id, nplan))
+                        continue
+                    if not nplan.rows:
+                        continue
+                    scope_pairs = tuple(
+                        zip(nplan.scope_columns, nplan.scope_values, strict=True)
+                    )
+                    if not scope_pairs:
+                        raise ValueError(
+                            f"Missing scope columns/values for merge entity {entity!r}"
+                        )
+                    if scope_pairs not in merged_scopes:
+                        merged_scopes[scope_pairs] = (dict(scope_pairs), [])
+                    merged_scopes[scope_pairs][1].extend(
+                        dict(r) for r in nplan.rows
+                    )
+
+            for pid, nplan in replace_plans:
                 written = _commit_scoped_native_plan(
                     writer,
                     nplan,
-                    batch_id=f"{batch_prefix}-{item.plan.player_id}-{nplan.entity}",
+                    batch_id=f"{batch_prefix}-{pid}-{entity}",
                 )
                 commits_executed += 1
-                rows_written_by_entity[nplan.entity] += written
+                rows_written_by_entity[entity] += written
 
-        if fresh_items:
-            for entity in CAREER_REPLAY_ENTITIES:
-                combined_rows: list[dict[str, Any]] = []
-                for item in fresh_items:
-                    combined_rows.extend(item.rows_by_entity.get(entity, ()))
-                if not combined_rows:
-                    continue
-                nk = core.CORE_NATURAL_KEYS[entity]
-                expected_new = len(deduplicate_rows(combined_rows, nk))
-                res = writer.commit_batch(
-                    combined_rows,
-                    WriteSpec(
-                        database=BRONZE_DB,
-                        table=CAREER_REPLAY_TABLES[entity],
-                        mode="append",
-                        natural_key=nk,
-                        scope_filter={},
-                        source="transfermarkt",
-                        batch_id=f"{batch_prefix}-{entity}",
-                    ),
+            if merged_scopes:
+                res = writer.commit_upsert_scopes(
+                    list(merged_scopes.values()),
+                    database=BRONZE_DB,
+                    table=CAREER_REPLAY_TABLES[entity],
+                    natural_key=core.CORE_NATURAL_KEYS[entity],
+                    source="transfermarkt",
+                    batch_id=f"{batch_prefix}-{entity}",
                 )
                 commits_executed += 1
-                if res.rows_written < expected_new:
-                    # Pre-existing rows without receipts were present; run scoped upsert/replace
-                    # so changed payloads are never silently dropped by append dedup.
-                    fallback_written = 0
-                    for item in fresh_items:
-                        for nplan in item.native_plans:
-                            if nplan.entity != entity or not nplan.rows:
-                                continue
-                            up_written = _commit_scoped_native_plan(
-                                writer,
-                                nplan,
-                                batch_id=f"{batch_prefix}-{item.plan.player_id}-{entity}-upsert",
-                            )
-                            commits_executed += 1
-                            fallback_written += up_written
-                    rows_written_by_entity[entity] += max(
-                        res.rows_written, fallback_written
-                    )
-                else:
-                    rows_written_by_entity[entity] += res.rows_written
+                rows_written_by_entity[entity] += res.rows_written
 
         all_receipts: list[dict[str, Any]] = []
         for item in chunk:
@@ -959,6 +964,7 @@ def replay_wave2_careers(
         else load_existing_career_players_from_receipts(writer, cycle_id=cycle_id)
     )
 
+    invalid_players: list[str] = []
     plans = build_wave2_career_plans(
         careers_checkpoint,
         progress=progress,
@@ -968,6 +974,7 @@ def replay_wave2_careers(
         ignore_progress=ignore_progress,
         upsert_existing=upsert_existing,
         limit=limit,
+        invalid_players=invalid_players,
     )
 
     results: list[PlayerCareerReplayResult] = []
@@ -1172,6 +1179,7 @@ def replay_wave2_careers(
         commits_executed=total_commits,
         parity_checked=parity_checked,
         results=tuple(results),
+        players_invalid_complete=len(invalid_players),
     )
 
 

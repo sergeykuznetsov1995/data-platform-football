@@ -602,3 +602,69 @@ def test_build_wave2_career_plans_does_not_fast_skip_partial_entity_coverage(tmp
         "192279": set(TMAPI_CAREER_ENTITIES),
     }
     assert build_wave2_career_plans(checkpoint, existing_player_entities=complete) == []
+
+
+def test_wave2_careers_replay_uses_single_snapshot_per_entity_and_handles_overlap(tmp_path, caplog):
+    """Multi-player chunk must commit 1 snapshot per entity (even with pre-existing overlap)."""
+    writer = _make_writer(tmp_path, "batched_upsert")
+    raw_store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
+
+    # 1. Pre-seed player 28003 under a Wave-1 cycle_id (simulating cross-cycle overlap)
+    p1_w1 = _seed_player_28003_career_in_raw_store(
+        raw_store, cycle_id="tm-wave1-careers", player_id="28003", league="MLS1"
+    )
+    res_w1 = replay_wave2_careers(
+        careers_checkpoint={"28003": p1_w1},
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="tm-wave1-careers",
+    )
+    assert res_w1.players_committed == 1
+
+    # 2. Replay Wave 2 chunk with overlapping 28003 + fresh 192279 (with all 6 captures) + fresh 28004
+    #    + invalid complete=True entry (non-200 status_code)
+    cycle_w2 = "tm-wave2-careers-raw-20261218"
+    p1_w2 = _seed_player_28003_career_in_raw_store(
+        raw_store, cycle_id=cycle_w2, player_id="28003", league="MLS1"
+    )
+    p2_full = _seed_player_28003_career_in_raw_store(
+        raw_store, cycle_id=cycle_w2, player_id="192279", league="PO1", fenced_mv=False
+    )
+    p3_full = _seed_player_28003_career_in_raw_store(
+        raw_store, cycle_id=cycle_w2, player_id="28004", league="BE1", fenced_mv=False
+    )
+    p_invalid = _seed_player_28003_career_in_raw_store(
+        raw_store, cycle_id=cycle_w2, player_id="999001", league="NL1", fenced_mv=False
+    )
+    # Corrupt one required capture to status_code=404 while leaving complete=True
+    first_url = next(iter(p_invalid["captures"]))
+    p_invalid["captures"][first_url]["status_code"] = 404
+
+    with caplog.at_level("WARNING"):
+        res_w2 = replay_wave2_careers(
+            careers_checkpoint={
+                "28003": p1_w2,
+                "192279": p2_full,
+                "28004": p3_full,
+                "999001": p_invalid,
+            },
+            raw_store=raw_store,
+            writer=writer,
+            cycle_id=cycle_w2,
+            players_per_commit=10,
+        )
+
+    assert res_w2.players_planned == 3
+    assert res_w2.players_committed == 3
+    assert res_w2.players_failed == 0
+    assert res_w2.players_invalid_complete == 1
+    assert "999001" in caplog.text
+    # Exactly 1 commit per entity (6) + 1 receipts commit = 7 commits total (NOT 3 * 6 = 18+)
+    assert res_w2.commits_executed == len(CAREER_REPLAY_ENTITIES) + 1
+    # Player 192279 with all 6 captures gets MV & transfers replayed too (6 receipts)
+    assert res_w2.receipts_written == 18
+
+    # Verify achievement_observations scope (recipient_type/recipient_id) has all 3 distinct players
+    ach_tbl = writer.scan_table(BRONZE_DB, CAREER_REPLAY_TABLES["achievement_observations"])
+    assert set(ach_tbl["recipient_id"].to_pylist()) == {"28003", "192279", "28004"}
+    assert set(ach_tbl["recipient_type"].to_pylist()) == {"player"}

@@ -8,6 +8,7 @@ without exercising the scraper orchestration.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -311,6 +312,38 @@ def _control_token_from_environment() -> str:
     return str(os.environ.get("TM_PROXY_CONTROL_TOKEN", "")).strip()
 
 
+def _gateway_lacks_route(status: int, response: Any) -> bool:
+    """Whether a gateway answered a control route as one it does not serve.
+
+    It either says so (404) or, not recognising the path as control at all,
+    refuses it as proxy traffic: 403, 405 or 407 with no JSON body.  The
+    host-aware permit routes themselves never answer 403, 404, 405 or 407.
+    """
+    if status == 404:
+        return True
+    if status not in (403, 405, 407):
+        return False
+    try:
+        return not isinstance(response.json(), Mapping)
+    except Exception:  # noqa: BLE001 - adapter boundary
+        return True
+
+
+def _takes_permit_host(acquire: Any) -> bool:
+    """Whether a lease provider's ``acquire_request_permit`` names a ``host`` parameter.
+
+    Only an explicit parameter counts.  An adapter taking bare ``**kwargs``
+    may merely forward to one with the site-wide signature, where the keyword
+    would raise; such an adapter is called exactly as before.
+    """
+    if not callable(acquire):
+        return False
+    try:
+        return 'host' in inspect.signature(acquire).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class ProxyFilterLeaseProvider:
     """Adapter for production proxy-filter's ``/v1/leases`` control API.
 
@@ -364,6 +397,11 @@ class ProxyFilterLeaseProvider:
         self._stream_lease = None
         self._last_permit_request = None
         self.probe_permit_id = None
+        # The origin the last permit was asked for when the gateway paces its
+        # origins separately; None when the site-wide route was used.
+        self._last_permit_host: Optional[str] = None
+        # False once the gateway showed it serves no host-aware permit routes.
+        self._origin_permits_supported = True
 
     def _admission_timeout(self) -> float:
         if self.request_deadline_monotonic is None:
@@ -399,6 +437,38 @@ class ProxyFilterLeaseProvider:
             finally:
                 self._control_client = None
 
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: Optional[str] = None,
+        payload: Optional[Mapping[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> tuple[int, Any]:
+        """One control call, answered with its status and the raw response."""
+        # The control plane authenticates the caller by its own token; a lease's
+        # bearer token only proves which lease the call is about.
+        headers = {"X-Proxy-Control-Token": self._control_token}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if timeout is None:
+            timeout = (
+                self._admission_timeout()
+                if path == "/v1/leases" or path.endswith("/consume")
+                or path.endswith("/consume-origin")
+                else self._settlement_timeout()
+            )
+        response = self._client().request(
+            method,
+            f"{self.control_base_url}{path}",
+            json=dict(payload) if payload is not None else None,
+            headers=headers,
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        return int(getattr(response, "status_code", 0) or 0), response
+
     def _exchange(
         self,
         method: str,
@@ -407,25 +477,36 @@ class ProxyFilterLeaseProvider:
         token: Optional[str] = None,
         payload: Optional[Mapping[str, Any]] = None,
     ) -> tuple[int, Any]:
-        # The control plane authenticates the caller by its own token; a lease's
-        # bearer token only proves which lease the call is about.
-        headers = {"X-Proxy-Control-Token": self._control_token}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        response = self._client().request(
-            method,
-            f"{self.control_base_url}{path}",
-            json=dict(payload) if payload is not None else None,
-            headers=headers,
-            allow_redirects=False,
-            timeout=(self._admission_timeout() if path == "/v1/leases" or path.endswith("/consume") else self._settlement_timeout()),
-        )
-        status = int(getattr(response, "status_code", 0) or 0)
+        status, response = self._send(method, path, token=token, payload=payload)
         try:
             body = response.json()
         except Exception as exc:  # noqa: BLE001 - adapter boundary
             raise TrafficMeterError(
                 f"proxy lease API returned invalid JSON (HTTP {status})"
+            ) from exc
+        return status, body
+
+    def _origin_exchange(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout: Optional[float] = None,
+    ) -> Optional[tuple[int, Any]]:
+        """Call a host-aware permit route; (status, body), or None without it.
+
+        None means the gateway serves no such route.  It is remembered: this
+        caller asks every later permit the site-wide way.
+        """
+        status, response = self._send("POST", path, payload=payload, timeout=timeout)
+        if _gateway_lacks_route(status, response):
+            self._origin_permits_supported = False
+            return None
+        try:
+            body = response.json()
+        except Exception as exc:  # noqa: BLE001 - adapter boundary
+            raise TrafficMeterError(
+                f"request permit API returned invalid JSON (HTTP {status})"
             ) from exc
         return status, body
 
@@ -460,8 +541,14 @@ class ProxyFilterLeaseProvider:
         metadata: Mapping[str, Any],
         request_id: str,
         max_wait_seconds: float = TRANSFERMARKT_REQUEST_PERMIT_MAX_WAIT_SECONDS,
+        host: Optional[str] = None,
     ) -> str:
-        """Acquire and consume one source-wide permit immediately pre-I/O."""
+        """Acquire and consume one source-wide permit immediately pre-I/O.
+
+        ``host`` is the origin about to be asked.  A dedicated gateway paces
+        its API origin and its site separately, so it is told which one this
+        is; a gateway serving no such route is asked the site-wide way.
+        """
 
         dag_id = str(metadata.get("dag_id") or "").strip()
         run_id = str(metadata.get("run_id") or "").strip()
@@ -478,6 +565,9 @@ class ProxyFilterLeaseProvider:
         if self._stream_lease is not None and self._stream_lease.stream_id:
             payload.update(lease_id=self._stream_lease.lease_id,
                            lease_token=self._stream_lease.token)
+        target_host = str(host or "").strip().lower() or None
+        origin_used = bool(self._stream_lease is not None and self._stream_lease.stream_id
+                           and target_host and self._origin_permits_supported)
         started = self._time()
         granted: Mapping[str, Any] | None = None
         while granted is None:
@@ -486,21 +576,34 @@ class ProxyFilterLeaseProvider:
                 timeout = min(timeout, max_wait_seconds - (self._time() - started))
                 if timeout <= 0:
                     raise CurrentPortionDeadlineExceeded("Transfermarkt permit reached portion tail")
-            headers = {"X-Proxy-Control-Token": self._control_token}
-            response = self._client().request(
-                "POST",
-                f"{self.control_base_url}/v1/transfermarkt/request-permits",
-                json=payload,
-                headers=headers,
-                timeout=timeout,
-            )
-            status = int(getattr(response, "status_code", 0) or 0)
-            try:
-                body = response.json()
-            except Exception as exc:  # noqa: BLE001 - adapter boundary
-                raise TrafficMeterError(
-                    "request permit API returned invalid JSON"
-                ) from exc
+            if origin_used:
+                answered = self._origin_exchange(
+                    "/v1/transfermarkt/request-permits/origin",
+                    {**payload, "host": target_host},
+                    timeout=timeout,
+                )
+                if answered is None:
+                    # An older gateway: this attempt, and every later one, is
+                    # permitted the site-wide way.
+                    origin_used = False
+                    continue
+                status, body = answered
+            else:
+                headers = {"X-Proxy-Control-Token": self._control_token}
+                response = self._client().request(
+                    "POST",
+                    f"{self.control_base_url}/v1/transfermarkt/request-permits",
+                    json=payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
+                status = int(getattr(response, "status_code", 0) or 0)
+                try:
+                    body = response.json()
+                except Exception as exc:  # noqa: BLE001 - adapter boundary
+                    raise TrafficMeterError(
+                        "request permit API returned invalid JSON"
+                    ) from exc
             if not isinstance(body, Mapping):
                 raise TrafficMeterError("request permit API response is invalid")
             if status == 200 and body.get("granted") is True:
@@ -543,23 +646,37 @@ class ProxyFilterLeaseProvider:
             or len(permit_token) < 32
         ):
             raise TrafficMeterError("request permit grant schema mismatch")
-        consumed = self._request(
-            "POST",
-            "/v1/transfermarkt/request-permits/consume",
-            payload={
-                **payload,
-                "permit_id": permit_id,
-                "permit_token": permit_token,
-            },
-        )
+        consume_payload = {
+            **payload,
+            "permit_id": permit_id,
+            "permit_token": permit_token,
+        }
+        if origin_used:
+            origin_path = "/v1/transfermarkt/request-permits/consume-origin"
+            answered = self._origin_exchange(origin_path, {**consume_payload, "host": target_host})
+            if answered is None:
+                origin_used = False
+                consumed = self._request(
+                    "POST", "/v1/transfermarkt/request-permits/consume",
+                    payload=consume_payload,
+                )
+            else:
+                consumed = self._accepted("POST", origin_path, answered[0], answered[1])
+        else:
+            consumed = self._request(
+                "POST",
+                "/v1/transfermarkt/request-permits/consume",
+                payload=consume_payload,
+            )
         if consumed.get("consumed") is not True or consumed.get("permit_id") != permit_id:
             raise TrafficMeterError("request permit was not consumed")
         self._last_permit_request = {**payload, 'permit_id': permit_id}
+        self._last_permit_host = target_host if origin_used else None
         # A gateway that held the source admits this request as its one probe.
         self.probe_permit_id = permit_id if granted.get('probe') is True else None
         return permit_id
 
-    def report_site_block(self, *, status: int, challenge: bool):
+    def _post_legacy_site_block(self, *, status: int, challenge: bool) -> None:
         if self._stream_lease is None or not self._stream_lease.stream_id:
             return
         if self._last_permit_request is None:
@@ -571,6 +688,58 @@ class ProxyFilterLeaseProvider:
         body = self._request('POST', '/v1/transfermarkt/request-permits/site-block', payload=proof)
         if body.get('recorded') is not True:
             raise TrafficMeterError('site feedback was not durably recorded')
+
+    def report_site_block(self, *, status: int, challenge: bool):
+        if self._stream_lease is None or not self._stream_lease.stream_id:
+            return
+        if self._last_permit_request is None:
+            raise TrafficMeterError('site feedback has no consumed request permit')
+        if self._last_permit_host and self._origin_permits_supported:
+            # Origin-acquired permits live on their host controller; routing them
+            # to /site-block without host would fail with 409 binding mismatch.
+            self.report_exit_refusal(
+                status=status, challenge=challenge, host=self._last_permit_host,
+            )
+            return
+        self._post_legacy_site_block(status=status, challenge=challenge)
+
+    def report_exit_refusal(
+        self, *, status: int, challenge: bool, host: Optional[str] = None,
+    ) -> Mapping[str, Any]:
+        """Tell the gateway which exit drew this refusal; learn if the source is held.
+
+        One challenged exit is quarantined by the gateway while the source keeps
+        serving through another.  ``source_stopped`` in the answer says whether
+        another attempt is worth a permit.  Without a stream lease, or on a
+        gateway without exit reports, this is the ordinary site feedback.
+        """
+        if self._stream_lease is None or not self._stream_lease.stream_id:
+            return {'recorded': True, 'quarantined': False, 'source_stopped': False}
+        if self._last_permit_request is None:
+            raise TrafficMeterError('site feedback has no consumed request permit')
+        target_host = str(host or self._last_permit_host or '').strip().lower()
+        if target_host and self._origin_permits_supported:
+            proof = {
+                **self._last_permit_request,
+                'lease_id': self._stream_lease.lease_id,
+                'lease_token': self._stream_lease.token,
+                'status': status,
+                'challenge': challenge,
+            }
+            answered = self._origin_exchange(
+                '/v1/transfermarkt/request-permits/exit-refusal',
+                {**proof, 'host': target_host},
+            )
+            if answered is not None:
+                code, body = answered
+                body = self._accepted(
+                    'POST', '/v1/transfermarkt/request-permits/exit-refusal', code, body)
+                if body.get('recorded') is not True:
+                    raise TrafficMeterError('site feedback was not durably recorded')
+                return body
+        # Such a gateway holds the whole source on a challenge, as it always did.
+        self._post_legacy_site_block(status=status, challenge=challenge)
+        return {'recorded': True, 'quarantined': False, 'source_stopped': bool(challenge)}
 
     def report_probe_passed(self):
         """Tell the gateway its one probe reached the source and was heard.
@@ -585,11 +754,20 @@ class ProxyFilterLeaseProvider:
         proof = dict(self._last_permit_request)
         proof.update(lease_id=self._stream_lease.lease_id,
                      lease_token=self._stream_lease.token)
-        status, body = self._exchange(
-            'POST', '/v1/transfermarkt/request-permits/probe-ok', payload=proof)
+        path = '/v1/transfermarkt/request-permits/probe-ok'
+        answered = None
+        if self._last_permit_host and self._origin_permits_supported:
+            # The probe is answered where its permit was granted: that origin's
+            # own controller holds the source.
+            path = '/v1/transfermarkt/request-permits/origin-probe-ok'
+            answered = self._origin_exchange(path, {**proof, 'host': self._last_permit_host})
+        if answered is None:
+            path = '/v1/transfermarkt/request-permits/probe-ok'
+            answered = self._exchange('POST', path, payload=proof)
+        status, body = answered
         if status == 404:
             return
-        body = self._accepted('POST', '/v1/transfermarkt/request-permits/probe-ok', status, body)
+        body = self._accepted('POST', path, status, body)
         if body.get('recorded') is not True:
             raise TrafficMeterError('probe feedback was not durably recorded')
 
@@ -983,6 +1161,14 @@ class TransfermarktHttpClient:
                     self._request_deadline_monotonic - self._monotonic()
                     - CURRENT_PORTION_SETTLE_SECONDS - CURRENT_PORTION_MIN_REQUEST_SECONDS,
                 )
+            # A gateway that paces its API origin and its site apart is told
+            # which one this is; an adapter with the site-wide signature is
+            # called exactly as before.
+            permit_host = self._permit_host(url)
+            if permit_host is not None and _takes_permit_host(
+                getattr(self._lease_provider, 'acquire_request_permit', None)
+            ):
+                options["host"] = permit_host
             while True:
                 try:
                     self._lease_provider.acquire_request_permit(
@@ -1053,6 +1239,21 @@ class TransfermarktHttpClient:
         report = getattr(self._lease_provider, 'report_site_block', None)
         if callable(report):
             report(status=status, challenge=challenge)
+
+    def _report_waf_refusal(self, status: int, *, challenge: bool, host: Optional[str]) -> bool:
+        """Report an answer the WAF gave this exit; True when the source itself is held.
+
+        One challenged exit is quarantined by the gateway while the source
+        keeps serving through another, so another attempt may be worth its
+        permit.  A provider without exit reports says nothing about the
+        source, and the caller keeps its ordinary bounded ladder.
+        """
+        report = getattr(self._lease_provider, 'report_exit_refusal', None)
+        if not callable(report):
+            self._report_site_block(status, challenge=challenge)
+            return False
+        result = report(status=status, challenge=challenge, host=host)
+        return bool(result.get('source_stopped', challenge))
 
     def _new_tls_client(self, proxy_url: str):
         # wrapper-tls-requests 1.2.5 overwrites its per-client uuid with
@@ -1678,6 +1879,14 @@ class TransfermarktHttpClient:
 
         return urlsplit(url).netloc or url
 
+    @staticmethod
+    def _permit_host(url: str) -> Optional[str]:
+        """The origin a permit is asked for; None when the URL names none."""
+        try:
+            return (urlsplit(url).hostname or '').strip().lower() or None
+        except ValueError:
+            return None
+
     def get_traffic_stats(self) -> Dict[str, Any]:
         """Return decoded bytes plus explicitly labelled wire estimate."""
 
@@ -2107,6 +2316,8 @@ class TransfermarktHttpClient:
 
         context = dict(context or {})
         cache_started = self._monotonic()
+        # The origin every permit and WAF answer of this endpoint belongs to.
+        permit_host = self._permit_host(url)
         cached = self._load_cached_outcome(
             cache_key, as_json=as_json, label=label, context=context, url=url,
             cache_generation=cache_generation,
@@ -2447,10 +2658,15 @@ class TransfermarktHttpClient:
                     # source breakage and fails immediately without blaming or
                     # burning the proxy.
                     is_challenge = terminal_status == FetchStatus.BLOCKED
-                    if is_challenge:
-                        self._report_site_block(status_code, challenge=True)
+                    # The gateway quarantines this exit; it holds the whole
+                    # source only once a second exit is challenged too.
+                    source_stopped = (
+                        self._report_waf_refusal(status_code, challenge=True, host=permit_host)
+                        if is_challenge else False
+                    )
                     retry_allowed = (
                         is_challenge
+                        and not source_stopped
                         and self._has_alternate_proxy(proxy_obj)
                         and attempt < min(attempts_cap, 2)
                     )
@@ -2464,9 +2680,11 @@ class TransfermarktHttpClient:
                     terminal_status = FetchStatus.BLOCKED
                     last_error = "HTTP 202 AWS WAF challenge"
                     error_type = ErrorType.CLOUDFLARE.value
-                    self._report_site_block(status_code, challenge=True)
+                    source_stopped = self._report_waf_refusal(
+                        status_code, challenge=True, host=permit_host)
                     retry_allowed = (
-                        self._has_alternate_proxy(proxy_obj)
+                        not source_stopped
+                        and self._has_alternate_proxy(proxy_obj)
                         and attempt < min(attempts_cap, 2)
                     )
                 elif status_code == 404:
@@ -2498,8 +2716,10 @@ class TransfermarktHttpClient:
                     )
                     break
                 elif status_code in (403, 405, 429):
-                    if status_code in (403, 429):
-                        self._report_site_block(status_code, challenge=False)
+                    source_stopped = (
+                        self._report_waf_refusal(status_code, challenge=False, host=permit_host)
+                        if status_code in (403, 429) else False
+                    )
                     # 405 is Transfermarkt's block of one exit, not a
                     # method error: the same page answered 405 from one
                     # residential exit and 200 from the next (25.09).
@@ -2517,7 +2737,8 @@ class TransfermarktHttpClient:
                     if status_code == 405 and max_405_attempts is not None:
                         blocked_cap = min(blocked_cap, max(1, int(max_405_attempts)))
                     retry_allowed = (
-                        self._has_alternate_proxy(proxy_obj)
+                        not source_stopped
+                        and self._has_alternate_proxy(proxy_obj)
                         and attempt < blocked_cap
                     )
                 elif status_code >= 500 or status_code == 0:
@@ -2570,9 +2791,14 @@ class TransfermarktHttpClient:
                         # Account the actual source reply before fallible feedback.
                         # A control failure is not another source/transport attempt.
                         try:
-                            self._report_site_block(status_code, challenge=True)
+                            source_stopped = self._report_waf_refusal(
+                                status_code, challenge=True, host=permit_host)
                         except Exception as exc:
                             raise TrafficMeterError('CAPTCHA site feedback unavailable') from exc
+                        if source_stopped:
+                            # The source is held, not just this exit: another
+                            # exit would only spend its permit on the hold.
+                            retry_allowed = False
                 if not proxy_success:
                     self._avoid_on_next_client(proxy_obj)
                     self._discard_failed_transport(label=label)

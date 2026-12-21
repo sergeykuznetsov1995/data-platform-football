@@ -819,9 +819,17 @@ class TransfermarktRequestPermitController:
 class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
     """Dedicated TM slots; the shared gateway retains its existing controller."""
 
+    # Exit challenges closer together than this, on distinct exits, hold the source.
+    EXIT_CHALLENGE_WINDOW_SECONDS = 600.0
+
     def __init__(self, *, streams, state_path=None, clock=time.time, **kwargs):
         from scrapers.transfermarkt.streams import RefusalCounters, SourceStopState, StreamRateState
 
+        # Exits that answered a challenge recently (fingerprint -> stamp), and
+        # the answer each permit's exit feedback already acknowledged.
+        self._recent_challenge_exits: dict[str, float] = {}
+        self._exit_feedback_results: dict[str, dict[str, Any]] = {}
+        self._probe_feedback_permits: set[str] = set()
         super().__init__(requests_per_minute=streams.requests_per_minute,
                          clock=clock, state_path=None, **kwargs)
         self.streams = streams
@@ -948,6 +956,10 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
         self._feedback = {key: value for key, value in self._feedback.items() if key in live_ids}
         self._durable_feedback.intersection_update(live_ids)
         self._applied.intersection_update(live_ids)
+        self._exit_feedback_results = {
+            key: value for key, value in self._exit_feedback_results.items() if key in live_ids
+        }
+        self._probe_feedback_permits.intersection_update(live_ids)
 
     def _closed_until(self, now):
         """When a held source may hear a request again; 0.0 when nothing holds it.
@@ -997,6 +1009,7 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
                 return False, False
             # Sent but never reported: no evidence of a refusal.
             self.stop.probe_passed()
+            self._recent_challenge_exits.clear()
             self.rate.release(now)
             self._persist_stop()
             self._persist_streams()
@@ -1143,26 +1156,122 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
         for event in self._feedback[permit_id]:
             log.error('%s stream=%s', event, stream_id)
 
+    def report_exit_refusal(
+        self,
+        *,
+        stream_id,
+        permit_id,
+        status,
+        challenge,
+        exit_fingerprint,
+        has_alternate_exit=True,
+    ):
+        """Site feedback of one attempt that names the exit the WAF challenged.
+
+        One challenged exit is that exit's problem: the route quarantined it, and
+        the source keeps serving through another.  The source is held only once
+        two distinct exits asked for a human within ten minutes, or once no
+        other live exit is left.  Without a challenge this is the ordinary site
+        feedback.  Returns what the caller needs to decide on another attempt.
+        """
+        key = self._consumed_ticket(stream_id, permit_id)
+        if permit_id in self._durable_feedback:
+            # A retry after an uncertain write repeats nothing.
+            return self._exit_feedback_results.get(permit_id, {
+                'recorded': True, 'quarantined': True,
+                'source_stopped': self.stop.active,
+                'distinct_exits': len(self._recent_challenge_exits)})
+        is_probe = (
+            (self.stop.probing and self.stop.probe_permit_id == permit_id)
+            or (permit_id in self._probe_feedback_permits)
+        )
+        if is_probe and permit_id not in self._applied and not self.stop.probe_sent:
+            raise TransfermarktPermitError('the probe was not sent')
+        now = self._clock()
+        if is_probe:
+            # The one probe of a held source: its refusal counts, and the hold
+            # grows as it does for any refused probe.
+            refused = challenge or status in (403, 429)
+            if permit_id not in self._applied:
+                self._applied.add(permit_id)
+                self._probe_feedback_permits.add(permit_id)
+                if refused:
+                    # The refusal belongs to the day of the request it refused.
+                    self.refusals.count_refusal(self._tickets[key].consumed_at)
+                    self._probe_failed(now)
+            self._persist_stop()
+            self._persist_refusals()
+            self._persist_streams()
+            res = {'recorded': True, 'quarantined': bool(refused),
+                   'source_stopped': self.stop.active, 'distinct_exits': 1}
+            self._durable_feedback.add(permit_id)
+            self._exit_feedback_results[permit_id] = res
+            return res
+        if not challenge:
+            self.report_block(stream_id=stream_id, permit_id=permit_id,
+                              status=status, challenge=False)
+            res = {'recorded': True, 'quarantined': status in (403, 429),
+                   'source_stopped': self.stop.active,
+                   'distinct_exits': len(self._recent_challenge_exits)}
+            self._exit_feedback_results[permit_id] = res
+            return res
+        if permit_id not in self._applied:
+            for fingerprint, stamp in list(self._recent_challenge_exits.items()):
+                if stamp < now - self.EXIT_CHALLENGE_WINDOW_SECONDS:
+                    del self._recent_challenge_exits[fingerprint]
+            self._recent_challenge_exits[str(exit_fingerprint)] = float(now)
+            # Applied once per consumed attempt, whatever comes of the writes.
+            self._applied.add(permit_id)
+            self.refusals.count_refusal(self._tickets[key].consumed_at)
+        distinct = len(self._recent_challenge_exits)
+        if distinct >= 2 or not has_alternate_exit or self.stop.active:
+            if not self.stop.active:
+                self._stop(now, 'human_verification')
+            # A held source stays held: a retry after an uncertain write, or an
+            # answer that outlived another stream's refusal, repeats only the writes.
+            self._persist_stop()
+            self._persist_refusals()
+            self._persist_streams()
+            res = {'recorded': True, 'quarantined': True, 'source_stopped': True,
+                   'distinct_exits': distinct}
+        else:
+            # One exit's answer: neither a slowdown nor a hold, only the count.
+            self._persist_refusals(soft=True)
+            log.warning('transfermarkt_exit_quarantined stream=%s status=%d distinct_exits=%d',
+                        stream_id, status, distinct)
+            res = {'recorded': True, 'quarantined': True, 'source_stopped': False,
+                   'distinct_exits': distinct}
+        self._durable_feedback.add(permit_id)
+        self._applied.add(permit_id)
+        self._exit_feedback_results[permit_id] = res
+        return res
+
     def report_probe_passed(self, *, stream_id, permit_id):
         if self.stop.probe_permit_id != permit_id or not self.stop.probe_sent:
             raise TransfermarktPermitError('probe feedback requires the probe permit')
         self._consumed_ticket(stream_id, permit_id)
         now = self._clock()
         self.stop.probe_passed()
+        self._recent_challenge_exits.clear()
         self.rate.release(now)
         # The stop record goes first: should the pause stay, it ends by itself within two minutes.
         self._persist_stop()
         self._persist_streams()
         log.error('transfermarkt_source_resumed')
 
+    def _is_held_for_resume(self) -> bool:
+        now = self._clock()
+        held = self.stop.active or max(self.rate.pause.values(), default=now) > now
+        return held or self._resume_pending
+
     def resume_by_owner(self):
         """The owner lifts a stop that exhausted its probes."""
         now = self._clock()
-        held = self.stop.active or max(self.rate.pause.values(), default=now) > now
-        if not held and not self._resume_pending:
+        if not self._is_held_for_resume():
             raise TransfermarktPermitError('no source stop is held')
         self._resume_pending = True
         self.stop.owner_resume()
+        self._recent_challenge_exits.clear()
         self.rate.release(now)
         # The pause goes first: while it stands on disk, a retry can still lift it.
         self._persist_streams()
@@ -1172,6 +1281,64 @@ class TransfermarktStreamPermitController(TransfermarktRequestPermitController):
 
 TRANSFERMARKT_STREAMS = None
 TRANSFERMARKT_REQUEST_PERMITS = TransfermarktRequestPermitController()
+# The API origin has its own pacing, slowdown and WAF pause: a hold on the
+# site never binds it.  Set only by ``main()`` in the dedicated TM contour.
+TRANSFERMARKT_TMAPI_REQUEST_PERMITS = None
+# Gateway-local memory of exits the WAF answered with a challenge, per
+# (exit fingerprint, host group) -> monotonic deadline.  A single dirty exit
+# is quarantined here for half an hour instead of holding the whole source.
+WAF_EXIT_TTL_SECONDS = 1800.0
+WAF_EXITS: dict[tuple[str, str], float] = {}
+
+
+def _tm_host_group(host: str | None, *, strict: bool = False) -> str:
+    """'tmapi' for the API origin, 'web' for the site; WAF state is kept per group.
+
+    Lenient callers learn 'web' for anything unknown.  A strict one (a control
+    route carrying a host) refuses an empty or disallowed host outright.
+    """
+    normalized = str(host or '').strip().lower().rstrip('.')
+    if not normalized:
+        if strict:
+            raise ValueError('host is required')
+        return 'web'
+    if normalized not in TRANSFERMARKT_PROXY_ALLOWED_HOSTS:
+        if strict:
+            raise ValueError('disallowed host')
+        return 'web'
+    return 'tmapi' if normalized == 'tmapi.transfermarkt.technology' else 'web'
+
+
+def _tm_host_group_of_url(url: str | None) -> str:
+    """The host group a lease's canonical URL belongs to; an unreadable one is the site."""
+    try:
+        return _tm_host_group(urlsplit(str(url or '')).hostname)
+    except ValueError:
+        return 'web'
+
+
+def _tm_permit_controller_for_host(host: str | None):
+    """The permit controller pacing this host: the API origin's own, else the site's."""
+    if _tm_host_group(host) == 'tmapi' and TRANSFERMARKT_TMAPI_REQUEST_PERMITS is not None:
+        return TRANSFERMARKT_TMAPI_REQUEST_PERMITS
+    return TRANSFERMARKT_REQUEST_PERMITS
+
+
+def _prune_waf_exits() -> None:
+    now = time.monotonic()
+    for key, deadline in list(WAF_EXITS.items()):
+        if deadline <= now:
+            del WAF_EXITS[key]
+
+
+def _mark_waf_exit(
+    upstream: tuple[str, int, str, str], host_group: str = 'web'
+) -> str:
+    """Keep one exit off this host group for a while; return its fingerprint."""
+    _prune_waf_exits()
+    fingerprint = _upstream_fingerprint(upstream)
+    WAF_EXITS[(fingerprint, host_group)] = time.monotonic() + WAF_EXIT_TTL_SECONDS
+    return fingerprint
 
 
 def _load_pinned_sofascore_workload_policy(artifact_path: str):
@@ -1945,15 +2112,19 @@ def _residential_manager(
     return mgr, source
 
 
-def _pick_upstream(mgr):
-    """(host, port, user, pass) of one residential proxy from the pool."""
-    selected = mgr.get_proxy()
+def _entry_upstream(selected):
+    """(host, port, user, pass) of one pool entry: a real ``Proxy`` or a test fake."""
     if all(
         hasattr(selected, field) for field in ("host", "port", "username", "password")
     ):
         return selected.host, selected.port, selected.username, selected.password
     u = urlsplit(selected.url)  # Compatibility with the minimal unit-test fake.
     return u.hostname, u.port, u.username, u.password
+
+
+def _pick_upstream(mgr):
+    """(host, port, user, pass) of one residential proxy from the pool."""
+    return _entry_upstream(mgr.get_proxy())
 
 
 def _tm_lease_occupies_slot(lease):
@@ -1975,8 +2146,10 @@ def _transfermarkt_stream_for_lease(source, metadata):
     return chosen
 
 
-def _pick_transfermarkt_upstream(mgr, *, exclude=None):
+def _pick_transfermarkt_upstream(mgr, *, exclude=None, host_group: str = 'web'):
+    """A live pool exit free for this host group: not held, dead or WAF-quarantined."""
     _dead_exit_count()
+    _prune_waf_exits()
     occupied = {_upstream_fingerprint(lease.upstream) for lease in LEASES.values()
                 if lease is not exclude and _tm_lease_occupies_slot(lease)}
     if exclude is not None:
@@ -1984,9 +2157,44 @@ def _pick_transfermarkt_upstream(mgr, *, exclude=None):
     for _ in range(max(32, int(mgr.total_count) * 2)):
         candidate = _pick_upstream(mgr)
         key = _upstream_fingerprint(candidate)
-        if key not in occupied and key not in DEAD_EXITS:
+        if (key not in occupied and key not in DEAD_EXITS
+                and (key, host_group) not in WAF_EXITS):
             return candidate
     raise RuntimeError('Transfermarkt has no unoccupied live upstream exit')
+
+
+def _has_alternate_tm_exit(
+    mgr, *, exclude_upstream=None, host_group: str = 'web'
+) -> bool:
+    """Whether the pool can still hand this host group another live exit.
+
+    A manager that lists its entries (the real ``ProxyManager``) is read
+    exactly; any other is compared by count, which errs towards holding.
+    """
+    total = int(getattr(mgr, 'total_count', 0) or 0)
+    if total <= 1:
+        return False
+    _dead_exit_count()
+    _prune_waf_exits()
+    taken = {_upstream_fingerprint(lease.upstream) for lease in LEASES.values()
+             if _tm_lease_occupies_slot(lease)}
+    taken.update(DEAD_EXITS)
+    taken.update(key for key, group in WAF_EXITS if group == host_group)
+    if exclude_upstream is not None:
+        taken.add(_upstream_fingerprint(exclude_upstream))
+    entries = getattr(mgr, '_proxies', None)
+    if isinstance(entries, (list, tuple)):
+        free = set()
+        for entry in entries:
+            if getattr(entry, 'is_banned', False):
+                continue
+            try:
+                free.add(_upstream_fingerprint(_entry_upstream(entry)))
+            except (AttributeError, TypeError, ValueError):
+                break
+        else:
+            return bool(free - taken)
+    return total > len(taken)
 
 
 def _utc_day() -> str:
@@ -3341,8 +3549,10 @@ def _create_lease(
         lease = Lease(
             lease_id=lease_id,
             token=secrets.token_urlsafe(24),
-            upstream=(_pick_transfermarkt_upstream(lease_manager)
-                      if _transfermarkt_only() else _pick_upstream(lease_manager)),
+            upstream=(_pick_transfermarkt_upstream(
+                lease_manager,
+                host_group=_tm_host_group_of_url(canonical_url),
+            ) if _transfermarkt_only() else _pick_upstream(lease_manager)),
             created_at=now,
             expires_at=effective_expires_at,
             max_bytes=min(max_bytes, available),
@@ -4968,8 +5178,21 @@ def _exit_pool_health(mgr) -> dict[str, Any]:
     }
 
 
-def _transfermarkt_stop_alerts() -> list[str]:
-    controller = TRANSFERMARKT_REQUEST_PERMITS
+def _tm_source_stop_health(controller) -> dict[str, Any] | None:
+    """The record of a held source, or None while nothing is held."""
+    if not controller.stop.active:
+        return None
+    return {
+        'reason': controller.stop.reason,
+        'until': controller.stop.until,
+        'failed_probes': controller.stop.failed_probes,
+        'needs_owner': controller.stop.needs_owner,
+        'probing': controller.stop.probing,
+    }
+
+
+def _transfermarkt_stop_alerts(controller=None) -> list[str]:
+    controller = TRANSFERMARKT_REQUEST_PERMITS if controller is None else controller
     if not isinstance(controller, TransfermarktStreamPermitController) or not controller.stop.active:
         return []
     if controller.stop.needs_owner:
@@ -4978,6 +5201,26 @@ def _transfermarkt_stop_alerts() -> list[str]:
 
 
 def _transfermarkt_permit_health() -> dict[str, Any]:
+    # The API origin's pause has its own keys, and only where it has its own
+    # controller; without one the report is exactly what it always was.
+    tmapi = TRANSFERMARKT_TMAPI_REQUEST_PERMITS
+    tmapi_health: dict[str, Any] = {}
+    if isinstance(tmapi, TransfermarktStreamPermitController):
+        tmapi_health['transfermarkt_tmapi_source_stop'] = _tm_source_stop_health(tmapi)
+        tmapi_health['transfermarkt_tmapi_source_slow_until'] = tmapi.rate.source_slow
+        tmapi_health['transfermarkt_tmapi_alerts'] = ([
+            'transfermarkt_source_rate_halved'
+        ] if tmapi.rate.source_slow > time.time() else []) + [
+            f'transfermarkt_stream_paused:{stream}' for stream, until in
+            tmapi.rate.pause.items() if until > time.time()
+        ] + _transfermarkt_stop_alerts(tmapi)
+    _prune_waf_exits()
+    if WAF_EXITS:
+        # Counts only: pool identities never enter a report.
+        tmapi_health['transfermarkt_waf_quarantined_exits'] = {
+            group: sum(1 for (_fp, entry_group), _deadline in WAF_EXITS.items() if entry_group == group)
+            for group in ('web', 'tmapi')
+        }
     return {
         "transfermarkt_requests_per_minute": TRANSFERMARKT_REQUEST_PERMITS.requests_per_minute,
         **({
@@ -4990,13 +5233,7 @@ def _transfermarkt_permit_health() -> dict[str, Any]:
             'transfermarkt_stream_pause_until': TRANSFERMARKT_REQUEST_PERMITS.rate.pause,
             'transfermarkt_stream_slow_until': TRANSFERMARKT_REQUEST_PERMITS.rate.slow,
             'transfermarkt_source_slow_until': TRANSFERMARKT_REQUEST_PERMITS.rate.source_slow,
-            'transfermarkt_source_stop': ({
-                'reason': TRANSFERMARKT_REQUEST_PERMITS.stop.reason,
-                'until': TRANSFERMARKT_REQUEST_PERMITS.stop.until,
-                'failed_probes': TRANSFERMARKT_REQUEST_PERMITS.stop.failed_probes,
-                'needs_owner': TRANSFERMARKT_REQUEST_PERMITS.stop.needs_owner,
-                'probing': TRANSFERMARKT_REQUEST_PERMITS.stop.probing,
-            } if TRANSFERMARKT_REQUEST_PERMITS.stop.active else None),
+            'transfermarkt_source_stop': _tm_source_stop_health(TRANSFERMARKT_REQUEST_PERMITS),
             'transfermarkt_source_refusals': ({
                 day: TRANSFERMARKT_REQUEST_PERMITS.refusals.rate(day) for day in
                 sorted(TRANSFERMARKT_REQUEST_PERMITS.refusals.days)[-7:]
@@ -5008,6 +5245,7 @@ def _transfermarkt_permit_health() -> dict[str, Any]:
                 TRANSFERMARKT_REQUEST_PERMITS.rate.pause.items() if until > time.time()
             ] + _transfermarkt_stop_alerts(),
         } if isinstance(TRANSFERMARKT_REQUEST_PERMITS, TransfermarktStreamPermitController) else {}),
+        **tmapi_health,
         "transfermarkt_request_permit_consume_required": True,
         "transfermarkt_request_permit_pending_ttl_seconds": (
             TransfermarktRequestPermitController.PENDING_TTL_SECONDS
@@ -5138,6 +5376,22 @@ async def _handle_control(
     probe_feedback_path = permit_path + '/probe-ok'
     source_resume_path = '/v1/transfermarkt/source-stop/resume'
     feedback_paths = {block_feedback_path, probe_feedback_path}
+    # Host-aware twins of the routes above: the same proof plus the target
+    # host, so the API origin keeps its own pacing and its own WAF pause.  The
+    # exit refusal twins the site-block: it names the exit the WAF challenged.
+    origin_permit_path = permit_path + '/origin'
+    origin_consume_path = permit_path + '/consume-origin'
+    origin_probe_path = permit_path + '/origin-probe-ok'
+    exit_refusal_path = permit_path + '/exit-refusal'
+    # Every origin route keeps the field contract of the route it twins.
+    origin_twin_paths = {
+        origin_permit_path: permit_path,
+        origin_consume_path: consume_permit_path,
+        origin_probe_path: probe_feedback_path,
+        exit_refusal_path: block_feedback_path,
+    }
+    consume_like_paths = {consume_permit_path, origin_consume_path}
+    feedback_like_paths = feedback_paths | {origin_probe_path, exit_refusal_path}
     if path == source_resume_path:
         if method != "POST":
             await _send_json(writer, 404, {"error": "unknown control endpoint"})
@@ -5166,7 +5420,15 @@ async def _handle_control(
                 raise ValueError("source resume takes no fields")
             if not isinstance(TRANSFERMARKT_REQUEST_PERMITS, TransfermarktStreamPermitController):
                 raise ValueError('source resume is only available in the dedicated TM contour')
-            TRANSFERMARKT_REQUEST_PERMITS.resume_by_owner()
+            controllers = [TRANSFERMARKT_REQUEST_PERMITS]
+            if isinstance(TRANSFERMARKT_TMAPI_REQUEST_PERMITS, TransfermarktStreamPermitController):
+                controllers.append(TRANSFERMARKT_TMAPI_REQUEST_PERMITS)
+            held_controllers = [ctrl for ctrl in controllers if ctrl._is_held_for_resume()]
+            if not held_controllers:
+                raise TransfermarktPermitError('no source stop is held')
+            # Lift whichever lane (web, tmapi, or both) is currently held.
+            for ctrl in held_controllers:
+                ctrl.resume_by_owner()
         except TransfermarktPermitError:
             await _send_json(
                 writer,
@@ -5192,7 +5454,7 @@ async def _handle_control(
             return True
         await _send_json(writer, 200, {'resumed': True})
         return True
-    if path in {permit_path, consume_permit_path, *feedback_paths}:
+    if path in {permit_path, consume_permit_path, *feedback_paths, *origin_twin_paths}:
         if method != "POST":
             await _send_json(writer, 404, {"error": "unknown control endpoint"})
             return True
@@ -5216,18 +5478,24 @@ async def _handle_control(
                 raise ValueError("request permit body size is invalid")
             raw = await reader.readexactly(length)
             request = json.loads(raw)
+            # An origin route carries exactly its twin's proof, plus the host.
+            contract_path = origin_twin_paths.get(path, path)
             expected_fields = {"dag_id", "run_id", "request_id"}
-            if path == consume_permit_path:
+            if contract_path == consume_permit_path:
                 expected_fields.update({"permit_id", "permit_token"})
             streams_enabled = isinstance(TRANSFERMARKT_REQUEST_PERMITS, TransfermarktStreamPermitController)
             if streams_enabled:
                 expected_fields.update({'lease_id', 'lease_token'})
-            if path in feedback_paths:
+            if contract_path in feedback_paths:
                 if not streams_enabled:
                     raise ValueError('site feedback is only available in the dedicated TM contour')
-            if path == block_feedback_path:
+            if path in origin_twin_paths:
+                if not streams_enabled:
+                    raise ValueError('origin permits require dedicated TM contour')
+                expected_fields.add('host')
+            if contract_path == block_feedback_path:
                 expected_fields.update({'permit_id', 'status', 'challenge'})
-            if path == probe_feedback_path:
+            if contract_path == probe_feedback_path:
                 expected_fields.add('permit_id')
             if not isinstance(request, dict) or frozenset(request) != expected_fields:
                 raise ValueError("request permit fields are invalid")
@@ -5245,13 +5513,18 @@ async def _handle_control(
             if not _control_token_valid(headers, source=traffic_class):
                 await _send_json(writer, 401, {"error": "invalid control token"})
                 return True
+            controller = TRANSFERMARKT_REQUEST_PERMITS
+            host_group = 'web'
+            if path in origin_twin_paths:
+                host_group = _tm_host_group(request['host'], strict=True)
+                controller = _tm_permit_controller_for_host(request['host'])
             stream_options = {}
             if streams_enabled:
                 lease = LEASES.get(str(request.get('lease_id') or ''))
                 if (lease is None or lease.source != traffic_class
                     or lease.dag_id != dag_id or lease.run_id != run_id
                     or not secrets.compare_digest(lease.token, str(request.get('lease_token') or ''))
-                    or (path not in feedback_paths and not lease.usable)):
+                    or (path not in feedback_like_paths and not lease.usable)):
                     raise TransfermarktPermitError('permit requires its authenticated live lease')
                 stream_options = {'stream_id': lease.stream_id}
             if _transfermarkt_only():
@@ -5278,28 +5551,45 @@ async def _handle_control(
                 raise RuntimeError(
                     "Transfermarkt request permits are unavailable for this source"
                 )
-            if path in feedback_paths:
-                key = TRANSFERMARKT_REQUEST_PERMITS._binding_key(
+            if path in feedback_like_paths:
+                key = controller._binding_key(
                     traffic_class, dag_id, run_id, request_id)
                 # Set the stream before computing the exact ticket binding.
                 key = (*key[:4], lease.stream_id)
-                ticket = TRANSFERMARKT_REQUEST_PERMITS._tickets.get(key)
+                ticket = controller._tickets.get(key)
                 if ticket is None or ticket.permit_id != str(request['permit_id']):
                     raise TransfermarktPermitError('site feedback request binding mismatch')
                 permit_id = str(request['permit_id'])
-                if path == probe_feedback_path:
-                    TRANSFERMARKT_REQUEST_PERMITS.report_probe_passed(**stream_options, permit_id=permit_id)
+                if path in {probe_feedback_path, origin_probe_path}:
+                    controller.report_probe_passed(**stream_options, permit_id=permit_id)
                     await _send_json(writer, 200, {'recorded': True})
                     return True
                 if type(request['status']) is not int or type(request['challenge']) is not bool:
                     raise ValueError('invalid site feedback status')
-                TRANSFERMARKT_REQUEST_PERMITS.report_block(
+                if path == exit_refusal_path:
+                    # The exit that drew the challenge stays off this host group
+                    # for a while; the controller decides whether the source is held.
+                    fingerprint = None
+                    if request['status'] in (403, 429) or request['challenge'] is True:
+                        fingerprint = _mark_waf_exit(lease.upstream, host_group)
+                    active_manager = (TRANSFERMARKT_BACKFILL_PROXY_MANAGER
+                                      if traffic_class == 'transfermarkt_backfill' else mgr)
+                    has_alternate_exit = _has_alternate_tm_exit(
+                        active_manager, exclude_upstream=lease.upstream,
+                        host_group=host_group)
+                    await _send_json(writer, 200, controller.report_exit_refusal(
+                        **stream_options, permit_id=permit_id,
+                        status=request['status'], challenge=request['challenge'],
+                        exit_fingerprint=fingerprint,
+                        has_alternate_exit=has_alternate_exit))
+                    return True
+                controller.report_block(
                     **stream_options, permit_id=permit_id,
                     status=request['status'], challenge=request['challenge'])
                 await _send_json(writer, 200, {'recorded': True})
                 return True
-            if path == consume_permit_path:
-                consumed_at = TRANSFERMARKT_REQUEST_PERMITS.consume(
+            if path in consume_like_paths:
+                consumed_at = controller.consume(
                     **stream_options,
                     traffic_class=traffic_class,
                     dag_id=dag_id,
@@ -5310,7 +5600,7 @@ async def _handle_control(
                 )
                 decision = None
             else:
-                decision = TRANSFERMARKT_REQUEST_PERMITS.request(
+                decision = controller.request(
                     **stream_options,
                     traffic_class=traffic_class,
                     dag_id=dag_id,
@@ -5341,7 +5631,7 @@ async def _handle_control(
                 },
             )
             return True
-        if path == consume_permit_path:
+        if path in consume_like_paths:
             await _send_json(
                 writer,
                 200,
@@ -5367,7 +5657,7 @@ async def _handle_control(
         }
         if streams_enabled:
             response.update(stream_id=lease.stream_id,
-                paused_until_epoch=TRANSFERMARKT_REQUEST_PERMITS.paused_until(lease.stream_id),
+                paused_until_epoch=controller.paused_until(lease.stream_id),
                 probe=decision.probe)
         if not decision.granted:
             await _send_json(
@@ -5940,7 +6230,10 @@ async def _open_lease_upstream_tunnel(
             # The pool draw is random: re-draw (bounded) so the replacement is
             # not the exit that just failed, unless the pool has nothing else.
             if _transfermarkt_only():
-                candidate = _pick_transfermarkt_upstream(failover_manager, exclude=lease)
+                candidate = _pick_transfermarkt_upstream(
+                    failover_manager, exclude=lease,
+                    host_group=_tm_host_group_of_url(lease.canonical_url),
+                )
             else:
                 candidate = _pick_upstream(failover_manager)
                 for _redraw in range(5):
@@ -6624,6 +6917,7 @@ async def main() -> None:
     global TRANSFERMARKT_BACKFILL_CONTROL_TOKEN
     global TRANSFERMARKT_BACKFILL_PROXY_MANAGER
     global TRANSFERMARKT_PERMIT_STATE_PATH, TRANSFERMARKT_REQUEST_PERMITS
+    global TRANSFERMARKT_TMAPI_REQUEST_PERMITS
     global TRANSFERMARKT_STREAMS
 
 
@@ -7050,8 +7344,15 @@ async def main() -> None:
             TRANSFERMARKT_REQUEST_PERMITS = TransfermarktStreamPermitController(
                 streams=TRANSFERMARKT_STREAMS,
                 state_path=TRANSFERMARKT_PERMIT_STATE_PATH)
+            # The API origin paces and stops on its own: a WAF pause of the
+            # site never slows or holds it.
+            TRANSFERMARKT_TMAPI_REQUEST_PERMITS = TransfermarktStreamPermitController(
+                streams=TRANSFERMARKT_STREAMS,
+                state_path=(f'{TRANSFERMARKT_PERMIT_STATE_PATH}.tmapi'
+                            if TRANSFERMARKT_PERMIT_STATE_PATH else None))
         else:
             TRANSFERMARKT_STREAMS = None
+            TRANSFERMARKT_TMAPI_REQUEST_PERMITS = None
             if (getattr(args, 'transfermarkt_history_streams', 0) != 0
                     or getattr(args, 'transfermarkt_requests_per_minute', 12) != 12):
                 raise ValueError('TM parallel streams require the dedicated Transfermarkt gateway')
