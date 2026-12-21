@@ -48,7 +48,7 @@ def _text(value):
 def _competition_id(value):
     if value is None or value == "":
         return None
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Z0-9_-]+", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[\w-]+", value):
         raise InjurySectionError("invalid_absence_competition")
     return value
 
@@ -82,21 +82,36 @@ def api_history(body, player, *, collection="injuries"):
         season = _integer(item["seasonId"], minimum=1800)
         if season > 2199:
             raise InjurySectionError("invalid_history_season")
-        start = _iso_date(item["start"])
-        end = _iso_date(item["end"]) if item.get("end") is not None else None
-        if end is not None and end < start:
-            raise InjurySectionError("episode_date_order")
+        raw_start = item.get("start")
+        raw_end = item.get("end")
+        if raw_start is None:
+            if not absent or raw_end is None:
+                raise InjurySectionError("invalid_injury_date")
+            start = None
+        else:
+            start = _iso_date(raw_start)
+        end = _iso_date(raw_end) if raw_end is not None else None
         details = item.get("durationDetails")
         if details is not None and not isinstance(details, dict):
             raise InjurySectionError("invalid_episode_duration")
         duration = (details or {}).get("days")
-        days = (end - start).days + 1 if end is not None else None
         if duration is not None:
             _integer(duration)
-            # tmapi duration excludes the first day; display counts both endpoints.
-            if days is not None and days != duration + 1:
+        if start is not None and end is not None and end < start:
+            # Upstream occasionally reverses start/end on historical absences while
+            # reporting durationDetails.days == (start - end).days; preserve raw dates.
+            if duration is not None and (start - end).days != duration:
                 raise InjurySectionError("episode_duration_conflict")
-            days = _integer(duration + 1)
+            days = None
+        elif start is not None and end is not None:
+            days = (end - start).days + 1
+            if duration is not None:
+                # tmapi duration excludes the first day; display counts both endpoints.
+                if days != duration + 1:
+                    raise InjurySectionError("episode_duration_conflict")
+                days = _integer(duration + 1)
+        else:
+            days = _integer(duration + 1) if duration is not None else None
         games = item.get("missedGamesCount")
         row = dict(
             player_id=player,
@@ -107,7 +122,7 @@ def api_history(body, player, *, collection="injuries"):
             duration_days=duration,
             games_missed=_integer(games) if games is not None else None,
         )
-        since = start.isoformat()
+        since = start.isoformat() if start is not None else None
         if absent:
             kind = absence_kind(raw)
             if kind in {"injury", "risk_of_suspension"}:
@@ -175,6 +190,7 @@ def absence_kind(text, *, source_group=None):
         "yellow card ban",
         "suspended by club",
         "suspension through sports court",
+        "doping ban",
     }:
         return "suspension"
     if re.fullmatch(
@@ -200,6 +216,8 @@ def absence_kind(text, *, source_group=None):
         "olympic games",
         "not registered",
         "visa issues",
+        "in training camp with first team",
+        "military service",
     }:
         return "other"
     if re.search(
