@@ -358,21 +358,21 @@ class IcebergDailyStore:
     def merge_results(self, rows: List[Dict[str, Any]]) -> None:
         if not rows:
             return
-        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE, upsert_scope_values
+        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE
 
-        match_dates = sorted(
-            {_coerce_date(row.get("match_date"), field_name="match_date") for row in rows}
-        )
-        upsert_scope_values(
-            self.writer,
+        grouped: Dict[date, List[Dict[str, Any]]] = {}
+        for row in rows:
+            match_date = _coerce_date(row.get("match_date"), field_name="match_date")
+            grouped.setdefault(match_date, []).append(row)
+        scopes = [({"match_date": match_date}, grouped[match_date]) for match_date in sorted(grouped)]
+        self.writer.commit_upsert_scopes(
+            scopes,
             database=self.database,
             table=RESULT_TABLE,
-            rows=rows,
-            scope_column="match_date",
-            scope_values=match_dates,
             natural_key=RESULT_KEYS,
             source=SNAPSHOT_SOURCE,
             batch_id=history._batch_id_from_rows(rows),
+            compare_ignore_columns=_REPLACE_COMPARE_IGNORE_COLUMNS,
         )
 
 
