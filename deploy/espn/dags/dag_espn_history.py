@@ -144,7 +144,8 @@ def run_history(**context: Any) -> dict[str, Any]:
             child_trino_factory=_trino,
             replace_frame=ready_replace.replace_ready_frame,
         )
-        if run.reason == history.IDLE and datetime.now(timezone.utc) < run_deadline:
+        run_dict = run.as_dict()
+        if run_dict.get("reason") == history.IDLE and datetime.now(timezone.utc) < run_deadline:
             try:
                 deep_report = _run_deep(trino, context, deadline=run_deadline)
             except Exception as exc:
@@ -155,8 +156,8 @@ def run_history(**context: Any) -> dict[str, Any]:
             _close_resource(client)
         finally:
             _close_resource(trino)
-    logger.info("ESPN history: %s", run.as_dict())
-    return {**run.as_dict(), "deep": deep_report}
+    logger.info("ESPN history: %s", run_dict)
+    return {**run_dict, "deep": deep_report}
 
 
 def _run_deep(trino, context, *, deadline: datetime | None = None):
