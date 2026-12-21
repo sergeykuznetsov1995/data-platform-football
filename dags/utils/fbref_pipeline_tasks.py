@@ -2159,6 +2159,7 @@ def run_recovery_wave(
     shard_size=DEFAULT_SHARD_SIZE,
     reservation_mb=DEFAULT_REQUEST_RESERVATION_BYTES // MIB,
     deadline_seconds: float = RECOVERY_WAVE_DEADLINE_SECONDS,
+    include_version_lag: Optional[bool] = None,
 ) -> dict:
     """Parse reusable successful raw before any live transport is opened."""
 
@@ -2201,6 +2202,8 @@ def run_recovery_wave(
                 # Inside the batch too: one batch of 25 heavy pages ran 88 min
                 # past a 30-min budget (#2071).
                 deadline=started + deadline_seconds,
+                **({"include_version_lag": include_version_lag}
+                   if include_version_lag is not None else {}),
             ).as_dict()
             cohort_size = int(result.get("cohort_size") or 0)
             if cohort_size == 0:

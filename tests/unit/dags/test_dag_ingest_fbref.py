@@ -130,6 +130,7 @@ class TestFBrefCurrentTopology:
         }
         recovery = tasks["recover_raw_before_fetch"]
         assert recovery.python_callable.__name__ == "run_recovery_wave"
+        assert recovery.op_kwargs["include_version_lag"] is False
         assert recovery.downstream_task_ids == {
             "run_live_waves"
         }

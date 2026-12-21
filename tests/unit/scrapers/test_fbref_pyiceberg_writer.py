@@ -52,6 +52,7 @@ from scrapers.fbref.typed_bronze import (  # noqa: E402
     MATCH_AVAILABILITY_TABLE,
     SQUAD_ROSTER_TABLE,
     TypedMatchPersistItem,
+    TypedSquadRosterPersistItem,
     TypedSourceContext,
     parse_match_html,
     parse_schedule_html,
@@ -1451,3 +1452,215 @@ def test_standings_schedule_and_season_stats_prune_partitions_and_handle_opaque_
         text = str(row_filter)
         assert "league" in text and "season" in text
         assert files.isdisjoint(esp_ps_files)
+
+
+def _snapshot_count(pywriter: PyIcebergBronzeWriter, table: str) -> int:
+    return len(list(pywriter.load_table("bronze", table).snapshots()))
+
+
+def test_persist_squad_rosters_batches_commits_with_season_only_pruning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`persist_squad_rosters` batches appends/replaces/clears and prunes strictly by season (#2760)."""
+
+    from pyiceberg.expressions import EqualTo
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+
+    def _roster(squad_id: str, season_id: str, rows: list[dict[str, object]]) -> DatasetParseResult:
+        return DatasetParseResult(
+            dataset="squad_roster",
+            status=DatasetStatus.AVAILABLE,
+            frame=pd.DataFrame(
+                [
+                    {
+                        "source_table_id": "stats_standard_9",
+                        "source_table_caption": "Standard Stats",
+                        "source_row_index": idx,
+                        "source_competition_id": r["comp_id"],
+                        "source_season_id": season_id,
+                        "squad_id": squad_id,
+                        "player_id": r["player_id"],
+                        "player": r["player"],
+                        "nationality": None,
+                        "position": "MF",
+                        "age": "24",
+                        "shirtnumber": None,
+                        "games": pd.array([10], dtype="Int64")[0],
+                        "games_starts": pd.array([8], dtype="Int64")[0],
+                        "minutes": pd.array([720], dtype="Int64")[0],
+                    }
+                    for idx, r in enumerate(rows)
+                ]
+            ),
+        )
+
+    # Seed 2023-2024 neighbor + sibling + two 2024-2025 squads in one batched append (1 snapshot).
+    writer.persist_squad_rosters(
+        [
+            TypedSquadRosterPersistItem(
+                result=_roster("old00001", "2023-2024", [{"comp_id": "9", "player_id": "p_old", "player": "Old"}]),
+                source_target_id="fbref:squad:old:2324",
+                season_id="2023-2024",
+                run_id="r-batch-1",
+            ),
+            TypedSquadRosterPersistItem(
+                result=_roster("sib00001", "2024-2025", [{"comp_id": "9", "player_id": "p_sib", "player": "Sibling"}]),
+                source_target_id="fbref:squad:sib:2425",
+                season_id="2024-2025",
+                run_id="r-batch-1",
+            ),
+            TypedSquadRosterPersistItem(
+                result=_roster(
+                    "aaa00001",
+                    "2024-2025",
+                    [
+                        {"comp_id": "9", "player_id": "p1", "player": "LeagueOne"},
+                        {"comp_id": None, "player_id": "p2", "player": "DomesticCupNullLeague"},
+                    ],
+                ),
+                source_target_id="fbref:squad:aaa:2425",
+                season_id="2024-2025",
+                run_id="r-batch-1",
+            ),
+            TypedSquadRosterPersistItem(
+                result=_roster("bbb00001", "2024-2025", [{"comp_id": "8", "player_id": "p3", "player": "ToClear"}]),
+                source_target_id="fbref:squad:bbb:2425",
+                season_id="2024-2025",
+                run_id="r-batch-1",
+            ),
+        ]
+    )
+    assert _snapshot_count(pywriter, SQUAD_ROSTER_TABLE) == 1
+    files_2023 = _partition_data_files(pywriter, SQUAD_ROSTER_TABLE, EqualTo("season", 2023))
+    assert files_2023
+
+    records = _spy_plan_files(monkeypatch, pywriter, {SQUAD_ROSTER_TABLE})
+    # Batch 2: update aaa (multi-comp + NULL comp_id), clear bbb, add new ccc, clear non-existent ddd.
+    counts = writer.persist_squad_rosters(
+        [
+            TypedSquadRosterPersistItem(
+                result=_roster(
+                    "aaa00001",
+                    "2024-2025",
+                    [
+                        {"comp_id": "9", "player_id": "p1", "player": "LeagueUpdated"},
+                        {"comp_id": "8", "player_id": "p4", "player": "EuroAdded"},
+                        {"comp_id": None, "player_id": "p2", "player": "DomesticCupNullLeague"},
+                    ],
+                ),
+                source_target_id="fbref:squad:aaa:2425",
+                season_id="2024-2025",
+                run_id="r-batch-2",
+            ),
+            TypedSquadRosterPersistItem(
+                result=DatasetParseResult("squad_roster", DatasetStatus.EMPTY),
+                source_target_id="fbref:squad:bbb:2425",
+                season_id="2024-2025",
+                run_id="r-batch-2",
+            ),
+            TypedSquadRosterPersistItem(
+                result=_roster("ccc00001", "2024-2025", [{"comp_id": "9", "player_id": "p5", "player": "BrandNew"}]),
+                source_target_id="fbref:squad:ccc:2425",
+                season_id="2024-2025",
+                run_id="r-batch-2",
+            ),
+            TypedSquadRosterPersistItem(
+                result=DatasetParseResult("squad_roster", DatasetStatus.EMPTY),
+                source_target_id="fbref:squad:ddd:2425",
+                season_id="2024-2025",
+                run_id="r-batch-2",
+            ),
+        ]
+    )
+    assert counts == [{"squad_roster": 3}, {"squad_roster": 0}, {"squad_roster": 1}, {"squad_roster": 0}]
+    # 1 append (ccc) + 1 atomic overwrite commit covering both aaa and bbb (delete+append = 2 snapshots).
+    assert _snapshot_count(pywriter, SQUAD_ROSTER_TABLE) == 4
+    assert records
+    for _table, row_filter, files in records:
+        text = str(row_filter)
+        assert "season" in text and "league" not in text, f"Unexpected squad filter: {text}"
+        assert files.isdisjoint(files_2023)
+
+    remaining = {
+        (r["source_target_id"], r["season"], r["league"], r["player"])
+        for r in pywriter.scan_table("bronze", SQUAD_ROSTER_TABLE).to_pylist()
+    }
+    assert remaining == {
+        ("fbref:squad:old:2324", 2023, "ENG-Premier League", "Old"),
+        ("fbref:squad:sib:2425", 2024, "ENG-Premier League", "Sibling"),
+        ("fbref:squad:aaa:2425", 2024, "ENG-Premier League", "LeagueUpdated"),
+        ("fbref:squad:aaa:2425", 2024, "UEFA-Champions League", "EuroAdded"),
+        ("fbref:squad:aaa:2425", 2024, None, "DomesticCupNullLeague"),
+        ("fbref:squad:ccc:2425", 2024, "ENG-Premier League", "BrandNew"),
+    }
+
+
+def test_persist_matches_batches_replace_and_availability_upsert_commits(
+    tmp_path: Path,
+) -> None:
+    """Rewriting multiple matches batches dataset replace_scopes and availability upsert_scopes."""
+
+    pywriter, _ = _make_pywriter(tmp_path)
+    writer = FBrefTypedBronzeWriter(pyiceberg_writer=pywriter)
+    ctx = TypedSourceContext("9", "2025-2026")
+    raw_html = gzip.decompress(MATCH_0701.read_bytes()).decode("utf-8")
+    parsed_base = parse_match_html(raw_html, match_id="m1", context=ctx)
+
+    def _clone_match(mid: str, player_suffix: str) -> MatchParseResult:
+        datasets = {}
+        for name, ds in parsed_base.datasets.items():
+            if ds.frame is not None:
+                df = ds.frame.copy()
+                if "match_id" in df.columns:
+                    df["match_id"] = mid
+                if name == "match_player_stats" and "Player" in df.columns:
+                    df["Player"] = df["Player"].astype(str) + player_suffix
+                datasets[name] = DatasetParseResult(dataset=name, status=ds.status, frame=df)
+            else:
+                datasets[name] = ds
+        return replace(parsed_base, datasets=datasets)
+
+    writer.persist_matches(
+        [
+            TypedMatchPersistItem(_clone_match("m1", ":v1"), "m1", ctx, "batch-1", "raw-m1"),
+            TypedMatchPersistItem(_clone_match("m2", ":v1"), "m2", ctx, "batch-1", "raw-m2"),
+            TypedMatchPersistItem(_clone_match("m3", ":sib"), "m3", ctx, "batch-1", "raw-m3"),
+        ]
+    )
+    snaps_before_ps = _snapshot_count(pywriter, "fbref_match_player_stats")
+    snaps_before_avail = _snapshot_count(pywriter, MATCH_AVAILABILITY_TABLE)
+
+    # Empty out match_events on m2 while updating m1 & m2 player stats and appending m4.
+    m2_v2 = _clone_match("m2", ":v2")
+    m2_v2 = replace(
+        m2_v2,
+        datasets={
+            **m2_v2.datasets,
+            "match_events": DatasetParseResult("match_events", DatasetStatus.EMPTY),
+        },
+    )
+    writer.persist_matches(
+        [
+            TypedMatchPersistItem(_clone_match("m1", ":v2"), "m1", ctx, "batch-2", "raw-m1-2"),
+            TypedMatchPersistItem(m2_v2, "m2", ctx, "batch-2", "raw-m2-2"),
+            TypedMatchPersistItem(_clone_match("m4", ":new"), "m4", ctx, "batch-2", "raw-m4"),
+        ]
+    )
+
+    # 1 append (m4) + 1 atomic overwrite covering both m1 and m2 (+3 total vs +5 unbatched).
+    assert _snapshot_count(pywriter, "fbref_match_player_stats") - snaps_before_ps == 3
+    # 1 append (m4) + 1 atomic commit_upsert_scopes covering both m1 and m2 (+3 total vs +5 unbatched).
+    assert _snapshot_count(pywriter, MATCH_AVAILABILITY_TABLE) - snaps_before_avail == 3
+
+    m2_events = [
+        r for r in pywriter.scan_table("bronze", "fbref_match_events").to_pylist()
+        if r["match_id"] == "m2"
+    ]
+    assert m2_events == []
+    ps_rows = pywriter.scan_table("bronze", "fbref_match_player_stats").to_pylist()
+    assert any(r["match_id"] == "m1" and str(r["player"]).endswith(":v2") for r in ps_rows)
+    assert not any(r["match_id"] == "m1" and str(r["player"]).endswith(":v1") for r in ps_rows)
+    assert any(r["match_id"] == "m3" and str(r["player"]).endswith(":sib") for r in ps_rows)
+    assert any(r["match_id"] == "m4" and str(r["player"]).endswith(":new") for r in ps_rows)

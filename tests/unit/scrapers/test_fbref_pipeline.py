@@ -18371,3 +18371,121 @@ def test_run_live_waves_decoupled_burst_early_discovery_and_deadline_flush(
     assert clock_result.fetch.fetched == 50
     assert clock_result.parse.parsed == 25
     assert deadline_events == ["fetch", "fetch", ("parse", 50)]
+
+
+def test_generic_batch_batches_multiple_squads_and_falls_back_on_error(tmp_path):
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "fixtures/fbref/squads/atlas-2009-2010-7a795569.html.gz"
+    )
+    html = gzip.decompress(fixture.read_bytes()).decode("utf-8")
+
+    class BatchSquadTypedWriter(FakeTypedWriter):
+        def __init__(self):
+            super().__init__()
+            self.squad_batches = []
+            self.squad_batch_error = None
+
+        def persist_squad_rosters(self, items):
+            materialized = tuple(items)
+            self.squad_batches.append(len(materialized))
+            if self.squad_batch_error is not None:
+                raise self.squad_batch_error
+            return [
+                self.persist_table_snapshot(
+                    item.result,
+                    source_target_id=item.source_target_id,
+                    season_id=item.season_id,
+                    context=item.context,
+                    run_id=item.run_id,
+                )
+                for item in materialized
+            ]
+
+    def _run_two_squads(*, batch_error=None):
+        raw = _raw_store(tmp_path / ("err" if batch_error else "ok"))
+        control = FakeControl(raw)
+        targets = [
+            PageTarget(
+                source="fbref",
+                target_id=f"fbref:squad:7c76bc53:squad-{idx}",
+                canonical_url=f"https://fbref.com/en/squads/7c76bc53/2009-2010/c31/Atlas-Stats-Liga-MX-{idx}",
+                page_kind="squad",
+                source_ids={"squad_id": "7c76bc53"},
+            )
+            for idx in (1, 2)
+        ]
+        control.fetches = []
+        for idx, target in enumerate(targets):
+            refresh, record = _commit_for_parse(raw, target, html)
+            control.frontier[target.target_id] = {
+                "target_id": target.target_id,
+                "state": "fetched",
+                "refresh_policy": "historical_once",
+                "last_content_hash": record.content_hash,
+                "last_logical_refresh_id": refresh,
+            }
+            control.fetches.append({
+                "run_id": str(uuid.UUID(int=10 + idx)),
+                "source_run_type": "backfill",
+                "target_id": target.target_id,
+                "page_kind": "squad",
+                "logical_refresh_id": refresh,
+                "content_hash": record.content_hash,
+            })
+        typed_writer = BatchSquadTypedWriter()
+        typed_writer.squad_batch_error = batch_error
+        pipeline = FBrefPipeline(
+            control,
+            raw,
+            generic_writer=FakeWriter(),
+            typed_adapter=FakeTypedAdapter(typed_writer),
+        )
+        pipeline.batch_persist_enabled = True
+        pipeline._process_prepared_observations = (
+            lambda items, process_batch, **_kwargs: process_batch(items)
+        )
+        result = pipeline.recover_unprocessed_wave(
+            str(uuid.uuid4()), page_kinds=["squad"], settings=_settings("backfill"),
+        )
+        return result, typed_writer, control
+
+    ok_result, ok_writer, ok_control = _run_two_squads()
+    assert ok_result.parsed == 2
+    assert ok_result.typed_promoted == 2
+    assert ok_result.failures == []
+    assert ok_writer.squad_batches == [2]
+    assert len(ok_writer.calls) == 2
+
+    fb_result, fb_writer, _fb_control = _run_two_squads(batch_error=RuntimeError("boom"))
+    assert fb_result.parsed == 2
+    assert fb_result.typed_promoted == 2
+    assert fb_result.failures == []
+    assert fb_writer.squad_batches == [2]
+    assert len(fb_writer.calls) == 2
+
+
+def test_recover_unprocessed_wave_threads_include_version_lag(tmp_path):
+    raw = _raw_store(tmp_path)
+    control = FakeControl(raw)
+    captured = []
+
+    def _capture_unprocessed(**kwargs):
+        captured.append(kwargs)
+        return []
+
+    control.list_unprocessed_fetches = _capture_unprocessed
+    pipeline = FBrefPipeline(control, raw, generic_writer=FakeWriter())
+
+    pipeline.recover_unprocessed_wave(
+        str(uuid.uuid4()), page_kinds=["match"], settings=_settings(),
+    )
+    pipeline.recover_unprocessed_wave(
+        str(uuid.uuid4()),
+        page_kinds=["match"],
+        settings=_settings(),
+        include_version_lag=False,
+    )
+
+    assert "include_version_lag" not in captured[0]
+    assert captured[1]["include_version_lag"] is False
