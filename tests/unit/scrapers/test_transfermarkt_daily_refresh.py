@@ -1,0 +1,432 @@
+"""Offline unit tests for Transfermarkt P1 smart daily auto-refresh."""
+
+from __future__ import annotations
+
+import gzip
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pyarrow as pa
+from pyarrow import fs as pafs
+import pytest
+import trino.dbapi
+from pyiceberg.catalog.sql import SqlCatalog
+
+from dags.scripts import run_transfermarkt_daily_refresh as cli
+from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+from scrapers.base.safe_raw import safe_gzip_decompress
+from scrapers.transfermarkt.daily_refresh import (
+    PlayerUniverseEntry,
+    build_targeted_refresh_plan,
+    daily_refresh_status,
+    derive_edition_id,
+    diff_player_signal,
+    filter_due_players,
+    load_daily_state,
+    load_player_universe,
+    pack_signal_packets,
+    refresh_changed_players,
+    scan_player_signals,
+)
+from scrapers.transfermarkt.client import SourceStreamPaused
+from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
+from scrapers.transfermarkt.orchestrator import planned_urls
+from scrapers.transfermarkt.raw_store import RawResponseStore
+from scrapers.transfermarkt.tmapi import MAX_PLAYER_IDS, MAX_PLAYERS_QUERY_BYTES, parse_player_signals
+from scrapers.transfermarkt.writer import (
+    BRONZE_DB,
+    CORE_RECEIPTS_TABLE_NAME,
+    OPS_DB,
+    ensure_core_tables,
+)
+
+pytestmark = pytest.mark.unit
+
+ROOT = Path(__file__).resolve().parents[3]
+FIXTURES = ROOT / "tests" / "fixtures" / "transfermarkt"
+STAGE_A = FIXTURES / "stage_a_rewrite"
+
+
+@pytest.fixture(autouse=True)
+def forbid_trino_and_isolate_lock(monkeypatch, tmp_path):
+    """Guarantee Zero-Trino execution across all P1 tests."""
+    monkeypatch.setenv("TM_WRITER_LOCK_PATH", str(tmp_path / "tm-writer.lock"))
+    monkeypatch.delenv("TM_WRITER_LOCK_SHARED_FILE_ID", raising=False)
+
+    def _forbid_trino(*args, **kwargs):
+        raise AssertionError(f"Zero-Trino violation: {args} {kwargs}")
+
+    monkeypatch.setattr(trino.dbapi, "connect", _forbid_trino)
+
+
+def _make_writer(tmp_path: Path, name: str = "tm_daily") -> PyIcebergBronzeWriter:
+    warehouse = tmp_path / name / "warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / name / "catalog.db"
+
+    def factory():
+        return SqlCatalog(
+            name,
+            **{"uri": f"sqlite:///{db_path}", "warehouse": warehouse.as_uri()},
+        )
+
+    return PyIcebergBronzeWriter(catalog_factory=factory)
+
+
+class _FakeLedger:
+    def __init__(self) -> None:
+        self.requests = 0
+        self.bytes = 0
+
+    def snapshot(self) -> dict[str, int]:
+        return {"requests": self.requests, "provider_metered_bytes": self.bytes}
+
+
+class _StubClient:
+    """In-memory HTTP client writing captures directly to RawResponseStore."""
+
+    def __init__(self, raw_store: RawResponseStore, handler) -> None:
+        self.raw_store = raw_store
+        self.handler = handler
+        self.traffic_ledger = _FakeLedger()
+        self.calls: list[tuple[str, str]] = []
+
+    def fetch(self, url: str, *, as_json: bool = True, max_attempts: int = 3, label: str = "", context=None):
+        _ = (as_json, max_attempts, context)
+        self.calls.append((label, url))
+        self.traffic_ledger.requests += 1
+        result = self.handler(url, label)
+        if isinstance(result, BaseException):
+            raise result
+        status_code = 200
+        error = None
+        if isinstance(result, tuple):
+            status_code, payload, error = result
+        else:
+            payload = result
+        body = (
+            payload
+            if isinstance(payload, bytes)
+            else json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        )
+        self.traffic_ledger.bytes += len(body)
+        cap = self.raw_store.store_attempt(
+            url=url,
+            body=body,
+            status_code=status_code,
+            headers={"content-type": "application/json"},
+            fetched_at="2026-12-21T12:00:00+00:00",
+            cycle_id="test-cycle",
+            scope_id="test-scope",
+            endpoint=label,
+            attempt=self.traffic_ledger.requests,
+        )
+        return FetchOutcome(
+            status=FetchStatus.OK if status_code == 200 else FetchStatus.HTTP_ERROR,
+            value=payload if isinstance(payload, dict) else None,
+            raw_capture_id=cap.capture_id,
+            raw_body_hash=cap.content_hash,
+            raw_fetched_at=cap.fetched_at,
+            status_code=status_code,
+            error=error,
+        )
+
+
+def test_derive_edition_id_and_pack_signal_packets_respect_bounds():
+    assert derive_edition_id("2627") == "2026"
+    assert derive_edition_id("2025") == "2024"
+    assert derive_edition_id("2026") == "2025"
+    assert derive_edition_id("9900") == "1999"
+    assert derive_edition_id("bad") == "2026"
+
+    # 8-digit IDs make `ids[]=12345678` ~17 bytes in query string (> 100 won't fit 2000 bytes if >117,
+    # while 10-digit IDs ~21 bytes pack <= 95 IDs per packet before 2000-byte ceiling).
+    long_ids = [str(1_000_000_000 + i) for i in range(150)]
+    packets = pack_signal_packets([long_ids[0], *long_ids])
+    assert len(packets) == 2
+    seen: list[str] = []
+    for pkt in packets:
+        assert 1 <= len(pkt.player_ids) <= MAX_PLAYER_IDS
+        query = pkt.url.split("?", 1)[1]
+        assert len(query.encode("ascii")) <= MAX_PLAYERS_QUERY_BYTES
+        seen.extend(pkt.player_ids)
+    assert seen == long_ids
+
+
+def test_diff_player_signal_detects_exact_change_reasons_from_real_fixture():
+    payload = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    expected_ids = [row["id"] for row in payload["data"]]
+    signals = parse_player_signals(payload, expected_ids=expected_ids)
+    base = signals[expected_ids[0]]
+
+    assert diff_player_signal(None, base, seed_only=True) == ()
+    assert diff_player_signal(None, base, seed_only=False) == ("new_player",)
+
+    same_prev = {
+        "signature": base.signature,
+        "mv_eur": base.market_value_eur or None,
+        "mv_date": base.market_value_date,
+        "club_ids": list(base.club_ids),
+        "contract_until": base.contract_until,
+    }
+    assert diff_player_signal(same_prev, base) == ()
+
+    changed_mv_club = dict(same_prev, signature="old-sig", mv_eur=999_999, club_ids=["1"])
+    assert diff_player_signal(changed_mv_club, base) == (
+        "club_changed",
+        "market_value_changed",
+    )
+
+    changed_attr_only = dict(same_prev, signature="different-attrs-sig")
+    assert diff_player_signal(changed_attr_only, base) == ("attributes_changed",)
+
+
+def test_filter_due_players_rotates_oldest_first_and_skips_fresh():
+    universe = [
+        PlayerUniverseEntry("10", "GB1", "2627", "2026", "1"),
+        PlayerUniverseEntry("20", "GB1", "2627", "2026", "2"),
+        PlayerUniverseEntry("30", "GB1", "2627", "2026", "3"),
+    ]
+    now = datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc)
+    state = {
+        "players": {
+            "10": {"scanned_at": (now - timedelta(hours=2)).isoformat()},
+            "20": {"scanned_at": (now - timedelta(hours=30)).isoformat()},
+        }
+    }
+    due = filter_due_players(universe, state, now=now, min_rescan_hours=20.0)
+    assert [e.player_id for e in due] == ["30", "20"]
+
+
+def test_scan_player_signals_persists_before_stream_pause_and_resumes_cleanly(tmp_path):
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pids = list(rows_by_id)[:2]
+    universe = [
+        PlayerUniverseEntry(pids[0], "URU1", "2627", "2026", "84744"),
+        PlayerUniverseEntry(pids[1], "GB1", "2627", "2026", "631"),
+    ]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+
+    # First sweep stops cleanly on SourceStreamPaused before touching network
+    paused_client = _StubClient(raw_store, lambda _u, _l: SourceStreamPaused(1797875060.0))
+    s1 = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=paused_client,
+        raw_store=raw_store,
+        cycle_id="scan-1",
+    )
+    assert s1.packets_fetched == 0
+    assert "SourceStreamPaused" in (s1.stopped_reason or "")
+
+    # Second sweep seeds without queueing existing players
+    def serve_ok(url: str, _label: str):
+        from urllib.parse import parse_qs, urlsplit
+
+        ids = parse_qs(urlsplit(url).query)["ids[]"]
+        return {"success": True, "message": "OK", "data": [rows_by_id[i] for i in ids]}
+
+    ok_client = _StubClient(raw_store, serve_ok)
+    s2 = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=ok_client,
+        raw_store=raw_store,
+        cycle_id="scan-2",
+        seed_only=True,
+        now=datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc),
+    )
+    assert (s2.players_scanned, s2.players_seeded, s2.players_changed) == (2, 2, 0)
+    assert load_daily_state(state_path)["changed_queue"] == {}
+
+    # Next day, player 0 has a market value bump -> detected & queued, player 1 untouched
+    mutated = json.loads(json.dumps(rows_by_id))
+    mutated[pids[0]]["marketValueDetails"]["current"]["value"] = 123_456
+    mutated[pids[0]]["marketValueDetails"]["current"]["determined"] = "2026-12-21"
+
+    def serve_mutated(url: str, _label: str):
+        from urllib.parse import parse_qs, urlsplit
+
+        ids = parse_qs(urlsplit(url).query)["ids[]"]
+        return {"success": True, "message": "OK", "data": [mutated[i] for i in ids]}
+
+    scan_client = _StubClient(raw_store, serve_mutated)
+    s3 = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=scan_client,
+        raw_store=raw_store,
+        cycle_id="scan-3",
+        now=datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc),
+    )
+    assert (s3.players_scanned, s3.players_changed, s3.players_unchanged) == (2, 1, 1)
+    q = load_daily_state(state_path)["changed_queue"]
+    assert list(q) == [pids[0]]
+    assert q[pids[0]]["reasons"] == ["market_value_changed"]
+
+    st = daily_refresh_status(
+        load_daily_state(state_path),
+        universe_count=2,
+        now=datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc),
+    )
+    assert st["fresh_players"] == 2 and st["changed_queue_players"] == 1
+
+
+def test_build_targeted_refresh_plan_and_commit_to_pyiceberg(tmp_path):
+    # Check minimal endpoints by reason + calendar-year season compatibility + FENCED_MV_PLAYER_IDS safety
+    mv_plan = build_targeted_refresh_plan(
+        {"player_id": "28003", "league": "MLS1", "season": "2026", "reasons": ["market_value_changed"]},
+        cycle_id="c1",
+    )
+    assert mv_plan.edition_id == "2025"
+    assert len(planned_urls(mv_plan)) == 1 and "marketValueDevelopment" in planned_urls(mv_plan)[0]
+
+    sig_only_plan = build_targeted_refresh_plan(
+        {"player_id": "28003", "league": "MLS1", "season": "2627", "edition_id": "2026", "reasons": ["contract_changed"]},
+        cycle_id="c1",
+    )
+    assert planned_urls(sig_only_plan) == ()
+
+    fenced_plan = build_targeted_refresh_plan(
+        {"player_id": "192279", "league": "RU1", "season": "2627", "edition_id": "2026", "reasons": ["market_value_changed"]},
+        cycle_id="c1",
+    )
+    assert planned_urls(fenced_plan) == ()
+
+    # End-to-end targeted refresh into real local Iceberg SqlCatalog
+    writer = _make_writer(tmp_path)
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+
+    mv_meta = json.loads(
+        (
+            STAGE_A
+            / "captures"
+            / "market_value_points"
+            / "76099cdddae1c43066d1930ee5c23b1abcce1a19a88c4ef083d08499637bd4a0.json"
+        ).read_text(encoding="utf-8")
+    )
+    mv_payload = json.loads(
+        safe_gzip_decompress((STAGE_A / "blobs" / f"{mv_meta['content_hash']}.body.gz").read_bytes()).decode("utf-8")
+    )
+
+    # Queue player 351816 (mv changed) and player 99999 (signal-only attributes)
+    pid_real = "351816"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {},
+                "changed_queue": {
+                    pid_real: {
+                        "player_id": pid_real,
+                        "league": "NL1",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["market_value_changed"],
+                    },
+                    "99999": {
+                        "player_id": "99999",
+                        "league": "NL1",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["attributes_changed"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _StubClient(raw_store, lambda _u, _l: mv_payload)
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-c1",
+        players_per_commit=50,
+    )
+    assert summary.players_refreshed == 1
+    assert summary.players_signal_only == 1
+    assert summary.players_failed == 0
+    assert summary.rows_written_by_entity["market_value_points"] > 0
+    assert summary.receipts_written == 1
+    assert len(client.calls) == 1
+    assert load_daily_state(state_path)["changed_queue"] == {}
+
+    mv_rows = writer.scan_table(BRONZE_DB, "transfermarkt_market_value_points").to_pylist()
+    assert len(mv_rows) == summary.rows_written_by_entity["market_value_points"]
+    recs = writer.scan_table(OPS_DB, CORE_RECEIPTS_TABLE_NAME).to_pylist()
+    assert len(recs) == 1
+
+
+def test_load_player_universe_and_cli_plan_status(tmp_path):
+    from scrapers.base.pyiceberg_writer import WriteSpec
+
+    writer = _make_writer(tmp_path, "universe")
+    ensure_core_tables(writer, ("squad_memberships",))
+    writer.commit_batch(
+        [
+            {
+                "league": "GB1",
+                "season": "2627",
+                "club_id": "11",
+                "club_name": "Arsenal",
+                "player_id": "100",
+                "player_slug": "p",
+                "player_name": "P100",
+                "observed_at": "2026-12-18T00:00:00.000000+00:00",
+                "observation_status": "observed_present",
+                "status_reason": "ok",
+            },
+            {
+                "league": "GB1",
+                "season": "2526",
+                "club_id": "12",
+                "club_name": "Other",
+                "player_id": "100",
+                "player_slug": "p",
+                "player_name": "P100",
+                "observed_at": "2026-12-18T00:00:00.000000+00:00",
+                "observation_status": "observed_present",
+                "status_reason": "ok",
+            },
+            {
+                "league": "TR1",
+                "season": "2627",
+                "club_id": "36",
+                "club_name": "Fener",
+                "player_id": "200",
+                "player_slug": "p2",
+                "player_name": "P200",
+                "observed_at": "2026-12-18T00:00:00.000000+00:00",
+                "observation_status": "observed_present",
+                "status_reason": "ok",
+            },
+        ],
+        WriteSpec(
+            database=BRONZE_DB,
+            table="transfermarkt_squad_memberships",
+            mode="append",
+            natural_key=("league", "season", "club_id", "player_id"),
+            scope_filter={},
+            source="transfermarkt",
+            batch_id="seed-u",
+        ),
+    )
+
+    all_entries = load_player_universe(writer)
+    assert [(e.player_id, e.season, e.league) for e in all_entries] == [
+        ("100", "2627", "GB1"),
+        ("200", "2627", "TR1"),
+    ]
+    assert [e.player_id for e in load_player_universe(writer, leagues=("TR1",))] == ["200"]
+
+    assert cli.main(["plan", "--state-dir", str(tmp_path)], writer=writer) == 0
+    assert cli.main(["status", "--state-dir", str(tmp_path), "--skip-iceberg"]) == 0
