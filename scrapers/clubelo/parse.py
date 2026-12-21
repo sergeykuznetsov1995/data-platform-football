@@ -395,6 +395,22 @@ H1_SLUG_ALIASES = {
     "UNAM": "pumas-unam",
     "VVarenNagasaki": "v-varen-nagasaki",
     "YokohamaMarinos": "yokohama-f-marinos",
+    "AguilasDoradas": "aguilas-doradas",
+    "AtleticoJunior": "atletico-junior",
+    "BoyacaChico": "boyaca-chico",
+    "Bucaramanga": "atletico-bucaramanga",
+    "Envigado": "envigado-fc",
+    "ExeterCity": "exeter-city",
+    "FortalezaFC": "fortaleza-fc",
+    "Gimcheon": "gimcheon-sangmu",
+    "Goias": "goias-go",
+    "IndMedellin": "independiente-medellin",
+    "Jaguares": "jaguares-de-cordoba",
+    "LaEquidad": "la-equidad",
+    "OnceCaldas": "once-caldas",
+    "Pasto": "deportivo-pasto",
+    "Rochdale": "rochdale-afc",
+    "Tolima": "deportes-tolima",
 }
 
 
@@ -497,15 +513,6 @@ RESULT_ROW_CELLS = (5, 10)  # 5 = fixture without a result, 10 = played match
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PAGE_CREATED = re.compile(r"Page created on (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _ELO_DATA_MARKER = "eloData = ["
-# eloData cell 0: optional flag link, optional rank, the club link.
-# Since 2026-10-02 the flag image can carry these rendering hints; they do
-# not change country/club identity. Keep the remaining cell contract strict.
-_ELO_CELL = re.compile(
-    r'\A<td class="l">(?:<a href="/(?P<cc>[^"]*)"><img(?: loading="lazy")?(?: decoding="async")?'
-    r' src="[^"]*" alt="(?P<alt>[^"]*)"  '
-    r'style="width:20px; opacity:0\.8;"></a>)? (?:<small> (?P<rank>\d+) </small>)?'
-    r'<a href="/(?P<slug>[^"/]+)">(?P<n1>[^<]*)<span class="min481">(?P<n2>[^<]*)</span></a></td>\Z'
-)
 _ELO_INT = re.compile(r"\A-?\d+\Z")
 _ELO_DECIMAL = re.compile(r"\A-?\d+\.\d+\Z")
 _ELO_DELTA = re.compile(r"\A[-+]?\d+\.\d+\Z")  # "-0.00" and "+0.00" both occur (25.09)
@@ -547,6 +554,90 @@ def page_created_at(html: str) -> datetime:
     return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
 
 
+def _parse_elo_cell(cell_html: str, seq: int) -> Dict[str, Any]:
+    """Parse cell 0 of an ``eloData`` row via lxml, failing closed on structural drift."""
+    err = f"C3 eloData row {seq} club cell unparsed: {cell_html!r:.200}"
+    try:
+        td = lxml_html.fragment_fromstring(cell_html, create_parent=False)
+    except (etree.ParserError, ValueError, TypeError):
+        raise LayoutChanged(err) from None
+    if td.tag != "td" or dict(td.attrib) != {"class": "l"}:
+        raise LayoutChanged(err)
+    if (td.text or "").strip() or (td.tail or "").strip():
+        raise LayoutChanged(err)
+    children = list(td)
+    if not 1 <= len(children) <= 3:
+        raise LayoutChanged(err)
+
+    idx = 0
+    country: Optional[str] = None
+    if children[idx].tag == "a" and len(children[idx]) == 1 and children[idx][0].tag == "img":
+        flag_a = children[idx]
+        flag_href = flag_a.get("href") or ""
+        if (
+            dict(flag_a.attrib) != {"href": flag_href}
+            or not flag_href.startswith("/")
+            or (flag_a.text or "").strip()
+            or (flag_a.tail or "").strip()
+        ):
+            raise LayoutChanged(err)
+        img = flag_a[0]
+        if (
+            len(img) != 0
+            or (img.tail or "").strip()
+            or "alt" not in img.attrib
+            or not (img.get("src") or "").strip()
+        ):
+            raise LayoutChanged(err)
+        country = img.get("alt") or None
+        idx += 1
+
+    rank: Optional[int] = None
+    if idx < len(children) and children[idx].tag == "small":
+        small = children[idx]
+        if (
+            dict(small.attrib)
+            or len(small) != 0
+            or (small.tail or "").strip()
+        ):
+            raise LayoutChanged(err)
+        rank_text = (small.text or "").strip()
+        if not rank_text.isascii() or not rank_text.isdigit():
+            raise LayoutChanged(err)
+        rank = _integer(rank_text, f"C3 eloData row {seq} rank")
+        idx += 1
+
+    if idx != len(children) - 1:
+        raise LayoutChanged(err)
+    club_a = children[idx]
+    if club_a.tag != "a":
+        raise LayoutChanged(err)
+    href = club_a.get("href") or ""
+    if (
+        dict(club_a.attrib) != {"href": href}
+        or not href.startswith("/")
+        or "/" in href[1:]
+        or len(href) < 2
+        or (club_a.tail or "").strip()
+        or len(club_a) != 1
+    ):
+        raise LayoutChanged(err)
+    span = club_a[0]
+    if (
+        span.tag != "span"
+        or dict(span.attrib) != {"class": "min481"}
+        or len(span) != 0
+        or (span.tail or "").strip()
+    ):
+        raise LayoutChanged(err)
+    return {
+        "slug": href[1:],
+        "name": (club_a.text or "") + (span.text or ""),
+        "country": country,
+        "rank": rank,
+    }
+
+
 def _elo_data(html: str) -> List[Dict[str, Any]]:
     start = html.find(_ELO_DATA_MARKER)
     if start < 0:
@@ -567,9 +658,7 @@ def _elo_data(html: str) -> List[Dict[str, Any]]:
             isinstance(v, str) for v in row
         ):
             raise LayoutChanged(f"C2 eloData row {seq} is not 4 strings: {row!r:.200}")
-        cell = _ELO_CELL.match(row[0])
-        if not cell:
-            raise LayoutChanged(f"C3 eloData row {seq} club cell unparsed: {row[0]!r:.200}")
+        cell = _parse_elo_cell(row[0], seq)
         if not _ELO_INT.match(row[1]):
             raise LayoutChanged(f"C3 eloData row {seq} Elo is not an integer: {row[1]!r}")
         if not _ELO_DELTA.match(row[2]):
@@ -578,10 +667,7 @@ def _elo_data(html: str) -> List[Dict[str, Any]]:
             raise LayoutChanged(f"C3 eloData row {seq} Golo unparsed: {row[3]!r}")
         rows.append(
             {
-                "slug": cell["slug"],
-                "name": cell["n1"] + cell["n2"],
-                "country": cell["alt"] or None,
-                "rank": _integer(cell["rank"], f"C3 eloData row {seq} rank") if cell["rank"] else None,
+                **cell,
                 "elo": _integer(row[1], f"C3 eloData row {seq} Elo"),
                 "elo_delta_1d_raw": row[2],
                 "golo": _number(row[3], f"C3 eloData row {seq} Golo"),

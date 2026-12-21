@@ -17,9 +17,8 @@ import trino.dbapi
 from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.clubelo import daily, history
+from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE
 from scrapers.clubelo.trino_client import (
-    SNAPSHOT_SOURCE,
-    SNAPSHOT_STAMP,
     ClubEloIcebergWriter,
     ClubEloTrinoTableManager,
 )
@@ -215,7 +214,6 @@ def test_pyiceberg_commits_stamp_dpf_source_clubelo_and_keep_snapshot_stamp(tmp_
     assert len(snapshots) == 3  # initial append + delete + append
     for snap in snapshots:
         assert snap.summary.additional_properties["dpf.source"] == "clubelo"
-    assert SNAPSHOT_STAMP == {"dpf.source": "clubelo", "dpf.operation": "bulk-arrow-append"}
     connect.assert_not_called()
 
 

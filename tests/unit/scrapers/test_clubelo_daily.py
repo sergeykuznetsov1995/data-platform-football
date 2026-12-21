@@ -819,3 +819,68 @@ def test_store_fixtures_present_by_rating_date():
     )
     writer.scan_keys.return_value = pa.table({"rating_date": pa.array([], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).fixtures_present(RATING_DATE) is False
+
+
+def test_snapshot_counts_window_scan_and_idempotent_replace_on_sqlcatalog(tmp_path):
+    """snapshot_counts uses bounded window scan and replace_snapshot ignores fetched_at."""
+    from datetime import timedelta
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
+
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    cat_db = tmp_path / "cat.db"
+    writer = ClubEloIcebergWriter(
+        catalog_factory=lambda: SqlCatalog("win", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri()),
+    )
+    store = daily.IcebergDailyStore(writer)
+    store.ensure_tables()
+
+    def _snap_row(rdate, elo=1900, fetched=T0):
+        return {
+            "rating_date": rdate,
+            "page_created_at": T0,
+            "fetched_at": fetched,
+            "club_key": "Arsenal",
+            "slug": "Arsenal",
+            "name": "Arsenal",
+            "country": "ENG",
+            "level": 1,
+            "level_group": "Level 1",
+            "level_section": "England",
+            "rank": 1,
+            "elo": elo,
+            "elo_precise": 1900.1,
+            "golo": 2.0,
+            "elo_delta_1d_raw": "+0.00",
+            "is_provisional": False,
+            "model_version": "web-2026",
+            "_source": "clubelo_html",
+            "_ingested_at": fetched,
+            "_batch_id": f"b-{fetched.isoformat()}",
+        }
+
+    old_date = date(2026, 9, 1)
+    recent_date = date(2026, 9, 21)
+    store.replace_snapshot(old_date, [_snap_row(old_date)])
+    snaps_1 = len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots())
+
+    # Same data with newer fetched_at must be skipped idempotently (0 new snapshots).
+    store.replace_snapshot(old_date, [_snap_row(old_date, fetched=T0 + timedelta(hours=4))])
+    assert len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots()) == snaps_1
+
+    # Changed Elo on same date must commit a replacement.
+    store.replace_snapshot(old_date, [_snap_row(old_date, elo=1905, fetched=T0 + timedelta(hours=8))])
+    assert len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots()) > snaps_1
+
+    # Window misses old_date (> 14 days ago), so fallback scan_keys finds it.
+    with patch.object(writer, "scan_keys", wraps=writer.scan_keys) as spy_scan:
+        assert store.snapshot_counts(recent_date) == (None, 1)
+        assert spy_scan.call_count == 1
+
+    # Once recent_date and RATING_DATE are stored, bounded window finds (1, 1) without scan_keys.
+    store.replace_snapshot(recent_date, [_snap_row(recent_date)])
+    store.replace_snapshot(RATING_DATE, [_snap_row(RATING_DATE)])
+    with patch.object(writer, "scan_keys", wraps=writer.scan_keys) as spy_scan:
+        assert store.snapshot_counts(RATING_DATE) == (1, 1)
+        spy_scan.assert_not_called()

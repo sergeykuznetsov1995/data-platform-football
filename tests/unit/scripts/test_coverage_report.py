@@ -122,7 +122,7 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
     assert "| WhoScored | завершённый матч турнира класса A | ошибка: Access Denied: boom |" in markdown
     assert "| Transfermarkt | издание соревнования (live core) | 2 | 1 | 50.0% | 1 | 50.0% | 0 | нет данных |" in markdown
     assert "1 из 2 (50.0%)" in markdown
-    assert "| ClubElo | `bronze.clubelo_ratings` | 10 | 2 дат рейтинга | 2026-12-14 01:00 |" in markdown
+    assert "| ClubElo | `bronze.clubelo_rank_snapshot` | 10 | 2 дат рейтинга | 2026-12-14 01:00 |" in markdown
 
 
 def test_main_renders_saved_snapshot(tmp_path, capsys):
@@ -216,10 +216,10 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
     sofascore_identities = [ident for sql, ident in seen if "sofascore_" in sql]
     assert sofascore_identities == ["src_sofascore", "src_sofascore"]
 
-    clubelo_identities = [ident for sql, ident in seen if "clubelo_ratings" in sql]
+    clubelo_identities = [ident for sql, ident in seen if "clubelo_rank_snapshot" in sql]
     assert clubelo_identities == ["src_clubelo"]
 
     other_identities = [
-        ident for sql, ident in seen if "sofascore_" not in sql and "clubelo_ratings" not in sql
+        ident for sql, ident in seen if "sofascore_" not in sql and "clubelo_rank_snapshot" not in sql
     ]
     assert other_identities and all(ident is None for ident in other_identities)

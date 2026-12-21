@@ -1032,3 +1032,35 @@ def test_synthetic_watch_fixture_is_not_the_live_layout():
                    "rt", encoding="utf-8") as fh:
         with pytest.raises(LayoutChanged, match="F1"):
             parse_fixtures(fh.read())
+
+
+@pytest.mark.parametrize("img_tag", [
+    '<img alt="GER" src="/static/flags/deu.png" style="width:20px; opacity:0.8;">',
+    '<img src="/static/flags/deu.png" alt="GER" width="20" height="14" fetchpriority="low">',
+    '<img loading="lazy" alt="GER" src="/static/flags/deu.png">',
+])
+def test_elo_cell_lxml_accepts_reordered_or_extra_img_hints(ranking_html, img_tag):
+    old = '<img src="/static/flags/deu.png" alt="GER"  style="width:20px; opacity:0.8;">'
+    start = ranking_html.index("eloData = [")
+    assert old in ranking_html[start:]
+    changed = ranking_html[:start] + ranking_html[start:].replace(old, img_tag, 1)
+    page = parse_ranking(changed)
+    check_ranking(page)
+    assert page.rows[0]["country"] == "GER"
+    assert page.rows[0]["slug"] == "Bayern"
+    assert page.rows[0]["rank"] == 1
+
+
+@pytest.mark.parametrize("old, new", [
+    ('<td class="l">', '<td class="l x">'),
+    ('alt="GER"', ''),
+    ('src="/static/flags/deu.png"', 'src=""'),
+    ('<span class="min481">', '<span class="min641">'),
+    ('<small> 1 </small>', '<small> 1 </small>extra'),
+])
+def test_elo_cell_lxml_still_rejects_structural_drift(ranking_html, old, new):
+    start = ranking_html.index("eloData = [")
+    assert old in ranking_html[start:]
+    broken = ranking_html[:start] + ranking_html[start:].replace(old, new, 1)
+    with pytest.raises(LayoutChanged, match="C3 eloData row 0 club cell"):
+        parse_ranking(broken)

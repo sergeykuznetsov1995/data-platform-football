@@ -27,7 +27,6 @@ from scrapers.base.pyiceberg_writer import (
 logger = logging.getLogger(__name__)
 
 SNAPSHOT_SOURCE = "clubelo"
-SNAPSHOT_STAMP = {"dpf.source": SNAPSHOT_SOURCE, "dpf.operation": "bulk-arrow-append"}
 
 
 class ClubEloIcebergWriter(PyIcebergBronzeWriter):
