@@ -1,12 +1,13 @@
-"""ESPN history lane: past seasons on what the live lane leaves, every 30 min (#1509).
+"""ESPN history lane: past seasons on what the live lane leaves, every hour (#1509).
 
 Lives in ``deploy/espn/dags/`` next to ``dag_espn_current`` (the espn-live DAG
 folder, #1507), never in ``dags/``.  Paused on creation; the owner unpauses it.
 
-prepare -> run_history (up to 3 min deep on even ticks, then history within the same 12 min).  The logic is ``scrapers.espn.history``: one run walks
-the queue ``iceberg.ops.espn_history_queue_v1`` until it is empty, the time
-budget (12 min from the DAG run start) ends, the live lane has a debt, the gate closes the
-``history`` lane or the stop file appears; each of those is a clean end.
+prepare -> run_history (up to 3 min deep first, then history within the same 42 min).
+The logic is ``scrapers.espn.history``: one run walks the queue
+``iceberg.ops.espn_history_queue_v1`` until it is empty, the time budget
+(42 min from the DAG run start) ends, the live lane has a debt, the gate closes
+the ``history`` lane or the stop file appears; each of those is a clean end.
 Never ahead of the live lane: its own pool ``espn_history`` (1 slot),
 ``priority_weight=1`` with ``weight_rule="absolute"`` and the ``history``
 lane of the gate (only what the live share leaves, frozen first).
@@ -29,19 +30,19 @@ from airflow.operators.python import PythonOperator
 logger = logging.getLogger(__name__)
 
 DAG_ID = "dag_espn_history"
-SCHEDULE = "7,37 * * * *"
+SCHEDULE = "7 * * * *"
 # Pool of the history lane; created by the espn-live delivery from pools.json.
 HISTORY_POOL = "espn_history"
 RUN_TASK_ID = "run_history"
-# The whole DAG run ends within DAGRUN_TIMEOUT of its start: >= 10 min (2 ticks
-# of the */5 delivery cron) before the next run, else busy_reason starves the
-# espn-live delivery.  The budget counts from the DAG run start (prepare and
-# queueing included) and leaves room for the write after it; the timeouts are
-# the backstop.
-BUDGET = timedelta(minutes=12)
+# The whole DAG run ends within DAGRUN_TIMEOUT (48 min) of its :07 start: >= 12 min
+# (>= 2 ticks of the */5 delivery cron) before the next hourly run at :07, else
+# busy_reason starves the espn-live delivery.  The 42-min budget counts from the
+# DAG run start (prepare and queueing included) and leaves room for the trailing
+# write after it; the timeouts are the backstop.
+BUDGET = timedelta(minutes=42)
 DEEP_BUDGET = timedelta(minutes=3)
-TASK_TIMEOUT = timedelta(minutes=18)
-DAGRUN_TIMEOUT = timedelta(minutes=20)
+TASK_TIMEOUT = timedelta(minutes=47)
+DAGRUN_TIMEOUT = timedelta(minutes=48)
 
 DEFAULT_ARGS: dict[str, Any] = {
     "owner": "data-platform",
@@ -112,11 +113,6 @@ def _run_start(context: dict[str, Any]) -> datetime:
     return start.astimezone(timezone.utc)
 
 
-def _should_run_deep(context: dict[str, Any]) -> bool:
-    """Run deep on the first half of each hour (:00/:07); odd ticks give history the full budget."""
-    return _run_start(context).minute < 30
-
-
 def run_history(**context: Any) -> dict[str, Any]:
     from scrapers.espn import history, ready_replace
     from scrapers.espn.denominator import load_denominator
@@ -129,14 +125,11 @@ def run_history(**context: Any) -> dict[str, Any]:
     client = None
     try:
         run_deadline = _run_start(context) + BUDGET
-        if _should_run_deep(context):
-            try:
-                deep_report = _run_deep(trino, context)
-            except Exception as exc:
-                logger.exception("ESPN deep stage failed; history continues within its original deadline")
-                deep_report = {"reason": "error", "error_type": type(exc).__name__}
-        else:
-            deep_report = {"reason": "alternating_tick"}
+        try:
+            deep_report = _run_deep(trino, context)
+        except Exception as exc:
+            logger.exception("ESPN deep stage failed; history continues within its original deadline")
+            deep_report = {"reason": "error", "error_type": type(exc).__name__}
         client = _client()
         run = history.run_history(
             client=client,
@@ -151,11 +144,8 @@ def run_history(**context: Any) -> dict[str, Any]:
             child_trino_factory=_trino,
             replace_frame=ready_replace.replace_ready_frame,
         )
-        if (
-            deep_report.get("reason") == "alternating_tick"
-            and run.reason == history.IDLE
-            and datetime.now(timezone.utc) < run_deadline
-        ):
+        run_dict = run.as_dict()
+        if run_dict.get("reason") == history.IDLE and datetime.now(timezone.utc) < run_deadline:
             try:
                 deep_report = _run_deep(trino, context, deadline=run_deadline)
             except Exception as exc:
@@ -166,12 +156,12 @@ def run_history(**context: Any) -> dict[str, Any]:
             _close_resource(client)
         finally:
             _close_resource(trino)
-    logger.info("ESPN history: %s", run.as_dict())
-    return {**run.as_dict(), "deep": deep_report}
+    logger.info("ESPN history: %s", run_dict)
+    return {**run_dict, "deep": deep_report}
 
 
 def _run_deep(trino, context, *, deadline: datetime | None = None):
-    """At most 3 of the shared 12 minutes on even ticks (or remaining time when history is idle).
+    """At most 3 of the shared 42 minutes at run start (or remaining time when history is idle).
 
     Keeping this inside the existing task also keeps delivery's active-DAG
     guard and the background pool effective. No additional DAG or workers.
