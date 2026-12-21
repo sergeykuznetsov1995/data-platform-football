@@ -26,12 +26,15 @@ def _selector_for(user):
     return None
 
 
-def _table_rule_for(rules, user, table):
+def _table_rule_for(rules, user, table, schema="bronze", catalog="iceberg", group=None):
     for rule in rules["tables"]:
-        fields = {"user": user, "catalog": "iceberg", "schema": "bronze", "table": table}
+        if "group" in rule:
+            if group is None or not re.fullmatch(rule["group"], group):
+                continue
+        fields = {"user": user, "catalog": catalog, "schema": schema, "table": table}
         if all(re.fullmatch(rule.get(key, ".*"), value) for key, value in fields.items()):
             return rule
-    raise AssertionError(f"no table rule for {user} on {table}")
+    raise AssertionError(f"no table rule for {user} on {catalog}.{schema}.{table}")
 
 
 @pytest.mark.unit
@@ -60,28 +63,48 @@ def test_source_user_may_write_like_airflow(source):
         )
         assert re.fullmatch(first["user"], user), f"{user} not in rules.{section}"
         assert re.fullmatch(first["user"], "airflow")
-    # humans and unapproved src_* names must not match the machine regex
-    machine = next(r for r in rules["tables"] if r.get("user", "").startswith("airflow|"))
+    # humans and unapproved src_* names must not match any machine regex
+    machine_rules = [r for r in rules["tables"] if "user" in r]
+    assert len(machine_rules) >= 2
     for stranger in ("sergey", "src_alice", "src_fbref2", "xsrc_fbref"):
-        assert not re.fullmatch(machine["user"], stranger), stranger
+        for machine in machine_rules:
+            assert not re.fullmatch(machine["user"], stranger), stranger
         sel = _selector_for(stranger)
         assert sel is None or sel["group"] == "humans", stranger
 
 
 @pytest.mark.unit
-def test_fotmob_definer_owners_can_share_views():
+def test_pipeline_definer_owners_can_share_iceberg_views():
     rules = json.loads((TRINO / "rules.json").read_text())
+    expected_privs = [
+        "SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT",
+    ]
+    pipeline_users = ["airflow", *(f"src_{s}" for s in SOURCES)]
+    targets = [
+        ("bronze", "fotmob_ingest_manifest"),
+        ("bronze", "whoscored_player_profile_versions"),
+        ("bronze", "espn_schedule"),
+        ("silver", "fotmob_match_player_stats_a"),
+        ("silver", "whoscored_matches"),
+        ("ops", "fotmob_reader_state"),
+    ]
+    for schema, table in targets:
+        for user in pipeline_users:
+            rule = _table_rule_for(rules, user, table, schema=schema)
+            assert rule["catalog"] == "iceberg"
+            assert rule["privileges"] == expected_privs
+        for user in ("superset", "openmetadata", "sergey", "analyst_svc"):
+            assert "GRANT_SELECT" not in _table_rule_for(rules, user, table, schema=schema)["privileges"]
+        admin_rule = _table_rule_for(rules, "sergey", table, schema=schema, group="platform-admins")
+        assert admin_rule["privileges"] == ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]
+    # GRANT_SELECT is scoped to iceberg only — never system tables.
     for user in ("airflow", "src_fotmob"):
-        rule = _table_rule_for(rules, user, "fotmob_ingest_manifest")
-        assert {key: rule.get(key) for key in ("user", "catalog", "schema", "table")} == {
-            "user": "airflow|src_fotmob", "catalog": "iceberg", "schema": "bronze", "table": "fotmob_.*",
-        }
-        assert rule["privileges"] == [
-            "SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT",
-        ]
-    for user in ("superset", "sergey", "src_fbref"):
-        assert "GRANT_SELECT" not in _table_rule_for(rules, user, "fotmob_ingest_manifest")["privileges"]
-    assert "GRANT_SELECT" not in _table_rule_for(rules, "airflow", "fbref_matches")["privileges"]
+        system_rule = _table_rule_for(rules, user, "queries", schema="runtime", catalog="system")
+        assert "GRANT_SELECT" not in system_rule["privileges"]
+    # Analysts can read silver views but still have zero direct privileges on bronze/ops.
+    assert _table_rule_for(rules, "analyst_svc", "fotmob_match_player_stats", schema="silver")["privileges"] == ["SELECT"]
+    assert _table_rule_for(rules, "analyst_svc", "fotmob_reader_state", schema="ops")["privileges"] == []
+    assert _table_rule_for(rules, "analyst_svc", "whoscored_player_profile_versions", schema="bronze")["privileges"] == []
 
 
 SCRIPT = ROOT / "scripts" / "trino" / "sync_source_users.sh"
