@@ -416,21 +416,21 @@ def test_store_replace_snapshot_uses_replace_scope():
     assert spec.min_replace_ratio == daily.MIN_REPLACE_RATIO
 
 
-def test_store_merge_results_single_date_delegates_to_commit_batch():
+def test_store_merge_results_delegates_to_commit_upsert_scopes():
     writer = MagicMock()
     rows = [
         {"match_date": RATING_DATE, "home_key": "a", "away_key": "~COL:Jaguares",
          "home_rank": None, "away_rank": 12, "is_final": False, "_batch_id": "b-res"},
     ]
     daily.IcebergDailyStore(writer).merge_results(rows)
-    writer.commit_batch.assert_called_once()
-    sent_rows, spec = writer.commit_batch.call_args.args
-    assert sent_rows == rows
-    assert (spec.database, spec.table, spec.mode, spec.natural_key) == (
-        "bronze", "clubelo_result", "upsert_scope", ("match_date", "home_key", "away_key")
+    writer.commit_upsert_scopes.assert_called_once()
+    (scopes,) = writer.commit_upsert_scopes.call_args.args
+    kwargs = writer.commit_upsert_scopes.call_args.kwargs
+    assert scopes == [({"match_date": RATING_DATE}, rows)]
+    assert (kwargs["database"], kwargs["table"], kwargs["natural_key"], kwargs["source"], kwargs["batch_id"]) == (
+        "bronze", "clubelo_result", ("match_date", "home_key", "away_key"), "clubelo", "b-res"
     )
-    assert dict(spec.scope_filter) == {"match_date": RATING_DATE}
-    assert spec.source == "clubelo"
+    assert "fetched_at" in kwargs["compare_ignore_columns"]
 
 
 def test_store_merge_results_multi_date_is_atomic_on_sqlcatalog(tmp_path):
@@ -529,6 +529,25 @@ def test_store_merge_results_multi_date_is_atomic_on_sqlcatalog(tmp_path):
     for snap in writer.load_table("bronze", daily.RESULT_TABLE).snapshots():
         assert snap.summary.additional_properties["dpf.source"] == "clubelo"
         assert snap.summary.additional_properties["dpf.operation"] == "upsert-scope"
+
+    # Re-merging identical rows with newer fetched_at is idempotent (0 new snapshots).
+    from datetime import timedelta
+
+    snaps_before = len(writer.load_table("bronze", daily.RESULT_TABLE).snapshots())
+    t1 = T0 + timedelta(hours=4)
+
+    def _row_later(mdate, home, away, *, is_final, game_delta, rdate, batch_id):
+        row = _row(mdate, home, away, is_final=is_final, game_delta=game_delta, rdate=rdate, batch_id=batch_id)
+        row["fetched_at"] = t1
+        row["_ingested_at"] = t1
+        return row
+
+    store.merge_results([
+        _row_later(d1, "C", "D", is_final=True, game_delta=3.0, rdate=rdate2, batch_id="b3"),
+        _row_later(d2, "E", "F", is_final=True, game_delta=4.0, rdate=rdate2, batch_id="b3"),
+        _row_later(d3, "G", "H", is_final=False, game_delta=None, rdate=rdate2, batch_id="b3"),
+    ])
+    assert len(writer.load_table("bronze", daily.RESULT_TABLE).snapshots()) == snaps_before
 
 
 def test_store_snapshot_counts_same_and_previous():
