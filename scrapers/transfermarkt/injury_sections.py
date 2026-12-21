@@ -727,13 +727,30 @@ def _club_absences(soup, club):
     return absences, risks, injured
 
 
+def _episode_rank(record):
+    return (
+        record.get("until_date") or "",
+        record.get("days") if record.get("days") is not None else -1,
+        record.get("games_missed") if record.get("games_missed") is not None else -1,
+        record.get("injury_id") or record.get("absence_id") or 0,
+        json.dumps(record, sort_keys=True),
+    )
+
+
 def _unique(entity, records):
     columns = tuple(k for k in TABLES[entity].natural_key if k != "observed_at")
     by_key = {}
     for record in records:
         key = tuple(record[k] for k in columns)
-        if by_key.setdefault(key, record) != record:
-            raise InjurySectionError("conflicting_observation_key")
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = record
+        elif existing != record:
+            if entity in (_HISTORY, _ABSENCE_HISTORY):
+                if _episode_rank(record) > _episode_rank(existing):
+                    by_key[key] = record
+            else:
+                raise InjurySectionError("conflicting_observation_key")
     return list(by_key.values())
 
 
