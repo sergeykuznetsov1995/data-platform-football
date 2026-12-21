@@ -2382,16 +2382,36 @@ class WhoScoredRepository:
         columns: Sequence[str],
         *,
         scope_filter: Mapping[str, Any] | None = None,
+        in_filters: Mapping[str, Sequence[Any]] | None = None,
     ) -> tuple[Optional[pa.Table], list[str], list[str], int]:
         available = {field.name for field in target.schema().fields}
         if scope_filter and any(col not in available for col in scope_filter):
             return None, [], [], 0
+        filter_exprs = []
+        if scope_filter:
+            filter_exprs.append(scope_filter_expression(scope_filter))
+        if in_filters:
+            from pyiceberg.expressions import In
+
+            for col, values in in_filters.items():
+                if col not in available:
+                    return None, [], [], 0
+                deduped = list(dict.fromkeys(values))
+                if not deduped:
+                    return None, [], [], 0
+                filter_exprs.append(In(col, deduped))
+        row_filter = None
+        if len(filter_exprs) == 1:
+            row_filter = filter_exprs[0]
+        elif len(filter_exprs) > 1:
+            from pyiceberg.expressions import And
+
+            row_filter = filter_exprs[0]
+            for expr in filter_exprs[1:]:
+                row_filter = And(row_filter, expr)
         requested = list(dict.fromkeys(columns))
         present = [col for col in requested if col in available]
         missing = [col for col in requested if col not in available]
-        row_filter = (
-            scope_filter_expression(scope_filter) if scope_filter else None
-        )
         if present:
             scan = (
                 target.scan(
@@ -2416,12 +2436,13 @@ class WhoScoredRepository:
         columns: Sequence[str],
         *,
         scope_filter: Mapping[str, Any] | None = None,
+        in_filters: Mapping[str, Sequence[Any]] | None = None,
     ) -> list[dict[str, Any]]:
         target, _ = self._load_table_with_snapshot_id(table)
         if target is None:
             return []
         arrow_tbl, _req, missing, num_rows = self._scan_target_projected_arrow(
-            target, columns, scope_filter=scope_filter
+            target, columns, scope_filter=scope_filter, in_filters=in_filters
         )
         if arrow_tbl is None:
             if num_rows == 0:
@@ -2429,6 +2450,42 @@ class WhoScoredRepository:
             template = {col: None for col in missing}
             return [dict(template) for _ in range(num_rows)]
         return self._arrow_to_rows(arrow_tbl, missing)
+
+    def _count_batch_ids_pyiceberg(
+        self,
+        table: str,
+        batch_col: str,
+        batch_ids: Sequence[str],
+        *,
+        scope_filter: Mapping[str, Any] | None = None,
+    ) -> dict[str, int]:
+        wanted_list = list(
+            dict.fromkeys(str(b) for b in batch_ids if b is not None)
+        )
+        if not wanted_list:
+            return {}
+        target, _ = self._load_table_with_snapshot_id(table)
+        if target is None:
+            return {}
+        arrow_tbl, _req, _missing, num_rows = self._scan_target_projected_arrow(
+            target,
+            (batch_col,),
+            scope_filter=scope_filter,
+            in_filters={batch_col: wanted_list},
+        )
+        if arrow_tbl is None or num_rows == 0:
+            return {}
+        wanted_set = set(wanted_list)
+        counts: dict[str, int] = {}
+        vc = pc.value_counts(arrow_tbl[batch_col].combine_chunks())
+        for val, cnt in zip(
+            vc.field("values").to_pylist(), vc.field("counts").to_pylist()
+        ):
+            if val is not None:
+                sval = str(val)
+                if sval in wanted_set:
+                    counts[sval] = int(cnt)
+        return counts
 
     def _scan_unique_arrow_columns(
         self,
@@ -3212,83 +3269,92 @@ class WhoScoredRepository:
                 player_ids.update(scope_players)
                 continue
 
+            has_legacy = (
+                self.has_physical_legacy_rows(league, season)
+                if (not match_batches or stage_batch is None or not preview_batches)
+                else False
+            )
+
             scope_players = set()
-            for tbl in (
-                "whoscored_lineups",
-                "whoscored_player_match_stats",
-                "whoscored_events",
-            ):
-                cols = self._scan_unique_arrow_columns(
-                    tbl,
-                    ("game_id", "player_id", "_game_batch_id"),
+            if match_batches or has_legacy:
+                for tbl in (
+                    "whoscored_lineups",
+                    "whoscored_player_match_stats",
+                    "whoscored_events",
+                ):
+                    cols = self._scan_unique_arrow_columns(
+                        tbl,
+                        ("game_id", "player_id", "_game_batch_id"),
+                        scope_filter=scope,
+                    )
+                    for raw_gid, raw_pid, gb in zip(
+                        cols["game_id"], cols["player_id"], cols["_game_batch_id"]
+                    ):
+                        if raw_pid is None or raw_gid is None:
+                            continue
+                        gid = int(raw_gid)
+                        if (gb is not None and match_batches.get(gid) == gb) or (
+                            gb is None and gid not in match_batches
+                        ):
+                            scope_players.add(int(raw_pid))
+
+                sub_cols = self._scan_unique_arrow_columns(
+                    "whoscored_substitutions",
+                    ("game_id", "player_id", "related_player_id", "_game_batch_id"),
                     scope_filter=scope,
                 )
-                for raw_gid, raw_pid, gb in zip(
-                    cols["game_id"], cols["player_id"], cols["_game_batch_id"]
+                for raw_gid, raw_pid, raw_rel, gb in zip(
+                    sub_cols["game_id"],
+                    sub_cols["player_id"],
+                    sub_cols["related_player_id"],
+                    sub_cols["_game_batch_id"],
                 ):
-                    if raw_pid is None or raw_gid is None:
+                    if raw_gid is None:
                         continue
                     gid = int(raw_gid)
                     if (gb is not None and match_batches.get(gid) == gb) or (
                         gb is None and gid not in match_batches
                     ):
-                        scope_players.add(int(raw_pid))
+                        if raw_pid is not None:
+                            scope_players.add(int(raw_pid))
+                        if raw_rel is not None:
+                            scope_players.add(int(raw_rel))
 
-            sub_cols = self._scan_unique_arrow_columns(
-                "whoscored_substitutions",
-                ("game_id", "player_id", "related_player_id", "_game_batch_id"),
-                scope_filter=scope,
-            )
-            for raw_gid, raw_pid, raw_rel, gb in zip(
-                sub_cols["game_id"],
-                sub_cols["player_id"],
-                sub_cols["related_player_id"],
-                sub_cols["_game_batch_id"],
-            ):
-                if raw_gid is None:
-                    continue
-                gid = int(raw_gid)
-                if (gb is not None and match_batches.get(gid) == gb) or (
-                    gb is None and gid not in match_batches
-                ):
-                    if raw_pid is not None:
-                        scope_players.add(int(raw_pid))
-                    if raw_rel is not None:
-                        scope_players.add(int(raw_rel))
-
-            stage_cols = self._scan_unique_arrow_columns(
-                "whoscored_player_stage_stats",
-                ("player_id", "_scope_batch_id"),
-                scope_filter=scope,
-            )
-            for raw_pid, sb in zip(
-                stage_cols["player_id"], stage_cols["_scope_batch_id"]
-            ):
-                if raw_pid is None:
-                    continue
-                if (stage_batch is not None and sb == stage_batch) or (
-                    stage_batch is None and sb is None
-                ):
-                    scope_players.add(int(raw_pid))
-
-            for tbl in ("whoscored_missing_players", "whoscored_preview_lineups"):
-                p_cols = self._scan_unique_arrow_columns(
-                    tbl,
-                    ("game_id", "player_id", "_preview_batch_id"),
+            if stage_batch is not None or has_legacy:
+                stage_cols = self._scan_unique_arrow_columns(
+                    "whoscored_player_stage_stats",
+                    ("player_id", "_scope_batch_id"),
                     scope_filter=scope,
                 )
-                for raw_gid, raw_pid, pb in zip(
-                    p_cols["game_id"],
-                    p_cols["player_id"],
-                    p_cols["_preview_batch_id"],
+                for raw_pid, sb in zip(
+                    stage_cols["player_id"], stage_cols["_scope_batch_id"]
                 ):
-                    if raw_pid is None or raw_gid is None:
+                    if raw_pid is None:
                         continue
-                    gid = int(raw_gid)
-                    if (pb is not None and preview_batches.get(gid) == pb) or (
-                        pb is None and gid not in preview_batches
+                    if (stage_batch is not None and sb == stage_batch) or (
+                        stage_batch is None and sb is None
                     ):
                         scope_players.add(int(raw_pid))
+
+            if preview_batches or has_legacy:
+                for tbl in ("whoscored_missing_players", "whoscored_preview_lineups"):
+                    p_cols = self._scan_unique_arrow_columns(
+                        tbl,
+                        ("game_id", "player_id", "_preview_batch_id"),
+                        scope_filter=scope,
+                    )
+                    for raw_gid, raw_pid, pb in zip(
+                        p_cols["game_id"],
+                        p_cols["player_id"],
+                        p_cols["_preview_batch_id"],
+                    ):
+                        if raw_pid is None or raw_gid is None:
+                            continue
+                        gid = int(raw_gid)
+                        if (pb is not None and preview_batches.get(gid) == pb) or (
+                            pb is None and gid not in preview_batches
+                        ):
+                            scope_players.add(int(raw_pid))
 
             self._roster_scope_cache[scope_key] = (
                 fingerprint,
@@ -5545,30 +5611,25 @@ class WhoScoredRepository:
     def _profile_batch_counts_pyiceberg(
         self, table: str, batch_ids: Sequence[str]
     ) -> dict[str, int]:
-        wanted = set(batch_ids)
-        if not wanted or not self._iceberg_table_exists(table):
-            return {}
-        counts: dict[str, int] = {}
-        for item in self._scan_projected(table, ("_profile_batch_id",)):
-            bid = item.get("_profile_batch_id")
-            if bid in wanted:
-                sbid = str(bid)
-                counts[sbid] = counts.get(sbid, 0) + 1
-        return counts
+        return self._count_batch_ids_pyiceberg(
+            table, "_profile_batch_id", batch_ids
+        )
 
     def _profile_version_identities_pyiceberg(
         self, batch_ids: Sequence[str]
     ) -> list[tuple[str, int, str, str, int]]:
-        wanted = set(batch_ids)
-        if not wanted or not self._iceberg_table_exists(PROFILE_VERSIONS_TABLE):
+        wanted = list(dict.fromkeys(str(b) for b in batch_ids if b is not None))
+        if not wanted:
             return []
+        wanted_set = set(wanted)
         grouped: dict[tuple[str, int, str, str], int] = {}
         for item in self._scan_projected(
             PROFILE_VERSIONS_TABLE,
             ("_profile_batch_id", "player_id", "payload_sha256", "parser_version"),
+            in_filters={"_profile_batch_id": wanted},
         ):
             bid = item.get("_profile_batch_id")
-            if bid not in wanted:
+            if bid not in wanted_set:
                 continue
             key = (
                 str(bid),
@@ -5683,6 +5744,7 @@ class WhoScoredRepository:
                     "participations_count",
                 ),
                 scope_filter={"state": "success"},
+                in_filters={"_profile_batch_id": list(wanted_set)},
             ):
                 bid = item.get("_profile_batch_id")
                 if bid not in wanted_set:
@@ -7807,15 +7869,37 @@ class WhoScoredRepository:
     def has_physical_legacy_rows(self, league: str, season: str) -> bool:
         """Return True when the scope partition still has pre-V2 rows (0 manifest polls)."""
         if self.uses_pyiceberg:
+            from pyiceberg.expressions import And, IsNull
+
+            scope_expr = scope_filter_expression(
+                {"league": league, "season": season}
+            )
             for table, batch_col in _LEGACY_SCOPE_TABLE_BATCH_COLUMNS.items():
-                if not self._iceberg_table_exists(table):
+                target, _ = self._load_table_with_snapshot_id(table)
+                if target is None:
                     continue
-                scanned = self._scan_projected(
-                    table,
-                    (batch_col,),
-                    scope_filter={"league": league, "season": season},
-                )
-                if any(r.get(batch_col) is None for r in scanned):
+                available = {f.name for f in target.schema().fields}
+                if "league" not in available or "season" not in available:
+                    continue
+                if batch_col not in available:
+                    if (
+                        target.scan(row_filter=scope_expr, limit=1)
+                        .to_arrow()
+                        .num_rows
+                        > 0
+                    ):
+                        return True
+                    continue
+                if (
+                    target.scan(
+                        row_filter=And(scope_expr, IsNull(batch_col)),
+                        selected_fields=(batch_col,),
+                        limit=1,
+                    )
+                    .to_arrow()
+                    .num_rows
+                    > 0
+                ):
                     return True
             return False
         tables = tuple(
@@ -10426,20 +10510,12 @@ class WhoScoredRepository:
         if not batch_ids:
             return {}
         if self.uses_pyiceberg:
-            if not self._iceberg_table_exists(table):
-                return {}
-            wanted = set(batch_ids)
-            counts: dict[str, int] = {}
-            for r in self._scan_projected(
+            return self._count_batch_ids_pyiceberg(
                 table,
-                ("_game_batch_id",),
+                "_game_batch_id",
+                batch_ids,
                 scope_filter={"league": league, "season": season},
-            ):
-                bid = r.get("_game_batch_id")
-                if bid in wanted:
-                    sbid = str(bid)
-                    counts[sbid] = counts.get(sbid, 0) + 1
-            return counts
+            )
         if not self.trino.table_exists(self.schema, table):
             return {}
         values = ",".join(_sql_string(value) for value in batch_ids)
@@ -10591,6 +10667,7 @@ class WhoScoredRepository:
                         "entity_counts_json",
                     ),
                     scope_filter={"league": lg, "season": sn, "state": "success"},
+                    in_filters={"batch_id": list(wanted_bids)},
                 ):
                     if r.get("batch_id") in wanted_bids:
                         manifest_rows.append(

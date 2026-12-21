@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 import sys
 import time
 from datetime import datetime, timezone
@@ -126,6 +128,21 @@ def run_chunk(*, catalog, repository, checkpoint, service_cls, enabled,
             roster_binder(None)
 
 
+def _source_circuit_open_until(now_ts: float) -> float | None:
+    path = os.environ.get("WHOSCORED_SOURCE_CIRCUIT_PATH", "").strip()
+    if not path or not Path(path).exists():
+        return None
+    try:
+        from .source_circuit import SharedSourceCircuit
+
+        snap = SharedSourceCircuit(path, clock=lambda: now_ts).snapshot()
+    except Exception:
+        return None
+    if snap.state == "open" and snap.not_before and snap.not_before > now_ts:
+        return float(snap.not_before)
+    return None
+
+
 def _run_chunk_with_repository(
     *,
     catalog,
@@ -186,6 +203,13 @@ def _run_chunk_with_repository(
                     )
                 ended = (season.end is not None and season.end < moment.date()) or season.is_active is False
                 feeds_due = ended and not final_feeds(repository, season, moment=moment)
+                feeds_allowed = getattr(checkpoint, "feeds_due_allowed", None)
+                if (
+                    feeds_due
+                    and callable(feeds_allowed)
+                    and not feeds_allowed(item["key"], now=clock().timestamp())
+                ):
+                    feeds_due = False
             refresh_deferred = (not schedule_due and not (matches or players or previews or feeds_due)
                                 and item["coverage"].get("deferred_stages", 0) > 0
                                 and checkpoint.deferred_refresh_due(
@@ -195,6 +219,19 @@ def _run_chunk_with_repository(
             if not (schedule_due or matches or players or previews or feeds_due):
                 failed = False
                 continue
+            if feeds_due and not (schedule_due or matches or players or previews):
+                open_until = _source_circuit_open_until(clock().timestamp())
+                if open_until is not None:
+                    defer_feeds = getattr(checkpoint, "defer_feeds", None)
+                    if callable(defer_feeds):
+                        defer_feeds(
+                            item["key"],
+                            token,
+                            now=clock().timestamp(),
+                            until=open_until,
+                        )
+                    failed = False
+                    continue
             with service_cls(season, catalog=catalog, repository=repository) as service:
                 try:
                     service.probe_egress()
@@ -242,10 +279,42 @@ def _run_chunk_with_repository(
                         if feeds_due:
                             result = service.sync_stage_feeds()
                             consume(result)
+                            meta = getattr(result, "metadata", None) or {}
+                            checked_feeds = result.skipped == 0 and bool(
+                                meta.get("stage_xg_checked")
+                            )
+                            if checked_feeds:
+                                clear_feeds = getattr(
+                                    checkpoint, "clear_feeds_redirect", None
+                                )
+                                if callable(clear_feeds):
+                                    clear_feeds(item["key"], token)
+                            elif meta.get("stage_xg_redirected") or meta.get(
+                                "stage_xg_shrink_retained"
+                            ):
+                                defer_feeds = getattr(checkpoint, "defer_feeds", None)
+                                if callable(defer_feeds):
+                                    defer_feeds(
+                                        item["key"],
+                                        token,
+                                        now=clock().timestamp(),
+                                        redirected=True,
+                                    )
+                            elif meta.get("stage_xg_deferred") or result.skipped:
+                                now_ts = clock().timestamp()
+                                open_until = _source_circuit_open_until(now_ts)
+                                if open_until is not None:
+                                    defer_feeds = getattr(checkpoint, "defer_feeds", None)
+                                    if callable(defer_feeds):
+                                        defer_feeds(
+                                            item["key"],
+                                            token,
+                                            now=now_ts,
+                                            until=open_until,
+                                        )
                             # A re-commit of retained/absent stages checks nothing new;
                             # counting it as work re-selects the scope every 30 s.
-                            did_work = did_work or (result.skipped == 0 and bool(
-                                result.metadata.get("stage_xg_checked")))
+                            did_work = did_work or checked_feeds
                 finally:
                     if collect_traffic is not None:
                         if sys.exc_info()[0] is not None:
