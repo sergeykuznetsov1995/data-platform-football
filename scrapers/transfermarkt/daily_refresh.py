@@ -122,6 +122,7 @@ class ScanSummary:
     stopped_reason: str | None
     requests: int
     provider_metered_bytes: int
+    players_missing: int = 0
 
 
 @dataclass(frozen=True)
@@ -441,6 +442,7 @@ def scan_player_signals(
     players_changed = 0
     players_unchanged = 0
     players_seeded = 0
+    players_missing = 0
     packet_errors = 0
     stopped_reason: str | None = None
     started_monotonic = time.monotonic()
@@ -495,7 +497,9 @@ def scan_player_signals(
 
             payload = _decode_packet_payload(outcome, raw_store)
             try:
-                signals = parse_player_signals(payload, expected_ids=packet.player_ids)
+                signals = parse_player_signals(
+                    payload, expected_ids=packet.player_ids, allow_missing=True
+                )
             except (TmapiSchemaError, ValueError, TypeError, json.JSONDecodeError) as exc:
                 logger.warning(
                     "Invalid tmapi signal payload on packet %s: %s",
@@ -511,7 +515,29 @@ def scan_player_signals(
             players_map = state["players"]
             queue_map = state["changed_queue"]
 
+            missing_ids = [pid for pid in packet.player_ids if pid not in signals]
+            if missing_ids:
+                logger.warning(
+                    "Packet %s omitted %s player IDs (sample=%s)",
+                    packet.packet_index,
+                    len(missing_ids),
+                    missing_ids[:10],
+                )
+
             for pid in packet.player_ids:
+                if pid not in signals:
+                    prev = players_map.get(pid)
+                    tombstone = dict(prev) if isinstance(prev, Mapping) else {"signature": None}
+                    tombstone.update(
+                        {
+                            "scanned_at": scanned_at,
+                            "raw_capture_id": getattr(outcome, "raw_capture_id", None),
+                            "missing_in_tmapi": True,
+                        }
+                    )
+                    players_map[pid] = tombstone
+                    players_missing += 1
+                    continue
                 signal = signals[pid]
                 prev = players_map.get(pid)
                 reasons = diff_player_signal(prev, signal, seed_only=seed_only)
@@ -567,6 +593,7 @@ def scan_player_signals(
         stopped_reason=stopped_reason,
         requests=int(snap.get("requests", 0)),
         provider_metered_bytes=int(snap.get("provider_metered_bytes", 0)),
+        players_missing=players_missing,
     )
 
 

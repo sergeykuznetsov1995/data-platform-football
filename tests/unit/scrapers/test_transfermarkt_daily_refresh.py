@@ -277,6 +277,47 @@ def test_scan_player_signals_persists_before_stream_pause_and_resumes_cleanly(tm
     assert st["fresh_players"] == 2 and st["changed_queue_players"] == 1
 
 
+def test_scan_player_signals_marks_omitted_id_without_failing_packet(tmp_path):
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pids = list(rows_by_id)[:2]
+    missing_pid = "999999999"
+    universe = [
+        PlayerUniverseEntry(pids[0], "URU1", "2627", "2026", "84744"),
+        PlayerUniverseEntry(pids[1], "GB1", "2627", "2026", "631"),
+        PlayerUniverseEntry(missing_pid, "DE1", "2627", "2026", "27"),
+    ]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+
+    def serve_partial(_url: str, _label: str):
+        return {"success": True, "message": "OK", "data": [rows_by_id[pids[0]], rows_by_id[pids[1]]]}
+
+    client = _StubClient(raw_store, serve_partial)
+    now = datetime(2026, 12, 21, 20, 30, tzinfo=timezone.utc)
+    summary = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        cycle_id="scan-partial",
+        seed_only=True,
+        now=now,
+    )
+    assert summary.packet_errors == 0
+    assert summary.packets_fetched == 1
+    assert summary.players_scanned == 2
+    assert summary.players_seeded == 2
+    assert summary.players_missing == 1
+
+    persisted = load_daily_state(state_path)
+    assert persisted["changed_queue"] == {}
+    tombstone = persisted["players"][missing_pid]
+    assert tombstone["missing_in_tmapi"] is True
+    assert tombstone["scanned_at"]
+    assert filter_due_players(universe, persisted, now=now + timedelta(minutes=5)) == []
+
+
 def test_build_targeted_refresh_plan_and_commit_to_pyiceberg(tmp_path):
     # Check minimal endpoints by reason + calendar-year season compatibility + FENCED_MV_PLAYER_IDS safety
     mv_plan = build_targeted_refresh_plan(
