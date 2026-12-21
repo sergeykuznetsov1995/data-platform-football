@@ -350,7 +350,7 @@ def run_tournament_group(
 ) -> list[wave.TournamentOutcome]:
     """Return outcomes in plan order, carrying partial results on GroupRunError."""
     editions = _editions(works)
-    if hasattr(client, "attempt_journal"):
+    if hasattr(client, "gate"):
         client.run_id, client.task_id = run_id, task_id
     gate = None
     try:

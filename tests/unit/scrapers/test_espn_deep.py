@@ -509,25 +509,6 @@ def test_real_transport_stop_during_gate_wait(tmp_path):
         client.close()
 
 
-def test_cost_uses_attempts_even_without_request_ledger(runner, tmp_path):
-    from scrapers.espn.attempts import AttemptJournal
-    from scrapers.espn.transport_contracts import EndpointType
-    journal = AttemptJournal(tmp_path / "attempts.sqlite3")
-    runner.client.attempt_journal = journal
-    def interrupted(*args, **kwargs):
-        attempt = journal.begin(run_id="offline", task_id="run_deep", requested_at=runner.args["now_fn"](),
-                                origin="https://sports.core.api.espn.com", endpoint=EndpointType.PLAYS,
-                                lane="history", step=0)
-        journal.finish(attempt, status=503, timeout=False, http_ms=1, direct_bytes=123)
-        raise LaneClosed("stopped before retry ledger")
-
-    runner.client.fetch_json = interrupted
-    report = deep.run_deep(**runner.args)
-    assert report["requests"] == 1 and report["direct_bytes"] == 123
-    assert report["request_ledger_complete"] is False
-    assert report["retries"] is None
-
-
 @pytest.mark.parametrize("level,expected", [("light", None), ("full_without_xg", None), ("full_with_xg", 0.0)])
 def test_runner_xg_source_contract(runner, level, expected):
     original = runner.client.fetch_json
@@ -1130,13 +1111,6 @@ def test_unreadable_cached_player_body_is_fetched_again(runner, corruption):
     assert report["players_completed"] == 1 and report["players_failed"] == 0
     assert _player_urls(runner.client.calls) == target
     assert runner.conn.execute("SELECT * FROM iceberg.ops.espn_deep_player_retry_v1").fetchall() == []
-
-
-def test_deep_attempt_publication_never_waits_for_the_publish_lock(runner):
-    calls = []
-    runner.client.flush_attempts = lambda conn, **kwargs: calls.append(kwargs) or 0
-    deep.run_deep(**runner.args)
-    assert calls == [dict(blocking=False)]
 
 
 def test_deep_plan_sql_executes_in_duckdb_and_classifies_single_scan():

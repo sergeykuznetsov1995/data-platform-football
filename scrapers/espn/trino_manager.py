@@ -6,8 +6,8 @@ SeaweedFS S3 via ``PyIcebergBronzeWriter`` — zero Trino connections or queries
 are opened by ``dag_espn_current``, ``dag_espn_history``, or ``reparse_raw``.
 
 ``EspnTrinoTableManager`` remains available strictly for read-only DQ/host
-verification scripts (``criterion.py``, ``scripts/espn_history_host.py``,
-``measure_pace.py``) and emergency ``ESPN_BRONZE_WRITER=trino`` fallback.
+verification scripts (``criterion.py``, ``scripts/espn_history_host.py``) and
+emergency ``ESPN_BRONZE_WRITER=trino`` fallback.
 """
 
 from __future__ import annotations

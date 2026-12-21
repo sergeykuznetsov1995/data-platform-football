@@ -1390,15 +1390,15 @@ def test_moved_metadata_failure_keeps_existing_kickoff_and_unpublished_debt(tmp_
     assert not any('event=900002' in key for key, _ in client.calls)
 
 
-def test_finish_requests_never_waits_for_the_attempt_publish_lock(monkeypatch):
+def test_finish_requests_flushes_journal_and_raw_queue(monkeypatch):
     from types import SimpleNamespace
 
     calls = []
-    client = SimpleNamespace(ledger=(), flush=lambda: None,
-                             flush_attempts=lambda conn, **kwargs: calls.append(kwargs) or 0)
-    monkeypatch.setattr(wave, "flush_journal", lambda conn, rows: 0)
+    client = SimpleNamespace(ledger=("e1",), flush=lambda: calls.append("raw"))
+    monkeypatch.setattr(wave, "journal_rows", lambda entries, **kw: list(entries))
+    monkeypatch.setattr(wave, "flush_journal", lambda conn, rows: calls.append(("journal", rows)) or 1)
     wave.finish_requests(client, object(), run_id="r", task_id="run_tournament[1]")
-    assert calls == [dict(blocking=False)]
+    assert calls == [("journal", ["e1"]), "raw"]
 
 
 @pytest.mark.unit

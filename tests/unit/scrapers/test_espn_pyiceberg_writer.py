@@ -6,10 +6,10 @@ Covers:
    espn_match_lineup, espn_match_events, espn_plays), children-before-marker fencing,
    sibling preservation, summary=None child replacement, carry_deep_rows retention,
    and 0-snapshot idempotency on repeat.
-3. All 8 ops manifest/state/journal tables (espn_history_queue_v1, espn_depth_v1,
+3. All 7 ops manifest/state/journal tables (espn_history_queue_v1, espn_depth_v1,
    espn_deep_retry_v1, espn_deep_player_retry_v1, espn_recheck_v1,
-   espn_wave_tournament_v1 with DayTransform, espn_request_journal_v1,
-   espn_http_attempt_v1) via PyIceberg append / replace_scope / upsert_scope / scan_keys.
+   espn_wave_tournament_v1 with DayTransform, espn_request_journal_v1)
+   via PyIceberg append / replace_scope / upsert_scope / scan_keys.
 4. Exact SQL 3-valued NULL parity of recheck.plan_recheck against DuckDB SQL.
 5. End-to-end wave + grouped_wave, history + deep (including _qual duplicate retake),
    and reparse_raw (--write) with Trino completely blocked (0 Trino calls).
@@ -31,7 +31,6 @@ from pyiceberg.io.pyarrow import schema_to_pyarrow
 
 import scrapers.base.trino_manager as base_trino
 from scrapers.espn import (
-    attempts,
     bronze_schema,
     bronze_writer,
     deep,
@@ -480,29 +479,6 @@ def test_ops_manifests_queue_depths_retries_journals_and_attempts_on_sql_catalog
     assert journal.flush_journal(conn, journal.journal_rows([entry], run_id="w1", task_id="plan_wave")) == 1
     assert writer.pyiceberg_writer.scan_table("ops", "espn_request_journal_v1").num_rows == 1
 
-    # AttemptJournal incomplete -> complete upsert by attempt_id
-    aj = attempts.AttemptJournal(tmp_path / "attempts.sqlite3")
-    aid = aj.begin(
-        run_id="run-a",
-        task_id="task-a",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="live",
-        step=0,
-    )
-    assert aj.flush(conn, lane="live", measured=False) == 1
-    att_rows_1 = writer.pyiceberg_writer.scan_table("ops", "espn_http_attempt_v1").to_pylist()
-    assert len(att_rows_1) == 1 and att_rows_1[0]["complete"] is False
-
-    aj.finish(aid, status=200, timeout=False, http_ms=33.5, direct_bytes=4096)
-    assert aj.flush(conn, lane="live", measured=False) == 1
-    att_rows_2 = writer.pyiceberg_writer.scan_table("ops", "espn_http_attempt_v1").to_pylist()
-    assert len(att_rows_2) == 1
-    assert att_rows_2[0]["attempt_id"] == aid
-    assert att_rows_2[0]["complete"] is True and att_rows_2[0]["status"] == 200
-    assert aj.flush(conn, lane="live", measured=False) == 0
-
 
 def test_recheck_candidates_sql_parity_on_sql_catalog(tmp_path):
     """22-row edge-case matrix produces identical candidates in PyIceberg and DuckDB SQL."""
@@ -943,93 +919,6 @@ def test_combine_or_expressions_handles_1500_editions_without_recursion_error(tm
     kinds = {ed: {401221001: first_kind} for ed in editions}
     done = grouped_wave._journalled(writer, kinds)
     assert done[("eng.1", 2020)] == {}
-
-
-def test_attempt_journal_pyiceberg_scopes_by_run_and_lane_and_falls_back_to_attempt_id(
-    tmp_path, monkeypatch
-):
-    writer = _make_writer(tmp_path, subdir="attempts_scope")
-    conn = writer.connection
-    pyw = writer.pyiceberg_writer
-    aj = attempts.AttemptJournal(tmp_path / "attempts.sqlite3")
-    now = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
-
-    # Pre-seed a sibling row in the same lane with a different run_id to prove it stays untouched.
-    sibling_id = aj.begin(
-        run_id="run-existing",
-        task_id="task-existing",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="live",
-        step=0,
-    )
-    assert aj.flush(conn, lane="live", measured=False) == 1
-
-    # Record:
-    # - two rows sharing run_id="run-multi" on distinct lanes ("live" vs "history")
-    # - one row with run_id=None and one row with run_id="" on lane="live"
-    multi_live = aj.begin(
-        run_id="run-multi",
-        task_id="t1",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="live",
-        step=0,
-    )
-    multi_hist = aj.begin(
-        run_id="run-multi",
-        task_id="t2",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="history",
-        step=0,
-    )
-    no_run_none = aj.begin(
-        run_id=None,
-        task_id="t3",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="live",
-        step=0,
-    )
-    no_run_empty = aj.begin(
-        run_id="",
-        task_id="t4",
-        requested_at=now,
-        origin="https://site.web.api.espn.com",
-        endpoint="summary",
-        lane="live",
-        step=0,
-    )
-
-    recorded_scopes: list[dict[str, str]] = []
-    orig_commit = pyw.commit_batch
-
-    def spy_commit(rows, spec):
-        if spec.table == attempts.ATTEMPT_TABLE_NAME:
-            recorded_scopes.append(dict(spec.scope_filter))
-        return orig_commit(rows, spec)
-
-    monkeypatch.setattr(pyw, "commit_batch", spy_commit)
-
-    assert aj.flush(conn, measured=False) == 4
-    assert {"run_id": "run-multi", "lane": "live"} in recorded_scopes
-    assert {"run_id": "run-multi", "lane": "history"} in recorded_scopes
-    assert {"attempt_id": no_run_none} in recorded_scopes
-    assert {"attempt_id": no_run_empty} in recorded_scopes
-    assert all(scope != {"lane": "live"} for scope in recorded_scopes)
-    assert all(scope != {"lane": "history"} for scope in recorded_scopes)
-
-    stored = {
-        r["attempt_id"]: r
-        for r in pyw.scan_table("ops", attempts.ATTEMPT_TABLE_NAME).to_pylist()
-    }
-    assert set(stored) == {sibling_id, multi_live, multi_hist, no_run_none, no_run_empty}
-    assert stored[sibling_id]["run_id"] == "run-existing"
 
 
 def test_mark_duplicates_acquires_edition_lock_with_state_dir(tmp_path, monkeypatch):
