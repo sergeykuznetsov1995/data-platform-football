@@ -991,3 +991,107 @@ def test_rejected_rows_frame_emits_strict_rfc8259_json_for_nan_and_na():
     assert parsed["array_val"] == [1.5, None]
     assert parsed["np_int"] == 7
     assert parsed["np_bool"] is True
+
+
+@pytest.mark.unit
+def test_materialize_endpoint_results_rejects_event_without_season_id():
+    from dags.scripts import run_sofascore_scraper as runner_mod
+    from scrapers.sofascore.manifest import ManifestKey, ManifestStatus
+
+    class _FakeScraper:
+        @staticmethod
+        def _add_metadata(frame, entity_type):
+            frame = frame.copy()
+            frame["_ingested_at"] = "2026-12-21T00:00:00Z"
+            return frame
+
+    def _result(match_id, event_row):
+        manifest = SimpleNamespace(
+            key=ManifestKey(
+                source_tournament_id="17",
+                source_season_id="76986",
+                target_type="event",
+                target_id=str(match_id),
+                endpoint="event",
+                freshness_key="final",
+            ),
+            status=ManifestStatus.SUCCESS,
+            error_type=None,
+            error_message=None,
+            raw_content_hash="h" * 64,
+            raw_blob_key="raw/blob",
+            http_status=200,
+        )
+        return SimpleNamespace(
+            manifest=manifest,
+            raw=None,
+            datasets={
+                "events": SimpleNamespace(rows=[event_row]),
+                "event_participants": SimpleNamespace(
+                    rows=[
+                        {
+                            "match_id": str(match_id),
+                            "team_id": "10",
+                            "team_side": "home",
+                            "name": "Home FC",
+                            "gender": "M",
+                            "team_type": "club",
+                        },
+                        {
+                            "match_id": str(match_id),
+                            "team_id": "20",
+                            "team_side": "away",
+                            "name": "Away FC",
+                            "gender": "M",
+                            "team_type": "club",
+                        },
+                    ]
+                ),
+            },
+        )
+
+    good_event = {
+        "match_id": "1001",
+        "id": 1001,
+        "season_id": 76986,
+        "home_team_id": 10,
+        "away_team_id": 20,
+        "start_timestamp": 1700000000,
+        "status_type": "finished",
+    }
+    missing_season_event = {
+        "match_id": "1002",
+        "id": 1002,
+        "season_id": None,
+        "home_team_id": 10,
+        "away_team_id": 20,
+        "start_timestamp": 1700000000,
+        "status_type": "finished",
+    }
+
+    frames = runner_mod._materialize_endpoint_results(
+        _FakeScraper(),
+        [_result("1001", good_event), _result("1002", missing_season_event)],
+        league="SS-17",
+        season="2526",
+    )
+
+    assert list(frames["events"]["match_id"].astype(str)) == ["1001"]
+    assert set(frames["event_participants"]["match_id"].astype(str)) == {"1001"}
+    assert frames["all_rejected"] is None
+    assert frames["rejected_match_ids"] == frozenset({"1002"})
+    assert [(r.code, r.row["match_id"]) for r in frames["rejected_rows"]] == [
+        ("season_missing", "1002")
+    ]
+
+    only_missing = runner_mod._materialize_endpoint_results(
+        _FakeScraper(),
+        [_result("1002", missing_season_event)],
+        league="SS-17",
+        season="2526",
+    )
+    assert only_missing["events"].empty
+    assert only_missing["all_rejected"] == "all 1 rows of bronze.sofascore_events rejected: season_missing"
+    assert [(r.code, r.row["match_id"]) for r in only_missing["rejected_rows"]] == [
+        ("season_missing", "1002")
+    ]

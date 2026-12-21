@@ -857,38 +857,65 @@ def _materialize_endpoint_results(
     # the source (zones merged into one tournament) even when the whole pass
     # moved; the same tournament in another season stays a strict red.
     events = frames["events"]
+    missing_season = []
     moved = []
     if not events.empty:
         column = "match_id" if "match_id" in events.columns else "game_id"
         records = events.to_dict("records")
-        report = validate_season_alignment(
-            records,
-            expected_source_season_id=expected_source_season_id,
-            expected_canonical_season=season,
-        )
-        aligned = len(report.rejected_indices) < len(records)
-        for index, reasons in report.rejected_indices.items():
-            row = records[index]
-            other_tournament = _other_payload_tournament(row, source_tournament_ids)
-            if column in row and any(
-                row.get(field) not in (None, "")
-                for field in ("season_id", "sofascore_season_id", "source_season_id")
-            ) and (aligned or str(row[column]) in held or other_tournament):
-                message = reasons[0].message
-                if other_tournament:
-                    message = f"moved to tournament {other_tournament}: {message}"
-                moved.append(
+        aligned_records = []
+        for row in records:
+            for field in ("season_id", "sofascore_season_id"):
+                val = row.get(field)
+                if isinstance(val, float) and not pd.isna(val) and val.is_integer():
+                    row[field] = int(val)
+            has_payload_season = any(
+                row.get(field) not in (None, "") and not pd.isna(row.get(field))
+                for field in ("season_id", "sofascore_season_id")
+            )
+            if not has_payload_season and column in row:
+                missing_season.append(
                     RejectedRow(
                         row={**row, "match_id": row[column]},
                         table=dq_tables["events"],
-                        code="season_mismatch",
-                        message=message,
+                        code="season_missing",
+                        message="event payload has no season.id",
                         natural_key=f"{expected_source_season_id}|{row[column]}",
                     )
                 )
-    moved_ids = frozenset(str(rejected.row["match_id"]) for rejected in moved)
+            else:
+                aligned_records.append(row)
+        if missing_season and not aligned_records and all_rejected is None:
+            all_rejected = f"all {len(missing_season)} rows of {dq_tables['events']} rejected: season_missing"
+        if aligned_records:
+            report = validate_season_alignment(
+                aligned_records,
+                expected_source_season_id=expected_source_season_id,
+                expected_canonical_season=season,
+            )
+            aligned = len(report.rejected_indices) < len(aligned_records)
+            for index, reasons in report.rejected_indices.items():
+                row = aligned_records[index]
+                other_tournament = _other_payload_tournament(row, source_tournament_ids)
+                if column in row and any(
+                    row.get(field) not in (None, "")
+                    for field in ("season_id", "sofascore_season_id", "source_season_id")
+                ) and (aligned or str(row[column]) in held or other_tournament):
+                    message = reasons[0].message
+                    if other_tournament:
+                        message = f"moved to tournament {other_tournament}: {message}"
+                    moved.append(
+                        RejectedRow(
+                            row={**row, "match_id": row[column]},
+                            table=dq_tables["events"],
+                            code="season_mismatch",
+                            message=message,
+                            natural_key=f"{expected_source_season_id}|{row[column]}",
+                        )
+                    )
+    missing_or_moved = missing_season + moved
+    moved_ids = frozenset(str(rejected.row["match_id"]) for rejected in missing_or_moved)
     if moved_ids:
-        rejected_rows.extend(moved)
+        rejected_rows.extend(missing_or_moved)
         rejected_match_ids = rejected_match_ids | moved_ids
         for name, frame in frames.items():
             if name == "capture_status" or frame.empty:
@@ -896,6 +923,14 @@ def _materialize_endpoint_results(
             column = "match_id" if "match_id" in frame.columns else "game_id"
             if column in frame.columns:
                 frames[name] = frame[~frame[column].astype(str).isin(moved_ids)]
+    if not frames["events"].empty:
+        events_df = frames["events"].copy()
+        for field in ("season_id", "sofascore_season_id"):
+            if field in events_df.columns and pd.api.types.is_float_dtype(events_df[field]):
+                events_df[field] = events_df[field].map(
+                    lambda v: int(v) if isinstance(v, float) and not pd.isna(v) and v.is_integer() else v
+                )
+        frames["events"] = events_df
     for name, frame in frames.items():
         if name == "capture_status" or frame.empty:
             continue
