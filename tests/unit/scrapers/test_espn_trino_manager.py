@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 import scrapers.base.trino_manager as base
-from scrapers.whoscored.trino_budget import WRITE_TIMEOUT
 from scrapers.espn.trino_manager import (
+    QUERY_MAX_RUN_TIME_S,
     REQUEST_TIMEOUT,
     EspnIcebergWriter,
     EspnTrinoTableManager,
@@ -45,7 +45,7 @@ def test_connection_pins_identity_and_bounds_query_lifetime(monkeypatch):
 
     assert calls[-1]["session_properties"] == {
         "enable_dynamic_filtering": "false",
-        "query_max_run_time": f"{WRITE_TIMEOUT}s",
+        "query_max_run_time": f"{QUERY_MAX_RUN_TIME_S}s",
     }
     assert calls[-1]["host"] == "trino"
     assert calls[-1]["port"] == 8443
@@ -76,12 +76,11 @@ def test_generic_credentials_cannot_open_connection(monkeypatch):
 
 
 @pytest.mark.unit
-def test_espn_writer_reuses_source_manager():
+def test_espn_writer_is_pure_pyiceberg():
     writer = EspnIcebergWriter(trino_host="example", trino_port=9443)
-    manager = writer._get_trino_manager()
-    assert writer._get_trino_manager() is manager
-    assert isinstance(manager, EspnTrinoTableManager)
-    assert (manager.host, manager.port) == ("example", 9443)
+    assert writer.uses_pyiceberg is True
+    assert writer.connection is writer
+    assert writer._trino_manager is None
 
 
 @pytest.mark.unit

@@ -1,13 +1,12 @@
-"""Iceberg & legacy Trino managers for the ESPN Bronze contour (#1557, #2730).
+"""Iceberg & read-only Trino managers for the ESPN Bronze contour (#1557, #2730).
 
-Default runtime backend (``ESPN_BRONZE_WRITER=pyiceberg``) executes all DDL,
-reads, and writes directly against the Iceberg REST catalog (Lakekeeper) and
-SeaweedFS S3 via ``PyIcebergBronzeWriter`` — zero Trino connections or queries
-are opened by ``dag_espn_current``, ``dag_espn_history``, or ``reparse_raw``.
+Runtime Bronze & ops operations execute directly against the Iceberg REST catalog
+(Lakekeeper) and SeaweedFS S3 via ``PyIcebergBronzeWriter`` — zero Trino
+connections or queries are opened by ``dag_espn_current``, ``dag_espn_history``,
+or ``reparse_raw``.
 
 ``EspnTrinoTableManager`` remains available strictly for read-only DQ/host
-verification scripts (``criterion.py``, ``scripts/espn_history_host.py``) and
-emergency ``ESPN_BRONZE_WRITER=trino`` fallback.
+verification scripts (``criterion.py``, ``scripts/espn_history_host.py``).
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -35,66 +35,47 @@ from scrapers.base.pyiceberg_writer import (
     deduplicate_rows,
     rows_to_aligned_arrow,
 )
-from scrapers.espn.trino_budget import (
-    BudgetConnection,
-    DEFAULT_SCHEMA,
-    default_budget,
-    may_change_data,
-)
-from scrapers.whoscored.trino_budget import WRITE_TIMEOUT
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_SCHEMA = "bronze"
 ESPN_USER = "src_espn"
-BRONZE_WRITER_ENV = "ESPN_BRONZE_WRITER"
-BRONZE_WRITER_PYICEBERG = "pyiceberg"
-BRONZE_WRITER_TRINO = "trino"
-_VALID_BRONZE_WRITERS = frozenset({BRONZE_WRITER_PYICEBERG, BRONZE_WRITER_TRINO})
+QUERY_MAX_RUN_TIME_S = 300
 
 AMBIGUOUS_TRANSPORT_ERRORS = (TrinoConnectionError, Http502Error, Http503Error, Http504Error)
-# The driver default is a 30-second per-request timeout. Submitting the
-# statement itself — an offline replay batch carries one INSERT with tens of
-# thousands of literal rows — can block past it while Trino parses the body,
-# surfacing as an ambiguous-write stop (#2108: 28,022-row events INSERT).
-# 300s covers statement submission with margin; execution stays bounded
+# 300s covers large statement parsing with margin; execution stays bounded
 # server-side by ``query_max_run_time``.
 REQUEST_TIMEOUT = 300
 SESSION_PROPERTIES = {
     "enable_dynamic_filtering": "false",
-    "query_max_run_time": f"{WRITE_TIMEOUT}s",
+    "query_max_run_time": f"{QUERY_MAX_RUN_TIME_S}s",
 }
 
+_LEADING_SQL_SKIP = re.compile(r"^(?:\s|--[^\r\n]*|/\*[\s\S]*?\*/)*")
+_READ_SQL_PREFIXES = frozenset(
+    {"select", "with", "table", "values", "show", "describe", "desc", "explain"}
+)
 
-def espn_bronze_writer_backend(environ: Mapping[str, str] | None = None) -> str:
-    """Return the active ESPN Bronze writer backend ('pyiceberg' by default)."""
-    env = os.environ if environ is None else environ
-    raw = str(env.get(BRONZE_WRITER_ENV, "")).strip().lower()
-    if not raw:
-        return BRONZE_WRITER_PYICEBERG
-    if raw not in _VALID_BRONZE_WRITERS:
-        raise ValueError(
-            f"Unsupported {BRONZE_WRITER_ENV}={raw!r}; "
-            f"expected one of {sorted(_VALID_BRONZE_WRITERS)}"
-        )
-    return raw
+
+def _may_change_data(sql: str) -> bool:
+    stripped = _LEADING_SQL_SKIP.sub("", sql)
+    match = re.match(r"[a-zA-Z_]+", stripped)
+    return (match.group(0).lower() if match else "") not in _READ_SQL_PREFIXES
 
 
 class EspnTrinoTableManager(base.TrinoTableManager):
     """``TrinoTableManager`` whose connections disable dynamic filtering.
 
-    Retained for read-only DQ/host scripts and emergency fallback.
-    Tombstone replace-MERGEs also run non-replay-safe here
-    (``_execute_replacement``): an ambiguous connection loss raises
-    ``TrinoAmbiguousWriteError`` instead of replaying the insert rows.
+    Retained for read-only DQ/host scripts. Tombstone replace-MERGEs also run
+    non-replay-safe here (``_execute_replacement``): an ambiguous connection
+    loss raises ``TrinoAmbiguousWriteError`` instead of replaying rows.
     """
 
-    def __init__(self, host="trino", port=None, user=ESPN_USER, catalog="iceberg",
-                 *, budget=None):
+    def __init__(self, host="trino", port=None, user=ESPN_USER, catalog="iceberg"):
         # Keep the base constructor's positional API and its connection/cache locks.
         super().__init__(host, port or int(os.environ.get("TRINO_PORT", 8443)),
                          ESPN_USER, catalog)
         self._password = os.environ.get("TRINO_SRC_ESPN_PASSWORD")
-        self._budget = default_budget() if budget is None else budget
 
     def _require_password(self):
         self._password = os.environ.get("TRINO_SRC_ESPN_PASSWORD")
@@ -108,7 +89,7 @@ class EspnTrinoTableManager(base.TrinoTableManager):
 
     def _create_connection(self):
         password = self._require_password()
-        connection = base.trino.dbapi.connect(
+        return base.trino.dbapi.connect(
             host=self.host,
             port=self.port,
             user=ESPN_USER,
@@ -120,13 +101,11 @@ class EspnTrinoTableManager(base.TrinoTableManager):
             session_properties=dict(SESSION_PROPERTIES),
             # A retry of the initial HTTP POST could replay a committed write.
             max_attempts=1,
-            # Large literal INSERTs outrun the driver's 30s default (#2108).
             request_timeout=REQUEST_TIMEOUT,
         )
-        return BudgetConnection(connection, self._budget, self.catalog)
 
     def _execute(self, sql, fetch=False, params=None, *, replay_safe=True):
-        mutation = may_change_data(sql)
+        mutation = _may_change_data(sql)
         try:
             return super()._execute(sql, fetch, params, replay_safe=replay_safe and not mutation)
         except base.TrinoAmbiguousWriteError:
@@ -198,7 +177,6 @@ class EspnIcebergWriter(IcebergWriter):
         trino_port: int | None = None,
         catalog: str = "iceberg",
         *,
-        bronze_writer_backend: str | None = None,
         pyiceberg_writer: PyIcebergBronzeWriter | None = None,
         catalog_factory: Callable[[], Any] | None = None,
         max_commit_retries: int = 8,
@@ -206,16 +184,6 @@ class EspnIcebergWriter(IcebergWriter):
         retry_cap_seconds: float = 8.0,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        if bronze_writer_backend is not None:
-            normalized = str(bronze_writer_backend).strip().lower()
-            if normalized not in _VALID_BRONZE_WRITERS:
-                raise ValueError(
-                    f"Unsupported bronze_writer_backend={bronze_writer_backend!r}; "
-                    f"expected one of {sorted(_VALID_BRONZE_WRITERS)}"
-                )
-            self._bronze_writer_backend: str | None = normalized
-        else:
-            self._bronze_writer_backend = None
         self._pyiceberg_writer = pyiceberg_writer
         self._catalog_factory = catalog_factory
         self._max_commit_retries = max_commit_retries
@@ -226,12 +194,8 @@ class EspnIcebergWriter(IcebergWriter):
 
     @property
     def uses_pyiceberg(self) -> bool:
-        """True when operations run directly through PyIceberg (0 Trino queries)."""
-        if self._bronze_writer_backend is not None:
-            return self._bronze_writer_backend == BRONZE_WRITER_PYICEBERG
-        if self._pyiceberg_writer is not None or self._catalog_factory is not None:
-            return True
-        return espn_bronze_writer_backend() == BRONZE_WRITER_PYICEBERG
+        """Always True: all runtime operations execute directly via PyIceberg."""
+        return True
 
     @property
     def pyiceberg_writer(self) -> PyIcebergBronzeWriter:
@@ -248,17 +212,8 @@ class EspnIcebergWriter(IcebergWriter):
 
     @property
     def connection(self) -> Any:
-        """Return ``self`` in zero-Trino PyIceberg mode, or the Trino DB-API connection."""
-        if self.uses_pyiceberg:
-            return self
-        return self._get_trino_manager().connection
-
-    def _get_trino_manager(self):
-        if self._trino_manager is None:
-            self._trino_manager = EspnTrinoTableManager(
-                host=self.trino_host, port=self.trino_port, catalog=self.catalog
-            )
-        return self._trino_manager
+        """Return ``self`` (zero-Trino PyIceberg mode)."""
+        return self
 
     def close(self) -> None:
         if isinstance(self._pyiceberg_writer, _EspnPyIcebergBronzeWriter):

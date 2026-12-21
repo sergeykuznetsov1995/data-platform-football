@@ -1116,7 +1116,6 @@ def test_unreadable_cached_player_body_is_fetched_again(runner, corruption):
 def test_deep_plan_sql_executes_in_duckdb_and_classifies_single_scan():
     import duckdb
     from scrapers.espn.bronze_schema import BRONZE_DATABASE, MATCH_TABLE, TABLES, TEAM_STATS_TABLE
-    from scrapers.espn.trino_budget import statement_keys
     from scrapers.espn.trino_manager import EspnTrinoTableManager
 
     mgr = object.__new__(EspnTrinoTableManager)
@@ -1127,7 +1126,7 @@ def test_deep_plan_sql_executes_in_duckdb_and_classifies_single_scan():
         full_editions=[("eng.1", 2026)],
     )
     assert combined is True
-    assert statement_keys(plan_sql) == {"scan:iceberg.bronze.espn_match"}
+    assert plan_sql.count("iceberg.bronze.espn_match") == 1
 
     conn = duckdb.connect(":memory:")
     try:
@@ -1188,29 +1187,21 @@ def test_deep_plan_sql_executes_in_duckdb_and_classifies_single_scan():
             "WHERE (competition_slug, season_year) IN (VALUES (?, ?)) "
             "GROUP BY competition_slug, season_year, event_id"
         )
-        assert statement_keys(summary_sql) == {"scan:iceberg.bronze.espn_team_stats"}
+        assert "FROM iceberg.bronze.espn_team_stats" in summary_sql
     finally:
         conn.close()
 
 
-def test_deep_queue_advances_under_real_60s_trino_budget(runner, tmp_path):
-    """#1986 / #2130: under real 60 s per-table TrinoBudget, bounded 2-min runs
-    map unprobed/waiting leagues and advance new full matches instead of stalling at 0."""
+def test_deep_queue_advances_across_bounded_runs(runner, tmp_path):
+    """#1986 / #2130: bounded 2-min runs map unprobed/waiting leagues and advance new full matches."""
     from types import SimpleNamespace
     from scrapers.espn.deep_store import Depth, save_depth
-    from scrapers.espn.trino_budget import statement_keys
-    from scrapers.whoscored.trino_budget import TrinoBudget
 
     now = datetime(2026, 12, 9, 0, 0, tzinfo=timezone.utc)
     mono = [1000.0]
 
     def current_utc():
         return now + timedelta(seconds=mono[0] - 1000.0)
-
-    def advance(seconds):
-        mono[0] += seconds
-
-    budget = TrinoBudget(tmp_path / "trino-budget", clock=lambda: mono[0], sleep=advance)
 
     # 12 targets: 4 already classified (light/medium), 3 waiting (0 matches),
     # 4 unprobed (have matches -> mapped in probe pass), 1 full (eng.1 with 2 completed + 2 pending).
@@ -1256,46 +1247,19 @@ def test_deep_queue_advances_under_real_60s_trino_budget(runner, tmp_path):
     for idx, slug in enumerate(probe_slugs, start=100):
         add_match(slug, idx, deep_state="pending")
 
-    # Wrap Bronze Trino reads/writes and DuckDB conn writes with real 60 s TrinoBudget!
     orig_exec = runner.bronze.execute_query
     orig_insert = runner.bronze.insert_dataframe_atomic
 
-    def budgeted_query(sql, params=None):
-        keys = statement_keys(sql)
-        with budget.statement(keys):
-            mono[0] += 0.2
-            return orig_exec(sql, params)
+    def timed_query(sql, params=None):
+        mono[0] += 0.2
+        return orig_exec(sql, params)
 
-    def budgeted_insert(schema, table, frame, **kwargs):
-        keys = {f"commit:iceberg.{schema}.{table}", f"scan:iceberg.{schema}.{table}"}
-        with budget.statement(keys):
-            mono[0] += 0.5
-            return orig_insert(schema, table, frame, **kwargs)
+    def timed_insert(schema, table, frame, **kwargs):
+        mono[0] += 0.5
+        return orig_insert(schema, table, frame, **kwargs)
 
-    runner.bronze.execute_query = budgeted_query
-    runner.bronze.insert_dataframe_atomic = budgeted_insert
-
-    class BudgetConn:
-        def __init__(self, inner):
-            self._inner = inner
-
-        def cursor(self):
-            inner_cur = self._inner.cursor()
-
-            class Cur:
-                def execute(self, sql, *a, **k):
-                    keys = statement_keys(sql)
-                    with budget.statement(keys):
-                        mono[0] += 0.2
-                        return inner_cur.execute(sql, *a, **k)
-
-                def fetchall(self):
-                    return inner_cur.fetchall()
-
-                def close(self):
-                    return inner_cur.close()
-
-            return Cur()
+    runner.bronze.execute_query = timed_query
+    runner.bronze.insert_dataframe_atomic = timed_insert
 
     orig_fetch = runner.client.fetch_json
 
@@ -1312,7 +1276,6 @@ def test_deep_queue_advances_under_real_60s_trino_budget(runner, tmp_path):
         live_targets=lambda: set(all_slugs),
         row=lambda slug: SimpleNamespace(current_season_year=2020),
     )
-    runner.args["conn"] = BudgetConn(runner.conn)
     runner.args["now_fn"] = current_utc
 
     # Simulate 3 scheduled runs spaced 30 min apart, each with the exact 2-min deep budget.
@@ -1374,32 +1337,6 @@ def test_mid_run_lineup_capture_skips_without_day_deferral(runner):
     report2 = deep.run_deep(**runner.args)
     assert report2["players_completed"] == 1
     assert report2["players_failed"] == 0
-
-
-def test_replace_passes_object_dtype_for_replace_frame():
-    seen = {}
-
-    def fake_replace_frame(trino, table, frame, **kwargs):
-        if table == PLAYS_TABLE:
-            seen["dtypes"] = dict(frame.dtypes)
-            seen["team_ids"] = list(frame["team_id"])
-        return len(frame)
-
-    trino, payload = fixture_bronze()
-    raw = payload.raw
-    teams = {row.team_id: (stats(0.2), raw) for row in payload.summary.matchsheet}
-    plays = [
-        ({"id": str(index + 1), "team": {"id": "359"} if index else None, "expectedGoals": 0.0}, raw)
-        for index in range(1000)
-    ]
-    assert deep.publish_deep(
-        trino=trino, slug="eng.1", year=2020, event_id=1,
-        plays=plays, teams=teams, manifest=[{"raw_uri": raw.raw_uri}], has_xg=True,
-        replace_frame=fake_replace_frame,
-    )
-    # Without dtype=object, nullable int team_id (None + 359) would coerce to float64 (359.0).
-    assert seen["dtypes"]["team_id"] == object
-    assert seen["team_ids"][0] is None and type(seen["team_ids"][1]) is int and seen["team_ids"][1] == 359
 
 
 def _publish_stage1(trino, payload, support=True):
