@@ -60,10 +60,8 @@ from .trino_manager import (
 from .wave import _fetch, _raw_ref, is_live_debt_match_row, live_debt_bounds
 
 _PLAYER_ENDPOINTS = (EndpointType.ROSTER, EndpointType.PLAYER_STATISTICS)
-# Match TrinoBudget's 60 s per-table scan interval (#2130 / #1986).
 LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
-# Same-edition Stage 2 (players) matches published together under one edition
-# lock so TrinoBudget pays one cooldown per batch instead of per match.
+# Same-edition Stage 2 (players) matches published together under one edition lock.
 DEEP_PLAYERS_BATCH = 5
 # not_applicable is requeued once a later Summary captures the lineup.
 PLAYERS_PENDING_SQL = (
@@ -86,7 +84,7 @@ def _manifest(result):
             "fetched_at": raw.fetched_at.isoformat()}
 
 
-def _replace(trino, table, schema, rows, scope, stamp, *, replace_frame=None, match_keys=None):
+def _replace(trino, table, schema, rows, scope, stamp, *, match_keys=None):
     pa.Table.from_pylist(rows, schema=schema)
     pywriter = extract_pyiceberg_writer(trino)
     if pywriter is not None:
@@ -155,28 +153,18 @@ def _replace(trino, table, schema, rows, scope, stamp, *, replace_frame=None, ma
             )
         return
 
-    # Keep nullable integer columns (e.g. team_id/period in espn_plays) as Python ints
-    # rather than float64 when formatting grouped JSON/literal replacements.
-    frame_dtype = object if replace_frame is not None else None
-    frame = pd.DataFrame(rows, columns=schema.names, dtype=frame_dtype)
-    if replace_frame is not None and match_keys is not None:
-        written = replace_frame(
-            trino, table, frame,
-            match_keys=match_keys, delete_filter=scope,
-            staging_id=f"b{stamp.batch_id}",
-        )
-    else:
-        written = trino.insert_dataframe_atomic(
-            "bronze", table, frame, delete_filter=scope,
-            staging_id=f"b{stamp.batch_id}", single_statement_replace=True,
-            target_column_types=trino.arrow_schema_to_trino(schema),
-        )
+    frame = pd.DataFrame(rows, columns=schema.names)
+    written = trino.insert_dataframe_atomic(
+        "bronze", table, frame, delete_filter=scope,
+        staging_id=f"b{stamp.batch_id}", single_statement_replace=True,
+        target_column_types=trino.arrow_schema_to_trino(schema),
+    )
     if written != len(rows):
         raise BronzeBatchError(f"{table}: inserted {written}, expected {len(rows)}")
 
 
 def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg,
-                 state_dir=None, replace_frame=None):
+                 state_dir=None):
     """Children before marker; Summary rows are read again under the same lock.
 
     A complete existing first stage is never replaced by a partial one. A
@@ -239,11 +227,11 @@ def publish_deep(*, trino, slug, year, event_id, plays, teams, manifest, has_xg,
         pa.Table.from_pylist(team_rows, schema=TABLES[TEAM_STATS_TABLE])
         pa.Table.from_pylist([match], schema=TABLES[MATCH_TABLE])
         _replace(trino, PLAYS_TABLE, PLAYS_SCHEMA, rows, scope, stamp,
-                 replace_frame=replace_frame, match_keys=match_keys)
+                 match_keys=match_keys)
         _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp,
-                 replace_frame=replace_frame, match_keys=match_keys)
+                 match_keys=match_keys)
         _replace(trino, MATCH_TABLE, TABLES[MATCH_TABLE], [match], scope, stamp,
-                 replace_frame=replace_frame, match_keys=match_keys)
+                 match_keys=match_keys)
         return True
 
 
@@ -256,7 +244,7 @@ def _check_roster(rosters, lineup):
 
 
 def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, has_xg,
-                    state_dir=None, replace_frame=None, skip_if_captured=False):
+                    state_dir=None, skip_if_captured=False):
     """Lineup statistics before the team marker, under the edition lock.
 
     ``rosters=None`` marks a match without a captured lineup as not applicable.
@@ -318,13 +306,13 @@ def publish_players(*, trino, slug, year, event_id, rosters, players, manifest, 
         pa.Table.from_pylist(team_rows, schema=TABLES[TEAM_STATS_TABLE])
         if lineup:
             _replace(trino, LINEUP_TABLE, TABLES[LINEUP_TABLE], lineup, scope, stamp,
-                     replace_frame=replace_frame, match_keys=match_keys)
+                     match_keys=match_keys)
         _replace(trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], team_rows, scope, stamp,
-                 replace_frame=replace_frame, match_keys=match_keys)
+                 match_keys=match_keys)
         return True
 
 
-def publish_players_batch(*, trino, slug, year, items, state_dir=None, replace_frame=None):
+def publish_players_batch(*, trino, slug, year, items, state_dir=None):
     """Publish a batch of same-edition matches' player statistics under one lock.
 
     Each entry of ``items`` is ``(event_id, rosters, players, manifest, has_xg,
@@ -438,12 +426,12 @@ def publish_players_batch(*, trino, slug, year, items, state_dir=None, replace_f
             _replace(
                 trino, LINEUP_TABLE, TABLES[LINEUP_TABLE], combined_lineup,
                 delete_filter(slug, year, [key[2] for key in lineup_keys]),
-                stamp, replace_frame=replace_frame, match_keys=lineup_keys,
+                stamp, match_keys=lineup_keys,
             )
         _replace(
             trino, TEAM_STATS_TABLE, TABLES[TEAM_STATS_TABLE], combined_teams,
             delete_filter(slug, year, [key[2] for key in team_keys]),
-            stamp, replace_frame=replace_frame, match_keys=team_keys,
+            stamp, match_keys=team_keys,
         )
         return completed_count, not_applicable_count
 
@@ -679,7 +667,7 @@ def _is_full(depth):
 
 def run_deep(*, client, trino, conn, denominator, run_id, deadline,
              stop_file: Path | None, now_fn=lambda: datetime.now(timezone.utc),
-             replace_frame=None, debt_refresh_interval: timedelta = LIVE_DEBT_REFRESH_INTERVAL):
+             debt_refresh_interval: timedelta = LIVE_DEBT_REFRESH_INTERVAL):
     """Serial runner on the shared background pool; no extra workers."""
     if deadline.tzinfo is None:
         raise ValueError("deep deadline must be timezone-aware")
@@ -813,7 +801,7 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
             try:
                 completed_cnt, na_cnt = publish_players_batch(
                     trino=trino, slug=slug, year=year, items=prepared,
-                    state_dir=state_dir, replace_frame=replace_frame,
+                    state_dir=state_dir,
                 )
                 report["players_completed"] += completed_cnt
                 report["players_not_applicable"] += na_cnt
@@ -831,7 +819,7 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                     trino=trino, slug=slug, year=year, event_id=event_id,
                     rosters=rosters, players=players, manifest=manifest,
                     has_xg=has_xg, state_dir=state_dir,
-                    replace_frame=replace_frame, skip_if_captured=skip_if_captured,
+                    skip_if_captured=skip_if_captured,
                 )
                 if rosters is None:
                     report["players_not_applicable"] += int(published)
@@ -1039,7 +1027,7 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                         published = publish_deep(
                             trino=trino, slug=slug, year=year, event_id=int(event_id),
                             plays=play_rows, teams=teams, manifest=manifest, has_xg=has_xg,
-                            state_dir=client_state_dir(client), replace_frame=replace_frame,
+                            state_dir=client_state_dir(client),
                         )
                         report["completed"] += int(published)
                         if event_id in retries:

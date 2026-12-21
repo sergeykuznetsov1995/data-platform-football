@@ -389,7 +389,7 @@ def _publish_ready_pyiceberg(ready, *, pywriter) -> dict[tuple[str, int], BatchR
     return receipts
 
 
-def _publish_ready(ready, *, trino, child_trino_factory=None, replace_frame=None):
+def _publish_ready(ready, *, trino, child_trino_factory=None):
     """Publish validated scopes while the caller holds their edition locks."""
     if not ready:
         return {}
@@ -424,38 +424,24 @@ def _publish_ready(ready, *, trino, child_trino_factory=None, replace_frame=None
             combined[table].extend(rows[table])
 
     _check_types(combined)
-    # Keep nullable integers at full precision for the grouped literal formatter.
-    frame_dtype = object if replace_frame is not None else None
     frames = {
-        table: pd.DataFrame(combined[table], columns=schema.names, dtype=frame_dtype)
+        table: pd.DataFrame(combined[table], columns=schema.names)
         for table, schema in TABLES.items()
     }
     physical_id = next(iter(stamps.values())).batch_id if len(ready) == 1 else uuid.uuid4().hex
     staging_id = f"b{physical_id}"
-    if replace_frame is not None:
-        match_keys = tuple(
-            (slug, year, payload.schedule.event_id)
-            for (slug, year), (batch, _) in ready.items()
-            for payload in batch.matches
-        )
 
     def write(manager, table):
         frame = frames[table]
-        if replace_frame is None:
-            inserted = manager.insert_dataframe_atomic(
-                BRONZE_DATABASE,
-                table,
-                frame,
-                delete_filter=scope,
-                staging_id=staging_id,
-                single_statement_replace=True,
-                target_column_types=manager.arrow_schema_to_trino(TABLES[table]),
-            )
-        else:
-            inserted = replace_frame(
-                manager, table, frame, match_keys=match_keys,
-                delete_filter=scope, staging_id=staging_id,
-            )
+        inserted = manager.insert_dataframe_atomic(
+            BRONZE_DATABASE,
+            table,
+            frame,
+            delete_filter=scope,
+            staging_id=staging_id,
+            single_statement_replace=True,
+            target_column_types=manager.arrow_schema_to_trino(TABLES[table]),
+        )
         if inserted != len(frame):
             raise BronzeBatchError(f"{table}: inserted {inserted}, expected {len(frame)}")
 
@@ -487,7 +473,7 @@ def _publish_ready(ready, *, trino, child_trino_factory=None, replace_frame=None
         for row in first_published:
             row["first_published_at"] = published_at
         frames[MATCH_TABLE] = pd.DataFrame(
-            combined[MATCH_TABLE], columns=TABLES[MATCH_TABLE].names, dtype=frame_dtype
+            combined[MATCH_TABLE], columns=TABLES[MATCH_TABLE].names
         )
     write(trino, MATCH_TABLE)
     return receipts
@@ -501,9 +487,8 @@ def _write_tournament_batch(batch: TournamentBatch, *, trino) -> BatchReceipt | 
 
 def write_ready_batches(
     batches: Sequence[TournamentBatch], *, trino, state_dir=None, child_trino_factory=None,
-    replace_frame=None,
 ) -> dict[tuple[str, int], BatchReceipt]:
-    """Publish ready editions. Pass ready_replace.replace_ready_frame for inline MERGE."""
+    """Publish ready editions via PyIceberg (or test-double Trino fallback)."""
     from .deep_store import edition_lock
 
     ready = _ready_scopes(batches)
@@ -516,7 +501,6 @@ def write_ready_batches(
             locks.enter_context(edition_lock(slug, year, state_dir))
         return _publish_ready(
             ready, trino=trino, child_trino_factory=child_trino_factory,
-            replace_frame=replace_frame,
         )
 
 

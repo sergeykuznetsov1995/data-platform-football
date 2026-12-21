@@ -147,22 +147,11 @@ def _snapshot_counts(writer: EspnIcebergWriter, database: str, tables: tuple[str
 
 
 def test_espn_iceberg_writer_config_and_additive_schema_evolution(tmp_path, monkeypatch):
-    monkeypatch.delenv("ESPN_BRONZE_WRITER", raising=False)
-    assert trino_manager.espn_bronze_writer_backend() == "pyiceberg"
-    monkeypatch.setenv("ESPN_BRONZE_WRITER", "trino")
-    assert trino_manager.espn_bronze_writer_backend() == "trino"
-    monkeypatch.setenv("ESPN_BRONZE_WRITER", "invalid")
-    with pytest.raises(ValueError, match="Unsupported ESPN_BRONZE_WRITER"):
-        trino_manager.espn_bronze_writer_backend()
-    monkeypatch.delenv("ESPN_BRONZE_WRITER", raising=False)
-
-    with pytest.raises(ValueError, match="Unsupported bronze_writer_backend"):
-        EspnIcebergWriter(bronze_writer_backend="bogus")
-
     factory = _sql_catalog_factory(tmp_path)
     writer = EspnIcebergWriter(catalog_factory=factory)
     assert writer.uses_pyiceberg is True
     assert writer.connection is writer
+    assert not hasattr(trino_manager, "espn_bronze_writer_backend")
 
     # Seed an older bronze.espn_match table lacking the last 3 columns, write 1 row, then evolve.
     full_match_schema = bronze_schema.MATCH_SCHEMA

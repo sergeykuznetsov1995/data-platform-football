@@ -913,7 +913,7 @@ def test_flush_journal_batches_client_and_all_workers_into_one_insert(monkeypatc
 
 
 def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
-    """#2582: when child_trino_factory/replace_frame are set, _write uses write_ready_batches."""
+    """#2582: when child_trino_factory is set, _write uses write_ready_batches."""
     from types import SimpleNamespace
 
     seen = {}
@@ -929,7 +929,6 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
     monkeypatch.setattr(history, "client_state_dir", lambda _c: None)
 
     factory = object()
-    replace_fn = object()
     trino = object()
     payload = SimpleNamespace(schedule=SimpleNamespace(event_id=1))
     runner = SimpleNamespace(
@@ -937,7 +936,6 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
         client=SimpleNamespace(flush=lambda: None),
         _workers=(),
         child_trino_factory=factory,
-        replace_frame=replace_fn,
         flush_journal=lambda: None,
         matches=0,
         batches=0,
@@ -946,16 +944,13 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
     history._Runner._write(runner, "uefa.europa", 2016, [payload])
     assert seen["trino"] is trino
     assert seen["child_trino_factory"] is factory
-    assert seen["replace_frame"] is replace_fn
+    assert "replace_frame" not in seen
     assert len(seen["batches"]) == 1 and seen["batches"][0].matches == [payload]
     assert (runner.matches, runner.batches) == (1, 1)
 
 
-def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
-    """save_rows executes one MERGE INTO (upsert and drop+upsert) with 0s TrinoBudget sleep."""
-    from scrapers.espn.trino_budget import BudgetConnection, statement_keys
-    from scrapers.whoscored.trino_budget import TrinoBudget
-
+def test_save_rows_emits_single_merge(conn, tmp_path):
+    """save_rows executes one MERGE INTO (upsert and drop+upsert)."""
     recorded: list[str] = []
 
     class LoggingCursor:
@@ -976,27 +971,14 @@ def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
         def cursor(self):
             return LoggingCursor(conn.cursor())
 
-    now = [1000.0]
-    sleeps: list[float] = []
-    budget = TrinoBudget(
-        tmp_path / "budget",
-        clock=lambda: now[0],
-        sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)),
-    )
-    bconn = BudgetConnection(LoggingConn(), budget, "iceberg")
+    bconn = LoggingConn()
 
-    # Upsert-only: single MERGE, 0s sleep.
+    # Upsert-only: single MERGE.
     history.save_rows(bconn, [history.QueueRow("eng.1", 2020, 0, history.PENDING, updated_at=NOW, run_id="r1")])
     assert len(recorded) == 1
     assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
-    assert statement_keys(recorded[0]) == {
-        "commit:iceberg.ops.espn_history_queue_v1",
-        "scan:iceberg.ops.espn_history_queue_v1",
-    }
-    assert sleeps == []
 
-    # Advance past 60s window; expand (drop season row + insert type rows) is also 1 MERGE, 0s sleep.
-    now[0] += 61.0
+    # Expand (drop season row + insert type rows) is also 1 MERGE.
     recorded.clear()
     history.save_rows(
         bconn,
@@ -1005,7 +987,6 @@ def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
     )
     assert len(recorded) == 1
     assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
-    assert sleeps == []
     q = history.load_queue(conn)
     assert ("eng.1", 2020, 0) not in q and ("eng.1", 2020, 1) in q
 
@@ -1040,14 +1021,13 @@ def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
     """Combined _build_type_match_state_query executes in DuckDB and uses 1 scan of espn_match."""
     import duckdb
     from scrapers.espn.bronze_schema import BRONZE_DATABASE, MATCH_TABLE, TABLES
-    from scrapers.espn.trino_budget import statement_keys
     from scrapers.espn.trino_manager import EspnTrinoTableManager
 
     mgr = object.__new__(EspnTrinoTableManager)
     sql, params = history._build_type_match_state_query(
         ["eng.1"], NOW, "esp.1", 2020, [10, 20, 30]
     )
-    assert statement_keys(sql) == {"scan:iceberg.bronze.espn_match"}
+    assert sql.count(f"FROM iceberg.{BRONZE_DATABASE}.{MATCH_TABLE}") == 1
 
     db = duckdb.connect(":memory:")
     try:

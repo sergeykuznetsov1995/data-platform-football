@@ -158,10 +158,8 @@ def test_run_uses_the_history_lane_scope_budget_and_stop_file(dag_module, monkey
 
     assert seen["scope"] == load_scope() and seen["run_id"] == "scheduled__1"
     assert seen["task_id"] == "run_history"
-    from scrapers.espn import ready_replace
-
     assert seen["child_trino_factory"] is dag_module._trino
-    assert seen["replace_frame"] is ready_replace.replace_ready_frame
+    assert "replace_frame" not in seen
     assert timedelta(minutes=41) < seen["deadline"] - before <= timedelta(minutes=42, seconds=5)
     assert closed == [True]
 
@@ -189,10 +187,9 @@ def test_deep_stage_keeps_shared_history_deadline(dag_module, monkeypatch, tmp_p
     monkeypatch.setenv("ESPN_GATE_STATE_PATH", str(tmp_path / "gate.json"))
     trino = SimpleNamespace(connection="conn")
     dag_module._real_run_deep(trino, {"dag_run": SimpleNamespace(start_date=start), "run_id": "r"})
-    from scrapers.espn import ready_replace
     assert seen["deadline"] == start + timedelta(minutes=3)
     assert seen["run_id"] == "r" and closed == [True]
-    assert seen["replace_frame"] is ready_replace.replace_ready_frame
+    assert "replace_frame" not in seen
 
 
 def test_deep_runs_at_hourly_start_and_on_history_idle_fallback(dag_module, monkeypatch, tmp_path):

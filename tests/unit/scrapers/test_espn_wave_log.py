@@ -25,7 +25,6 @@ def sql_writer(tmp_path: Path) -> trino_manager.EspnIcebergWriter:
     )
     return trino_manager.EspnIcebergWriter(
         catalog_factory=lambda: catalog,
-        bronze_writer_backend="pyiceberg",
         retry_base_seconds=0.0,
         retry_cap_seconds=0.0,
         sleep=lambda _s: None,

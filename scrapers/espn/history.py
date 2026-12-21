@@ -161,9 +161,8 @@ LIST_LIMIT = 100
 # TASK_TIMEOUT (18 min).
 BATCH_MATCHES = 160
 MAX_BUFFERED_EDITIONS = 10
-# Match TrinoBudget's 60 s per-table scan interval (#2130) when checking live_debt
-# back-to-back across run start / season expand / type start; between batches we
-# still force a fresh check.
+# Re-use one live-debt check interval across run start / season expand /
+# type start; between batches we still force a fresh check.
 LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
 # Flush journal/attempts mid-run only once this many entries accumulate;
 # _finish() always flushes everything remaining once at run end.
@@ -911,7 +910,6 @@ class _Runner:
         now_fn: Callable[[], datetime],
         worker_client_factory=None,
         child_trino_factory=None,
-        replace_frame=None,
     ) -> None:
         self.client = client
         self.trino = trino
@@ -930,7 +928,6 @@ class _Runner:
         self._journalled = 0
         self.worker_client_factory = worker_client_factory
         self.child_trino_factory = child_trino_factory
-        self.replace_frame = replace_frame
         self._workers = []
         self._worker_slots = {}
         self._worker_journalled = {}
@@ -1027,8 +1024,7 @@ class _Runner:
                 pending.extend(chunk)
                 worker_ends.append((id(worker), offset + len(chunk)))
         if pending:
-            # #2582: combine client + every parallel worker into one journal INSERT
-            # so trino_budget does not sleep 60 s per worker on espn_request_journal_v1.
+            # #2582: combine client + every parallel worker into one espn_request_journal_v1 append.
             flush_journal(
                 self.conn,
                 journal_rows(pending, run_id=self.run_id, task_id=self.task_id),
@@ -1182,13 +1178,12 @@ class _Runner:
         for worker in self._workers:
             worker.flush()
         batch = TournamentBatch(slug, year, payloads)
-        if self.child_trino_factory is not None or self.replace_frame is not None:
+        if self.child_trino_factory is not None:
             write_ready_batches(
                 [batch],
                 trino=self.trino,
                 state_dir=state_dir,
                 child_trino_factory=self.child_trino_factory,
-                replace_frame=self.replace_frame,
             )
         else:
             write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
@@ -1289,7 +1284,6 @@ class _Runner:
                     trino=self.trino,
                     state_dir=state_dir,
                     child_trino_factory=self.child_trino_factory,
-                    replace_frame=self.replace_frame,
                 )
                 if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
                     self.flush_journal()
@@ -1704,7 +1698,6 @@ def run_history(
     now_fn: Callable[[], datetime] = _utcnow,
     worker_client_factory=None,
     child_trino_factory=None,
-    replace_frame=None,
 ) -> HistoryRun:
     """One run of the history lane until the queue, the budget or the gate ends it.
 
@@ -1729,7 +1722,6 @@ def run_history(
         now_fn=now_fn,
         worker_client_factory=worker_client_factory,
         child_trino_factory=child_trino_factory,
-        replace_frame=replace_frame,
     ).run()
 
 
