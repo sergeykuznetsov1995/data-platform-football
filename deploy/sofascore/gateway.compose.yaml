@@ -21,9 +21,10 @@
 # 3) образ пинованный, без build: шлюз никогда не собирается на месте.
 # Каждый путь хоста — переменная без дефолта (см. sofascore.env.example).
 #
-# ТРИ ШЛЮЗА, ТРИ ПОЛОСЫ (#1244). До 03.09.2026 история, актуалка и дейли делили один
-# слот аренды одного шлюза (`--max-active-leases 1`) → `HTTP 429: paid-proxy concurrency
-# limit reached` на ≥85 % запусков истории. Полосы разведены по своим шлюзам:
+# ТРИ ШЛЮЗА, ТРИ ПОЛОСЫ (#1244). Исторически до 03.09.2026 история, актуалка и дейли
+# делили один слот аренды общего шлюза (`--max-active-leases 1`) → `HTTP 429: paid-proxy
+# concurrency limit reached`. Теперь полосы разведены по своим шлюзам (текущие дефолты
+# Wave A: 2/3/3 активных аренды, суточные лимиты 600/2000/400 МБ):
 #   sofascore_proxy_filter (sofascore_gw_951) — актуалка + дейли, 600 МБ/сутки;
 #   sofascore_gw_history                      — кампания истории,  2000 МБ/сутки;
 #   sofascore_gw_players                      — полоса профилей,    400 МБ/сутки.
@@ -128,7 +129,9 @@ services:
       # Сериализация внутри полосы: сколько задач Airflow одновременно держат аренду.
       # Переменной, а не литералом: расширение полосы (#1248) правит env, не рецепт.
       - --max-active-leases
-      - ${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-1}
+      - ${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-2}
+      - --sofascore-max-active-leases
+      - ${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-2}
       - --sofascore-budget-artifact
       - /opt/airflow/runtime/sofascore/proxy_budget_canary.json
       - --sofascore-discovery-dagrun-budget-bytes
@@ -281,7 +284,9 @@ services:
       - --url-budget-bytes
       - ${SOFASCORE_PROXY_URL_BUDGET_BYTES:-2000000}
       - --max-active-leases
-      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-1}
+      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}
+      - --sofascore-max-active-leases
+      - ${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}
       - --sofascore-budget-artifact
       - /opt/airflow/runtime/sofascore/proxy_budget_canary.json
       - --sofascore-discovery-dagrun-budget-bytes

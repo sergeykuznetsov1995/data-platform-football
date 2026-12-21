@@ -188,16 +188,15 @@ _ZERO_SHA256 = "0" * 64
 
 URL_BUDGET_BYTES = 2_000_000
 MAX_ACTIVE_LEASES = 4
-# Per-source ceiling of the SofaScore lane (#1248).  The default keeps the
-# historical behaviour — one live SofaScore lease per gateway — so the daily
-# and the players gateways stay serial; only the history gateway raises it via
-# --sofascore-max-active-leases to run a batch of scopes side by side.  A zero
-# or negative value refuses every SofaScore lease, i.e. it fails closed.
+# Default per-source ceiling (#1248). Kept at 1 for fail-closed CLI defaults;
+# compose lanes raise it explicitly via --sofascore-max-active-leases to run a
+# batch of scopes side by side (refresh=2, history=3, players=3). A zero or
+# negative value refuses every SofaScore lease, i.e. it fails closed.
 SOFASCORE_MAX_ACTIVE_LEASES = 1
 # How long a latched (accounting-uncertain) SofaScore lease keeps its
-# concurrency slot before the reaper performs the restart-equivalent claim
-# finish (#1060). Mirrors the external watchdog's LATCH_GRACE_SECONDS so an
-# in-flight client close gets its normal path first.
+# concurrency slot before the reaper performs in-process recovery (#1060, #1365).
+# Shorter than the external watchdog's 90s LATCH_GRACE_SECONDS so an in-flight
+# client close gets its normal path first and the reaper recovers without restart.
 LATCHED_SLOT_RECLAIM_GRACE_SECONDS = 30
 # After the local client hangs up mid-response, the down pump keeps reading the
 # provider so the remaining billed tail (and its EOF) is observed and settled
@@ -1578,6 +1577,7 @@ class Lease:
             "expired": self.expired,
             "budget_exceeded": self.budget_exceeded,
             "accounting_uncertain": self.accounting_uncertain,
+            "latched_at": self.latched_at,
             "accounting_uncertain_reason": self.accounting_uncertain_reason,
             "accounting_uncertain_error_type": self.accounting_uncertain_error_type,
             "accounting_uncertain_error": self.accounting_uncertain_error,
@@ -4980,6 +4980,23 @@ def _reap_expired_leases() -> int:
                         lease.lease_id,
                     )
                     reaped += 1
+            elif (
+                lease.source == "sofascore"
+                and lease.active_tunnels == 0
+                and lease.allocation_finished
+                and lease.reserved_bytes > 0
+                and not lease.paid_ledger_uncertain
+                and _wall_time() - lease.latched_at
+                >= LATCHED_SLOT_RECLAIM_GRACE_SECONDS
+            ):
+                _release_lease_reservation(lease, lease.reserved_bytes)
+                lease.provider_reserved_bytes = 0
+                log.warning(
+                    "latched sofascore lease %s: durable claim already finished; "
+                    "retained concurrency reservation released",
+                    lease.lease_id,
+                )
+                reaped += 1
             continue
         if not lease.expired:
             continue

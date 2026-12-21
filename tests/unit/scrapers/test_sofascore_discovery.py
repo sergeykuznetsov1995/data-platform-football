@@ -972,7 +972,7 @@ def _lease_client(proxy_filter, responses, **kwargs):
             CONTROL_URL, control_token=CONTROL_TOKEN, session=proxy_filter
         ),
         session_factory=factory,
-        rate_limiter=SimpleNamespace(acquire=lambda: True),
+        rate_limiter=kwargs.pop("rate_limiter", SimpleNamespace(acquire=lambda: True)),
         sleeper=lambda _seconds: None,
         clock=lambda: proxy_filter.now,
         **kwargs,
@@ -1061,7 +1061,7 @@ def _browser_client(records, **kwargs):
         run_id="discovery__browser_test",
         lease_provider=provider,
         capture_factory=factory,
-        rate_limiter=SimpleNamespace(acquire=lambda: True),
+        rate_limiter=kwargs.pop("rate_limiter", SimpleNamespace(acquire=lambda: True)),
         sleeper=lambda _seconds: None,
         clock=lambda: 1_000_000.0,
         **kwargs,
@@ -1610,3 +1610,44 @@ def test_lease_proxy_acquire_releases_gateway_lease_when_session_factory_fails()
         client.get_json("/unique-tournament/8/seasons")
 
     assert proxy_filter.closed == ["lease-1"]
+
+
+@pytest.mark.unit
+def test_lease_clients_use_env_adaptive_rate_limiter_and_fallback_on_429(monkeypatch):
+    from scrapers.sofascore.rate_control import AdaptiveRateLimiter
+    from scrapers.utils.rate_limiter import RATE_LIMITS
+
+    monkeypatch.setenv("SOFASCORE_RATE_LIMIT_PER_MINUTE", "40")
+
+    proxy_filter = _FakeProxyFilter()
+    proxy_client, _ = _lease_client(
+        proxy_filter,
+        [_Response(429, {}), _Response(200, {"seasons": []})],
+        rate_limiter=LeaseProxySofaScoreClient._default_rate_limiter(),
+    )
+    assert isinstance(proxy_client._rate_limiter, AdaptiveRateLimiter)
+    assert proxy_client._rate_limiter.config.max_requests == 40
+    assert proxy_client.get_json("/unique-tournament/8/seasons") == {"seasons": []}
+    assert proxy_client._rate_limiter.fell_back is True
+    assert (
+        proxy_client._rate_limiter.config.max_requests
+        == RATE_LIMITS["sofascore_discovery"].max_requests
+    )
+    proxy_client.close()
+
+    browser_client, _provider, _captures = _browser_client(
+        [
+            {"status": 429, "json": None, "body": b""},
+            {"status": 200, "json": {"seasons": []}, "body": b'{"seasons": []}'},
+        ],
+        rate_limiter=LeaseBrowserSofaScoreClient._default_rate_limiter(),
+    )
+    assert isinstance(browser_client._rate_limiter, AdaptiveRateLimiter)
+    assert browser_client._rate_limiter.config.max_requests == 40
+    assert browser_client.get_json_bytes("/unique-tournament/8/seasons")[1] == {"seasons": []}
+    assert browser_client._rate_limiter.fell_back is True
+    assert (
+        browser_client._rate_limiter.config.max_requests
+        == RATE_LIMITS["sofascore_discovery"].max_requests
+    )
+    browser_client.close()

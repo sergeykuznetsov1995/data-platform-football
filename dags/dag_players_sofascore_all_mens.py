@@ -26,6 +26,7 @@ prevent overlapping runs if a slow batch hits retries.
 from __future__ import annotations
 
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -80,36 +81,41 @@ WORKLOAD_ARTIFACT = os.environ.get(
 # dagrun_timeout still holds the full worst-case batch plus booking reserve.
 PLAYERS_SCHEDULE = "5 6,7,9,11,13,15,17 * * *"
 PLAYERS_DAGRUN_TIMEOUT = timedelta(hours=4, minutes=30)
-# The batch runs SERIALLY on one pool slot, and a scope may be attempted twice
-# (``retries=1``), so the window has to hold BOTH attempts (lesson of Sol
-# round 12 on the refresh lane: counting one attempt made the arithmetic
-# decorative).  Live measurement 2026-09-04: the largest league took 34 min
-# end to end; campaign tournaments are smaller.  40 min, not 45: at 45 the
-# worst case (3 scopes x 2 attempts) spends the whole 270-minute DagRun and
-# ``validate`` and ``finalize`` never run, so a scope whose capture SUCCEEDED
-# is not booked and gets bought again next run.  40 leaves 30 min of slack
-# and keeps PLAYERS_BATCH_FITS at 3.
+# Scopes run in parallel waves of ``PLAYERS_MAX_ACTIVE_TASKS`` (default 3), and a
+# scope may be attempted twice (``retries=1``), so the window has to hold BOTH
+# attempts for each wave (lesson of Sol round 12 on the refresh lane: counting
+# one attempt made the arithmetic decorative).  Live measurement 2026-09-04: the
+# largest league took 34 min end to end; campaign tournaments are smaller.
+# 40 min, not 45: at 45 the worst case (3 waves x 2 attempts) spends the whole
+# 270-minute DagRun and ``validate`` and ``finalize`` never run, so a scope whose
+# capture SUCCEEDED is not booked and gets bought again next run.  40 leaves
+# 30 min of slack and keeps PLAYERS_BATCH_FITS at 3 * PLAYERS_MAX_ACTIVE_TASKS (9).
 PLAYERS_SCOPE_TIMEOUT = timedelta(minutes=40)
 PLAYERS_SCOPE_ATTEMPTS = 2
 # What validate/finalize may keep of the window in the worst case: a batch
 # that eats it books nothing and re-buys its scopes next run.
 PLAYERS_BOOKING_RESERVE = timedelta(minutes=20)
-PLAYERS_BATCH_FITS = int(
+PLAYERS_MAX_ACTIVE_TASKS = state.env_int(
+    "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS", 3, 1, 16
+)
+PLAYERS_BATCH_WAVES_FIT = int(
     PLAYERS_DAGRUN_TIMEOUT / (PLAYERS_SCOPE_TIMEOUT * PLAYERS_SCOPE_ATTEMPTS)
 )
+PLAYERS_BATCH_FITS = PLAYERS_BATCH_WAVES_FIT * PLAYERS_MAX_ACTIVE_TASKS
 PLAYERS_BATCH_SIZE = min(
     state.env_int(
         "SOFASCORE_PLAYERS_BATCH_SIZE", state.DEFAULT_PLAYERS_BATCH_SIZE, 1, 64
     ),
     PLAYERS_BATCH_FITS,
 )
+PLAYERS_BATCH_WAVES = math.ceil(PLAYERS_BATCH_SIZE / PLAYERS_MAX_ACTIVE_TASKS)
 if (
     PLAYERS_DAGRUN_TIMEOUT
-    - PLAYERS_BATCH_SIZE * PLAYERS_SCOPE_TIMEOUT * PLAYERS_SCOPE_ATTEMPTS
+    - PLAYERS_BATCH_WAVES * PLAYERS_SCOPE_TIMEOUT * PLAYERS_SCOPE_ATTEMPTS
     < PLAYERS_BOOKING_RESERVE
 ):
     raise AirflowException(
-        "players window does not keep the booking reserve: batch x timeout x "
+        "players window does not keep the booking reserve: waves x timeout x "
         "attempts leaves less than "
         f"{PLAYERS_BOOKING_RESERVE} for validate and finalize"
     )
@@ -119,9 +125,6 @@ if (
 # an invitation to share the daily ingest's pool either.
 PLAYERS_POOL = (
     os.environ.get("SOFASCORE_PLAYERS_POOL", "").strip() or "sofascore_players_pool"
-)
-PLAYERS_MAX_ACTIVE_TASKS = state.env_int(
-    "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS", 1, 1, 16
 )
 PLAYERS_MAX_SCOPE_ATTEMPTS = state.env_int(
     "SOFASCORE_PLAYERS_MAX_SCOPE_ATTEMPTS", state.DEFAULT_MAX_SCOPE_ATTEMPTS, 1, 100

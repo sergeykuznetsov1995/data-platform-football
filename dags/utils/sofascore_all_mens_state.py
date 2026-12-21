@@ -93,7 +93,7 @@ REFRESH_FRESH_DEBT_SECONDS = 48 * 3600
 REFRESH_DEBT_RESERVE_SECONDS = 1800
 # #1374: the players lane replays the history lane's closed scopes for player
 # profiles; it never runs inside the history lane's own batch.
-DEFAULT_PLAYERS_BATCH_SIZE = 3
+DEFAULT_PLAYERS_BATCH_SIZE = 9
 DEFAULT_PLAYERS_RESULT_DIR = "/opt/airflow/runtime/sofascore/all-men/players-results"
 
 

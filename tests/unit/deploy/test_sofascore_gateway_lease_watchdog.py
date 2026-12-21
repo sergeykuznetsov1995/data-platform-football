@@ -592,3 +592,31 @@ def test_multi_stuck_leases_wait_if_any_inside_grace_window():
     verdict = watchdog.evaluate(_snapshot([stuck_old, stuck_young]))
     assert verdict.action == watchdog.NONE
     assert verdict.lease_id == "lease-stuck-young"
+
+
+def test_latch_grace_ages_from_latched_at_not_created_at():
+    assert watchdog.LATCH_GRACE_SECONDS == 90.0
+
+    freshly_latched_old_lease = _lease(
+        id="lease-old-created-fresh-latch",
+        created_at=NOW - 1000.0,
+        accounting_uncertain=True,
+        latched_at=NOW - 45.0,
+        reserved_bytes=65536,
+        active_tunnels=0,
+    )
+    verdict = watchdog.evaluate(_snapshot([freshly_latched_old_lease]))
+    assert verdict.action == watchdog.NONE
+    assert verdict.lease_id == "lease-old-created-fresh-latch"
+
+    expired_latch = _lease(
+        id="lease-expired-latch",
+        created_at=NOW - 1000.0,
+        accounting_uncertain=True,
+        latched_at=NOW - 95.0,
+        reserved_bytes=65536,
+        active_tunnels=0,
+    )
+    verdict = watchdog.evaluate(_snapshot([expired_latch]))
+    assert verdict.action == watchdog.RESTART
+    assert verdict.lease_id == "lease-expired-latch"

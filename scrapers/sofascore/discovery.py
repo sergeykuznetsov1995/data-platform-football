@@ -578,9 +578,14 @@ class LeaseProxySofaScoreClient:
 
     @staticmethod
     def _default_rate_limiter() -> Any:
-        from scrapers.utils.rate_limiter import get_rate_limiter
+        from scrapers.sofascore.rate_control import production_rate_limiter
+        from scrapers.utils.rate_limiter import RATE_LIMITS
 
-        return get_rate_limiter("sofascore_discovery")
+        return production_rate_limiter(
+            os.environ,
+            default_source="sofascore_discovery",
+            fallback_config=RATE_LIMITS["sofascore_discovery"],
+        )
 
     @property
     def stats(self) -> dict[str, Any]:
@@ -738,6 +743,10 @@ class LeaseProxySofaScoreClient:
                 # fingerprint failure. Retrying only burns paid bytes.
                 raise error
             if status == 429 or 500 <= status <= 599:
+                if status == 429:
+                    fallback = getattr(self._rate_limiter, "fallback", None)
+                    if fallback is not None:
+                        fallback()
                 last_error = error
                 self._release(raise_on_error=True)
                 if attempt < self.max_attempts:
@@ -847,9 +856,14 @@ class LeaseBrowserSofaScoreClient:
 
     @staticmethod
     def _default_rate_limiter() -> Any:
-        from scrapers.utils.rate_limiter import get_rate_limiter
+        from scrapers.sofascore.rate_control import production_rate_limiter
+        from scrapers.utils.rate_limiter import RATE_LIMITS
 
-        return get_rate_limiter("sofascore_discovery")
+        return production_rate_limiter(
+            os.environ,
+            default_source="sofascore_discovery",
+            fallback_config=RATE_LIMITS["sofascore_discovery"],
+        )
 
     @staticmethod
     def _default_capture_factory(**kwargs: Any) -> Any:
@@ -1107,6 +1121,10 @@ class LeaseBrowserSofaScoreClient:
                 self._release(raise_on_error=True, request_error=error)
                 raise error
             if status == 429 or 500 <= status <= 599:
+                if status == 429:
+                    fallback = getattr(self._rate_limiter, "fallback", None)
+                    if fallback is not None:
+                        fallback()
                 last_error = error
                 self._release(raise_on_error=True, request_error=error)
                 if attempt < self.max_attempts:

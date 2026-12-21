@@ -39,7 +39,9 @@ SHARED_FILTER_SHA256 = (
     # Proxy review Phase 2: release _REGISTRY_LOCK across WAL compaction scan &
     # pass retired_run_keys to paid registry compaction.
     # Transfermarkt P0: per-host-group WAF exit quarantine & tmapi permit controller; FBref unchanged.
-    "889a4747695bb49ea94456e53830b35b3b1d727080a61c262685f99fe5617978"
+    # #1365 Wave A: snapshot latched_at and reclaim finished-claim latched
+    # SofaScore reservations in-process; dedicated FBref bytes unchanged.
+    "4efca0bc572071e2284f69d76cb6f0e44fb4ef7dcc48450d3f8dfa331c616b53"
 )
 
 

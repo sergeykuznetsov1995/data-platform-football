@@ -473,10 +473,12 @@ def test_sofascore_has_a_dedicated_production_metered_proxy_service():
         # Каждая полоса арендует прокси у СВОЕГО шлюза: общий lease-url свёл бы
         # три полосы обратно в один слот аренды — дефект, который чинит #1244.
         assert command[command.index("--lease-proxy-url") + 1] == f"http://{name}:8900", name
-        # One active SofaScore lease at a time, except on the history lane which
-        # #1248 stage 1 widened to three so a batch of scopes runs side by side;
-        # the ceiling stays an operator knob on every lane.
-        expected_leases = ":-3}" if name == "sofascore_gw_history" else ":-1}"
+        # Wave A lease concurrency ceilings by lane (#1365).
+        expected_leases = {
+            "sofascore_proxy_filter": ":-2}",
+            "sofascore_gw_history": ":-3}",
+            "sofascore_gw_players": ":-3}",
+        }[name]
         assert command[command.index("--max-active-leases") + 1].endswith(expected_leases), name
         # Isolation contract: the contour's own EXTERNAL network (the isolated
         # scheduler reaches every gateway by service alias; #1155 stage 3 dropped
@@ -10086,3 +10088,34 @@ def test_transfermarkt_exit_refusal_stops_immediately_when_no_alternate_exit_lef
             dec = parsed
     assert parsed["source_stopped"] is True
     assert ctrl.stop.active and ctrl.stop.reason == "human_verification"
+
+
+def test_sofascore_1365_finished_claim_latched_lease_releases_retained_reservation(shared_mod):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_sofascore_lease(shared_mod, mgr, budget=65536)
+    shared_mod._reserve_lease_bytes(lease, 65536)
+    shared_mod._finish_endpoint_request(lease, lease.current_request_id)
+    shared_mod._finish_sofascore_claim(lease, completed=False, reaped_after_latch=False)
+    shared_mod._latch_lease_accounting_uncertainty(lease, reason="test_finished_claim")
+    assert lease.allocation_finished is True
+    assert lease.reserved_bytes == 65536
+    snap = lease.report()
+    assert snap["latched_at"] == lease.latched_at
+
+    # Inside the grace window the retained reservation still stays held.
+    assert shared_mod._reap_expired_leases() == 0
+    assert lease.reserved_bytes == 65536
+
+    # Ambiguous paid-ledger append stays fail-closed even past the grace window.
+    lease.latched_at -= shared_mod.LATCHED_SLOT_RECLAIM_GRACE_SECONDS + 1
+    lease.paid_ledger_uncertain = True
+    assert shared_mod._reap_expired_leases() == 0
+    assert lease.reserved_bytes == 65536
+
+    # Past grace with clean paid-ledger accounting, even when allocation_finished
+    # is already True, the reaper frees the retained concurrency reservation in-process.
+    lease.paid_ledger_uncertain = False
+    assert shared_mod._reap_expired_leases() == 1
+    assert lease.reserved_bytes == 0
+    assert lease.provider_reserved_bytes == 0
+    assert shared_mod._daily_reserved_bytes == 0

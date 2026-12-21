@@ -93,8 +93,9 @@ set_pool() {  # set_pool <name> <slots> <description>
 }
 # Источник слотов — env-файл, а не таблица slot_pool: чтение живого значения дало бы
 # гонку с ручным выкатом (второй выкат прочитал бы осушённый 0 и «восстановил» пул в 0).
+REFRESH_SLOTS="${SOFASCORE_REFRESH_POOL_SLOTS:-2}"
 HISTORY_SLOTS="${SOFASCORE_HISTORY_POOL_SLOTS:-3}"
-PLAYERS_SLOTS="${SOFASCORE_PLAYERS_POOL_SLOTS:-1}"
+PLAYERS_SLOTS="${SOFASCORE_PLAYERS_POOL_SLOTS:-3}"
 wait_idle() {  # wait_idle <секунд>; 0 — контур свободен, 1 — потолок исчерпан
   # Потолок держится по ЧАСАМ, а не по сумме sleep: каждая итерация делает два запроса к
   # метабазе с таймаутом до SOFASCORE_DEPLOY_METADB_TIMEOUT секунд каждый, и на недоступной
@@ -707,10 +708,10 @@ STEP="pools"
 # Пулы полос заводит airflow-init, но deploy.sh пересоздаёт только scheduler и шлюзы —
 # на ротации init не запускается. Без этого шага задачи полосы повисли бы в
 # несуществующем пуле. `airflow pools set` идемпотентен: создаёт или переставляет слоты.
-set_pool ingest_scraper_pool 1 'Serialize heavy ingest scrapers (isolated sofascore stack #951)'
+set_pool ingest_scraper_pool "$REFRESH_SLOTS" 'Serialize heavy ingest scrapers (isolated sofascore stack #951)'
 set_pool "$HIST_POOL" "$HISTORY_SLOTS" 'SofaScore history lane'
 set_pool "$PLAYERS_POOL" "$PLAYERS_SLOTS" 'SofaScore players lane'
-log "pools set: ingest_scraper_pool=1 $HIST_POOL=$HISTORY_SLOTS $PLAYERS_POOL=$PLAYERS_SLOTS"
+log "pools set: ingest_scraper_pool=$REFRESH_SLOTS $HIST_POOL=$HISTORY_SLOTS $PLAYERS_POOL=$PLAYERS_SLOTS"
 POOL_DRAINED=""   # слоты вернулись штатно — позднему обрыву возвращать нечего
 
 STEP="restore-pause"
