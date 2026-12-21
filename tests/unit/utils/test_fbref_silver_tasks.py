@@ -182,14 +182,22 @@ class TestFailClosedAuth:
         assert executed == ["SELECT current_user"]
 
 
+_SAMPLE_SCOPE_ROWS = [
+    ("9", "2025-2026", "eng_premier_league", "Premier League"),
+    ("12", "2025", "bra_serie_a", "Serie A"),
+]
+
+
 class TestCheckFbrefBronzeReady:
     def test_gate_passes_and_pins_one_control_run_id_in_xcom(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
         conn, _, executed = _mock_conn(
             [
                 [
                     (RUN_ID_1, "hash-new", NOW_UTC - timedelta(hours=2), 120),
                     (RUN_ID_2, "hash-old", NOW_UTC - timedelta(hours=26), 120),
                 ],
+                _SAMPLE_SCOPE_ROWS,
                 [(True, True)],
             ]
         )
@@ -209,15 +217,19 @@ class TestCheckFbrefBronzeReady:
         assert ok is True
         conn.close.assert_called_once()
         pinned = store[(mod.GATE_TASK_ID, mod.XCOM_RUN_CONTEXT_KEY)]
+        expected_semantic_hash = mod._compute_semantic_scope_hash(_SAMPLE_SCOPE_ROWS)
         assert pinned["control_run_id"] == RUN_ID_1
-        assert pinned["scope_hash"] == "hash-new"
+        assert pinned["scope_hash"] == expected_semantic_hash
+        assert pinned["bronze_scope_hash"] == "hash-new"
         assert pinned["eligible_male_rows"] == 120
         assert pinned["season_slugs"] == ["2025", "2526"]
         assert "fbref_target_scope" in executed[0]
-        assert "season_slug_expr" not in executed[1]
-        assert "b.season IN (2025)" in executed[1]
+        assert "fbref_target_scope" in executed[1]
+        assert "season_slug_expr" not in executed[2]
+        assert "b.season IN (2025)" in executed[2]
 
     def test_gate_skips_when_no_valid_scope_generation(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
         conn, _, _ = _mock_conn([[]])
         monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn)
         ti, store = _fake_ti()
@@ -228,6 +240,7 @@ class TestCheckFbrefBronzeReady:
         conn.close.assert_called_once()
 
     def test_gate_skips_stale_scope_unless_force_rebuild(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
         stale_ts = NOW_UTC - timedelta(hours=72)
         conn1, _, _ = _mock_conn([[(RUN_ID_1, "hash-stale", stale_ts, 120)]])
         monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn1)
@@ -242,7 +255,7 @@ class TestCheckFbrefBronzeReady:
         )
 
         conn2, _, _ = _mock_conn(
-            [[(RUN_ID_1, "hash-stale", stale_ts, 120)], [(True, True)]]
+            [[(RUN_ID_1, "hash-stale", stale_ts, 120)], _SAMPLE_SCOPE_ROWS, [(True, True)]]
         )
         monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn2)
         ti2, store2 = _fake_ti()
@@ -257,6 +270,7 @@ class TestCheckFbrefBronzeReady:
         assert store2[(mod.GATE_TASK_ID, mod.XCOM_RUN_CONTEXT_KEY)]["control_run_id"] == RUN_ID_1
 
     def test_gate_skips_scope_shrink_unless_allow_shrink(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
         rows = [
             (RUN_ID_1, "hash-new", NOW_UTC - timedelta(hours=1), 90),
             (RUN_ID_2, "hash-old", NOW_UTC - timedelta(hours=25), 100),
@@ -271,7 +285,7 @@ class TestCheckFbrefBronzeReady:
             is False
         )
 
-        conn2, _, _ = _mock_conn([rows, [(True, True)]])
+        conn2, _, _ = _mock_conn([rows, _SAMPLE_SCOPE_ROWS, [(True, True)]])
         monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn2)
         ti2, _ = _fake_ti()
         assert (
@@ -281,14 +295,188 @@ class TestCheckFbrefBronzeReady:
             is True
         )
 
-    def test_gate_skips_when_bronze_anchor_empty(self, monkeypatch):
+    def test_gate_skips_when_semantic_scope_empty(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
         conn, _, _ = _mock_conn(
-            [[(RUN_ID_1, "hash-1", NOW_UTC - timedelta(hours=1), 100)], [(True, False)]]
+            [[(RUN_ID_1, "hash-1", NOW_UTC - timedelta(hours=1), 100)], []]
         )
         monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn)
         ti, store = _fake_ti()
         assert mod.check_fbref_bronze_ready(ti=ti, data_interval_end=NOW_UTC, params={}) is False
         assert store == {}
+        conn.close.assert_called_once()
+
+    def test_gate_skips_when_bronze_anchor_empty(self, monkeypatch):
+        monkeypatch.setattr(mod, "_find_active_conflicting_dags", lambda: [])
+        conn, _, _ = _mock_conn(
+            [
+                [(RUN_ID_1, "hash-1", NOW_UTC - timedelta(hours=1), 100)],
+                _SAMPLE_SCOPE_ROWS,
+                [(True, False)],
+            ]
+        )
+        monkeypatch.setattr(mod, "_open_trino_connection", lambda **kw: conn)
+        ti, store = _fake_ti()
+        assert mod.check_fbref_bronze_ready(ti=ti, data_interval_end=NOW_UTC, params={}) is False
+        assert store == {}
+
+    def test_gate_raises_before_trino_on_active_conflicting_dag(self, monkeypatch):
+        monkeypatch.setattr(
+            mod,
+            "_find_active_conflicting_dags",
+            lambda: [("dag_ingest_fbref", "scheduled__2026-12-20T18:00:00+00:00", "running")],
+        )
+
+        def _boom(**_kw):
+            raise AssertionError("_open_trino_connection must not be called on conflict")
+
+        monkeypatch.setattr(mod, "_open_trino_connection", _boom)
+        ti, store = _fake_ti()
+        with pytest.raises(_task_errors(), match="active conflicting DAG run.*dag_ingest_fbref"):
+            mod.check_fbref_bronze_ready(
+                ti=ti,
+                data_interval_end=NOW_UTC,
+                params={"force_rebuild": True},
+            )
+        assert store == {}
+
+    def test_find_active_conflicting_dags_filters_running_conflicting_ids(self, monkeypatch):
+        import types
+        from contextlib import contextmanager
+
+        captured: dict[str, object] = {}
+
+        class _Col:
+            def __init__(self, name):
+                self.name = name
+
+            def in_(self, values):
+                return ("in", self.name, tuple(values))
+
+            def __eq__(self, other):
+                return ("eq", self.name, other)
+
+        class _FakeDagRun:
+            dag_id = _Col("dag_id")
+            run_id = _Col("run_id")
+            state = _Col("state")
+
+        class _FakeQuery:
+            def filter(self, *predicates):
+                captured["predicates"] = predicates
+                return self
+
+            def order_by(self, *cols):
+                captured["order_by"] = tuple(c.name for c in cols)
+                return self
+
+            def all(self):
+                return [("dag_ingest_fbref", "run-1", "running")]
+
+        class _FakeSession:
+            def query(self, *cols):
+                captured["select"] = tuple(c.name for c in cols)
+                return _FakeQuery()
+
+        @contextmanager
+        def _fake_create_session():
+            yield _FakeSession()
+
+        dagrun_mod = types.ModuleType("airflow.models.dagrun")
+        dagrun_mod.DagRun = _FakeDagRun
+        session_mod = types.ModuleType("airflow.utils.session")
+        session_mod.create_session = _fake_create_session
+
+        monkeypatch.setitem(sys.modules, "airflow.models.dagrun", dagrun_mod)
+        monkeypatch.setitem(sys.modules, "airflow.utils.session", session_mod)
+
+        found = mod._find_active_conflicting_dags()
+        assert found == [("dag_ingest_fbref", "run-1", "running")]
+        assert captured["select"] == ("dag_id", "run_id", "state")
+        assert captured["order_by"] == ("dag_id", "run_id")
+        assert ("in", "dag_id", mod.FBREF_CONFLICTING_DAG_IDS) in captured["predicates"]
+        assert ("eq", "state", "running") in captured["predicates"]
+
+    def test_semantic_scope_hash_stable_across_control_runs_and_sensitive_to_changes(self):
+        conn1, _, _ = _mock_conn(
+            [
+                [(RUN_ID_1, "bronze-hash-run-1", NOW_UTC - timedelta(hours=1), 2)],
+                [
+                    ("12", "2025", "bra_serie_a", "Serie A"),
+                    ("9", "2025-2026", "eng_premier_league", "Premier League"),
+                ],
+                [(True, True)],
+            ]
+        )
+        conn2, _, _ = _mock_conn(
+            [
+                [(RUN_ID_2, "bronze-hash-run-2", NOW_UTC, 2)],
+                _SAMPLE_SCOPE_ROWS,
+                [(True, True)],
+            ]
+        )
+        monkeypatch_calls = iter([conn1, conn2])
+        ti1, store1 = _fake_ti()
+        ti2, store2 = _fake_ti()
+
+        orig_open = mod._open_trino_connection
+        orig_conflict = mod._find_active_conflicting_dags
+        try:
+            mod._find_active_conflicting_dags = lambda: []
+            mod._open_trino_connection = lambda **kw: next(monkeypatch_calls)
+            assert mod.check_fbref_bronze_ready(ti=ti1, data_interval_end=NOW_UTC, params={}) is True
+            assert mod.check_fbref_bronze_ready(ti=ti2, data_interval_end=NOW_UTC, params={}) is True
+        finally:
+            mod._open_trino_connection = orig_open
+            mod._find_active_conflicting_dags = orig_conflict
+
+        ctx1 = store1[(mod.GATE_TASK_ID, mod.XCOM_RUN_CONTEXT_KEY)]
+        ctx2 = store2[(mod.GATE_TASK_ID, mod.XCOM_RUN_CONTEXT_KEY)]
+        assert ctx1["control_run_id"] != ctx2["control_run_id"]
+        assert ctx1["bronze_scope_hash"] != ctx2["bronze_scope_hash"]
+        assert ctx1["scope_hash"] == ctx2["scope_hash"]
+
+        signals = {"fbref_matches": ("2026-12-20 08:00:00", 1000, 10)}
+        wm1, *_ = mod._compute_watermark_hash(
+            table_name="fbref_matches",
+            control_run_id=ctx1["control_run_id"],
+            scope_hash=ctx1["scope_hash"],
+            source_signals=signals,
+        )
+        wm2, *_ = mod._compute_watermark_hash(
+            table_name="fbref_matches",
+            control_run_id=ctx2["control_run_id"],
+            scope_hash=ctx2["scope_hash"],
+            source_signals=signals,
+        )
+        assert wm1 == wm2
+        dirty, vanished = mod.detect_dirty_partitions(
+            live_exists=True,
+            state_by_season={"2526": {"bronze_watermark_hash": wm1, "sql_sha256": "s1"}},
+            bronze_watermarks={"2526": (wm2, "2026-12-20 08:00:00", 1000, 10)},
+            sql_sha256="s1",
+        )
+        assert dirty == []
+        assert vanished == []
+
+        cs_wm1, *_ = mod._compute_watermark_hash(
+            table_name="fbref_competition_seasons",
+            control_run_id=ctx1["control_run_id"],
+            scope_hash=ctx1["scope_hash"],
+            source_signals={"fbref_target_scope": ("2026-12-20 08:00:00", 2, 1)},
+        )
+        cs_wm2, *_ = mod._compute_watermark_hash(
+            table_name="fbref_competition_seasons",
+            control_run_id=ctx2["control_run_id"],
+            scope_hash=ctx2["scope_hash"],
+            source_signals={"fbref_target_scope": ("2026-12-20 08:00:00", 2, 1)},
+        )
+        assert cs_wm1 != cs_wm2
+
+        changed_membership = [*_SAMPLE_SCOPE_ROWS, ("11", "2025-2026", "ita_serie_a", "Serie A")]
+        changed_attr = [("9", "2025-2026", "eng_premier_league", "EPL"), ("12", "2025", "bra_serie_a", "Serie A")]
+        assert mod._compute_semantic_scope_hash(changed_membership) != ctx1["scope_hash"]
+        assert mod._compute_semantic_scope_hash(changed_attr) != ctx1["scope_hash"]
 
     def test_gate_rejects_invalid_season_slugs(self):
         with pytest.raises(ValueError, match="season_slugs"):
@@ -1256,3 +1444,59 @@ class TestRevisionLog:
         assert type(coerced) is datetime
         assert coerced.tzinfo == timezone.utc
         assert (coerced - timedelta(hours=48)).tzinfo == timezone.utc
+
+    def test_semantic_scope_sql_executes_in_duckdb_with_canonical_tiebreak(self):
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE SCHEMA bronze")
+            con.execute(
+                """
+                CREATE TABLE bronze.fbref_target_scope (
+                    source VARCHAR,
+                    control_run_id VARCHAR,
+                    source_competition_id VARCHAR,
+                    source_season_id VARCHAR,
+                    legacy_league VARCHAR,
+                    competition_name VARCHAR,
+                    scope_kind VARCHAR,
+                    scope_hash VARCHAR,
+                    exported_at TIMESTAMP,
+                    eligible_male BOOLEAN
+                )
+                """
+            )
+            con.execute(
+                """
+                INSERT INTO bronze.fbref_target_scope VALUES
+                ('fbref', '11111111-2222-3333-4444-555555555555', '9', '2025-2026', 'eng_premier_league', 'Premier League', 'canonical', 'h1-a', TIMESTAMP '2026-12-20 08:00:00', true),
+                ('fbref', '11111111-2222-3333-4444-555555555555', '9', '2025-2026', 'eng_premier_league', 'Premier League Alt', 'noncanonical', 'h1-b', TIMESTAMP '2026-12-20 09:00:00', true),
+                ('fbref', '11111111-2222-3333-4444-555555555555', '12', '2025', 'bra_serie_a', 'Serie A', 'canonical', 'h1-c', TIMESTAMP '2026-12-20 08:00:00', true),
+                ('fbref', '11111111-2222-3333-4444-555555555555', '999', '2025', 'women', 'Women League', 'canonical', 'h1-d', TIMESTAMP '2026-12-20 08:00:00', false),
+                ('fbref', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', '9', '2025-2026', 'eng_premier_league', 'Premier League', 'canonical', 'h2-a', TIMESTAMP '2026-12-21 08:00:00', true),
+                ('fbref', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', '12', '2025', 'bra_serie_a', 'Serie A', 'canonical', 'h2-c', TIMESTAMP '2026-12-21 08:00:00', true)
+                """
+            )
+            q1 = (
+                sqlglot.transpile(
+                    mod._build_semantic_scope_sql("11111111-2222-3333-4444-555555555555"),
+                    read="trino",
+                    write="duckdb",
+                )[0].replace("iceberg.bronze.", "bronze.")
+            )
+            q2 = (
+                sqlglot.transpile(
+                    mod._build_semantic_scope_sql("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                    read="trino",
+                    write="duckdb",
+                )[0].replace("iceberg.bronze.", "bronze.")
+            )
+            rows1 = con.execute(q1).fetchall()
+            rows2 = con.execute(q2).fetchall()
+            assert rows1 == [
+                ("12", "2025", "bra_serie_a", "Serie A"),
+                ("9", "2025-2026", "eng_premier_league", "Premier League"),
+            ]
+            assert rows1 == rows2
+            assert mod._compute_semantic_scope_hash(rows1) == mod._compute_semantic_scope_hash(rows2)
+        finally:
+            con.close()

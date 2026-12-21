@@ -41,6 +41,17 @@ GLOBAL_PARTITION_KEY = "__global__"
 GATE_TASK_ID = "check_fbref_bronze_ready"
 XCOM_RUN_CONTEXT_KEY = "fbref_silver_run_context"
 
+FBREF_CONFLICTING_DAG_IDS: Tuple[str, ...] = (
+    "dag_ingest_fbref",
+    "dag_fbref_history_controller",
+    "dag_backfill_fbref",
+    "dag_reparse_fbref",
+    "dag_replay_fbref",
+    "dag_replay_fbref_bronze",
+    "dag_accept_fbref_bronze",
+    "dag_iceberg_maintenance_daily",
+)
+
 MIN_COMPLETENESS_RATIO = 0.95
 DEFAULT_MAX_SCOPE_AGE_HOURS = 48
 MIN_TRY_CAST_SAMPLE = 20
@@ -909,12 +920,86 @@ SELECT
 """.strip()
 
 
-def check_fbref_bronze_ready(**context: Any) -> bool:
-    """ShortCircuit gate: verify fresh immutable ``fbref_target_scope`` and Bronze anchors.
+def _find_active_conflicting_dags() -> List[Tuple[str, str, str]]:
+    """Return active ``running`` DAG runs that write FBref Bronze or compact Iceberg."""
+    try:
+        from airflow.models.dagrun import DagRun
+        from airflow.utils.session import create_session
+    except ImportError:
+        return []
 
-    Selects the latest valid, immutable generation in ``iceberg.bronze.fbref_target_scope``
+    with create_session() as session:
+        rows = (
+            session.query(DagRun.dag_id, DagRun.run_id, DagRun.state)
+            .filter(
+                DagRun.dag_id.in_(FBREF_CONFLICTING_DAG_IDS),
+                DagRun.state == "running",
+            )
+            .order_by(DagRun.dag_id, DagRun.run_id)
+            .all()
+        )
+    return [(str(dag_id), str(run_id), str(state)) for dag_id, run_id, state in rows]
+
+
+def _build_semantic_scope_sql(control_run_id: str) -> str:
+    """Select canonical eligible_male scope rows without control_run_id/exported_at."""
+    run_id_sql = _sql_str(_normalize_control_run_id(control_run_id))
+    return f"""SELECT
+    source_competition_id,
+    source_season_id,
+    legacy_league,
+    competition_name
+FROM (
+    SELECT
+        NULLIF(TRIM(s.source_competition_id), '') AS source_competition_id,
+        NULLIF(TRIM(s.source_season_id), '') AS source_season_id,
+        NULLIF(TRIM(s.legacy_league), '') AS legacy_league,
+        NULLIF(TRIM(s.competition_name), '') AS competition_name,
+        ROW_NUMBER() OVER (
+            PARTITION BY
+                NULLIF(TRIM(s.source_competition_id), ''),
+                NULLIF(TRIM(s.source_season_id), '')
+            ORDER BY
+                CASE WHEN s.scope_kind = 'canonical' THEN 0 ELSE 1 END ASC,
+                s.exported_at DESC,
+                COALESCE(s.scope_hash, '') DESC
+        ) AS scope_rn
+    FROM iceberg.bronze.fbref_target_scope s
+    WHERE s.source = 'fbref'
+      AND s.control_run_id = {run_id_sql}
+      AND s.eligible_male = true
+      AND NULLIF(TRIM(s.source_competition_id), '') IS NOT NULL
+      AND NULLIF(TRIM(s.source_season_id), '') IS NOT NULL
+) d
+WHERE scope_rn = 1
+ORDER BY source_competition_id, source_season_id""".strip()
+
+
+def _compute_semantic_scope_hash(rows: Sequence[Tuple[Any, ...]]) -> str:
+    """Compute a deterministic SHA-256 over eligible scope membership and attributes."""
+    normalized = sorted(
+        (
+            str(row[0]).strip(),
+            str(row[1]).strip(),
+            "" if row[2] is None else str(row[2]).strip(),
+            "" if row[3] is None else str(row[3]).strip(),
+        )
+        for row in rows
+    )
+    payload = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def check_fbref_bronze_ready(**context: Any) -> bool:
+    """ShortCircuit gate: verify no conflicting writer, fresh scope, and Bronze anchors.
+
+    Selects the latest valid, immutable generation in ``iceberg.bronze.fbref_target_scope``,
+    computes a semantic ``scope_hash`` independent of ``control_run_id``/``exported_at``,
     and pins one ``control_run_id`` + ``scope_hash`` + normalized ``season_slugs``
     in XCom (``fbref_silver_run_context``) for the entire DagRun.
+
+    Raises (triggering Airflow retries) when any FBref Bronze writer or daily
+    Iceberg maintenance DAG is actively ``running``.
 
     Returns ``False`` (skipping all downstream tasks cleanly) when:
       1. No valid immutable generation exists in ``fbref_target_scope``;
@@ -922,12 +1007,23 @@ def check_fbref_bronze_ready(**context: Any) -> bool:
          bypassed when ``force_rebuild=True``);
       3. Latest ``eligible_male`` count drops below 95% of the previous generation
          (bypassed when ``allow_shrink=True``);
-      4. Core Bronze anchors (``match_spine`` or ``fbref_schedule``) have 0 scoped rows.
+      4. Semantic eligible scope query returns 0 rows;
+      5. Core Bronze anchors (``match_spine`` or ``fbref_schedule``) have 0 scoped rows.
     """
     params = context.get("params") or {}
     force_rebuild = _bool_param(params, "force_rebuild")
     allow_shrink = _bool_param(params, "allow_shrink")
     season_slugs = _normalize_season_slugs(params.get("season_slugs"))
+
+    active_conflicts = _find_active_conflicting_dags()
+    if active_conflicts:
+        formatted = ", ".join(
+            f"{dag_id}:{run_id}({state})" for dag_id, run_id, state in active_conflicts
+        )
+        logger.warning("FBref Silver gate blocked by active DAG runs: %s", formatted)
+        _raise_task_error(
+            f"FBref Silver gate blocked: active conflicting DAG run(s) {formatted}"
+        )
 
     conn = _open_trino_connection()
     try:
@@ -940,7 +1036,7 @@ def check_fbref_bronze_ready(**context: Any) -> bool:
 
         raw_run_id, raw_scope_hash, raw_exported_at, raw_eligible = rows[0]
         control_run_id = _normalize_control_run_id(raw_run_id)
-        scope_hash = str(raw_scope_hash).strip()
+        bronze_scope_hash = str(raw_scope_hash).strip()
         exported_at = _coerce_utc_datetime(raw_exported_at)
         latest_eligible = int(raw_eligible)
 
@@ -982,6 +1078,17 @@ def check_fbref_bronze_ready(**context: Any) -> bool:
                     prev_eligible,
                 )
 
+        scope_rows = (
+            _execute(conn, _build_semantic_scope_sql(control_run_id), fetch=True) or []
+        )
+        if not scope_rows:
+            logger.warning(
+                "FBref Silver gate SKIP: control_run_id=%s returned 0 eligible_male scope rows",
+                control_run_id,
+            )
+            return False
+        scope_hash = _compute_semantic_scope_hash(scope_rows)
+
         anchor_rows = (
             _execute(
                 conn,
@@ -1009,6 +1116,7 @@ def check_fbref_bronze_ready(**context: Any) -> bool:
     run_context = {
         "control_run_id": control_run_id,
         "scope_hash": scope_hash,
+        "bronze_scope_hash": bronze_scope_hash,
         "exported_at": exported_at.isoformat(),
         "eligible_male_rows": latest_eligible,
         "season_slugs": list(season_slugs),
@@ -1018,10 +1126,11 @@ def check_fbref_bronze_ready(**context: Any) -> bool:
         ti.xcom_push(key=XCOM_RUN_CONTEXT_KEY, value=run_context)
 
     logger.info(
-        "FBref Silver gate PASS: control_run_id=%s scope_hash=%s eligible=%d "
-        "season_slugs=%s force_rebuild=%s allow_shrink=%s",
+        "FBref Silver gate PASS: control_run_id=%s scope_hash=%s bronze_scope_hash=%s "
+        "eligible=%d season_slugs=%s force_rebuild=%s allow_shrink=%s",
         control_run_id,
         scope_hash,
+        bronze_scope_hash,
         latest_eligible,
         list(season_slugs),
         force_rebuild,
