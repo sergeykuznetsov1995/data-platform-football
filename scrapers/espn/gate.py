@@ -78,9 +78,11 @@ _RESET_KEYS = {
     "error_window_seconds",
     "error_min_requests",
     "cooldown_seconds",
+    "error_cooldown_seconds",
     "double_reset_window_seconds",
     "double_reset_hold_seconds",
 }
+_HARD_RESET_REASONS = frozenset({"http403", "http429"})
 _LANE_KEYS = {"daily_requests"}
 
 
@@ -340,12 +342,21 @@ class TransportGate:
         status: Optional[int] = None,
         timeout: bool = False,
         direct_bytes: int = 0,
+        count_outcome: bool = True,
     ) -> ReportOutcome:
         """Account one finished request and apply origin blocks and auto-reset."""
 
         with self._state() as state:
             now = self._now()
-            return self._report(state, permit, status, timeout, direct_bytes, now)
+            return self._report(
+                state,
+                permit,
+                status,
+                timeout,
+                direct_bytes,
+                now,
+                count_outcome=count_outcome,
+            )
 
     def snapshot(self) -> dict[str, Any]:
         with self._state() as state:
@@ -586,7 +597,17 @@ class TransportGate:
         daily["requests"] += 1
         return Permit(cluster, origin, self.lane, step, probe, now)
 
-    def _report(self, state, permit, status, timeout, direct_bytes, now):
+    def _report(
+        self,
+        state,
+        permit,
+        status,
+        timeout,
+        direct_bytes,
+        now,
+        *,
+        count_outcome: bool = True,
+    ):
         policy = self.policy
         reset_policy = policy.reset
         self._daily(state)["bytes"] += max(0, int(direct_bytes))
@@ -594,12 +615,13 @@ class TransportGate:
         second = int(now)
         window = now - reset_policy["error_window_seconds"]
         outcomes = [o for o in state["outcomes"] if o[0] > window]
-        failed = 1 if timeout or (status is not None and 500 <= status <= 599) else 0
-        if outcomes and outcomes[-1][0] == second:
-            outcomes[-1][1] += 1
-            outcomes[-1][2] += failed
-        else:
-            outcomes.append([second, 1, failed])
+        if count_outcome:
+            failed = 1 if timeout or (status is not None and 500 <= status <= 599) else 0
+            if outcomes and outcomes[-1][0] == second:
+                outcomes[-1][1] += 1
+                outcomes[-1][2] += failed
+            else:
+                outcomes.append([second, 1, failed])
         state["outcomes"] = outcomes
 
         entry = state["origins"][permit.origin]
@@ -663,15 +685,16 @@ class TransportGate:
 
         if status == 429:
             reset_reason = "http429"
-        total = sum(o[1] for o in outcomes)
-        errors = sum(o[2] for o in outcomes)
-        if (
-            reset_reason is None
-            and total >= reset_policy["error_min_requests"]
-            and errors / total > reset_policy["error_share"]
-        ):
-            reset_reason = "error_share"
-            state["outcomes"] = []
+        if count_outcome:
+            total = sum(o[1] for o in outcomes)
+            errors = sum(o[2] for o in outcomes)
+            if (
+                reset_reason is None
+                and total >= reset_policy["error_min_requests"]
+                and errors / total > reset_policy["error_share"]
+            ):
+                reset_reason = "error_share"
+                state["outcomes"] = []
         if reset_reason is not None:
             self._auto_reset(state, reset_reason, now)
         return ReportOutcome(origin_closed, all_blocked, reset_reason is not None)
@@ -680,33 +703,45 @@ class TransportGate:
         reset_policy = self.policy.reset
         step = self._effective_step(state, now)
         state["step"] = max(0, step - 1)
-        cooldown = now + reset_policy["cooldown_seconds"]
-        state["cooldown_until"] = cooldown
-        state["history_frozen_until"] = max(state["history_frozen_until"], cooldown)
-        window = now - reset_policy["double_reset_window_seconds"]
-        state["resets"] = [t for t in state["resets"] if t > window] + [now]
-        self._event(state, now, "reset", reason, state["step"])
-        logger.warning(
-            "ESPN gate auto-reset (%s): step S%d, cooldown until %s",
-            reason,
-            state["step"],
-            datetime.fromtimestamp(cooldown, timezone.utc).isoformat(),
-        )
-        if len(state["resets"]) >= 2:
-            hold = now + reset_policy["double_reset_hold_seconds"]
-            state["step"] = 0
-            state["hold_until"] = hold
-            self._event(state, now, "step", "double_reset_hold", 0)
-            state["cooldown_until"] = max(state["cooldown_until"], hold)
-            alert = {
-                "at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-                "kind": "double_reset",
-                "reason": reason,
-                "hold_until": datetime.fromtimestamp(hold, timezone.utc).isoformat(),
-            }
-            state["alerts"] = (state["alerts"] + [alert])[-20:]
-            logger.error(
-                "ESPN gate: two auto-resets within an hour, S0 held: %s", alert
+        if reason in _HARD_RESET_REASONS:
+            cooldown = now + reset_policy["cooldown_seconds"]
+            state["cooldown_until"] = max(state["cooldown_until"], cooldown)
+            state["history_frozen_until"] = max(state["history_frozen_until"], cooldown)
+            window = now - reset_policy["double_reset_window_seconds"]
+            state["resets"] = [t for t in state["resets"] if t > window] + [now]
+            self._event(state, now, "reset", reason, state["step"])
+            logger.warning(
+                "ESPN gate auto-reset (%s): step S%d, cooldown until %s",
+                reason,
+                state["step"],
+                datetime.fromtimestamp(cooldown, timezone.utc).isoformat(),
+            )
+            if len(state["resets"]) >= 2:
+                hold = now + reset_policy["double_reset_hold_seconds"]
+                state["step"] = 0
+                state["hold_until"] = hold
+                self._event(state, now, "step", "double_reset_hold", 0)
+                state["cooldown_until"] = max(state["cooldown_until"], hold)
+                alert = {
+                    "at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                    "kind": "double_reset",
+                    "reason": reason,
+                    "hold_until": datetime.fromtimestamp(hold, timezone.utc).isoformat(),
+                }
+                state["alerts"] = (state["alerts"] + [alert])[-20:]
+                logger.error(
+                    "ESPN gate: two auto-resets within an hour, S0 held: %s", alert
+                )
+        else:
+            cooldown = now + reset_policy["error_cooldown_seconds"]
+            state["cooldown_until"] = max(state["cooldown_until"], cooldown)
+            state["history_frozen_until"] = max(state["history_frozen_until"], cooldown)
+            self._event(state, now, "reset", reason, state["step"])
+            logger.warning(
+                "ESPN gate transient error auto-reset (%s): step S%d, cooldown until %s",
+                reason,
+                state["step"],
+                datetime.fromtimestamp(cooldown, timezone.utc).isoformat(),
             )
 
     # ------------------------------------------------------------ state file

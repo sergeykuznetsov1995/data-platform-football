@@ -164,19 +164,19 @@ def test_three_403_in_a_minute_and_error_share_also_reset(tmp_path):
     clock3 = Clock()
     errors = _gate(tmp_path / "errors", clock3, ceiling=3)
     results = []
-    for index in range(50):
+    for index in range(100):
         permit = errors.acquire("core")
-        status = 503 if index in (10, 20) else 200
+        status = 503 if index in (10, 20, 30, 40, 50, 60) else 200
         results.append(errors.report(permit, status=status))
-    # 2/50 = 4 % > 2 % with ≥ 50 requests in the window.
+    # 6/100 = 6 % > 5 % with >= 100 requests in the window.
     assert results[-1].reset and not any(r.reset for r in results[:-1])
     assert errors.snapshot()["step"] == 2
 
     clock4 = Clock()
     quiet = _gate(tmp_path / "quiet", clock4, ceiling=3)
-    for index in range(49):
+    for index in range(99):
         permit = quiet.acquire("core")
-        assert not quiet.report(permit, timeout=index < 5).reset  # < 50 requests
+        assert not quiet.report(permit, timeout=index < 10).reset  # < 100 requests
     assert quiet.snapshot()["step"] == 3
 
 
@@ -425,3 +425,65 @@ def test_all_blocked_pause_starts_even_when_the_first_block_already_expired(
     clock.advance(1)
     probe = gate.acquire("site")
     assert (probe.origin, probe.probe) == (WEB, True)
+
+
+@pytest.mark.unit
+def test_error_share_resets_use_short_cooldown_and_never_trigger_six_hour_hold(tmp_path):
+    clock = Clock()
+    gate = _gate(tmp_path / "transient", clock, ceiling=3)
+
+    # First error_share reset (>5% of 100 requests): 300s cooldown, no entry in resets/alerts.
+    for index in range(100):
+        gate.report(gate.acquire("site"), status=504 if index < 6 else 200)
+    snap1 = gate.snapshot()
+    assert snap1["step"] == 2
+    assert snap1["cooldown_until"] == pytest.approx(clock.now.timestamp() + 300)
+    assert snap1["history_frozen_until"] == pytest.approx(clock.now.timestamp() + 300)
+    assert snap1["resets"] == []
+    assert snap1["alerts"] == []
+    assert snap1["hold_until"] == 0.0
+
+    # Wait out the 300s cooldown, then trigger a second error_share reset within 1 hour.
+    clock.advance(301)
+    assert gate.acquire("site").step == 3
+    for index in range(100):
+        gate.report(gate.acquire("site"), status=502 if index < 6 else 200)
+    snap2 = gate.snapshot()
+    assert snap2["step"] == 2
+    assert snap2["hold_until"] == 0.0
+    assert snap2["resets"] == []
+    assert snap2["alerts"] == []
+
+    # Active 6-hour hard-ban hold must NEVER be shortened by a subsequent error_share reset.
+    c2 = Clock()
+    g2 = _gate(tmp_path / "held2", c2, ceiling=3)
+    g2.report(g2.acquire("site"), status=429)
+    c2.advance(1000)
+    g2.report(g2.acquire("site"), status=429)
+    hold_until = g2.snapshot()["hold_until"]
+    assert hold_until > c2.now.timestamp() + 6 * 3600 - 10
+    for index in range(100):
+        g2.report(g2.acquire("site"), status=504 if index < 6 else 200)
+    snap_after = g2.snapshot()
+    assert snap_after["hold_until"] == pytest.approx(hold_until)
+    assert snap_after["cooldown_until"] >= hold_until
+    assert snap_after["step"] == 0
+
+
+@pytest.mark.unit
+def test_report_count_outcome_false_skips_error_share_but_enforces_403_and_429(tmp_path):
+    clock = Clock()
+    gate = _gate(tmp_path / "count_flag", clock, ceiling=3)
+    for _ in range(100):
+        outcome = gate.report(
+            gate.acquire("site"), status=504, direct_bytes=10, count_outcome=False
+        )
+        assert not outcome.reset
+    snap = gate.snapshot()
+    assert snap["step"] == 3
+    assert snap["daily"]["live"]["bytes"] == 1000
+
+    # 429 and 403 still apply unconditionally even when count_outcome=False.
+    assert gate.report(gate.acquire("site"), status=429, count_outcome=False).reset
+    assert gate.snapshot()["step"] == 2
+    assert gate.report(gate.acquire("site"), status=403, count_outcome=False).all_blocked

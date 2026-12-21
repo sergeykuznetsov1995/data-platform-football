@@ -32,10 +32,11 @@
   "reset": {
     "http403_count": 3,
     "http403_window_seconds": 60,
-    "error_share": 0.02,
+    "error_share": 0.05,
     "error_window_seconds": 300,
-    "error_min_requests": 50,
+    "error_min_requests": 100,
     "cooldown_seconds": 900,
+    "error_cooldown_seconds": 300,
     "double_reset_window_seconds": 3600,
     "double_reset_hold_seconds": 21600
   },

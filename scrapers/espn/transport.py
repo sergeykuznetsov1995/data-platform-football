@@ -464,6 +464,7 @@ class EspnHttpClient:
                     self.gate.report(
                         permit, status=int(response.status_code) if response is not None else None,
                         timeout=timed_out, direct_bytes=direct_bytes,
+                        count_outcome=(tries.count == 1),
                     )
                     raise
 
@@ -613,7 +614,10 @@ class EspnHttpClient:
                     tries.direct_bytes += direct_bytes
                     tries.content_encoding = encoding
                     self.gate.report(
-                        permit, status=tries.status, direct_bytes=direct_bytes
+                        permit,
+                        status=tries.status,
+                        direct_bytes=direct_bytes,
+                        count_outcome=(tries.count == 1),
                     )
                     if encoding == "identity" and (
                         direct_bytes > self.gate.policy.uncompressed_warn_bytes
@@ -624,11 +628,20 @@ class EspnHttpClient:
                             permit.origin,
                         )
                 else:
-                    outcome = self.gate.report(permit, status=tries.status)
+                    outcome = self.gate.report(
+                        permit,
+                        status=tries.status,
+                        count_outcome=(tries.count == 1),
+                    )
             except _ResponseReadTimeout as exc:
                 tries.direct_bytes += exc.direct_bytes
                 tries.finish(None)
-                self.gate.report(permit, timeout=True, direct_bytes=exc.direct_bytes)
+                self.gate.report(
+                    permit,
+                    timeout=True,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
+                )
                 last_error = "timeout"
                 if tries.count >= self.max_attempts:
                     break
@@ -636,7 +649,11 @@ class EspnHttpClient:
                 continue
             except (requests.Timeout, Urllib3ReadTimeoutError, TimeoutError):
                 tries.finish(None)
-                self.gate.report(permit, timeout=True)
+                self.gate.report(
+                    permit,
+                    timeout=True,
+                    count_outcome=(tries.count == 1),
+                )
                 last_error = "timeout"
                 if tries.count >= self.max_attempts:
                     break
@@ -645,7 +662,10 @@ class EspnHttpClient:
             except _ResponseReadFailure as exc:
                 tries.direct_bytes += exc.direct_bytes
                 self.gate.report(
-                    permit, status=tries.status, direct_bytes=exc.direct_bytes
+                    permit,
+                    status=tries.status,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
                 )
                 tries.finish(None)
                 self._raise_terminal(
@@ -661,7 +681,10 @@ class EspnHttpClient:
             except _ReadLimitExceeded as exc:
                 tries.direct_bytes += exc.direct_bytes
                 self.gate.report(
-                    permit, status=tries.status, direct_bytes=exc.direct_bytes
+                    permit,
+                    status=tries.status,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
                 )
                 self._raise_terminal(
                     ResponseTooLarge,
@@ -680,6 +703,7 @@ class EspnHttpClient:
                     permit,
                     status=tries.status,
                     direct_bytes=getattr(exc, "direct_bytes", 0),
+                    count_outcome=(tries.count == 1),
                 )
                 self._raise_terminal(
                     DirectTransportError,
@@ -693,7 +717,7 @@ class EspnHttpClient:
                 )
             except (requests.RequestException, Urllib3HTTPError) as exc:
                 tries.finish(None)
-                self.gate.report(permit)
+                self.gate.report(permit, count_outcome=(tries.count == 1))
                 self._raise_terminal(
                     DirectTransportError,
                     "Non-retryable ESPN transport error: " + type(exc).__name__,

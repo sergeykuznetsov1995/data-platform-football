@@ -693,6 +693,25 @@ def test_retryable_failure_stays_bounded(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
+def test_retried_504_counts_once_toward_error_share(monkeypatch, tmp_path):
+    gate = _gate(tmp_path)
+    client, session, _, _ = _client(
+        monkeypatch,
+        tmp_path,
+        [FakeResponse(504), FakeResponse(504), FakeResponse(504)],
+        gate=gate,
+        max_attempts=3,
+    )
+    with pytest.raises(RetryExhausted):
+        client.fetch_json(SUMMARY, EndpointType.SUMMARY, {"event": 99})
+    assert len(session.calls) == 3
+    raw_gate = json.loads(gate.state_path.read_text(encoding="utf-8"))
+    total = sum(entry[1] for entry in raw_gate["outcomes"])
+    errors = sum(entry[2] for entry in raw_gate["outcomes"])
+    assert (total, errors) == (1, 1)
+
+
+@pytest.mark.unit
 def test_ledger_records_address_status_bytes_encoding_latency_step_lane(
     monkeypatch, tmp_path
 ):
