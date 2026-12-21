@@ -272,8 +272,8 @@ def test_league_with_one_type_over_four_pages_is_written_whole(conn) -> None:
     listed = _ids(*ENG_2015_PAGES)
     assert len(listed) == len(set(listed)) == 380
     assert run.reason == history.IDLE and run.matches == 380 and run.failed == 0
-    # #2142 / #2582: a season is published in batches sized for trino_budget + task timeout.
-    assert run.batches == 10 and history.BATCH_MATCHES == 40
+    # PyIceberg batch size (160 matches) writes 380 matches in 3 batches.
+    assert run.batches == 3 and history.BATCH_MATCHES == 160
     rows = _matches(trino)
     assert set(rows) == set(listed)
     assert all(row["disposition"] == "captured" and row["season_year"] == 2015 for row in rows.values())
@@ -884,7 +884,7 @@ def test_real_history_parallel_workers_write_on_main_thread(conn, tmp_path):
     assert not _summaries(client)
     from scrapers.espn.pace_store import PaceStore
     timings = PaceStore(tmp_path / 'pace.sqlite3').rows('write', 0, NOW.timestamp())
-    assert [t['matches'] for t in timings] == [40] * 9 + [20]
+    assert [t['matches'] for t in timings] == [160, 160, 60]
     timing = timings[0]
     assert timing['step'] == 2
     assert 0 <= timing['write_seconds'] <= timing['batch_seconds']
@@ -1043,13 +1043,13 @@ def test_history_caches_duplicate_owners_and_startup_debt_across_batches(conn):
     trino.execute_query = tracked
     run = _run(client, trino, conn)
 
-    assert run.reason == history.IDLE and run.matches == 380 and run.batches == 10
-    # Zero separate duplicate_owners scans; one combined scan for the whole 10-batch type.
+    assert run.reason == history.IDLE and run.matches == 380 and run.batches == 3
+    # Zero separate duplicate_owners scans; one combined scan for the whole 3-batch type.
     assert dup_queries == []
     assert len(combined_queries) == 1
-    # live_debt: 1 inventory/expand check + 1 combined scan + 9 inter-batch checks.
+    # live_debt: 1 inventory/expand check + 1 combined scan + 2 inter-batch checks.
     debt_queries = [q for q in trino.queries if "AS debt" in q]
-    assert len(debt_queries) == 11
+    assert len(debt_queries) == 4
 
 
 def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
@@ -1104,8 +1104,9 @@ def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
         db.close()
 
 
-def test_resumed_closed_season_does_single_espn_match_scan_before_batch_1(conn):
+def test_resumed_closed_season_does_single_espn_match_scan_before_batch_1(conn, monkeypatch):
     """On a resumed tick with cached closed-season metadata, only 1 espn_match scan runs before batch 1."""
+    monkeypatch.setattr(history, "BATCH_MATCHES", 40)
     client, trino = HistoryClient(_eng_2015()), HistoryTrino()
     # Warm raw cache + queue by running 1 batch (stopped after 40 summaries).
     def stop_after_one(key: str) -> None:

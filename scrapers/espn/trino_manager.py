@@ -15,20 +15,25 @@ from __future__ import annotations
 import logging
 import os
 import random
+import threading
 import time
+import uuid
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pyarrow as pa
 from trino.exceptions import Http502Error, Http503Error, Http504Error, TrinoConnectionError
 
 from scrapers.base import trino_manager as base
-from scrapers.base.iceberg_writer import IcebergWriter
+from scrapers.base.iceberg_writer import IcebergWriter, _pyiceberg_s3_properties
 from scrapers.base.pyiceberg_writer import (
     DEFAULT_COMPARE_IGNORE_COLUMNS,
     PyIcebergBronzeWriter,
     WriteResult,
     WriteSpec,
+    _canonical_arrow_rows,
+    _ensure_pyiceberg_delta_delete_compat,
     deduplicate_rows,
+    rows_to_aligned_arrow,
 )
 from scrapers.espn.trino_budget import (
     BudgetConnection,
@@ -145,6 +150,45 @@ class EspnTrinoTableManager(base.TrinoTableManager):
         return self._execute_committing(sql, replay_safe=False)
 
 
+class _EspnPyIcebergBronzeWriter(PyIcebergBronzeWriter):
+    """``PyIcebergBronzeWriter`` that caches the REST catalog and S3 ``PyArrowFileIO``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._io_lock = threading.Lock()
+        self._cached_catalog: Any = None
+        self._cached_file_io: Any = None
+
+    def _open_catalog(self):
+        if self._catalog_factory is not None:
+            return self._catalog_factory()
+        with self._io_lock:
+            if self._cached_catalog is None:
+                self._cached_catalog = super()._open_catalog()
+            return self._cached_catalog
+
+    def _get_file_io(self):
+        with self._io_lock:
+            if self._cached_file_io is None:
+                from pyiceberg.io.pyarrow import PyArrowFileIO
+
+                self._cached_file_io = PyArrowFileIO(_pyiceberg_s3_properties(os.environ))
+            return self._cached_file_io
+
+    def load_table(self, database: str, table: str):
+        _ensure_pyiceberg_delta_delete_compat()
+        catalog = self._open_catalog()
+        target = catalog.load_table(f"{database}.{table}")
+        if self._catalog_factory is None:
+            target.io = self._get_file_io()
+        return target
+
+    def reset_cache(self) -> None:
+        with self._io_lock:
+            self._cached_catalog = None
+            self._cached_file_io = None
+
+
 class EspnIcebergWriter(IcebergWriter):
     """Zero-Trino ESPN Bronze & ops Iceberg store backed by ``PyIcebergBronzeWriter``."""
 
@@ -192,7 +236,7 @@ class EspnIcebergWriter(IcebergWriter):
     @property
     def pyiceberg_writer(self) -> PyIcebergBronzeWriter:
         if self._pyiceberg_writer is None:
-            self._pyiceberg_writer = PyIcebergBronzeWriter(
+            self._pyiceberg_writer = _EspnPyIcebergBronzeWriter(
                 catalog_factory=self._catalog_factory,
                 catalog_name="espn_pyiceberg_writer",
                 max_commit_retries=self._max_commit_retries,
@@ -217,6 +261,8 @@ class EspnIcebergWriter(IcebergWriter):
         return self._trino_manager
 
     def close(self) -> None:
+        if isinstance(self._pyiceberg_writer, _EspnPyIcebergBronzeWriter):
+            self._pyiceberg_writer.reset_cache()
         manager = self._trino_manager
         if manager is not None:
             self._trino_manager = None
@@ -384,6 +430,212 @@ def scan_pyiceberg_rows(
         raise
 
 
+def replace_partitions_events(
+    pywriter: PyIcebergBronzeWriter,
+    *,
+    database: str,
+    table: str,
+    arrow_schema: pa.Schema,
+    natural_key: tuple[str, ...],
+    partitions: Sequence[tuple[str, int, Iterable[int], Sequence[Mapping[str, Any]]]],
+    batch_id: str | None = None,
+    compare_ignore_columns: tuple[str, ...] = DEFAULT_COMPARE_IGNORE_COLUMNS,
+) -> WriteResult:
+    """Atomically replace *event_ids* across multiple ``(slug, year)`` partitions in 1 scan + 1 commit."""
+    from pyiceberg.exceptions import CommitFailedException, NoSuchTableError
+    from pyiceberg.expressions import And, EqualTo
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    if not partitions:
+        raise ValueError("replace_partitions_events requires at least one partition")
+
+    seen_partitions: set[tuple[str, int]] = set()
+    prepared: list[tuple[str, int, set[int], list[dict[str, Any]]]] = []
+    total_input = 0
+    total_deduped = 0
+    for slug, year, event_ids, incoming_rows in partitions:
+        year_int = int(year)
+        part_key = (slug, year_int)
+        if part_key in seen_partitions:
+            raise ValueError(f"duplicate partition {part_key} in replace_partitions_events")
+        seen_partitions.add(part_key)
+
+        target_eids = {int(eid) for eid in event_ids}
+        if not target_eids:
+            raise ValueError("replace_partition_events requires at least one event_id")
+
+        total_input += len(incoming_rows)
+        deduped_incoming = deduplicate_rows(
+            incoming_rows,
+            natural_key,
+            policy="keep_last",
+            ignore_columns=compare_ignore_columns,
+        )
+        total_deduped += len(deduped_incoming)
+        for row in deduped_incoming:
+            if (
+                row.get("competition_slug") != slug
+                or int(row["season_year"]) != year_int
+                or int(row["event_id"]) not in target_eids
+            ):
+                raise ValueError(
+                    f"{table}: incoming row ({row.get('competition_slug')}, "
+                    f"{row.get('season_year')}, {row.get('event_id')}) outside batch scope "
+                    f"{slug}:{year_int}"
+                )
+        prepared.append((slug, year_int, target_eids, deduped_incoming))
+
+    effective_batch_id = batch_id or f"pyiceberg-{uuid.uuid4().hex[:16]}"
+    table_fqn = f"iceberg.{database}.{table}"
+    all_expr = combine_or_expressions(
+        [
+            And(EqualTo("competition_slug", slug), EqualTo("season_year", year_int))
+            for slug, year_int, _, _ in prepared
+        ]
+    )
+
+    for attempt in range(pywriter._max_commit_retries):
+        try:
+            try:
+                target = pywriter.load_table(database, table)
+            except NoSuchTableError:
+                target = ensure_pyiceberg_table(
+                    pywriter,
+                    database,
+                    table,
+                    arrow_schema,
+                    partition_columns=("competition_slug", "season_year"),
+                )
+            existing_raw = target.scan(row_filter=all_expr).to_arrow()
+            existing_count = existing_raw.num_rows
+            target_pa_schema = schema_to_pyarrow(target.schema())
+
+            indices_by_part: dict[tuple[str, int], list[int]] = {}
+            eids_col: list[Any] = []
+            existing_aligned: pa.Table | None = None
+            if existing_count > 0:
+                existing_aligned = existing_raw.select(target_pa_schema.names).cast(
+                    target_pa_schema
+                )
+                slugs_col = existing_aligned["competition_slug"].to_pylist()
+                years_col = existing_aligned["season_year"].to_pylist()
+                eids_col = existing_aligned["event_id"].to_pylist()
+                for idx in range(existing_count):
+                    pk = (slugs_col[idx], int(years_col[idx]))
+                    indices_by_part.setdefault(pk, []).append(idx)
+
+            changed_scopes: list[tuple[str, int]] = []
+            delete_scopes: list[tuple[str, int]] = []
+            write_parts: list[pa.Table] = []
+
+            for slug, year_int, target_eids, deduped_incoming in prepared:
+                part_indices = indices_by_part.get((slug, year_int), ())
+                keep_indices: list[int] = []
+                replace_indices: list[int] = []
+                for idx in part_indices:
+                    if int(eids_col[idx]) in target_eids:
+                        replace_indices.append(idx)
+                    else:
+                        keep_indices.append(idx)
+
+                incoming_arrow = rows_to_aligned_arrow(deduped_incoming, target_pa_schema)
+                if len(replace_indices) == incoming_arrow.num_rows:
+                    if incoming_arrow.num_rows == 0:
+                        continue
+                    assert existing_aligned is not None
+                    replaced_existing = existing_aligned.take(
+                        pa.array(replace_indices, type=pa.int64())
+                    )
+                    if _canonical_arrow_rows(
+                        replaced_existing, ignore_columns=compare_ignore_columns
+                    ) == _canonical_arrow_rows(
+                        incoming_arrow, ignore_columns=compare_ignore_columns
+                    ):
+                        continue
+
+                changed_scopes.append((slug, year_int))
+                if part_indices:
+                    delete_scopes.append((slug, year_int))
+                if keep_indices:
+                    assert existing_aligned is not None
+                    write_parts.append(
+                        existing_aligned.take(pa.array(keep_indices, type=pa.int64()))
+                    )
+                if incoming_arrow.num_rows > 0:
+                    write_parts.append(incoming_arrow)
+
+            if not changed_scopes:
+                return WriteResult(
+                    table_fqn=table_fqn,
+                    mode="replace_scope",
+                    rows_input=total_input,
+                    rows_deduped=total_deduped,
+                    rows_written=0,
+                    existing_scope_rows=existing_count,
+                    skipped_idempotent=True,
+                    snapshot_id=pywriter._current_snapshot_id(target),
+                    batch_id=effective_batch_id,
+                )
+
+            merged_arrow = (
+                write_parts[0]
+                if len(write_parts) == 1
+                else (
+                    pa.concat_tables(write_parts)
+                    if write_parts
+                    else rows_to_aligned_arrow([], target_pa_schema)
+                )
+            )
+            props = {
+                "dpf.source": "espn",
+                "dpf.operation": "replace-scope",
+                "dpf.batch_id": effective_batch_id,
+            }
+            with target.transaction() as tx:
+                if delete_scopes:
+                    delete_expr = combine_or_expressions(
+                        [
+                            And(EqualTo("competition_slug", s), EqualTo("season_year", y))
+                            for s, y in delete_scopes
+                        ]
+                    )
+                    tx.delete(delete_expr, snapshot_properties=props)
+                if merged_arrow.num_rows > 0:
+                    tx.append(merged_arrow, snapshot_properties=props)
+
+            refreshed = pywriter.load_table(database, table)
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode="replace_scope",
+                rows_input=total_input,
+                rows_deduped=total_deduped,
+                rows_written=merged_arrow.num_rows,
+                existing_scope_rows=existing_count,
+                skipped_idempotent=False,
+                snapshot_id=pywriter._current_snapshot_id(refreshed),
+                batch_id=effective_batch_id,
+            )
+        except CommitFailedException as exc:
+            if attempt >= pywriter._max_commit_retries - 1:
+                raise
+            delay = min(
+                pywriter._retry_cap_seconds,
+                pywriter._retry_base_seconds * (2**attempt),
+            )
+            delay += random.uniform(0.0, pywriter._retry_base_seconds)
+            logger.warning(
+                "Iceberg commit conflict for %s (attempt %d/%d), retrying in %.2fs: %s",
+                table_fqn,
+                attempt + 1,
+                pywriter._max_commit_retries,
+                delay,
+                exc,
+            )
+            pywriter._sleep(delay)
+
+    raise RuntimeError(f"Exhausted commit retries for {table_fqn}")  # pragma: no cover
+
+
 def replace_partition_events(
     pywriter: PyIcebergBronzeWriter,
     *,
@@ -408,7 +660,17 @@ def replace_partition_events(
       rows when a match has ``summary=None``);
     - an unchanged repeat returns ``skipped_idempotent=True`` (0 new Iceberg snapshots).
     """
-    from pyiceberg.exceptions import NoSuchTableError
+    if preloaded_partition_rows is None:
+        return replace_partitions_events(
+            pywriter,
+            database=database,
+            table=table,
+            arrow_schema=arrow_schema,
+            natural_key=natural_key,
+            partitions=[(slug, year, event_ids, incoming_rows)],
+            batch_id=batch_id,
+            compare_ignore_columns=compare_ignore_columns,
+        )
 
     target_eids = {int(eid) for eid in event_ids}
     if not target_eids:
@@ -433,23 +695,7 @@ def replace_partition_events(
                 f"{slug}:{year}"
             )
 
-    if preloaded_partition_rows is not None:
-        existing_rows = [dict(r) for r in preloaded_partition_rows]
-    else:
-        try:
-            existing_rows = pywriter.scan_table(
-                database, table, row_filter=scope
-            ).to_pylist()
-        except NoSuchTableError:
-            ensure_pyiceberg_table(
-                pywriter,
-                database,
-                table,
-                arrow_schema,
-                partition_columns=("competition_slug", "season_year"),
-            )
-            existing_rows = []
-
+    existing_rows = [dict(r) for r in preloaded_partition_rows]
     kept_siblings = [
         row for row in existing_rows if int(row["event_id"]) not in target_eids
     ]

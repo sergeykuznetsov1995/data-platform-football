@@ -44,6 +44,7 @@ from .trino_manager import (
     ensure_pyiceberg_table,
     extract_pyiceberg_writer,
     replace_partition_events,
+    replace_partitions_events,
     scan_pyiceberg_rows,
 )
 
@@ -191,44 +192,82 @@ def _publish_ready_pyiceberg(ready, *, pywriter) -> dict[tuple[str, int], BatchR
 
     stamps = {key: _new_stamp() for key in ready}
     edition_rows: dict[tuple[str, int], dict[str, list[dict[str, Any]]]] = {}
-    edition_eids: dict[tuple[str, int], set[int]] = {}
+    edition_eids: dict[tuple[str, int], set[int]] = {
+        key: {payload.schedule.event_id for payload in batch.matches}
+        for key, (batch, _) in ready.items()
+    }
     first_published_by_edition: dict[tuple[str, int], list[dict[str, Any]]] = {}
     receipts: dict[tuple[str, int], BatchReceipt] = {}
 
-    for key, (batch, _) in ready.items():
-        slug, year = key
-        stamp = stamps[key]
-        eids = {payload.schedule.event_id for payload in batch.matches}
-        edition_eids[key] = eids
+    all_match_expr = combine_or_expressions(
+        [
+            And(
+                EqualTo("competition_slug", slug),
+                EqualTo("season_year", int(year)),
+                In("event_id", sorted(eids)),
+            )
+            for (slug, year), eids in edition_eids.items()
+        ]
+    )
+    all_prior_matches = scan_pyiceberg_rows(
+        pywriter,
+        BRONZE_DATABASE,
+        MATCH_TABLE,
+        columns=TABLES[MATCH_TABLE].names,
+        row_filter_expr=all_match_expr,
+        missing_ok=True,
+    )
+    prior_matches_by_key: dict[tuple[str, int], list[dict[str, Any]]] = {
+        key: [] for key in ready
+    }
+    for row in all_prior_matches:
+        key = (row["competition_slug"], int(row["season_year"]))
+        if key in edition_eids and int(row["event_id"]) in edition_eids[key]:
+            prior_matches_by_key[key].append(row)
 
-        match_expr = And(
-            EqualTo("competition_slug", slug),
-            EqualTo("season_year", int(year)),
-            In("event_id", sorted(eids)),
+    published_keys = [
+        key
+        for key in ready
+        if any(row.get("first_published_at") is not None for row in prior_matches_by_key[key])
+    ]
+    prior_children_by_table: dict[str, dict[tuple[str, int], list[dict[str, Any]]]] = {
+        LINEUP_TABLE: {key: [] for key in ready},
+        TEAM_STATS_TABLE: {key: [] for key in ready},
+    }
+    if published_keys:
+        published_expr = combine_or_expressions(
+            [
+                And(
+                    EqualTo("competition_slug", slug),
+                    EqualTo("season_year", int(year)),
+                    In("event_id", sorted(edition_eids[(slug, year)])),
+                )
+                for slug, year in published_keys
+            ]
         )
-        prior_matches = scan_pyiceberg_rows(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            columns=TABLES[MATCH_TABLE].names,
-            row_filter_expr=match_expr,
-            missing_ok=True,
-        )
+        published_set = set(published_keys)
+        for child_tbl in (LINEUP_TABLE, TEAM_STATS_TABLE):
+            child_rows = scan_pyiceberg_rows(
+                pywriter,
+                BRONZE_DATABASE,
+                child_tbl,
+                columns=TABLES[child_tbl].names,
+                row_filter_expr=published_expr,
+                missing_ok=True,
+            )
+            for row in child_rows:
+                key = (row["competition_slug"], int(row["season_year"]))
+                if key in published_set and int(row["event_id"]) in edition_eids[key]:
+                    prior_children_by_table[child_tbl][key].append(row)
+
+    for key, (batch, _) in ready.items():
+        stamp = stamps[key]
+        prior_matches = prior_matches_by_key[key]
         before: dict[str, list[dict[str, Any]]] = {
             MATCH_TABLE: prior_matches,
-            LINEUP_TABLE: [],
-            TEAM_STATS_TABLE: [],
+            LINEUP_TABLE: prior_children_by_table[LINEUP_TABLE][key],
+            TEAM_STATS_TABLE: prior_children_by_table[TEAM_STATS_TABLE][key],
         }
-        if any(row.get("first_published_at") is not None for row in prior_matches):
-            for child_tbl in (LINEUP_TABLE, TEAM_STATS_TABLE):
-                before[child_tbl] = scan_pyiceberg_rows(
-                    pywriter,
-                    BRONZE_DATABASE,
-                    child_tbl,
-                    columns=TABLES[child_tbl].names,
-                    row_filter_expr=match_expr,
-                    missing_ok=True,
-                )
 
         rows = batch_rows(batch.matches, stamp=stamp)
         carry_deep_rows(before, rows)
@@ -264,22 +303,45 @@ def _publish_ready_pyiceberg(ready, *, pywriter) -> dict[tuple[str, int], BatchR
         receipts[key] = BatchReceipt(stamp.batch_id, stamp.ingested_at, counts)
         edition_rows[key] = deduped_tables
 
+    physical_id = (
+        next(iter(stamps.values())).batch_id if len(ready) == 1 else uuid.uuid4().hex
+    )
+
     # 1. Commit child tables first across all ready editions (#1504 fencing invariant).
-    for child_table in WRITE_ORDER[:-1]:
-        for key in ready:
-            slug, year = key
-            replace_partition_events(
-                pywriter,
-                database=BRONZE_DATABASE,
-                table=child_table,
-                arrow_schema=TABLES[child_table],
-                natural_key=FULL_NATURAL_KEYS[child_table],
-                slug=slug,
-                year=year,
-                event_ids=edition_eids[key],
-                incoming_rows=edition_rows[key][child_table],
-                batch_id=stamps[key].batch_id,
-            )
+    children = WRITE_ORDER[:-1]
+
+    def write_child(child_table: str) -> None:
+        partitions = [
+            (slug, year, edition_eids[(slug, year)], edition_rows[(slug, year)][child_table])
+            for slug, year in ready
+        ]
+        replace_partitions_events(
+            pywriter,
+            database=BRONZE_DATABASE,
+            table=child_table,
+            arrow_schema=TABLES[child_table],
+            natural_key=FULL_NATURAL_KEYS[child_table],
+            partitions=partitions,
+            batch_id=physical_id,
+        )
+
+    if len(children) > 1 and getattr(pywriter, "_catalog_factory", None) is None:
+        with ThreadPoolExecutor(max_workers=len(children)) as pool:
+            futures = [pool.submit(write_child, child_table) for child_table in children]
+            errors: list[Exception] = []
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:
+                    errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            first = errors[0]
+            raise ExceptionGroup(f"{type(first).__name__}: {first}", errors)
+    else:
+        for child_table in children:
+            write_child(child_table)
 
     # 2. Stamp first_published_at right after child commits succeed (#1505).
     if any(first_published_by_edition.values()):
@@ -288,30 +350,41 @@ def _publish_ready_pyiceberg(ready, *, pywriter) -> dict[tuple[str, int], BatchR
             for row in rows_to_stamp:
                 row["first_published_at"] = published_at
 
-    # 3. Commit espn_match marker rows last via upsert_scope.
-    for key in ready:
-        slug, year = key
-        match_spec = WriteSpec(
+    # 3. Commit espn_match marker rows last via atomic multi-scope upsert.
+    scopes = [
+        (
+            {"competition_slug": slug, "season_year": int(year)},
+            edition_rows[(slug, year)][MATCH_TABLE],
+        )
+        for slug, year in ready
+    ]
+    try:
+        pywriter.commit_upsert_scopes(
+            scopes,
             database=BRONZE_DATABASE,
             table=MATCH_TABLE,
-            mode="upsert_scope",
             natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
-            scope_filter={"competition_slug": slug, "season_year": int(year)},
             source="espn",
-            batch_id=stamps[key].batch_id,
+            batch_id=physical_id,
             dedup_policy="keep_last",
         )
-        try:
-            pywriter.commit_batch(edition_rows[key][MATCH_TABLE], match_spec)
-        except NoSuchTableError:
-            ensure_pyiceberg_table(
-                pywriter,
-                BRONZE_DATABASE,
-                MATCH_TABLE,
-                TABLES[MATCH_TABLE],
-                partition_columns=_PARTITION_COLS,
-            )
-            pywriter.commit_batch(edition_rows[key][MATCH_TABLE], match_spec)
+    except NoSuchTableError:
+        ensure_pyiceberg_table(
+            pywriter,
+            BRONZE_DATABASE,
+            MATCH_TABLE,
+            TABLES[MATCH_TABLE],
+            partition_columns=_PARTITION_COLS,
+        )
+        pywriter.commit_upsert_scopes(
+            scopes,
+            database=BRONZE_DATABASE,
+            table=MATCH_TABLE,
+            natural_key=FULL_NATURAL_KEYS[MATCH_TABLE],
+            source="espn",
+            batch_id=physical_id,
+            dedup_policy="keep_last",
+        )
 
     return receipts
 

@@ -155,13 +155,13 @@ IDLE, BUDGET, LIVE_DEBT, LANE_CLOSED, STOPPED, ERROR = (
 )
 HISTORY_YEARS = 10
 LIST_LIMIT = 100
-# #2142 / #2582: a batch is written after the fetch, even past the budget, so
-# its write must fit the 6-min gap between BUDGET (12 min) and TASK_TIMEOUT
-# (18 min) while honoring #2130's 60 s per-table trino_budget.  With
-# ready_replace, parallel child writes, and single-statement queue/prior reads,
-# 40 matches keep match/team_stats in inline MERGE and lineup/events within
-# 1-3 compact CTAS/INSERT statements (~1-3 min per batch, safely under 6 min).
-BATCH_MATCHES = 40
+# #2142 / #2582: a batch is written after the fetch, even past the budget.
+# PyIceberg removes Trino's 850KB SQL ceiling, so 160 matches (and up to 10
+# small cup editions coalesced per flush) amortize Iceberg snapshot overhead
+# while keeping writes well inside the 6-min gap between BUDGET (12 min) and
+# TASK_TIMEOUT (18 min).
+BATCH_MATCHES = 160
+MAX_BUFFERED_EDITIONS = 10
 # Match TrinoBudget's 60 s per-table scan interval (#2130) when checking live_debt
 # back-to-back across run start / season expand / type start; between batches we
 # still force a fresh check.
@@ -364,17 +364,51 @@ def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int
         ensure_queue_table(pywriter)
         col_names = [name for name, _ in QUEUE_COLUMNS]
         affected_slugs = sorted({key[0] for key in (*row_by_key, *drop_only)})
+        upserts_by_slug: dict[str, list[dict[str, Any]]] = {}
+        drops_by_slug: dict[str, set[tuple[str, int, int]]] = {}
         for slug in affected_slugs:
-            slug_upserts = [
+            upserts_by_slug[slug] = [
                 _queue_row_to_dict(item)
                 for key, item in row_by_key.items()
                 if key[0] == slug
             ]
-            slug_drops = {
+            drops_by_slug[slug] = {
                 (key[0], int(key[1]), int(key[2]))
                 for key in drop_only
                 if key[0] == slug
             }
+        upsert_only_scopes = [
+            ({"slug": slug}, upserts_by_slug[slug])
+            for slug in affected_slugs
+            if not drops_by_slug[slug]
+        ]
+        if len(upsert_only_scopes) > 1:
+            try:
+                pywriter.commit_upsert_scopes(
+                    upsert_only_scopes,
+                    database=OPS_DATABASE,
+                    table=QUEUE_TABLE_NAME,
+                    natural_key=("slug", "season_year", "season_type"),
+                    source="espn",
+                    dedup_policy="keep_last",
+                )
+            except NoSuchTableError:
+                ensure_queue_table(pywriter)
+                pywriter.commit_upsert_scopes(
+                    upsert_only_scopes,
+                    database=OPS_DATABASE,
+                    table=QUEUE_TABLE_NAME,
+                    natural_key=("slug", "season_year", "season_type"),
+                    source="espn",
+                    dedup_policy="keep_last",
+                )
+            remaining_slugs = [slug for slug in affected_slugs if drops_by_slug[slug]]
+        else:
+            remaining_slugs = affected_slugs
+
+        for slug in remaining_slugs:
+            slug_upserts = upserts_by_slug[slug]
+            slug_drops = drops_by_slug[slug]
             if not slug_drops:
                 spec = WriteSpec(
                     database=OPS_DATABASE,
@@ -909,6 +943,12 @@ class _Runner:
         self._seen: dict[tuple[str, int], set[int]] = {}
         self._touched: set[tuple[str, int, int]] = set()
         self._last_debt_check: datetime | None = None
+        self._use_write_buffer = extract_pyiceberg_writer(trino) is not None
+        self._pending_payloads: dict[tuple[str, int], list[MatchPayload]] = {}
+        self._pending_dup_owners: dict[tuple[str, int], dict[int, str]] = {}
+        self._pending_dup_retake: dict[tuple[str, int], dict[tuple[str, int], list[int]]] = {}
+        self._pending_queue_rows: dict[tuple[str, int, int], QueueRow] = {}
+        self._pending_batch_started: float | None = None
         if hasattr(client, 'before_attempt'):
             client.before_attempt = self._worker_check
             client.sleep_fn = lambda seconds: interruptible_sleep(seconds, self._worker_check)
@@ -1177,6 +1217,128 @@ class _Runner:
         self.matches += len(payloads)
         self.batches += 1
 
+    def _buffer_size(self) -> int:
+        return sum(len(items) for items in self._pending_payloads.values())
+
+    def _buffer_payloads(
+        self,
+        slug: str,
+        year: int,
+        payloads: Sequence[MatchPayload],
+        dup_info: tuple[dict[int, str], dict[tuple[str, int], list[int]]],
+    ) -> None:
+        key = (slug, year)
+        bucket = self._pending_payloads.setdefault(key, [])
+        seen_ids = {p.schedule.event_id for p in bucket}
+        for payload in payloads:
+            eid = payload.schedule.event_id
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                bucket.append(payload)
+        all_owners, all_retake = dup_info
+        if all_owners:
+            self._pending_dup_owners.setdefault(key, {}).update(all_owners)
+        if all_retake:
+            retake_bucket = self._pending_dup_retake.setdefault(key, {})
+            for other_key, ids in all_retake.items():
+                existing_ids = retake_bucket.setdefault(other_key, [])
+                existing_set = set(existing_ids)
+                for eid in ids:
+                    if eid not in existing_set:
+                        existing_set.add(eid)
+                        existing_ids.append(eid)
+
+    def _flush_pending(self, queue) -> None:
+        if not self._pending_payloads and not self._pending_queue_rows:
+            return
+        pending_payloads = self._pending_payloads
+        pending_owners = self._pending_dup_owners
+        pending_retake = self._pending_dup_retake
+        pending_queue_rows = self._pending_queue_rows
+        batch_started = self._pending_batch_started
+        self._pending_payloads = {}
+        self._pending_dup_owners = {}
+        self._pending_dup_retake = {}
+        self._pending_queue_rows = {}
+        self._pending_batch_started = None
+
+        if pending_payloads:
+            state_dir = client_state_dir(self.client)
+            batches: list[TournamentBatch] = []
+            total_matches = 0
+            for key in sorted(pending_payloads):
+                slug, year = key
+                payloads = pending_payloads[key]
+                if not payloads:
+                    continue
+                batch_id_set = {p.schedule.event_id for p in payloads}
+                owners = {
+                    eid: owner
+                    for eid, owner in pending_owners.get(key, {}).items()
+                    if eid in batch_id_set
+                }
+                retake = {
+                    other_key: filtered
+                    for other_key, ids in pending_retake.get(key, {}).items()
+                    if (filtered := [eid for eid in ids if eid in batch_id_set])
+                }
+                for (other_slug, other_year), ids in sorted(retake.items()):
+                    mark_duplicates(
+                        self.trino,
+                        f"{slug}:{year}",
+                        other_slug,
+                        other_year,
+                        ids,
+                        state_dir=state_dir,
+                    )
+                prepared = [
+                    replace(payload, schedule=replace(payload.schedule, duplicate_of=owners[eid]))
+                    if (eid := payload.schedule.event_id) in owners
+                    else payload
+                    for payload in payloads
+                ]
+                batches.append(TournamentBatch(slug, year, prepared))
+                total_matches += len(prepared)
+
+            if batches:
+                self.client.flush()
+                for worker in self._workers:
+                    worker.flush()
+                write_started = time.monotonic()
+                step = self.client.gate.snapshot()["step"] if hasattr(self.client, "gate") else 0
+                succeeded = False
+                try:
+                    write_ready_batches(
+                        batches,
+                        trino=self.trino,
+                        state_dir=state_dir,
+                        child_trino_factory=self.child_trino_factory,
+                        replace_frame=self.replace_frame,
+                    )
+                    succeeded = True
+                finally:
+                    if self._pace_store is not None:
+                        self._pace_store.record(
+                            "write",
+                            self.now_fn().timestamp(),
+                            run_id=self.run_id,
+                            slug=batches[0].competition_slug,
+                            year=batches[0].season_year,
+                            step=step,
+                            matches=total_matches,
+                            write_seconds=time.monotonic() - write_started,
+                            batch_seconds=time.monotonic() - (batch_started or write_started),
+                            success=succeeded,
+                            isolated=False,
+                        )
+                if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
+                    self.flush_journal()
+                self.matches += total_matches
+                self.batches += 1
+
+        if pending_queue_rows:
+            self._save(queue, list(pending_queue_rows.values()))
+
     # -------------------------------------------------------------- steps
 
     def _slugs(self) -> list[str]:
@@ -1401,11 +1563,14 @@ class _Runner:
             )
 
         if (
-            row.state != LISTED
-            or row.matches != len(ids)
-            or row.done != done
-            or row.failed != failed
-            or row.last_error != first_error
+            not (self._use_write_buffer and len(todo) <= BATCH_MATCHES)
+            and (
+                row.state != LISTED
+                or row.matches != len(ids)
+                or row.done != done
+                or row.failed != failed
+                or row.last_error != first_error
+            )
         ):
             self._save(queue, [progress(state=LISTED)])
         type_dup_info = (dup_owners, dup_retake)
@@ -1415,6 +1580,8 @@ class _Runner:
             payloads: list[MatchPayload] = []
             interrupted: BaseException | None = None
             self._batch_started = time.monotonic()
+            if self._use_write_buffer and self._pending_batch_started is None:
+                self._pending_batch_started = self._batch_started
             self._cancel.clear()
             fetched = bounded_fetch(
                 todo[start : start + BATCH_MATCHES],
@@ -1449,18 +1616,41 @@ class _Runner:
                 interrupted = interrupted or exc
             finally:
                 fetched.close()
-            if payloads:
-                self._write(slug, year, payloads, dup_info=type_dup_info)
-                done += sum(payload.schedule.terminal for payload in payloads)
-            if interrupted is not None:
-                self._save(queue, [progress(state=LISTED)])
-                raise interrupted
-            if start + BATCH_MATCHES < len(todo):
-                self._save(queue, [progress(state=LISTED)])
-        self._save(queue, [progress(state=DONE if failed == 0 else RED, attempts=attempts)])
+            if self._use_write_buffer:
+                if payloads:
+                    self._buffer_payloads(slug, year, payloads, type_dup_info)
+                    done += sum(payload.schedule.terminal for payload in payloads)
+                if interrupted is not None:
+                    self._pending_queue_rows[row.key] = progress(state=LISTED)
+                    self._flush_pending(queue)
+                    raise interrupted
+                if start + BATCH_MATCHES < len(todo):
+                    self._pending_queue_rows[row.key] = progress(state=LISTED)
+                    self._flush_pending(queue)
+            else:
+                if payloads:
+                    self._write(slug, year, payloads, dup_info=type_dup_info)
+                    done += sum(payload.schedule.terminal for payload in payloads)
+                if interrupted is not None:
+                    self._save(queue, [progress(state=LISTED)])
+                    raise interrupted
+                if start + BATCH_MATCHES < len(todo):
+                    self._save(queue, [progress(state=LISTED)])
+        final_row = progress(state=DONE if failed == 0 else RED, attempts=attempts)
+        if self._use_write_buffer:
+            self._pending_queue_rows[row.key] = final_row
+            if (
+                self._buffer_size() >= BATCH_MATCHES
+                or len(self._pending_payloads) >= MAX_BUFFERED_EDITIONS
+                or len(self._pending_queue_rows) >= MAX_BUFFERED_EDITIONS
+            ):
+                self._flush_pending(queue)
+        else:
+            self._save(queue, [final_row])
 
     def run(self) -> HistoryRun:
         reason, detail = IDLE, None
+        queue: dict[tuple[str, int, int], QueueRow] | None = None
         try:
             self._between()
             queue = load_queue(self.conn)
@@ -1471,9 +1661,23 @@ class _Runner:
                     self._expand(row, queue)
                 else:
                     self._run_type(row, queue)
+            if self._use_write_buffer and queue is not None:
+                self._flush_pending(queue)
         except _Stop as stop:
+            if self._use_write_buffer and queue is not None:
+                try:
+                    self._flush_pending(queue)
+                except BaseException as flush_exc:
+                    reason, detail = ERROR, f"{type(flush_exc).__name__}: {flush_exc}"
+                    raise
             reason, detail = stop.reason, stop.detail
         except (LaneClosed, AllOriginsBlocked) as exc:
+            if self._use_write_buffer and queue is not None:
+                try:
+                    self._flush_pending(queue)
+                except BaseException as flush_exc:
+                    reason, detail = ERROR, f"{type(flush_exc).__name__}: {flush_exc}"
+                    raise
             reason, detail = LANE_CLOSED, f"{type(exc).__name__}: {exc}"
         except BaseException as exc:
             reason, detail = ERROR, f"{type(exc).__name__}: {exc}"

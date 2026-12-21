@@ -497,7 +497,7 @@ def _build_deep_plan_query(live_targets, now, probe_editions, full_editions):
 def _load_deep_plan_pyiceberg(pywriter, live_targets, now, probe_editions, full_editions):
     """Single PyIceberg scan of espn_match for live_debt and deep probe/full candidates."""
     from pyiceberg.exceptions import NoSuchTableError
-    from pyiceberg.expressions import IsNull
+    from pyiceberg.expressions import And, EqualTo, GreaterThan, IsNull, LessThan, Or
 
     needed = {(slug, int(year)) for slug, year in (*probe_editions, *full_editions)}
     full_set = {(slug, int(year)) for slug, year in full_editions}
@@ -511,6 +511,19 @@ def _load_deep_plan_pyiceberg(pywriter, live_targets, now, probe_editions, full_
         return {}
 
     target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
+    needed_expr = combine_or_expressions(
+        [
+            And(EqualTo("competition_slug", slug), EqualTo("season_year", year))
+            for slug, year in sorted(needed)
+        ]
+    )
+    debt_expr = And(
+        GreaterThan("kickoff", since_naive),
+        LessThan("kickoff", until_naive),
+        IsNull("first_published_at"),
+        IsNull("duplicate_of"),
+    )
+    plan_filter = Or(debt_expr, And(IsNull("duplicate_of"), needed_expr))
     try:
         records = scan_pyiceberg_rows(
             pywriter,
@@ -533,7 +546,7 @@ def _load_deep_plan_pyiceberg(pywriter, live_targets, now, probe_editions, full_
                 "status",
                 "status_checked_at",
             ),
-            row_filter_expr=IsNull("duplicate_of"),
+            row_filter_expr=plan_filter,
             missing_ok=False,
         )
     except NoSuchTableError as exc:
