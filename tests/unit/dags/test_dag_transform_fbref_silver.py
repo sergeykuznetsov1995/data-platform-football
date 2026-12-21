@@ -39,20 +39,22 @@ def test_dag_metadata_schedule_and_paused_until_c5():
 
     assert module.dag.dag_id == "dag_transform_fbref_silver"
     assert kwargs["default_args"] == SILVER_ARGS
-    assert kwargs["schedule"] == "15 9 * * *"
+    assert kwargs["schedule"] == "0 4 * * *"
     assert kwargs["is_paused_upon_creation"] is True
     assert kwargs["catchup"] is False
     assert kwargs["max_active_runs"] == 1
     assert kwargs["max_active_tasks"] == 1
 
-    # Schedule must sit outside 03:00-05:00 MSK (00:00-02:00 UTC) compaction
-    # and 03:00-05:00 UTC daily Iceberg maintenance.
+    # Schedule must sit in the quiet window: outside 03:00-05:00 MSK (00:00-02:00 UTC)
+    # compaction, after daily Iceberg maintenance (03:00-03:30 UTC), and before
+    # morning dag_ingest_fbref (06:00 UTC).
     minute_s, hour_s, *_ = kwargs["schedule"].split()
     utc_hour = int(hour_s)
     msk_hour = (utc_hour + 3) % 24
     assert not (3 <= msk_hour < 5)
-    assert not (3 <= utc_hour < 5)
-    assert int(minute_s) == 15
+    assert utc_hour == 4
+    assert utc_hour < 6
+    assert int(minute_s) == 0
 
     assert set(kwargs["params"]) == {"force_rebuild", "allow_shrink", "season_slugs"}
     assert kwargs["params"]["force_rebuild"].default is False

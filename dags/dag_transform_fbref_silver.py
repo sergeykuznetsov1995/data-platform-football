@@ -3,10 +3,12 @@
 Uses the dedicated standalone runner (``utils.fbref_silver_tasks``) under the
 ``src_fbref`` Trino principal without touching the sealed ``utils.silver_tasks``:
 
-  1. ``check_fbref_bronze_ready`` (ShortCircuitOperator): selects the latest
-     valid immutable ``fbref_target_scope`` generation, checks freshness and
-     95% scope completeness, verifies Bronze anchors, and pins one
-     ``control_run_id`` for the entire DagRun.
+  1. ``check_fbref_bronze_ready`` (ShortCircuitOperator): blocks/retries if any
+     FBref Bronze writer or daily Iceberg maintenance DAG is actively running,
+     selects the latest valid immutable ``fbref_target_scope`` generation,
+     computes a semantic ``scope_hash`` (independent of ``control_run_id``),
+     checks freshness and 95% scope completeness, verifies Bronze anchors, and
+     pins one ``control_run_id`` for the entire DagRun.
   2. ``silver_transforms`` (TaskGroup, serialized at DAG level via
      ``max_active_tasks=1``):
      - 7 partitioned tables (``partitioning: [season]``): dirty-season detection
@@ -23,8 +25,9 @@ Uses the dedicated standalone runner (``utils.fbref_silver_tasks``) under the
      ``ops.fbref_match_snapshot``, writes changes to
      ``ops.fbref_match_revision_log``, and refreshes the snapshot.
 
-Schedule: ``15 9 * * *`` (09:15 UTC / 12:15 MSK) — outside both the
-03:00–05:00 MSK compaction window and 03:00–05:00 UTC daily Iceberg maintenance.
+Schedule: ``0 4 * * *`` (04:00 UTC / 07:00 MSK) — in the quiet window after
+``dag_iceberg_maintenance_daily`` (03:00–03:30 UTC), outside 03:00–05:00 MSK
+(00:00–02:00 UTC) compaction, and 2 hours before ``dag_ingest_fbref`` (06:00 UTC).
 Created paused until C5 (#2717).
 """
 
@@ -46,9 +49,10 @@ from utils.fbref_silver_tasks import (
     run_fbref_silver_transform,
 )
 
-# 09:15 UTC = 12:15 MSK: outside 03:00–05:00 MSK compaction and
-# 03:00–05:00 UTC daily Iceberg maintenance.
-FBREF_SILVER_SCHEDULE = "15 9 * * *"
+# 04:00 UTC = 07:00 MSK: quiet window after dag_iceberg_maintenance_daily
+# (03:00–03:30 UTC), outside 03:00–05:00 MSK (00:00–02:00 UTC) compaction,
+# and 2 hours before dag_ingest_fbref (06:00 UTC).
+FBREF_SILVER_SCHEDULE = "0 4 * * *"
 PARTITIONED_EXECUTION_TIMEOUT = timedelta(hours=2)
 
 with DAG(
@@ -98,8 +102,10 @@ with DAG(
     `configs/medallion/fbref_silver/core_schema.yaml` under the dedicated
     `src_fbref` Trino principal:
 
-    1. `check_fbref_bronze_ready`: gates on fresh, immutable `fbref_target_scope`
-       and non-empty Bronze anchors, pinning one `control_run_id` for the run.
+    1. `check_fbref_bronze_ready`: fails/retries if any FBref Bronze writer or
+       daily Iceberg maintenance DAG is actively `running`, gates on fresh,
+       immutable `fbref_target_scope` and non-empty Bronze anchors, and pins one
+       `control_run_id` + semantic `scope_hash` for the run.
     2. `silver_transforms`: 7 `[season]`-partitioned tables (dirty-season stage
        + >= 95% completeness guard + `DELETE + INSERT`) and 12
        unpartitioned tables (atomic `CREATE OR REPLACE` on watermark/SQL-hash change).
@@ -108,7 +114,7 @@ with DAG(
     4. `record_fbref_revision_log`: logs match date/score changes against
        `ops.fbref_match_snapshot` into `ops.fbref_match_revision_log`.
 
-    Schedule `15 9 * * *` (09:15 UTC / 12:15 MSK) stays paused until C5 (#2717).
+    Schedule `0 4 * * *` (04:00 UTC / 07:00 MSK).
     """,
 ) as dag:
     check_bronze_ready_task = ShortCircuitOperator(
