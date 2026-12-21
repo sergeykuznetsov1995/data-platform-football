@@ -156,6 +156,7 @@ def _cmd_replay(
         "players_committed": summary.players_committed,
         "players_skipped": summary.players_skipped,
         "players_failed": summary.players_failed,
+        "players_invalid_complete": summary.players_invalid_complete,
         "rows_written_by_entity": dict(summary.rows_written_by_entity),
         "receipts_written": summary.receipts_written,
         "commits_executed": summary.commits_executed,
