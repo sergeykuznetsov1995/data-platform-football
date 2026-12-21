@@ -117,6 +117,42 @@ class TestHighChurnBronzeAllowlist:
                 f"{table!r} must remain until its own explicit legacy drain."
             )
 
+    def test_all_active_fbref_bronze_tables_receive_daily_maintenance(self):
+        from utils.maintenance_tasks import (
+            HIGH_CHURN_BRONZE,
+            NON_WHOSCORED_HIGH_CHURN,
+        )
+
+        active_fbref_tables = (
+            "fbref_schedule",
+            "fbref_page_manifest",
+            "fbref_table_inventory",
+            "fbref_table_cells",
+            "fbref_dataset_availability",
+            "fbref_match_events",
+            "fbref_match_player_stats",
+            "fbref_match_team_stats",
+            "fbref_match_managers",
+            "fbref_match_officials",
+            "fbref_match_keeper_stats",
+            "fbref_lineups",
+            "fbref_match_meta",
+            "fbref_squad_roster",
+            "fbref_standings",
+            "fbref_player_stats",
+            "fbref_team_stats",
+            "fbref_player_shooting",
+            "fbref_team_shooting",
+            "fbref_player_playingtime",
+            "fbref_team_playingtime",
+            "fbref_player_misc",
+            "fbref_team_misc",
+            "fbref_keeper_keeper",
+            "fbref_target_scope",
+        )
+        assert set(active_fbref_tables) <= set(HIGH_CHURN_BRONZE)
+        assert set(active_fbref_tables) <= set(NON_WHOSCORED_HIGH_CHURN)
+
 
 @pytest.mark.unit
 class TestSessionMinRetention:

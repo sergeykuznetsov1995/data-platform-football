@@ -327,6 +327,7 @@ def build_fbref_current_dag(*, bootstrap_only: bool) -> DAG:
                 "byte_limit_mb": byte_limit_mb,
                 "shard_size": shard_size,
                 "reservation_mb": DEFAULT_REQUEST_RESERVATION_BYTES // MIB,
+                **({"include_version_lag": False} if not bootstrap_only else {}),
             },
             trigger_rule="all_success",
         )

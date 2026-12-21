@@ -1770,6 +1770,30 @@ def test_recovery_drain_counts_exhausted_match_shells_as_progress(monkeypatch):
 
 
 @pytest.mark.unit
+def test_run_recovery_wave_forwards_include_version_lag(monkeypatch):
+    drained = MagicMock()
+    drained.as_dict.return_value = {"cohort_size": 0, "parsed": 0}
+    pipeline = MagicMock()
+    pipeline.recover_unprocessed_wave.return_value = drained
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "_pipeline", MagicMock(return_value=pipeline)
+    )
+
+    fbref_pipeline_tasks.run_recovery_wave(
+        airflow_run_id="manual__skip-lag-recovery",
+        dag_id="dag_ingest_fbref",
+        page_kinds=["match"],
+        run_type="current",
+        include_version_lag=False,
+    )
+
+    assert (
+        pipeline.recover_unprocessed_wave.call_args.kwargs["include_version_lag"]
+        is False
+    )
+
+
+@pytest.mark.unit
 def test_recovery_drain_counts_dead_lettered_as_progress(monkeypatch):
     dead_lettered = MagicMock()
     dead_lettered.as_dict.return_value = {
