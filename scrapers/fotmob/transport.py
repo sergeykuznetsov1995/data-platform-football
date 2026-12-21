@@ -57,6 +57,7 @@ DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+_UNSET = object()
 
 ParamValue = Union[str, int, float, bool, None, Sequence[object]]
 Params = Union[Mapping[str, ParamValue], Sequence[tuple[str, ParamValue]]]
@@ -791,18 +792,18 @@ class FotMobTransport:
     def _load_cache(
         self,
         target: CanonicalTarget,
-    ) -> tuple[Optional[bytes], Optional[RawJsonRecord], Optional[str]]:
+    ) -> tuple[Optional[bytes], Any, Optional[RawJsonRecord], Optional[str]]:
         if self.raw_store is None:
-            return None, None, None
+            return None, None, None, None
         try:
             body, record = self.raw_store.load(target)
-            # Validate JSON before using validators or treating it as replayable.
-            self._json(body)
-            return body, record, None
+            # Validate JSON once before using validators or replaying on 304.
+            parsed = self._json(body)
+            return body, parsed, record, None
         except RawTargetNotFound:
-            return None, None, None
+            return None, None, None, None
         except (RawStoreError, OSError, ValueError, json.JSONDecodeError) as exc:
-            return None, None, f"raw cache unavailable: {type(exc).__name__}: {exc}"
+            return None, None, None, f"raw cache unavailable: {type(exc).__name__}: {exc}"
 
     def _stale_is_eligible(self, record: Optional[RawJsonRecord]) -> bool:
         if record is None:
@@ -923,6 +924,7 @@ class FotMobTransport:
         cached_record: Optional[RawJsonRecord],
         allow_stale_on_error: bool,
         error: str,
+        cached_json: Any = _UNSET,
         retry_after: Optional[timedelta] = None,
     ) -> FetchResult:
         if (
@@ -936,7 +938,11 @@ class FotMobTransport:
                     target=target,
                     http_status=http_status,
                     body=cached_body,
-                    json_data=self._json(cached_body),
+                    json_data=(
+                        self._json(cached_body)
+                        if cached_json is _UNSET
+                        else cached_json
+                    ),
                     attempts=attempts,
                     network_bytes=network_bytes,
                     cache_hit=True,
@@ -972,6 +978,7 @@ class FotMobTransport:
         cached_record: Optional[RawJsonRecord],
         allow_stale_on_error: bool,
         error: str,
+        cached_json: Any = _UNSET,
     ) -> FetchResult:
         """Replay last-good data for an invalid fresh payload/commit failure."""
         if (
@@ -985,7 +992,11 @@ class FotMobTransport:
                     target=target,
                     http_status=http_status,
                     body=cached_body,
-                    json_data=self._json(cached_body),
+                    json_data=(
+                        self._json(cached_body)
+                        if cached_json is _UNSET
+                        else cached_json
+                    ),
                     attempts=attempts,
                     network_bytes=network_bytes,
                     cache_hit=True,
@@ -1030,7 +1041,7 @@ class FotMobTransport:
         self._raise_if_cancelled()
         target = canonicalize_target(url_or_endpoint, params)
         self._start_target()
-        body, record, cache_error = self._load_cache(target)
+        body, parsed_json, record, cache_error = self._load_cache(target)
         if body is None or record is None:
             return self._finish(
                 self._result(
@@ -1051,7 +1062,7 @@ class FotMobTransport:
                 target=target,
                 http_status=None,
                 body=body,
-                json_data=self._json(body),
+                json_data=parsed_json,
                 attempts=0,
                 network_bytes=0,
                 cache_hit=True,
@@ -1347,7 +1358,7 @@ class FotMobTransport:
         self._raise_if_cancelled()
         target = canonicalize_target(url_or_endpoint, params)
         self._start_target()
-        cached_body, cached_record, cache_error = self._load_cache(target)
+        cached_body, cached_json, cached_record, cache_error = self._load_cache(target)
         headers: dict[str, str] = {}
         if cached_record is not None:
             if cached_record.etag:
@@ -1514,20 +1525,32 @@ class FotMobTransport:
                     validated_at = datetime.now(timezone.utc).isoformat()
                     if self.raw_store is not None:
                         try:
-                            record = self.raw_store.store(
-                                target,
-                                cached_body,
-                                fetched_at=cached_record.fetched_at,
-                                validated_at=validated_at,
-                                etag=response.headers.get("ETag") or cached_record.etag,
-                                last_modified=(
-                                    response.headers.get("Last-Modified")
-                                    or cached_record.last_modified
-                                ),
-                                source_encoded_bytes=(
-                                    cached_record.source_encoded_bytes
-                                ),
+                            etag = response.headers.get("ETag") or cached_record.etag
+                            last_modified = (
+                                response.headers.get("Last-Modified")
+                                or cached_record.last_modified
                             )
+                            touch = getattr(self.raw_store, "touch_validated", None)
+                            if callable(touch):
+                                record = touch(
+                                    target,
+                                    cached_record,
+                                    validated_at=validated_at,
+                                    etag=etag,
+                                    last_modified=last_modified,
+                                )
+                            else:
+                                record = self.raw_store.store(
+                                    target,
+                                    cached_body,
+                                    fetched_at=cached_record.fetched_at,
+                                    validated_at=validated_at,
+                                    etag=etag,
+                                    last_modified=last_modified,
+                                    source_encoded_bytes=(
+                                        cached_record.source_encoded_bytes
+                                    ),
+                                )
                         except Exception:
                             # The body itself remains durably committed and was
                             # just validated by the source.  A best-effort
@@ -1541,7 +1564,7 @@ class FotMobTransport:
                             target=target,
                             http_status=last_status,
                             body=cached_body,
-                            json_data=self._json(cached_body),
+                            json_data=cached_json,
                             attempts=attempts,
                             network_bytes=network_bytes,
                             cache_hit=True,
@@ -1568,6 +1591,7 @@ class FotMobTransport:
                         attempts=attempts,
                         network_bytes=network_bytes,
                         cached_body=cached_body,
+                        cached_json=cached_json,
                         cached_record=cached_record,
                         allow_stale_on_error=(
                             allow_stale_on_error
@@ -1615,6 +1639,7 @@ class FotMobTransport:
                         attempts=attempts,
                         network_bytes=network_bytes,
                         cached_body=cached_body,
+                        cached_json=cached_json,
                         cached_record=cached_record,
                         allow_stale_on_error=allow_stale_on_error,
                         error=last_error,
@@ -1630,6 +1655,7 @@ class FotMobTransport:
                         attempts=attempts,
                         network_bytes=network_bytes,
                         cached_body=cached_body,
+                        cached_json=cached_json,
                         cached_record=cached_record,
                         allow_stale_on_error=allow_stale_on_error,
                         error=last_error,
@@ -1655,6 +1681,7 @@ class FotMobTransport:
                             attempts=attempts,
                             network_bytes=network_bytes,
                             cached_body=cached_body,
+                            cached_json=cached_json,
                             cached_record=cached_record,
                             allow_stale_on_error=allow_stale_on_error,
                             error=(
@@ -1707,6 +1734,7 @@ class FotMobTransport:
                     attempts=attempts,
                     network_bytes=network_bytes,
                     cached_body=cached_body,
+                    cached_json=cached_json,
                     cached_record=cached_record,
                     allow_stale_on_error=allow_stale_on_error,
                     error=last_error,
@@ -1723,6 +1751,7 @@ class FotMobTransport:
             attempts=attempts,
             network_bytes=network_bytes,
             cached_body=cached_body,
+            cached_json=cached_json,
             cached_record=cached_record,
             allow_stale_on_error=allow_stale_on_error,
             error=last_error or "unknown transport failure",

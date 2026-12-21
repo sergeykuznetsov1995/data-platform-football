@@ -225,6 +225,18 @@ class FotMobRawStore:
     def has_target(self, target: CanonicalTargetLike) -> bool:
         return self._exists(self._manifest_key(target.target_key))
 
+    @staticmethod
+    def _encode_manifest(record: RawJsonRecord) -> bytes:
+        return (
+            json.dumps(
+                asdict(record),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8")
+            + b"\n"
+        )
+
     def store(
         self,
         target: CanonicalTargetLike,
@@ -266,15 +278,7 @@ class FotMobRawStore:
             stored_bytes=len(compressed),
             validated_at=validated_at or resolved_fetched_at,
         )
-        manifest = (
-            json.dumps(
-                asdict(record),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ).encode("utf-8")
-            + b"\n"
-        )
+        manifest = self._encode_manifest(record)
         with self._write_lock:
             needs_write = not self._exists(blob_key)
             if not needs_write and blob_key not in self._verified_blobs:
@@ -304,6 +308,46 @@ class FotMobRawStore:
             self._verified_blobs.add(blob_key)
             self._write_bytes(self._manifest_key(target.target_key), manifest)
         return record
+
+    def touch_validated(
+        self,
+        target: CanonicalTargetLike,
+        record: RawJsonRecord,
+        *,
+        validated_at: Optional[str] = None,
+        etag: Optional[str] = None,
+        last_modified: Optional[str] = None,
+    ) -> RawJsonRecord:
+        """Refresh validation metadata on an already-verified immutable blob."""
+        manifest_key = self._manifest_key(target.target_key)
+        expected_blob_key = self._blob_key(record.content_hash)
+        if (
+            record.manifest_version != RAW_MANIFEST_VERSION
+            or record.source != "fotmob"
+            or record.target_key != target.target_key
+            or record.canonical_url != target.canonical_url
+            or record.blob_key != expected_blob_key
+            or record.raw_uri != self._uri(expected_blob_key)
+        ):
+            raise RawTargetCorrupt(
+                f"Target mismatch in raw FotMob record: {manifest_key}"
+            )
+        updated = replace(
+            record,
+            validated_at=validated_at or utc_now_iso(),
+            etag=etag if etag is not None else record.etag,
+            last_modified=(
+                last_modified if last_modified is not None else record.last_modified
+            ),
+        )
+        manifest = self._encode_manifest(updated)
+        with self._write_lock:
+            if expected_blob_key not in self._verified_blobs:
+                raise RawTargetCorrupt(
+                    f"Blob has not been verified in this store: {expected_blob_key}"
+                )
+            self._write_bytes(manifest_key, manifest)
+        return updated
 
     def alias(
         self,
@@ -339,15 +383,7 @@ class FotMobRawStore:
             target_key=target.target_key,
             canonical_url=target.canonical_url,
         )
-        manifest = (
-            json.dumps(
-                asdict(record),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ).encode("utf-8")
-            + b"\n"
-        )
+        manifest = self._encode_manifest(record)
         with self._write_lock:
             # The referenced blob was validated above and remains immutable;
             # publishing the small target manifest is the only write.
