@@ -85,6 +85,8 @@ x-ss-airflow-common: &ss-airflow-common
     # Актуалка после #1374 снова с дейли: общий шлюз и общий пул.
     SOFASCORE_REFRESH_POOL: ingest_scraper_pool
     SOFASCORE_REFRESH_PROXY_CONTROL_URL: http://sofascore_proxy_filter:8899
+    SOFASCORE_REFRESH_MAX_ACTIVE_TASKS: ${SOFASCORE_REFRESH_MAX_ACTIVE_TASKS:-2}
+    SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE: ${SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE:-40}
     # Полоса игроков (#1374): свой шлюз (sofascore_gw_players, имена с #1244
     # сохранены) и свой пул. Очередь полосы — state.json истории (read-only);
     # своё состояние и результаты лежат рядом, в том же runtime-каталоге all-men.
@@ -93,9 +95,10 @@ x-ss-airflow-common: &ss-airflow-common
     SOFASCORE_PLAYERS_STATE: /opt/airflow/runtime/sofascore/all-men/players-state.json
     SOFASCORE_PLAYERS_RESULT_DIR: /opt/airflow/runtime/sofascore/all-men/players-results
     # Ручка полосы игроков: сколько скоупов профилей планируется в прогон.
-    # Окно 4,5 ч держит 3 скоупа с двумя попытками каждый; значение выше
-    # ограничивается окном (batch = min(ручка, окно)).
-    SOFASCORE_PLAYERS_BATCH_SIZE: ${SOFASCORE_PLAYERS_BATCH_SIZE:-3}
+    # При 3 параллельных слотах окно 4,5 ч вмещает 3 волны = до 9 скоупов.
+    SOFASCORE_PLAYERS_BATCH_SIZE: ${SOFASCORE_PLAYERS_BATCH_SIZE:-9}
+    SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS: ${SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS:-3}
+    SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE: ${SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE:-60}
     SOFASCORE_PROXY_CONTROL_TOKEN: ${SOFASCORE_PROXY_CONTROL_TOKEN:-}
     SOFASCORE_PROXY_LEASE_TTL_SECONDS: ${SOFASCORE_PROXY_LEASE_TTL_SECONDS:-3600}
     SOFASCORE_PLAYER_ROTATION_MODULUS: ${SOFASCORE_PLAYER_ROTATION_MODULUS:-4}
@@ -270,9 +273,9 @@ services:
           --password $${_AIRFLOW_WWW_USER_PASSWORD} \
           --firstname Admin --lastname User --role Admin \
           --email admin@example.com || true
-        airflow pools set 'ingest_scraper_pool' 1 'Serialize heavy ingest scrapers (isolated sofascore stack #951)'
+        airflow pools set 'ingest_scraper_pool' "${SOFASCORE_REFRESH_POOL_SLOTS:-2}" 'Serialize heavy ingest scrapers (isolated sofascore stack #951)'
         airflow pools set 'sofascore_history_pool' "${SOFASCORE_HISTORY_POOL_SLOTS:-3}" 'SofaScore history lane'
-        airflow pools set 'sofascore_players_pool' "${SOFASCORE_PLAYERS_POOL_SLOTS:-1}" 'SofaScore players lane'
+        airflow pools set 'sofascore_players_pool' "${SOFASCORE_PLAYERS_POOL_SLOTS:-3}" 'SofaScore players lane'
         echo "sofascore-airflow init complete"
     environment:
       <<: *ss-airflow-env

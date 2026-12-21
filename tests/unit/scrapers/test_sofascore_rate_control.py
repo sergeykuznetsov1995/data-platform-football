@@ -153,3 +153,22 @@ def test_capture_runtime_engine_uses_the_env_pace(tmp_path, monkeypatch):
     limiter = runtime.engine.rate_limiter
     assert isinstance(limiter, AdaptiveRateLimiter)
     assert limiter.config.max_requests == 60
+
+
+def test_production_rate_limiter_supports_discovery_fallback_preset():
+    default_discovery = production_rate_limiter({}, default_source="sofascore_discovery")
+    assert not isinstance(default_discovery, AdaptiveRateLimiter)
+    assert default_discovery.config.max_requests == RATE_LIMITS["sofascore_discovery"].max_requests
+    assert default_discovery.config.burst_size == RATE_LIMITS["sofascore_discovery"].burst_size
+
+    adaptive_discovery = production_rate_limiter(
+        {"SOFASCORE_RATE_LIMIT_PER_MINUTE": "40"},
+        default_source="sofascore_discovery",
+        fallback_config=RATE_LIMITS["sofascore_discovery"],
+    )
+    assert isinstance(adaptive_discovery, AdaptiveRateLimiter)
+    assert adaptive_discovery.config.max_requests == 40
+    assert adaptive_discovery.config.burst_size == 1
+    assert adaptive_discovery.fallback() is True
+    assert adaptive_discovery.config.max_requests == RATE_LIMITS["sofascore_discovery"].max_requests
+    assert adaptive_discovery.config.burst_size == RATE_LIMITS["sofascore_discovery"].burst_size

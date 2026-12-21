@@ -65,7 +65,7 @@ def test_players_dag_runs_seven_times_a_day_with_one_bounded_serial_batch(clean_
     assert dag.dag_id == "dag_players_sofascore_all_mens"
     assert dag.schedule == "5 6,7,9,11,13,15,17 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
-    assert dag._dag_kwargs["max_active_tasks"] == 1
+    assert dag._dag_kwargs["max_active_tasks"] == 3
     assert dag._dag_kwargs["catchup"] is False
     assert dag._dag_kwargs["is_paused_upon_creation"] is True
     assert dag._dag_kwargs["dagrun_timeout"] == timedelta(hours=4, minutes=30)
@@ -83,15 +83,15 @@ def test_players_dag_runs_seven_times_a_day_with_one_bounded_serial_batch(clean_
     run = operators["run_players_scope"]
     assert run.is_mapped
     assert run._expand_kwargs["env"].operator.task_id == "plan_players_batch"
-    # Both attempts of a scope have to fit the window, not just the first.
-    assert module.PLAYERS_BATCH_FITS == 3
-    assert module.PLAYERS_BATCH_SIZE == 3
+    # Both attempts of a scope have to fit the window across parallel waves.
+    assert module.PLAYERS_BATCH_FITS == 9
+    assert module.PLAYERS_BATCH_SIZE == 9
     assert run._init_kwargs["retries"] == 1
     assert run._init_kwargs["retry_delay"] == timedelta(minutes=2)
     assert run._init_kwargs["execution_timeout"] == timedelta(minutes=40)
     assert run._init_kwargs["priority_weight"] == 1
     assert run._init_kwargs["do_xcom_push"] is False
-    assert run._init_kwargs["max_active_tis_per_dag"] == 1
+    assert run._init_kwargs["max_active_tis_per_dag"] == 3
     assert run.append_env is True
 
     validate = operators["validate_players_scope"]
@@ -139,8 +139,11 @@ def test_the_worst_case_batch_leaves_the_window_room_to_book_the_work(clean_env)
     """
 
     module = _load_dag_module()
+    import math
+
+    waves = math.ceil(module.PLAYERS_BATCH_SIZE / module.PLAYERS_MAX_ACTIVE_TASKS)
     worst_case = (
-        module.PLAYERS_BATCH_SIZE
+        waves
         * module.PLAYERS_SCOPE_TIMEOUT
         * module.PLAYERS_SCOPE_ATTEMPTS
     )
@@ -150,8 +153,18 @@ def test_the_worst_case_batch_leaves_the_window_room_to_book_the_work(clean_env)
         f"{module.PLAYERS_DAGRUN_TIMEOUT} window for validate and finalize"
     )
     # The slack must not have been bought by shrinking the batch.
+    assert module.PLAYERS_BATCH_FITS == 9
+    assert module.PLAYERS_BATCH_SIZE == 9
+
+
+@pytest.mark.unit
+def test_serial_players_concurrency_clamps_default_batch_to_fit_window(clean_env, monkeypatch):
+    monkeypatch.setenv("SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS", "1")
+    module = _load_dag_module()
+    assert module.PLAYERS_MAX_ACTIVE_TASKS == 1
     assert module.PLAYERS_BATCH_FITS == 3
     assert module.PLAYERS_BATCH_SIZE == 3
+    assert module.PLAYERS_BATCH_WAVES == 3
 
 
 @pytest.mark.unit
@@ -270,7 +283,7 @@ def test_plan_task_feeds_both_state_files_and_lets_the_denominator_decide(
     assert kwargs["failures"] == {}
     # No ``exclude_tournament_ids``: the denominator (#1353) decides, not a knob.
     assert "exclude_tournament_ids" not in kwargs
-    assert kwargs["batch_size"] == module.PLAYERS_BATCH_SIZE == 3
+    assert kwargs["batch_size"] == module.PLAYERS_BATCH_SIZE == 9
     assert kwargs["max_scope_attempts"] == module.PLAYERS_MAX_SCOPE_ATTEMPTS
     assert kwargs["snapshot_path"] == module.SNAPSHOT_PATH
     assert kwargs["policy_path"] == module.POLICY_PATH
@@ -781,7 +794,7 @@ def test_compose_wires_the_players_lane_back_to_its_own_gateway_and_pool(clean_e
         "/opt/airflow/runtime/sofascore/all-men/players-results"
     )
     assert environment["SOFASCORE_PLAYERS_BATCH_SIZE"] == (
-        "${SOFASCORE_PLAYERS_BATCH_SIZE:-3}"
+        "${SOFASCORE_PLAYERS_BATCH_SIZE:-9}"
     )
 
 

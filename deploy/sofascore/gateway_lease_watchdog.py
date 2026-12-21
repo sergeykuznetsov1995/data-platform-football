@@ -67,9 +67,11 @@ BACKFILL_SOURCE = "transfermarkt_backfill"
 # and which looks identical to a healthy quiet gateway from the outside.
 STALE_SNAPSHOT_SECONDS = 60.0
 
-# A lease that latched microseconds ago may still be settling. Only act once the
-# state has been stable for this long.
-LATCH_GRACE_SECONDS = 30.0
+# A lease that latched microseconds ago may still be settling, and filter_proxy
+# gives its own in-process reaper 30s (LATCHED_SLOT_RECLAIM_GRACE_SECONDS) before
+# reclaiming latched slots. Wait cleanly past that window so a transient latch
+# recovers without a container restart (#1365).
+LATCH_GRACE_SECONDS = 90.0
 
 # A live capture writes an endpoint event every few seconds. Total WAL silence
 # for this long, with no socket open, means the holder is gone — the lease is
@@ -356,8 +358,13 @@ def evaluate(snapshot: Snapshot) -> Verdict:
 
     for item, _ in stuck:
         item_id = str(item.get("id") or "")
-        created = _as_float(item.get("created_at"))
-        age = None if created is None else snapshot.now - created
+        latched_at = _as_float(item.get("latched_at")) if item.get("accounting_uncertain") else None
+        since = (
+            latched_at
+            if latched_at is not None and latched_at > 0
+            else _as_float(item.get("created_at"))
+        )
+        age = None if since is None else snapshot.now - since
         if age is not None and age < LATCH_GRACE_SECONDS:
             return Verdict(
                 NONE,

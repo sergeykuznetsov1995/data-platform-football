@@ -17,6 +17,7 @@ REFRESH_KNOBS = (
     "SOFASCORE_REFRESH_BATCH_SIZE",
     "SOFASCORE_REFRESH_POOL",
     "SOFASCORE_REFRESH_MAX_ACTIVE_TASKS",
+    "SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE",
     "SOFASCORE_REFRESH_DISCOVERY_BUDGET_BYTES",
     "SOFASCORE_REFRESH_PER_LEASE_MAX_BYTES",
     "SOFASCORE_REFRESH_MAX_DUE",
@@ -253,7 +254,7 @@ def test_refresh_dag_runs_three_times_a_day_with_one_bounded_batch(
     from dags.utils import sofascore_pool_wait
     assert sofascore_pool_wait.RETRY_DELAY_S == run._init_kwargs["retry_delay"].total_seconds()
     assert sofascore_pool_wait.RETRY_DELAY_S == fetch._init_kwargs["retry_delay"].total_seconds()
-    assert run._init_kwargs["max_active_tis_per_dag"] == 1
+    assert run._init_kwargs["max_active_tis_per_dag"] == 2
     assert run._init_kwargs["do_xcom_push"] is False
     for flag in (
         "run_sofascore_scope_cycle.py",
@@ -296,7 +297,7 @@ def test_refresh_dag_has_one_all_done_leaf(clean_env, monkeypatch):
         "run_refresh_scope"
     }
     assert operators["enrich_season_metadata"].upstream_task_ids == {
-        "validate_refresh_scope", "run_refresh_scope", "refill_refresh_window"
+        "validate_refresh_scope", "run_refresh_scope", "refill_refresh_window", "refresh_season_fields"
     }
     assert operators["refresh_season_fields"].upstream_task_ids == {
         "validate_refresh_scope", "refill_refresh_window"
@@ -352,7 +353,8 @@ def test_refresh_lane_knobs_come_from_env(clean_env, monkeypatch):
     assert kwargs["seconds_per_match"] == 15
     assert kwargs["result_dir"] == "/tmp/refresh"
     assert kwargs["task_env"] == {
-        "SOFASCORE_PROXY_CONTROL_URL": "http://sofascore-gw-refresh:8080"
+        "SOFASCORE_PROXY_CONTROL_URL": "http://sofascore-gw-refresh:8080",
+        "SOFASCORE_RATE_LIMIT_PER_MINUTE": "40",
     }
 
 
@@ -446,7 +448,7 @@ def test_plan_task_feeds_bronze_partitions_without_daily_exclusions(
     assert kwargs["dag_run_id"] == "manual__1"
     assert kwargs["snapshot_path"] == module.SNAPSHOT_PATH
     assert kwargs["workload_artifact"] == module.WORKLOAD_ARTIFACT
-    assert kwargs["task_env"] == {}
+    assert kwargs["task_env"] == {"SOFASCORE_RATE_LIMIT_PER_MINUTE": "40"}
 
 
 @pytest.mark.unit
@@ -1485,3 +1487,22 @@ def test_validate_refresh_scope_refuses_stale_result_when_producer_ti_failed(
             env=_refresh_env(ok_result), ti=ti, dag_run=dag_run
         )
     assert pushed == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_value", ["0", "61", "fast"])
+def test_refresh_rejects_invalid_rate_limit_per_minute(clean_env, monkeypatch, bad_value):
+    monkeypatch.setenv("SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE", bad_value)
+    with pytest.raises(Exception, match="SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE"):
+        _load_dag_module(monkeypatch)
+
+
+@pytest.mark.unit
+def test_refresh_wave_a_concurrency_and_rate_limit_defaults(clean_env, monkeypatch):
+    module = _load_dag_module(monkeypatch)
+    operators = _operators()
+    assert module.dag._dag_kwargs["max_active_tasks"] == 2
+    assert module.REFRESH_MAX_ACTIVE_TASKS == 2
+    assert module.REFRESH_RATE_LIMIT_PER_MINUTE == 40
+    assert module.REFRESH_TASK_ENV["SOFASCORE_RATE_LIMIT_PER_MINUTE"] == "40"
+    assert operators["refresh_season_schedules"].env["SOFASCORE_RATE_LIMIT_PER_MINUTE"] == "40"

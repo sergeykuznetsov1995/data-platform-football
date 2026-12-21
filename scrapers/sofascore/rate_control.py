@@ -68,7 +68,12 @@ class AdaptiveRateLimiter(RateLimiter):
         return True
 
 
-def production_rate_limiter(environ: Mapping[str, str] = os.environ) -> RateLimiter:
+def production_rate_limiter(
+    environ: Mapping[str, str] = os.environ,
+    *,
+    default_source: str = "sofascore",
+    fallback_config: RateLimiterConfig | None = None,
+) -> RateLimiter:
     """Build the engine limiter from ``SOFASCORE_RATE_LIMIT_PER_MINUTE``.
 
     Unset/empty keeps the plain production limiter; a value must be an integer
@@ -76,7 +81,7 @@ def production_rate_limiter(environ: Mapping[str, str] = os.environ) -> RateLimi
     """
     raw = (environ.get(RATE_LIMIT_ENV) or "").strip()
     if not raw:
-        return get_rate_limiter("sofascore")
+        return get_rate_limiter(default_source)
     try:
         per_minute = int(raw)
     except ValueError:
@@ -95,4 +100,5 @@ def production_rate_limiter(environ: Mapping[str, str] = os.environ) -> RateLimi
         max_requests=per_minute,
         window_seconds=60.0,
         burst_size=1,
+        fallback_config=fallback_config or RATE_LIMITS[default_source],
     )
