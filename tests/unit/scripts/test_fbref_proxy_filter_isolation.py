@@ -38,7 +38,8 @@ SHARED_FILTER_SHA256 = (
     # turnover timeout, parent reservations, fallback validation, control-plane gate).
     # Proxy review Phase 2: release _REGISTRY_LOCK across WAL compaction scan &
     # pass retired_run_keys to paid registry compaction.
-    "6147c5bc4a96a369cf7667dbf834622cbf248118ef639cb6b0f6e260d93835e4"
+    # Transfermarkt P0: per-host-group WAF exit quarantine & tmapi permit controller; FBref unchanged.
+    "889a4747695bb49ea94456e53830b35b3b1d727080a61c262685f99fe5617978"
 )
 
 
