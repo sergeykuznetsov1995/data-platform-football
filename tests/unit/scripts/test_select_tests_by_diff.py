@@ -200,6 +200,108 @@ def test_source_config_includes_cross_named_consumers_when_present():
         assert expected in payload_fm
 
 
+def test_source_scoped_scraper_modules_prevent_cross_source_bleed_and_misses():
+    available = [
+        *AVAILABLE,
+        'tests/unit/dags/test_dag_whoscored_thin.py',
+        'tests/unit/dags/test_dag_ingest_whoscored.py',
+        'tests/unit/dags/test_dag_backfill_whoscored.py',
+        'tests/unit/scrapers/test_espn_catalog_core.py',
+        'tests/unit/scrapers/test_espn_history.py',
+        'tests/unit/scrapers/test_fotmob_catalog.py',
+        'tests/unit/scrapers/test_fotmob_domain.py',
+        'tests/unit/scrapers/test_sofascore_raw_store.py',
+        'tests/unit/scrapers/test_whoscored_history.py',
+        'tests/unit/scrapers/test_whoscored_history_workers.py',
+        'tests/unit/scrapers/test_whoscored_match_parse_speed.py',
+        'tests/unit/scrapers/test_whoscored_pyiceberg.py',
+        'tests/unit/scrapers/test_whoscored_repository.py',
+        'tests/unit/scrapers/test_run_whoscored_scraper.py',
+        'tests/unit/scripts/test_coverage_report.py',
+        'tests/unit/scripts/test_flaresolverr_extended.py',
+    ]
+
+    # WhoScored modules select all WhoScored unit tests + extras, zero other sources
+    for mod_path in (
+        'scrapers/whoscored/catalog.py',
+        'scrapers/whoscored/domain.py',
+        'scrapers/whoscored/raw_store.py',
+        'scrapers/whoscored/parsers.py',
+        'scrapers/whoscored/repository.py',
+        'scrapers/whoscored/history_state.py',
+        'scrapers/whoscored/profile_policy.py',
+        'scrapers/whoscored/service.py',
+    ):
+        verdict, payload = mod.select_tests([mod_path], available)
+        assert verdict == 'list', mod_path
+        assert 'tests/unit/scrapers/test_whoscored_pyiceberg.py' in payload
+        assert 'tests/unit/scrapers/test_whoscored_match_parse_speed.py' in payload
+        assert 'tests/unit/scrapers/test_fotmob_catalog.py' not in payload
+        assert 'tests/unit/scrapers/test_fotmob_domain.py' not in payload
+        assert 'tests/unit/scrapers/test_sofascore_raw_store.py' not in payload
+
+    _, catalog_payload = mod.select_tests(['scrapers/whoscored/catalog.py'], available)
+    assert 'tests/unit/scripts/test_coverage_report.py' in catalog_payload
+
+    _, service_payload = mod.select_tests(['scrapers/whoscored/service.py'], available)
+    assert 'tests/unit/scripts/test_flaresolverr_extended.py' in service_payload
+
+    # Non-WhoScored modules avoid cross-source stem bleed & false negatives
+    verdict_us, payload_us = mod.select_tests(['scrapers/understat/catalog.py'], available)
+    assert verdict_us == 'full'
+    assert payload_us == [('scrapers/understat/catalog.py', 'no-test-mapping')]
+
+    verdict_espn, payload_espn = mod.select_tests(['scrapers/espn/history.py'], available)
+    assert verdict_espn == 'list'
+    assert payload_espn == ['tests/unit/scrapers/test_espn_history.py']
+
+    # WhoScored DAGs, runner, bootstrap, and openmetadata YAMLs include extras
+    _, ing_payload = mod.select_tests(['dags/dag_ingest_whoscored.py'], available)
+    assert ing_payload == [
+        'tests/unit/dags/test_dag_ingest_whoscored.py',
+        'tests/unit/dags/test_dag_whoscored_thin.py',
+    ]
+    _, bf_payload = mod.select_tests(['dags/dag_backfill_whoscored.py'], available)
+    assert bf_payload == [
+        'tests/unit/dags/test_dag_backfill_whoscored.py',
+        'tests/unit/dags/test_dag_whoscored_thin.py',
+    ]
+    _, runner_payload = mod.select_tests(['dags/scripts/run_whoscored_scraper.py'], available)
+    assert runner_payload == [
+        'tests/unit/scrapers/test_run_whoscored_scraper.py',
+        'tests/unit/scrapers/test_whoscored_history_workers.py',
+    ]
+    verdict_boot, payload_boot = mod.select_tests(['dags/scripts/whoscored_bootstrap.py'], available)
+    assert verdict_boot == 'list'
+    assert 'tests/unit/scrapers/test_whoscored_pyiceberg.py' in payload_boot
+
+    for om_path in (
+        'configs/openmetadata/descriptions/bronze_whoscored_matches.yaml',
+        'configs/openmetadata/descriptions/silver_whoscored_team_match.yaml',
+    ):
+        v_om, p_om = mod.select_tests([om_path], available)
+        assert v_om == 'list', om_path
+        assert 'tests/unit/scrapers/test_whoscored_pyiceberg.py' in p_om
+
+    v_other, p_other = mod.select_tests(['configs/openmetadata/descriptions/other.yaml'], available)
+    assert v_other == 'full'
+    assert p_other == [('configs/openmetadata/descriptions/other.yaml', 'configs')]
+
+
+@pytest.mark.parametrize(
+    'shared_path',
+    [
+        'scrapers/whoscored/trino_budget.py',
+        'scrapers/fbref/browser_runtime.py',
+        'scrapers/fbref/control/store.py',
+    ],
+)
+def test_cross_source_shared_scraper_modules_escalate_full(shared_path):
+    verdict, payload = mod.select_tests([shared_path], AVAILABLE)
+    assert verdict == 'full'
+    assert payload == [(shared_path, 'scraper-shared-utils')]
+
+
 # ---------------------------------------------------------------------------
 # Group 2: FULL escalations (path -> reason)
 # ---------------------------------------------------------------------------
