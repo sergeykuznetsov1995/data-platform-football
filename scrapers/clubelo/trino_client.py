@@ -5,7 +5,6 @@ import os
 from scrapers.base.trino_manager import TrinoTableManager
 from scrapers.clubelo.iceberg_writer import (
     SNAPSHOT_SOURCE,
-    SNAPSHOT_STAMP,
     ClubEloIcebergWriter,
 )
 from scrapers.clubelo.trino_auth import connect, source_password
@@ -36,6 +35,4 @@ class ClubEloTrinoTableManager(TrinoTableManager):
 __all__ = [
     "ClubEloIcebergWriter",
     "ClubEloTrinoTableManager",
-    "SNAPSHOT_SOURCE",
-    "SNAPSHOT_STAMP",
 ]

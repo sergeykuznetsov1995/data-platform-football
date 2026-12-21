@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import logging
 import os
@@ -69,6 +70,7 @@ BLOCK_STATUSES = frozenset({403, 429})
 BOOTSTRAP_ATTEMPTS = 3
 BOOTSTRAP_RETRY_PAUSE = 10.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 _READ_CHUNK_BYTES = 65536
 # #2246: one parseable, credential-free JSON record per bootstrap attempt,
 # logged as ``BOOTSTRAP_LOG_PREFIX + " " + json.dumps(record)``.
@@ -550,10 +552,37 @@ def _sanitize_fingerprint(value: object) -> Optional[str]:
     return None
 
 
+def safe_gunzip(data: bytes, *, max_bytes: int = MAX_DECOMPRESSED_BYTES) -> bytes:
+    """Decompress gzip bytes with a hard output cap, compatible without ``safe_raw``."""
+    try:
+        from scrapers.base.safe_raw import safe_gzip_decompress
+    except ImportError:
+        chunks: list[bytes] = []
+        total = 0
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as stream:
+            while True:
+                to_read = min(_READ_CHUNK_BYTES, max_bytes - total + 1)
+                chunk = stream.read(to_read)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"Decompressed gzip payload exceeds limit of {max_bytes} bytes"
+                    )
+                chunks.append(chunk)
+        return b"".join(chunks)
+    return safe_gzip_decompress(data, max_bytes=max_bytes)
+
+
 def _page(path: str, status: int, headers, wire: bytes) -> Page:
     encoding = (headers.get("content-encoding") or "").strip().lower()
     if encoding == "gzip":
-        body, body_gz, gzip_by = gzip.decompress(wire), wire, "wire"
+        try:
+            body = safe_gunzip(wire, max_bytes=MAX_DECOMPRESSED_BYTES)
+        except ValueError as exc:
+            raise ClubEloFetchError(f"{path}: {exc}") from None
+        body_gz, gzip_by = wire, "wire"
     elif encoding in ("", "identity"):
         body, gzip_by = wire, "us"
         body_gz = gzip.compress(wire, mtime=0)
