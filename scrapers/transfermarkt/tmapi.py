@@ -114,8 +114,8 @@ def _optional_date(value: Any) -> str | None:
         raise TmapiSchemaError('tmapi date is invalid') from exc
 
 
-def parse_player_signals(payload: Any, *, expected_ids) -> dict[str, PlayerSignal]:
-    """Fail closed on missing IDs or fields; explicit null remains observable."""
+def parse_player_signals(payload: Any, *, expected_ids, allow_missing: bool = False) -> dict[str, PlayerSignal]:
+    """Fail closed on invalid rows or unexpected IDs; optionally allow omitted IDs."""
     expected = tuple(_source_id(item) for item in expected_ids)
     if not 1 <= len(expected) <= 300 or len(set(expected)) != len(expected):
         raise TmapiSchemaError('signal batch needs 1..300 distinct IDs')
@@ -183,8 +183,16 @@ def parse_player_signals(payload: Any, *, expected_ids) -> dict[str, PlayerSigna
             player_id, value, determined, current is not None, _optional_date(attrs['contractUntil']),
             renewal_values, club_ids, tuple(sorted(assignments, key=lambda item: (int(item[0]), item[1]))), attrs_json,
         )
-    if set(result) != set(expected):
-        raise TmapiSchemaError('player signal packet identity differs from requested IDs')
+    expected_set = set(expected)
+    result_set = set(result)
+    if not allow_missing:
+        if result_set != expected_set:
+            raise TmapiSchemaError('player signal packet identity differs from requested IDs')
+    else:
+        if result_set - expected_set:
+            raise TmapiSchemaError('player signal packet contains unexpected IDs')
+        if not result_set:
+            raise TmapiSchemaError('player signal packet returned zero requested IDs')
     return result
 
 

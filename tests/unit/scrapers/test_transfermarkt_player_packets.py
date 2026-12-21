@@ -85,3 +85,22 @@ def test_hundred_realistic_ids_fit_waf_query_limit(start):
 def test_query_byte_limit_rejects_oversized_ids_before_request():
     with pytest.raises(ValueError, match='2000'):
         players_url([str(10000000000 + value) for value in range(100)])
+
+
+def test_allow_missing_accepts_partial_packet_and_rejects_unexpected_or_empty():
+    packet = actual_packet()
+    ids = [row['id'] for row in packet['data']]
+    assert len(ids) >= 2
+    partial = deepcopy(packet)
+    omitted = partial['data'].pop()['id']
+    parsed = parse_player_signals(partial, expected_ids=ids, allow_missing=True)
+    assert omitted not in parsed
+    assert set(parsed) == set(ids) - {omitted}
+
+    with pytest.raises(TmapiSchemaError, match='unexpected IDs'):
+        parse_player_signals(packet, expected_ids=ids[:-1], allow_missing=True)
+
+    empty = deepcopy(packet)
+    empty['data'] = []
+    with pytest.raises(TmapiSchemaError, match='zero requested IDs'):
+        parse_player_signals(empty, expected_ids=ids, allow_missing=True)
