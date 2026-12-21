@@ -14,6 +14,7 @@ from scrapers.base.pyiceberg_writer import (
     NaturalKeyConflictError,
     PyIcebergBronzeWriter,
     WriteSpec,
+    align_arrow_table_to_schema,
     deduplicate_rows,
     rows_to_aligned_arrow,
 )
@@ -1442,3 +1443,181 @@ def test_commit_upsert_scopes_retries_concurrent_commit_and_preserves_rows(tmp_p
         ("GB1", "985"): 70000,
         ("DE1", "27"): 76000,
     }
+
+
+@pytest.mark.unit
+def test_rest_catalog_and_file_io_cached_and_invalidated(monkeypatch):
+    from unittest.mock import MagicMock
+    from pyiceberg.exceptions import NoSuchTableError
+    import pyiceberg.catalog as ice_catalog
+    import pyiceberg.io.pyarrow as ice_pa
+
+    monkeypatch.setenv("ICEBERG_REST_WAREHOUSE", "football")
+    monkeypatch.setenv("ICEBERG_REST_URI", "http://lakekeeper:8181/catalog")
+    monkeypatch.setenv("S3_ACCESS_KEY", "test-access")
+    monkeypatch.setenv("S3_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("S3_ENDPOINT", "http://localhost:8333")
+
+    cat1, cat2 = MagicMock(), MagicMock()
+    tbl = MagicMock()
+    cat1.load_table.return_value = tbl
+    cat2.load_table.return_value = tbl
+    load_catalog_calls: list[dict[str, str]] = []
+
+    def fake_load_catalog(name, **kwargs):
+        load_catalog_calls.append({"name": name, **kwargs})
+        return cat1 if len(load_catalog_calls) == 1 else cat2
+
+    file_io_calls: list[dict] = []
+
+    class FakeIO:
+        def __init__(self, props):
+            file_io_calls.append(dict(props))
+
+    monkeypatch.setattr(ice_catalog, "load_catalog", fake_load_catalog)
+    monkeypatch.setattr(ice_pa, "PyArrowFileIO", FakeIO)
+
+    writer = PyIcebergBronzeWriter()
+    assert writer.load_table("bronze", "t1") is tbl
+    assert writer.load_table("bronze", "t2") is tbl
+    # Reuses cached catalog and FileIO across calls.
+    assert len(load_catalog_calls) == 1
+    assert len(file_io_calls) == 1
+
+    # NoSuchTableError propagates directly without resetting catalog cache.
+    cat1.load_table.side_effect = NoSuchTableError("missing")
+    with pytest.raises(NoSuchTableError):
+        writer.load_table("bronze", "missing")
+    assert len(load_catalog_calls) == 1
+
+    # Transient non-NoSuchTableError invalidates cache and retries once.
+    cat1.load_table.side_effect = RuntimeError("stale connection")
+    assert writer.load_table("bronze", "t3") is tbl
+    assert len(load_catalog_calls) == 2
+    assert len(file_io_calls) == 2
+
+
+@pytest.mark.unit
+def test_align_arrow_table_to_schema_matches_rows_to_aligned_arrow():
+    schema = pa.schema(
+        [
+            pa.field("competition_id", pa.string(), nullable=True),
+            pa.field("observed_at", pa.timestamp("us"), nullable=True),
+            pa.field("match_date", pa.date32(), nullable=True),
+            pa.field("spectators", pa.int64(), nullable=True),
+            pa.field("rating", pa.float64(), nullable=True),
+            pa.field("final_season", pa.bool_(), nullable=True),
+            pa.field("raw_bin", pa.binary(), nullable=True),
+            pa.field("missing_col", pa.string(), nullable=True),
+        ]
+    )
+    aware_dt = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    input_arrow = pa.table(
+        {
+            "competition_id": pa.array(["GB1", "DE1"], type=pa.large_string()),
+            "observed_at": pa.array([aware_dt, None], type=pa.timestamp("ms", tz="UTC")),
+            "match_date": pa.array([date(2026, 12, 18), None], type=pa.date32()),
+            "spectators": pa.array(["60000", None], type=pa.string()),  # tests per-col fallback
+            "rating": pa.array([7.5, float("nan")], type=pa.float64()),
+            "final_season": pa.array([True, False], type=pa.bool_()),
+            "raw_bin": pa.array([b"ab", None], type=pa.binary()),
+            "extra_dropped": pa.array([1, 2], type=pa.int64()),
+        }
+    )
+    aligned = align_arrow_table_to_schema(input_arrow, schema)
+    expected = rows_to_aligned_arrow(
+        [
+            {
+                "competition_id": "GB1",
+                "observed_at": aware_dt,
+                "match_date": date(2026, 12, 18),
+                "spectators": 60000,
+                "rating": 7.5,
+                "final_season": True,
+                "raw_bin": b"ab",
+                "missing_col": None,
+            },
+            {
+                "competition_id": "DE1",
+                "observed_at": None,
+                "match_date": None,
+                "spectators": None,
+                "rating": None,
+                "final_season": False,
+                "raw_bin": None,
+                "missing_col": None,
+            },
+        ],
+        schema,
+    )
+    assert aligned.schema == expected.schema
+    assert aligned.to_pylist() == expected.to_pylist()
+
+    with pytest.raises(ValueError, match="non-finite float"):
+        align_arrow_table_to_schema(
+            pa.table({"rating": pa.array([float("inf")], type=pa.float64())}),
+            pa.schema([pa.field("rating", pa.float64(), nullable=True)]),
+        )
+
+
+@pytest.mark.unit
+def test_commit_arrow_append_commits_and_updates_snapshot_in_place(tmp_path):
+    factory = _sql_catalog_factory(tmp_path)
+    writer = PyIcebergBronzeWriter(catalog_factory=factory)
+    arrow_in = pa.table(
+        {
+            "competition_id": pa.array(["GB1"], type=pa.string()),
+            "edition_id": pa.array(["2025"], type=pa.string()),
+            "club_id": pa.array(["11"], type=pa.string()),
+            "observed_at": pa.array([datetime(2026, 12, 18, 10, 0)], type=pa.timestamp("us")),
+            "match_date": pa.array([date(2026, 12, 18)], type=pa.date32()),
+            "spectators": pa.array([60000], type=pa.int64()),
+            "final_season": pa.array([True], type=pa.bool_()),
+            "_batch_id": pa.array(["b-arrow-1"], type=pa.string()),
+            "_ingested_at": pa.array([datetime(2026, 12, 18, 10, 0)], type=pa.timestamp("us")),
+        }
+    )
+    writer.ensure_table("bronze", "arrow_append_tbl", _TEST_SCHEMA)
+
+    spec = WriteSpec(
+        database="bronze",
+        table="arrow_append_tbl",
+        mode="append",
+        natural_key=(),
+        scope_filter={},
+        source="whoscored",
+        batch_id="b-arrow-1",
+    )
+    res = writer.commit_arrow_append(arrow_in, spec)
+    assert res.rows_written == 1
+    assert res.skipped_idempotent is False
+    assert res.snapshot_id == writer.load_table("bronze", "arrow_append_tbl").current_snapshot().snapshot_id
+
+    empty_res = writer.commit_arrow_append(arrow_in.slice(0, 0), spec)
+    assert empty_res.skipped_idempotent is True
+    assert empty_res.snapshot_id == res.snapshot_id
+
+    with pytest.raises(ValueError, match="mode='append'"):
+        writer.commit_arrow_append(
+            arrow_in,
+            WriteSpec(
+                database="bronze",
+                table="arrow_append_tbl",
+                mode="replace_scope",
+                natural_key=("club_id",),
+                scope_filter={"edition_id": "2025"},
+                source="whoscored",
+            ),
+        )
+    with pytest.raises(ValueError, match="empty natural_key"):
+        writer.commit_arrow_append(
+            arrow_in,
+            WriteSpec(
+                database="bronze",
+                table="arrow_append_tbl",
+                mode="append",
+                natural_key=("club_id",),
+                scope_filter={},
+                source="whoscored",
+            ),
+        )

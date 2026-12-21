@@ -1054,3 +1054,27 @@ def test_proxy_health_escalates_and_clears(tmp_path):
 
     checkpoint.record_proxy_success(h)
     assert checkpoint.bad_proxy_members(now=1031.0) == set()
+
+
+def test_proxy_cookies_round_trip_ttl_and_clear(tmp_path):
+    checkpoint = state.HistoryState(tmp_path / "history.sqlite")
+    h = "pool:cafe1234"
+    assert checkpoint.get_proxy_cookies(h, now=1000.0) is None
+
+    checkpoint.put_proxy_cookies(
+        h,
+        [{"name": "cf_clearance", "value": "tok1", "domain": ".whoscored.com", "path": "/"}],
+        user_agent="Mozilla/5.0",
+        now=1000.0,
+    )
+    got = checkpoint.get_proxy_cookies(h, now=1500.0)
+    assert got is not None
+    cookies, ua = got
+    assert cookies[0]["name"] == "cf_clearance"
+    assert cookies[0]["value"] == "tok1"
+    assert ua == "Mozilla/5.0"
+
+    assert checkpoint.get_proxy_cookies(h, now=1000.0 + state.PROXY_COOKIE_TTL_SECONDS) is None
+
+    checkpoint.clear_proxy_cookies(h)
+    assert checkpoint.get_proxy_cookies(h, now=1005.0) is None

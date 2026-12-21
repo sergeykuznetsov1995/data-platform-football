@@ -741,13 +741,18 @@ def test_branch_topology_keeps_history_and_adds_replay(backfill):
     chunk = _bash("run_backfill_chunk")
     assert chunk.downstream_task_ids == {"finalize_chunk"}
     finalize = _python("finalize_chunk")
+    assert finalize._init_kwargs["retries"] == 0
     assert finalize.downstream_task_ids == {"wait_before_next_continuous_run"}
-    assert _python("wait_before_next_continuous_run")._init_kwargs["mode"] == "reschedule"
+    cooldown = _python("wait_before_next_continuous_run")
+    assert cooldown._init_kwargs["mode"] == "reschedule"
+    assert cooldown._init_kwargs["poke_interval"] == 15
+    assert backfill.ACTIVE_COOLDOWN.total_seconds() == 15
     replay = _bash("run_replay_matches")
     assert replay.upstream_task_ids == {"choose_backfill_or_replay"}
     assert replay.downstream_task_ids == {"finalize_replay"}
     finalize_replay = _python("finalize_replay")
     assert finalize_replay._init_kwargs["trigger_rule"] == "all_done"
+    assert finalize_replay._init_kwargs["retries"] == 0
     assert finalize_replay.downstream_task_ids == set()
 
 

@@ -111,9 +111,13 @@ def test_non_cloudflare_failures_do_not_cut_workers(tmp_path, monkeypatch):
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
 
 
-def test_worker_owns_its_share_takes_a_pool_line_and_trips_on_any_cf(tmp_path, monkeypatch):
-    # Owner decision: a curl challenge the browser solved still counts.
-    kwargs, s, repo, args = _worker_env(tmp_path, monkeypatch, {"failures": {"cloudflare": 1}})
+def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, monkeypatch):
+    # Cold-start curl 403 solved by FlareSolverr must keep all parallel workers running (#1488).
+    kwargs, s, repo, args = _worker_env(
+        tmp_path,
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 0},
+    )
     seen_env: dict[str, str | None] = {}
     orig_service_cls = kwargs["service_cls"]
 
@@ -141,6 +145,20 @@ def test_worker_owns_its_share_takes_a_pool_line_and_trips_on_any_cf(tmp_path, m
     assert seen_env["WHOSCORED_POOL_CHALLENGE_ROTATION"] == "1"
     assert seen_env["WHOSCORED_HISTORY_STATE_PATH"] == str(kwargs["checkpoint"].path)
     assert seen_env["WHOSCORED_BROWSER_TIMEOUT_MS"] == "45000"
+    assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
+
+
+def test_unsolved_browser_cf_trips_degraded_for_15_minutes(tmp_path, monkeypatch):
+    assert state.DEGRADED_SECONDS == 900
+    kwargs, s, repo, args = _worker_env(
+        tmp_path,
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 1},
+    )
+    owner = state.share(s.scope.spec, 3)
+    report = runner._new_report("history", [])
+    runner._run_history_chunk(args, kwargs["service_cls"], report, repo,
+                              kwargs["checkpoint"], (owner, 3))
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is True
 
     # Degraded: worker 0 takes every scope, others leave before any query.
