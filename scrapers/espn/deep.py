@@ -691,9 +691,6 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
     errors = []
     offset = len(client.ledger)
     started_at = now_fn()
-    attempt_journal = getattr(client, "attempt_journal", None)
-    initial_attempts = ({row["attempt_id"] for row in attempt_journal.rows(started_at)}
-                        if attempt_journal is not None else set())
     targets = sorted(denominator.live_targets())
     probe_deadline = started_at + (deadline - started_at) * 0.2
     probing = False
@@ -1178,16 +1175,6 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
                 else:
                     flush_exc = exc
         entries = client.ledger[offset:]
-        if hasattr(client, "flush_attempts"):
-            # A busy lock means a long background MERGE: never spend the deep
-            # window waiting; the history publisher sweeps these rows later.
-            try:
-                client.flush_attempts(conn, blocking=False)
-            except Exception as exc:
-                if active_exc or flush_exc is not None:
-                    logger.warning("ESPN deep attempt flush failed: %s", exc, exc_info=True)
-                else:
-                    flush_exc = exc
         try:
             flush_journal(conn, journal_rows(entries, run_id=run_id, task_id="run_deep"))
         except Exception as exc:
@@ -1206,20 +1193,6 @@ def run_deep(*, client, trino, conn, denominator, run_id, deadline,
         retries=sum(max(0, entry.attempts - 1) for entry in entries),
         cache_hits=sum(entry.attempts == 0 and entry.disposition in ("cache_hit", "raw_replay") for entry in entries),
     )
-    if attempt_journal is not None:
-        attempts = [row for row in attempt_journal.rows(started_at)
-                    if row["run_id"] == run_id and row["task_id"] == "run_deep"
-                    and row["attempt_id"] not in initial_attempts]
-        ledger_complete = len(attempts) == report["requests"]
-        report["requests"] = len(attempts)
-        report["direct_bytes"] = sum(row["direct_bytes"] for row in attempts)
-        players = [row for row in attempts if row["endpoint"] in _PLAYER_ENDPOINTS]
-        report["players_requests"] = len(players)
-        report["players_direct_bytes"] = sum(row["direct_bytes"] for row in players)
-        report["retry_attempts_lower_bound"] = report["retries"]
-        report["request_ledger_complete"] = ledger_complete
-        if not ledger_complete:
-            report["retries"] = None
     completed = report["completed"]
     report["requests_per_completed_match"] = report["requests"] / completed if completed else None
     report["kb_per_completed_match"] = report["direct_bytes"] / 1024 / completed if completed else None

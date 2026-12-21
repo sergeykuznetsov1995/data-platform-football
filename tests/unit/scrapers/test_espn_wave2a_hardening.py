@@ -16,15 +16,12 @@ from pyarrow import fs
 
 from deploy.espn import auto_deliver, espn_stall_watch
 from scrapers.espn import (
-    attempts,
     bronze_rows,
     deep,
     editions_store,
     gate as gate_mod,
     history,
     journal,
-    measure_pace,
-    pace_benchmark,
     raw_store,
     reparse_raw,
     trino_manager,
@@ -198,27 +195,7 @@ def test_espn_iceberg_writer_and_dags_close_owned_resources_and_validate_inputs(
 
 
 @pytest.mark.unit
-def test_measure_pace_reparse_and_history_host_hardening(tmp_path, monkeypatch) -> None:
-    # validate_state rejects path-traversal measurement_id.
-    bad_state = {
-        "version": measure_pace.SCHEMA_VERSION,
-        "policy_hash": "p",
-        "workload_hash": "w",
-        "measurement_id": "../escape",
-        "step": 0,
-        "accepted_step": 0,
-        "start": 1.0,
-        "heartbeat": 1.0,
-        "epoch": 1.0,
-        "cursor": 0,
-    }
-    with pytest.raises(ValueError, match="measurement_id"):
-        measure_pace.validate_state(bad_state, "p", "w")
-
-    fake_store = SimpleNamespace(get=lambda: {"measurement_id": "../escape"})
-    with pytest.raises(ValueError, match="measurement_id"):
-        pace_benchmark.benchmark(MagicMock(), fake_store, tmp_path, [1, 2], count=1)
-
+def test_reparse_and_history_host_hardening(tmp_path, monkeypatch) -> None:
     # reparse_raw.main closes store and writes report atomically without leftover .tmp.
     trino_closed = MagicMock()
     monkeypatch.setattr(
@@ -410,25 +387,6 @@ def test_editions_store_corrupt_json_recovery_and_attempts_sqlite_close(
         ed_path.write_text(bad_payload, encoding="utf-8")
         assert editions_store.load(ed_path) is None
 
-    # AttemptJournal._db closes SQLite connection if PRAGMA synchronous fails.
-    aj = attempts.AttemptJournal(tmp_path / "attempts.sqlite3")
-    conn_closed = MagicMock()
-
-    class BrokenAttemptConn:
-        def execute(self, sql: str, *_a):
-            if "PRAGMA synchronous" in sql:
-                raise sqlite3.OperationalError("disk I/O error")
-            return MagicMock()
-
-        def close(self) -> None:
-            conn_closed()
-
-    monkeypatch.setattr(sqlite3, "connect", lambda *_a, **_kw: BrokenAttemptConn())
-    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
-        with aj._db():
-            pass
-    conn_closed.assert_called_once()
-
 
 @pytest.mark.unit
 def test_journal_utc_partition_bronze_shootout_and_wave_types_and_tz_hardening() -> None:
@@ -593,7 +551,6 @@ def test_run_deep_cleanup_does_not_mask_primary_exception_and_sorts_mixed_retrie
             snapshot=lambda: {},
         ),
         flush=MagicMock(side_effect=RuntimeError("secondary flush error")),
-        flush_attempts=MagicMock(side_effect=RuntimeError("secondary attempts error")),
     )
     monkeypatch.setattr(
         deep,
@@ -677,7 +634,6 @@ def test_run_deep_cleanup_does_not_mask_primary_exception_and_sorts_mixed_retrie
             snapshot=lambda: {},
         ),
         flush=lambda: None,
-        flush_attempts=lambda *_a, **_kw: 0,
     )
     denom2 = SimpleNamespace(
         live_targets=lambda: ["eng.1"],

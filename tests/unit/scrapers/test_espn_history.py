@@ -882,23 +882,8 @@ def test_real_history_parallel_workers_write_on_main_thread(conn, tmp_path):
     assert len(workers) == 4
     assert len({id(worker.network) for worker in workers}) == 4
     assert not _summaries(client)
-    from scrapers.espn.pace_store import PaceStore
-    timings = PaceStore(tmp_path / 'pace.sqlite3').rows('write', 0, NOW.timestamp())
-    assert [t['matches'] for t in timings] == [160, 160, 60]
-    timing = timings[0]
-    assert timing['step'] == 2
-    assert 0 <= timing['write_seconds'] <= timing['batch_seconds']
-
-
-def test_history_attempt_publication_never_waits_for_the_publish_lock():
-    from types import SimpleNamespace
-
-    calls = []
-    client = SimpleNamespace(ledger=(), flush_attempts=lambda conn, **kwargs: calls.append(kwargs) or 0)
-    runner = SimpleNamespace(client=client, conn=object(), _journalled=0, _workers=(),
-                             _worker_journalled={})
-    history._Runner.flush_journal(runner)
-    assert calls == [dict(blocking=False)]
+    assert not (tmp_path / 'http-attempts.sqlite3').exists()
+    assert not (tmp_path / 'pace.sqlite3').exists()
 
 
 def test_flush_journal_batches_client_and_all_workers_into_one_insert(monkeypatch):
@@ -953,7 +938,6 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
         _workers=(),
         child_trino_factory=factory,
         replace_frame=replace_fn,
-        _pace_store=None,
         flush_journal=lambda: None,
         matches=0,
         batches=0,

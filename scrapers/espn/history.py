@@ -105,7 +105,6 @@ from .trino_manager import (
     scan_pyiceberg_rows,
 )
 from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
-from .pace_store import PaceStore
 from .wave import (
     _MATCH_COLUMNS,
     _STATUS_ERRORS,
@@ -919,7 +918,7 @@ class _Runner:
         self.conn = conn
         self.denominator = denominator
         self.scope = tuple(scope)
-        if hasattr(client, "attempt_journal"):
+        if hasattr(client, "gate"):
             client.run_id, client.task_id = run_id, task_id
         self.run_id = run_id
         self.task_id = task_id
@@ -936,8 +935,6 @@ class _Runner:
         self._worker_slots = {}
         self._worker_journalled = {}
         self._cancel = threading.Event()
-        self._pace_store = (PaceStore(client.gate.state_path.with_name('pace.sqlite3'))
-                            if hasattr(client, 'gate') else None)
         self._seasons: dict[tuple[str, int], _Season] = {}
         # Event ids of a season handled by an earlier type in this run.
         self._seen: dict[tuple[str, int], set[int]] = {}
@@ -1019,9 +1016,6 @@ class _Runner:
             queue[row.key] = row
 
     def flush_journal(self) -> None:
-        if hasattr(self.client, "flush_attempts"):
-            # Same lane as the measurement publisher: never queue behind its MERGE.
-            self.client.flush_attempts(self.conn, blocking=False)
         pending = list(self.client.ledger[self._journalled :])
         client_end = self._journalled + len(pending)
         worker_ends: list[tuple[int, int]] = []
@@ -1187,31 +1181,17 @@ class _Runner:
         self.client.flush()
         for worker in self._workers:
             worker.flush()
-        write_started = time.monotonic()
-        step = self.client.gate.snapshot()['step'] if hasattr(self.client, 'gate') else 0
-        succeeded = False
-        try:
-            batch = TournamentBatch(slug, year, payloads)
-            if self.child_trino_factory is not None or self.replace_frame is not None:
-                write_ready_batches(
-                    [batch],
-                    trino=self.trino,
-                    state_dir=state_dir,
-                    child_trino_factory=self.child_trino_factory,
-                    replace_frame=self.replace_frame,
-                )
-            else:
-                write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
-            succeeded = True
-        finally:
-            if self._pace_store is not None:
-                self._pace_store.record(
-                    'write', self.now_fn().timestamp(), run_id=self.run_id,
-                    slug=slug, year=year, step=step, matches=len(payloads),
-                    write_seconds=time.monotonic() - write_started,
-                    batch_seconds=time.monotonic() - self._batch_started,
-                    success=succeeded, isolated=False,
-                )
+        batch = TournamentBatch(slug, year, payloads)
+        if self.child_trino_factory is not None or self.replace_frame is not None:
+            write_ready_batches(
+                [batch],
+                trino=self.trino,
+                state_dir=state_dir,
+                child_trino_factory=self.child_trino_factory,
+                replace_frame=self.replace_frame,
+            )
+        else:
+            write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
         if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
             self.flush_journal()
         self.matches += len(payloads)
@@ -1304,33 +1284,13 @@ class _Runner:
                 self.client.flush()
                 for worker in self._workers:
                     worker.flush()
-                write_started = time.monotonic()
-                step = self.client.gate.snapshot()["step"] if hasattr(self.client, "gate") else 0
-                succeeded = False
-                try:
-                    write_ready_batches(
-                        batches,
-                        trino=self.trino,
-                        state_dir=state_dir,
-                        child_trino_factory=self.child_trino_factory,
-                        replace_frame=self.replace_frame,
-                    )
-                    succeeded = True
-                finally:
-                    if self._pace_store is not None:
-                        self._pace_store.record(
-                            "write",
-                            self.now_fn().timestamp(),
-                            run_id=self.run_id,
-                            slug=batches[0].competition_slug,
-                            year=batches[0].season_year,
-                            step=step,
-                            matches=total_matches,
-                            write_seconds=time.monotonic() - write_started,
-                            batch_seconds=time.monotonic() - (batch_started or write_started),
-                            success=succeeded,
-                            isolated=False,
-                        )
+                write_ready_batches(
+                    batches,
+                    trino=self.trino,
+                    state_dir=state_dir,
+                    child_trino_factory=self.child_trino_factory,
+                    replace_frame=self.replace_frame,
+                )
                 if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
                     self.flush_journal()
                 self.matches += total_matches

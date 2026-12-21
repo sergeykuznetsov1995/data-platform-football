@@ -27,7 +27,7 @@ def work(slug, *, year=2024, ids=(17,), days=(), **changes):
 @pytest.fixture
 def group(monkeypatch):
     calls = []
-    client = SimpleNamespace(attempt_journal=object(), flush=lambda: calls.append("raw"))
+    client = SimpleNamespace(gate=object(), flush=lambda: calls.append("raw"))
     trino = SimpleNamespace(execute_query=lambda *args: [])
     conn, factory = SimpleNamespace(), object()
 
