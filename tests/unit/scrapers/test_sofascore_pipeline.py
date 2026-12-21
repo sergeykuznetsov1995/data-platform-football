@@ -4062,3 +4062,22 @@ def test_runner_scopes_all_partitioned_merges_except_rejected_rows():
     assert len(set(tables)) == 19
     # Legacy and long-manifest commits, plus the lost-status repair (#1957).
     assert tables.count("sofascore_match_capture_status") == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("season_payload", "expected"),
+    [
+        ({"id": 76986}, True),
+        ({}, False),
+        ({"id": None}, False),
+        ({"id": ""}, False),
+        ({"id": True}, False),
+    ],
+)
+def test_event_schema_validator_requires_season_id(season_payload, expected):
+    from scrapers.sofascore.pipeline import _schema_validator
+
+    payload = json.loads(FIXTURES["event"].read_bytes())
+    payload["event"]["season"] = season_payload
+    assert _schema_validator("event")(payload) is expected

@@ -217,10 +217,16 @@ def _schema_validator(endpoint: str):
             return False
         if endpoint == 'event':
             value = payload.get('event', payload)
+            season_obj = value.get('season') if isinstance(value, dict) else None
+            season_id = (
+                season_obj.get('id') if isinstance(season_obj, dict) else None
+            )
             structurally_valid = (
                 isinstance(value, dict)
                 and value.get('id') is not None
-                and isinstance(value.get('season'), dict)
+                and isinstance(season_obj, dict)
+                and not isinstance(season_id, bool)
+                and season_id not in (None, '')
                 and isinstance(value.get('homeTeam'), dict)
                 and isinstance(value.get('awayTeam'), dict)
             )
