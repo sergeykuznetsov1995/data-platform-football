@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -222,7 +221,7 @@ class _FakeLeaseProvider:
         lease = SofascoreProxyLease(
             lease_id=f"lease-{idx}",
             token=f"secret-token-{idx}-" + ("x" * 24),
-            proxy_url=f"http://gateway-internal:8900",
+            proxy_url="http://gateway-internal:8900",
             max_bytes=max_bytes,
             expires_at=self.now + min(ttl_seconds, self.ttl),
             source="sofascore_discovery",
@@ -401,7 +400,6 @@ def test_end_to_end_pyiceberg_write_idempotency_and_zero_network_replay(tmp_path
     ]
     b1 = (FIXTURES / "heatmap_17371068_913654.json").read_bytes()
     b2 = (FIXTURES / "heatmap_17371068_100578.json").read_bytes()
-    b3 = (FIXTURES / "heatmap_single_point.json").read_bytes()
 
     fixtures_map = {
         ("17371068", "913654"): (200, b1),
