@@ -9,4 +9,5 @@
 ^dag_sofascore_manifest_maintenance\.py$
 ^dag_sofascore_schedule_maintenance\.py$
 ^dag_players_sofascore_all_mens\.py$
+^dag_heatmaps_sofascore_all_mens\.py$
 ^dag_replay_sofascore_raw\.py$

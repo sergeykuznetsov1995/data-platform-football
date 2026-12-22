@@ -205,12 +205,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum hours since match kickoff before planning/fetching (default: 18).",
     )
     parser.add_argument("--max-matches", type=int, default=None, help="Optional max matches cap.")
-    parser.add_argument("--workers", type=int, default=3, help="Parallel worker/lease threads (1..16).")
+    parser.add_argument("--workers", type=int, default=3, help="Parallel worker threads (1..16).")
+    parser.add_argument(
+        "--lease-mode",
+        choices=("shared", "per-worker"),
+        default="shared",
+        help="Gateway lease sharing mode: one shared sticky lease across workers (default) or one per worker.",
+    )
     parser.add_argument(
         "--rate-limit-per-minute",
         type=int,
         default=DEFAULT_HEATMAP_RATE_LIMIT_PER_MINUTE,
-        help=f"Per-worker steady pace in req/min (1..{MAX_HEATMAP_RATE_LIMIT_PER_MINUTE}).",
+        help=f"Steady pace across the pool in req/min (1..{MAX_HEATMAP_RATE_LIMIT_PER_MINUTE}).",
+    )
+    parser.add_argument(
+        "--max-runtime-seconds",
+        type=float,
+        default=None,
+        help="Optional soft wall-clock deadline before stopping cleanly between matches.",
     )
     parser.add_argument(
         "--budget-cap-mb",
@@ -261,6 +273,10 @@ def run_cli(
         raise ValueError("--max-matches must be non-negative")
     if args.flush_matches < 1:
         raise ValueError("--flush-matches must be positive")
+    if args.max_runtime_seconds is not None and (
+        not math.isfinite(args.max_runtime_seconds) or args.max_runtime_seconds <= 0
+    ):
+        raise ValueError("--max-runtime-seconds must be finite and positive")
 
     if args.mode == "plan":
         done_ids: set[str] = set()
@@ -309,6 +325,7 @@ def run_cli(
             "matches_pending": len(pending),
             "requests_pending": sum(len(p.player_ids) for p in pending),
             "workers": args.workers,
+            "lease_mode": args.lease_mode,
             "rate_limit_per_minute": args.rate_limit_per_minute,
             "source_request_count": 0,
         }
@@ -342,33 +359,59 @@ def run_cli(
         raise ValueError("--control-url or SOFASCORE_PLAYERS_PROXY_CONTROL_URL is required for collect")
 
     total_budget_bytes = int(args.budget_cap_mb * 1024 * 1024)
-    per_worker_budget = max(1, total_budget_bytes // args.workers)
     run_id = f"sofascore-heatmaps-{uuid.uuid4().hex[:12]}"
+    pywriter = None if args.skip_bronze else pywriter_factory()
 
-    def _transport_factory(worker_idx: int) -> SafariLeaseHeatmapTransport:
-        return SafariLeaseHeatmapTransport(
+    if args.lease_mode == "shared":
+        shared_transport = SafariLeaseHeatmapTransport(
             control_url=control_url,
-            budget_cap_bytes=per_worker_budget,
+            budget_cap_bytes=total_budget_bytes,
             run_id=run_id,
-            task_id=f"heatmap_worker_{worker_idx}",
+            task_id="heatmap_shared_pool",
             dag_id=args.dag_id,
-            per_lease_max_bytes=min(DEFAULT_LEASE_MAX_BYTES, per_worker_budget),
+            per_lease_max_bytes=min(DEFAULT_LEASE_MAX_BYTES, total_budget_bytes),
             lease_ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
             rate_limiter=HeatmapRateLimiter(args.rate_limit_per_minute),
         )
+        res = run_heatmap_collection(
+            plans,
+            raw_store=raw_store,
+            shared_transport=shared_transport,
+            pyiceberg_writer=pywriter,
+            checkpoint_path=args.checkpoint or None,
+            workers=args.workers,
+            flush_matches=args.flush_matches,
+            batch_id=run_id,
+            use_bronze_writer_lock=args.use_bronze_writer_lock,
+            max_runtime_seconds=args.max_runtime_seconds,
+        )
+    else:
+        per_worker_budget = max(1, total_budget_bytes // args.workers)
 
-    pywriter = None if args.skip_bronze else pywriter_factory()
-    res = run_heatmap_collection(
-        plans,
-        raw_store=raw_store,
-        transport_factory=_transport_factory,
-        pyiceberg_writer=pywriter,
-        checkpoint_path=args.checkpoint or None,
-        workers=args.workers,
-        flush_matches=args.flush_matches,
-        batch_id=run_id,
-        use_bronze_writer_lock=args.use_bronze_writer_lock,
-    )
+        def _transport_factory(worker_idx: int) -> SafariLeaseHeatmapTransport:
+            return SafariLeaseHeatmapTransport(
+                control_url=control_url,
+                budget_cap_bytes=per_worker_budget,
+                run_id=run_id,
+                task_id=f"heatmap_worker_{worker_idx}",
+                dag_id=args.dag_id,
+                per_lease_max_bytes=min(DEFAULT_LEASE_MAX_BYTES, per_worker_budget),
+                lease_ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
+                rate_limiter=HeatmapRateLimiter(args.rate_limit_per_minute),
+            )
+
+        res = run_heatmap_collection(
+            plans,
+            raw_store=raw_store,
+            transport_factory=_transport_factory,
+            pyiceberg_writer=pywriter,
+            checkpoint_path=args.checkpoint or None,
+            workers=args.workers,
+            flush_matches=args.flush_matches,
+            batch_id=run_id,
+            use_bronze_writer_lock=args.use_bronze_writer_lock,
+            max_runtime_seconds=args.max_runtime_seconds,
+        )
     summary = {"mode": "collect", **res.to_dict()}
     _write_summary(args.out, summary)
     return 0 if res.halted_reason is None else 2

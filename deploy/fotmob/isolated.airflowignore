@@ -68,3 +68,7 @@
 # v2.12 (19.12.2026, #2716): новый чужой для изолята FotMob даг — dag_transform_fbref_silver
 # (Silver FBref Charter §8, живёт на общем scheduler, не в изоляте). Дописано append-ом.
 ^dag_transform_fbref_silver\.py$
+
+# v2.13 (22.12.2026, #1373): новый чужой для изолята FotMob даг — dag_heatmaps_sofascore_all_mens
+# (сбор тепловых карт игроков SofaScore, живёт в изолированном контуре SofaScore). Дописано append-ом.
+^dag_heatmaps_sofascore_all_mens\.py$

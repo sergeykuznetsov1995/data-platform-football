@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -209,40 +211,48 @@ class _FakeSession:
 
 class _FakeLeaseProvider:
     def __init__(self, *, bytes_per_close: int = 700, ttl: int = 3600):
+        self._lock = threading.Lock()
         self.acquired: list[SofascoreProxyLease] = []
         self.closed_ids: list[str] = []
+        self.active_ids: set[str] = set()
+        self.max_concurrent_leases = 0
         self.bytes_per_close = bytes_per_close
         self.ttl = ttl
         self.now = 1000.0
         self.session_closed = False
 
     def acquire(self, *, max_bytes: int, ttl_seconds: int, run_id: str, task_id: str) -> SofascoreProxyLease:
-        idx = len(self.acquired) + 1
-        lease = SofascoreProxyLease(
-            lease_id=f"lease-{idx}",
-            token=f"secret-token-{idx}-" + ("x" * 24),
-            proxy_url="http://gateway-internal:8900",
-            max_bytes=max_bytes,
-            expires_at=self.now + min(ttl_seconds, self.ttl),
-            source="sofascore_discovery",
-        )
-        self.acquired.append(lease)
-        return lease
+        with self._lock:
+            idx = len(self.acquired) + 1
+            lease = SofascoreProxyLease(
+                lease_id=f"lease-{idx}",
+                token=f"secret-token-{idx}-" + ("x" * 24),
+                proxy_url="http://gateway-internal:8900",
+                max_bytes=max_bytes,
+                expires_at=self.now + min(ttl_seconds, self.ttl),
+                source="sofascore_discovery",
+            )
+            self.acquired.append(lease)
+            self.active_ids.add(lease.lease_id)
+            self.max_concurrent_leases = max(self.max_concurrent_leases, len(self.active_ids))
+            return lease
 
     def authenticated_proxy_url(self, lease: SofascoreProxyLease) -> str:
         return f"http://lease:{lease.token}@gateway-internal:8900"
 
     def close(self, lease: SofascoreProxyLease) -> DiscoveryLeaseTraffic:
-        self.closed_ids.append(lease.lease_id)
-        return DiscoveryLeaseTraffic(
-            lease_id=lease.lease_id,
-            up_bytes=200,
-            down_bytes=self.bytes_per_close - 200,
-            closed=True,
-            budget_exceeded=False,
-            source=lease.source,
-            upstream_repins=0,
-        )
+        with self._lock:
+            self.closed_ids.append(lease.lease_id)
+            self.active_ids.discard(lease.lease_id)
+            return DiscoveryLeaseTraffic(
+                lease_id=lease.lease_id,
+                up_bytes=200,
+                down_bytes=self.bytes_per_close - 200,
+                closed=True,
+                budget_exceeded=False,
+                source=lease.source,
+                upstream_repins=0,
+            )
 
     def close_session(self) -> None:
         self.session_closed = True
@@ -383,12 +393,16 @@ def test_safari_transport_rotation_budget_429_403_and_redaction():
 
 
 def test_rate_limiter_step_down():
-    lim = HeatmapRateLimiter(180)
+    lim = HeatmapRateLimiter(600)
+    assert lim.on_rate_limited() == 180
     assert lim.on_rate_limited() == 60
     assert lim.on_rate_limited() == 20
     assert lim.on_rate_limited() == 20
+    lim2 = HeatmapRateLimiter(180)
+    assert lim2.on_rate_limited() == 60
+    assert lim2.on_rate_limited() == 20
     with pytest.raises(ValueError):
-        HeatmapRateLimiter(241)
+        HeatmapRateLimiter(601)
 
 
 def test_end_to_end_pyiceberg_write_idempotency_and_zero_network_replay(tmp_path: Path):
@@ -712,3 +726,237 @@ def test_bronze_commit_failure_preserves_raw_and_recovers_via_replay(tmp_path: P
     rep = replay_match_bundles_to_bronze([plan], raw_store=raw_store, pyiceberg_writer=real_pywriter)
     assert rep.source_request_count == 0
     assert rep.rows_written == 1
+
+
+def test_shared_lease_concurrency_rotation_and_graceful_stops(tmp_path: Path):
+    pywriter = _make_pywriter(tmp_path)
+    raw_store = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    b1 = (FIXTURES / "heatmap_single_point.json").read_bytes()
+    plans = [
+        MatchHeatmapPlan("SS-17", "2627", "17", "76986", str(1000 + i), ("10", "20"))
+        for i in range(6)
+    ]
+
+    provider = _FakeLeaseProvider(bytes_per_close=1234)
+    in_flight_lock = threading.Lock()
+    concurrent_requests = {"cur": 0, "max": 0}
+    sessions_created: list[_FakeSession] = []
+    injected_500 = {"done": False}
+
+    def _session_factory(_imp: str, _to: float):
+        def _handler(_url: str):
+            with in_flight_lock:
+                concurrent_requests["cur"] += 1
+                concurrent_requests["max"] = max(concurrent_requests["max"], concurrent_requests["cur"])
+                should_500 = not injected_500["done"]
+                if should_500:
+                    injected_500["done"] = True
+            try:
+                time.sleep(0.15)
+                if should_500:
+                    return _FakeResponse(500, b"transient")
+                return _FakeResponse(200, b1)
+            finally:
+                with in_flight_lock:
+                    concurrent_requests["cur"] -= 1
+
+        sess = _FakeSession(_handler)
+        sessions_created.append(sess)
+        return sess
+
+    shared = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=100_000,
+        per_lease_max_bytes=50_000,
+        run_id="run-shared",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider,
+        session_factory=_session_factory,
+        sleeper=lambda _s: None,
+        clock=lambda: provider.now,
+    )
+    summary = run_heatmap_collection(
+        plans,
+        raw_store=raw_store,
+        shared_transport=shared,
+        pyiceberg_writer=pywriter,
+        workers=3,
+        flush_matches=3,
+        batch_id="batch-shared",
+    )
+    assert summary.matches_completed == 6
+    assert summary.matches_failed == 0
+    assert summary.halted_reason is None
+    assert summary.stopped_reason is None
+    assert summary.rows_written == 12
+    assert summary.requests == 13
+    assert summary.ok_200 == 12
+    # Multiple worker threads ran HTTP requests in parallel while holding <= 1 active lease.
+    assert concurrent_requests["max"] >= 2
+    assert provider.max_concurrent_leases == 1
+    assert len(provider.closed_ids) == 2
+    assert len(provider.active_ids) == 0
+    assert provider.session_closed is True
+    assert summary.provider_bytes == 2 * 1234
+    assert all(s.closed for s in sessions_created)
+
+    # Graceful stop on max_runtime_seconds leaves 0 failed matches and stops before claiming match 2.
+    raw_store_time = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw_time"))
+    provider_time = _FakeLeaseProvider(bytes_per_close=500)
+    clock_state = {"t": 0.0}
+
+    def _monotonic():
+        return clock_state["t"]
+
+    class _ClockAdvancingSession(_FakeSession):
+        def get(self, *args, **kwargs):
+            clock_state["t"] += 5.0
+            return super().get(*args, **kwargs)
+
+    tr_time = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=50_000,
+        run_id="run-time",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider_time,
+        session_factory=lambda _i, _t: _ClockAdvancingSession(lambda _u: _FakeResponse(200, b1)),
+        sleeper=lambda _s: None,
+        clock=lambda: provider_time.now,
+    )
+    res_time = run_heatmap_collection(
+        plans[:3],
+        raw_store=raw_store_time,
+        shared_transport=tr_time,
+        workers=1,
+        max_runtime_seconds=9.0,
+        monotonic_clock=_monotonic,
+    )
+    assert res_time.matches_completed == 1
+    assert res_time.matches_failed == 0
+    assert res_time.halted_reason is None
+    assert res_time.stopped_reason == "max_runtime_reached"
+
+    # Graceful stop on budget pre-check stops cleanly before overspending.
+    raw_store_budget = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw_budget"))
+    provider_budget = _FakeLeaseProvider(bytes_per_close=3000)
+    tr_budget = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=3500,
+        per_lease_max_bytes=3500,
+        run_id="run-budget",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider_budget,
+        session_factory=lambda _i, _t: _FakeSession(lambda _u: _FakeResponse(200, b1)),
+        sleeper=lambda _s: None,
+        clock=lambda: provider_budget.now,
+    )
+    res_budget = run_heatmap_collection(
+        plans[:3],
+        raw_store=raw_store_budget,
+        shared_transport=tr_budget,
+        workers=1,
+    )
+    assert 1 <= res_budget.matches_completed < 3
+    assert res_budget.matches_failed == 0
+    assert res_budget.halted_reason is None
+    assert res_budget.stopped_reason == "budget_cap_reached"
+
+    # Multi-worker (workers=3) in-flight budget reservation must prevent sibling workers from overspending.
+    raw_store_mw = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw_mw_budget"))
+    provider_mw = _FakeLeaseProvider(bytes_per_close=1200)
+    tr_mw = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=4500,
+        per_lease_max_bytes=4500,
+        run_id="run-mw-budget",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider_mw,
+        session_factory=lambda _i, _t: _FakeSession(
+            lambda _u: (time.sleep(0.05), _FakeResponse(200, b1))[1]
+        ),
+        sleeper=lambda _s: None,
+        clock=lambda: provider_mw.now,
+    )
+    res_mw = run_heatmap_collection(
+        plans,
+        raw_store=raw_store_mw,
+        shared_transport=tr_mw,
+        workers=3,
+    )
+    assert res_mw.matches_failed == 0
+    assert res_mw.halted_reason is None
+    assert res_mw.stopped_reason == "budget_cap_reached"
+    assert 1 <= res_mw.matches_completed <= 3
+
+    # Concurrent rotation during _session_for_generation must NOT return a closed session; closing raises.
+    provider_rot = _FakeLeaseProvider(bytes_per_close=100)
+    rot_sessions: list[_FakeSession] = []
+
+    def _rot_factory(_imp: str, _to: float):
+        s = _FakeSession(lambda _u: _FakeResponse(200, b1))
+        rot_sessions.append(s)
+        return s
+
+    tr_rot = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=10_000,
+        run_id="run-rot-gen",
+        lease_provider=provider_rot,
+        session_factory=_rot_factory,
+        sleeper=lambda _s: None,
+        clock=lambda: provider_rot.now,
+    )
+    with tr_rot._lock:
+        tr_rot._acquire_locked()
+        tr_rot._lease_generation = 2  # simulate concurrent rotation ahead of gen=1
+    sess_rot = tr_rot._session_for_generation(1)
+    assert sess_rot.closed is False
+    tr_rot.close()
+    assert sess_rot.closed is True
+    with tr_rot._lock:
+        tr_rot._closing = True
+    with pytest.raises(Exception, match="closed"):
+        tr_rot._session_for_generation(3)
+
+
+def test_cli_lease_mode_and_max_runtime_validation(tmp_path: Path):
+    plan_path = tmp_path / "plan.json"
+    plan = MatchHeatmapPlan("SS-17", "2627", "17", "76986", "17371068", ("913654",))
+    cli.save_plan_file(plan_path, [plan], scope="fresh")
+
+    out_dry = tmp_path / "dry_shared.json"
+    rc = cli.run_cli(
+        [
+            "--mode",
+            "collect",
+            "--plan-file",
+            str(plan_path),
+            "--lease-mode",
+            "per-worker",
+            "--max-runtime-seconds",
+            "120",
+            "--dry-run",
+            "--out",
+            str(out_dry),
+        ]
+    )
+    assert rc == 0
+    assert json.loads(out_dry.read_text(encoding="utf-8"))["lease_mode"] == "per-worker"
+
+    with pytest.raises(ValueError, match="max-runtime-seconds"):
+        cli.run_cli(
+            [
+                "--mode",
+                "collect",
+                "--plan-file",
+                str(plan_path),
+                "--max-runtime-seconds",
+                "0",
+                "--dry-run",
+            ]
+        )
