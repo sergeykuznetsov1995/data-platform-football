@@ -60,6 +60,8 @@ SOURCE_UNAVAILABLE_EXIT_CODE = 3
 # Per-scope cap of the daily match run: a duration guard only (#1474).  The
 # largest denominator backlog on 26.09.2026 was 264 (MLS 2026), 1 350 in all.
 DAILY_MATCH_LIMIT_PER_SCOPE = 300
+DAILY_MATCH_RETRY_MAX_SCOPES = 5
+DAILY_MATCH_RETRY_MAX_IDS = 10
 # Weekly work (catalog discovery, stage feeds) runs only in the Monday morning
 # run of the twice-daily DAG (10:00 and 22:00 UTC, #1474).  The gate judges the
 # run slot the DAG passes (data_interval_end), not the wall clock: ingest_stages
@@ -927,22 +929,65 @@ def _merge_producer_attempts(
             target[kind].append(normalized)
 
 
+def _clear_scope_retryable_error(
+    report: MutableMapping[str, Any],
+    scope_record: MutableMapping[str, Any],
+    scope_spec: str,
+    entity: str,
+) -> None:
+    """Drop prior RetryableWork errors for *(scope_spec, entity)* before recording retry outcome."""
+    removed_messages = {
+        str(err.get("message") or "")
+        for err in scope_record["errors"]
+        if err.get("scope") == scope_spec
+        and err.get("entity") == entity
+        and err.get("retryable") is True
+        and err.get("type") == "RetryableWork"
+    }
+    if not removed_messages:
+        return
+    scope_record["errors"] = [
+        err
+        for err in scope_record["errors"]
+        if not (
+            err.get("scope") == scope_spec
+            and err.get("entity") == entity
+            and err.get("retryable") is True
+            and err.get("type") == "RetryableWork"
+        )
+    ]
+    report["error_details"] = [
+        err
+        for err in report["error_details"]
+        if not (
+            err.get("scope") == scope_spec
+            and err.get("entity") == entity
+            and err.get("retryable") is True
+            and err.get("type") == "RetryableWork"
+        )
+    ]
+    removed_texts = {f"{entity} [{scope_spec}]: {msg}" for msg in removed_messages}
+    report["errors"] = [msg for msg in report["errors"] if msg not in removed_texts]
+
+
 def _merge_result(
     report: dict[str, Any],
     result: Any,
     *,
     scope_record: dict[str, Any],
+    is_retry: bool = False,
 ) -> None:
     """Merge a typed service result into the stable report-v2 projection."""
     _merge_producer_commits(
         report,
         getattr(result, "committed_batches", {}),
     )
-    _merge_producer_attempts(
-        report,
-        getattr(result, "attempted_snapshots", {}),
-        scope=str(result.scope),
-    )
+    if not is_retry:
+        _merge_producer_attempts(
+            report,
+            getattr(result, "attempted_snapshots", {}),
+            scope=str(result.scope),
+        )
     tables = list(dict.fromkeys(str(table) for table in result.tables))
     for table in tables:
         if table not in report["tables"]:
@@ -960,9 +1005,15 @@ def _merge_result(
             report["tables_by_entity"][str(entity)] = table
         current["rows_written"] += rows
         report["rows"] += rows
+        existing_scope_entity = scope_record["entities"].get(str(entity))
+        scope_rows = (
+            int(existing_scope_entity.get("rows_written", 0)) + rows
+            if isinstance(existing_scope_entity, Mapping)
+            else rows
+        )
         scope_record["entities"][str(entity)] = {
             "table": table,
-            "rows_written": rows,
+            "rows_written": scope_rows,
         }
 
     # Keep the service's xG denominator and outcomes per scope, including
@@ -991,7 +1042,7 @@ def _merge_result(
     # top level. Accumulate across scopes so a multi-scope run reports the whole
     # run's un-fetched backlog, not just the last scope. Pure observability.
     backlog = metadata.get("match_candidates")
-    if isinstance(backlog, Mapping):
+    if not is_retry and isinstance(backlog, Mapping):
         existing = report.get("match_candidates")
         base = existing if isinstance(existing, Mapping) else {}
         report["match_candidates"] = {
@@ -1145,7 +1196,11 @@ def _collect_traffic(report: dict[str, Any], scope: RunnerScope, service: Any) -
     except Exception as exc:
         logger.warning("traffic_stats failed for %s: %s", scope.spec, exc)
         traffic = {}
-    report["traffic_by_scope"][scope.spec] = traffic
+    existing = report["traffic_by_scope"].get(scope.spec)
+    if isinstance(existing, MutableMapping) and isinstance(traffic, Mapping):
+        _merge_traffic(existing, traffic)
+    else:
+        report["traffic_by_scope"][scope.spec] = traffic
     if isinstance(traffic, Mapping):
         _merge_traffic(report["traffic"], traffic)
 
@@ -1487,6 +1542,9 @@ def _run_service_operations(
     proxy_unavailable = _proxy_unavailable_type()
     daily_matches = args.command == "daily" and args.daily_part == "matches"
     preview_first = set(os.environ.get("WHOSCORED_PREVIEW_FIRST_SCOPES", "").splitlines())
+    retryable_match_scopes: list[
+        tuple[RunnerScope, Any, dict[str, Any], list[int], tuple[str, ...]]
+    ] = []
     for scope, runtime_scope in selected:
         scope_record = _scope_record(report, scope)
         scope_record["status"] = "running"
@@ -1508,13 +1566,42 @@ def _run_service_operations(
                     except proxy_unavailable:
                         _collect_traffic(report, scope, service)
                         raise
-                    for operation in scope_operations:
+                    for op_idx, operation in enumerate(scope_operations):
                         try:
                             result = _invoke(service, operation, args)
                             _merge_result(report, result, scope_record=scope_record)
                             _record_result_state(
                                 report, scope_record, scope, operation, result
                             )
+                            if (
+                                daily_matches
+                                and operation == "matches"
+                                and result.retryable
+                                and not result.errors
+                                and not getattr(result, "terminal", None)
+                            ):
+                                retry_ids = [
+                                    int(item)
+                                    for item in result.retryable
+                                    if str(item).isdigit()
+                                ]
+                                if (
+                                    len(retry_ids) == len(result.retryable)
+                                    and 1 <= len(retry_ids) <= DAILY_MATCH_RETRY_MAX_IDS
+                                    and all(
+                                        bool(err.get("retryable"))
+                                        for err in scope_record["errors"]
+                                    )
+                                ):
+                                    retryable_match_scopes.append(
+                                        (
+                                            scope,
+                                            runtime_scope,
+                                            scope_record,
+                                            retry_ids,
+                                            tuple(scope_operations[op_idx + 1 :]),
+                                        )
+                                    )
                             if scope_record["errors"]:
                                 # Stop this scope on its first failed operation.
                                 # Previews that only reported retryable items
@@ -1542,6 +1629,87 @@ def _run_service_operations(
         except Exception as exc:
             _record_error(report, scope_record, scope, "service", exc)
         _set_scope_status(scope_record)
+
+    if daily_matches and 0 < len(retryable_match_scopes) <= DAILY_MATCH_RETRY_MAX_SCOPES:
+        for scope, runtime_scope, scope_record, retry_ids, remaining_ops in retryable_match_scopes:
+            logger.info(
+                "Retrying %d retryable daily match(es) for %s on a fresh proxy: %s",
+                len(retry_ids),
+                scope.spec,
+                retry_ids,
+            )
+            try:
+                with _transport_scope_environment(scope, "matches_retry"):
+                    service_context = service_cls(
+                        runtime_scope,
+                        catalog=catalog,
+                        repository=repository,
+                    )
+                    with service_context as service:
+                        try:
+                            service.probe_egress()
+                        except proxy_unavailable:
+                            _collect_traffic(report, scope, service)
+                            raise
+                        retry_args = argparse.Namespace(**vars(args), _match_ids=list(retry_ids))
+                        retry_completed = False
+                        try:
+                            retry_result = _invoke(service, "matches", retry_args)
+                            _merge_result(
+                                report,
+                                retry_result,
+                                scope_record=scope_record,
+                                is_retry=True,
+                            )
+                            _clear_scope_retryable_error(
+                                report, scope_record, scope.spec, "matches"
+                            )
+                            _record_result_state(
+                                report, scope_record, scope, "matches", retry_result
+                            )
+                            retry_completed = True
+                        except proxy_unavailable:
+                            _collect_traffic(report, scope, service)
+                            raise
+                        except Exception as exc:
+                            _clear_scope_retryable_error(
+                                report, scope_record, scope.spec, "matches"
+                            )
+                            _record_error(report, scope_record, scope, "matches", exc)
+                        if retry_completed and not scope_record["errors"] and remaining_ops:
+                            for rem_op in remaining_ops:
+                                try:
+                                    rem_result = _invoke(service, rem_op, args)
+                                    _merge_result(
+                                        report, rem_result, scope_record=scope_record
+                                    )
+                                    _record_result_state(
+                                        report, scope_record, scope, rem_op, rem_result
+                                    )
+                                    if scope_record["errors"] and not (
+                                        rem_op == "previews"
+                                        and not rem_result.errors
+                                        and not getattr(rem_result, "terminal", None)
+                                    ):
+                                        break
+                                except proxy_unavailable:
+                                    _collect_traffic(report, scope, service)
+                                    raise
+                                except Exception as exc:
+                                    _record_error(
+                                        report, scope_record, scope, rem_op, exc
+                                    )
+                                    break
+                        _collect_traffic(report, scope, service)
+            except proxy_unavailable as exc:
+                _mark_source_unavailable(report, exc, scope_record)
+                return
+            except Exception as exc:
+                _clear_scope_retryable_error(
+                    report, scope_record, scope.spec, "matches"
+                )
+                _record_error(report, scope_record, scope, "matches", exc)
+            _set_scope_status(scope_record)
 
 
 def _run_global_profiles(
@@ -2443,10 +2611,19 @@ def _run_scoped_workflow(
                 # #2473: the daily lane alone asks the transport to leave a pool
                 # member that did not solve a Cloudflare challenge. History and
                 # replay keep their member.
-                from scrapers.whoscored.transport import POOL_CHALLENGE_ROTATION_ENV
+                from scrapers.whoscored.transport import (
+                    HISTORY_STATE_PATH_ENV,
+                    POOL_CHALLENGE_ROTATION_ENV,
+                )
 
                 previous_rotation = os.environ.get(POOL_CHALLENGE_ROTATION_ENV)
+                previous_history_state = os.environ.get(HISTORY_STATE_PATH_ENV)
                 os.environ[POOL_CHALLENGE_ROTATION_ENV] = "1"
+                if (
+                    previous_history_state is None
+                    and os.path.isdir(os.path.dirname(HISTORY_STATE_PATH))
+                ):
+                    os.environ[HISTORY_STATE_PATH_ENV] = HISTORY_STATE_PATH
                 try:
                     _run_service_operations(
                         service_cls=service_cls,
@@ -2462,6 +2639,10 @@ def _run_scoped_workflow(
                         os.environ.pop(POOL_CHALLENGE_ROTATION_ENV, None)
                     else:
                         os.environ[POOL_CHALLENGE_ROTATION_ENV] = previous_rotation
+                    if previous_history_state is None:
+                        os.environ.pop(HISTORY_STATE_PATH_ENV, None)
+                    else:
+                        os.environ[HISTORY_STATE_PATH_ENV] = previous_history_state
             if not args.skip_profiles and not report["error_details"]:
                 _run_global_profiles(
                     service_cls=service_cls,

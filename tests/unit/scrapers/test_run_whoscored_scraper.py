@@ -2394,3 +2394,113 @@ def test_weekly_deferred_count_visible_in_run_summary(tmp_path, caplog):
 
     assert rc == 0 and report["status"] == "success"
     assert "stage_xg_deferred=2" in caplog.text
+
+
+@pytest.mark.unit
+def test_daily_retries_retryable_match_at_end_of_run_and_clears_error(
+    monkeypatch, tmp_path
+):
+    attempts = {"n": 0}
+
+    def match_outcome():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return _result(
+                "matches",
+                counts={"events": 2},
+                tables=["iceberg.bronze.whoscored_events"],
+                retryable=["1983703"],
+                metadata={
+                    "match_candidates": {"schema_version": 1, "count": 3, "attempted": 3, "remaining": 1}
+                },
+            )
+        return _result(
+            "matches",
+            counts={"events": 5},
+            tables=["iceberg.bronze.whoscored_events"],
+            metadata={
+                "match_candidates": {"schema_version": 1, "count": 1, "attempted": 1, "remaining": 0}
+            },
+        )
+
+    state_dir = tmp_path / "logs"
+    state_dir.mkdir()
+    monkeypatch.setattr(runner, "HISTORY_STATE_PATH", str(state_dir / "ws.sqlite3"))
+    monkeypatch.delenv("WHOSCORED_HISTORY_STATE_PATH", raising=False)
+
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--scope",
+            "ENG-Premier League=2526",
+            "--skip-profiles",
+            "--split-lanes",
+            "true",
+        ],
+        behaviors={"matches": match_outcome},
+    )
+
+    assert rc == 0
+    assert report["status"] == "success"
+    assert report["errors"] == []
+    assert report["error_details"] == []
+    scope = report["scopes"][0]
+    assert scope["status"] == "success"
+    assert scope["errors"] == []
+    assert scope["entities"]["events"]["rows_written"] == 7
+    assert report["match_candidates"] == {
+        "schema_version": 1,
+        "count": 3,
+        "attempted": 3,
+        "remaining": 1,
+    }
+    assert len(report["producer_attempts"]["match"]) == 1
+    assert len(service_cls.instances) == 2
+    assert service_cls.instances[0].calls == [
+        ("schedule", None),
+        ("matches", runner.DAILY_MATCH_LIMIT_PER_SCOPE),
+    ]
+    assert service_cls.instances[1].calls == [
+        ("matches", None, (1983703,)),
+        ("previews", None),
+    ]
+    assert "WHOSCORED_HISTORY_STATE_PATH" not in os.environ
+
+
+@pytest.mark.unit
+def test_daily_retryable_match_keeps_retryable_status_when_retry_also_fails(
+    monkeypatch, tmp_path
+):
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        ["daily", "--scope", "ENG-Premier League=2526", "--skip-profiles"],
+        behaviors={"matches": _result("matches", retryable=["1983703"])},
+    )
+
+    assert rc == 2
+    assert report["status"] == "retryable"
+    assert len(service_cls.instances) == 2
+    assert service_cls.instances[1].calls == [("matches", None, (1983703,))]
+    assert len(report["error_details"]) == 1
+    assert report["error_details"][0]["type"] == "RetryableWork"
+    assert report["scopes"][0]["status"] == "retryable"
+
+
+@pytest.mark.unit
+def test_daily_skips_end_of_run_retry_when_too_many_scopes_fail(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(runner, "DAILY_MATCH_RETRY_MAX_SCOPES", 0)
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        ["daily", "--scope", "ENG-Premier League=2526", "--skip-profiles"],
+        behaviors={"matches": _result("matches", retryable=["1983703"])},
+    )
+
+    assert rc == 2
+    assert report["status"] == "retryable"
+    assert len(service_cls.instances) == 1

@@ -139,22 +139,23 @@ def test_daily_shares_turns_after_a_match_or_preview_failure(ingest, monkeypatch
             "WHOSCORED_PREVIEW_FIRST_SCOPES", ingest._preview_first_scopes(previous, run_id)
         )
         rc, previous, service, _ = _run(monkeypatch, tmp_path, scopes, behaviors=behaviors)
-        calls = {
-            item._scope_spec(): [name for name, *_ in item.calls]
-            for item in service.instances
-        }
+        calls: dict[str, list[str]] = {}
+        for item in service.instances:
+            calls.setdefault(item._scope_spec(), []).extend(
+                name for name, *_ in item.calls
+            )
         return rc, calls
 
     match_error = {"matches": _result("matches", retryable=["123"])}
-    assert collect("first", match_error) == (2, {england: ["schedule", "matches"]})
+    assert collect("first", match_error) == (2, {england: ["schedule", "matches", "matches"]})
 
     preview = _result("previews", counts={"missing_players": 3})
     rc, calls = collect(
         "second", {**match_error, "previews": preview}, [*args, "--scope", world_cup]
     )
     assert rc == 2
-    assert calls[england] == ["schedule", "previews", "matches"]
-    assert calls[world_cup] == ["schedule", "matches"]
+    assert calls[england] == ["schedule", "previews", "matches", "matches"]
+    assert calls[world_cup] == ["schedule", "matches", "matches"]
     assert previous["entities"]["missing_players"]["rows_written"] == 3
 
     preview_error = {"previews": TimeoutError("preview unavailable")}
