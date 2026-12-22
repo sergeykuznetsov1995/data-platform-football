@@ -111,6 +111,18 @@ def _country_sections(doc):
     ]
 
 
+def _regional_sections(doc):
+    """Linked regional catch-all sections (World, Europe, Africa, ...)."""
+    return [
+        section for section in doc.xpath(
+            '//div[@class="stamm"]//div[@class="accordion-item"]'
+            '[div[@class="accordion-header"]/a/@href]'
+        )
+        if _text(section.xpath('./div[@class="accordion-header"]')[0])
+        in _REGIONAL_SECTIONS
+    ]
+
+
 def _section_elements(section, xpath):
     # lxml repairs malformed markup into nested accordion items. Descendant
     # rows/links belong to their nearest section, not to a country ancestor.
@@ -411,6 +423,26 @@ H1_SLUG_ALIASES = {
     "Pasto": "deportivo-pasto",
     "Rochdale": "rochdale-afc",
     "Tolima": "deportes-tolima",
+    "AlAhly": "alahly",
+    "AlMasry": "al-masry-club",
+    "AlMokawloon": "al-mokawloon",
+    "Berkane": "rs-berkane",
+    "ENPPI": "enppi",
+    "ElGaish": "talaea-el-gaish-sc",
+    "ElGouna": "el-gouna",
+    "ElIskandary": "ittihad-el-iskandary",
+    "ElJadida": "difaa-del-jadida",
+    "FUS": "fus-de-rabat",
+    "Fes": "maghrib-de-fes",
+    "KACM": "lsapi-927",
+    "Meknes": "cod-meknes",
+    "MoghrebTetouan": "moghreb-de-tetouan",
+    "Pyramids": "pyramids-fc",
+    "Smouha": "smouha-sporting-club",
+    "Tanger": "ittihad-tanger",
+    "WydadTemara": "lsapi-5197",
+    "Zamalek": "zamalek",
+    "Zemamra": "cr-khemis-zemamra",
 }
 
 
@@ -500,7 +532,8 @@ def parse_club_page(html: str, slug: str) -> ClubPage:
 # ---------------------------------------------------------------------------
 
 RANKING_MIN_ROWS = 1500  # eloData rows; 1741 on 2026-09-22 (C5)
-LEVELS_MIN_RATIO = 0.97  # eloData clubs found in a country table (1722/1741)
+LEVELS_MIN_RATIO = 0.97  # eloData clubs matched in country or regional tables (C6)
+COUNTRY_LEVELS_MIN_RATIO = 0.75  # eloData clubs found in country tables (C6 floor)
 # Club-page links of the country tables: 498 on 22–25.09.2026 (the history
 # queue, same floor as history.MIN_QUEUE). Fewer = the link markup changed and
 # the new-slug branch would silently see nothing (Sol r1 #5).
@@ -531,10 +564,19 @@ class RankingPage:
     elo_precise_matched: int
     elo_precise_ambiguous: int
     linked_slugs: List[str]
+    regional_matched: int = 0
 
     @property
     def levels_matched_pct(self) -> float:
         return round(100.0 * self.levels_matched / self.elo_rows, 2) if self.elo_rows else 0.0
+
+    @property
+    def accordion_matched(self) -> int:
+        return self.levels_matched + self.regional_matched
+
+    @property
+    def accordion_matched_pct(self) -> float:
+        return round(100.0 * self.accordion_matched / self.elo_rows, 2) if self.elo_rows else 0.0
 
 
 @dataclass
@@ -761,6 +803,30 @@ def _country_tables(doc) -> List[Dict[str, Any]]:
     return rows
 
 
+def _regional_table_index(doc) -> Dict[str, List[Tuple[Optional[str], str]]]:
+    """Index non-provisional club links inside regional catch-all sections."""
+
+    by_slug: Dict[str, List[Tuple[Optional[str], str]]] = {}
+    for section in _regional_sections(doc):
+        for tr in _section_elements(section, './/table[@class="ast"]//tr'):
+            if tr.xpath('.//div[@class="accordion-item"]') or tr.xpath('./td[@class="l"]/i'):
+                continue
+            tds = tr.xpath("./td")
+            if len(tds) != 2:
+                continue
+            club, elo_cell = tds
+            elo_raw = _text(elo_cell)
+            elo_match = _TABLE_ELO.match(elo_raw)
+            if not elo_match or elo_match.group(2):
+                continue
+            href = _first(club.xpath('.//a[span[@class="NonAst"]]/@href'))
+            if not href or not href.startswith("/") or "/" in href[1:] or len(href) < 2:
+                continue
+            country = _first(club.xpath(".//img/@alt"))
+            by_slug.setdefault(href[1:], []).append((country, elo_raw))
+    return by_slug
+
+
 def _unique(candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return candidates[0] if len(candidates) == 1 else None
 
@@ -785,7 +851,9 @@ def parse_ranking(html: str) -> RankingPage:
     created = page_created_at(html)
     elo_rows = _elo_data(html)
     vega = _vega_ranking(html)
-    table_rows = _country_tables(_parse_html(html, "/Ranking"))
+    doc = _parse_html(html, "/Ranking")
+    table_rows = _country_tables(doc)
+    regional_by_slug = _regional_table_index(doc)
 
     precise: Dict[Tuple[Optional[str], str], List[float]] = {}
     for row in vega:
@@ -799,7 +867,7 @@ def parse_ranking(html: str) -> RankingPage:
             unlinked.setdefault((row["country"], row["elo_raw"]), []).append(row)
 
     rows: List[Dict[str, Any]] = []
-    levels_matched = precise_matched = precise_ambiguous = 0
+    levels_matched = regional_matched = precise_matched = precise_ambiguous = 0
     for club in elo_rows:
         if club["slug"] in by_slug:
             table = _unique(by_slug[club["slug"]])
@@ -809,6 +877,10 @@ def parse_ranking(html: str) -> RankingPage:
                 if club["name"].startswith(r["name"])
             ])
         levels_matched += table is not None
+        if table is None:
+            reg = regional_by_slug.get(club["slug"], [])
+            if len(reg) == 1 and reg[0] == (club["country"], str(club["elo"])):
+                regional_matched += 1
         values = precise.get((club["country"], club["name"]), [])
         precise_matched += len(values) == 1
         precise_ambiguous += len(values) > 1
@@ -861,6 +933,7 @@ def parse_ranking(html: str) -> RankingPage:
         elo_precise_matched=precise_matched,
         elo_precise_ambiguous=precise_ambiguous,
         linked_slugs=list(dict.fromkeys(r["slug"] for r in table_rows if r["slug"])),
+        regional_matched=regional_matched,
     )
 
 
@@ -869,16 +942,24 @@ def check_ranking(
     *,
     min_rows: int = RANKING_MIN_ROWS,
     min_levels_ratio: float = LEVELS_MIN_RATIO,
+    min_country_levels_ratio: float = COUNTRY_LEVELS_MIN_RATIO,
     min_linked: int = RANKING_MIN_LINKED,
 ) -> None:
     """Fail-closed thresholds of a parsed /Ranking (C5 rows, C6 levels, C7 links)."""
 
     if page.elo_rows < min_rows:
         raise LayoutChanged(f"C5 eloData has {page.elo_rows} rows, expected >= {min_rows}")
-    if page.levels_matched < min_levels_ratio * page.elo_rows:
+    covered = page.accordion_matched
+    if covered < min_levels_ratio * page.elo_rows:
         raise LayoutChanged(
-            f"C6 levels matched {page.levels_matched}/{page.elo_rows} "
-            f"({page.levels_matched_pct}%), expected >= {min_levels_ratio:.0%}"
+            f"C6 levels matched {covered}/{page.elo_rows} "
+            f"({page.accordion_matched_pct}%, country {page.levels_matched}, "
+            f"regional {page.regional_matched}), expected >= {min_levels_ratio:.0%}"
+        )
+    if page.levels_matched < min_country_levels_ratio * page.elo_rows:
+        raise LayoutChanged(
+            f"C6 country levels matched {page.levels_matched}/{page.elo_rows} "
+            f"({page.levels_matched_pct}%), expected >= {min_country_levels_ratio:.0%}"
         )
     if len(page.linked_slugs) < min_linked:
         raise LayoutChanged(

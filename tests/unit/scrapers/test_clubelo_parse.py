@@ -328,6 +328,10 @@ def test_confirmed_h1_aliases_are_accepted(riverplate_html, slug, page_slug):
     ("Antequera", "arenas-de-getxo"),
     ("antequera-cf", "Antequera"),
     ("Porto B", "riverplate"),
+    ("AlAhly", "zamalek"),
+    ("alahly", "AlAhly"),
+    ("Berkane", "pyramids-fc"),
+    ("KACM", "lsapi-5197"),
 ])
 def test_unconfirmed_h1_mismatch_still_fails_closed(riverplate_html, slug, page_slug):
     with pytest.raises(LayoutChanged, match="h1 points"):
@@ -576,6 +580,128 @@ def test_thresholds_are_checked(ranking):
         check_ranking(ranking, min_rows=1742)
     with pytest.raises(LayoutChanged, match="C6"):
         check_ranking(ranking, min_levels_ratio=0.99)
+
+
+def test_saved_20261221_ranking_with_regional_catchall_passes_c6():
+    import hashlib
+
+    path = Path(__file__).resolve().parents[2] / "fixtures/clubelo/20261221/Ranking.html.gz"
+    body = gzip.decompress(path.read_bytes())
+    assert hashlib.sha256(body).hexdigest() == (
+        "c5095a230f538f89a852e2e92a028299e051ce6e00eb8b31d11330f2d8dca9ac"
+    )
+    html = body.decode("utf-8")
+    page = parse_ranking(html)
+    check_ranking(page)
+    assert page.rating_date == date(2026, 12, 21)
+    assert (page.elo_rows, page.provisional) == (1732, 1)
+    assert page.levels_matched == 1480
+    assert page.levels_matched_pct == 85.45
+    assert page.regional_matched == 252
+    assert page.accordion_matched == 1732
+    assert page.accordion_matched_pct == 100.0
+    assert len(page.linked_slugs) == 1481
+
+    by_key = {row["club_key"]: row for row in page.rows}
+    for slug in ("Brescia", "BarcelonaB", "deportivo-saprissa"):
+        row = by_key[slug]
+        assert row["is_provisional"] is False
+        assert (row["level"], row["level_group"], row["level_section"]) == (None, None, None)
+        assert slug not in page.linked_slugs
+
+    assert "lsapi-6590" not in by_key
+    assert "lsapi-6590" not in page.linked_slugs
+
+
+def test_20261221_regional_catchall_breaks_fail_closed():
+    path = Path(__file__).resolve().parents[2] / "fixtures/clubelo/20261221/Ranking.html.gz"
+    html = gzip.decompress(path.read_bytes()).decode("utf-8")
+
+    # Dropping the link on the World regional header drops its catch-all rows.
+    world_marker = '<div class="accordion-header"> <a href="FIFA">World</a></div>'
+    assert world_marker in html
+    broken_world = html.replace(
+        world_marker, '<div class="accordion-header">World</div>', 1
+    )
+    with pytest.raises(LayoutChanged, match="C6 levels matched"):
+        check_ranking(parse_ranking(broken_world))
+
+    # Tightening the country-table floor still catches collapse of country sections.
+    with pytest.raises(LayoutChanged, match="C6 country levels matched"):
+        check_ranking(parse_ranking(html), min_country_levels_ratio=0.90)
+
+
+def test_regional_fallback_rejects_duplicates_and_mismatches():
+    path = Path(__file__).resolve().parents[2] / "fixtures/clubelo/20261221/Ranking.html.gz"
+    html = gzip.decompress(path.read_bytes()).decode("utf-8")
+    base = parse_ranking(html)
+    assert base.regional_matched == 252
+
+    # Duplicate club across two regional sections is ambiguous -> not counted.
+    dup_row = (
+        '<tr><td class="l"><a href="/ITA"><img alt="ITA" src="/static/flags/ita.png"/></a> '
+        '<a href="/Brescia"><span class="NonAst">BRE</span>'
+        '<span class="Ast">Brescia</span></a></td><td class="r">1513</td></tr>'
+    )
+    dup_html = html + (
+        '<div class="stamm"><div class="accordion-item">'
+        '<div class="accordion-header"> <a href="UEFA">Europe</a></div>'
+        f'<div class="accordion-content"><table class="ast">{dup_row}</table></div>'
+        '</div></div>'
+    )
+    assert parse_ranking(dup_html).regional_matched == 251
+
+    # Mismatched country flag or Elo in regional table is ignored -> not counted.
+    bad_elo = dup_row.replace('<td class="r">1513</td>', '<td class="r">1514</td>').replace(
+        'Brescia', 'BarcelonaB'
+    )
+    assert 'href="/BarcelonaB"' in html
+    replaced = html.replace('href="/BarcelonaB"', 'href="/not-barcab"', 1)
+    bad_html = replaced + (
+        '<div class="stamm"><div class="accordion-item">'
+        '<div class="accordion-header"> <a href="FIFA">World</a></div>'
+        f'<div class="accordion-content"><table class="ast">'
+        f'{bad_elo.replace("not-barcab", "BarcelonaB").replace("ITA", "ESP")}'
+        '</table></div></div></div>'
+    )
+    assert parse_ranking(bad_html).regional_matched == 251
+
+
+def test_c6_country_floor_rejects_empty_country_tables_even_when_regional_covers_all(ranking_html):
+    # Move almost all country clubs into a World catch-all while keeping one tiny country section
+    # with >= RANKING_MIN_LINKED links so C7 passes, ensuring the C6 country floor triggers.
+    import html as html_lib
+    from lxml import html as lxml_html
+    from scrapers.clubelo.parse import _elo_data
+
+    elo_clubs = _elo_data(ranking_html)
+
+    def _synth_row(c):
+        flag = f'<a href="/{c["country"]}"><img alt="{c["country"]}" src="/x.png"/></a> ' if c["country"] else ""
+        return (
+            f'<tr><td class="l">{flag}'
+            f'<a href="/{c["slug"]}"><span class="NonAst">X</span>'
+            f'<span class="Ast">{html_lib.escape(c["name"])}</span></a></td><td class="r">{c["elo"]}</td></tr>'
+        )
+
+    world_rows = "".join(_synth_row(c) for c in elo_clubs)
+    england_rows = "".join(_synth_row(c) for c in elo_clubs[:500])
+    doc = lxml_html.fromstring(ranking_html)
+    for node in doc.xpath('//div[@class="stamm"]'):
+        node.getparent().remove(node)
+    synthetic = lxml_html.tostring(doc, encoding="unicode") + (
+        '<div class="stamm">'
+        '<div class="accordion-item"><div class="accordion-header"> <a href="ENG">England</a></div>'
+        f'<div class="accordion-content"><table class="ast">{england_rows}</table></div></div>'
+        '<div class="accordion-item"><div class="accordion-header"> <a href="FIFA">World</a></div>'
+        f'<div class="accordion-content"><table class="ast">{world_rows}</table></div></div>'
+        '</div>'
+    )
+    page = parse_ranking(synthetic)
+    assert page.accordion_matched == page.elo_rows
+    assert page.levels_matched == 500
+    with pytest.raises(LayoutChanged, match="C6 country levels matched"):
+        check_ranking(page)
 
 
 @pytest.mark.parametrize("old, new, check", [
