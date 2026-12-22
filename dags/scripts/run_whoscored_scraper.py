@@ -1714,69 +1714,99 @@ def _run_history(args, service_cls, report):
 
 def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker):
     from scrapers.whoscored import history, history_state
+    from scrapers.whoscored.transport import (
+        BROWSER_TIMEOUT_MS_ENV,
+        HISTORY_STATE_PATH_ENV,
+        POOL_CHALLENGE_ROTATION_ENV,
+        PROXY_START_OFFSET_ENV,
+    )
 
     index, count = worker
     if index > 0 and checkpoint.degraded(now=time.time()):
         report["history"] = {"reason": "degraded", "attempted": 0}
         return
+
+    env_updates: dict[str, Optional[str]] = {
+        POOL_CHALLENGE_ROTATION_ENV: "1",
+    }
+    checkpoint_path = getattr(checkpoint, "path", None)
+    if checkpoint_path is not None:
+        env_updates[HISTORY_STATE_PATH_ENV] = str(checkpoint_path)
+    if not os.environ.get(BROWSER_TIMEOUT_MS_ENV):
+        env_updates[BROWSER_TIMEOUT_MS_ENV] = "45000"
     if count > 1:
         # Pool lines j with j % count == index belong to this worker only,
-        # rotation included; the start line moves between runs.
+        # rotation included; the start line moves between runs without pinning.
         run_id = os.environ.get("AIRFLOW_CTX_DAG_RUN_ID", "")
         offset = int(hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:8], 16)
-        os.environ["WHOSCORED_PROXY_WORKER"] = f"{index}/{count}"
-        os.environ["WHOSCORED_PROXY_MEMBER"] = str(offset)
-    generation, catalog = repository.load_catalog_generation_snapshot()
-    report["catalog_batch_id"] = str(generation["catalog_batch_id"])
+        env_updates["WHOSCORED_PROXY_WORKER"] = f"{index}/{count}"
+        env_updates[PROXY_START_OFFSET_ENV] = str(offset)
+        env_updates["WHOSCORED_PROXY_MEMBER"] = None
 
-    def consume(result):
-        scope = RunnerScope.parse(result.scope)
-        if not any(item["scope"] == scope.spec for item in report["scopes"]):
-            report["scopes"].extend(_new_report("history", [scope])["scopes"])
-        record = _scope_record(report, scope)
-        _merge_result(report, result, scope_record=record)
-        _record_result_state(report, record, scope, result.entity, result)
-        _set_scope_status(record)
-        if record["errors"]:
-            raise RuntimeError("; ".join(e["message"] for e in record["errors"]))
+    previous_env = {k: os.environ.get(k) for k in env_updates}
+    for k, val in env_updates.items():
+        if val is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = val
+    try:
+        generation, catalog = repository.load_catalog_generation_snapshot()
+        report["catalog_batch_id"] = str(generation["catalog_batch_id"])
 
-    @contextmanager
-    def scoped_service(season, **kwargs):
-        with _transport_scope_environment(_scope_value(season.scope), "history"):
-            with service_cls(season, **kwargs) as service:
-                yield service
+        def consume(result):
+            scope = RunnerScope.parse(result.scope)
+            if not any(item["scope"] == scope.spec for item in report["scopes"]):
+                report["scopes"].extend(_new_report("history", [scope])["scopes"])
+            record = _scope_record(report, scope)
+            _merge_result(report, result, scope_record=record)
+            _record_result_state(report, record, scope, result.entity, result)
+            _set_scope_status(record)
+            if record["errors"]:
+                raise RuntimeError("; ".join(e["message"] for e in record["errors"]))
 
-    def collect_traffic(service, scope):
-        runner_scope = _scope_value(scope)
-        _collect_traffic(report, runner_scope, service)
-        traffic = report["traffic_by_scope"].get(runner_scope.spec)
-        failures = traffic.get("failures") if isinstance(traffic, Mapping) else None
-        # Owner decision: any Cloudflare challenge, even one the browser
-        # solved, cuts history to one worker.
-        if isinstance(failures, Mapping) and failures.get("cloudflare"):
-            checkpoint.trip_degraded(now=time.time())
-            logger.warning("WhoScored history: Cloudflare challenge; one worker for %d s",
-                           history_state.DEGRADED_SECONDS)
+        @contextmanager
+        def scoped_service(season, **kwargs):
+            with _transport_scope_environment(_scope_value(season.scope), "history"):
+                with service_cls(season, **kwargs) as service:
+                    yield service
 
-    flag = {"read_at": float("-inf"), "degraded": False}
+        def collect_traffic(service, scope):
+            runner_scope = _scope_value(scope)
+            _collect_traffic(report, runner_scope, service)
+            traffic = report["traffic_by_scope"].get(runner_scope.spec)
+            failures = traffic.get("failures") if isinstance(traffic, Mapping) else None
+            # Owner decision: any Cloudflare challenge, even one the browser
+            # solved, cuts history to one worker.
+            if isinstance(failures, Mapping) and failures.get("cloudflare"):
+                checkpoint.trip_degraded(now=time.time())
+                logger.warning("WhoScored history: Cloudflare challenge; one worker for %d s",
+                               history_state.DEGRADED_SECONDS)
 
-    def owns(key):
-        # run_chunk asks for every eligible scope; re-read the flag at most
-        # every few seconds instead of opening SQLite per scope.
-        now = time.time()
-        if now - flag["read_at"] >= 5:
-            flag.update(read_at=now, degraded=checkpoint.degraded(now=now))
-        if flag["degraded"]:
-            return index == 0
-        return history_state.share(key, count) == index
+        flag = {"read_at": float("-inf"), "degraded": False}
 
-    with _sigterm_unwinds():
-        report["history"] = history.run_chunk(
-            catalog=catalog, repository=repository, checkpoint=checkpoint,
-            service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
-            current_running=history_state.current_running, consume=consume,
-            collect_traffic=collect_traffic, owns=owns,
-        )
+        def owns(key):
+            # run_chunk asks for every eligible scope; re-read the flag at most
+            # every few seconds instead of opening SQLite per scope.
+            now = time.time()
+            if now - flag["read_at"] >= 5:
+                flag.update(read_at=now, degraded=checkpoint.degraded(now=now))
+            if flag["degraded"]:
+                return index == 0
+            return history_state.share(key, count) == index
+
+        with _sigterm_unwinds():
+            report["history"] = history.run_chunk(
+                catalog=catalog, repository=repository, checkpoint=checkpoint,
+                service_cls=scoped_service, enabled=lambda: args.split_lanes == "true",
+                current_running=history_state.current_running, consume=consume,
+                collect_traffic=collect_traffic, owns=owns,
+            )
+    finally:
+        for k, prev in previous_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
     pace = report["history"].get("pace")
     if pace:
         logger.log(logging.WARNING if pace["alert"] else logging.INFO, pace["text"])

@@ -6137,3 +6137,78 @@ def test_empty_http_200_response_retries_and_does_not_crash_raw_cache():
     assert caught.value.kind is FailureKind.CONTENT
     assert caught.value.retryable is True
     assert "empty response" in str(caught.value)
+
+
+@pytest.mark.unit
+def test_start_offset_does_not_pin_and_skips_quarantined_pool_members(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    # Quarantine member 0 and member 2; member 1 stays healthy.
+    bad0 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10000")
+    bad2 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10002")
+    now = __import__("time").time()
+    hs.record_proxy_failure(bad0, now=now, error="Timeout")
+    hs.record_proxy_failure(bad2, now=now, error="Timeout")
+
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.setenv(transport_module.BROWSER_TIMEOUT_MS_ENV, "45000")
+
+    fs = FakeFSClient(UNSOLVED_CHALLENGE)
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(FakeHTTPResponse())],
+        fs,
+        pool_size=3,
+        attempts=2,
+    )
+
+    assert transport._pool_member_pinned is False
+    assert transport._cf_rotation_allowed() is True
+    assert transport.browser_timeout_ms == 45_000
+    assert seen == ["http://poolu:poolpw@pool.example.io:10001"]
+
+    res = transport.fetch(SCHEDULE_MONTH)
+    assert res.route is TransportRoute.DIRECT_HTTP
+    # TransportResponse.text caches decoded content cleanly.
+    assert res.text is res.text
+
+
+@pytest.mark.unit
+def test_repeated_direct_403_after_browser_replay_rotates_member(monkeypatch, tmp_path):
+    fs = FakeFSClient(
+        {
+            "html": OK_HTML.decode(),
+            "status": 200,
+            "cookies": [{"name": "cf_clearance", "value": "c1"}],
+            "userAgent": "UA-1",
+        },
+        {"html": OK_HTML.decode(), "status": 200},
+    )
+    # Member 0 solves in FS, then fails direct_http 403 twice on next 2 match requests,
+    # triggering rotation to member 1 on the 3rd request.
+    s0 = FakeHTTPSession(CF_DIRECT, CF_DIRECT, CF_DIRECT)
+    s1 = FakeHTTPSession(FakeHTTPResponse())
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [s0, s1],
+        fs,
+        pool_size=2,
+        attempts=2,
+    )
+
+    r1 = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+    assert r1.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert transport._replayed_browser_identity is True
+
+    # Next two fetches hit direct_http 403 after replay -> 2nd triggers rotation to s1.
+    r2 = transport.fetch("https://www.whoscored.com/Matches/2/Live")
+    assert r2.route is TransportRoute.DIRECT_FLARESOLVERR
+    r3 = transport.fetch("https://www.whoscored.com/tournaments/2/data/?d=202611")
+    assert r3.route is TransportRoute.DIRECT_HTTP
+    assert len(seen) == 2
+    assert transport.stats.pool_rotations_cloudflare >= 1

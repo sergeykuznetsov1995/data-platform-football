@@ -27,9 +27,17 @@ DEFERRED_REFRESH_SECONDS = 24 * 3600
 LEASE_SECONDS = 3600
 # After browser-level Cloudflare evidence only worker 0 keeps working (#1481).
 DEGRADED_SECONDS = 3600
-# Content-addressed roster cache fallback TTL, staggered across scopes (2-3h).
-ROSTER_CACHE_SECONDS = 2 * 3600
+# Content-addressed roster cache fallback TTL, staggered across scopes (24-25h).
+ROSTER_CACHE_SECONDS = 24 * 3600
 ROSTER_CACHE_JITTER_SECONDS = 3600
+# Closed cup/stage feed redirect & defer cooldowns (#1488).
+FEEDS_REDIRECT_COOLDOWN_SECONDS = 24 * 3600
+FEEDS_REDIRECT_LONG_COOLDOWN_SECONDS = 72 * 3600
+FEEDS_REDIRECT_LONG_STREAK = 3
+# Persistent proxy quarantine TTLs keyed strictly by opaque member hash.
+PROXY_HEALTH_FIRST_TTL_SECONDS = 600.0
+PROXY_HEALTH_REPEAT_TTL_SECONDS = 1800.0
+PROXY_HEALTH_MAX_TTL_SECONDS = 3600.0
 TOP_FIVE = {2, 3, 4, 5, 22}
 
 
@@ -153,6 +161,12 @@ class HistoryState:
             columns = {row[1] for row in con.execute("PRAGMA table_info(scopes)")}
             if "schedule_next_at" not in columns:
                 con.execute("ALTER TABLE scopes ADD COLUMN schedule_next_at REAL NOT NULL DEFAULT 0")
+            if "feeds_next_at" not in columns:
+                con.execute("ALTER TABLE scopes ADD COLUMN feeds_next_at REAL NOT NULL DEFAULT 0")
+            if "feeds_redirect_streak" not in columns:
+                con.execute(
+                    "ALTER TABLE scopes ADD COLUMN feeds_redirect_streak INTEGER NOT NULL DEFAULT 0"
+                )
             con.execute("CREATE TABLE IF NOT EXISTS circuit (name TEXT PRIMARY KEY, "
                         "until REAL NOT NULL)")
             con.execute(
@@ -161,6 +175,13 @@ class HistoryState:
                 "fingerprint TEXT NOT NULL, "
                 "player_ids_json TEXT NOT NULL, "
                 "updated_at REAL NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS proxy_health ("
+                "member_hash TEXT PRIMARY KEY, "
+                "bad_until REAL NOT NULL, "
+                "failures INTEGER NOT NULL DEFAULT 0, "
+                "last_error TEXT NOT NULL DEFAULT '')"
             )
 
     @contextmanager
@@ -298,3 +319,110 @@ class HistoryState:
                 "updated_at=excluded.updated_at",
                 (key, fingerprint, payload, float(now)),
             )
+
+    def feeds_due_allowed(self, key: str, *, now: float) -> bool:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT feeds_next_at FROM scopes WHERE scope=?",
+                (key,),
+            ).fetchone()
+            return row is None or float(row[0]) <= float(now)
+
+    def defer_feeds(
+        self,
+        key: str,
+        token: str,
+        *,
+        now: float,
+        until: float | None = None,
+        redirected: bool = False,
+    ) -> float:
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT feeds_next_at, feeds_redirect_streak FROM scopes "
+                "WHERE scope=? AND token=?",
+                (key, token),
+            ).fetchone()
+            if row is None:
+                return float(now)
+            current_until = float(row[0])
+            streak = int(row[1])
+            if redirected:
+                streak += 1
+                cooldown = (
+                    FEEDS_REDIRECT_LONG_COOLDOWN_SECONDS
+                    if streak >= FEEDS_REDIRECT_LONG_STREAK
+                    else FEEDS_REDIRECT_COOLDOWN_SECONDS
+                )
+                target_until = max(current_until, float(now) + cooldown)
+                con.execute(
+                    "UPDATE scopes SET feeds_next_at=?, feeds_redirect_streak=? "
+                    "WHERE scope=? AND token=?",
+                    (target_until, streak, key, token),
+                )
+            else:
+                target_until = max(
+                    current_until,
+                    float(until) if until is not None else float(now) + COOLDOWN_SECONDS,
+                )
+                con.execute(
+                    "UPDATE scopes SET feeds_next_at=? WHERE scope=? AND token=?",
+                    (target_until, key, token),
+                )
+            return target_until
+
+    def clear_feeds_redirect(self, key: str, token: str) -> None:
+        with self._connect() as con:
+            con.execute(
+                "UPDATE scopes SET feeds_next_at=0, feeds_redirect_streak=0 "
+                "WHERE scope=? AND token=?",
+                (key, token),
+            )
+
+    def record_proxy_failure(
+        self,
+        member_hash: str,
+        *,
+        now: float,
+        error: str = "",
+    ) -> float:
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT bad_until, failures FROM proxy_health WHERE member_hash=?",
+                (member_hash,),
+            ).fetchone()
+            if row is not None and float(row[0]) > float(now) - PROXY_HEALTH_MAX_TTL_SECONDS:
+                failures = int(row[1]) + 1
+            else:
+                failures = 1
+            if failures <= 1:
+                ttl = PROXY_HEALTH_FIRST_TTL_SECONDS
+            elif failures <= 3:
+                ttl = PROXY_HEALTH_REPEAT_TTL_SECONDS
+            else:
+                ttl = PROXY_HEALTH_MAX_TTL_SECONDS
+            bad_until = float(now) + ttl
+            con.execute(
+                "INSERT INTO proxy_health(member_hash, bad_until, failures, last_error) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(member_hash) DO UPDATE SET "
+                "bad_until=excluded.bad_until, "
+                "failures=excluded.failures, "
+                "last_error=excluded.last_error",
+                (member_hash, bad_until, failures, str(error)[:200]),
+            )
+            return bad_until
+
+    def record_proxy_success(self, member_hash: str) -> None:
+        with self._connect() as con:
+            con.execute("DELETE FROM proxy_health WHERE member_hash=?", (member_hash,))
+
+    def bad_proxy_members(self, *, now: float) -> set[str]:
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT member_hash FROM proxy_health WHERE bad_until > ?",
+                (float(now),),
+            ).fetchall()
+        return {str(r[0]) for r in rows}

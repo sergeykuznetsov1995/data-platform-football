@@ -975,3 +975,82 @@ def test_history_state_scope_roster_cache_fingerprint_and_ttl(tmp_path):
     # Upsert replaces fingerprint and player set cleanly.
     checkpoint.put_scope_roster(spec, fingerprint="fp-2", player_ids=[303], now=2000.0)
     assert checkpoint.get_scope_roster(spec, fingerprint="fp-2", now=2005.0) == {303}
+
+
+def test_feeds_redirect_cooldown_escalates_and_clears(tmp_path):
+    checkpoint = state.HistoryState(tmp_path / "history.sqlite")
+    scopes = [{"key": "WS-265-105=2026"}]
+    assert checkpoint.feeds_due_allowed("WS-265-105=2026", now=100.0) is True
+
+    _, tok1 = checkpoint.reserve(scopes, now=100.0)
+    u1 = checkpoint.defer_feeds("WS-265-105=2026", tok1, now=100.0, redirected=True)
+    assert u1 == 100.0 + state.FEEDS_REDIRECT_COOLDOWN_SECONDS
+    checkpoint.release("WS-265-105=2026", tok1, now=101.0, failed=False, duration=1.0, idle=True)
+    assert checkpoint.feeds_due_allowed("WS-265-105=2026", now=u1 - 1.0) is False
+    assert checkpoint.feeds_due_allowed("WS-265-105=2026", now=u1) is True
+
+    _, tok2 = checkpoint.reserve(scopes, now=u1)
+    u2 = checkpoint.defer_feeds("WS-265-105=2026", tok2, now=u1, redirected=True)
+    assert u2 == u1 + state.FEEDS_REDIRECT_COOLDOWN_SECONDS
+    checkpoint.release("WS-265-105=2026", tok2, now=u1 + 1.0, failed=False, duration=1.0, idle=True)
+
+    # 3rd consecutive redirect escalates to 72h.
+    _, tok3 = checkpoint.reserve(scopes, now=u2)
+    u3 = checkpoint.defer_feeds("WS-265-105=2026", tok3, now=u2, redirected=True)
+    assert u3 == u2 + state.FEEDS_REDIRECT_LONG_COOLDOWN_SECONDS
+    checkpoint.clear_feeds_redirect("WS-265-105=2026", tok3)
+    assert checkpoint.feeds_due_allowed("WS-265-105=2026", now=u2 + 1.0) is True
+
+
+def test_feeds_only_scope_skips_service_when_source_circuit_open(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from scrapers.whoscored.source_circuit import SharedSourceCircuit
+
+    kwargs, s, repo, service = setup_chunk(tmp_path)
+    ended_season = replace(s, end=NOW.date().replace(day=1), is_active=False)
+    kwargs["catalog"] = catalog((s.scope.competition_id, 2, [ended_season]))
+    repo.history_coverage.return_value = {
+        (ended_season.scope.competition_id, ended_season.scope.season_id): coverage(closed=100)
+    }
+    repo.list_match_candidates.return_value = []
+    repo.list_profile_candidates.return_value = []
+    repo.list_preview_candidates.return_value = []
+    repo.latest_stage_feed_snapshot.return_value = None
+
+    circuit_path = tmp_path / "source-circuit.json"
+    circuit = SharedSourceCircuit(
+        circuit_path,
+        cooldown_seconds=900.0,
+        jitter_seconds=0.0,
+        clock=lambda: NOW.timestamp(),
+    )
+    permit = circuit.admit()
+    circuit.trip(permit)
+    monkeypatch.setenv("WHOSCORED_SOURCE_CIRCUIT_PATH", str(circuit_path))
+
+    out = history.run_chunk(**kwargs)
+    assert out["reason"] == "idle"
+    service.probe_egress.assert_not_called()
+    service.sync_stage_feeds.assert_not_called()
+    assert kwargs["checkpoint"].feeds_due_allowed(ended_season.scope.spec, now=NOW.timestamp() + 10.0) is False
+    assert kwargs["checkpoint"].feeds_due_allowed(ended_season.scope.spec, now=NOW.timestamp() + 901.0) is True
+
+
+def test_proxy_health_escalates_and_clears(tmp_path):
+    checkpoint = state.HistoryState(tmp_path / "history.sqlite")
+    h = "pool:deadbeef"
+    assert checkpoint.bad_proxy_members(now=1000.0) == set()
+
+    u1 = checkpoint.record_proxy_failure(h, now=1000.0, error="CloudflareChallenge")
+    assert u1 == 1000.0 + state.PROXY_HEALTH_FIRST_TTL_SECONDS
+    assert h in checkpoint.bad_proxy_members(now=1001.0)
+
+    u2 = checkpoint.record_proxy_failure(h, now=1010.0, error="Timeout")
+    assert u2 == 1010.0 + state.PROXY_HEALTH_REPEAT_TTL_SECONDS
+
+    checkpoint.record_proxy_failure(h, now=1020.0, error="Timeout")
+    u4 = checkpoint.record_proxy_failure(h, now=1030.0, error="Timeout")
+    assert u4 == 1030.0 + state.PROXY_HEALTH_MAX_TTL_SECONDS
+
+    checkpoint.record_proxy_success(h)
+    assert checkpoint.bad_proxy_members(now=1031.0) == set()

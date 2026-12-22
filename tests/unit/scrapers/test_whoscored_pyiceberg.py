@@ -2458,3 +2458,119 @@ def test_pyiceberg_history_wave1_fast_scan_reaches_wave2_and_invalidates_on_new_
     assert out3["scope"] == "ENG-Premier League=2526"
     assert out3["wave"] == 1
     assert touched_services == [("ENG-Premier League=2526", "profiles", [909])]
+
+
+def test_pyiceberg_filtered_batch_counts_identities_and_legacy_check(tmp_path):
+    repo = _make_repo(tmp_path)
+    repo.ensure_schema()
+
+    ko1 = datetime(2025, 10, 1, 15, 0)
+    ko2 = datetime(2025, 10, 8, 15, 0)
+    c1 = _sample_match_commit(
+        league="ENG-Premier League",
+        season="2526",
+        game_id=7101,
+        payload_sha256="1" * 64,
+        kickoff=ko1,
+        fetched_at=ko1 + timedelta(hours=2),
+        player_ids=(101, 202),
+    )
+    c2 = _sample_match_commit(
+        league="ENG-Premier League",
+        season="2526",
+        game_id=7102,
+        payload_sha256="2" * 64,
+        kickoff=ko2,
+        fetched_at=ko2 + timedelta(hours=2),
+        player_ids=(303, 404),
+    )
+    repo.commit_matches([c1, c2])
+
+    # Filtered match physical counts match exact event counts for only the requested batch.
+    ev_counts = repo._match_physical_counts(
+        "whoscored_events",
+        [c1.batch_id, "missing-batch"],
+        league="ENG-Premier League",
+        season="2526",
+    )
+    assert ev_counts == {c1.batch_id: len(c1.events)}
+    assert repo.has_physical_legacy_rows("ENG-Premier League", "2526") is False
+
+    # Filtered profile counts & identities work and detect player_id BatchConflict.
+    p1 = ProfileCommit(
+        player_id=101,
+        profile={
+            "name": "Player-101",
+            "current_team_id": 13,
+            "current_team_name": "Arsenal",
+            "shirt_number": 7,
+            "age": 24,
+            "date_of_birth": date(2002, 1, 1),
+            "height_cm": 180,
+            "nationality": "England",
+            "country_code": "gb-eng",
+            "positions": "FW",
+        },
+        payload_sha256="a" * 64,
+        raw_uri="s3://raw/p101.html.gz",
+        transport_mode="direct",
+        participations=(
+            {
+                "record_type": "season",
+                "region_id": 252,
+                "tournament_id": 2,
+                "source_season_id": 10901,
+                "stage_id": 22001,
+                "game_id": None,
+                "tournament": "Premier League",
+                "season": "2025/2026",
+                "stage": None,
+                "team_id": 13,
+                "team": "Arsenal",
+                "position": "FW",
+                "source_path": "/Players/101/Show",
+                "payload_json": "{}",
+            },
+        ),
+        participations_status="available",
+        characteristics=({"kind": "strength", "name": "Passing", "category": "Passing", "level": "Very Strong"},),
+        fetched_at=ko1 + timedelta(hours=3),
+    )
+    repo.commit_profiles([p1])
+    assert repo._profile_batch_counts_pyiceberg(
+        "whoscored_player_characteristics", [p1.batch_id, "other"]
+    ) == {p1.batch_id: 1}
+    assert repo._profile_version_identities_pyiceberg([p1.batch_id]) == [
+        (p1.batch_id, 101, p1.payload_sha256, p1.parser_version, 1)
+    ]
+
+    # Legacy NULL-batch detection via IsNull(batch_col) fast path.
+    repo.writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 7199,
+                    "team_id": 13,
+                    "team": "Arsenal",
+                    "player_id": 999,
+                    "player": "Legacy",
+                    "shirt_no": 9,
+                    "position": "FW",
+                    "is_first_eleven": True,
+                    "is_man_of_the_match": False,
+                    "rating": 7.0,
+                    "formation": "433",
+                    "_game_batch_id": None,
+                    "_ingested_at": ko1,
+                }
+            ]
+        ),
+        database=repo.schema,
+        table="whoscored_lineups",
+        mode="append",
+        partition_spec=[("league", "identity"), ("season", "identity")],
+        source="whoscored",
+    )
+    assert repo.has_physical_legacy_rows("ENG-Premier League", "2526") is True
