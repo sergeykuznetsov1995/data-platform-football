@@ -797,7 +797,6 @@ def run_heatmap_collection(
 
     def _run_worker_loop(active_transport: Any) -> None:
         nonlocal work_idx, in_flight_estimated_bytes
-        current_match_id: Optional[str] = None
         while not stop_event.is_set() and not stop_claiming_event.is_set():
             claimed_estimated_bytes = 0
             with work_lock:
@@ -824,7 +823,6 @@ def run_heatmap_collection(
                 work_idx += 1
                 plan = candidate_plan
 
-            current_match_id = plan.match_id
             try:
                 outcomes: list[PlayerFetchOutcome] = []
                 match_error: Optional[str] = None
@@ -846,13 +844,11 @@ def run_heatmap_collection(
                         break
 
                 if stopped_cleanly and match_error is None:
-                    current_match_id = None
                     continue
 
                 if match_error is not None or len(outcomes) != len(plan.player_ids):
                     with buffer_lock:
                         failed_matches[plan.match_id] = match_error or "incomplete_match"
-                    current_match_id = None
                     continue
 
                 bundle_bytes = build_match_bundle_bytes(plan, outcomes)
@@ -876,7 +872,6 @@ def run_heatmap_collection(
                     pending_rows.extend(rows)
                     if len(pending_match_ids) >= flush_matches:
                         should_flush = True
-                current_match_id = None
                 if should_flush:
                     flush_pending()
             finally:
