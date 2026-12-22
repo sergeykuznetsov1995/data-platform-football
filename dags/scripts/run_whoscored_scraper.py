@@ -1542,8 +1542,8 @@ def _run_service_operations(
     proxy_unavailable = _proxy_unavailable_type()
     daily_matches = args.command == "daily" and args.daily_part == "matches"
     preview_first = set(os.environ.get("WHOSCORED_PREVIEW_FIRST_SCOPES", "").splitlines())
-    retryable_match_scopes: list[
-        tuple[RunnerScope, Any, dict[str, Any], list[int], tuple[str, ...]]
+    retryable_daily_scopes: list[
+        tuple[RunnerScope, Any, dict[str, Any], dict[str, list[int]], tuple[str, ...]]
     ] = []
     for scope, runtime_scope in selected:
         scope_record = _scope_record(report, scope)
@@ -1552,6 +1552,8 @@ def _run_service_operations(
         scope_operations = operations
         if daily_matches and scope.spec not in preview_first:
             scope_operations = ("schedule", "matches", "previews")
+        scope_retry_ops: dict[str, list[int]] = {}
+        scope_remaining_ops: tuple[str, ...] = ()
         try:
             with _transport_scope_environment(scope, "+".join(operations)):
                 service_context = service_cls(
@@ -1575,7 +1577,7 @@ def _run_service_operations(
                             )
                             if (
                                 daily_matches
-                                and operation == "matches"
+                                and operation in ("matches", "previews")
                                 and result.retryable
                                 and not result.errors
                                 and not getattr(result, "terminal", None)
@@ -1593,15 +1595,11 @@ def _run_service_operations(
                                         for err in scope_record["errors"]
                                     )
                                 ):
-                                    retryable_match_scopes.append(
-                                        (
-                                            scope,
-                                            runtime_scope,
-                                            scope_record,
-                                            retry_ids,
-                                            tuple(scope_operations[op_idx + 1 :]),
+                                    scope_retry_ops[operation] = retry_ids
+                                    if operation == "matches":
+                                        scope_remaining_ops = tuple(
+                                            scope_operations[op_idx + 1 :]
                                         )
-                                    )
                             if scope_record["errors"]:
                                 # Stop this scope on its first failed operation.
                                 # Previews that only reported retryable items
@@ -1628,18 +1626,57 @@ def _run_service_operations(
             return
         except Exception as exc:
             _record_error(report, scope_record, scope, "service", exc)
+        if scope_retry_ops and all(
+            bool(err.get("retryable")) for err in scope_record["errors"]
+        ):
+            retryable_daily_scopes.append(
+                (
+                    scope,
+                    runtime_scope,
+                    scope_record,
+                    scope_retry_ops,
+                    scope_remaining_ops,
+                )
+            )
         _set_scope_status(scope_record)
 
-    if daily_matches and 0 < len(retryable_match_scopes) <= DAILY_MATCH_RETRY_MAX_SCOPES:
-        for scope, runtime_scope, scope_record, retry_ids, remaining_ops in retryable_match_scopes:
+    if daily_matches and 0 < len(retryable_daily_scopes) <= DAILY_MATCH_RETRY_MAX_SCOPES:
+        def _retry_single_op(
+            service: Any,
+            scope: RunnerScope,
+            scope_record: dict[str, Any],
+            op: str,
+            ids: list[int],
+        ) -> bool:
+            id_attr = "_match_ids" if op == "matches" else "_preview_ids"
+            retry_args = argparse.Namespace(**vars(args), **{id_attr: list(ids)})
+            try:
+                retry_result = _invoke(service, op, retry_args)
+                _merge_result(
+                    report,
+                    retry_result,
+                    scope_record=scope_record,
+                    is_retry=True,
+                )
+                _clear_scope_retryable_error(report, scope_record, scope.spec, op)
+                _record_result_state(report, scope_record, scope, op, retry_result)
+                return True
+            except proxy_unavailable:
+                _collect_traffic(report, scope, service)
+                raise
+            except Exception as exc:
+                _clear_scope_retryable_error(report, scope_record, scope.spec, op)
+                _record_error(report, scope_record, scope, op, exc)
+                return False
+
+        for scope, runtime_scope, scope_record, retry_ops, remaining_ops in retryable_daily_scopes:
             logger.info(
-                "Retrying %d retryable daily match(es) for %s on a fresh proxy: %s",
-                len(retry_ids),
+                "Retrying retryable daily items for %s on a fresh proxy: %s",
                 scope.spec,
-                retry_ids,
+                retry_ops,
             )
             try:
-                with _transport_scope_environment(scope, "matches_retry"):
+                with _transport_scope_environment(scope, "daily_retry"):
                     service_context = service_cls(
                         runtime_scope,
                         catalog=catalog,
@@ -1651,32 +1688,27 @@ def _run_service_operations(
                         except proxy_unavailable:
                             _collect_traffic(report, scope, service)
                             raise
-                        retry_args = argparse.Namespace(**vars(args), _match_ids=list(retry_ids))
-                        retry_completed = False
-                        try:
-                            retry_result = _invoke(service, "matches", retry_args)
-                            _merge_result(
-                                report,
-                                retry_result,
-                                scope_record=scope_record,
-                                is_retry=True,
+                        matches_ok = True
+                        if "matches" in retry_ops:
+                            matches_ok = _retry_single_op(
+                                service, scope, scope_record, "matches", retry_ops["matches"]
                             )
-                            _clear_scope_retryable_error(
-                                report, scope_record, scope.spec, "matches"
+                        if (
+                            "previews" in retry_ops
+                            and all(
+                                bool(err.get("retryable"))
+                                for err in scope_record["errors"]
                             )
-                            _record_result_state(
-                                report, scope_record, scope, "matches", retry_result
+                        ):
+                            _retry_single_op(
+                                service, scope, scope_record, "previews", retry_ops["previews"]
                             )
-                            retry_completed = True
-                        except proxy_unavailable:
-                            _collect_traffic(report, scope, service)
-                            raise
-                        except Exception as exc:
-                            _clear_scope_retryable_error(
-                                report, scope_record, scope.spec, "matches"
-                            )
-                            _record_error(report, scope_record, scope, "matches", exc)
-                        if retry_completed and not scope_record["errors"] and remaining_ops:
+                        if (
+                            "matches" in retry_ops
+                            and matches_ok
+                            and not scope_record["errors"]
+                            and remaining_ops
+                        ):
                             for rem_op in remaining_ops:
                                 try:
                                     rem_result = _invoke(service, rem_op, args)
@@ -1705,10 +1737,9 @@ def _run_service_operations(
                 _mark_source_unavailable(report, exc, scope_record)
                 return
             except Exception as exc:
-                _clear_scope_retryable_error(
-                    report, scope_record, scope.spec, "matches"
-                )
-                _record_error(report, scope_record, scope, "matches", exc)
+                for op in retry_ops:
+                    _clear_scope_retryable_error(report, scope_record, scope.spec, op)
+                _record_error(report, scope_record, scope, "service", exc)
             _set_scope_status(scope_record)
 
 
