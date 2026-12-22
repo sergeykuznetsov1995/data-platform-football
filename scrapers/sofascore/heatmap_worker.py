@@ -230,6 +230,7 @@ class SafariLeaseHeatmapTransport:
         self._http_429 = 0
         self._http_403 = 0
         self._consecutive_403 = 0
+        self._last_403_generation: Optional[int] = None
         self._accounting_status = "verified"
 
     @property
@@ -389,6 +390,15 @@ class SafariLeaseHeatmapTransport:
             raise
         return session, proxy_url, gen
 
+    def _record_403_and_rotate_locked(self, gen: int) -> int:
+        self._http_403 += 1
+        if self._last_403_generation != gen:
+            self._last_403_generation = gen
+            self._consecutive_403 += 1
+        consec_403 = self._consecutive_403
+        self._rotate_locked(expected_generation=gen, raise_on_error=True)
+        return consec_403
+
     def _session_for_generation(self, generation: int) -> Any:
         session = getattr(self._local, "session", None)
         if session is not None and getattr(self._local, "generation", None) == generation:
@@ -468,10 +478,7 @@ class SafariLeaseHeatmapTransport:
             if status == 200:
                 if _is_challenge_response(body):
                     with self._lock:
-                        self._http_403 += 1
-                        self._consecutive_403 += 1
-                        consec_403 = self._consecutive_403
-                        self._rotate_locked(expected_generation=gen, raise_on_error=True)
+                        consec_403 = self._record_403_and_rotate_locked(gen)
                     if consec_403 >= self.max_consecutive_403:
                         raise HeatmapCircuitOpenError(
                             f"Consecutive challenge responses reached {consec_403}"
@@ -494,7 +501,9 @@ class SafariLeaseHeatmapTransport:
                         continue
                     raise last_error from None
                 with self._lock:
-                    self._consecutive_403 = 0
+                    if self._lease_generation == gen:
+                        self._consecutive_403 = 0
+                        self._last_403_generation = None
                     self._ok_200 += 1
                 return PlayerFetchOutcome(
                     match_id=str(match_id),
@@ -507,7 +516,9 @@ class SafariLeaseHeatmapTransport:
 
             if status == 404:
                 with self._lock:
-                    self._consecutive_403 = 0
+                    if self._lease_generation == gen:
+                        self._consecutive_403 = 0
+                        self._last_403_generation = None
                     self._not_found_404 += 1
                 return PlayerFetchOutcome(
                     match_id=str(match_id),
@@ -520,10 +531,7 @@ class SafariLeaseHeatmapTransport:
 
             if status == 403:
                 with self._lock:
-                    self._http_403 += 1
-                    self._consecutive_403 += 1
-                    consec_403 = self._consecutive_403
-                    self._rotate_locked(expected_generation=gen, raise_on_error=True)
+                    consec_403 = self._record_403_and_rotate_locked(gen)
                 if consec_403 >= self.max_consecutive_403:
                     raise HeatmapCircuitOpenError(
                         f"Consecutive HTTP 403 responses reached {consec_403}"
