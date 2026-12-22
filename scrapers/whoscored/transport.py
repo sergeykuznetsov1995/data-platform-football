@@ -1677,7 +1677,19 @@ class WhoScoredTransport:
                     break
             proxy_url = chosen
         else:
-            proxy_url = manager.get_http_proxy_url()
+            bad_hashes = self._load_bad_proxy_hashes()
+            if bad_hashes:
+                excluded = {
+                    proxy.http_url
+                    for proxy in manager._proxies
+                    if _proxy_member_hash(proxy.http_url) in bad_hashes
+                }
+                proxy_url = (
+                    manager.get_http_proxy_url(excluded_http_urls=excluded)
+                    or manager.get_http_proxy_url()
+                )
+            else:
+                proxy_url = manager.get_http_proxy_url()
         if proxy_url is None and required:
             raise ValueError("WHOSCORED_PROXY_FILE has no usable pool member")
         if proxy_url is not None:

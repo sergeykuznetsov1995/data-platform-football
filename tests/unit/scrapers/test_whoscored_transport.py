@@ -6293,3 +6293,32 @@ def test_warm_proxy_cookies_reused_across_transports_and_cleared_on_403(monkeypa
     remaining = con.execute("SELECT COUNT(*) FROM proxy_cookies").fetchone()[0]
     con.close()
     assert remaining == 0
+
+
+@pytest.mark.unit
+def test_random_pool_startup_skips_quarantined_members(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    bad0 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10000")
+    bad1 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10001")
+    now = __import__("time").time()
+    hs.record_proxy_failure(bad0, now=now, error="ProxyError")
+    hs.record_proxy_failure(bad1, now=now, error="Timeout")
+
+    monkeypatch.delenv(transport_module.PROXY_START_OFFSET_ENV, raising=False)
+    monkeypatch.delenv("WHOSCORED_PROXY_MEMBER", raising=False)
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(FakeHTTPResponse())],
+        FakeFSClient(UNSOLVED_CHALLENGE),
+        pool_size=3,
+        attempts=2,
+    )
+    assert seen == ["http://poolu:poolpw@pool.example.io:10002"]
+    res = transport.fetch(SCHEDULE_MONTH)
+    assert res.route is TransportRoute.DIRECT_HTTP
