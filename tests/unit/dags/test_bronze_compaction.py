@@ -1023,3 +1023,49 @@ def test_run_compaction_honors_tm_maintenance_skipped_on_both_paths(runner, monk
     assert res_del["targets"]["transfermarkt_market_value_points"] == "skipped"
     assert res_del["failures"] == []
     assert res_del["portions"] == 1
+
+
+def test_run_compaction_accepts_proven_rewrite_and_skips_noop_with_dangling_deletes(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["fbref_match_managers", "sofascore_events"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 1, None),
+    )
+    monkeypatch.setattr(
+        maintenance, "_probe_delete_partition_candidates",
+        lambda _c, *, table, **_kw: maintenance._DeletePartitionCandidate(
+            partition_key=f'{{"t":"{table}"}}',
+            file_count=5,
+            total_bytes=1024,
+            column_types={"t": "varchar"},
+            next_partition_cursor=f'{{"t":"{table}"}}',
+            partitioned=True,
+            delete_paths=(f"s3://{table}/del1.parquet",),
+        ),
+    )
+    stats_by_table = {
+        "fbref_match_managers": {"rewritten_data_files_count": 34, "added_data_files_count": 1, "removed_delete_files_count": 0},
+        "sofascore_events": {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0},
+    }
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda _c, *, table, **_kw: stats_by_table[table],
+    )
+    # Both partitions leave 1 older dangling delete file behind after Trino optimize.
+    counts = iter([50, 1, 17, 10, 1, 10])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(
+        tables=("fbref_match_managers", "sofascore_events"),
+        deadline=runner,
+        max_portions=2,
+    )
+    assert res["failures"] == []
+    assert res["targets"]["fbref_match_managers"] == "pending"  # re-queued after proven compaction
+    assert res["targets"]["sofascore_events"] == "skipped"
+    assert res["partition_cursors"]["fbref_match_managers"] == '{"t":"fbref_match_managers"}'
+    assert res["partition_cursors"]["sofascore_events"] == '{"t":"sofascore_events"}'

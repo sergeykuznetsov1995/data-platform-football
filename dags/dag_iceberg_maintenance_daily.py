@@ -162,6 +162,7 @@ with DAG(
     cleanup_whoscored_dq_stage = PythonOperator(
         task_id="cleanup_whoscored_dq_stage_partitions",
         python_callable=_cleanup_whoscored_dq_stage,
+        trigger_rule="all_done",
     )
 
     maintain_whoscored = PythonOperator(
@@ -172,6 +173,7 @@ with DAG(
     maintain_other_high_churn = PythonOperator(
         task_id="maintain_other_high_churn_bronze",
         python_callable=_maintain_other_high_churn,
+        trigger_rule="all_done",
     )
 
     maintain_ops = PythonOperator(
