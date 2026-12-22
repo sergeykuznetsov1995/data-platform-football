@@ -47,9 +47,11 @@ def test_daily_maintenance_is_split_serial_and_fail_closed() -> None:
     assert tasks["cleanup_whoscored_dq_stage_partitions"].upstream_task_ids == {
         "compact_bronze"
     }
+    assert tasks["cleanup_whoscored_dq_stage_partitions"]._init_kwargs["trigger_rule"] == "all_done"
     assert tasks["maintain_other_high_churn_bronze"].upstream_task_ids == {
         "compact_bronze"
     }
+    assert tasks["maintain_other_high_churn_bronze"]._init_kwargs["trigger_rule"] == "all_done"
 
     with pytest.raises(Exception, match="WhoScored had 1 table failure"):
         mod._fail_on_partial_maintenance(
