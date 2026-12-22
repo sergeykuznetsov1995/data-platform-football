@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
+from functools import reduce
 from itertools import islice
 from typing import (
     Any,
@@ -44,6 +45,7 @@ import numpy as np
 import pandas as pd
 
 from scrapers.base.iceberg_writer import IcebergWriter
+from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
 from scrapers.fotmob.domain import (
     CompetitionScopeEvidence,
     ProbeStatus,
@@ -563,6 +565,28 @@ def _inventory_sql_values(value: str) -> tuple[str, ...]:
     return (f"'{escaped}'", f"'{escaped}.0'") if value.isdigit() else (f"'{escaped}'",)
 
 
+def _inventory_filter_values(value: str) -> list[str]:
+    return [value, f"{value}.0"] if value.isdigit() else [value]
+
+
+def _balanced_and(terms: Sequence[Any]) -> Any:
+    from pyiceberg.expressions import And
+
+    if len(terms) == 1:
+        return terms[0]
+    mid = len(terms) // 2
+    return And(_balanced_and(terms[:mid]), _balanced_and(terms[mid:]))
+
+
+def _balanced_or(terms: Sequence[Any]) -> Any:
+    from pyiceberg.expressions import Or
+
+    if len(terms) == 1:
+        return terms[0]
+    mid = len(terms) // 2
+    return Or(_balanced_or(terms[:mid]), _balanced_or(terms[mid:]))
+
+
 def _dedup_key_value(value: Any) -> Optional[str]:
     """Normalize a dedup key value to its canonical string spelling.
 
@@ -590,22 +614,37 @@ SOURCE_OBSERVATION_ORDER = """
                         """
 
 
+def _canonical_time_key(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        parsed = _evidence_datetime(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if parsed is None:
+        return ""
+    return parsed.isoformat(sep=" ", timespec="microseconds")
+
+
 def _source_order_key(view: Mapping[str, Any]) -> str:
     capabilities = view.get("capabilities_json") or {}
     if isinstance(capabilities, str):
-        capabilities = json.loads(capabilities)
+        try:
+            capabilities = json.loads(capabilities)
+        except (ValueError, TypeError):
+            capabilities = {}
     try:
         observed = _evidence_datetime(capabilities.get("source_observed_at"))
     except (ValueError, TypeError):
         observed = None
     fetched = _evidence_datetime(view.get("fetched_at"))
-    return str(observed or fetched or _evidence_datetime(view.get("completed_at")) or "")
+    return _canonical_time_key(observed or fetched or _evidence_datetime(view.get("completed_at")))
 
 
 def _completed_at_key(view: Mapping[str, Any]) -> str:
     """Order manifest views by completion time without assuming a dtype."""
 
-    return str(view.get("completed_at") or "")
+    return _canonical_time_key(view.get("completed_at"))
 
 
 def _latest_discovery_times(rows: Iterable[tuple[str, Any]]) -> dict[int, datetime]:
@@ -1112,7 +1151,15 @@ class FotMobRepository:
         self._clock = clock
         self._sleep = sleep
         self._last_table_flush_at: dict[str, float] = {}
-        self.writer = writer or IcebergWriter(catalog=catalog)
+        if writer is None:
+            from scrapers.fotmob.trino_instrumentation import FotMobIcebergWriter
+
+            self.writer: RepositoryWriter = FotMobIcebergWriter(
+                run_id="fotmob-repository",
+                catalog=catalog,
+            )
+        else:
+            self.writer = writer
         # Межпроцессная единственность писателя bronze держится ровно на время
         # физической записи, а не на весь ран: между записями замка нет, поэтому
         # волна контура и юнит кампании работают одновременно. Корректность
@@ -1195,9 +1242,194 @@ class FotMobRepository:
         self._scope_attempt_loaded: set[tuple[str, str]] = set()
         self._preloaded = False
 
+    def _pyiceberg_writer(self) -> Optional[PyIcebergBronzeWriter]:
+        if isinstance(self.writer, PyIcebergBronzeWriter):
+            return self.writer
+        getter = getattr(self.writer, "_get_pyiceberg_writer", None)
+        if not callable(getter):
+            return None
+        candidate = getter()
+        return candidate if isinstance(candidate, PyIcebergBronzeWriter) else None
+
+    def _check_writer_read_authority(self) -> None:
+        checker = getattr(self.writer, "check_write_authority", None)
+        if callable(checker):
+            checker(mutation=False)
+
+    @staticmethod
+    def _coerce_iceberg_filter_value(target: Any, column: str, value: Any) -> Any:
+        from pyiceberg.types import (
+            BooleanType,
+            IntegerType,
+            LongType,
+            StringType,
+        )
+
+        field = target.schema().find_field(column)
+        ftype = field.field_type
+        if isinstance(ftype, (LongType, IntegerType)):
+            return int(value)
+        if isinstance(ftype, StringType):
+            return str(value)
+        if isinstance(ftype, BooleanType):
+            return bool(value)
+        return value
+
+    def _pyiceberg_table_or_none(self, table: str):
+        from pyiceberg.exceptions import NoSuchTableError
+
+        pywriter = self._pyiceberg_writer()
+        if pywriter is None:
+            return None
+        self._check_writer_read_authority()
+        try:
+            target = pywriter.load_table(self.schema, table)
+        except NoSuchTableError:
+            return None
+        finally:
+            self._check_writer_read_authority()
+        return target
+
+    def _pyiceberg_scan_keys_or_empty(
+        self,
+        table: str,
+        columns: Sequence[str],
+        scope_filter: Optional[Mapping[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        from pyiceberg.exceptions import NoSuchTableError
+
+        pywriter = self._pyiceberg_writer()
+        if pywriter is None:
+            return []
+        self._check_writer_read_authority()
+        try:
+            arrow_table = pywriter.scan_keys(
+                self.schema,
+                table,
+                columns,
+                scope_filter=scope_filter,
+            )
+            return arrow_table.to_pylist()
+        except NoSuchTableError:
+            return []
+        finally:
+            self._check_writer_read_authority()
+
+    def _pyiceberg_iter_filtered(
+        self,
+        table: str,
+        columns: Sequence[str],
+        *,
+        row_filter: Any = None,
+    ) -> Iterator[dict[str, Any]]:
+        target = self._pyiceberg_table_or_none(table)
+        if target is None:
+            return
+        available = {field.name for field in target.schema().fields}
+        present = tuple(dict.fromkeys(col for col in columns if col in available))
+        missing = tuple(col for col in columns if col not in available)
+        self._check_writer_read_authority()
+        if not present:
+            scan = (
+                target.scan(row_filter=row_filter, selected_fields=())
+                if row_filter is not None
+                else target.scan(selected_fields=())
+            )
+            count = scan.to_arrow().num_rows
+            self._check_writer_read_authority()
+            for _ in range(count):
+                yield {col: None for col in columns}
+            return
+        scan = (
+            target.scan(row_filter=row_filter, selected_fields=present)
+            if row_filter is not None
+            else target.scan(selected_fields=present)
+        )
+        reader = scan.to_arrow_batch_reader()
+        try:
+            for batch in reader:
+                self._check_writer_read_authority()
+                for row in batch.to_pylist():
+                    if missing:
+                        for col in missing:
+                            row.setdefault(col, None)
+                    yield row
+        finally:
+            self._check_writer_read_authority()
+
+    def _pyiceberg_scan_filtered(
+        self,
+        table: str,
+        columns: Sequence[str],
+        *,
+        row_filter: Any = None,
+    ) -> list[dict[str, Any]]:
+        return list(
+            self._pyiceberg_iter_filtered(table, columns, row_filter=row_filter)
+        )
+
+    def _committed_entity_batches_pyiceberg(
+        self,
+        target_type: str,
+        entity_ids: Optional[set[str]] = None,
+    ) -> dict[str, str]:
+        from pyiceberg.expressions import EqualTo, In
+
+        base_preds: list[Any] = [
+            EqualTo("target_type", target_type),
+            In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+            In("status", list(TERMINAL_OBSERVATION_STATES)),
+        ]
+        if entity_ids is not None and not entity_ids:
+            return {}
+        if entity_ids is not None and len(entity_ids) <= 5_000:
+            base_preds.append(In("entity_id", sorted(entity_ids)))
+        manifest_rows = self._pyiceberg_iter_filtered(
+            MANIFEST_TABLE,
+            (
+                "batch_id",
+                "entity_id",
+                "parser_version",
+                "status",
+                "capabilities_json",
+                "fetched_at",
+                "completed_at",
+            ),
+            row_filter=_balanced_and(base_preds),
+        )
+        best: dict[str, tuple[tuple[int, str, str, str], dict[str, Any]]] = {}
+        for row in manifest_rows:
+            ent = row.get("entity_id")
+            if ent is None:
+                continue
+            ent_key = str(ent)
+            if entity_ids is not None and ent_key not in entity_ids:
+                continue
+            pv = row.get("parser_version")
+            st = row.get("status")
+            eligible = (
+                pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES
+            ) or (pv == LEGACY_PARSER_VERSION and st in SUCCESS_STATES)
+            if not eligible:
+                continue
+            rank = (
+                1 if pv == PARSER_VERSION else 0,
+                _source_order_key(row),
+                _completed_at_key(row),
+                str(row.get("batch_id") or ""),
+            )
+            current = best.get(ent_key)
+            if current is None or rank >= current[0]:
+                best[ent_key] = (rank, row)
+        return {
+            str(winner["batch_id"]): str(winner["parser_version"])
+            for _, winner in best.values()
+            if winner.get("status") in SUCCESS_STATES and winner.get("batch_id") is not None
+        }
+
     @contextmanager
     def _guarded_write(self) -> Iterator[None]:
-        """Держать право записи ровно на время физического обращения к Trino."""
+        """Держать право записи ровно на время физического обращения к хранилищу."""
 
         if self._write_guard_failure is not None:
             raise self._write_guard_failure
@@ -1211,12 +1443,18 @@ class FotMobRepository:
                 self._write_guard_failure = exc
             raise
         bind = None
-        manager = None
+        revoke_target: Any = None
         check = getattr(authority, "check", None)
         try:
-            manager_getter = getattr(self.writer, "_get_trino_manager", None)
-            manager = manager_getter() if manager_getter is not None else None
-            bind = getattr(manager, "set_write_authority", None)
+            writer_bind = getattr(self.writer, "set_write_authority", None)
+            if callable(writer_bind):
+                bind = writer_bind
+                revoke_target = self.writer
+            elif self._pyiceberg_writer() is None:
+                manager_getter = getattr(self.writer, "_get_trino_manager", None)
+                manager = manager_getter() if manager_getter is not None else None
+                bind = getattr(manager, "set_write_authority", None)
+                revoke_target = manager
             if bind is not None:
                 bind(authority if check is not None else None)
             if check is not None:
@@ -1229,7 +1467,7 @@ class FotMobRepository:
 
             if isinstance(exc, WriterLockLost):
                 self._write_guard_failure = exc
-                revoke = getattr(manager, "revoke_write_authority", None)
+                revoke = getattr(revoke_target, "revoke_write_authority", None)
                 if revoke is not None:
                     revoke(exc)
             if not guard.__exit__(type(exc), exc, exc.__traceback__):
@@ -1485,6 +1723,115 @@ class FotMobRepository:
     def discovery_inventory(self, scopes: Iterable[tuple[int, str]]) -> Iterator[None]:
         """Share only committed inventory keys across a short group of league roots."""
         group = tuple(islice(scopes, DISCOVERY_INVENTORY_SCOPES))
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            if len(group) < 2:
+                yield
+                return
+            wanted_pairs = {
+                (str(int(cid)), _dedup_key_value(season_key) or "")
+                for cid, season_key in group
+            }
+            previous = self._discovery_inventory
+            self._discovery_inventory = set()
+            try:
+                if (
+                    self._pyiceberg_table_or_none("fotmob_field_inventory") is not None
+                    and self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None
+                ):
+                    from pyiceberg.expressions import EqualTo, In
+
+                    cid_spellings = sorted(
+                        {
+                            s
+                            for cid, _ in wanted_pairs
+                            for s in _inventory_filter_values(cid)
+                        }
+                    )
+                    sk_spellings = sorted(
+                        {
+                            s
+                            for _, sk in wanted_pairs
+                            for s in _inventory_filter_values(sk)
+                        }
+                    )
+                    inv_filter = _balanced_and(
+                        (
+                            EqualTo("target_type", "league_season"),
+                            In("competition_id", cid_spellings),
+                            In("source_season_key", sk_spellings),
+                        )
+                    )
+                    candidate_batches = sorted(
+                        {
+                            str(r["_target_batch_id"])
+                            for r in self._pyiceberg_iter_filtered(
+                                "fotmob_field_inventory",
+                                ("_target_batch_id",),
+                                row_filter=inv_filter,
+                            )
+                            if r.get("_target_batch_id") is not None
+                        }
+                    )
+                    committed: set[str] = set()
+                    for offset in range(0, len(candidate_batches), 500):
+                        chunk = candidate_batches[offset : offset + 500]
+                        for m in self._pyiceberg_iter_filtered(
+                            MANIFEST_TABLE,
+                            ("batch_id",),
+                            row_filter=_balanced_and(
+                                (
+                                    EqualTo("target_type", "league_season"),
+                                    EqualTo("parser_version", PARSER_VERSION),
+                                    In("status", list(SUCCESS_STATES)),
+                                    In("batch_id", chunk),
+                                )
+                            ),
+                        ):
+                            if m.get("batch_id") is not None:
+                                committed.add(str(m["batch_id"]))
+                    if committed:
+                        found: set[tuple[Any, ...]] = set()
+                        for r in self._pyiceberg_iter_filtered(
+                            "fotmob_field_inventory",
+                            (
+                                "competition_id",
+                                "source_season_key",
+                                "json_path",
+                                "disposition",
+                                "_target_batch_id",
+                            ),
+                            row_filter=inv_filter,
+                        ):
+                            if str(r.get("_target_batch_id")) not in committed:
+                                continue
+                            cid_norm = _dedup_key_value(r.get("competition_id"))
+                            sk_norm = _dedup_key_value(r.get("source_season_key"))
+                            if (cid_norm or "", sk_norm or "") not in wanted_pairs:
+                                continue
+                            found.add(
+                                (
+                                    "league_season",
+                                    cid_norm,
+                                    sk_norm,
+                                    _dedup_key_value(r.get("json_path")),
+                                    _dedup_key_value(r.get("disposition")),
+                                )
+                            )
+                            if len(found) >= 16384:
+                                break
+                        self._discovery_inventory = found
+            except Exception:
+                logger.warning(
+                    "FotMob discovery inventory preload failed; using scoped reads",
+                    exc_info=True,
+                )
+            try:
+                yield
+            finally:
+                self._discovery_inventory = previous
+            return
+
         getter = getattr(self.writer, "_get_trino_manager", None)
         if len(group) < 2 or getter is None:
             yield
@@ -1545,6 +1892,116 @@ class FotMobRepository:
                 )
             )
         )
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            if not types or len(group) < 2:
+                yield
+                return
+            wanted_pairs = {
+                (str(int(cid)), _dedup_key_value(season_key) or "")
+                for cid, season_key in group
+            }
+            previous = self._discovery_inventory
+            self._discovery_inventory = set()
+            try:
+                if (
+                    self._pyiceberg_table_or_none("fotmob_field_inventory") is not None
+                    and self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None
+                ):
+                    from pyiceberg.expressions import EqualTo, In
+
+                    cid_spellings = sorted(
+                        {
+                            s
+                            for cid, _ in wanted_pairs
+                            for s in _inventory_filter_values(cid)
+                        }
+                    )
+                    sk_spellings = sorted(
+                        {
+                            s
+                            for _, sk in wanted_pairs
+                            for s in _inventory_filter_values(sk)
+                        }
+                    )
+                    inv_filter = _balanced_and(
+                        (
+                            In("target_type", list(types)),
+                            In("competition_id", cid_spellings),
+                            In("source_season_key", sk_spellings),
+                        )
+                    )
+                    candidate_batches = sorted(
+                        {
+                            str(r["_target_batch_id"])
+                            for r in self._pyiceberg_iter_filtered(
+                                "fotmob_field_inventory",
+                                ("_target_batch_id",),
+                                row_filter=inv_filter,
+                            )
+                            if r.get("_target_batch_id") is not None
+                        }
+                    )
+                    committed: set[str] = set()
+                    for offset in range(0, len(candidate_batches), 500):
+                        chunk = candidate_batches[offset : offset + 500]
+                        for m in self._pyiceberg_iter_filtered(
+                            MANIFEST_TABLE,
+                            ("batch_id",),
+                            row_filter=_balanced_and(
+                                (
+                                    In("target_type", list(types)),
+                                    EqualTo("parser_version", PARSER_VERSION),
+                                    In("status", list(SUCCESS_STATES)),
+                                    In("batch_id", chunk),
+                                )
+                            ),
+                        ):
+                            if m.get("batch_id") is not None:
+                                committed.add(str(m["batch_id"]))
+                    if committed:
+                        found: set[tuple[Any, ...]] = set()
+                        for r in self._pyiceberg_iter_filtered(
+                            "fotmob_field_inventory",
+                            (
+                                "target_type",
+                                "competition_id",
+                                "source_season_key",
+                                "json_path",
+                                "disposition",
+                                "_target_batch_id",
+                            ),
+                            row_filter=inv_filter,
+                        ):
+                            if str(r.get("_target_batch_id")) not in committed:
+                                continue
+                            cid_norm = _dedup_key_value(r.get("competition_id"))
+                            sk_norm = _dedup_key_value(r.get("source_season_key"))
+                            if (cid_norm or "", sk_norm or "") not in wanted_pairs:
+                                continue
+                            found.add(
+                                (
+                                    _dedup_key_value(r.get("target_type")),
+                                    cid_norm,
+                                    sk_norm,
+                                    _dedup_key_value(r.get("json_path")),
+                                    _dedup_key_value(r.get("disposition")),
+                                )
+                            )
+                            if len(found) >= 16384:
+                                break
+                        self._discovery_inventory = found
+            except Exception:
+                logger.warning(
+                    "FotMob scope inventory preload failed; using scoped reads",
+                    exc_info=True,
+                )
+            try:
+                yield
+            finally:
+                self._discovery_inventory = previous
+            return
+
         getter = getattr(self.writer, "_get_trino_manager", None)
         if not types or len(group) < 2 or getter is None:
             yield
@@ -1606,6 +2063,70 @@ class FotMobRepository:
         scope = (table,) + key[:3]
         if key[0] in INVENTORY_PRELOAD_SKIP or scope in self._seeded_scopes:
             return
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            inv_tbl = self._pyiceberg_table_or_none(table)
+            if inv_tbl is None or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                self._seeded_scopes.add(scope)
+                return
+            from pyiceberg.expressions import EqualTo, In, IsNull
+
+            inv_available = {field.name for field in inv_tbl.schema().fields}
+            inv_preds: list[Any] = []
+            for column, value in zip(key_columns[:3], key[:3]):
+                if column not in inv_available:
+                    continue
+                if value is None:
+                    inv_preds.append(IsNull(column))
+                else:
+                    inv_preds.append(In(column, _inventory_filter_values(value)))
+            inv_row_filter = _balanced_and(inv_preds) if inv_preds else None
+            tails_by_batch: dict[str, set[tuple[Optional[str], ...]]] = {}
+            for row in self._pyiceberg_iter_filtered(
+                table,
+                (*key_columns, "_target_batch_id"),
+                row_filter=inv_row_filter,
+            ):
+                bid = row.get("_target_batch_id")
+                if bid is None:
+                    continue
+                row_prefix = tuple(
+                    _dedup_key_value(row.get(col)) for col in key_columns[:3]
+                )
+                if row_prefix != key[:3]:
+                    continue
+                tails_by_batch.setdefault(str(bid), set()).add(
+                    key[:3]
+                    + tuple(
+                        _dedup_key_value(row.get(col)) for col in key_columns[3:]
+                    )
+                )
+            if tails_by_batch:
+                candidate_batches = sorted(tails_by_batch)
+                committed: set[str] = set()
+                for offset in range(0, len(candidate_batches), 500):
+                    chunk = candidate_batches[offset : offset + 500]
+                    m_preds: list[Any] = [
+                        EqualTo("parser_version", PARSER_VERSION),
+                        In("status", list(SUCCESS_STATES)),
+                        In("batch_id", chunk),
+                    ]
+                    if key[0] is not None:
+                        m_preds.insert(0, EqualTo("target_type", key[0]))
+                    for m in self._pyiceberg_iter_filtered(
+                        MANIFEST_TABLE,
+                        ("batch_id",),
+                        row_filter=_balanced_and(m_preds),
+                    ):
+                        if m.get("batch_id") is not None:
+                            committed.add(str(m["batch_id"]))
+                if committed:
+                    seen = self._seen_keys.setdefault(table, set())
+                    for bid in committed:
+                        seen.update(tails_by_batch.get(bid, ()))
+            self._seeded_scopes.add(scope)
+            return
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             self._seeded_scopes.add(scope)
@@ -1745,6 +2266,82 @@ class FotMobRepository:
         normalized_run_id = str(run_id).strip() if run_id is not None else None
         if run_id is not None and not normalized_run_id:
             raise ValueError("run_id must not be empty")
+
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                self._manifest_index = {}
+                self._entity_index = {}
+                self._raw_entity_index = {}
+                self._attempt_entity_index = {}
+                self._run_manifest_index = {}
+                self._run_entity_index = {}
+                self._preloaded_run_id = normalized_run_id
+                self._preloaded = True
+                return 0
+            from pyiceberg.expressions import And, In
+
+            self._manifest_index = {}
+            self._entity_index = {}
+            self._raw_entity_index = {}
+            self._attempt_entity_index = {}
+            self._run_manifest_index = {}
+            self._run_entity_index = {}
+            self._preloaded_run_id = normalized_run_id
+            winning_attempts: dict[tuple[str, str], tuple[dict[str, Any], Any]] = {}
+            for record in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (*self._READ_COLUMNS, "run_id", "target_type", "entity_id"),
+                row_filter=And(
+                    In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                    In("status", list(ALL_MANIFEST_STATUSES)),
+                ),
+            ):
+                pv = record.get("parser_version")
+                st = record.get("status")
+                if pv not in {PARSER_VERSION, LEGACY_PARSER_VERSION}:
+                    continue
+                if st not in ALL_MANIFEST_STATUSES:
+                    continue
+                view = {col: record.get(col) for col in self._READ_COLUMNS}
+                target_type = record.get("target_type")
+                entity_id = record.get("entity_id")
+                ent_key = (
+                    None
+                    if entity_id is None
+                    else (str(target_type), str(entity_id))
+                )
+                if pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES:
+                    target_key = str(view["target_key"])
+                    _keep_newest(self._manifest_index, target_key, view)
+                    if ent_key is not None:
+                        _keep_newest(self._entity_index, ent_key, view)
+                    if (
+                        normalized_run_id is not None
+                        and str(record.get("run_id") or "") == normalized_run_id
+                    ):
+                        run_view = {**view, "run_id": normalized_run_id}
+                        _keep_newest(self._run_manifest_index, target_key, run_view)
+                        if ent_key is not None:
+                            _keep_newest(self._run_entity_index, ent_key, run_view)
+                if st in TERMINAL_OBSERVATION_STATES and ent_key is not None:
+                    _keep_newest(self._raw_entity_index, ent_key, view)
+                if pv == PARSER_VERSION and ent_key is not None:
+                    prev_pair = winning_attempts.get(ent_key)
+                    cand_rank = (_completed_at_key(view), str(view.get("batch_id") or ""))
+                    if prev_pair is None or cand_rank >= (
+                        _completed_at_key(prev_pair[0]),
+                        str(prev_pair[0].get("batch_id") or ""),
+                    ):
+                        winning_attempts[ent_key] = (view, record.get("run_id"))
+            for ent_key, (attempt_view, attempt_run_id) in winning_attempts.items():
+                attempt_view["run_id"] = attempt_run_id
+                self._attempt_entity_index[ent_key] = attempt_view
+            self._preloaded = True
+            return sum(
+                v.get("status") in SUCCESS_STATES
+                for v in self._manifest_index.values()
+            )
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
@@ -1992,6 +2589,41 @@ class FotMobRepository:
     ) -> Optional[dict[tuple[Any, ...], int]]:
         """Return stored manifest semantics for deterministic batch IDs."""
 
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            resolved = tuple(dict.fromkeys(str(value) for value in batch_ids))
+            if not resolved or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return {}
+            from pyiceberg.expressions import In
+
+            cols = (
+                "run_id",
+                "batch_id",
+                "target_key",
+                "content_hash",
+                "parser_version",
+                "status",
+                "competition_id",
+                "source_season_key",
+                "stage_id",
+                "entity_id",
+                "target_type",
+                "capabilities_json",
+                "stale",
+                "fetched_at",
+            )
+            fingerprints: dict[tuple[Any, ...], int] = {}
+            for offset in range(0, len(resolved), 500):
+                chunk = list(resolved[offset : offset + 500])
+                for row in self._pyiceberg_scan_filtered(
+                    MANIFEST_TABLE,
+                    cols,
+                    row_filter=In("batch_id", chunk),
+                ):
+                    fp = self._manifest_fingerprint(row)
+                    fingerprints[fp] = fingerprints.get(fp, 0) + 1
+            return fingerprints
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return None
@@ -2050,6 +2682,35 @@ class FotMobRepository:
         self, table: str, batch_ids: Iterable[str], columns: Sequence[str]
     ) -> Optional[tuple[dict[str, list[dict[str, Any]]], dict[str, str]]]:
         """Read only pending batches and fields; query/schema failures propagate."""
+
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            from pyiceberg.expressions import In
+            from pyiceberg.io.pyarrow import schema_to_pyarrow
+            from scrapers.fotmob.trino_instrumentation import (
+                iceberg_arrow_to_trino_types,
+            )
+
+            batches = tuple(dict.fromkeys(str(value) for value in batch_ids))
+            stored: dict[str, list[dict[str, Any]]] = {batch: [] for batch in batches}
+            target = self._pyiceberg_table_or_none(table)
+            if target is None:
+                return stored, {}
+            types = iceberg_arrow_to_trino_types(schema_to_pyarrow(target.schema()))
+            if "_target_batch_id" not in types:
+                raise RuntimeError(f"{table}: cannot reconcile without _target_batch_id")
+            projection = ("_target_batch_id", *columns)
+            for offset in range(0, len(batches), 500):
+                chunk = list(batches[offset : offset + 500])
+                for row in self._pyiceberg_scan_filtered(
+                    table,
+                    projection,
+                    row_filter=In("_target_batch_id", chunk),
+                ):
+                    batch = str(row.pop("_target_batch_id"))
+                    if batch in stored:
+                        stored[batch].append({col: row.get(col) for col in columns})
+            return stored, types
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
@@ -2406,6 +3067,7 @@ class FotMobRepository:
         over a stale Silver.
         """
 
+        from pyiceberg.exceptions import CommitFailedException
         from scrapers.base.trino_manager import _is_iceberg_commit_conflict
 
         # Право записи потеряно раньше — писать нечего и ждать нечего: отказ
@@ -2434,9 +3096,10 @@ class FotMobRepository:
                     self._flush_once(paths)
                     return list(dict.fromkeys(paths))
                 except Exception as error:
-                    if attempt >= _COMMIT_CONFLICT_RETRIES - 1 or not (
-                        _is_iceberg_commit_conflict(error)
-                    ):
+                    is_conflict = isinstance(
+                        error, CommitFailedException
+                    ) or _is_iceberg_commit_conflict(error)
+                    if attempt >= _COMMIT_CONFLICT_RETRIES - 1 or not is_conflict:
                         raise
                     delay = min(
                         _COMMIT_CONFLICT_MAX_DELAY,
@@ -2556,6 +3219,37 @@ class FotMobRepository:
         a fixed schema because its first snapshot may contain only unresolved
         players and therefore all-NULL candidate/FotMob columns.
         """
+
+        pywriter = self._pyiceberg_writer()
+        if pywriter is not None:
+            from scrapers.fotmob.trino_instrumentation import (
+                ensure_fotmob_pyiceberg_table,
+            )
+
+            with self._guarded_write():
+                ensure_schema_fn = getattr(self.writer, "ensure_table_schema", None)
+                for table, partition_cols in (
+                    (MANIFEST_TABLE, ("target_type",)),
+                    (SCOPE_OBSERVATIONS_TABLE, ("competition_id",)),
+                    (
+                        "fotmob_heatmap_player_identities",
+                        ("competition_id", "source_season_key"),
+                    ),
+                ):
+                    if callable(ensure_schema_fn):
+                        ensure_schema_fn(
+                            self.schema,
+                            table,
+                            partition_cols=partition_cols,
+                        )
+                    else:
+                        ensure_fotmob_pyiceberg_table(
+                            pywriter,
+                            self.schema,
+                            table,
+                            partition_cols=partition_cols,
+                        )
+            return
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
@@ -2697,6 +3391,53 @@ class FotMobRepository:
         v2 migration, last-good v1 snapshot batches remain visible until v2
         publishes a successful replacement or an explicit tombstone.
         """
+
+        if self._pyiceberg_writer() is not None:
+            with self._guarded_write():
+                check_fn = getattr(self.writer, "check_write_authority", None)
+                if callable(check_fn):
+                    check_fn(mutation=True)
+                created: list[str] = []
+                for table, (_, natural_key) in CURRENT_VIEW_SPECS.items():
+                    target = self._pyiceberg_table_or_none(table)
+                    if target is None:
+                        continue
+                    available = {field.name.lower() for field in target.schema().fields}
+                    required_metadata = {
+                        "_target_batch_id",
+                        "_observed_at",
+                        "_ingested_at",
+                    }
+                    missing_metadata = sorted(required_metadata - available)
+                    if missing_metadata:
+                        raise ValueError(
+                            f"{table}: current view commit columns are missing: "
+                            f"{missing_metadata}"
+                        )
+                    missing_keys = [
+                        key for key in natural_key if key.lower() not in available
+                    ]
+                    if missing_keys:
+                        raise ValueError(
+                            f"{table}: current view natural-key columns are missing: "
+                            f"{missing_keys}"
+                        )
+                    if (
+                        table in REPLACE_TARGET_CURRENT_TABLES
+                        and not REPLACE_TARGET_MANIFEST_IDENTITIES.get(table)
+                    ):
+                        raise ValueError(
+                            f"{table}: replacement target has no manifest identity"
+                        )
+                    if (
+                        table == "fotmob_match_payloads"
+                        and self._pyiceberg_table_or_none("fotmob_matches") is None
+                    ):
+                        raise ValueError("payload current requires the matches table")
+                    created.append(f"{self.catalog}.{self.schema}.{table}_current")
+                if callable(check_fn):
+                    check_fn(mutation=True)
+                return created
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
@@ -2904,6 +3645,46 @@ class FotMobRepository:
                 for row in rows
             ):
                 return True
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo
+
+            matches_tbl = self._pyiceberg_table_or_none("fotmob_matches")
+            manifest_tbl = self._pyiceberg_table_or_none(MANIFEST_TABLE)
+            if matches_tbl is None or manifest_tbl is None:
+                return False
+            m_cid = self._coerce_iceberg_filter_value(manifest_tbl, "competition_id", cid)
+            manifest_rows = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                ("batch_id", "parser_version", "status"),
+                row_filter=reduce(
+                    And,
+                    (
+                        EqualTo("target_type", "league_season"),
+                        EqualTo("competition_id", m_cid),
+                        EqualTo("source_season_key", season),
+                    ),
+                ),
+            )
+            committed = {
+                str(r["batch_id"])
+                for r in manifest_rows
+                if r.get("parser_version") in {PARSER_VERSION, LEGACY_PARSER_VERSION}
+                and r.get("status") in SUCCESS_STATES
+                and r.get("batch_id") is not None
+            }
+            if not committed:
+                return False
+            r_cid = self._coerce_iceberg_filter_value(matches_tbl, "competition_id", cid)
+            match_rows = self._pyiceberg_scan_filtered(
+                "fotmob_matches",
+                ("_target_batch_id",),
+                row_filter=And(
+                    EqualTo("competition_id", r_cid),
+                    EqualTo("source_season_key", season),
+                ),
+            )
+            return any(str(r.get("_target_batch_id")) in committed for r in match_rows)
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             raise RuntimeError("calendar history query is unavailable")
@@ -2933,6 +3714,58 @@ class FotMobRepository:
         wanted = sorted({int(value) for value in competition_ids})
         if not wanted:
             return {}
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import In
+
+            obs_tbl = self._pyiceberg_table_or_none(SCOPE_OBSERVATIONS_TABLE)
+            if obs_tbl is None or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return {}
+            manifest_rows = self._pyiceberg_scan_keys_or_empty(
+                MANIFEST_TABLE,
+                ("batch_id", "parser_version", "status"),
+                scope_filter={"target_type": "competition_profile"},
+            )
+            committed = {
+                str(r["batch_id"])
+                for r in manifest_rows
+                if r.get("parser_version") == PARSER_VERSION
+                and r.get("status") in SUCCESS_STATES
+                and r.get("batch_id") is not None
+            }
+            if not committed:
+                return {}
+            coerced_wanted = [
+                self._coerce_iceberg_filter_value(obs_tbl, "competition_id", v)
+                for v in wanted
+            ]
+            obs_rows = self._pyiceberg_scan_filtered(
+                SCOPE_OBSERVATIONS_TABLE,
+                (*_SCOPE_EVIDENCE_FIELDS, "_ingested_at", "_target_batch_id"),
+                row_filter=In("competition_id", coerced_wanted),
+            )
+            wanted_set = set(wanted)
+            best: dict[int, tuple[tuple[str, str, str], CompetitionScopeEvidence]] = {}
+            for raw in obs_rows:
+                if str(raw.get("_target_batch_id")) not in committed:
+                    continue
+                row = {str(key).lower(): value for key, value in raw.items()}
+                try:
+                    evidence = _scope_evidence_from_row(row)
+                except (KeyError, TypeError, ValueError):
+                    logger.warning("ignoring malformed FotMob scope evidence row")
+                    continue
+                if evidence.competition_id not in wanted_set:
+                    continue
+                rank = (
+                    _canonical_time_key(row.get("observed_at")),
+                    _canonical_time_key(row.get("_ingested_at")),
+                    str(row.get("_target_batch_id") or ""),
+                )
+                prev = best.get(evidence.competition_id)
+                if prev is None or rank >= prev[0]:
+                    best[evidence.competition_id] = (rank, evidence)
+            return {cid_key: pair[1] for cid_key, pair in best.items()}
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return {}
@@ -3015,32 +3848,63 @@ class FotMobRepository:
         """Last published successful source observation, unaffected by failures."""
         if self._match_source_index is None:
             loaded: dict[str, dict[str, Any]] = {}
-            getter = getattr(self.writer, "_get_trino_manager", None)
-            if getter is not None:
-                trino = getter()
-                if trino.table_exists(self.schema, MANIFEST_TABLE):
+            if self._pyiceberg_writer() is not None:
+                if self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None:
+                    from pyiceberg.expressions import EqualTo, In
+
                     columns = (*self._READ_COLUMNS, "target_type")
-                    rows = trino.execute_query(f"""
-                        SELECT {", ".join(columns)}
-                        FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
-                        WHERE target_type = 'match'
-                          AND parser_version = '{PARSER_VERSION}'
-                          AND status IN ('success', 'not_modified')
-                          AND NOT coalesce(stale, false)
-                    """)
-                    for row in rows:
-                        # The query has already applied the filters of
-                        # _index_match_source.  For most matches the preload
-                        # holds this very observation: index its dict rather
-                        # than a second copy per match (#2548).
+                    for record in self._pyiceberg_iter_filtered(
+                        MANIFEST_TABLE,
+                        columns,
+                        row_filter=_balanced_and(
+                            (
+                                EqualTo("target_type", "match"),
+                                EqualTo("parser_version", PARSER_VERSION),
+                                In("status", ["success", "not_modified"]),
+                            )
+                        ),
+                    ):
+                        if (
+                            record.get("parser_version") != PARSER_VERSION
+                            or record.get("status") not in {"success", "not_modified"}
+                            or bool(record.get("stale"))
+                        ):
+                            continue
+                        key_str = str(record["target_key"])
+                        row_tuple = tuple(record.get(col) for col in self._READ_COLUMNS)
                         view = _indexed_view(
-                            self._manifest_index, str(row[0]), row, self._READ_COLUMNS
+                            self._manifest_index, key_str, row_tuple, self._READ_COLUMNS
                         )
                         if view is None:
-                            view = dict(zip(columns, row))
-                        self._keep_match_source(loaded, str(row[0]), view)
-                    # The row list is not needed once the index is built.
-                    del rows
+                            view = {col: record.get(col) for col in columns}
+                        self._keep_match_source(loaded, key_str, view)
+            else:
+                getter = getattr(self.writer, "_get_trino_manager", None)
+                if getter is not None:
+                    trino = getter()
+                    if trino.table_exists(self.schema, MANIFEST_TABLE):
+                        columns = (*self._READ_COLUMNS, "target_type")
+                        rows = trino.execute_query(f"""
+                            SELECT {", ".join(columns)}
+                            FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                            WHERE target_type = 'match'
+                              AND parser_version = '{PARSER_VERSION}'
+                              AND status IN ('success', 'not_modified')
+                              AND NOT coalesce(stale, false)
+                        """)
+                        for row in rows:
+                            # The query has already applied the filters of
+                            # _index_match_source.  For most matches the preload
+                            # holds this very observation: index its dict rather
+                            # than a second copy per match (#2548).
+                            view = _indexed_view(
+                                self._manifest_index, str(row[0]), row, self._READ_COLUMNS
+                            )
+                            if view is None:
+                                view = dict(zip(columns, row))
+                            self._keep_match_source(loaded, str(row[0]), view)
+                        # The row list is not needed once the index is built.
+                        del rows
             self._match_source_index = loaded
         for row in self._pending_manifest:
             self._index_match_source(row)
@@ -3069,16 +3933,195 @@ class FotMobRepository:
     def stored_match_rows(self, match_ids: Optional[Iterable[int]] = None) -> list[dict[str, Any]]:
         """Read exact saved calendar metadata; never discover via HTTP."""
         ids = sorted({int(value) for value in match_ids}) if match_ids is not None else None
-        getter = getattr(self.writer, "_get_trino_manager", None)
-        if ids == [] or getter is None:
-            return []
-        trino = getter()
-        if not trino.table_exists(self.schema, "fotmob_matches_current"):
+        if ids == []:
             return []
         columns = (
             "competition_id", "source_season_key", "match_id", "utc_time", "finished",
             "cancelled", "postponed", "home_team_id", "away_team_id", "page_url",
         )
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            matches_tbl = self._pyiceberg_table_or_none("fotmob_matches")
+            manifest_tbl = self._pyiceberg_table_or_none(MANIFEST_TABLE)
+            if matches_tbl is None or manifest_tbl is None:
+                return []
+            scan_cols = (*columns, "_target_batch_id", "_observed_at", "_ingested_at")
+            candidate_rows_list: Optional[list[dict[str, Any]]] = None
+            if ids is not None:
+                coerced_ids = [
+                    self._coerce_iceberg_filter_value(matches_tbl, "match_id", v)
+                    for v in ids
+                ]
+                candidate_rows_list = []
+                for offset in range(0, len(coerced_ids), 5_000):
+                    chunk = coerced_ids[offset : offset + 5_000]
+                    candidate_rows_list.extend(
+                        self._pyiceberg_iter_filtered(
+                            "fotmob_matches",
+                            scan_cols,
+                            row_filter=In("match_id", chunk),
+                        )
+                    )
+                if not candidate_rows_list:
+                    return []
+                candidate_scopes = {
+                    (str(int(r["competition_id"])), str(r["source_season_key"]))
+                    for r in candidate_rows_list
+                    if r.get("competition_id") is not None
+                    and r.get("source_season_key") is not None
+                }
+                if not candidate_scopes:
+                    return []
+                by_season: dict[str, list[Any]] = {}
+                for cid, sk in sorted(candidate_scopes):
+                    by_season.setdefault(sk, []).append(
+                        self._coerce_iceberg_filter_value(
+                            matches_tbl, "competition_id", cid
+                        )
+                    )
+                season_terms = [
+                    And(EqualTo("source_season_key", sk), In("competition_id", cids))
+                    for sk, cids in sorted(by_season.items())
+                ]
+                nonempty_batches: set[str] = set()
+                for offset in range(0, len(season_terms), 64):
+                    scope_expr = _balanced_or(season_terms[offset : offset + 64])
+                    for r in self._pyiceberg_iter_filtered(
+                        "fotmob_matches",
+                        ("_target_batch_id",),
+                        row_filter=scope_expr,
+                    ):
+                        if r.get("_target_batch_id") is not None:
+                            nonempty_batches.add(str(r["_target_batch_id"]))
+            else:
+                candidate_scopes = None
+                nonempty_batches = {
+                    str(r["_target_batch_id"])
+                    for r in self._pyiceberg_iter_filtered(
+                        "fotmob_matches",
+                        ("_target_batch_id",),
+                    )
+                    if r.get("_target_batch_id") is not None
+                }
+                if not nonempty_batches:
+                    return []
+
+            manifest_rows = self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                (
+                    "batch_id",
+                    "competition_id",
+                    "source_season_key",
+                    "parser_version",
+                    "status",
+                    "capabilities_json",
+                    "fetched_at",
+                    "completed_at",
+                ),
+                row_filter=_balanced_and(
+                    (
+                        EqualTo("target_type", "league_season"),
+                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        In("status", list(TERMINAL_OBSERVATION_STATES)),
+                    )
+                ),
+            )
+            best_manifest: dict[
+                tuple[str, str], tuple[tuple[int, str, str, str], dict[str, Any]]
+            ] = {}
+            for m in manifest_rows:
+                raw_cid = m.get("competition_id")
+                raw_sk = m.get("source_season_key")
+                if raw_cid is None or raw_sk is None:
+                    continue
+                try:
+                    cid_str = str(int(raw_cid))
+                except (TypeError, ValueError):
+                    cid_str = str(raw_cid)
+                scope_key = (cid_str, str(raw_sk))
+                if candidate_scopes is not None and scope_key not in candidate_scopes:
+                    continue
+                pv = m.get("parser_version")
+                st = m.get("status")
+                eligible = (
+                    pv == PARSER_VERSION and st in TERMINAL_OBSERVATION_STATES
+                ) or (pv == LEGACY_PARSER_VERSION and st in SUCCESS_STATES)
+                if not eligible:
+                    continue
+                if st != "not_available" and str(m.get("batch_id")) not in nonempty_batches:
+                    continue
+                rank = (
+                    1 if pv == PARSER_VERSION else 0,
+                    _source_order_key(m),
+                    _completed_at_key(m),
+                    str(m.get("batch_id") or ""),
+                )
+                prev = best_manifest.get(scope_key)
+                if prev is None or rank >= prev[0]:
+                    best_manifest[scope_key] = (rank, m)
+
+            winning_batches = {
+                str(w["batch_id"]): str(w["parser_version"])
+                for _, w in best_manifest.values()
+                if w.get("status") in SUCCESS_STATES and w.get("batch_id") is not None
+            }
+            if not winning_batches:
+                return []
+
+            row_stream: Iterable[dict[str, Any]] = (
+                candidate_rows_list
+                if candidate_rows_list is not None
+                else self._pyiceberg_iter_filtered("fotmob_matches", scan_cols)
+            )
+            best_rows: dict[
+                tuple[str, str, str], tuple[tuple[int, str, str, str], dict[str, Any]]
+            ] = {}
+            for r in row_stream:
+                batch_id = str(r.get("_target_batch_id") or "")
+                batch_pv = winning_batches.get(batch_id)
+                if batch_pv is None:
+                    continue
+                nat_key = (
+                    str(r.get("competition_id")),
+                    str(r.get("source_season_key")),
+                    str(r.get("match_id")),
+                )
+                row_rank = (
+                    1 if batch_pv == PARSER_VERSION else 0,
+                    _canonical_time_key(r.get("_observed_at")),
+                    _canonical_time_key(r.get("_ingested_at")),
+                    batch_id,
+                )
+                prev_row = best_rows.get(nat_key)
+                if prev_row is None or row_rank >= prev_row[0]:
+                    best_rows[nat_key] = (row_rank, r)
+
+            id_set = set(ids) if ids is not None else None
+            cutoff = utc_now() - timedelta(days=7) if ids is None else None
+            result: list[dict[str, Any]] = []
+            for _, r in best_rows.values():
+                if id_set is not None:
+                    try:
+                        if int(r["match_id"]) not in id_set:
+                            continue
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                else:
+                    if not bool(r.get("finished")):
+                        continue
+                    ts = match_time(r.get("utc_time"))
+                    if ts is None or (cutoff is not None and ts < cutoff):
+                        continue
+                result.append({col: r.get(col) for col in columns})
+            return result
+
+        getter = getattr(self.writer, "_get_trino_manager", None)
+        if getter is None:
+            return []
+        trino = getter()
+        if not trino.table_exists(self.schema, "fotmob_matches_current"):
+            return []
         where = (
             "CAST(match_id AS VARCHAR) IN (" + ", ".join(repr(str(value)) for value in ids) + ")"
             if ids is not None else
@@ -3115,6 +4158,26 @@ class FotMobRepository:
             and normalized_run_id is not None
         ):
             return _successful_terminal(self._run_manifest_index.get(normalized_target), buffered)
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return _successful_terminal(None, buffered)
+            preds = [
+                EqualTo("target_key", normalized_target),
+                EqualTo("parser_version", PARSER_VERSION),
+                In("status", list(TERMINAL_OBSERVATION_STATES)),
+            ]
+            if normalized_run_id is not None:
+                preds.append(EqualTo("run_id", normalized_run_id))
+            candidates = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                self._READ_COLUMNS,
+                row_filter=reduce(And, preds),
+            )
+            view = max(candidates, key=_raw_entity_rank) if candidates else None
+            return _successful_terminal(view, buffered)
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return _successful_terminal(None, buffered)
@@ -3172,6 +4235,27 @@ class FotMobRepository:
             and normalized_run_id is not None
         ):
             return _latest_terminal(self._run_entity_index.get(key), buffered)
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return _latest_terminal(None, buffered)
+            preds = [
+                EqualTo("target_type", str(target_type)),
+                EqualTo("entity_id", str(entity_id)),
+                EqualTo("parser_version", PARSER_VERSION),
+                In("status", list(TERMINAL_OBSERVATION_STATES)),
+            ]
+            if normalized_run_id is not None:
+                preds.append(EqualTo("run_id", normalized_run_id))
+            candidates = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                self._READ_COLUMNS,
+                row_filter=reduce(And, preds),
+            )
+            view = max(candidates, key=_raw_entity_rank) if candidates else None
+            return _latest_terminal(view, buffered)
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return _latest_terminal(None, buffered)
@@ -3282,6 +4366,47 @@ class FotMobRepository:
                     str(view.get("batch_id") or ""),
                 ),
             )
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return pending_view
+            attempt_columns = (*self._READ_COLUMNS, "run_id")
+            preds = [
+                EqualTo("target_type", normalized_type),
+                EqualTo("entity_id", normalized_id),
+                EqualTo("parser_version", PARSER_VERSION),
+                In("status", list(ALL_MANIFEST_STATUSES)),
+            ]
+            if normalized_run_id is not None:
+                preds.append(EqualTo("run_id", normalized_run_id))
+            candidates = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                attempt_columns,
+                row_filter=reduce(And, preds),
+            )
+            durable_view = (
+                max(
+                    candidates,
+                    key=lambda view: (
+                        _completed_at_key(view),
+                        str(view.get("batch_id") or ""),
+                    ),
+                )
+                if candidates
+                else None
+            )
+            if pending_view is None:
+                return durable_view
+            if durable_view is None:
+                return pending_view
+            return max(
+                (pending_view, durable_view),
+                key=lambda view: (
+                    _completed_at_key(view),
+                    str(view.get("batch_id") or ""),
+                ),
+            )
         if manager_getter is None:
             return pending_view
         trino = manager_getter()
@@ -3341,6 +4466,29 @@ class FotMobRepository:
             and row.get("parser_version") == PARSER_VERSION
             and str(row.get("entity_id")) in ids
         ]
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None:
+                scanned = self._pyiceberg_scan_filtered(
+                    MANIFEST_TABLE,
+                    ("entity_id", "completed_at"),
+                    row_filter=reduce(
+                        And,
+                        (
+                            EqualTo("target_type", "competition_seasons"),
+                            In("entity_id", sorted(ids)),
+                            EqualTo("parser_version", PARSER_VERSION),
+                            In("status", list(ALL_MANIFEST_STATUSES)),
+                        ),
+                    ),
+                )
+                rows.extend(
+                    (r["entity_id"], r.get("completed_at"))
+                    for r in scanned
+                    if r.get("entity_id") is not None
+                )
+            return _latest_discovery_times(rows)
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is not None:
             values = ", ".join(f"'{value}'" for value in sorted(ids))
@@ -3378,6 +4526,21 @@ class FotMobRepository:
             if str(row.get("target_type")) == normalized_type
             and str(row.get("entity_id")) in ids
         ]
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return rows
+            durable_rows = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                columns,
+                row_filter=And(
+                    EqualTo("target_type", normalized_type),
+                    In("entity_id", ids),
+                ),
+            )
+            rows.extend({col: r.get(col) for col in columns} for r in durable_rows)
+            return rows
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return rows
@@ -3413,6 +4576,26 @@ class FotMobRepository:
         durable: Optional[Mapping[str, Any]] = None
         if self._preloaded:
             durable = self._raw_entity_index.get(key)
+        elif self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return None
+            candidates = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                self._READ_COLUMNS,
+                row_filter=reduce(
+                    And,
+                    (
+                        EqualTo("target_type", normalized_type),
+                        EqualTo("entity_id", normalized_id),
+                        In("parser_version", [PARSER_VERSION, LEGACY_PARSER_VERSION]),
+                        In("status", list(TERMINAL_OBSERVATION_STATES)),
+                    ),
+                ),
+            )
+            if candidates:
+                durable = max(candidates, key=_raw_entity_rank)
         else:
             manager_getter = getattr(self.writer, "_get_trino_manager", None)
             if manager_getter is None:
@@ -3468,15 +4651,45 @@ class FotMobRepository:
     ) -> set[tuple[int, str]]:
         """Return completed scopes for an exact plan and optional writer run."""
 
+        normalized_run_id = str(run_id).strip() if run_id is not None else None
+        if run_id is not None and not normalized_run_id:
+            raise ValueError("run_id must not be empty")
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return set()
+            preds = [
+                EqualTo("target_type", "scope_completion"),
+                EqualTo("entity_id", str(plan_signature)),
+                EqualTo("parser_version", str(parser_version)),
+                In("status", list(SUCCESS_STATES)),
+            ]
+            if normalized_run_id is not None:
+                preds.append(EqualTo("run_id", normalized_run_id))
+            scanned = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                ("competition_id", "source_season_key"),
+                row_filter=reduce(And, preds),
+            )
+            output_py: set[tuple[int, str]] = set()
+            for r in scanned:
+                cid_val = r.get("competition_id")
+                sk_val = r.get("source_season_key")
+                if cid_val is None or sk_val is None:
+                    continue
+                try:
+                    output_py.add((int(cid_val), str(sk_val)))
+                except (TypeError, ValueError):
+                    continue
+            return output_py
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return set()
         trino = manager_getter()
         safe_signature = str(plan_signature).replace("'", "''")
         safe_version = str(parser_version).replace("'", "''")
-        normalized_run_id = str(run_id).strip() if run_id is not None else None
-        if run_id is not None and not normalized_run_id:
-            raise ValueError("run_id must not be empty")
         run_filter = (
             ""
             if normalized_run_id is None
@@ -3514,6 +4727,27 @@ class FotMobRepository:
             "target_type", "status", "capabilities_json", "completed_at", "run_id",
         )
         rows = list(self._pending_manifest)
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None:
+                durable_rows = self._pyiceberg_scan_filtered(
+                    MANIFEST_TABLE,
+                    columns,
+                    row_filter=reduce(
+                        And,
+                        (
+                            EqualTo("target_type", "scope_source_gap"),
+                            EqualTo("entity_id", str(plan_signature)),
+                            EqualTo("parser_version", str(parser_version)),
+                            EqualTo("status", "not_available"),
+                        ),
+                    ),
+                )
+                rows.extend(
+                    {col: r.get(col) for col in columns} for r in durable_rows
+                )
+            return _scope_source_gap_records(rows, plan_signature, parser_version)
         getter = getattr(self.writer, "_get_trino_manager", None)
         if getter is not None:
             signature = str(plan_signature).replace("'", "''")
@@ -3547,57 +4781,136 @@ class FotMobRepository:
             # вызывающий (record_scope_attempt) глотает исключение — вся полоса
             # молча поехала бы с нулевой историей попыток.
             loaded: dict[tuple[int, str], ScopeAttemptState] = {}
-            manager_getter = getattr(self.writer, "_get_trino_manager", None)
-            if manager_getter is not None:
-                trino = manager_getter()
-                safe_signature = signature.replace("'", "''")
-                safe_version = str(parser_version).replace("'", "''")
-                rows = trino.execute_query(
-                    f"""
-                    SELECT competition_id, source_season_key, entity_id,
-                           completed_at, retry_after, capabilities_json
-                    FROM (
-                        SELECT competition_id, source_season_key, entity_id,
-                               completed_at, retry_after, capabilities_json,
-                               ROW_NUMBER() OVER (
-                                   PARTITION BY competition_id, source_season_key
-                                   ORDER BY completed_at DESC,
-                                            COALESCE(CAST(json_extract_scalar(
-                                                capabilities_json,
-                                                '$.attempt_count'
-                                            ) AS BIGINT), 0) DESC,
-                                            batch_id DESC
-                               ) AS row_number
-                        FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
-                        WHERE target_type = 'scope_attempt'
-                          AND entity_id = '{safe_signature}'
-                          AND parser_version = '{safe_version}'
-                          AND competition_id IS NOT NULL
-                          AND source_season_key IS NOT NULL
-                    ) ranked
-                    WHERE row_number = 1
-                    """
-                )
-                for row in rows:
-                    state = _scope_attempt_state_from_values(
-                        competition_id=row[0],
-                        source_season_key=row[1],
-                        plan_signature=row[2],
-                        completed_at=row[3],
-                        retry_after=row[4],
-                        capabilities=row[5],
+            if self._pyiceberg_writer() is not None:
+                from pyiceberg.expressions import And, EqualTo
+
+                if self._pyiceberg_table_or_none(MANIFEST_TABLE) is not None:
+                    scanned = self._pyiceberg_scan_filtered(
+                        MANIFEST_TABLE,
+                        (
+                            "competition_id",
+                            "source_season_key",
+                            "entity_id",
+                            "completed_at",
+                            "retry_after",
+                            "capabilities_json",
+                            "batch_id",
+                        ),
+                        row_filter=reduce(
+                            And,
+                            (
+                                EqualTo("target_type", "scope_attempt"),
+                                EqualTo("entity_id", signature),
+                                EqualTo("parser_version", str(parser_version)),
+                            ),
+                        ),
                     )
-                    if state is not None:
-                        loaded[state.identity] = state
+                    best_attempts: dict[
+                        tuple[int, str], tuple[tuple[str, int, str], dict[str, Any]]
+                    ] = {}
+                    for r in scanned:
+                        cid_val = r.get("competition_id")
+                        sk_val = r.get("source_season_key")
+                        if cid_val is None or sk_val is None:
+                            continue
                         try:
-                            values = (
-                                json.loads(row[5]) if isinstance(row[5], str) else row[5]
+                            scope_key = (int(cid_val), str(sk_val))
+                        except (TypeError, ValueError):
+                            continue
+                        cap_raw = r.get("capabilities_json")
+                        attempt_count = 0
+                        try:
+                            cap_obj = (
+                                json.loads(cap_raw)
+                                if isinstance(cap_raw, str)
+                                else cap_raw
                             )
-                            self._scope_attempt_run_ids[
-                                (signature, *state.identity)
-                            ] = str((values or {}).get("run_id") or "")
+                            attempt_count = int((cap_obj or {}).get("attempt_count") or 0)
                         except (TypeError, ValueError, json.JSONDecodeError):
-                            pass
+                            attempt_count = 0
+                        rank = (
+                            _canonical_time_key(r.get("completed_at")),
+                            attempt_count,
+                            str(r.get("batch_id") or ""),
+                        )
+                        prev = best_attempts.get(scope_key)
+                        if prev is None or rank >= prev[0]:
+                            best_attempts[scope_key] = (rank, r)
+                    for _, r in best_attempts.values():
+                        state = _scope_attempt_state_from_values(
+                            competition_id=r.get("competition_id"),
+                            source_season_key=r.get("source_season_key"),
+                            plan_signature=r.get("entity_id"),
+                            completed_at=r.get("completed_at"),
+                            retry_after=r.get("retry_after"),
+                            capabilities=r.get("capabilities_json"),
+                        )
+                        if state is not None:
+                            loaded[state.identity] = state
+                            try:
+                                cap_raw = r.get("capabilities_json")
+                                values = (
+                                    json.loads(cap_raw)
+                                    if isinstance(cap_raw, str)
+                                    else cap_raw
+                                )
+                                self._scope_attempt_run_ids[
+                                    (signature, *state.identity)
+                                ] = str((values or {}).get("run_id") or "")
+                            except (TypeError, ValueError, json.JSONDecodeError):
+                                pass
+            else:
+                manager_getter = getattr(self.writer, "_get_trino_manager", None)
+                if manager_getter is not None:
+                    trino = manager_getter()
+                    safe_signature = signature.replace("'", "''")
+                    safe_version = str(parser_version).replace("'", "''")
+                    rows = trino.execute_query(
+                        f"""
+                        SELECT competition_id, source_season_key, entity_id,
+                               completed_at, retry_after, capabilities_json
+                        FROM (
+                            SELECT competition_id, source_season_key, entity_id,
+                                   completed_at, retry_after, capabilities_json,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY competition_id, source_season_key
+                                       ORDER BY completed_at DESC,
+                                                COALESCE(CAST(json_extract_scalar(
+                                                    capabilities_json,
+                                                    '$.attempt_count'
+                                                ) AS BIGINT), 0) DESC,
+                                                batch_id DESC
+                                   ) AS row_number
+                            FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
+                            WHERE target_type = 'scope_attempt'
+                              AND entity_id = '{safe_signature}'
+                              AND parser_version = '{safe_version}'
+                              AND competition_id IS NOT NULL
+                              AND source_season_key IS NOT NULL
+                        ) ranked
+                        WHERE row_number = 1
+                        """
+                    )
+                    for row in rows:
+                        state = _scope_attempt_state_from_values(
+                            competition_id=row[0],
+                            source_season_key=row[1],
+                            plan_signature=row[2],
+                            completed_at=row[3],
+                            retry_after=row[4],
+                            capabilities=row[5],
+                        )
+                        if state is not None:
+                            loaded[state.identity] = state
+                            try:
+                                values = (
+                                    json.loads(row[5]) if isinstance(row[5], str) else row[5]
+                                )
+                                self._scope_attempt_run_ids[
+                                    (signature, *state.identity)
+                                ] = str((values or {}).get("run_id") or "")
+                            except (TypeError, ValueError, json.JSONDecodeError):
+                                pass
             store = self._scope_attempt_states.setdefault(cache_key, {})
             for identity, state in loaded.items():
                 store.setdefault(identity, state)
@@ -3693,6 +5006,47 @@ class FotMobRepository:
     ) -> dict[tuple[int, str], datetime]:
         """Return latest completion time for DAILY oldest-first fairness."""
 
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return {}
+            scanned = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                ("competition_id", "source_season_key", "completed_at"),
+                row_filter=reduce(
+                    And,
+                    (
+                        EqualTo("target_type", "scope_completion"),
+                        EqualTo("entity_id", str(plan_signature)),
+                        EqualTo("parser_version", str(parser_version)),
+                        In("status", list(SUCCESS_STATES)),
+                    ),
+                ),
+            )
+            output_py: dict[tuple[int, str], datetime] = {}
+            for r in scanned:
+                cid_val = r.get("competition_id")
+                sk_val = r.get("source_season_key")
+                completed_at = r.get("completed_at")
+                if cid_val is None or sk_val is None or completed_at is None:
+                    continue
+                try:
+                    ts = (
+                        completed_at
+                        if isinstance(completed_at, datetime)
+                        else datetime.fromisoformat(str(completed_at))
+                    )
+                    if ts.tzinfo is not None:
+                        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+                    key_pair = (int(cid_val), str(sk_val))
+                    prev_ts = output_py.get(key_pair)
+                    if prev_ts is None or ts > prev_ts:
+                        output_py[key_pair] = ts
+                except (TypeError, ValueError):
+                    continue
+            return output_py
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return {}
@@ -3732,15 +5086,43 @@ class FotMobRepository:
     ) -> set[int]:
         """Return completed streams for an exact plan and optional writer run."""
 
+        normalized_run_id = str(run_id).strip() if run_id is not None else None
+        if run_id is not None and not normalized_run_id:
+            raise ValueError("run_id must not be empty")
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return set()
+            preds = [
+                EqualTo("target_type", "competition_completion"),
+                EqualTo("entity_id", str(plan_signature)),
+                EqualTo("parser_version", str(parser_version)),
+                In("status", list(SUCCESS_STATES)),
+            ]
+            if normalized_run_id is not None:
+                preds.append(EqualTo("run_id", normalized_run_id))
+            scanned = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                ("competition_id", "source_season_key"),
+                row_filter=reduce(And, preds),
+            )
+            output_py: set[int] = set()
+            for r in scanned:
+                if r.get("competition_id") is None or r.get("source_season_key") is not None:
+                    continue
+                try:
+                    output_py.add(int(r["competition_id"]))
+                except (TypeError, ValueError):
+                    continue
+            return output_py
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return set()
         trino = manager_getter()
         safe_signature = str(plan_signature).replace("'", "''")
         safe_version = str(parser_version).replace("'", "''")
-        normalized_run_id = str(run_id).strip() if run_id is not None else None
-        if run_id is not None and not normalized_run_id:
-            raise ValueError("run_id must not be empty")
         run_filter = (
             ""
             if normalized_run_id is None
@@ -3777,6 +5159,50 @@ class FotMobRepository:
         parser_version: str = PARSER_VERSION,
     ) -> dict[int, datetime]:
         """Return latest competition completion time for DAILY fairness."""
+
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import And, EqualTo, In
+
+            if self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return {}
+            scanned = self._pyiceberg_scan_filtered(
+                MANIFEST_TABLE,
+                ("competition_id", "source_season_key", "completed_at"),
+                row_filter=reduce(
+                    And,
+                    (
+                        EqualTo("target_type", "competition_completion"),
+                        EqualTo("entity_id", str(plan_signature)),
+                        EqualTo("parser_version", str(parser_version)),
+                        In("status", list(SUCCESS_STATES)),
+                    ),
+                ),
+            )
+            output_py: dict[int, datetime] = {}
+            for r in scanned:
+                cid_val = r.get("competition_id")
+                completed_at = r.get("completed_at")
+                if (
+                    cid_val is None
+                    or r.get("source_season_key") is not None
+                    or completed_at is None
+                ):
+                    continue
+                try:
+                    ts = (
+                        completed_at
+                        if isinstance(completed_at, datetime)
+                        else datetime.fromisoformat(str(completed_at))
+                    )
+                    if ts.tzinfo is not None:
+                        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+                    cid_int = int(cid_val)
+                    prev_ts = output_py.get(cid_int)
+                    if prev_ts is None or ts > prev_ts:
+                        output_py[cid_int] = ts
+                except (TypeError, ValueError):
+                    continue
+            return output_py
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
@@ -3844,6 +5270,41 @@ class FotMobRepository:
         buffered: set[int] = set()
         for team_id in wanted:
             buffered.update(self._buffered_squad_player_ids(team_id))
+        if self._pyiceberg_writer() is not None:
+            from pyiceberg.expressions import In
+
+            squad_tbl = self._pyiceberg_table_or_none("fotmob_squad_snapshots")
+            if squad_tbl is None or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None:
+                return buffered
+            committed_batches = self._committed_entity_batches_pyiceberg(
+                "team", set(wanted)
+            )
+            if not committed_batches:
+                return buffered
+            coerced_teams = [
+                self._coerce_iceberg_filter_value(squad_tbl, "team_id", tid)
+                for tid in wanted
+            ]
+            scanned = self._pyiceberg_scan_filtered(
+                "fotmob_squad_snapshots",
+                ("team_id", "member_type", "member_id", "_target_batch_id"),
+                row_filter=In("team_id", coerced_teams),
+            )
+            wanted_set = set(wanted)
+            output_py: set[int] = set(buffered)
+            for r in scanned:
+                if str(r.get("_target_batch_id")) not in committed_batches:
+                    continue
+                if str(r.get("team_id")) not in wanted_set:
+                    continue
+                if r.get("member_type") != "player" or r.get("member_id") is None:
+                    continue
+                try:
+                    output_py.add(int(r["member_id"]))
+                except (TypeError, ValueError):
+                    continue
+            return output_py
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return buffered
@@ -3875,6 +5336,95 @@ class FotMobRepository:
 
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be positive")
+        if self._pyiceberg_writer() is not None:
+            squad_tbl = self._pyiceberg_table_or_none("fotmob_squad_snapshots")
+            player_tbl = self._pyiceberg_table_or_none("fotmob_player_snapshots")
+            if squad_tbl is None or player_tbl is None:
+                raise RuntimeError("FotMob current view is unavailable")
+            from pyiceberg.expressions import EqualTo
+
+            committed_teams = self._committed_entity_batches_pyiceberg("team")
+            if not committed_teams:
+                return []
+            squad_players: set[int] = set()
+            for r in self._pyiceberg_iter_filtered(
+                "fotmob_squad_snapshots",
+                ("member_id", "member_type", "_target_batch_id"),
+                row_filter=EqualTo("member_type", "player"),
+            ):
+                if str(r.get("_target_batch_id")) not in committed_teams:
+                    continue
+                if r.get("member_type") != "player" or r.get("member_id") is None:
+                    continue
+                try:
+                    pid = int(r["member_id"])
+                except (TypeError, ValueError):
+                    continue
+                if pid > 0:
+                    squad_players.add(pid)
+            if not squad_players:
+                return []
+
+            committed_players = self._committed_entity_batches_pyiceberg("player")
+            existing_players: set[int] = set()
+            if committed_players:
+                for r in self._pyiceberg_iter_filtered(
+                    "fotmob_player_snapshots",
+                    ("player_id", "_target_batch_id"),
+                ):
+                    if str(r.get("_target_batch_id")) not in committed_players:
+                        continue
+                    try:
+                        existing_players.add(int(r["player_id"]))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+
+            missing_players = squad_players - existing_players
+            if not missing_players:
+                return []
+
+            last_attempt: dict[int, datetime] = {}
+            last_unavailable: dict[int, datetime] = {}
+            for r in self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                ("entity_id", "attempts", "status", "completed_at"),
+                row_filter=EqualTo("target_type", "player"),
+            ):
+                if (r.get("attempts") or 0) <= 0:
+                    continue
+                try:
+                    pid = int(r["entity_id"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if pid not in missing_players:
+                    continue
+                ts = _evidence_datetime(r.get("completed_at"))
+                if ts is None:
+                    continue
+                prev_att = last_attempt.get(pid)
+                if prev_att is None or ts > prev_att:
+                    last_attempt[pid] = ts
+                if r.get("status") == "not_available":
+                    prev_unavail = last_unavailable.get(pid)
+                    if prev_unavail is None or ts > prev_unavail:
+                        last_unavailable[pid] = ts
+
+            cooldown_cutoff = utc_now() - PLAYER_COLLECTOR_NOT_AVAILABLE_COOLDOWN
+            eligible_candidates = [
+                pid
+                for pid in missing_players
+                if last_unavailable.get(pid) is None
+                or last_unavailable[pid] <= cooldown_cutoff
+            ]
+            eligible_candidates.sort(
+                key=lambda pid: (
+                    0 if pid not in last_attempt else 1,
+                    last_attempt.get(pid, datetime.min),
+                    pid,
+                )
+            )
+            return sorted(eligible_candidates[:limit])
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             raise RuntimeError("FotMob current view is unavailable")
@@ -3930,6 +5480,78 @@ class FotMobRepository:
 
         if limit < 1:
             return []
+        if self._pyiceberg_writer() is not None:
+            if (
+                self._pyiceberg_table_or_none("fotmob_competitions") is None
+                or self._pyiceberg_table_or_none(MANIFEST_TABLE) is None
+            ):
+                return []
+            from pyiceberg.expressions import EqualTo, In
+
+            manifest_rows = self._pyiceberg_iter_filtered(
+                MANIFEST_TABLE,
+                ("batch_id", "parser_version", "status", "attempts", "stale"),
+                row_filter=_balanced_and(
+                    (
+                        EqualTo("target_type", "all_leagues"),
+                        EqualTo("parser_version", PARSER_VERSION),
+                        In("status", list(SUCCESS_STATES)),
+                    )
+                ),
+            )
+            committed = {
+                str(r["batch_id"])
+                for r in manifest_rows
+                if r.get("parser_version") == PARSER_VERSION
+                and r.get("status") in SUCCESS_STATES
+                and (r.get("attempts") or 0) > 0
+                and not bool(r.get("stale"))
+                and r.get("batch_id") is not None
+            }
+            if not committed:
+                return []
+            run_max_observed: dict[str, str] = {}
+            ids_by_run_all: dict[str, set[int]] = {}
+            for r in self._pyiceberg_iter_filtered(
+                "fotmob_competitions",
+                (
+                    "discovery_run_id",
+                    "competition_id",
+                    "is_tombstoned",
+                    "_observed_at",
+                    "_target_batch_id",
+                ),
+            ):
+                if str(r.get("_target_batch_id")) not in committed:
+                    continue
+                run_val = r.get("discovery_run_id")
+                if run_val is None:
+                    continue
+                run_key = str(run_val)
+                obs_key = _canonical_time_key(r.get("_observed_at"))
+                prev_obs = run_max_observed.get(run_key)
+                if prev_obs is None or obs_key > prev_obs:
+                    run_max_observed[run_key] = obs_key
+                if not bool(r.get("is_tombstoned")):
+                    ids_by_run_all.setdefault(run_key, set())
+                    try:
+                        ids_by_run_all[run_key].add(int(r["competition_id"]))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+            if not run_max_observed:
+                return []
+            top_runs = [
+                run_key
+                for run_key, _ in sorted(
+                    run_max_observed.items(),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )[: int(limit)]
+            ]
+            return [
+                ids_by_run_all[rk] for rk in top_runs if rk in ids_by_run_all
+            ][:limit]
+
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
         if manager_getter is None:
             return []

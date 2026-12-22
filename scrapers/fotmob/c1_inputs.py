@@ -14,6 +14,7 @@ import time
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
+from functools import reduce
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -862,14 +863,24 @@ class _HoldDeadlineManager:
 @contextmanager
 def _write_lease(manager, writer_lock):
     if writer_lock is None:
-        yield
+        yield None
         return
+    from scrapers.fotmob.writer_lock import WriterLockLost
+
+    bind = getattr(manager, "set_write_authority", None)
+    revoke = getattr(manager, "revoke_write_authority", None)
     with writer_lock() as authority:
-        manager.set_write_authority(authority)
+        if callable(bind):
+            bind(authority)
         try:
-            yield
+            yield authority
+        except WriterLockLost as exc:
+            if callable(revoke):
+                revoke(exc)
+            raise
         finally:
-            manager.set_write_authority(None)
+            if callable(bind):
+                bind(None)
 
 
 def _read_controls(manager):
@@ -910,6 +921,1076 @@ def _pin_file_inventories(manager, *, bootstrap):
     raise RuntimeError("C1 source snapshots changed during refresh")
 
 
+C1_DATABASE = "bronze"
+C1_TABLE_NAME = "fotmob_c1_inputs"
+_PYICEBERG_PAIR_SEASON_CHUNK = 64
+_PYICEBERG_ID_CHUNK = 5_000
+
+
+def _resolve_pyiceberg_writer(manager):
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+
+    if isinstance(manager, PyIcebergBronzeWriter):
+        return manager
+    getter = getattr(manager, "_get_pyiceberg_writer", None)
+    if not callable(getter):
+        return None
+    candidate = getter()
+    return candidate if isinstance(candidate, PyIcebergBronzeWriter) else None
+
+
+def _c1_naive_utc(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _c1_ts_key(value) -> str:
+    dt = _c1_naive_utc(value)
+    return "" if dt is None else dt.isoformat(sep=" ", timespec="microseconds")
+
+
+def _c1_json_norm(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, datetime):
+        return _c1_ts_key(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    return str(value)
+
+
+def _require_pyiceberg_snapshot(tbl, table_name: str, snapshot_id: int) -> int:
+    sid = int(snapshot_id)
+    if tbl.snapshot_by_id(sid) is None:
+        raise RuntimeError(f"C1 expired or missing snapshot for {table_name}: {sid}")
+    return sid
+
+
+def _pyiceberg_partition_fingerprints(tbl, table_name: str, snapshot_id: int) -> dict[tuple[str, str], str]:
+    sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
+    files_pa = tbl.inspect.files(snapshot_id=sid).select(
+        ["content", "file_path", "file_size_in_bytes", "record_count", "partition"]
+    )
+    grouped: dict[tuple[str, str], list[tuple[str, int, int, int]]] = {}
+    has_season = table_name in (MATCHES, PAYLOADS)
+    for row in files_pa.to_pylist():
+        part = row.get("partition") or {}
+        cid_raw = part.get("competition_id")
+        sk_raw = part.get("source_season_key") if has_season else ""
+        key = (
+            "" if cid_raw is None else str(cid_raw),
+            "" if sk_raw is None else str(sk_raw),
+        )
+        grouped.setdefault(key, []).append(
+            (
+                str(row["file_path"]),
+                int(row["file_size_in_bytes"]),
+                int(row["record_count"]),
+                int(row["content"]),
+            )
+        )
+    return {
+        key: hashlib.sha256(
+            json.dumps(sorted(entries), separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        for key, entries in grouped.items()
+    }
+
+
+def _c1_try_coerce_id_for_field(tbl, column: str, raw_val: str):
+    from pyiceberg.types import IntegerType, LongType, StringType
+
+    ftype = tbl.schema().find_field(column).field_type
+    if isinstance(ftype, (LongType, IntegerType)):
+        try:
+            parsed = int(raw_val)
+        except (TypeError, ValueError):
+            return None
+        return parsed if str(parsed) == str(raw_val) else None
+    if isinstance(ftype, StringType):
+        return str(raw_val)
+    return raw_val
+
+
+def _c1_balanced_or(terms):
+    from pyiceberg.expressions import Or
+
+    if len(terms) == 1:
+        return terms[0]
+    mid = len(terms) // 2
+    return Or(_c1_balanced_or(terms[:mid]), _c1_balanced_or(terms[mid:]))
+
+
+def _c1_pair_filter_chunks(tbl, pairs):
+    from pyiceberg.expressions import And, EqualTo, In
+
+    by_season: dict[str, list[object]] = {}
+    for cid, sk in sorted(pairs):
+        coerced = _c1_try_coerce_id_for_field(tbl, "competition_id", str(cid))
+        if coerced is not None:
+            by_season.setdefault(str(sk), []).append(coerced)
+    season_terms = [
+        And(EqualTo("source_season_key", sk), In("competition_id", cids))
+        for sk, cids in sorted(by_season.items())
+        if cids
+    ]
+    return [
+        _c1_balanced_or(season_terms[idx : idx + _PYICEBERG_PAIR_SEASON_CHUNK])
+        for idx in range(0, len(season_terms), _PYICEBERG_PAIR_SEASON_CHUNK)
+    ]
+
+
+def _c1_scan_snapshot(tbl, table_name: str, snapshot_id: int, columns: tuple[str, ...], *, row_filter=None, check_fn=None):
+    sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
+    available = {field.name for field in tbl.schema().fields}
+    present = tuple(col for col in columns if col in available)
+    if check_fn is not None:
+        check_fn(mutation=False)
+    scan = (
+        tbl.scan(row_filter=row_filter, selected_fields=present, snapshot_id=sid)
+        if row_filter is not None
+        else tbl.scan(selected_fields=present, snapshot_id=sid)
+    )
+    rows = scan.to_arrow().to_pylist()
+    if check_fn is not None:
+        check_fn(mutation=False)
+    missing = [col for col in columns if col not in available]
+    if missing:
+        for row in rows:
+            for col in missing:
+                row.setdefault(col, None)
+    return rows
+
+
+def _c1_current_scope_and_seasons_pyiceberg(source_tables, pins, check_fn):
+    from pyiceberg.expressions import EqualTo
+
+    manifest_tbl = source_tables[MANIFEST]
+    scope_tbl = source_tables[SCOPE]
+    seasons_tbl = source_tables[SEASONS]
+
+    def committed_batches(target_type: str) -> dict[str, str]:
+        m_rows = _c1_scan_snapshot(
+            manifest_tbl,
+            MANIFEST,
+            pins[MANIFEST],
+            ("batch_id", "parser_version", "status"),
+            row_filter=EqualTo("target_type", target_type),
+            check_fn=check_fn,
+        )
+        out: dict[str, str] = {}
+        for m in m_rows:
+            pv = m.get("parser_version")
+            st = m.get("status")
+            bid = m.get("batch_id")
+            if (
+                bid is not None
+                and pv in (PARSER_VERSION, LEGACY_PARSER_VERSION)
+                and st in ("success", "not_modified")
+            ):
+                b_str = str(bid)
+                if out.get(b_str) != PARSER_VERSION:
+                    out[b_str] = str(pv)
+        return out
+
+    scope_committed = committed_batches("competition_profile")
+    best_scope: dict[str, tuple[tuple[int, str, str, str], dict]] = {}
+    if scope_committed:
+        s_rows = _c1_scan_snapshot(
+            scope_tbl,
+            SCOPE,
+            pins[SCOPE],
+            (
+                "competition_id",
+                "decision",
+                "_observed_at",
+                "_ingested_at",
+                "_target_batch_id",
+            ),
+            check_fn=check_fn,
+        )
+        for r in s_rows:
+            bid = str(r.get("_target_batch_id") or "")
+            pv = scope_committed.get(bid)
+            if pv is None:
+                continue
+            cid_key = str(r["competition_id"])
+            rank = (
+                1 if pv == PARSER_VERSION else 0,
+                _c1_ts_key(r.get("_observed_at")),
+                _c1_ts_key(r.get("_ingested_at")),
+                bid,
+            )
+            prev = best_scope.get(cid_key)
+            if prev is None or rank >= prev[0]:
+                best_scope[cid_key] = (rank, r)
+    scope_map = {cid: str(pair[1]["decision"]) for cid, pair in best_scope.items()}
+
+    seasons_committed = committed_batches("competition_seasons")
+    best_seasons: dict[tuple[str, str], tuple[tuple[int, str, str, str], dict]] = {}
+    if seasons_committed:
+        se_rows = _c1_scan_snapshot(
+            seasons_tbl,
+            SEASONS,
+            pins[SEASONS],
+            (
+                "competition_id",
+                "source_season_key",
+                "is_latest",
+                "_observed_at",
+                "_ingested_at",
+                "_target_batch_id",
+            ),
+            check_fn=check_fn,
+        )
+        for r in se_rows:
+            bid = str(r.get("_target_batch_id") or "")
+            pv = seasons_committed.get(bid)
+            if pv is None:
+                continue
+            nat = (str(r["competition_id"]), str(r["source_season_key"]))
+            rank = (
+                1 if pv == PARSER_VERSION else 0,
+                _c1_ts_key(r.get("_observed_at")),
+                _c1_ts_key(r.get("_ingested_at")),
+                bid,
+            )
+            prev = best_seasons.get(nat)
+            if prev is None or rank >= prev[0]:
+                best_seasons[nat] = (rank, r)
+
+    seasons_map: dict[tuple[str, str], bool] = {}
+    for nat, (_, r) in best_seasons.items():
+        latest = r.get("is_latest")
+        if type(latest) is not bool:
+            raise RuntimeError("C1 invalid source is_latest flag")
+        seasons_map[nat] = latest
+    return {"scope": scope_map, "seasons": seasons_map}
+
+
+def _manifest_changes_pyiceberg(manifest_tbl, old_sid: int, new_sid: int, check_fn) -> list[tuple]:
+    from pyiceberg.expressions import EqualTo
+
+    old_pin = _require_pyiceberg_snapshot(manifest_tbl, MANIFEST, old_sid)
+    new_pin = _require_pyiceberg_snapshot(manifest_tbl, MANIFEST, new_sid)
+    if old_pin == new_pin:
+        return []
+    schema_cols = tuple(sorted(field.name for field in manifest_tbl.schema().fields))
+
+    def bag_for_snapshot(sid: int, target_type: str):
+        if check_fn is not None:
+            check_fn(mutation=False)
+        reader = manifest_tbl.scan(
+            row_filter=EqualTo("target_type", target_type),
+            snapshot_id=sid,
+        ).to_arrow_batch_reader()
+        counts: Counter[bytes] = Counter()
+        meta: dict[bytes, tuple] = {}
+        for batch in reader:
+            for row in batch.to_pylist():
+                normalized = [
+                    _c1_json_norm(row.get(col)) for col in schema_cols
+                ]
+                digest = hashlib.sha256(
+                    json.dumps(normalized, separators=(",", ":")).encode("utf-8")
+                ).digest()
+                counts[digest] += 1
+                if digest not in meta:
+                    meta[digest] = (
+                        row.get("competition_id"),
+                        row.get("source_season_key"),
+                        row.get("target_type"),
+                        row.get("entity_id"),
+                    )
+        if check_fn is not None:
+            check_fn(mutation=False)
+        return counts, meta
+
+    changes: list[tuple] = []
+    for target_type in MANIFEST_TARGET_TYPES:
+        before_counts, before_meta = bag_for_snapshot(old_pin, target_type)
+        after_counts, after_meta = bag_for_snapshot(new_pin, target_type)
+        for digest, mult in (after_counts - before_counts).items():
+            changes.extend([after_meta[digest]] * mult)
+        for digest, mult in (before_counts - after_counts).items():
+            changes.extend([before_meta[digest]] * mult)
+    return changes
+
+
+def _read_controls_pyiceberg(pywriter, check_fn=None) -> list[tuple]:
+    from pyiceberg.exceptions import NoSuchTableError
+    from pyiceberg.expressions import And, EqualTo, In
+
+    if check_fn is not None:
+        check_fn(mutation=False)
+    try:
+        c1_tbl = pywriter.load_table(C1_DATABASE, C1_TABLE_NAME)
+    except NoSuchTableError:
+        return []
+    rows = (
+        c1_tbl.scan(
+            row_filter=And(
+                EqualTo("deadline_day", CONTROL_DAY),
+                In("kind", ["checkpoint", "checkpoint_part"]),
+            ),
+            selected_fields=(
+                "competition_id",
+                "source_season_key",
+                "match_id",
+                "kind",
+                "generation",
+                "complete",
+                "checkpoint_json",
+            ),
+        )
+        .to_arrow()
+        .to_pylist()
+    )
+    if check_fn is not None:
+        check_fn(mutation=False)
+    return [
+        (
+            r.get("competition_id"),
+            r.get("source_season_key"),
+            r.get("match_id"),
+            r.get("kind"),
+            r.get("generation"),
+            r.get("complete"),
+            r.get("checkpoint_json"),
+        )
+        for r in rows
+    ]
+
+
+def _require_checkpoint_unchanged_pyiceberg(pywriter, expected_controls, check_fn=None) -> None:
+    current = _read_controls_pyiceberg(pywriter, check_fn=check_fn)
+    if Counter(tuple(row) for row in current) != Counter(
+        tuple(row) for row in expected_controls
+    ):
+        raise RuntimeError("C1 checkpoint changed during refresh")
+
+
+def _refresh_pyiceberg(
+    manager,
+    pywriter,
+    *,
+    first_day=None,
+    last_day=None,
+    writer_lock=None,
+):
+    from pyiceberg.exceptions import CommitFailedException, NoSuchTableError
+    from pyiceberg.expressions import (
+        And,
+        EqualTo,
+        GreaterThanOrEqual,
+        In,
+        LessThanOrEqual,
+        Or,
+    )
+    from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+    from scrapers.base.pyiceberg_writer import rows_to_aligned_arrow
+    from scrapers.fotmob.trino_instrumentation import (
+        coerce_rows_for_arrow_schema,
+        ensure_fotmob_pyiceberg_table,
+    )
+
+    bootstrap = first_day is not None
+    if bootstrap and writer_lock is not None:
+        with _write_lease(manager, writer_lock):
+            return _refresh_pyiceberg(
+                manager,
+                pywriter,
+                first_day=first_day,
+                last_day=last_day,
+            )
+
+    manager_check = getattr(manager, "check_write_authority", None)
+
+    def check_authority(*, mutation: bool = False, lease_authority=None) -> None:
+        if callable(manager_check):
+            manager_check(mutation=mutation)
+        elif lease_authority is not None and hasattr(lease_authority, "check"):
+            lease_authority.check()
+
+    if bootstrap:
+        first_day = date.fromisoformat(str(first_day))
+        last_day = date.fromisoformat(str(last_day))
+        if first_day <= CONTROL_DAY or last_day < first_day:
+            raise ValueError("invalid C1 bootstrap range")
+        check_authority(mutation=True)
+        ensure_fotmob_pyiceberg_table(
+            pywriter,
+            C1_DATABASE,
+            C1_TABLE_NAME,
+            partition_cols=("deadline_day",),
+        )
+        check_authority(mutation=True)
+
+    controls = _read_controls_pyiceberg(pywriter, check_fn=check_authority)
+    previous = None if bootstrap else _read_checkpoint(controls)
+    if previous is not None and (
+        previous.get("contract_version") != CONTRACT_VERSION
+        or previous.get("parser_versions") != [PARSER_VERSION, LEGACY_PARSER_VERSION]
+    ):
+        raise RuntimeError("C1 contract changed; approved rebootstrap required")
+    if not bootstrap:
+        first_day = date.fromisoformat(previous["first_day"])
+        last_day = max(
+            date.fromisoformat(previous["last_day"]),
+            datetime.now(timezone.utc).date() - timedelta(days=1),
+        )
+
+    source_tables = {}
+    before: dict[str, int] = {}
+    for table_name in SOURCES:
+        check_authority(mutation=False)
+        try:
+            tbl = pywriter.load_table(C1_DATABASE, table_name)
+        except NoSuchTableError as exc:
+            raise RuntimeError(f"C1 source has no snapshot: {table_name}") from exc
+        snap = tbl.current_snapshot()
+        if snap is None:
+            raise RuntimeError(f"C1 source has no snapshot: {table_name}")
+        source_tables[table_name] = tbl
+        before[table_name] = int(snap.snapshot_id)
+
+    files = {
+        table_name: _pyiceberg_partition_fingerprints(
+            source_tables[table_name], table_name, before[table_name]
+        )
+        for table_name in (MATCHES, PAYLOADS)
+    }
+    semantic = _c1_current_scope_and_seasons_pyiceberg(
+        source_tables, before, check_authority
+    )
+    all_pairs = set(files[MATCHES])
+    has_semantics = previous is not None and previous.get("detection") == 2
+    affected = set() if has_semantics else set(all_pairs)
+
+    target_inputs: list[tuple[date, str, str, str]] = []
+    try:
+        c1_read_tbl = pywriter.load_table(C1_DATABASE, C1_TABLE_NAME)
+        for r in (
+            c1_read_tbl.scan(
+                row_filter=And(
+                    EqualTo("kind", "input"),
+                    GreaterThanOrEqual("deadline_day", first_day),
+                ),
+                selected_fields=(
+                    "deadline_day",
+                    "competition_id",
+                    "source_season_key",
+                    "match_id",
+                ),
+            )
+            .to_arrow()
+            .to_pylist()
+        ):
+            d_val = r["deadline_day"]
+            if not isinstance(d_val, date) or isinstance(d_val, datetime):
+                d_val = date.fromisoformat(str(d_val)[:10])
+            target_inputs.append(
+                (
+                    d_val,
+                    str(r["competition_id"]),
+                    str(r["source_season_key"]),
+                    str(r["match_id"]),
+                )
+            )
+    except NoSuchTableError:
+        pass
+
+    if previous is not None:
+        for table_name in (MATCHES, PAYLOADS):
+            prev_files = _decoded_pairs(previous["files"][table_name])
+            old_sid = int(previous["snapshots"][table_name])
+            new_sid = before[table_name]
+            if prev_files and any(len(digest) != 64 for digest in prev_files.values()):
+                # Seamless upgrade from a Trino-checksum checkpoint without false
+                # full-universe rebuild: compare pinned old_sid vs new_sid with SHA-256.
+                if old_sid != new_sid:
+                    old_sha_files = _pyiceberg_partition_fingerprints(
+                        source_tables[table_name], table_name, old_sid
+                    )
+                    affected |= changed_pairs(old_sha_files, files[table_name])
+            else:
+                affected |= changed_pairs(prev_files, files[table_name])
+
+        changed_competitions: set[str] = set()
+        ids: set[str] = set()
+        if before[MANIFEST] != int(previous["snapshots"][MANIFEST]):
+            for cid, sk, target_type, mid in _manifest_changes_pyiceberg(
+                source_tables[MANIFEST],
+                int(previous["snapshots"][MANIFEST]),
+                before[MANIFEST],
+                check_authority,
+            ):
+                if target_type in ("competition_profile", "competition_seasons"):
+                    changed_competitions.add(str(cid))
+                elif target_type == "match":
+                    ids.add(str(mid))
+                    if cid is not None and sk is not None:
+                        affected.add((str(cid), str(sk)))
+                else:
+                    affected.add((str(cid), str(sk)))
+        if has_semantics:
+            changed_competitions |= changed_pairs(
+                dict(previous["scope_decisions"]), semantic["scope"]
+            )
+            old_seasons = _decoded_pairs(previous["seasons_latest"])
+            affected |= changed_pairs(old_seasons, semantic["seasons"])
+            old_latest = {cid for (cid, _), latest in old_seasons.items() if latest}
+            new_latest = {
+                cid for (cid, _), latest in semantic["seasons"].items() if latest
+            }
+            changed_competitions |= old_latest ^ new_latest
+        affected |= {pair for pair in all_pairs if pair[0] in changed_competitions}
+
+        forward_scanned_pairs: set[tuple[str, str]] = set()
+        reverse_searched_ids: set[str] = set()
+        while True:
+            known = set(affected)
+            new_pairs = affected - forward_scanned_pairs
+            if new_pairs:
+                for table_name in (MATCHES, PAYLOADS):
+                    tbl = source_tables[table_name]
+                    old_sid = int(previous["snapshots"][table_name])
+                    new_sid = before[table_name]
+                    sids = (new_sid,) if old_sid == new_sid else (old_sid, new_sid)
+                    filter_chunks = _c1_pair_filter_chunks(tbl, new_pairs)
+                    for sid in sids:
+                        _require_pyiceberg_snapshot(tbl, table_name, sid)
+                        for f_expr in filter_chunks:
+                            rows = _c1_scan_snapshot(
+                                tbl,
+                                table_name,
+                                sid,
+                                ("match_id",),
+                                row_filter=f_expr,
+                                check_fn=check_authority,
+                            )
+                            ids.update(
+                                str(r["match_id"])
+                                for r in rows
+                                if r.get("match_id") is not None
+                            )
+                ids.update(
+                    mid
+                    for _, cid, sk, mid in target_inputs
+                    if (cid, sk) in new_pairs and mid is not None
+                )
+                forward_scanned_pairs.update(new_pairs)
+
+            if ids:
+                new_ids = ids - reverse_searched_ids
+                if new_ids:
+                    matches_tbl = source_tables[MATCHES]
+                    coerced_ids = sorted(
+                        {
+                            coerced
+                            for mid in new_ids
+                            if (
+                                coerced := _c1_try_coerce_id_for_field(
+                                    matches_tbl, "match_id", mid
+                                )
+                            )
+                            is not None
+                        },
+                        key=str,
+                    )
+                    for idx in range(0, len(coerced_ids), _PYICEBERG_ID_CHUNK):
+                        chunk = coerced_ids[idx : idx + _PYICEBERG_ID_CHUNK]
+                        for r in _c1_scan_snapshot(
+                            matches_tbl,
+                            MATCHES,
+                            before[MATCHES],
+                            ("competition_id", "source_season_key"),
+                            row_filter=In("match_id", chunk),
+                            check_fn=check_authority,
+                        ):
+                            pair = (
+                                str(r["competition_id"]),
+                                str(r["source_season_key"]),
+                            )
+                            if pair in all_pairs:
+                                affected.add(pair)
+                    for _, cid, sk, mid in target_inputs:
+                        if mid in new_ids:
+                            affected.add((cid, sk))
+                    reverse_searched_ids.update(new_ids)
+
+            if affected == known:
+                break
+    else:
+        affected |= {(cid, sk) for _, cid, sk, _ in target_inputs}
+
+    checkpoint = {
+        "contract_version": CONTRACT_VERSION,
+        "detection": 2,
+        "scope_decisions": [list(row) for row in sorted(semantic["scope"].items())],
+        "seasons_latest": _encoded_pairs(semantic["seasons"]),
+        "parser_versions": [PARSER_VERSION, LEGACY_PARSER_VERSION],
+        "first_day": str(first_day),
+        "last_day": str(last_day),
+        "snapshots": before,
+        "files": {table_name: _encoded_pairs(values) for table_name, values in files.items()},
+    }
+    checkpoint_json = json.dumps(checkpoint, sort_keys=True)
+    generation = hashlib.sha256(checkpoint_json.encode()).hexdigest()
+    replacements: dict[tuple, tuple] = {}
+
+    if affected:
+        matches_tbl = source_tables[MATCHES]
+        raw_matches: list[dict] = []
+        for f_expr in _c1_pair_filter_chunks(matches_tbl, affected):
+            for r in _c1_scan_snapshot(
+                matches_tbl,
+                MATCHES,
+                before[MATCHES],
+                (
+                    "competition_id",
+                    "source_season_key",
+                    "match_id",
+                    "utc_time",
+                    "finished",
+                    "cancelled",
+                    "_target_batch_id",
+                    "_observed_at",
+                    "_ingested_at",
+                ),
+                row_filter=f_expr,
+                check_fn=check_authority,
+            ):
+                if (str(r.get("competition_id")), str(r.get("source_season_key"))) in affected:
+                    raw_matches.append(r)
+
+        nonempty_batches = {
+            str(r["_target_batch_id"])
+            for r in raw_matches
+            if r.get("_target_batch_id") is not None
+        }
+        ls_manifests = _c1_scan_snapshot(
+            source_tables[MANIFEST],
+            MANIFEST,
+            before[MANIFEST],
+            (
+                "batch_id",
+                "competition_id",
+                "source_season_key",
+                "parser_version",
+                "status",
+                "completed_at",
+            ),
+            row_filter=EqualTo("target_type", "league_season"),
+            check_fn=check_authority,
+        )
+        best_ls: dict[tuple[str, str], tuple[tuple[int, str, str], dict]] = {}
+        for m in ls_manifests:
+            cid_val = m.get("competition_id")
+            sk_val = m.get("source_season_key")
+            if cid_val is None or sk_val is None:
+                continue
+            pair_key = (str(cid_val), str(sk_val))
+            if pair_key not in affected:
+                continue
+            pv = m.get("parser_version")
+            st = m.get("status")
+            eligible = (
+                pv == PARSER_VERSION
+                and st in ("success", "not_modified", "not_available")
+            ) or (
+                pv == LEGACY_PARSER_VERSION and st in ("success", "not_modified")
+            )
+            if not eligible:
+                continue
+            if st != "not_available" and str(m.get("batch_id")) not in nonempty_batches:
+                continue
+            rank = (
+                1 if pv == PARSER_VERSION else 0,
+                _c1_ts_key(m.get("completed_at")),
+                str(m.get("batch_id") or ""),
+            )
+            prev = best_ls.get(pair_key)
+            if prev is None or rank >= prev[0]:
+                best_ls[pair_key] = (rank, m)
+
+        committed_ls = {
+            str(w["batch_id"]): str(w["parser_version"])
+            for _, w in best_ls.values()
+            if w.get("status") in ("success", "not_modified")
+            and w.get("batch_id") is not None
+        }
+
+        best_calendar: dict[
+            tuple[str, str, str], tuple[tuple[int, str, str, str], dict]
+        ] = {}
+        for r in raw_matches:
+            bid = str(r.get("_target_batch_id") or "")
+            pv = committed_ls.get(bid)
+            if pv is None:
+                continue
+            nat = (
+                str(r["competition_id"]),
+                str(r["source_season_key"]),
+                str(r["match_id"]),
+            )
+            rank = (
+                1 if pv == PARSER_VERSION else 0,
+                _c1_ts_key(r.get("_observed_at")),
+                _c1_ts_key(r.get("_ingested_at")),
+                bid,
+            )
+            prev = best_calendar.get(nat)
+            if prev is None or rank >= prev[0]:
+                best_calendar[nat] = (rank, r)
+
+        comps_with_latest = {
+            cid for (cid, _), is_lat in semantic["seasons"].items() if is_lat
+        }
+        first_day_dt = datetime.combine(first_day, datetime.min.time())
+        candidates: list[dict] = []
+        for _, m in best_calendar.values():
+            if m.get("cancelled") is not False:
+                continue
+            cid_str = str(m["competition_id"])
+            sk_str = str(m["source_season_key"])
+            if semantic["scope"].get(cid_str) != "included":
+                continue
+            if m.get("finished") is not True:
+                if (
+                    semantic["seasons"].get((cid_str, sk_str)) is False
+                    and cid_str in comps_with_latest
+                ):
+                    continue
+            kickoff = _c1_naive_utc(m.get("utc_time"))
+            if kickoff is None or m.get("match_id") is None:
+                continue
+            deadline = kickoff + timedelta(hours=26)
+            if deadline < first_day_dt:
+                continue
+            candidates.append(
+                {
+                    "competition_id": cid_str,
+                    "source_season_key": sk_str,
+                    "match_id_raw": m["match_id"],
+                    "match_id": str(m["match_id"]),
+                    "deadline": deadline,
+                    "deadline_day": deadline.date(),
+                }
+            )
+
+        if candidates:
+            cand_mids_str = sorted({c["match_id"] for c in candidates})
+            payloads_tbl = source_tables[PAYLOADS]
+            coerced_payload_mids = sorted(
+                {
+                    coerced
+                    for mid_s in cand_mids_str
+                    if (
+                        coerced := _c1_try_coerce_id_for_field(
+                            payloads_tbl, "match_id", mid_s
+                        )
+                    )
+                    is not None
+                },
+                key=str,
+            )
+            payload_first_ingested: dict[str, datetime] = {}
+            for idx in range(0, len(coerced_payload_mids), _PYICEBERG_ID_CHUNK):
+                chunk = coerced_payload_mids[idx : idx + _PYICEBERG_ID_CHUNK]
+                for r in _c1_scan_snapshot(
+                    payloads_tbl,
+                    PAYLOADS,
+                    before[PAYLOADS],
+                    ("match_id", "_ingested_at"),
+                    row_filter=In("match_id", chunk),
+                    check_fn=check_authority,
+                ):
+                    mid_s = str(r.get("match_id"))
+                    ing = _c1_naive_utc(r.get("_ingested_at"))
+                    if ing is None:
+                        continue
+                    prev_ing = payload_first_ingested.get(mid_s)
+                    if prev_ing is None or ing < prev_ing:
+                        payload_first_ingested[mid_s] = ing
+
+            manifest_tbl = source_tables[MANIFEST]
+            na_runs_by_mid: dict[str, set[str]] = {}
+            na_min_ts: dict[str, datetime] = {}
+            na_max_ts: dict[str, datetime] = {}
+            succ_by_mid: Counter[str] = Counter()
+            for idx in range(0, len(cand_mids_str), _PYICEBERG_ID_CHUNK):
+                chunk = cand_mids_str[idx : idx + _PYICEBERG_ID_CHUNK]
+                for r in _c1_scan_snapshot(
+                    manifest_tbl,
+                    MANIFEST,
+                    before[MANIFEST],
+                    ("entity_id", "status", "error_code", "run_id", "completed_at"),
+                    row_filter=And(
+                        EqualTo("target_type", "match"),
+                        In("entity_id", chunk),
+                    ),
+                    check_fn=check_authority,
+                ):
+                    mid_s = str(r.get("entity_id"))
+                    st = r.get("status")
+                    if st == "success":
+                        succ_by_mid[mid_s] += 1
+                    elif (
+                        st == "not_available"
+                        and r.get("error_code") == "source_data_not_found"
+                    ):
+                        if r.get("run_id") is not None:
+                            na_runs_by_mid.setdefault(mid_s, set()).add(
+                                str(r["run_id"])
+                            )
+                        comp_dt = _c1_naive_utc(r.get("completed_at"))
+                        if comp_dt is not None:
+                            prev_min = na_min_ts.get(mid_s)
+                            if prev_min is None or comp_dt < prev_min:
+                                na_min_ts[mid_s] = comp_dt
+                            prev_max = na_max_ts.get(mid_s)
+                            if prev_max is None or comp_dt > prev_max:
+                                na_max_ts[mid_s] = comp_dt
+
+            cand_mid_set = set(cand_mids_str)
+            raw_by_mid: dict[str, list[dict]] = {}
+            for r in raw_matches:
+                mid_val = r.get("match_id")
+                if mid_val is None:
+                    continue
+                mid_s = str(mid_val)
+                if mid_s in cand_mid_set:
+                    raw_by_mid.setdefault(mid_s, []).append(r)
+
+            cands_by_mid_day: dict[tuple[str, date], list[dict]] = {}
+            for c in candidates:
+                cands_by_mid_day.setdefault(
+                    (c["match_id"], c["deadline_day"]), []
+                ).append(c)
+
+            snap_metrics: dict[tuple[str, date], tuple[datetime | None, int]] = {}
+            for (mid_s, d_day), md_rows in cands_by_mid_day.items():
+                s_rows = raw_by_mid.get(mid_s, ())
+                if not s_rows:
+                    continue
+                ingested_cutoff = datetime.combine(
+                    d_day, datetime.min.time()
+                ) - timedelta(days=4)
+                iso_cutoff = (
+                    datetime.combine(d_day, datetime.min.time()) - timedelta(days=3)
+                ).strftime("%Y-%m-%dT%H:%M:%S")
+                first_ft: datetime | None = None
+                saw_unfinished = 0
+                for md in md_rows:
+                    md_deadline = md["deadline"]
+                    unfin_start = md_deadline - timedelta(hours=23)
+                    for s in s_rows:
+                        s_ing = _c1_naive_utc(s.get("_ingested_at"))
+                        if s_ing is None or s_ing < ingested_cutoff:
+                            continue
+                        s_utc = s.get("utc_time")
+                        if s_utc is None or str(s_utc) < iso_cutoff:
+                            continue
+                        s_obs = _c1_naive_utc(s.get("_observed_at"))
+                        if s.get("finished") is True:
+                            if s_obs is not None and (
+                                first_ft is None or s_obs < first_ft
+                            ):
+                                first_ft = s_obs
+                        elif s.get("finished") is False:
+                            if (
+                                s_obs is not None
+                                and unfin_start <= s_obs < md_deadline
+                            ):
+                                saw_unfinished += 1
+                snap_metrics[(mid_s, d_day)] = (first_ft, saw_unfinished)
+
+            for c in sorted(
+                candidates,
+                key=lambda item: (
+                    item["deadline_day"],
+                    item["competition_id"],
+                    item["source_season_key"],
+                    item["match_id"],
+                ),
+            ):
+                mid_s = c["match_id"]
+                d_day = c["deadline_day"]
+                key = (
+                    d_day,
+                    c["competition_id"],
+                    c["source_season_key"],
+                    mid_s,
+                    "input",
+                )
+                if key in replacements:
+                    raise RuntimeError("C1 duplicate natural key")
+                na_runs = len(na_runs_by_mid.get(mid_s, ()))
+                na_spread = (
+                    int((na_max_ts[mid_s] - na_min_ts[mid_s]).total_seconds())
+                    if mid_s in na_min_ts and mid_s in na_max_ts
+                    else 0
+                )
+                succ_cnt = int(succ_by_mid.get(mid_s, 0))
+                first_ft, saw_unfin = snap_metrics.get((mid_s, d_day), (None, 0))
+                replacements[key] = (
+                    *key,
+                    c["deadline"],
+                    payload_first_ingested.get(mid_s),
+                    na_runs,
+                    na_spread,
+                    succ_cnt,
+                    first_ft,
+                    saw_unfin,
+                    generation,
+                    True,
+                    None,
+                )
+
+    for d_val, cid_str, sk_str, mid_str in target_inputs:
+        if (cid_str, sk_str) not in affected:
+            continue
+        key = (d_val, cid_str, sk_str, mid_str, "input")
+        if key not in replacements:
+            replacements[key] = (*key, *([None] * 7), generation, False, None)
+
+    day_cursor = first_day
+    while day_cursor <= last_day:
+        key = (day_cursor, None, None, None, "day")
+        replacements[key] = (*key, *([None] * 7), generation, True, None)
+        day_cursor += timedelta(days=1)
+
+    for mid_part, kind_part, payload in _checkpoint_payloads(
+        checkpoint_json, generation
+    ):
+        key = (CONTROL_DAY, None, None, mid_part, kind_part)
+        replacements[key] = (*key, *([None] * 7), generation, True, payload)
+
+    for cid_ctrl, season_ctrl, mid_ctrl, kind_ctrl, *_ in controls:
+        key = (CONTROL_DAY, cid_ctrl, season_ctrl, mid_ctrl, kind_ctrl)
+        if key not in replacements:
+            replacements[key] = (*key, *([None] * 7), generation, False, None)
+
+    if not bootstrap:
+        _require_checkpoint_unchanged_pyiceberg(
+            pywriter, controls, check_fn=check_authority
+        )
+
+    touched_days = {key[0] for key in replacements}
+    future_days = sorted(
+        d for d in touched_days if d != CONTROL_DAY and not (first_day <= d <= last_day)
+    )
+    day_terms = [
+        EqualTo("deadline_day", CONTROL_DAY),
+        And(
+            GreaterThanOrEqual("deadline_day", first_day),
+            LessThanOrEqual("deadline_day", last_day),
+        ),
+    ]
+    if future_days:
+        day_terms.append(In("deadline_day", future_days))
+    touched_filter = _c1_balanced_or(day_terms)
+
+    with _write_lease(manager, writer_lock) as lease_authority:
+        hold_deadline = (
+            None if bootstrap else (time.monotonic() + C1_MAX_LOCK_HOLD_SECONDS)
+        )
+
+        def check_publish_fence(*, mutation: bool = True) -> None:
+            if hold_deadline is not None and time.monotonic() >= hold_deadline:
+                raise C1LockHoldOverrun(
+                    "C1 publication exceeded its writer lock hold deadline"
+                )
+            check_authority(mutation=mutation, lease_authority=lease_authority)
+
+        for attempt in range(pywriter._max_commit_retries):
+            check_publish_fence(mutation=True)
+            c1_tbl = ensure_fotmob_pyiceberg_table(
+                pywriter,
+                C1_DATABASE,
+                C1_TABLE_NAME,
+                partition_cols=("deadline_day",),
+            )
+            _require_checkpoint_unchanged_pyiceberg(
+                pywriter,
+                controls,
+                check_fn=lambda mutation=False: check_publish_fence(mutation=mutation),
+            )
+            existing_touched = c1_tbl.scan(row_filter=touched_filter).to_arrow().to_pylist()
+            publish_ts = datetime.now(timezone.utc).replace(tzinfo=None)
+            final_rows: list[dict] = []
+            for r in existing_touched:
+                d_val = r["deadline_day"]
+                if not isinstance(d_val, date) or isinstance(d_val, datetime):
+                    d_val = date.fromisoformat(str(d_val)[:10])
+                r_key = (
+                    d_val,
+                    r.get("competition_id"),
+                    r.get("source_season_key"),
+                    r.get("match_id"),
+                    r.get("kind"),
+                )
+                if r_key not in replacements:
+                    final_rows.append(dict(r))
+            for val in replacements.values():
+                if val[13] is not True:
+                    continue
+                row_dict = dict(zip(COLUMNS, (*val, publish_ts)))
+                final_rows.append(row_dict)
+
+            target_pa_schema = schema_to_pyarrow(c1_tbl.schema())
+            coerced_rows = coerce_rows_for_arrow_schema(final_rows, target_pa_schema)
+            aligned_arrow = rows_to_aligned_arrow(coerced_rows, target_pa_schema)
+            props = {
+                "dpf.source": getattr(manager, "source", "fotmob:c1-inputs"),
+                "dpf.operation": "c1-refresh",
+                "dpf.generation": generation,
+            }
+            check_publish_fence(mutation=True)
+            try:
+                with c1_tbl.transaction() as tx:
+                    if existing_touched:
+                        tx.delete(touched_filter, snapshot_properties=props)
+                    if aligned_arrow.num_rows > 0:
+                        tx.append(aligned_arrow, snapshot_properties=props)
+                break
+            except CommitFailedException:
+                if attempt >= pywriter._max_commit_retries - 1:
+                    raise
+                check_publish_fence(mutation=True)
+                delay = min(
+                    pywriter._retry_cap_seconds,
+                    pywriter._retry_base_seconds * (2**attempt),
+                )
+                if hold_deadline is not None and time.monotonic() + delay >= hold_deadline:
+                    raise C1LockHoldOverrun(
+                        "C1 publication exceeded its writer lock hold deadline"
+                    )
+                pywriter._sleep(delay)
+                check_publish_fence(mutation=True)
+        check_publish_fence(mutation=True)
+
+    return {
+        "generation": generation,
+        "seasons": len(affected),
+        "rows": len(replacements),
+    }
+
+
 def refresh(
     manager, *, first_day=None, last_day=None, writer_lock=None, stage_manager=None,
 ):
@@ -924,6 +2005,15 @@ def refresh(
     ``manager`` and must never take a lease: a refresh manager refuses lease-free
     mutations once it has published, which would doom every retry.
     """
+    pywriter = _resolve_pyiceberg_writer(manager)
+    if pywriter is not None:
+        return _refresh_pyiceberg(
+            manager,
+            pywriter,
+            first_day=first_day,
+            last_day=last_day,
+            writer_lock=writer_lock,
+        )
     bootstrap = first_day is not None
     staging = stage_manager or manager
     if bootstrap and writer_lock is not None:
@@ -1121,55 +2211,25 @@ def run_refresh(**context):
     if conf:
         raise ValueError("C1 bootstrap is manual and requires an approved window")
     wait_for_wave()
-    from scrapers.fotmob.trino_instrumentation import FotMobTrinoTableManager
+    from scrapers.fotmob.trino_instrumentation import FotMobIcebergWriter
+    from scrapers.fotmob.writer_lock import WriterLockBusy
 
-    def build_manager():
-        # Day/checkpoint rows have nullable MERGE keys matched with IS NOT DISTINCT
-        # FROM; disable dynamic filtering for these C1 joins.
-        return FotMobTrinoTableManager(
-            source="fotmob:c1-inputs",
-            session_properties={
-                "query_max_run_time": "300s",
-                "query_max_execution_time": "300s",
-                "enable_dynamic_filtering": "false",
-            },
-        )
-
-    def _close_manager_quietly(mgr) -> None:
-        if mgr is None:
-            return
-        closer = getattr(mgr, "close", None)
-        if callable(closer):
-            try:
-                closer()
-            except Exception:
-                pass
-
-    manager = None
-    staging = None
-    try:
-        manager = build_manager()
-        # Candidate staging is private to the run and never leases. A refresh
-        # manager refuses lease-free mutations after its first publication.
-        staging = build_manager()
-        # A saturated wave lane can keep moving MATCHES/PAYLOADS metadata through
-        # every pin bracket, and a concurrent C1 run can publish under a lost
-        # lease; the failed attempt publishes nothing, so retry from freshly pinned
-        # snapshots instead of burning the whole slot. The task deadline still
-        # bounds the loop.
-        attempts = C1_REFRESH_ATTEMPTS
-        while True:
-            attempts -= 1
-            try:
-                return refresh(
-                    manager, writer_lock=build_writer_lock(), stage_manager=staging,
-                )
-            except RuntimeError as error:
-                message = str(error)
-                if attempts <= 0 or not (
-                    "snapshots changed" in message or "checkpoint changed" in message
-                ):
-                    raise
-    finally:
-        _close_manager_quietly(staging)
-        _close_manager_quietly(manager)
+    writer = FotMobIcebergWriter(run_id="c1-inputs")
+    # A concurrent C1 run can publish under a lost lease or an expired snapshot
+    # pin; the failed attempt publishes nothing, so retry from freshly pinned
+    # snapshots instead of burning the whole slot.
+    attempts = C1_REFRESH_ATTEMPTS
+    while True:
+        attempts -= 1
+        try:
+            return refresh(
+                writer, writer_lock=build_writer_lock(),
+            )
+        except WriterLockBusy:
+            raise
+        except RuntimeError as error:
+            message = str(error)
+            if attempts <= 0 or not (
+                "snapshots changed" in message or "checkpoint changed" in message
+            ):
+                raise

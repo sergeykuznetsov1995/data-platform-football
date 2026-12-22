@@ -228,22 +228,34 @@ class TestSlowLog:
 
 @pytest.mark.unit
 class TestWriter:
-    def test_writer_builds_instrumented_manager_once(self, monkeypatch):
+    def test_writer_builds_pyiceberg_writer_once(self, monkeypatch, tmp_path):
+        from pyiceberg.catalog.sql import SqlCatalog
+        from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+
         monkeypatch.delenv("TRINO_PASSWORD", raising=False)
-        writer = FotMobIcebergWriter(run_id="fotmob-hist-2019-uefa")
+        wh = tmp_path / "wh"
+        wh.mkdir()
+        cat = SqlCatalog(
+            "fotmob_test",
+            **{"uri": f"sqlite:///{tmp_path / 'cat.db'}", "warehouse": f"file://{wh}"},
+        )
+        writer = FotMobIcebergWriter(
+            run_id="fotmob-hist-2019-uefa",
+            catalog_factory=lambda: cat,
+        )
 
-        manager = writer._get_trino_manager()
+        pywriter = writer._get_pyiceberg_writer()
 
-        assert isinstance(manager, FotMobTrinoTableManager)
-        assert manager._source == "fotmob:history:fotmob-hist-2019-uefa"
-        assert writer._get_trino_manager() is manager
+        assert isinstance(pywriter, PyIcebergBronzeWriter)
+        assert writer.source == "fotmob:history:fotmob-hist-2019-uefa"
+        assert writer._get_pyiceberg_writer() is pywriter
 
     def test_writer_keeps_the_default_catalog(self, monkeypatch):
         monkeypatch.delenv("TRINO_PASSWORD", raising=False)
         writer = FotMobIcebergWriter(run_id="run-1")
 
         assert writer.catalog == "iceberg"
-        assert writer._get_trino_manager().catalog == "iceberg"
+        assert writer.source == "fotmob:current:run-1"
 
 
 @pytest.mark.unit
