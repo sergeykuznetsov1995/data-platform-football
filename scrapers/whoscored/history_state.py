@@ -13,7 +13,7 @@ import sqlite3
 import uuid
 from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from .catalog import CLASS_A_TOURNAMENT_IDS, PROBE_SCOPE_SPECS, CatalogSeason
 from .domain import SeasonFormat, base_season_id
@@ -25,8 +25,10 @@ COOLDOWN_SECONDS = 3600
 DEFERRED_REFRESH_SECONDS = 24 * 3600
 # Longer than the task's 45-minute execution timeout, including kill grace.
 LEASE_SECONDS = 3600
-# After browser-level Cloudflare evidence only worker 0 keeps working (#1481).
-DEGRADED_SECONDS = 3600
+# After unsolved browser-level Cloudflare evidence only worker 0 keeps working (#1481, #1488).
+DEGRADED_SECONDS = 900
+# Warm cookie reuse TTL per opaque proxy member hash.
+PROXY_COOKIE_TTL_SECONDS = 1200.0
 # Content-addressed roster cache fallback TTL, staggered across scopes (24-25h).
 ROSTER_CACHE_SECONDS = 24 * 3600
 ROSTER_CACHE_JITTER_SECONDS = 3600
@@ -182,6 +184,13 @@ class HistoryState:
                 "bad_until REAL NOT NULL, "
                 "failures INTEGER NOT NULL DEFAULT 0, "
                 "last_error TEXT NOT NULL DEFAULT '')"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS proxy_cookies ("
+                "member_hash TEXT PRIMARY KEY, "
+                "cookies_json TEXT NOT NULL, "
+                "user_agent TEXT NOT NULL DEFAULT '', "
+                "updated_at REAL NOT NULL)"
             )
 
     @contextmanager
@@ -426,3 +435,73 @@ class HistoryState:
                 (float(now),),
             ).fetchall()
         return {str(r[0]) for r in rows}
+
+    def get_proxy_cookies(
+        self,
+        member_hash: str,
+        *,
+        now: float,
+        ttl_seconds: float = PROXY_COOKIE_TTL_SECONDS,
+    ) -> tuple[list[dict[str, Any]], str] | None:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT cookies_json, user_agent, updated_at FROM proxy_cookies "
+                "WHERE member_hash=?",
+                (member_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        updated_at = float(row[2])
+        if float(now) - updated_at >= float(ttl_seconds):
+            return None
+        try:
+            decoded = json.loads(row[0])
+        except Exception:
+            return None
+        if not isinstance(decoded, list):
+            return None
+        cookies = [dict(c) for c in decoded if isinstance(c, dict) and c.get("name")]
+        if not cookies:
+            return None
+        return cookies, str(row[1] or "")
+
+    def put_proxy_cookies(
+        self,
+        member_hash: str,
+        cookies: Any,
+        *,
+        user_agent: str = "",
+        now: float,
+    ) -> None:
+        sanitized: list[dict[str, str]] = []
+        for item in cookies or ():
+            if not isinstance(item, dict) and not hasattr(item, "get"):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            entry: dict[str, str] = {
+                "name": name,
+                "value": str(item.get("value", "")),
+            }
+            if item.get("domain"):
+                entry["domain"] = str(item["domain"])
+            if item.get("path"):
+                entry["path"] = str(item["path"])
+            sanitized.append(entry)
+        if not sanitized:
+            return
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO proxy_cookies(member_hash, cookies_json, user_agent, updated_at) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(member_hash) DO UPDATE SET "
+                "cookies_json=excluded.cookies_json, "
+                "user_agent=excluded.user_agent, "
+                "updated_at=excluded.updated_at",
+                (member_hash, json.dumps(sanitized), str(user_agent or "").strip(), float(now)),
+            )
+
+    def clear_proxy_cookies(self, member_hash: str) -> None:
+        with self._connect() as con:
+            con.execute("DELETE FROM proxy_cookies WHERE member_hash=?", (member_hash,))

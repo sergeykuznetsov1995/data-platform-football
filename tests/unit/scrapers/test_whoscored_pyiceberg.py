@@ -2574,3 +2574,46 @@ def test_pyiceberg_filtered_batch_counts_identities_and_legacy_check(tmp_path):
         source="whoscored",
     )
     assert repo.has_physical_legacy_rows("ENG-Premier League", "2526") is True
+
+
+def test_whoscored_writer_append_arrow_fast_path_handles_nullable_float_ints(tmp_path):
+    from unittest.mock import patch
+
+    repo = _make_repo(tmp_path)
+    df = pd.DataFrame(
+        [
+            {"league": "L1", "season": "2526", "game_id": 10, "minute": 1.0, "label": "goal"},
+            {"league": "L1", "season": "2526", "game_id": 11, "minute": float("nan"), "label": "card"},
+        ]
+    )
+    contracts = {
+        "league": "VARCHAR",
+        "season": "VARCHAR",
+        "game_id": "BIGINT",
+        "minute": "BIGINT",
+        "label": "VARCHAR",
+        "_source": "VARCHAR",
+        "_ingested_at": "TIMESTAMP(6)",
+        "_batch_id": "VARCHAR",
+    }
+    with patch.object(
+        repo.writer,
+        "commit_arrow_append",
+        wraps=repo.writer.commit_arrow_append,
+    ) as arrow_spy:
+        repo.writer.write_dataframe(
+            df,
+            database="bronze",
+            table="whoscored_arrow_fast",
+            partition_spec=[("league", "identity"), ("season", "identity")],
+            mode="append",
+            column_contracts=contracts,
+        )
+    arrow_spy.assert_called_once()
+    rows = repo.writer.scan_keys(
+        "bronze", "whoscored_arrow_fast", ("game_id", "minute", "label")
+    ).to_pylist()
+    assert sorted(rows, key=lambda r: r["game_id"]) == [
+        {"game_id": 10, "minute": 1, "label": "goal"},
+        {"game_id": 11, "minute": None, "label": "card"},
+    ]

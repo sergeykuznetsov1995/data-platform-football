@@ -6212,3 +6212,84 @@ def test_repeated_direct_403_after_browser_replay_rotates_member(monkeypatch, tm
     assert r3.route is TransportRoute.DIRECT_HTTP
     assert len(seen) == 2
     assert transport.stats.pool_rotations_cloudflare >= 1
+
+
+@pytest.mark.unit
+def test_warm_proxy_cookies_reused_across_transports_and_cleared_on_403(monkeypatch, tmp_path):
+    import sqlite3
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    fs1 = FakeFSClient(
+        {
+            "html": OK_HTML.decode(),
+            "status": 200,
+            "cookies": [{"name": "cf_clearance", "value": "warm-tok", "domain": ".whoscored.com"}],
+            "userAgent": "WarmUA/1.0",
+        }
+    )
+    t1, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs1,
+        pool_size=1,
+        attempts=2,
+    )
+    r1 = t1.fetch("https://www.whoscored.com/Matches/10/Live")
+    assert r1.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert t1.stats.browser_cloudflare_unsolved == 0
+    assert t1.stats.failures["cloudflare"] == 1
+
+    # Raw proxy URL / credentials never stored in SQLite proxy_cookies.
+    con = sqlite3.connect(state_db)
+    dumped = str(con.execute("SELECT member_hash, cookies_json FROM proxy_cookies").fetchall())
+    con.close()
+    assert "poolu" not in dumped
+    assert "poolpw" not in dumped
+    assert "pool.example.io" not in dumped
+    assert "pool:" in dumped
+
+    # Second transport restores warm cookie + UA and succeeds via direct HTTP with 0 browser calls.
+    import requests as _requests
+
+    s2 = FakeHTTPSession(FakeHTTPResponse())
+    s2.cookies = _requests.cookies.RequestsCookieJar()
+    s2.headers = {}
+    fs2 = FakeFSClient(UNSOLVED_CHALLENGE)
+    t2, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [s2],
+        fs2,
+        pool_size=1,
+        attempts=2,
+    )
+    r2 = t2.fetch("https://www.whoscored.com/Matches/11/Live")
+    assert r2.route is TransportRoute.DIRECT_HTTP
+    assert len(fs2.get_calls) == 0
+    assert s2.cookies.get("cf_clearance") == "warm-tok"
+    assert s2.headers["User-Agent"] == "WarmUA/1.0"
+
+    # Cached cookie 403 clears stored cookie entry before FlareSolverr retries.
+    t3, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        FakeFSClient(FlareSolverrCFChallengeFailed("Cloudflare challenge not solved")),
+        pool_size=1,
+        attempts=1,
+    )
+    assert t3._loaded_cached_cookies is True
+    with pytest.raises(transport_module.CloudflareChallenge):
+        t3.fetch("https://www.whoscored.com/Matches/12/Live")
+    assert t3.stats.browser_cloudflare_unsolved == 1
+    assert t3._loaded_cached_cookies is False
+    con = sqlite3.connect(state_db)
+    remaining = con.execute("SELECT COUNT(*) FROM proxy_cookies").fetchone()[0]
+    con.close()
+    assert remaining == 0

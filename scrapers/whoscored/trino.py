@@ -736,6 +736,13 @@ class WhoScoredWriter(IcebergWriter):
     ) -> WriteResult:
         return self._get_pyiceberg_writer().commit_batch(rows, spec)
 
+    def commit_arrow_append(
+        self,
+        arrow_table: pa.Table,
+        spec: WriteSpec,
+    ) -> WriteResult:
+        return self._get_pyiceberg_writer().commit_arrow_append(arrow_table, spec)
+
     def _add_metadata_columns(
         self, df: pd.DataFrame, source: str, batch_id: str | None = None
     ) -> pd.DataFrame:
@@ -881,6 +888,41 @@ class WhoScoredWriter(IcebergWriter):
             partition_spec=partition_spec,
         )
         target_pa_schema = schema_to_pyarrow(target.schema())
+
+        if effective_mode == "append" and not effective_nk and not replace_partitions:
+            import pyarrow.compute as pc
+
+            for field in target_pa_schema:
+                if field.name not in arrow_table.column_names:
+                    continue
+                col = arrow_table.column(field.name)
+                if pa.types.is_integer(field.type) and pa.types.is_floating(col.type):
+                    cleaned = pc.if_else(
+                        pc.fill_null(pc.is_nan(col), False),
+                        pa.scalar(None, type=col.type),
+                        col,
+                    )
+                    casted = pc.cast(cleaned, field.type, safe=True)
+                    idx = arrow_table.schema.get_field_index(field.name)
+                    arrow_table = arrow_table.set_column(idx, field.name, casted)
+            self.commit_arrow_append(
+                arrow_table,
+                WriteSpec(
+                    database=database,
+                    table=table,
+                    mode="append",
+                    natural_key=(),
+                    scope_filter=dict(scope_filter or {}),
+                    source=effective_source,
+                    batch_id=batch_id,
+                    min_replace_ratio=min_replace_ratio,
+                    allow_empty_replace=allow_empty_replace,
+                    dedup_policy=dedup_policy,
+                    compare_ignore_columns=compare_ignore_columns,
+                ),
+            )
+            return f"{self.catalog}.{database}.{table}"
+
         normalized_rows = normalize_rows_for_arrow_schema(
             arrow_table.to_pylist(),
             target_pa_schema,

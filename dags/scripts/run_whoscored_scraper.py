@@ -1774,12 +1774,16 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
             runner_scope = _scope_value(scope)
             _collect_traffic(report, runner_scope, service)
             traffic = report["traffic_by_scope"].get(runner_scope.spec)
-            failures = traffic.get("failures") if isinstance(traffic, Mapping) else None
-            # Owner decision: any Cloudflare challenge, even one the browser
-            # solved, cuts history to one worker.
-            if isinstance(failures, Mapping) and failures.get("cloudflare"):
+            # Cut history to one worker only on unsolved browser-level Cloudflare evidence;
+            # routine direct HTTP 403s solved by FlareSolverr stay at full width (#1488).
+            browser_unsolved = (
+                traffic.get("browser_cloudflare_unsolved", 0)
+                if isinstance(traffic, Mapping)
+                else 0
+            )
+            if isinstance(browser_unsolved, (int, float)) and browser_unsolved > 0:
                 checkpoint.trip_degraded(now=time.time())
-                logger.warning("WhoScored history: Cloudflare challenge; one worker for %d s",
+                logger.warning("WhoScored history: unsolved browser Cloudflare challenge; one worker for %d s",
                                history_state.DEGRADED_SECONDS)
 
         flag = {"read_at": float("-inf"), "degraded": False}
