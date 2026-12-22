@@ -960,3 +960,84 @@ def test_cli_lease_mode_and_max_runtime_validation(tmp_path: Path):
                 "--dry-run",
             ]
         )
+
+
+def test_shared_403_counts_per_lease_generation_not_concurrent_threads(tmp_path: Path):
+    pywriter = _make_pywriter(tmp_path)
+    raw_store = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw_403"))
+    b1 = (FIXTURES / "heatmap_single_point.json").read_bytes()
+    plans = [
+        MatchHeatmapPlan("SS-17", "2627", "17", "76986", str(2000 + i), ("10", "20"))
+        for i in range(3)
+    ]
+
+    # Barrier synchronizes all 3 worker threads inside lease-1 so all 3 receive HTTP 403 simultaneously.
+    provider = _FakeLeaseProvider(bytes_per_close=500)
+    barrier = threading.Barrier(3, timeout=5.0)
+    lock = threading.Lock()
+    lease1_calls = {"n": 0}
+
+    def _session_factory(_imp: str, _to: float):
+        def _handler(_url: str):
+            with lock:
+                cur_lease = provider.acquired[-1].lease_id
+                if cur_lease == "lease-1":
+                    lease1_calls["n"] += 1
+            if cur_lease == "lease-1":
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                return _FakeResponse(403, b'{"error":{"code":403}}')
+            return _FakeResponse(200, b1)
+
+        return _FakeSession(_handler)
+
+    shared = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=50_000,
+        per_lease_max_bytes=25_000,
+        max_consecutive_403=3,
+        max_attempts=3,
+        run_id="run-403-gen",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider,
+        session_factory=_session_factory,
+        sleeper=lambda _s: None,
+        clock=lambda: provider.now,
+    )
+    summary = run_heatmap_collection(
+        plans,
+        raw_store=raw_store,
+        shared_transport=shared,
+        pyiceberg_writer=pywriter,
+        workers=3,
+    )
+    assert summary.matches_completed == 3
+    assert summary.matches_failed == 0
+    assert summary.halted_reason is None
+    assert summary.http_403 == 3
+    assert summary.ok_200 == 6
+    assert len(provider.closed_ids) == 2
+
+    # 3 distinct consecutive lease generations with 403 MUST still trip the circuit breaker.
+    provider_trip = _FakeLeaseProvider(bytes_per_close=200)
+    tr_trip = SafariLeaseHeatmapTransport(
+        control_url="http://sofascore_gw_players:8899",
+        control_token="t" * 32,
+        budget_cap_bytes=50_000,
+        max_consecutive_403=3,
+        max_attempts=3,
+        run_id="run-403-trip",
+        rate_limiter=HeatmapRateLimiter(600),
+        lease_provider=provider_trip,
+        session_factory=lambda _i, _t: _FakeSession(
+            lambda _u: _FakeResponse(200, b'{"error":{"code":403,"reason":"challenge"}}')
+        ),
+        sleeper=lambda _s: None,
+        clock=lambda: provider_trip.now,
+    )
+    with pytest.raises(HeatmapCircuitOpenError):
+        tr_trip.fetch_player_heatmap("2000", "10")
+    assert len(provider_trip.closed_ids) == 3
