@@ -6,6 +6,7 @@ are pinned, so failed/partial work never becomes a complete measurement.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -1543,6 +1544,126 @@ def _c1_scan_existing_touched(
     return rows
 
 
+def _c1_scan_snapshot_for_ids(
+    tbl,
+    table_name: str,
+    snapshot_id: int,
+    columns: tuple[str, ...],
+    id_col: str,
+    target_ids,
+    *,
+    partition_filter=None,
+    check_fn=None,
+) -> list[dict]:
+    """Single-pass snapshot scan pruned by Iceberg column bounds and filtered in Arrow."""
+    from pyiceberg.conversions import from_bytes
+
+    target_str_set = {str(v) for v in target_ids if v is not None}
+    if not target_str_set:
+        return []
+    sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
+    schema = tbl.schema()
+    available = {field.name for field in schema.fields}
+    if id_col not in available:
+        return []
+    coerced_values = {
+        coerced
+        for raw_s in target_str_set
+        if (coerced := _c1_try_coerce_id_for_field(tbl, id_col, raw_s)) is not None
+    }
+    if not coerced_values:
+        return []
+    match_str_set = {str(v) for v in coerced_values}
+    try:
+        coerced_sorted = sorted(coerced_values)
+    except TypeError:
+        coerced_sorted = None
+
+    out_present = tuple(col for col in columns if col in available)
+    missing = [col for col in columns if col not in available]
+    scan_cols = tuple(dict.fromkeys([*out_present, id_col]))
+    id_field = schema.find_field(id_col)
+    id_fid = id_field.field_id
+    id_ftype = id_field.field_type
+
+    if check_fn is not None:
+        check_fn(mutation=False)
+    scan = (
+        tbl.scan(row_filter=partition_filter, selected_fields=scan_cols, snapshot_id=sid)
+        if partition_filter is not None
+        else tbl.scan(selected_fields=scan_cols, snapshot_id=sid)
+    )
+    tasks = list(scan.plan_files())
+    if not tasks:
+        return []
+    if check_fn is not None:
+        check_fn(mutation=False)
+
+    if coerced_sorted is None:
+        kept_tasks = tasks
+    else:
+        kept_tasks = []
+        for task in tasks:
+            df = task.file
+            lows = df.lower_bounds or {}
+            highs = df.upper_bounds or {}
+            raw_lo = lows.get(id_fid)
+            raw_hi = highs.get(id_fid)
+            if raw_lo is None or raw_hi is None:
+                kept_tasks.append(task)
+                continue
+            try:
+                lo = from_bytes(id_ftype, raw_lo)
+                hi = from_bytes(id_ftype, raw_hi)
+                if lo > hi:
+                    kept_tasks.append(task)
+                    continue
+                pos = bisect.bisect_left(coerced_sorted, lo)
+                if pos < len(coerced_sorted) and coerced_sorted[pos] <= hi:
+                    kept_tasks.append(task)
+            except Exception:
+                kept_tasks.append(task)
+
+    if not kept_tasks:
+        return []
+
+    rows: list[dict] = []
+    try:
+        for batch in stream_pyiceberg_tasks(
+            tbl,
+            kept_tasks,
+            scan_cols,
+            row_filter=partition_filter,
+            check_fn=(lambda: check_fn(mutation=False)) if check_fn is not None else None,
+            parquet_row_threshold=100_000,
+        ):
+            if batch.num_rows == 0:
+                continue
+            id_vals = batch.column(id_col).to_pylist()
+            match_idxs = [
+                i
+                for i, val in enumerate(id_vals)
+                if val is not None and (val in coerced_values or str(val) in match_str_set)
+            ]
+            if not match_idxs:
+                continue
+            matched = batch.take(pa.array(match_idxs, type=pa.int32()))
+            if out_present:
+                batch_rows = matched.select(list(out_present)).to_pylist()
+            else:
+                batch_rows = [{} for _ in range(matched.num_rows)]
+            if missing:
+                for row in batch_rows:
+                    for col in missing:
+                        row.setdefault(col, None)
+            rows.extend(batch_rows)
+    finally:
+        pa.default_memory_pool().release_unused()
+    if check_fn is not None:
+        check_fn(mutation=False)
+    return rows
+
+
 def _c1_scan_snapshot(tbl, table_name: str, snapshot_id: int, columns: tuple[str, ...], *, row_filter=None, check_fn=None):
     sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
     available = {field.name for field in tbl.schema().fields}
@@ -2105,35 +2226,21 @@ def _refresh_pyiceberg(
                 new_ids = ids - reverse_searched_ids
                 if new_ids:
                     matches_tbl = source_tables[MATCHES]
-                    coerced_ids = sorted(
-                        {
-                            coerced
-                            for mid in new_ids
-                            if (
-                                coerced := _c1_try_coerce_id_for_field(
-                                    matches_tbl, "match_id", mid
-                                )
-                            )
-                            is not None
-                        },
-                        key=str,
-                    )
-                    for idx in range(0, len(coerced_ids), _PYICEBERG_ID_CHUNK):
-                        chunk = coerced_ids[idx : idx + _PYICEBERG_ID_CHUNK]
-                        for r in _c1_scan_snapshot(
-                            matches_tbl,
-                            MATCHES,
-                            before[MATCHES],
-                            ("competition_id", "source_season_key"),
-                            row_filter=In("match_id", chunk),
-                            check_fn=check_authority,
-                        ):
-                            pair = (
-                                str(r["competition_id"]),
-                                str(r["source_season_key"]),
-                            )
-                            if pair in all_pairs:
-                                affected.add(pair)
+                    for r in _c1_scan_snapshot_for_ids(
+                        matches_tbl,
+                        MATCHES,
+                        before[MATCHES],
+                        ("competition_id", "source_season_key"),
+                        "match_id",
+                        new_ids,
+                        check_fn=check_authority,
+                    ):
+                        pair = (
+                            str(r["competition_id"]),
+                            str(r["source_season_key"]),
+                        )
+                        if pair in all_pairs:
+                            affected.add(pair)
                     for _, cid, sk, mid in _get_target_inputs():
                         if mid in new_ids:
                             affected.add((cid, sk))
@@ -2298,76 +2405,59 @@ def _refresh_pyiceberg(
         if candidates:
             cand_mids_str = sorted({c["match_id"] for c in candidates})
             payloads_tbl = source_tables[PAYLOADS]
-            coerced_payload_mids = sorted(
-                {
-                    coerced
-                    for mid_s in cand_mids_str
-                    if (
-                        coerced := _c1_try_coerce_id_for_field(
-                            payloads_tbl, "match_id", mid_s
-                        )
-                    )
-                    is not None
-                },
-                key=str,
-            )
             payload_first_ingested: dict[str, datetime] = {}
-            for idx in range(0, len(coerced_payload_mids), _PYICEBERG_ID_CHUNK):
-                chunk = coerced_payload_mids[idx : idx + _PYICEBERG_ID_CHUNK]
-                for r in _c1_scan_snapshot(
-                    payloads_tbl,
-                    PAYLOADS,
-                    before[PAYLOADS],
-                    ("match_id", "_ingested_at"),
-                    row_filter=In("match_id", chunk),
-                    check_fn=check_authority,
-                ):
-                    mid_s = str(r.get("match_id"))
-                    ing = _c1_naive_utc(r.get("_ingested_at"))
-                    if ing is None:
-                        continue
-                    prev_ing = payload_first_ingested.get(mid_s)
-                    if prev_ing is None or ing < prev_ing:
-                        payload_first_ingested[mid_s] = ing
+            for r in _c1_scan_snapshot_for_ids(
+                payloads_tbl,
+                PAYLOADS,
+                before[PAYLOADS],
+                ("match_id", "_ingested_at"),
+                "match_id",
+                cand_mids_str,
+                check_fn=check_authority,
+            ):
+                mid_s = str(r.get("match_id"))
+                ing = _c1_naive_utc(r.get("_ingested_at"))
+                if ing is None:
+                    continue
+                prev_ing = payload_first_ingested.get(mid_s)
+                if prev_ing is None or ing < prev_ing:
+                    payload_first_ingested[mid_s] = ing
 
             manifest_tbl = source_tables[MANIFEST]
             na_runs_by_mid: dict[str, set[str]] = {}
             na_min_ts: dict[str, datetime] = {}
             na_max_ts: dict[str, datetime] = {}
             succ_by_mid: Counter[str] = Counter()
-            for idx in range(0, len(cand_mids_str), _PYICEBERG_ID_CHUNK):
-                chunk = cand_mids_str[idx : idx + _PYICEBERG_ID_CHUNK]
-                for r in _c1_scan_snapshot(
-                    manifest_tbl,
-                    MANIFEST,
-                    before[MANIFEST],
-                    ("entity_id", "status", "error_code", "run_id", "completed_at"),
-                    row_filter=And(
-                        EqualTo("target_type", "match"),
-                        In("entity_id", chunk),
-                    ),
-                    check_fn=check_authority,
+            for r in _c1_scan_snapshot_for_ids(
+                manifest_tbl,
+                MANIFEST,
+                before[MANIFEST],
+                ("entity_id", "status", "error_code", "run_id", "completed_at"),
+                "entity_id",
+                cand_mids_str,
+                partition_filter=EqualTo("target_type", "match"),
+                check_fn=check_authority,
+            ):
+                mid_s = str(r.get("entity_id"))
+                st = r.get("status")
+                if st == "success":
+                    succ_by_mid[mid_s] += 1
+                elif (
+                    st == "not_available"
+                    and r.get("error_code") == "source_data_not_found"
                 ):
-                    mid_s = str(r.get("entity_id"))
-                    st = r.get("status")
-                    if st == "success":
-                        succ_by_mid[mid_s] += 1
-                    elif (
-                        st == "not_available"
-                        and r.get("error_code") == "source_data_not_found"
-                    ):
-                        if r.get("run_id") is not None:
-                            na_runs_by_mid.setdefault(mid_s, set()).add(
-                                str(r["run_id"])
-                            )
-                        comp_dt = _c1_naive_utc(r.get("completed_at"))
-                        if comp_dt is not None:
-                            prev_min = na_min_ts.get(mid_s)
-                            if prev_min is None or comp_dt < prev_min:
-                                na_min_ts[mid_s] = comp_dt
-                            prev_max = na_max_ts.get(mid_s)
-                            if prev_max is None or comp_dt > prev_max:
-                                na_max_ts[mid_s] = comp_dt
+                    if r.get("run_id") is not None:
+                        na_runs_by_mid.setdefault(mid_s, set()).add(
+                            str(r["run_id"])
+                        )
+                    comp_dt = _c1_naive_utc(r.get("completed_at"))
+                    if comp_dt is not None:
+                        prev_min = na_min_ts.get(mid_s)
+                        if prev_min is None or comp_dt < prev_min:
+                            na_min_ts[mid_s] = comp_dt
+                        prev_max = na_max_ts.get(mid_s)
+                        if prev_max is None or comp_dt > prev_max:
+                            na_max_ts[mid_s] = comp_dt
 
             cand_mid_set = set(cand_mids_str)
             raw_by_mid: dict[str, list[dict]] = {}
