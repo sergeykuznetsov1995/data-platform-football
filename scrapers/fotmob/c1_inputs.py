@@ -18,7 +18,14 @@ from functools import reduce
 from urllib.parse import quote
 from uuid import uuid4
 
-from scrapers.fotmob.repository import LEGACY_PARSER_VERSION, PARSER_VERSION
+import pyarrow as pa
+import pyarrow.compute as pc
+
+from scrapers.fotmob.repository import (
+    LEGACY_PARSER_VERSION,
+    PARSER_VERSION,
+    stream_pyiceberg_tasks,
+)
 
 PREFIX = "iceberg.bronze."
 TABLE = PREFIX + "fotmob_c1_inputs"
@@ -1052,25 +1059,529 @@ def _c1_pair_filter_chunks(tbl, pairs):
     ]
 
 
+def _c1_summary_int(props, key: str) -> int | None:
+    raw = props.get(key)
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pyiceberg_classify_ancestry(tbl, old_sid: int, new_sid: int):
+    """Classify snapshot ancestry from old_sid to new_sid, or return None.
+
+    Mirrors Trino ``_append_only_ancestry``: pure ``replace`` commits with
+    equal added/deleted record counts and zero delete files preserve logical
+    rows, while ``append`` commits without interleaved rewrites expose exact
+    added data files.
+    """
+    old_pin = _require_pyiceberg_snapshot(tbl, "table", old_sid)
+    new_pin = _require_pyiceberg_snapshot(tbl, "table", new_sid)
+    if old_pin == new_pin:
+        return {"appends": {}, "rewrites": set(), "interleaved": False}
+    old_snap = tbl.snapshot_by_id(old_pin)
+    if old_snap is None:
+        return None
+    expected_schema_id = old_snap.schema_id
+
+    appends: dict[int, tuple[int, int]] = {}
+    rewrites: set[int] = set()
+    visited: set[int] = set()
+    interleaved = False
+    sid: int | None = new_pin
+    steps = 0
+    while sid != old_pin:
+        if sid is None or sid in visited or steps >= 1024:
+            return None
+        visited.add(sid)
+        steps += 1
+        snap = tbl.snapshot_by_id(sid)
+        if snap is None or snap.summary is None:
+            return None
+        if snap.schema_id != expected_schema_id:
+            return None
+        op_raw = snap.summary.operation
+        op = (
+            op_raw.value.lower()
+            if hasattr(op_raw, "value")
+            else str(op_raw).lower()
+        )
+        props = snap.summary.additional_properties or {}
+        for del_key in (
+            "added-delete-files",
+            "deleted-delete-files",
+            "added-position-deletes",
+            "deleted-position-deletes",
+            "added-equality-deletes",
+            "deleted-equality-deletes",
+        ):
+            val = _c1_summary_int(props, del_key)
+            if val is not None and val != 0:
+                return None
+
+        if op == "replace":
+            added_files = _c1_summary_int(props, "added-data-files")
+            deleted_files = _c1_summary_int(props, "deleted-data-files")
+            added_rows = _c1_summary_int(props, "added-records")
+            deleted_rows = _c1_summary_int(props, "deleted-records")
+            if (
+                deleted_files is None
+                or deleted_files <= 0
+                or added_rows is None
+                or added_rows < 0
+                or deleted_rows is None
+                or added_rows != deleted_rows
+                or (added_files is not None and added_files < 1 and added_rows != 0)
+            ):
+                return None
+            rewrites.add(sid)
+        elif op == "append":
+            added_files = _c1_summary_int(props, "added-data-files")
+            added_rows = _c1_summary_int(props, "added-records")
+            deleted_files = _c1_summary_int(props, "deleted-data-files") or 0
+            deleted_rows = _c1_summary_int(props, "deleted-records") or 0
+            if (
+                added_files is None
+                or added_files < 1
+                or added_rows is None
+                or added_rows < 0
+                or deleted_files != 0
+                or deleted_rows != 0
+            ):
+                return None
+            appends[sid] = (added_files, added_rows)
+            if rewrites:
+                interleaved = True
+        else:
+            return None
+        sid = snap.parent_snapshot_id
+    return {"appends": appends, "rewrites": rewrites, "interleaved": interleaved}
+
+
+def _c1_identity_partition_indexes(tbl, spec_id: int, col_names: Sequence[str]) -> dict[str, int]:
+    from pyiceberg.transforms import IdentityTransform
+
+    spec = tbl.specs().get(spec_id)
+    if spec is None:
+        return {}
+    schema = tbl.schema()
+    wanted = set(col_names)
+    indexes: dict[str, int] = {}
+    for pos, pfield in enumerate(spec.fields):
+        if not isinstance(pfield.transform, IdentityTransform):
+            continue
+        try:
+            src_name = schema.find_field(pfield.source_id).name
+        except Exception:
+            continue
+        if src_name in wanted:
+            indexes[src_name] = pos
+    return indexes
+
+
+def _c1_arrow_scan_tasks(tbl, tasks, selected_cols: Sequence[str]):
+    if not tasks:
+        return []
+    available = {field.name for field in tbl.schema().fields}
+    present = tuple(dict.fromkeys(col for col in selected_cols if col in available))
+    if not present:
+        return []
+    return list(
+        stream_pyiceberg_tasks(
+            tbl,
+            tasks,
+            present,
+            parquet_row_threshold=100_000,
+        )
+    )
+
+
+def _c1_scan_snapshot_for_pairs(
+    tbl,
+    table_name: str,
+    snapshot_id: int,
+    columns: tuple[str, ...],
+    pairs,
+    *,
+    check_fn=None,
+) -> list[dict]:
+    from pyiceberg.expressions import AlwaysTrue
+
+    sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
+    pair_set = {(str(cid), str(sk)) for cid, sk in pairs}
+    if not pair_set:
+        return []
+    available = {field.name for field in tbl.schema().fields}
+    present = tuple(dict.fromkeys(col for col in columns if col in available))
+    missing = [col for col in columns if col not in available]
+    if check_fn is not None:
+        check_fn(mutation=False)
+
+    tasks = list(
+        tbl.scan(
+            row_filter=AlwaysTrue(),
+            selected_fields=present or ("competition_id",),
+            snapshot_id=sid,
+        ).plan_files()
+    )
+    if check_fn is not None:
+        check_fn(mutation=False)
+
+    pruned_tasks = []
+    unpruned_tasks = []
+    spec_idx_cache: dict[int, tuple[int, int] | None] = {}
+    for task in tasks:
+        spec_id = task.file.spec_id
+        if spec_id not in spec_idx_cache:
+            idxs = _c1_identity_partition_indexes(
+                tbl, spec_id, ("competition_id", "source_season_key")
+            )
+            spec_idx_cache[spec_id] = (
+                (idxs["competition_id"], idxs["source_season_key"])
+                if "competition_id" in idxs and "source_season_key" in idxs
+                else None
+            )
+        pair_pos = spec_idx_cache[spec_id]
+        if pair_pos is not None:
+            part = task.file.partition
+            cid_val = part[pair_pos[0]]
+            sk_val = part[pair_pos[1]]
+            if ("" if cid_val is None else str(cid_val), "" if sk_val is None else str(sk_val)) in pair_set:
+                pruned_tasks.append(task)
+        else:
+            unpruned_tasks.append(task)
+
+    rows: list[dict] = []
+    try:
+        if pruned_tasks:
+            if not present:
+                for batch in _c1_arrow_scan_tasks(tbl, pruned_tasks, ("competition_id",)):
+                    if check_fn is not None:
+                        check_fn(mutation=False)
+                    rows.extend({col: None for col in columns} for _ in range(batch.num_rows))
+            else:
+                for batch in _c1_arrow_scan_tasks(tbl, pruned_tasks, present):
+                    if check_fn is not None:
+                        check_fn(mutation=False)
+                    if missing:
+                        for row in batch.to_pylist():
+                            for col in missing:
+                                row.setdefault(col, None)
+                            rows.append(row)
+                    else:
+                        rows.extend(batch.to_pylist())
+        if unpruned_tasks:
+            need_cols = tuple(
+                dict.fromkeys((*present, "competition_id", "source_season_key"))
+            )
+            for batch in _c1_arrow_scan_tasks(tbl, unpruned_tasks, need_cols):
+                if check_fn is not None:
+                    check_fn(mutation=False)
+                for row in batch.to_pylist():
+                    if (
+                        str(row.get("competition_id")),
+                        str(row.get("source_season_key")),
+                    ) not in pair_set:
+                        continue
+                    out = {col: row.get(col) for col in columns}
+                    rows.append(out)
+    finally:
+        pa.default_memory_pool().release_unused()
+    if check_fn is not None:
+        check_fn(mutation=False)
+    return rows
+
+
+def _c1_scan_snapshot_for_pairs_match_ids(
+    tbl,
+    table_name: str,
+    snapshot_id: int,
+    pairs,
+    *,
+    check_fn=None,
+) -> set[str]:
+    """Stream only match_id strings for pruned (competition_id, source_season_key) tasks."""
+    from pyiceberg.expressions import AlwaysTrue
+
+    sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
+    pair_set = {(str(cid), str(sk)) for cid, sk in pairs}
+    if not pair_set:
+        return set()
+    available = {field.name for field in tbl.schema().fields}
+    if "match_id" not in available:
+        return set()
+    if check_fn is not None:
+        check_fn(mutation=False)
+
+    tasks = list(
+        tbl.scan(
+            row_filter=AlwaysTrue(),
+            selected_fields=("match_id",),
+            snapshot_id=sid,
+        ).plan_files()
+    )
+    if check_fn is not None:
+        check_fn(mutation=False)
+
+    pruned_tasks = []
+    unpruned_tasks = []
+    spec_idx_cache: dict[int, tuple[int, int] | None] = {}
+    for task in tasks:
+        spec_id = task.file.spec_id
+        if spec_id not in spec_idx_cache:
+            idxs = _c1_identity_partition_indexes(
+                tbl, spec_id, ("competition_id", "source_season_key")
+            )
+            spec_idx_cache[spec_id] = (
+                (idxs["competition_id"], idxs["source_season_key"])
+                if "competition_id" in idxs and "source_season_key" in idxs
+                else None
+            )
+        pair_pos = spec_idx_cache[spec_id]
+        if pair_pos is not None:
+            part = task.file.partition
+            cid_val = part[pair_pos[0]]
+            sk_val = part[pair_pos[1]]
+            if ("" if cid_val is None else str(cid_val), "" if sk_val is None else str(sk_val)) in pair_set:
+                pruned_tasks.append(task)
+        else:
+            unpruned_tasks.append(task)
+
+    ids: set[str] = set()
+    try:
+        if pruned_tasks:
+            for batch in _c1_arrow_scan_tasks(tbl, pruned_tasks, ("match_id",)):
+                if check_fn is not None:
+                    check_fn(mutation=False)
+                for mid in batch.column("match_id").to_pylist():
+                    if mid is not None:
+                        ids.add(str(mid))
+        if unpruned_tasks:
+            need_cols = tuple(
+                dict.fromkeys(("match_id", "competition_id", "source_season_key"))
+            )
+            for batch in _c1_arrow_scan_tasks(tbl, unpruned_tasks, need_cols):
+                if check_fn is not None:
+                    check_fn(mutation=False)
+                mids = batch.column("match_id").to_pylist()
+                cids = (
+                    batch.column("competition_id").to_pylist()
+                    if "competition_id" in batch.schema.names
+                    else [None] * batch.num_rows
+                )
+                sks = (
+                    batch.column("source_season_key").to_pylist()
+                    if "source_season_key" in batch.schema.names
+                    else [None] * batch.num_rows
+                )
+                for mid, cid, sk in zip(mids, cids, sks):
+                    if mid is not None and (str(cid), str(sk)) in pair_set:
+                        ids.add(str(mid))
+    finally:
+        pa.default_memory_pool().release_unused()
+    if check_fn is not None:
+        check_fn(mutation=False)
+    return ids
+
+
+def _c1_partition_date(d_val) -> date | None:
+    if d_val is None:
+        return None
+    if isinstance(d_val, datetime):
+        return d_val.date()
+    if isinstance(d_val, date):
+        return d_val
+    if type(d_val) is int:
+        return CONTROL_DAY + timedelta(days=d_val)
+    return date.fromisoformat(str(d_val)[:10])
+
+
+def _c1_scan_existing_inputs(c1_tbl, first_day: date, *, check_fn=None) -> list[tuple[date, str, str, str]]:
+    from pyiceberg.expressions import And, EqualTo, GreaterThanOrEqual
+
+    snap = c1_tbl.current_snapshot()
+    if snap is None:
+        return []
+    if check_fn is not None:
+        check_fn(mutation=False)
+    input_filter = And(
+        GreaterThanOrEqual("deadline_day", first_day),
+        EqualTo("kind", "input"),
+    )
+    tasks = list(
+        c1_tbl.scan(
+            row_filter=input_filter,
+            selected_fields=("deadline_day", "competition_id", "source_season_key", "match_id", "kind"),
+            snapshot_id=int(snap.snapshot_id),
+        ).plan_files()
+    )
+    pruned_tasks = []
+    unpruned_tasks = []
+    spec_idx_cache: dict[int, int | None] = {}
+    for task in tasks:
+        spec_id = task.file.spec_id
+        if spec_id not in spec_idx_cache:
+            idxs = _c1_identity_partition_indexes(c1_tbl, spec_id, ("deadline_day",))
+            spec_idx_cache[spec_id] = idxs.get("deadline_day")
+        day_pos = spec_idx_cache[spec_id]
+        if day_pos is not None:
+            d_val = _c1_partition_date(task.file.partition[day_pos])
+            if d_val is not None and d_val >= first_day:
+                pruned_tasks.append(task)
+        else:
+            unpruned_tasks.append(task)
+
+    result: list[tuple[date, str, str, str]] = []
+    try:
+        for batch in _c1_arrow_scan_tasks(
+            c1_tbl,
+            [*pruned_tasks, *unpruned_tasks],
+            ("deadline_day", "competition_id", "source_season_key", "match_id", "kind"),
+        ):
+            if check_fn is not None:
+                check_fn(mutation=False)
+            if batch.num_rows == 0:
+                continue
+            mask = pc.equal(pc.cast(batch.column("kind"), pa.string()), "input")
+            if not pc.any(mask).as_py():
+                continue
+            filtered = batch.filter(mask)
+            d_list = filtered.column("deadline_day").to_pylist()
+            cid_list = filtered.column("competition_id").to_pylist()
+            sk_list = filtered.column("source_season_key").to_pylist()
+            mid_list = filtered.column("match_id").to_pylist()
+            for d_val, cid_val, sk_val, mid_val in zip(d_list, cid_list, sk_list, mid_list):
+                if not isinstance(d_val, date) or isinstance(d_val, datetime):
+                    d_val = date.fromisoformat(str(d_val)[:10])
+                if d_val < first_day:
+                    continue
+                result.append((d_val, str(cid_val), str(sk_val), str(mid_val)))
+    finally:
+        pa.default_memory_pool().release_unused()
+    return result
+
+
+def _c1_scan_existing_touched(
+    c1_tbl,
+    first_day: date,
+    last_day: date,
+    future_days: Sequence[date],
+    *,
+    check_fn=None,
+) -> list[dict]:
+    from pyiceberg.expressions import (
+        And,
+        EqualTo,
+        GreaterThanOrEqual,
+        In,
+        LessThanOrEqual,
+    )
+
+    snap = c1_tbl.current_snapshot()
+    if snap is None:
+        return []
+    if check_fn is not None:
+        check_fn(mutation=False)
+    future_list = sorted({d for d in future_days if d != CONTROL_DAY})
+    future_set = set(future_list)
+    day_terms = [
+        EqualTo("deadline_day", CONTROL_DAY),
+        And(
+            GreaterThanOrEqual("deadline_day", first_day),
+            LessThanOrEqual("deadline_day", last_day),
+        ),
+    ]
+    if future_list:
+        day_terms.append(In("deadline_day", future_list))
+    touched_filter = _c1_balanced_or(day_terms)
+    tasks = list(
+        c1_tbl.scan(
+            row_filter=touched_filter,
+            snapshot_id=int(snap.snapshot_id),
+        ).plan_files()
+    )
+    all_cols = tuple(field.name for field in c1_tbl.schema().fields)
+    pruned_tasks = []
+    unpruned_tasks = []
+    spec_idx_cache: dict[int, int | None] = {}
+    for task in tasks:
+        spec_id = task.file.spec_id
+        if spec_id not in spec_idx_cache:
+            idxs = _c1_identity_partition_indexes(c1_tbl, spec_id, ("deadline_day",))
+            spec_idx_cache[spec_id] = idxs.get("deadline_day")
+        day_pos = spec_idx_cache[spec_id]
+        if day_pos is not None:
+            d_val = _c1_partition_date(task.file.partition[day_pos])
+            if d_val is not None and (
+                d_val == CONTROL_DAY
+                or first_day <= d_val <= last_day
+                or d_val in future_set
+            ):
+                pruned_tasks.append(task)
+        else:
+            unpruned_tasks.append(task)
+
+    rows: list[dict] = []
+    try:
+        for batch in _c1_arrow_scan_tasks(c1_tbl, [*pruned_tasks, *unpruned_tasks], all_cols):
+            if check_fn is not None:
+                check_fn(mutation=False)
+            for row in batch.to_pylist():
+                d_val = row.get("deadline_day")
+                if not isinstance(d_val, date) or isinstance(d_val, datetime):
+                    d_val = date.fromisoformat(str(d_val)[:10])
+                if (
+                    d_val == CONTROL_DAY
+                    or first_day <= d_val <= last_day
+                    or d_val in future_set
+                ):
+                    rows.append(row)
+    finally:
+        pa.default_memory_pool().release_unused()
+    return rows
+
+
 def _c1_scan_snapshot(tbl, table_name: str, snapshot_id: int, columns: tuple[str, ...], *, row_filter=None, check_fn=None):
     sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
     available = {field.name for field in tbl.schema().fields}
     present = tuple(col for col in columns if col in available)
+    missing = [col for col in columns if col not in available]
     if check_fn is not None:
         check_fn(mutation=False)
     scan = (
-        tbl.scan(row_filter=row_filter, selected_fields=present, snapshot_id=sid)
+        tbl.scan(row_filter=row_filter, selected_fields=present or (), snapshot_id=sid)
         if row_filter is not None
-        else tbl.scan(selected_fields=present, snapshot_id=sid)
+        else tbl.scan(selected_fields=present or (), snapshot_id=sid)
     )
-    rows = scan.to_arrow().to_pylist()
+    if not present:
+        count = scan.to_arrow().num_rows
+        if check_fn is not None:
+            check_fn(mutation=False)
+        return [{col: None for col in columns} for _ in range(count)]
+    tasks = list(scan.plan_files())
+    rows: list[dict] = []
+    try:
+        for batch in stream_pyiceberg_tasks(
+            tbl,
+            tasks,
+            present,
+            row_filter=row_filter,
+            check_fn=(lambda: check_fn(mutation=False)) if check_fn is not None else None,
+            parquet_row_threshold=100_000,
+        ):
+            if missing:
+                for row in batch.to_pylist():
+                    for col in missing:
+                        row.setdefault(col, None)
+                    rows.append(row)
+            else:
+                rows.extend(batch.to_pylist())
+    finally:
+        pa.default_memory_pool().release_unused()
     if check_fn is not None:
         check_fn(mutation=False)
-    missing = [col for col in columns if col not in available]
-    if missing:
-        for row in rows:
-            for col in missing:
-                row.setdefault(col, None)
     return rows
 
 
@@ -1181,47 +1692,163 @@ def _c1_current_scope_and_seasons_pyiceberg(source_tables, pins, check_fn):
 
 
 def _manifest_changes_pyiceberg(manifest_tbl, old_sid: int, new_sid: int, check_fn) -> list[tuple]:
-    from pyiceberg.expressions import EqualTo
+    from pyiceberg.expressions import AlwaysTrue, EqualTo
+    from pyiceberg.manifest import DataFileContent, ManifestEntryStatus
+    from pyiceberg.table import FileScanTask
 
     old_pin = _require_pyiceberg_snapshot(manifest_tbl, MANIFEST, old_sid)
     new_pin = _require_pyiceberg_snapshot(manifest_tbl, MANIFEST, new_sid)
     if old_pin == new_pin:
         return []
-    schema_cols = tuple(sorted(field.name for field in manifest_tbl.schema().fields))
+    if check_fn is not None:
+        check_fn(mutation=False)
 
-    def bag_for_snapshot(sid: int, target_type: str):
+    ancestry = _pyiceberg_classify_ancestry(manifest_tbl, old_pin, new_pin)
+    if ancestry is not None and not ancestry["appends"]:
+        return []
+
+    if ancestry is not None and ancestry["appends"] and not ancestry["interleaved"]:
+        append_sids = set(ancestry["appends"])
+        expected_files = sum(af for af, _ in ancestry["appends"].values())
+        expected_rows = sum(ar for _, ar in ancestry["appends"].values())
+        new_snap = manifest_tbl.snapshot_by_id(new_pin)
+        if new_snap is not None:
+            added_files = []
+            for mf in new_snap.manifests(manifest_tbl.io):
+                if mf.added_snapshot_id not in append_sids:
+                    continue
+                for entry in mf.fetch_manifest_entry(manifest_tbl.io):
+                    if (
+                        entry.status == ManifestEntryStatus.ADDED
+                        and entry.snapshot_id in append_sids
+                    ):
+                        added_files.append(entry.data_file)
+            if (
+                len(added_files) == expected_files
+                and sum(df.record_count for df in added_files) == expected_rows
+                and all(df.content == DataFileContent.DATA for df in added_files)
+            ):
+                tasks = [FileScanTask(df) for df in added_files]
+                read_rows = 0
+                changes: list[tuple] = []
+                allowed_types = set(MANIFEST_TARGET_TYPES)
+                try:
+                    for batch in _c1_arrow_scan_tasks(
+                        manifest_tbl,
+                        tasks,
+                        ("competition_id", "source_season_key", "target_type", "entity_id"),
+                    ):
+                        if check_fn is not None:
+                            check_fn(mutation=False)
+                        read_rows += batch.num_rows
+                        cids = batch.column("competition_id").to_pylist()
+                        sks = batch.column("source_season_key").to_pylist()
+                        tts = batch.column("target_type").to_pylist()
+                        eids = batch.column("entity_id").to_pylist()
+                        for cid, sk, tt, eid in zip(cids, sks, tts, eids):
+                            if tt in allowed_types:
+                                changes.append((cid, sk, tt, eid))
+                finally:
+                    pa.default_memory_pool().release_unused()
+                if read_rows == expected_rows:
+                    if check_fn is not None:
+                        check_fn(mutation=False)
+                    return changes
+
+    schema_cols = tuple(sorted(field.name for field in manifest_tbl.schema().fields))
+    col_positions = {col: idx for idx, col in enumerate(schema_cols)}
+    cid_pos = col_positions.get("competition_id")
+    sk_pos = col_positions.get("source_season_key")
+    tt_pos = col_positions.get("target_type")
+    eid_pos = col_positions.get("entity_id")
+
+    def bag_for_tasks(tasks: list):
         if check_fn is not None:
             check_fn(mutation=False)
-        reader = manifest_tbl.scan(
-            row_filter=EqualTo("target_type", target_type),
-            snapshot_id=sid,
-        ).to_arrow_batch_reader()
         counts: Counter[bytes] = Counter()
         meta: dict[bytes, tuple] = {}
-        for batch in reader:
-            for row in batch.to_pylist():
-                normalized = [
-                    _c1_json_norm(row.get(col)) for col in schema_cols
-                ]
-                digest = hashlib.sha256(
-                    json.dumps(normalized, separators=(",", ":")).encode("utf-8")
-                ).digest()
-                counts[digest] += 1
-                if digest not in meta:
-                    meta[digest] = (
-                        row.get("competition_id"),
-                        row.get("source_season_key"),
-                        row.get("target_type"),
-                        row.get("entity_id"),
-                    )
+        if not tasks:
+            return counts, meta
+        try:
+            for batch in _c1_arrow_scan_tasks(manifest_tbl, tasks, schema_cols):
+                if check_fn is not None:
+                    check_fn(mutation=False)
+                n_rows = batch.num_rows
+                if n_rows == 0:
+                    continue
+                col_lists = [batch.column(col).to_pylist() for col in schema_cols]
+                for idx in range(n_rows):
+                    normalized = [
+                        _c1_json_norm(col_lists[c_i][idx])
+                        for c_i in range(len(schema_cols))
+                    ]
+                    digest = hashlib.sha256(
+                        json.dumps(normalized, separators=(",", ":")).encode("utf-8")
+                    ).digest()
+                    counts[digest] += 1
+                    if digest not in meta:
+                        meta[digest] = (
+                            col_lists[cid_pos][idx] if cid_pos is not None else None,
+                            col_lists[sk_pos][idx] if sk_pos is not None else None,
+                            col_lists[tt_pos][idx] if tt_pos is not None else None,
+                            col_lists[eid_pos][idx] if eid_pos is not None else None,
+                        )
+        finally:
+            pa.default_memory_pool().release_unused()
         if check_fn is not None:
             check_fn(mutation=False)
         return counts, meta
 
-    changes: list[tuple] = []
+    changes = []
     for target_type in MANIFEST_TARGET_TYPES:
-        before_counts, before_meta = bag_for_snapshot(old_pin, target_type)
-        after_counts, after_meta = bag_for_snapshot(new_pin, target_type)
+        old_tasks = list(
+            manifest_tbl.scan(
+                row_filter=EqualTo("target_type", target_type),
+                snapshot_id=old_pin,
+                selected_fields=schema_cols,
+            ).plan_files()
+        )
+        new_tasks = list(
+            manifest_tbl.scan(
+                row_filter=EqualTo("target_type", target_type),
+                snapshot_id=new_pin,
+                selected_fields=schema_cols,
+            ).plan_files()
+        )
+
+        def _sig(task):
+            if task.delete_files:
+                return None
+            return (
+                task.file.file_path,
+                task.file.file_size_in_bytes,
+                task.file.record_count,
+            )
+
+        old_sigs = Counter(s for t in old_tasks if (s := _sig(t)) is not None)
+        new_sigs = Counter(s for t in new_tasks if (s := _sig(t)) is not None)
+        common = old_sigs & new_sigs
+
+        rem_old_common = Counter(common)
+        diff_old_tasks = []
+        for t in old_tasks:
+            s = _sig(t)
+            if s is not None and rem_old_common[s] > 0:
+                rem_old_common[s] -= 1
+            else:
+                diff_old_tasks.append(t)
+
+        rem_new_common = Counter(common)
+        diff_new_tasks = []
+        for t in new_tasks:
+            s = _sig(t)
+            if s is not None and rem_new_common[s] > 0:
+                rem_new_common[s] -= 1
+            else:
+                diff_new_tasks.append(t)
+
+        before_counts, before_meta = bag_for_tasks(diff_old_tasks)
+        after_counts, after_meta = bag_for_tasks(diff_new_tasks)
         for digest, mult in (after_counts - before_counts).items():
             changes.extend([after_meta[digest]] * mult)
         for digest, mult in (before_counts - after_counts).items():
@@ -1380,44 +2007,31 @@ def _refresh_pyiceberg(
     has_semantics = previous is not None and previous.get("detection") == 2
     affected = set() if has_semantics else set(all_pairs)
 
-    target_inputs: list[tuple[date, str, str, str]] = []
-    try:
-        c1_read_tbl = pywriter.load_table(C1_DATABASE, C1_TABLE_NAME)
-        for r in (
-            c1_read_tbl.scan(
-                row_filter=And(
-                    EqualTo("kind", "input"),
-                    GreaterThanOrEqual("deadline_day", first_day),
-                ),
-                selected_fields=(
-                    "deadline_day",
-                    "competition_id",
-                    "source_season_key",
-                    "match_id",
-                ),
-            )
-            .to_arrow()
-            .to_pylist()
-        ):
-            d_val = r["deadline_day"]
-            if not isinstance(d_val, date) or isinstance(d_val, datetime):
-                d_val = date.fromisoformat(str(d_val)[:10])
-            target_inputs.append(
-                (
-                    d_val,
-                    str(r["competition_id"]),
-                    str(r["source_season_key"]),
-                    str(r["match_id"]),
+    target_inputs_cache: list[tuple[date, str, str, str]] | None = None
+
+    def _get_target_inputs() -> list[tuple[date, str, str, str]]:
+        nonlocal target_inputs_cache
+        if target_inputs_cache is None:
+            try:
+                c1_read_tbl = pywriter.load_table(C1_DATABASE, C1_TABLE_NAME)
+                target_inputs_cache = _c1_scan_existing_inputs(
+                    c1_read_tbl, first_day, check_fn=check_authority
                 )
-            )
-    except NoSuchTableError:
-        pass
+            except NoSuchTableError:
+                target_inputs_cache = []
+        return target_inputs_cache
 
     if previous is not None:
         for table_name in (MATCHES, PAYLOADS):
             prev_files = _decoded_pairs(previous["files"][table_name])
             old_sid = int(previous["snapshots"][table_name])
             new_sid = before[table_name]
+            if old_sid != new_sid:
+                ancestry = _pyiceberg_classify_ancestry(
+                    source_tables[table_name], old_sid, new_sid
+                )
+                if ancestry is not None and not ancestry["appends"]:
+                    continue
             if prev_files and any(len(digest) != 64 for digest in prev_files.values()):
                 # Seamless upgrade from a Trino-checksum checkpoint without false
                 # full-universe rebuild: compare pinned old_sid vs new_sid with SHA-256.
@@ -1470,26 +2084,19 @@ def _refresh_pyiceberg(
                     old_sid = int(previous["snapshots"][table_name])
                     new_sid = before[table_name]
                     sids = (new_sid,) if old_sid == new_sid else (old_sid, new_sid)
-                    filter_chunks = _c1_pair_filter_chunks(tbl, new_pairs)
                     for sid in sids:
-                        _require_pyiceberg_snapshot(tbl, table_name, sid)
-                        for f_expr in filter_chunks:
-                            rows = _c1_scan_snapshot(
+                        ids.update(
+                            _c1_scan_snapshot_for_pairs_match_ids(
                                 tbl,
                                 table_name,
                                 sid,
-                                ("match_id",),
-                                row_filter=f_expr,
+                                new_pairs,
                                 check_fn=check_authority,
                             )
-                            ids.update(
-                                str(r["match_id"])
-                                for r in rows
-                                if r.get("match_id") is not None
-                            )
+                        )
                 ids.update(
                     mid
-                    for _, cid, sk, mid in target_inputs
+                    for _, cid, sk, mid in _get_target_inputs()
                     if (cid, sk) in new_pairs and mid is not None
                 )
                 forward_scanned_pairs.update(new_pairs)
@@ -1527,7 +2134,7 @@ def _refresh_pyiceberg(
                             )
                             if pair in all_pairs:
                                 affected.add(pair)
-                    for _, cid, sk, mid in target_inputs:
+                    for _, cid, sk, mid in _get_target_inputs():
                         if mid in new_ids:
                             affected.add((cid, sk))
                     reverse_searched_ids.update(new_ids)
@@ -1535,7 +2142,7 @@ def _refresh_pyiceberg(
             if affected == known:
                 break
     else:
-        affected |= {(cid, sk) for _, cid, sk, _ in target_inputs}
+        affected |= {(cid, sk) for _, cid, sk, _ in _get_target_inputs()}
 
     checkpoint = {
         "contract_version": CONTRACT_VERSION,
@@ -1554,28 +2161,24 @@ def _refresh_pyiceberg(
 
     if affected:
         matches_tbl = source_tables[MATCHES]
-        raw_matches: list[dict] = []
-        for f_expr in _c1_pair_filter_chunks(matches_tbl, affected):
-            for r in _c1_scan_snapshot(
-                matches_tbl,
-                MATCHES,
-                before[MATCHES],
-                (
-                    "competition_id",
-                    "source_season_key",
-                    "match_id",
-                    "utc_time",
-                    "finished",
-                    "cancelled",
-                    "_target_batch_id",
-                    "_observed_at",
-                    "_ingested_at",
-                ),
-                row_filter=f_expr,
-                check_fn=check_authority,
-            ):
-                if (str(r.get("competition_id")), str(r.get("source_season_key"))) in affected:
-                    raw_matches.append(r)
+        raw_matches = _c1_scan_snapshot_for_pairs(
+            matches_tbl,
+            MATCHES,
+            before[MATCHES],
+            (
+                "competition_id",
+                "source_season_key",
+                "match_id",
+                "utc_time",
+                "finished",
+                "cancelled",
+                "_target_batch_id",
+                "_observed_at",
+                "_ingested_at",
+            ),
+            affected,
+            check_fn=check_authority,
+        )
 
         nonempty_batches = {
             str(r["_target_batch_id"])
@@ -1861,12 +2464,13 @@ def _refresh_pyiceberg(
                     None,
                 )
 
-    for d_val, cid_str, sk_str, mid_str in target_inputs:
-        if (cid_str, sk_str) not in affected:
-            continue
-        key = (d_val, cid_str, sk_str, mid_str, "input")
-        if key not in replacements:
-            replacements[key] = (*key, *([None] * 7), generation, False, None)
+    if affected:
+        for d_val, cid_str, sk_str, mid_str in _get_target_inputs():
+            if (cid_str, sk_str) not in affected:
+                continue
+            key = (d_val, cid_str, sk_str, mid_str, "input")
+            if key not in replacements:
+                replacements[key] = (*key, *([None] * 7), generation, False, None)
 
     day_cursor = first_day
     while day_cursor <= last_day:
@@ -1930,7 +2534,13 @@ def _refresh_pyiceberg(
                 controls,
                 check_fn=lambda mutation=False: check_publish_fence(mutation=mutation),
             )
-            existing_touched = c1_tbl.scan(row_filter=touched_filter).to_arrow().to_pylist()
+            existing_touched = _c1_scan_existing_touched(
+                c1_tbl,
+                first_day,
+                last_day,
+                future_days,
+                check_fn=lambda mutation=False: check_publish_fence(mutation=mutation),
+            )
             publish_ts = datetime.now(timezone.utc).replace(tzinfo=None)
             final_rows: list[dict] = []
             for r in existing_touched:

@@ -4525,3 +4525,115 @@ def test_latest_match_source_does_not_poison_index_on_transient_trino_error():
 
     found = repo.latest_match_source("https://www.fotmob.com/api/data/matchDetails?matchId=99")
     assert found is not None and found["status"] == "success"
+
+
+def test_compact_manifest_view_mapping_semantics():
+    from scrapers.fotmob.repository import _MANIFEST_READ_COLUMNS, _CompactManifestView
+
+    values = tuple(f"v_{col}" for col in _MANIFEST_READ_COLUMNS)
+    view = _CompactManifestView(values)
+
+    assert len(view) == len(_MANIFEST_READ_COLUMNS)
+    assert "run_id" not in view
+    assert view["target_key"] == "v_target_key"
+    assert view.get("run_id", "fallback") == "fallback"
+    assert view.get("nonexistent", 123) == 123
+    with pytest.raises(KeyError):
+        _ = view["run_id"]
+    with pytest.raises(KeyError):
+        _ = view["nonexistent"]
+    assert list(view) == list(_MANIFEST_READ_COLUMNS)
+
+    expected_dict = dict(zip(_MANIFEST_READ_COLUMNS, values))
+    assert view == expected_dict
+    assert view != {**expected_dict, "extra": 1}
+
+    view.set_run_id("wave-99")
+    assert "run_id" in view
+    assert view["run_id"] == "wave-99"
+    assert len(view) == len(_MANIFEST_READ_COLUMNS) + 1
+    assert list(view) == [*_MANIFEST_READ_COLUMNS, "run_id"]
+    assert view == {**expected_dict, "run_id": "wave-99"}
+
+
+def test_extract_source_observed_at_us_matches_source_order_key():
+    from scrapers.fotmob.repository import (
+        _TS_MISSING,
+        _dt_to_us,
+        _evidence_datetime,
+        _extract_source_observed_at_us,
+        _source_order_key,
+    )
+
+    samples = [
+        '{"source_observed_at":"2026-12-23T08:15:30+00:00"}',
+        '{"a":1,"source_observed_at":"2026-12-23T11:15:30+03:00","b":2}',
+        '{"source_observed_at": "2026-12-23T08:15:30Z"}',
+        '{"source_observed_at": null}',
+        '{"source_observed_at": "\\u0032\\u0030\\u0032\\u0036-12-23T08:15:30Z"}',
+        '{"nested":{"source_observed_at":"2026-01-01T00:00:00Z"},"flag":true}',
+        '{"nested":{"x":1},"source_observed_at":"2026-12-23T08:15:30Z"}',
+        '{"source_observed_at":"not-a-date"}',
+        '{"source_observed_at":"2026-12-23T08:15:30Z"',  # invalid truncated JSON
+        "{}",
+        "",
+        None,
+        {"source_observed_at": "2026-12-23T08:15:30Z"},
+    ]
+    extracted = []
+    for raw in samples:
+        us = _extract_source_observed_at_us(raw)
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            obs = _evidence_datetime(parsed.get("source_observed_at")) if isinstance(parsed, dict) else None
+        except Exception:
+            obs = None
+        expected_us = _dt_to_us(obs)
+        assert us == expected_us, f"Mismatch for {raw!r}: {us} != {expected_us}"
+        if obs is not None:
+            key = _source_order_key({"capabilities_json": raw})
+            assert key == obs.isoformat(sep=" ", timespec="microseconds")
+        extracted.append(us)
+    assert extracted[0] == extracted[1] == extracted[2] == extracted[4] == extracted[6] == extracted[12]
+    assert extracted[3] == _TS_MISSING
+    assert extracted[5] == _TS_MISSING
+    assert extracted[7] == _TS_MISSING
+    assert extracted[8] == _TS_MISSING
+
+
+def test_service_preload_target_types_wiring_and_legacy_fallback():
+    from unittest.mock import MagicMock
+    from scrapers.fotmob.service import FotMobIngestService
+
+    class LegacyRepo:
+        def ensure_schema(self):
+            pass
+
+        def preload_manifest_index(self):
+            self.called = True
+
+    legacy = LegacyRepo()
+    FotMobIngestService(
+        transport=MagicMock(),
+        repository=legacy,
+        preload_target_types=("transfers_page",),
+    )
+    assert legacy.called is True
+
+    class ScopedRepo:
+        def ensure_schema(self):
+            pass
+
+        def preload_manifest_index(self, run_id=None, *, target_types=None):
+            self.calls.append((run_id, tuple(target_types) if target_types is not None else None))
+
+        def __init__(self):
+            self.calls = []
+
+    scoped = ScopedRepo()
+    FotMobIngestService(
+        transport=MagicMock(),
+        repository=scoped,
+        preload_target_types=("all_leagues", "transfers_page"),
+    )
+    assert scoped.calls == [(None, ("all_leagues", "transfers_page"))]

@@ -6642,3 +6642,57 @@ def test_wave_chunks_scope_inventory_and_stops_on_deferral(monkeypatch):
     assert preload_chunks == [
         ([(cid, "2025/2026") for cid in range(1, 7)], ("league_season", "leaderboard")),
     ]
+
+
+def test_build_native_service_scopes_preload_only_for_transfer_mode(monkeypatch, tmp_path):
+    from dags.scripts import run_fotmob_scraper as mod
+
+    seen_calls = []
+
+    class FakeService:
+        def __init__(self, **kwargs):
+            seen_calls.append(kwargs)
+
+    class FakeTransport:
+        def __init__(self, **kwargs):
+            pass
+
+        def enable_request_signature(self):
+            pass
+
+        def enable_turnstile_pass(self):
+            pass
+
+    class FakeRepo:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("scrapers.fotmob.service.FotMobIngestService", FakeService)
+    monkeypatch.setattr("scrapers.fotmob.transport.FotMobTransport", FakeTransport)
+    monkeypatch.setattr("scrapers.fotmob.repository.FotMobRepository", FakeRepo)
+    monkeypatch.setattr("scrapers.fotmob.trino_instrumentation.FotMobIcebergWriter", lambda **kw: object())
+    monkeypatch.setattr(mod, "_with_shared_rpm_ceiling", lambda limiter, workers: limiter)
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    base_kwargs = dict(
+        raw_store_uri=f"file://{raw_dir}",
+        requests_per_minute=60,
+        workers=1,
+        max_attempts=2,
+        commit_batch_size=50,
+        max_buffered_rows=1000,
+        max_requests=1000,
+        max_direct_mib=100,
+        max_proxy_mib=0,
+    )
+    mod._build_native_service(SimpleNamespace(mode="transfers", **base_kwargs), "run-t")
+    mod._build_native_service(SimpleNamespace(mode="refresh", **base_kwargs), "run-r")
+
+    assert seen_calls[0]["preload_target_types"] == (
+        "all_leagues",
+        "competition_profile",
+        "transfers_page",
+        "competition_completion",
+    )
+    assert "preload_target_types" not in seen_calls[1]

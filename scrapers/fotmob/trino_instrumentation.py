@@ -1324,6 +1324,7 @@ class FotMobIcebergWriter(IcebergWriter):
         self._write_authority = None
         self._authority_required = False
         self._write_failure: Optional[WriterLockLost] = None
+        self._mutation_epoch: int = 0
 
     def _get_trino_manager(self):
         raise RuntimeError(
@@ -1389,6 +1390,7 @@ class FotMobIcebergWriter(IcebergWriter):
             incoming_schema=incoming_schema,
             partition_cols=partition_cols,
         )
+        self._mutation_epoch += 1
         self.check_write_authority(mutation=True)
         return target
 
@@ -1491,6 +1493,7 @@ class FotMobIcebergWriter(IcebergWriter):
                 ),
             )
 
+        self._mutation_epoch += 1
         self.check_write_authority(mutation=True)
         return f"{self.catalog}.{database}.{table}"
 

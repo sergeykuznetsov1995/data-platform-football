@@ -839,3 +839,185 @@ def test_c1_lock_hold_overrun_fails_closed_before_commit(
 
     after_controls = c1._read_controls_pyiceberg(writer._get_pyiceberg_writer())
     assert after_controls == before_controls
+
+
+def test_c1_manifest_changes_replace_compaction_append_fast_path_and_delete_fallback(
+    writer: FotMobIcebergWriter,
+):
+    from pyiceberg.expressions import EqualTo
+
+    _seed_c1_sources(writer)
+    pywriter = writer._get_pyiceberg_writer()
+    manifest_tbl = pywriter.load_table("bronze", c1.MANIFEST)
+    snap_0 = int(manifest_tbl.current_snapshot().snapshot_id)
+
+    # 1) Pure APPEND adds 1 match manifest -> fast path reads ONLY appended file and returns it.
+    ts_app = datetime(2026, 11, 14, 5, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-app",
+                    "target_type": "match",
+                    "target_key": "tk-m-5001",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "5001",
+                    "batch_id": "b-m-5001-2",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_app,
+                    "_ingested_at": ts_app,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+    manifest_tbl = pywriter.load_table("bronze", c1.MANIFEST)
+    snap_app = int(manifest_tbl.current_snapshot().snapshot_id)
+    assert c1._manifest_changes_pyiceberg(manifest_tbl, snap_0, snap_app, None) == [
+        ("47", "2026/2027", "match", "5001")
+    ]
+
+    # 2) Pure REPLACE rewrite preserving exact rows and schema -> returns [] immediately.
+    manifest_tbl = pywriter.load_table("bronze", c1.MANIFEST)
+    all_arrow = manifest_tbl.scan().to_arrow()
+    with manifest_tbl.transaction() as tx:
+        tx.delete(EqualTo("parser_version", c1.PARSER_VERSION))
+        tx.append(all_arrow)
+    manifest_tbl = pywriter.load_table("bronze", c1.MANIFEST)
+    snap_overwrite = int(manifest_tbl.current_snapshot().snapshot_id)
+    # In PyIceberg transaction(delete + append), operation is 'overwrite', NOT 'replace',
+    # so this also exercises the fallback identical-row cancellation path -> []!
+    assert c1._manifest_changes_pyiceberg(manifest_tbl, snap_app, snap_overwrite, None) == []
+
+    # Verify synthetic 'replace' with matching counts returns [] via ancestry fast path,
+    # whereas 'replace' with mismatched counts falls back to comparison.
+    orig_snap_by_id = manifest_tbl.snapshot_by_id
+    fake_props = {
+        "deleted-data-files": "2",
+        "added-data-files": "1",
+        "added-records": "12",
+        "deleted-records": "12",
+    }
+    fake_snap = SimpleNamespace(
+        snapshot_id=999001,
+        parent_snapshot_id=snap_app,
+        schema_id=manifest_tbl.current_snapshot().schema_id,
+        summary=SimpleNamespace(operation=SimpleNamespace(value="replace"), additional_properties=fake_props),
+    )
+    manifest_tbl.snapshot_by_id = lambda sid: fake_snap if sid == 999001 else orig_snap_by_id(sid)
+    ancestry_ok = c1._pyiceberg_classify_ancestry(manifest_tbl, snap_app, 999001)
+    assert ancestry_ok is not None and not ancestry_ok["appends"]
+
+    bad_props = {**fake_props, "added-records": "11"}
+    fake_bad_snap = SimpleNamespace(
+        snapshot_id=999002,
+        parent_snapshot_id=snap_app,
+        schema_id=manifest_tbl.current_snapshot().schema_id,
+        summary=SimpleNamespace(operation=SimpleNamespace(value="replace"), additional_properties=bad_props),
+    )
+    manifest_tbl.snapshot_by_id = lambda sid: fake_bad_snap if sid == 999002 else orig_snap_by_id(sid)
+    assert c1._pyiceberg_classify_ancestry(manifest_tbl, snap_app, 999002) is None
+
+
+def test_c1_refresh_compaction_noop_lazy_inputs_and_touched_date_pruning(
+    writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    from pyiceberg.expressions import EqualTo
+
+    _seed_c1_sources(writer)
+    boot = c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    assert boot["seasons"] == 2
+
+    # Force a future match so future_days partition exists (> last_day).
+    ts_fut = datetime(2026, 11, 14, 2, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5001,
+                    "utc_time": "2026-11-12T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-fut",
+                    "_observed_at": ts_fut,
+                    "_ingested_at": ts_fut,
+                },
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 5099,
+                    "utc_time": "2026-11-25T18:00:00Z",
+                    "finished": False,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-47-fut",
+                    "_observed_at": ts_fut,
+                    "_ingested_at": ts_fut,
+                },
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-fut",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": "b-ls-47-fut",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_fut,
+                    "_ingested_at": ts_fut,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+    assert c1.refresh(writer)["seasons"] == 1
+
+    # On a quiet run (0 changes in sources), lazy _get_target_inputs must NOT call _c1_scan_existing_inputs!
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("_c1_scan_existing_inputs must be skipped on quiet refresh")
+
+    monkeypatch.setattr(c1, "_c1_scan_existing_inputs", fail_if_called)
+    quiet = c1.refresh(writer)
+    assert quiet["seasons"] == 0
+
+    # _c1_scan_existing_touched with future_days=() prunes future partition 2026-11-26 completely.
+    c1_tbl = writer._get_pyiceberg_writer().load_table("bronze", "fotmob_c1_inputs")
+    touched_no_fut = c1._c1_scan_existing_touched(c1_tbl, DAY1, DAY2, ())
+    assert all(r["match_id"] != "5099" for r in touched_no_fut)
+    touched_with_fut = c1._c1_scan_existing_touched(c1_tbl, DAY1, DAY2, (date(2026, 11, 26),))
+    assert any(r["match_id"] == "5099" for r in touched_with_fut)
+
+    # _c1_scan_snapshot_for_pairs supports unpartitioned fallback + integer epoch-day helper.
+    matches_tbl = writer._get_pyiceberg_writer().load_table("bronze", c1.MATCHES)
+    matches_sid = int(matches_tbl.current_snapshot().snapshot_id)
+    assert c1._c1_scan_snapshot_for_pairs(
+        matches_tbl, c1.MATCHES, matches_sid, ("match_id",), {(55, "2026/2027")}
+    ) == [{"match_id": 6001}]
+    monkeypatch.setattr(c1, "_c1_identity_partition_indexes", lambda *a, **kw: {})
+    assert c1._c1_scan_snapshot_for_pairs(
+        matches_tbl, c1.MATCHES, matches_sid, ("match_id",), {(55, "2026/2027")}
+    ) == [{"match_id": 6001}]
+    assert c1._c1_partition_date(0) == c1.CONTROL_DAY
+    assert c1._c1_partition_date(20770) == date(2026, 11, 13)
