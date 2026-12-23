@@ -743,6 +743,7 @@ class FotMobIngestService:
         budget: Optional[TransportBudget] = None,
         run_id: Optional[str] = None,
         max_workers: int = 4,
+        preload_target_types: Optional[Iterable[str]] = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least one")
@@ -770,7 +771,13 @@ class FotMobIngestService:
         if preload is not None:
             # Свежесть цели помнится глобально, а не в границах рана: backfill
             # больше не перекачивает то, что собрал предыдущий ран (#1146).
-            preload()
+            if preload_target_types is not None:
+                try:
+                    preload(target_types=preload_target_types)
+                except TypeError:
+                    preload()
+            else:
+                preload()
 
     def cancel(self) -> None:
         """Cooperatively stop scheduling/retrying worker requests."""

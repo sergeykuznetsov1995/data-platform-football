@@ -1278,3 +1278,474 @@ def test_multi_partition_flush_coalesces_into_one_iceberg_snapshot_per_table_and
     )
     fresh_repo.flush(respect_min_interval=False)
     assert pywriter.scan_table("bronze", "fotmob_field_inventory").num_rows == 1
+
+
+def test_pyiceberg_table_cache_epoch_invalidation_and_close(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    repo_a = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    repo_b = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    repo_a.ensure_schema()
+
+    load_calls = []
+    orig_load = pywriter.load_table
+
+    def spy_load(db, tbl):
+        load_calls.append((db, tbl))
+        return orig_load(db, tbl)
+
+    monkeypatch.setattr(pywriter, "load_table", spy_load)
+
+    t1 = repo_a._pyiceberg_table_or_none(MANIFEST_TABLE)
+    t2 = repo_a._pyiceberg_table_or_none(MANIFEST_TABLE)
+    assert t1 is t2
+    assert len(load_calls) == 1
+
+    # Sibling repo mutating via the same FotMobIcebergWriter bumps _mutation_epoch.
+    ts = datetime(2026, 12, 16, 10, 0, 0)
+    repo_b.commit(
+        TargetCommit(
+            run_id="r-epoch",
+            target_type="all_leagues",
+            target_key=_sha("al-epoch"),
+            status=ManifestStatus.SUCCESS,
+            content_hash=_sha("al-epoch-body"),
+            raw_uri="s3://fotmob-raw/al-epoch.json.gz",
+            fetched_at=ts,
+            completed_at=ts,
+        )
+    )
+    repo_b.flush(respect_min_interval=False)
+    after_flush = len(load_calls)
+
+    t3 = repo_a._pyiceberg_table_or_none(MANIFEST_TABLE)
+    assert len(load_calls) == after_flush + 1
+    assert t1.current_snapshot() is None
+    assert t3.current_snapshot() is not None
+    assert t3 is not t1
+    t4 = repo_a._pyiceberg_table_or_none(MANIFEST_TABLE)
+    assert t4 is t3
+    assert len(load_calls) == after_flush + 1
+
+    closed = []
+    monkeypatch.setattr(fotmob_writer, "close", lambda: closed.append(True), raising=False)
+    repo_a.close()
+    assert repo_a._pyiceberg_table_cache == {}
+    assert repo_a._committed_success_batches_by_type == {}
+    assert closed == [True]
+
+
+def test_guarded_write_and_flush_retry_invalidate_stale_external_table_cache(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+):
+    from pyiceberg.exceptions import CommitFailedException
+
+    repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    repo.ensure_schema()
+
+    # Warm repo's pre-lock table cache on both MANIFEST_TABLE and fotmob_matches.
+    ts = datetime(2026, 12, 16, 14, 0, 0)
+    seed_commit = TargetCommit(
+        run_id="r-seed",
+        target_type="league_season",
+        target_key=_sha("ls-seed-47"),
+        status=ManifestStatus.SUCCESS,
+        competition_id="47",
+        source_season_key="2025/2026",
+        content_hash=_sha("ls-seed-body"),
+        raw_uri="s3://fotmob-raw/ls-seed.json.gz",
+        fetched_at=ts,
+        completed_at=ts,
+    )
+    seed_dataset = [
+        TableRows(
+            table="fotmob_matches",
+            entity_type="matches",
+            partition_cols=("competition_id", "source_season_key"),
+            rows=[
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2025/2026",
+                    "match_id": 9100,
+                    "utc_time": "2026-12-16T16:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                }
+            ],
+        )
+    ]
+    repo.commit(seed_commit, datasets=seed_dataset)
+    repo.flush(respect_min_interval=False)
+    pre_lock_manifest = repo._pyiceberg_table_or_none(MANIFEST_TABLE)
+    pre_lock_matches = repo._pyiceberg_table_or_none("fotmob_matches")
+    assert pre_lock_manifest is not None and pre_lock_matches is not None
+
+    commit = TargetCommit(
+        run_id="r-ext",
+        target_type="league_season",
+        target_key=_sha("ls-ext-47"),
+        status=ManifestStatus.SUCCESS,
+        competition_id="47",
+        source_season_key="2026/2027",
+        content_hash=_sha("ls-ext-body"),
+        raw_uri="s3://fotmob-raw/ls-ext.json.gz",
+        fetched_at=ts,
+        completed_at=ts,
+    )
+    dataset = [
+        TableRows(
+            table="fotmob_matches",
+            entity_type="matches",
+            partition_cols=("competition_id", "source_season_key"),
+            rows=[
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": 9101,
+                    "utc_time": "2026-12-16T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                }
+            ],
+        )
+    ]
+    repo.commit(commit, datasets=dataset)
+
+    # Another process commits the exact same deterministic batch through a separate
+    # FotMobIcebergWriter instance, so repo.writer._mutation_epoch stays unchanged.
+    ext_writer = FotMobIcebergWriter(run_id="ext-proc", pyiceberg_writer=pywriter)
+    ext_repo = FotMobRepository(writer=ext_writer, batch_size=1)
+    ext_repo.commit(commit, datasets=dataset)
+    assert repo._pyiceberg_table_or_none("fotmob_matches") is pre_lock_matches
+    assert repo._pyiceberg_table_or_none(MANIFEST_TABLE) is pre_lock_manifest
+
+    # Flush enters _guarded_write() -> must invalidate cache before reconciliation so the
+    # already-committed external batch is reconciled instead of duplicated!
+    paths = repo.flush(respect_min_interval=False)
+    assert paths == [
+        "iceberg.bronze.fotmob_matches",
+        f"iceberg.bronze.{MANIFEST_TABLE}",
+    ]
+    assert pywriter.scan_table("bronze", "fotmob_matches").num_rows == 2
+    assert pywriter.scan_table("bronze", MANIFEST_TABLE).num_rows == 2
+
+    # Also verify CommitFailedException retry invalidates cached handles before second attempt.
+    invalidations = []
+    orig_inv = repo._invalidate_pyiceberg_table_cache
+
+    def spy_invalidate(table=None):
+        if table is None:
+            invalidations.append(True)
+        return orig_inv(table)
+
+    repo._invalidate_pyiceberg_table_cache = spy_invalidate
+    commit2 = TargetCommit(
+        run_id="r-retry",
+        target_type="all_leagues",
+        target_key=_sha("al-retry"),
+        status=ManifestStatus.SUCCESS,
+        content_hash=_sha("al-retry-body"),
+        raw_uri="s3://fotmob-raw/al-retry.json.gz",
+        fetched_at=ts,
+        completed_at=ts,
+    )
+    repo.commit(commit2)
+    orig_flush_once = repo._flush_once
+    attempts = [0]
+
+    def flaky_flush_once(p):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise CommitFailedException("simulated snapshot race")
+        return orig_flush_once(p)
+
+    repo._flush_once = flaky_flush_once
+    repo.flush(respect_min_interval=False)
+    assert attempts[0] == 2
+    assert len(invalidations) >= 3  # _guarded_write + attempt 1 + attempt 2
+
+    # Also verify abort() enters _guarded_write() and clears stale cache before reconciling.
+    invalidations.clear()
+    commit3 = TargetCommit(
+        run_id="r-abort-cache",
+        target_type="match",
+        target_key=_sha("m-abort-cache"),
+        status=ManifestStatus.SUCCESS,
+        entity_id="9102",
+        content_hash=_sha("m-abort-body"),
+        raw_uri="s3://fotmob-raw/m9102.json.gz",
+        fetched_at=ts,
+        completed_at=ts,
+    )
+    repo.commit(commit3)
+    repo.abort("SIGTERM")
+    assert len(invalidations) >= 1
+
+
+def test_stream_pyiceberg_tasks_parquet_filter_evolution_and_delete_fallback(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+):
+    from pyiceberg.expressions import EqualTo
+    from scrapers.fotmob.repository import stream_pyiceberg_tasks
+
+    ts = datetime(2026, 12, 16, 11, 0, 0)
+    fotmob_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 47,
+                    "source_season_key": "2026/2027",
+                    "match_id": idx,
+                    "utc_time": "2026-12-16T18:00:00Z",
+                    "finished": idx % 2 == 0,
+                    "cancelled": False,
+                    "_target_batch_id": f"b-{idx}",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+                for idx in range(1, 7)
+            ]
+        ),
+        "bronze",
+        "fotmob_matches",
+        partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+        add_metadata=False,
+    )
+    tbl = pywriter.load_table("bronze", "fotmob_matches")
+    # Delete 1 row via Iceberg v2 positional delete file to exercise delete fallback.
+    with tbl.transaction() as tx:
+        tx.delete(EqualTo("match_id", 2))
+    # Append another delete-free batch AFTER adding a new evolved column (postponed).
+    fotmob_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 55,
+                    "source_season_key": "2026/2027",
+                    "match_id": 100,
+                    "utc_time": "2026-12-16T20:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-100",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        "fotmob_matches",
+        partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+        add_metadata=False,
+    )
+    tbl = pywriter.load_table("bronze", "fotmob_matches")
+    flt = EqualTo("finished", True)
+    tasks = list(tbl.scan(row_filter=flt, selected_fields=("match_id", "postponed")).plan_files())
+    # Force ParquetFile.iter_batches on both delete-free AND positional-delete tasks (threshold=0, batch_size=2).
+    rows = []
+    for batch in stream_pyiceberg_tasks(
+        tbl,
+        tasks,
+        ("match_id", "postponed"),
+        row_filter=flt,
+        batch_size=2,
+        parquet_row_threshold=0,
+    ):
+        rows.extend(batch.to_pylist())
+    mids = sorted(r["match_id"] for r in rows)
+    assert mids == [4, 6, 100]
+    by_mid = {r["match_id"]: r["postponed"] for r in rows}
+    assert by_mid[4] is None
+    assert by_mid[100] == "false"
+
+    # Also verify safe ArrowScan fallback when _combine_positional_deletes is absent.
+    import pyiceberg.io.pyarrow as pio
+
+    orig_combine = getattr(pio, "_combine_positional_deletes", None)
+    try:
+        if orig_combine is not None:
+            delattr(pio, "_combine_positional_deletes")
+        fallback_rows = [
+            r["match_id"]
+            for b in stream_pyiceberg_tasks(
+                tbl,
+                tasks,
+                ("match_id", "postponed"),
+                row_filter=flt,
+                batch_size=2,
+                parquet_row_threshold=0,
+            )
+            for r in b.to_pylist()
+        ]
+        assert sorted(fallback_rows) == [4, 6, 100]
+    finally:
+        if orig_combine is not None:
+            setattr(pio, "_combine_positional_deletes", orig_combine)
+
+
+def test_scoped_preload_and_inventory_manifest_mappings_without_manifest_rescan(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    ts = datetime(2026, 12, 16, 12, 0, 0)
+    writer_repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    writer_repo.ensure_schema()
+
+    # 1) transfers inventory under manifest target_type="transfers_page"
+    writer_repo.commit(
+        TargetCommit(
+            run_id="r-inv",
+            target_type="transfers_page",
+            target_key=_sha("tr-47"),
+            status=ManifestStatus.SUCCESS,
+            competition_id="47",
+            entity_id="47:1",
+            content_hash=_sha("tr-body"),
+            raw_uri="s3://fotmob-raw/tr47.json.gz",
+            fetched_at=ts,
+            completed_at=ts,
+        ),
+        datasets=[
+            TableRows(
+                table="fotmob_field_inventory",
+                entity_type="field_inventory",
+                partition_cols=("target_type",),
+                rows=[
+                    {
+                        "target_type": "transfers",
+                        "competition_id": "47",
+                        "source_season_key": None,
+                        "json_path": "$.transfers[].name",
+                        "disposition": "mapped",
+                    }
+                ],
+            )
+        ],
+    )
+    # 2) league_season inventory under BOTH league_season and competition_seasons manifest types
+    writer_repo.commit(
+        TargetCommit(
+            run_id="r-inv",
+            target_type="competition_seasons",
+            target_key=_sha("cs-47"),
+            status=ManifestStatus.SUCCESS,
+            competition_id="47",
+            entity_id="47",
+            content_hash=_sha("cs-body"),
+            raw_uri="s3://fotmob-raw/cs47.json.gz",
+            fetched_at=ts,
+            completed_at=ts,
+        ),
+        datasets=[
+            TableRows(
+                table="fotmob_field_inventory",
+                entity_type="field_inventory",
+                partition_cols=("target_type",),
+                rows=[
+                    {
+                        "target_type": "league_season",
+                        "competition_id": "47",
+                        "source_season_key": "2026/2027",
+                        "json_path": "$.allAvailableSeasons[]",
+                        "disposition": "mapped",
+                    }
+                ],
+            )
+        ],
+    )
+    # 3) team target for scoped-preload fallback test + 4) uncommitted orphan inventory row
+    team_key = _sha("team-8456")
+    writer_repo.commit(
+        TargetCommit(
+            run_id="r-inv",
+            target_type="team",
+            target_key=team_key,
+            status=ManifestStatus.SUCCESS,
+            entity_id="8456",
+            content_hash=_sha("team-body"),
+            raw_uri="s3://fotmob-raw/t8456.json.gz",
+            fetched_at=ts,
+            completed_at=ts,
+        )
+    )
+    writer_repo.flush(respect_min_interval=False)
+    fotmob_writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "target_type": "transfers",
+                    "competition_id": "47",
+                    "source_season_key": None,
+                    "json_path": "$.orphan.path",
+                    "disposition": "mapped",
+                    "_target_batch_id": "orphan-batch",
+                    "_observed_at": ts,
+                    "_ingested_at": ts,
+                }
+            ]
+        ),
+        "bronze",
+        "fotmob_field_inventory",
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    # Scoped preload loads ONLY transfers_page & competition_seasons (without eagerly populating inventory batch cache).
+    scoped_repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    cnt = scoped_repo.preload_manifest_index(target_types=("transfers_page", "competition_seasons"))
+    assert cnt == 2
+    assert scoped_repo._committed_success_batches_by_type == {}
+    assert "team" not in scoped_repo._manifest_index
+
+    # Out-of-scope team lookup must still succeed via storage fallback instead of returning None!
+    assert scoped_repo.latest_success(team_key)["batch_id"] is not None
+    assert scoped_repo.latest_entity_terminal("team", 8456)["batch_id"] is not None
+    assert scoped_repo.latest_entity_attempt("team", 8456)["batch_id"] is not None
+    assert scoped_repo.latest_entity_raw_target("team", 8456)["raw_uri"] == "s3://fotmob-raw/t8456.json.gz"
+
+    # Full preload + _seed_scope_keys lazily caches per-type manifest batches on 1st scope,
+    # and does ZERO additional manifest scans on subsequent scopes of the same type!
+    full_repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    full_repo.preload_manifest_index()
+    manifest_tbl = full_repo._pyiceberg_table_or_none(MANIFEST_TABLE)
+    orig_scan = manifest_tbl.scan
+    manifest_scans = []
+
+    def spy_scan(*args, **kwargs):
+        manifest_scans.append((args, kwargs))
+        return orig_scan(*args, **kwargs)
+
+    monkeypatch.setattr(manifest_tbl, "scan", spy_scan)
+    inv_cols = ("target_type", "competition_id", "source_season_key", "json_path", "disposition")
+    full_repo._seed_scope_keys("fotmob_field_inventory", inv_cols, ("transfers", "47", None, "x", "y"))
+    full_repo._seed_scope_keys(
+        "fotmob_field_inventory", inv_cols, ("league_season", "47", "2026/2027", "x", "y")
+    )
+    assert len(manifest_scans) == 2
+    full_repo._seed_scope_keys("fotmob_field_inventory", inv_cols, ("transfers", "55", None, "x", "y"))
+    full_repo._seed_scope_keys(
+        "fotmob_field_inventory", inv_cols, ("league_season", "55", "2026/2027", "x", "y")
+    )
+    assert len(manifest_scans) == 2
+    seen = full_repo._seen_keys["fotmob_field_inventory"]
+    assert ("transfers", "47", None, "$.transfers[].name", "mapped") in seen
+    assert ("transfers", "47", None, "$.orphan.path", "mapped") not in seen
+    assert ("league_season", "47", "2026/2027", "$.allAvailableSeasons[]", "mapped") in seen
+
+    # Non-preloaded repository also resolves transfers -> transfers_page & league_season -> competition_seasons!
+    cold_repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+    cold_repo._seed_scope_keys("fotmob_field_inventory", inv_cols, ("transfers", "47", None, "x", "y"))
+    cold_repo._seed_scope_keys(
+        "fotmob_field_inventory", inv_cols, ("league_season", "47", "2026/2027", "x", "y")
+    )
+    cold_seen = cold_repo._seen_keys["fotmob_field_inventory"]
+    assert ("transfers", "47", None, "$.transfers[].name", "mapped") in cold_seen
+    assert ("transfers", "47", None, "$.orphan.path", "mapped") not in cold_seen
+    assert ("league_season", "47", "2026/2027", "$.allAvailableSeasons[]", "mapped") in cold_seen

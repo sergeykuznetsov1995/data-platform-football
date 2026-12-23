@@ -1201,6 +1201,14 @@ def _build_native_service(args, run_id: str):
         max_direct_bytes=int(args.max_direct_mib * 1024 * 1024),
         max_proxy_bytes=int(args.max_proxy_mib * 1024 * 1024),
     )
+    service_kwargs: dict[str, Any] = {}
+    if args.mode == TRANSFER_MODE:
+        service_kwargs["preload_target_types"] = (
+            "all_leagues",
+            "competition_profile",
+            "transfers_page",
+            "competition_completion",
+        )
     service = FotMobIngestService(
         transport=transport,
         repository=repository,
@@ -1214,6 +1222,7 @@ def _build_native_service(args, run_id: str):
         budget=budget,
         run_id=run_id,
         max_workers=args.workers,
+        **service_kwargs,
     )
     global _ACTIVE_NATIVE_SERVICE
     _ACTIVE_NATIVE_SERVICE = service
