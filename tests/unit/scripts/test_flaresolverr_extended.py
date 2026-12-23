@@ -420,6 +420,16 @@ def test_adtech_blocklist_sync_and_opt_in_appends_safe_domains(monkeypatch):
         fnmatch("https://doubleclick.net/pixel", p)
         for p in ext.ADTECH_BLOCK_PATTERNS
     )
+    for blocked_url in (
+        "https://cdn.pluggedlabs.com/tag.js",
+        "https://cdn.tagdeliver.com/bundle.js",
+        "https://mtalk.google.com/checkin",
+        "https://android.clients.google.com/checkin",
+        "https://content-autofill.googleapis.com/v1/pages",
+    ):
+        assert any(
+            fnmatch(blocked_url, p) for p in ext.ADTECH_BLOCK_PATTERNS
+        ), blocked_url
 
     monkeypatch.setenv("FLARESOLVERR_BLOCK_ADTECH", "true")
     service = _fake_upstream_service(_stock_like_evil_logic)

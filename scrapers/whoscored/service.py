@@ -173,6 +173,7 @@ ACTIVE_SCHEDULE_CACHE_TTL = timedelta(hours=6)
 # #1474: season and stage-calendar pages are re-read once a week.
 WEEKLY_SCHEDULE_PAGE_CACHE_TTL = timedelta(days=7)
 MIN_INITIAL_CATALOG_TOURNAMENTS = 100
+SOURCE_PAGE_REQUEST_BURST_SIZE = 3
 DEFAULT_STRUCTURED_REQUESTS_PER_MINUTE = 60
 MAX_STRUCTURED_REQUESTS_PER_MINUTE = 60
 STRUCTURED_REQUEST_BURST_SIZE = 4
@@ -529,6 +530,7 @@ class WhoScoredIngestService:
             self._rate_limiter = RateLimiter(
                 max_requests=SOURCE_PAGE_REQUESTS_PER_MINUTE,
                 window_seconds=60,
+                burst_size=SOURCE_PAGE_REQUEST_BURST_SIZE,
             )
             self._structured_rate_limiter = RateLimiter(
                 max_requests=structured_requests_per_minute_from_env(),

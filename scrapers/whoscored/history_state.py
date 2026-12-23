@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -28,7 +29,9 @@ LEASE_SECONDS = 3600
 # After unsolved browser-level Cloudflare evidence only worker 0 keeps working (#1481, #1488).
 DEGRADED_SECONDS = 900
 # Warm cookie reuse TTL per opaque proxy member hash.
-PROXY_COOKIE_TTL_SECONDS = 1200.0
+PROXY_COOKIE_TTL_SECONDS = 1800.0
+PROXY_COOKIE_MAX_TTL_SECONDS = 3600.0
+PROXY_COOKIE_EXPIRY_MARGIN_SECONDS = 30.0
 # Content-addressed roster cache fallback TTL, staggered across scopes (24-25h).
 ROSTER_CACHE_SECONDS = 24 * 3600
 ROSTER_CACHE_JITTER_SECONDS = 3600
@@ -148,6 +151,42 @@ def pace(scopes: list[dict], *, parked: int) -> dict:
             "unresolved_scopes": unresolved,
             "alert": closed == 0 and (remaining > 0 or unresolved > 0),
             "text": f"темп истории: {closed} матчей/сутки; остаток {remaining}; парковки {parked}"}
+
+
+def _decode_proxy_cookies(raw_json: Any) -> list[dict[str, Any]] | None:
+    try:
+        decoded = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(decoded, list):
+        return None
+    cookies = [dict(c) for c in decoded if isinstance(c, dict) and c.get("name")]
+    return cookies or None
+
+
+def _cookies_still_valid(
+    cookies: list[dict[str, Any]],
+    updated_at: float,
+    *,
+    now: float,
+    ttl_seconds: float,
+) -> bool:
+    """Return True while cached cookies are fresh and within cf_clearance expiry."""
+    now_f = float(now)
+    updated_f = float(updated_at)
+    if updated_f > now_f + 60.0 or now_f - updated_f >= PROXY_COOKIE_MAX_TTL_SECONDS:
+        return False
+    for cookie in cookies:
+        if cookie.get("name") == "cf_clearance":
+            expiry = cookie.get("expiry")
+            if (
+                not isinstance(expiry, bool)
+                and isinstance(expiry, (int, float))
+                and math.isfinite(float(expiry))
+                and float(expiry) > 0.0
+            ):
+                return now_f < float(expiry) - PROXY_COOKIE_EXPIRY_MARGIN_SECONDS
+    return now_f - updated_f < float(ttl_seconds)
 
 
 class HistoryState:
@@ -451,19 +490,41 @@ class HistoryState:
             ).fetchone()
         if row is None:
             return None
-        updated_at = float(row[2])
-        if float(now) - updated_at >= float(ttl_seconds):
-            return None
-        try:
-            decoded = json.loads(row[0])
-        except Exception:
-            return None
-        if not isinstance(decoded, list):
-            return None
-        cookies = [dict(c) for c in decoded if isinstance(c, dict) and c.get("name")]
+        cookies = _decode_proxy_cookies(row[0])
         if not cookies:
             return None
+        if not _cookies_still_valid(
+            cookies, float(row[2]), now=now, ttl_seconds=ttl_seconds
+        ):
+            return None
         return cookies, str(row[1] or "")
+
+    def warm_proxy_members(
+        self,
+        *,
+        now: float,
+        ttl_seconds: float = PROXY_COOKIE_TTL_SECONDS,
+    ) -> list[str]:
+        """Return non-quarantined warm member hashes ordered freshest-first."""
+        bad = self.bad_proxy_members(now=now)
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT member_hash, cookies_json, updated_at "
+                "FROM proxy_cookies ORDER BY updated_at DESC"
+            ).fetchall()
+        warm: list[str] = []
+        for member_hash, cookies_json, updated_at in rows:
+            member = str(member_hash)
+            if member in bad:
+                continue
+            cookies = _decode_proxy_cookies(cookies_json)
+            if not cookies:
+                continue
+            if _cookies_still_valid(
+                cookies, float(updated_at), now=now, ttl_seconds=ttl_seconds
+            ):
+                warm.append(member)
+        return warm
 
     def put_proxy_cookies(
         self,
@@ -473,14 +534,14 @@ class HistoryState:
         user_agent: str = "",
         now: float,
     ) -> None:
-        sanitized: list[dict[str, str]] = []
+        sanitized: list[dict[str, Any]] = []
         for item in cookies or ():
             if not isinstance(item, dict) and not hasattr(item, "get"):
                 continue
             name = str(item.get("name") or "").strip()
             if not name:
                 continue
-            entry: dict[str, str] = {
+            entry: dict[str, Any] = {
                 "name": name,
                 "value": str(item.get("value", "")),
             }
@@ -488,6 +549,16 @@ class HistoryState:
                 entry["domain"] = str(item["domain"])
             if item.get("path"):
                 entry["path"] = str(item["path"])
+            raw_expiry = item.get("expiry")
+            if raw_expiry is None:
+                raw_expiry = item.get("expires")
+            if (
+                not isinstance(raw_expiry, bool)
+                and isinstance(raw_expiry, (int, float))
+                and math.isfinite(float(raw_expiry))
+                and float(raw_expiry) > 0.0
+            ):
+                entry["expiry"] = float(raw_expiry)
             sanitized.append(entry)
         if not sanitized:
             return

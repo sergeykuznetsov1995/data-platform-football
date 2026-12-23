@@ -48,6 +48,7 @@ from scrapers.whoscored.service import (
     CATALOG_REQUEST_BURST_SIZE,
     DEFAULT_CATALOG_REQUESTS_PER_MINUTE,
     DEFAULT_STRUCTURED_REQUESTS_PER_MINUTE,
+    SOURCE_PAGE_REQUEST_BURST_SIZE,
     STRUCTURED_REQUEST_BURST_SIZE,
     WhoScoredIngestService,
     _ParsedFetchSpec,
@@ -835,6 +836,11 @@ def test_structured_rate_limit_defaults_to_hard_max_with_four_request_burst(
         == 4
     )
     assert service._rate_limiter.config.max_requests == 30
+    assert (
+        service._rate_limiter.config.burst_size
+        == SOURCE_PAGE_REQUEST_BURST_SIZE
+        == 3
+    )
 
 
 def test_catalog_rate_limit_defaults_to_hard_max_with_four_request_burst():

@@ -129,12 +129,14 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
             "WHOSCORED_POOL_CHALLENGE_ROTATION",
             "WHOSCORED_HISTORY_STATE_PATH",
             "WHOSCORED_BROWSER_TIMEOUT_MS",
+            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS",
         ):
             seen_env[key] = runner.os.environ.get(key)
         return orig_service_cls(season, **skwargs)
 
     owner = state.share(s.scope.spec, 3)
     report = runner._new_report("history", [])
+    monkeypatch.delenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", raising=False)
     runner._run_history_chunk(args, _capturing_service_cls, report, repo,
                               kwargs["checkpoint"], (owner, 3))
     assert report["history"]["scope"] == s.scope.spec
@@ -145,7 +147,33 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
     assert seen_env["WHOSCORED_POOL_CHALLENGE_ROTATION"] == "1"
     assert seen_env["WHOSCORED_HISTORY_STATE_PATH"] == str(kwargs["checkpoint"].path)
     assert seen_env["WHOSCORED_BROWSER_TIMEOUT_MS"] == "45000"
+    assert seen_env["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "1"
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
+
+    # Explicit override is respected on a fresh chunk.
+    kwargs2, s2, repo2, args2 = _worker_env(
+        tmp_path / "override",
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 0},
+    )
+    seen_env2: dict[str, str | None] = {}
+
+    def _capturing_service_cls2(season, **skwargs):
+        seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] = runner.os.environ.get(
+            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
+        )
+        return kwargs2["service_cls"](season, **skwargs)
+
+    monkeypatch.setenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", "2")
+    runner._run_history_chunk(
+        args2,
+        _capturing_service_cls2,
+        runner._new_report("history", []),
+        repo2,
+        kwargs2["checkpoint"],
+        (state.share(s2.scope.spec, 3), 3),
+    )
+    assert seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "2"
 
 
 def test_unsolved_browser_cf_trips_degraded_for_15_minutes(tmp_path, monkeypatch):
