@@ -1021,3 +1021,168 @@ def test_c1_refresh_compaction_noop_lazy_inputs_and_touched_date_pruning(
     ) == [{"match_id": 6001}]
     assert c1._c1_partition_date(0) == c1.CONTROL_DAY
     assert c1._c1_partition_date(20770) == date(2026, 11, 13)
+
+
+def test_c1_scan_snapshot_for_ids_bounds_pruning_and_fail_closed(
+    monkeypatch,
+    writer: FotMobIcebergWriter,
+):
+    from pyiceberg.expressions import EqualTo
+    from pyiceberg.types import LongType
+
+    _seed_c1_sources(writer)
+    # Write a second matches file in season (48, 2026/2027) with higher match_id range [9001..9002]
+    # and a matching manifest row with entity_id="9001".
+    ts_hi = datetime(2026, 11, 14, 10, 0, 0)
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "competition_id": 48,
+                    "source_season_key": "2026/2027",
+                    "match_id": 9001,
+                    "utc_time": "2026-11-11T18:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-48",
+                    "_observed_at": ts_hi,
+                    "_ingested_at": ts_hi,
+                },
+                {
+                    "competition_id": 48,
+                    "source_season_key": "2026/2027",
+                    "match_id": 9002,
+                    "utc_time": "2026-11-11T20:00:00Z",
+                    "finished": True,
+                    "cancelled": False,
+                    "postponed": "false",
+                    "_target_batch_id": "b-ls-48",
+                    "_observed_at": ts_hi,
+                    "_ingested_at": ts_hi,
+                },
+            ]
+        ),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+        add_metadata=False,
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": "r-hi",
+                    "target_type": "match",
+                    "target_key": "tk-9001",
+                    "competition_id": "48",
+                    "source_season_key": "2026/2027",
+                    "entity_id": "9001",
+                    "batch_id": "b-9001",
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_hi,
+                    "_ingested_at": ts_hi,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+    pywriter = writer._get_pyiceberg_writer()
+    matches_tbl = pywriter.load_table("bronze", c1.MATCHES)
+    matches_sid = int(matches_tbl.current_snapshot().snapshot_id)
+    manifest_tbl = pywriter.load_table("bronze", c1.MANIFEST)
+    manifest_sid = int(manifest_tbl.current_snapshot().snapshot_id)
+
+    seen_stream_tasks: list[int] = []
+    orig_stream = c1.stream_pyiceberg_tasks
+
+    def tracking_stream(tbl, tasks, *args, **kwargs):
+        seen_stream_tasks.append(len(tasks))
+        return orig_stream(tbl, tasks, *args, **kwargs)
+
+    monkeypatch.setattr(c1, "stream_pyiceberg_tasks", tracking_stream)
+
+    # 1) Long match_id lookup: only the file containing [9001..9002] survives bounds pruning!
+    got_matches = c1._c1_scan_snapshot_for_ids(
+        matches_tbl,
+        c1.MATCHES,
+        matches_sid,
+        ("competition_id", "source_season_key"),
+        "match_id",
+        {"9001"},
+    )
+    assert got_matches == [{"competition_id": 48, "source_season_key": "2026/2027"}]
+    assert seen_stream_tasks[-1] == 1
+
+    # 2) String entity_id lookup with partition_filter preserves partition + string bounds pruning!
+    seen_stream_tasks.clear()
+    got_manifest = c1._c1_scan_snapshot_for_ids(
+        manifest_tbl,
+        c1.MANIFEST,
+        manifest_sid,
+        ("entity_id", "status", "error_code", "run_id", "completed_at"),
+        "entity_id",
+        ["9001"],
+        partition_filter=EqualTo("target_type", "match"),
+    )
+    assert len(got_manifest) == 1
+    assert got_manifest[0]["entity_id"] == "9001"
+    assert got_manifest[0]["status"] == "success"
+    assert got_manifest[0]["run_id"] == "r-hi"
+    assert seen_stream_tasks[-1] == 1
+
+    # 3) Disjoint target IDs prune ALL files without opening any Parquet file!
+    seen_stream_tasks.clear()
+    assert c1._c1_scan_snapshot_for_ids(
+        matches_tbl,
+        c1.MATCHES,
+        matches_sid,
+        ("competition_id", "source_season_key"),
+        "match_id",
+        {"999999999"},
+    ) == []
+    assert seen_stream_tasks == []
+
+    # 4) Unrepresentable IDs for LongType short-circuit cleanly without scanning!
+    assert isinstance(matches_tbl.schema().find_field("match_id").field_type, LongType)
+    assert c1._c1_scan_snapshot_for_ids(
+        matches_tbl,
+        c1.MATCHES,
+        matches_sid,
+        ("competition_id", "source_season_key"),
+        "match_id",
+        {"not-an-int", "001"},
+    ) == []
+    assert seen_stream_tasks == []
+
+    # 5) Missing lower/upper bounds fail closed (keep tasks and still find exact row)!
+    orig_plan_files = matches_tbl.scan
+
+    class _NoBoundsScan:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def plan_files(self):
+            tasks = list(self._inner.plan_files())
+            for tk in tasks:
+                if tk.file.lower_bounds:
+                    tk.file.lower_bounds.clear()
+                if tk.file.upper_bounds:
+                    tk.file.upper_bounds.clear()
+            return tasks
+
+    monkeypatch.setattr(matches_tbl, "scan", lambda *a, **kw: _NoBoundsScan(orig_plan_files(*a, **kw)))
+    assert c1._c1_scan_snapshot_for_ids(
+        matches_tbl,
+        c1.MATCHES,
+        matches_sid,
+        ("competition_id", "source_season_key"),
+        "match_id",
+        {"9001"},
+    ) == [{"competition_id": 48, "source_season_key": "2026/2027"}]
+    assert len(seen_stream_tasks[-1:] or []) == 1 and seen_stream_tasks[-1] >= 2
