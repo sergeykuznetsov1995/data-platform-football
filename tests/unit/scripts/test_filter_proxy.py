@@ -4568,6 +4568,8 @@ def test_shipped_blocklist_blocks_adtech_but_not_cf_or_sites(mod):
         "cdn.sofifa.net",
         "www.whoscored.com",
         "cdn.whoscored.com",
+        "www.google.com",
+        "fonts.googleapis.com",
         "fonts.gstatic.com",
     ):
         assert mod._is_blocked(keep) is False, f"{keep} must NOT be blocked"
@@ -4578,6 +4580,11 @@ def test_shipped_blocklist_blocks_adtech_but_not_cf_or_sites(mod):
         "ib.adnxs.com",
         "connect.facebook.net",
         "cdn.intergient.com",
+        "pluggedlabs.com",
+        "cdn.tagdeliver.com",
+        "mtalk.google.com",
+        "android.clients.google.com",
+        "content-autofill.googleapis.com",
     ):
         assert mod._is_blocked(drop) is True, f"{drop} must be blocked"
 

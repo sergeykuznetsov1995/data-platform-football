@@ -133,6 +133,8 @@ POOL_CHALLENGE_ROTATION_ENV = "WHOSCORED_POOL_CHALLENGE_ROTATION"
 PROXY_START_OFFSET_ENV = "WHOSCORED_PROXY_START_OFFSET"
 HISTORY_STATE_PATH_ENV = "WHOSCORED_HISTORY_STATE_PATH"
 BROWSER_TIMEOUT_MS_ENV = "WHOSCORED_BROWSER_TIMEOUT_MS"
+DIRECT_BROWSER_ATTEMPTS_ENV = "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
+CF_ROTATIONS_PER_FETCH_ENV = "WHOSCORED_CF_ROTATIONS_PER_FETCH"
 DEFAULT_BROWSER_TIMEOUT_MS = 60_000
 DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS = 2.0
@@ -1239,6 +1241,35 @@ class _BrowserBatchOutcome:
             raise ValueError("browser batch outcome requires one response or error")
 
 
+def _resolve_int_setting(
+    value: Optional[int],
+    *,
+    env_name: str,
+    default: int,
+    min_value: int,
+    error_message: str,
+) -> int:
+    if value is None:
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+            except ValueError as exc:
+                raise ValueError(error_message) from exc
+            resolved: Any = parsed
+        else:
+            resolved = default
+    else:
+        resolved = value
+    if (
+        isinstance(resolved, bool)
+        or not isinstance(resolved, int)
+        or resolved < min_value
+    ):
+        raise ValueError(error_message)
+    return resolved
+
+
 class WhoScoredTransport:
     """Direct-first WhoScored fetcher with typed failure and traffic accounting."""
 
@@ -1257,8 +1288,8 @@ class WhoScoredTransport:
         direct_http_retry_backoff_seconds: float = (
             DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS
         ),
-        direct_browser_attempts: int = DEFAULT_DIRECT_BROWSER_ATTEMPTS,
-        cf_rotations_per_fetch: int = DEFAULT_CF_ROTATIONS_PER_FETCH,
+        direct_browser_attempts: Optional[int] = None,
+        cf_rotations_per_fetch: Optional[int] = None,
         browser_retry_backoff_seconds: float = (DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS),
         browser_retry_jitter_seconds: float = DEFAULT_BROWSER_RETRY_JITTER_SECONDS,
         impersonate: str = "chrome142",
@@ -1276,14 +1307,20 @@ class WhoScoredTransport:
     ) -> None:
         if direct_http_attempts < 1:
             raise ValueError("direct_http_attempts must be >= 1")
-        if direct_browser_attempts < 1:
-            raise ValueError("direct_browser_attempts must be >= 1")
-        if (
-            isinstance(cf_rotations_per_fetch, bool)
-            or not isinstance(cf_rotations_per_fetch, int)
-            or cf_rotations_per_fetch < 0
-        ):
-            raise ValueError("cf_rotations_per_fetch must be an integer >= 0")
+        direct_browser_attempts = _resolve_int_setting(
+            direct_browser_attempts,
+            env_name=DIRECT_BROWSER_ATTEMPTS_ENV,
+            default=DEFAULT_DIRECT_BROWSER_ATTEMPTS,
+            min_value=1,
+            error_message="direct_browser_attempts must be >= 1",
+        )
+        cf_rotations_per_fetch = _resolve_int_setting(
+            cf_rotations_per_fetch,
+            env_name=CF_ROTATIONS_PER_FETCH_ENV,
+            default=DEFAULT_CF_ROTATIONS_PER_FETCH,
+            min_value=0,
+            error_message="cf_rotations_per_fetch must be an integer >= 0",
+        )
         if (
             isinstance(direct_http_retry_backoff_seconds, bool)
             or not isinstance(direct_http_retry_backoff_seconds, (int, float))
@@ -1667,18 +1704,33 @@ class WhoScoredTransport:
             proxy_url = manager._proxies[int(member) % manager.total_count].http_url
         elif start_offset.isdigit() and manager.total_count:
             bad_hashes = self._load_bad_proxy_hashes()
-            total = manager.total_count
-            base_idx = int(start_offset) % total
-            chosen = manager._proxies[base_idx].http_url
-            for step in range(total):
-                cand = manager._proxies[(base_idx + step) % total].http_url
-                if _proxy_member_hash(cand) not in bad_hashes:
-                    chosen = cand
-                    break
-            proxy_url = chosen
+            warm_url = self._select_warm_proxy(
+                getattr(manager, "_proxies", ()),
+                excluded_urls=set(),
+                bad_hashes=bad_hashes,
+            )
+            if warm_url is not None:
+                proxy_url = warm_url
+            else:
+                total = manager.total_count
+                base_idx = int(start_offset) % total
+                chosen = manager._proxies[base_idx].http_url
+                for step in range(total):
+                    cand = manager._proxies[(base_idx + step) % total].http_url
+                    if _proxy_member_hash(cand) not in bad_hashes:
+                        chosen = cand
+                        break
+                proxy_url = chosen
         else:
             bad_hashes = self._load_bad_proxy_hashes()
-            if bad_hashes:
+            warm_url = self._select_warm_proxy(
+                getattr(manager, "_proxies", ()),
+                excluded_urls=set(),
+                bad_hashes=bad_hashes,
+            )
+            if warm_url is not None:
+                proxy_url = warm_url
+            elif bad_hashes:
                 excluded = {
                     proxy.http_url
                     for proxy in manager._proxies
@@ -1756,7 +1808,13 @@ class WhoScoredTransport:
         excluded_urls = set(excluded or ())
         if current is not None:
             excluded_urls.add(current)
-        replacement = manager.get_http_proxy_url(excluded_http_urls=excluded_urls)
+        replacement = self._select_warm_proxy(
+            getattr(manager, "_proxies", ()),
+            excluded_urls=excluded_urls,
+            bad_hashes=self._load_bad_proxy_hashes(),
+        )
+        if replacement is None:
+            replacement = manager.get_http_proxy_url(excluded_http_urls=excluded_urls)
         if replacement is None:
             return False
         new_session = self._new_http_session(replacement)
@@ -1804,6 +1862,42 @@ class WhoScoredTransport:
             )
         except Exception:
             return set()
+
+    def _load_warm_proxy_hashes(self) -> list[str]:
+        if not self._history_state_path:
+            return []
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            return HistoryState(self._history_state_path).warm_proxy_members(
+                now=time.time()
+            )
+        except Exception:
+            return []
+
+    def _select_warm_proxy(
+        self,
+        proxies: Sequence[Any],
+        *,
+        excluded_urls: set[str],
+        bad_hashes: set[str],
+    ) -> Optional[str]:
+        if not self._history_state_path or not proxies:
+            return None
+        by_hash: dict[str, str] = {}
+        for proxy in proxies:
+            url = getattr(proxy, "http_url", None)
+            if not url or url in excluded_urls:
+                continue
+            member_hash = _proxy_member_hash(url)
+            if member_hash not in bad_hashes and member_hash not in by_hash:
+                by_hash[member_hash] = url
+        if not by_hash:
+            return None
+        for member_hash in self._load_warm_proxy_hashes():
+            if member_hash in by_hash:
+                return by_hash[member_hash]
+        return None
 
     def _apply_cookies_and_ua(
         self, cookies: Sequence[Mapping[str, Any]], user_agent: str
@@ -1958,9 +2052,11 @@ class WhoScoredTransport:
         """Check ipify on at most ten distinct pool members before work.
 
         Authentication failures keep the previous two-member budget. Injected
-        sessions without a residential pool retain the no-op behavior.
+        sessions without a residential pool retain the no-op behavior. Warm
+        members with restored clearance cookies skip the redundant probe; any
+        proxy failure during the first fetch still probes and rotates.
         """
-        if self._pool_manager is not None:
+        if self._pool_manager is not None and not self._loaded_cached_cookies:
             self._probe_pool_egress(set(), replace_first=False)
 
     def _probe_pool_egress(self, tested: set[str], *, replace_first: bool) -> None:
@@ -2406,7 +2502,7 @@ class WhoScoredTransport:
             already challenged on the direct route, and a cookie-less member
             only repeats that 403, so it goes straight to its browser attempt.
             """
-            if not _is_schedule_month_url(url):
+            if not (_is_schedule_month_url(url) or self._loaded_cached_cookies):
                 return None
             try:
                 return _direct_phase()

@@ -1078,3 +1078,51 @@ def test_proxy_cookies_round_trip_ttl_and_clear(tmp_path):
 
     checkpoint.clear_proxy_cookies(h)
     assert checkpoint.get_proxy_cookies(h, now=1005.0) is None
+
+
+def test_proxy_cookies_respect_cf_clearance_expiry_and_warm_order(tmp_path):
+    checkpoint = state.HistoryState(tmp_path / "history.sqlite")
+    h1 = "pool:aaaa1111"
+    h2 = "pool:bbbb2222"
+    h3 = "pool:cccc3333"
+
+    # Explicit cf_clearance expiry extends past fallback TTL up to max cap, minus margin.
+    checkpoint.put_proxy_cookies(
+        h1,
+        [{"name": "cf_clearance", "value": "t1", "expiry": 3500.0}],
+        user_agent="UA1",
+        now=1000.0,
+    )
+    checkpoint.put_proxy_cookies(
+        h2,
+        [{"name": "cf_clearance", "value": "t2", "expires": 4000.0}],
+        user_agent="UA2",
+        now=1200.0,
+    )
+    checkpoint.put_proxy_cookies(
+        h3,
+        [{"name": "cf_clearance", "value": "t3", "expiry": 2000.0}],
+        user_agent="UA3",
+        now=1300.0,
+    )
+    # Quarantined warm proxy must be excluded from warm_proxy_members.
+    checkpoint.record_proxy_failure(h2, now=1350.0, error="Timeout")
+
+    got_h1 = checkpoint.get_proxy_cookies(h1, now=3469.0)
+    assert got_h1 is not None and got_h1[0][0]["expiry"] == 3500.0
+    assert checkpoint.get_proxy_cookies(h1, now=3470.0) is None
+    # Hard max cap still applies even with a far-future expiry.
+    checkpoint.put_proxy_cookies(
+        "pool:dddd4444",
+        [{"name": "cf_clearance", "value": "t4", "expiry": 9999.0}],
+        user_agent="UA4",
+        now=1200.0,
+    )
+    assert checkpoint.get_proxy_cookies("pool:dddd4444", now=1200.0 + state.PROXY_COOKIE_MAX_TTL_SECONDS - 1.0) is not None
+    assert checkpoint.get_proxy_cookies("pool:dddd4444", now=1200.0 + state.PROXY_COOKIE_MAX_TTL_SECONDS) is None
+    checkpoint.clear_proxy_cookies("pool:dddd4444")
+
+    # Freshest non-quarantined warm member comes first; h2 unquarantines after 600s.
+    assert checkpoint.warm_proxy_members(now=1400.0) == [h3, h1]
+    assert checkpoint.warm_proxy_members(now=1949.0) == [h3, h1]
+    assert checkpoint.warm_proxy_members(now=2000.0) == [h2, h1]

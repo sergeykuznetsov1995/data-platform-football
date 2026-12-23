@@ -93,3 +93,10 @@ snack-media.com
 ad.gt
 creativecdn.com
 d2zywfiolv4f83.cloudfront.net
+pluggedlabs.com
+tagdeliver.com
+
+# --- Browser background telemetry (never www.google.com or fonts.googleapis.com) ---
+mtalk.google.com
+android.clients.google.com
+content-autofill.googleapis.com
