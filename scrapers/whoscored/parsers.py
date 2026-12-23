@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
@@ -972,6 +973,61 @@ def _required_source_bigint(value: Any, field: str) -> int:
     return parsed
 
 
+def _parse_historical_offside_given_id(
+    event: Mapping[str, Any], value: Any
+) -> Optional[tuple[int, str]]:
+    """Extract base Opta id and decimal token for legacy OffsideGiven floats.
+
+    Historical feeds (e.g. 2017/18) emit synthetic ``OffsideGiven`` markers as
+    ``<opta_pass_id>.1`` without an ``eventId`` while modern feeds allocate a
+    separate integer Opta id.  Keep ``_required_source_bigint`` strict for all
+    other records and only accept fractional markers in ``(base, base + 0.5)``
+    so integer rounding/casting matches the stored Opta identity.
+    """
+
+    if (
+        _display(event.get("type")) != "OffsideGiven"
+        or isinstance(value, bool)
+        or not isinstance(value, float)
+        or not math.isfinite(value)
+        or value.is_integer()
+        or value <= 0
+        or value > 900_719_925_474_099
+    ):
+        return None
+    dec = Decimal(str(value)).normalize()
+    base = int(dec)
+    frac = dec - base
+    if (
+        base < 1
+        or base > 900_719_925_474_099
+        or not (Decimal("0") < frac < Decimal("0.5"))
+    ):
+        return None
+    return base, format(dec, "f")
+
+
+def _mint_surrogate_source_event_id(
+    *,
+    game_id: int,
+    id_token: str,
+    team_id: Optional[int],
+    team_event_id: Optional[int],
+    occupied_source_ids: set[int],
+) -> int:
+    salt = 0
+    while True:
+        token = f"{game_id}:{id_token}:{team_id}:{team_event_id}:{salt}".encode("utf-8")
+        candidate = (
+            int.from_bytes(hashlib.sha256(token).digest()[:8], "big")
+            & 0x7FFF_FFFF_FFFF_FFFF
+        )
+        if candidate > 0 and candidate not in occupied_source_ids:
+            occupied_source_ids.add(candidate)
+            return candidate
+        salt += 1
+
+
 def _optional_float(value: Any, field: str) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -1100,51 +1156,76 @@ def parse_events(
         if team_id is not None and isinstance(team_name, str) and team_name:
             team_names[team_id] = team_name
 
-    raw_source_ids = [
-        _required_source_bigint(event.get("id"), f"events[{index}].id")
-        for index, event in enumerate(raw_events)
-        if isinstance(event, Mapping)
-    ]
-    source_id_counts = Counter(raw_source_ids)
-    occupied_source_ids = set(raw_source_ids)
+    exact_source_ids: list[int] = []
+    fractional_ids: dict[int, tuple[int, str]] = {}
+    for index, event in enumerate(raw_events):
+        if not isinstance(event, Mapping):
+            continue
+        fractional = _parse_historical_offside_given_id(event, event.get("id"))
+        if fractional is not None:
+            fractional_ids[index] = fractional
+        else:
+            exact_source_ids.append(
+                _required_source_bigint(event.get("id"), f"events[{index}].id")
+            )
+    source_id_counts = Counter(exact_source_ids)
+    occupied_source_ids = set(exact_source_ids)
     rows: list[dict[str, Any]] = []
     seen_source_ids: set[int] = set()
-    seen_records: set[tuple[int, Optional[int], int]] = set()
+    seen_records: set[tuple[int, Optional[int], Optional[int]]] = set()
     identity = _identity_fields(scope, _required_int(game_id, "game_id"), game)
     for index, event in enumerate(raw_events):
         if not isinstance(event, Mapping):
             raise WhoScoredParseError(f"events[{index}] must be an object")
-        # ``id`` is the stable, match-unique Opta record identity.  The
-        # similarly named ``eventId`` restarts independently for both teams
-        # and is therefore only a team-local sequence (verified against live
-        # World Cup payloads where hundreds of eventId values occur twice).
-        # Never fall back from id to eventId: doing so silently merges real
-        # actions from opposite teams.
-        opta_event_id = _required_source_bigint(
-            event.get("id"), f"events[{index}].id"
-        )
-        team_event_id = _required_int(event.get("eventId"), f"events[{index}].eventId")
-        if team_event_id <= 0:
-            raise WhoScoredParseError(
-                f"events[{index}].eventId must be a positive integer"
-            )
-
         team_id = _optional_int(event.get("teamId"), f"events[{index}].teamId")
-        source_event_id = opta_event_id
-        if source_id_counts[opta_event_id] > 1:
-            salt = 0
-            while True:
-                token = (
-                    f"{game_id}:{opta_event_id}:{team_id}:{team_event_id}:{salt}"
-                ).encode("utf-8")
-                candidate = int.from_bytes(
-                    hashlib.sha256(token).digest()[:8], "big"
-                ) & 0x7FFF_FFFF_FFFF_FFFF
-                if candidate > 0 and candidate not in occupied_source_ids:
-                    source_event_id = candidate
-                    occupied_source_ids.add(candidate)
-                    break
-                salt += 1
+        fractional = fractional_ids.get(index)
+        if fractional is not None:
+            opta_event_id, raw_id_token = fractional
+            raw_team_event_id = event.get("eventId")
+            if raw_team_event_id is None or raw_team_event_id == "":
+                team_event_id: Optional[int] = None
+            else:
+                team_event_id = _required_int(
+                    raw_team_event_id, f"events[{index}].eventId"
+                )
+                if team_event_id <= 0:
+                    raise WhoScoredParseError(
+                        f"events[{index}].eventId must be a positive integer"
+                    )
+            source_event_id = _mint_surrogate_source_event_id(
+                game_id=game_id,
+                id_token=raw_id_token,
+                team_id=team_id,
+                team_event_id=team_event_id,
+                occupied_source_ids=occupied_source_ids,
+            )
+        else:
+            # ``id`` is the stable, match-unique Opta record identity.  The
+            # similarly named ``eventId`` restarts independently for both teams
+            # and is therefore only a team-local sequence (verified against live
+            # World Cup payloads where hundreds of eventId values occur twice).
+            # Never fall back from id to eventId: doing so silently merges real
+            # actions from opposite teams.
+            opta_event_id = _required_source_bigint(
+                event.get("id"), f"events[{index}].id"
+            )
+            team_event_id = _required_int(
+                event.get("eventId"), f"events[{index}].eventId"
+            )
+            if team_event_id <= 0:
+                raise WhoScoredParseError(
+                    f"events[{index}].eventId must be a positive integer"
+                )
+
+            source_event_id = opta_event_id
+            if source_id_counts[opta_event_id] > 1:
+                source_event_id = _mint_surrogate_source_event_id(
+                    game_id=game_id,
+                    id_token=str(opta_event_id),
+                    team_id=team_id,
+                    team_event_id=team_event_id,
+                    occupied_source_ids=occupied_source_ids,
+                )
         if source_event_id in seen_source_ids:
             raise WhoScoredParseError(
                 f"Duplicate technical event id {source_event_id} in game {game_id}"

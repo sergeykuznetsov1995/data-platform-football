@@ -1882,6 +1882,48 @@ def test_orphan_scope_batch_recovery_parser_replay_and_retry_caps(tmp_path):
     repo.write_profile_failure_rows([old_prof_fail])
     assert repo.list_profile_parser_replays([777, 888]) == {777}
 
+    # Historical fractional OffsideGiven parse_failed row under the CURRENT
+    # parser_version must re-enter candidates without a PARSER_VERSION bump,
+    # whereas an unrelated parse_failed error under the current parser stays out.
+    frac_fail_row, _ = repo.build_failure_row(
+        ManifestFailure(
+            game_id=7001,
+            league=league,
+            season=season,
+            state="parse_failed",
+            failure_code="content_error",
+            error=(
+                "content validator failed: events[75].id is not an exactly "
+                "representable integer: 1988384934.1"
+            ),
+            retry_after=None,
+            attempt_no=1,
+            raw_uri="s3://raw/7001.html.gz",
+            payload_sha256="9" * 64,
+        )
+    )
+    frac_fail_row["fetched_at"] = now + timedelta(minutes=1)
+    repo.write_failure_rows([frac_fail_row])
+    assert 7001 in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
+
+    unrelated_fail_row, _ = repo.build_failure_row(
+        ManifestFailure(
+            game_id=7001,
+            league=league,
+            season=season,
+            state="parse_failed",
+            failure_code="content_error",
+            error="unrelated current parse failure",
+            retry_after=None,
+            attempt_no=2,
+            raw_uri="s3://raw/7001.html.gz",
+            payload_sha256="7" * 64,
+        )
+    )
+    unrelated_fail_row["fetched_at"] = now + timedelta(minutes=2)
+    repo.write_failure_rows([unrelated_fail_row])
+    assert 7001 not in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
+
 
 @pytest.mark.unit
 def test_pyiceberg_arrow_timezone_normalization_and_snapshot_cache_invalidation(

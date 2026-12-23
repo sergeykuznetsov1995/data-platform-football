@@ -986,7 +986,18 @@ def _run_match_core(
                        MAX(COALESCE(e.expanded_minute,e.minute)) max_minute,
                        COUNT_IF(e.game_id IS NOT NULL AND (
                            e.source_event_id IS NULL OR e.source_event_id<=0
-                           OR e.team_event_id IS NULL OR e.team_event_id<=0
+                           OR (
+                               e.team_event_id IS NULL
+                               AND NOT (
+                                   TRY(json_extract_scalar(
+                                       e.source_raw_json,'$.type.displayName'
+                                   ))='OffsideGiven'
+                                   AND TRY(json_extract_scalar(
+                                       e.source_raw_json,'$.eventId'
+                                   )) IS NULL
+                               )
+                           )
+                           OR e.team_event_id<=0
                            OR TRY_CAST(TRY_CAST(TRY(json_extract_scalar(
                                e.source_raw_json,'$.id'
                            )) AS DOUBLE) AS BIGINT) IS DISTINCT FROM COALESCE(

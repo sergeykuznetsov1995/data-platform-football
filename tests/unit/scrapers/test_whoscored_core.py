@@ -422,6 +422,72 @@ class TestMatchParser:
         with pytest.raises(WhoScoredParseError, match="representable integer"):
             parse_matchcentre_data(data, scope=CLUB_SCOPE, game_id=1)
 
+    def test_historical_fractional_offside_given_preserves_event_without_colliding(self):
+        payload = json.loads(
+            (
+                Path(__file__).resolve().parents[3]
+                / "tests/fixtures/whoscored/historical_fractional_offside_event_id.json"
+            ).read_text(encoding="utf-8")
+        )
+        rows = parse_matchcentre_data(
+            payload, scope=CLUB_SCOPE, game_id=payload["game_id"]
+        ).events.rows
+
+        assert len(rows) == 4
+        by_type_opta = {(row["type"], row["opta_event_id"]): row for row in rows}
+        pass_row = by_type_opta[("OffsidePass", 1_988_384_934)]
+        given_row = by_type_opta[("OffsideGiven", 1_988_384_934)]
+
+        assert pass_row["source_event_id"] == 1_988_384_934
+        assert pass_row["team_event_id"] == 71
+        assert given_row["opta_event_id"] == 1_988_384_934
+        assert given_row["team_event_id"] is None
+        assert 0 < given_row["source_event_id"] <= 9_223_372_036_854_775_807
+        assert given_row["source_event_id"] != pass_row["source_event_id"]
+        assert given_row["player"] == "Kwon Chang-Hoon"
+        assert len({row["source_event_id"] for row in rows}) == 4
+
+        reordered = {
+            **payload,
+            "events": list(reversed(payload["events"])),
+            "playerIdNameDictionary": {
+                **payload["playerIdNameDictionary"],
+                "127274": "C. Kwon",
+            },
+        }
+        reordered_rows = parse_matchcentre_data(
+            reordered, scope=CLUB_SCOPE, game_id=payload["game_id"]
+        ).events.rows
+        reordered_given = next(
+            row
+            for row in reordered_rows
+            if row["type"] == "OffsideGiven"
+            and row["opta_event_id"] == 1_988_384_934
+        )
+        assert reordered_given["source_event_id"] == given_row["source_event_id"]
+
+    def test_fractional_id_stays_fatal_outside_historical_offside_given(self):
+        data = _matchcentre()
+        data["events"] = [dict(data["events"][0], id=4_100_001.1)]
+        with pytest.raises(WhoScoredParseError, match="representable integer"):
+            parse_matchcentre_data(data, scope=CLUB_SCOPE, game_id=1)
+
+        missing_event_id = _matchcentre()
+        missing_event_id["events"] = [dict(missing_event_id["events"][0])]
+        missing_event_id["events"][0].pop("eventId")
+        with pytest.raises(WhoScoredParseError, match=r"events\[0\]\.eventId is required"):
+            parse_matchcentre_data(missing_event_id, scope=CLUB_SCOPE, game_id=1)
+
+        payload = json.loads(
+            (
+                Path(__file__).resolve().parents[3]
+                / "tests/fixtures/whoscored/historical_fractional_offside_event_id.json"
+            ).read_text(encoding="utf-8")
+        )
+        dup_offside = dict(payload, events=[payload["events"][0], dict(payload["events"][0])])
+        with pytest.raises(WhoScoredParseError, match="Duplicate source event record"):
+            parse_matchcentre_data(dup_offside, scope=CLUB_SCOPE, game_id=payload["game_id"])
+
 
 @pytest.mark.unit
 class TestDocumentParsers:
