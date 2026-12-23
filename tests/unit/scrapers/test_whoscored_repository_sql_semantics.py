@@ -40,6 +40,7 @@ def _connection():
             parser_version VARCHAR, availability_version VARCHAR,
             retry_after TIMESTAMP, attempt_no BIGINT,
             fetched_at TIMESTAMP, completed_at TIMESTAMP, failure_code VARCHAR,
+            error VARCHAR DEFAULT NULL,
             _ingested_at TIMESTAMP GENERATED ALWAYS AS (fetched_at),
             _batch_id VARCHAR GENERATED ALWAYS AS (batch_id)
         )
@@ -69,7 +70,7 @@ def _attempt(con, game_id, state, fetched_days_ago):
     fetched = NOW - timedelta(days=fetched_days_ago)
     con.execute(
         "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
-        "(?, ?, ?, ?, ?, 's3://raw/x', 'sha', ?, NULL, NULL, 1, ?, ?, NULL)",
+        "(?, ?, ?, ?, ?, 's3://raw/x', 'sha', ?, NULL, NULL, 1, ?, ?, NULL, NULL)",
         [
             LEAGUE,
             SEASON,
@@ -289,7 +290,7 @@ def test_history_plan_freeze_drops_matches_past_the_retry_ceiling():
     for game_id, attempt_no in ((41, DAILY_RETRYABLE_MAX_ATTEMPTS), (42, 3)):
         con.execute(
             "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
-            "(?, ?, ?, 'retryable', ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?, NULL)",
+            "(?, ?, ?, 'retryable', ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL)",
             [LEAGUE, SEASON, game_id, f"ws2-{game_id}", PARSER_VERSION,
              attempt_no, fetched, fetched],
         )
@@ -620,7 +621,7 @@ def test_truncated_retry_is_offered_once_due_and_terminal_truncated_never(lane):
     ):
         con.execute(
             "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
-            "(?, ?, ?, ?, ?, 's3://raw/x', 'sha', ?, NULL, ?, 2, ?, ?, 'truncated')",
+            "(?, ?, ?, ?, ?, 's3://raw/x', 'sha', ?, NULL, ?, 2, ?, ?, 'truncated', NULL)",
             [LEAGUE, SEASON, game_id, state, f"ws2-{game_id}-{state}",
              PARSER_VERSION, retry_after, fetched, fetched],
         )
@@ -658,7 +659,7 @@ def test_history_plan_freeze_drops_terminal_truncation_but_replay_refetches_it()
     for game_id, failure_code in ((51, "truncated"), (52, "http")):
         con.execute(
             "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
-            "(?, ?, ?, 'terminal', ?, 's3://raw/x', 'sha', ?, NULL, NULL, 3, ?, ?, ?)",
+            "(?, ?, ?, 'terminal', ?, 's3://raw/x', 'sha', ?, NULL, NULL, 3, ?, ?, ?, NULL)",
             [LEAGUE, SEASON, game_id, f"ws2-{game_id}", PARSER_VERSION,
              fetched, fetched, failure_code],
         )
@@ -1051,5 +1052,40 @@ def test_cleanup_legacy_scope_matches_preserves_all_current_views_and_unreplaced
         }
         # Every *_current view is 100% bit-identical before and after DELETE!
         assert snapshot_current() == before_views
+    finally:
+        con.close()
+
+
+@pytest.mark.unit
+def test_list_match_candidates_reselects_historical_fractional_event_id_parse_failed():
+    con = _connection()
+    try:
+        for game_id in (91, 92):
+            _game(con, game_id, 500, 20)
+        fetched = NOW - timedelta(hours=1)
+        for game_id, err in (
+            (
+                91,
+                "content validator failed: events[75].id is not an exactly "
+                "representable integer: 1988384934.1",
+            ),
+            (92, "content validator failed: unexpected HTML shell"),
+        ):
+            con.execute(
+                "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
+                "(?, ?, ?, 'parse_failed', ?, 's3://raw/x', 'sha', ?, "
+                "'whoscored-match-availability-v2', NULL, 1, ?, ?, 'content_error', ?)",
+                [
+                    LEAGUE,
+                    SEASON,
+                    game_id,
+                    f"ws2-{game_id}",
+                    PARSER_VERSION,
+                    fetched,
+                    fetched,
+                    err,
+                ],
+            )
+        assert _candidates(con, lane="history") == [91]
     finally:
         con.close()

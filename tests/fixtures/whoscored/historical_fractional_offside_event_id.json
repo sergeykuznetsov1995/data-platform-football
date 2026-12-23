@@ -1,0 +1,203 @@
+{
+  "game_id": 1191031,
+  "home": {
+    "teamId": 1364,
+    "name": "Dijon"
+  },
+  "away": {
+    "teamId": 426,
+    "name": "Guingamp"
+  },
+  "playerIdNameDictionary": {
+    "319388": "Valentin Rosier",
+    "70253": "Romain Amalfitano",
+    "83456": "Papy Djilobodji",
+    "127274": "Kwon Chang-Hoon"
+  },
+  "events": [
+    {
+      "id": 1988384934.1,
+      "minute": 4,
+      "teamId": 1364,
+      "playerId": 127274,
+      "x": 86.2,
+      "y": 56.9,
+      "expandedMinute": 4,
+      "period": {
+        "value": 1,
+        "displayName": "FirstHalf"
+      },
+      "type": {
+        "value": 10000,
+        "displayName": "OffsideGiven"
+      },
+      "outcomeType": {
+        "value": 0,
+        "displayName": "Unsuccessful"
+      },
+      "qualifiers": [],
+      "satisfiedEventsTypes": [
+        61
+      ],
+      "isTouch": false
+    },
+    {
+      "id": 1988384934.0,
+      "eventId": 71,
+      "minute": 4,
+      "second": 56,
+      "teamId": 1364,
+      "playerId": 70253,
+      "x": 62.5,
+      "y": 54.2,
+      "expandedMinute": 4,
+      "period": {
+        "value": 1,
+        "displayName": "FirstHalf"
+      },
+      "type": {
+        "value": 2,
+        "displayName": "OffsidePass"
+      },
+      "outcomeType": {
+        "value": 1,
+        "displayName": "Successful"
+      },
+      "qualifiers": [
+        {
+          "type": {
+            "value": 141,
+            "displayName": "PassEndY"
+          },
+          "value": "56.9"
+        },
+        {
+          "type": {
+            "value": 8,
+            "displayName": "GoalDisallowed"
+          }
+        },
+        {
+          "type": {
+            "value": 7,
+            "displayName": "PlayerCaughtOffside"
+          },
+          "value": "127274"
+        },
+        {
+          "type": {
+            "value": 56,
+            "displayName": "Zone"
+          },
+          "value": "Center"
+        },
+        {
+          "type": {
+            "value": 140,
+            "displayName": "PassEndX"
+          },
+          "value": "86.2"
+        }
+      ],
+      "satisfiedEventsTypes": [
+        91,
+        217
+      ],
+      "isTouch": true,
+      "endX": 86.2,
+      "endY": 56.9
+    },
+    {
+      "id": 1199270785.1,
+      "minute": 25,
+      "teamId": 1364,
+      "playerId": 319388,
+      "x": 70.2,
+      "y": 95.4,
+      "expandedMinute": 25,
+      "period": {
+        "value": 1,
+        "displayName": "FirstHalf"
+      },
+      "type": {
+        "value": 10000,
+        "displayName": "OffsideGiven"
+      },
+      "outcomeType": {
+        "value": 0,
+        "displayName": "Unsuccessful"
+      },
+      "qualifiers": [],
+      "satisfiedEventsTypes": [
+        61
+      ],
+      "isTouch": false
+    },
+    {
+      "id": 1199270785.0,
+      "eventId": 259,
+      "minute": 25,
+      "second": 5,
+      "teamId": 1364,
+      "playerId": 83456,
+      "x": 23.8,
+      "y": 91.4,
+      "expandedMinute": 25,
+      "period": {
+        "value": 1,
+        "displayName": "FirstHalf"
+      },
+      "type": {
+        "value": 2,
+        "displayName": "OffsidePass"
+      },
+      "outcomeType": {
+        "value": 1,
+        "displayName": "Successful"
+      },
+      "qualifiers": [
+        {
+          "type": {
+            "value": 1,
+            "displayName": "Longball"
+          }
+        },
+        {
+          "type": {
+            "value": 7,
+            "displayName": "PlayerCaughtOffside"
+          },
+          "value": "319388"
+        },
+        {
+          "type": {
+            "value": 140,
+            "displayName": "PassEndX"
+          },
+          "value": "70.2"
+        },
+        {
+          "type": {
+            "value": 56,
+            "displayName": "Zone"
+          },
+          "value": "Left"
+        },
+        {
+          "type": {
+            "value": 141,
+            "displayName": "PassEndY"
+          },
+          "value": "95.4"
+        }
+      ],
+      "satisfiedEventsTypes": [
+        91,
+        217
+      ],
+      "isTouch": true,
+      "endX": 70.2,
+      "endY": 95.4
+    }
+  ]
+}

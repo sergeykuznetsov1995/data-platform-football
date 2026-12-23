@@ -325,6 +325,22 @@ _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S = frozenset(
 _RECOVERABLE_PARSE_FAILED_SHA256S = (
     _ISP_BLOCK_PAYLOAD_SHA256S | _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S
 )
+# Historical feeds (e.g. 2017/18) emit synthetic OffsideGiven markers with
+# fractional Opta id ``<base>.1`` (omitted ``eventId``); allow previously stored
+# ``parse_failed`` rows with that exact parser error to recover without bumping
+# PARSER_VERSION across already-parsed matches.
+_RECOVERABLE_FRACTIONAL_EVENT_ID_ERROR_RE = re.compile(
+    r"events\[\d+\]\.id is not an exactly representable integer: [1-9]\d*\.[1-4]\b"
+)
+_RECOVERABLE_FRACTIONAL_EVENT_ID_SQL_LIKE = (
+    "%].id is not an exactly representable integer: %.1%"
+)
+
+
+def _is_recoverable_parse_failed_error(error: Any) -> bool:
+    return isinstance(error, str) and bool(
+        _RECOVERABLE_FRACTIONAL_EVENT_ID_ERROR_RE.search(error)
+    )
 
 # Scope tables written through one PyIceberg Parquet append per batch instead
 # of chunked Trino VALUES inserts (a 10-minutes-per-scope Trino sleep on the
@@ -1351,6 +1367,7 @@ _MATCH_MANIFEST_CACHE_COLUMNS: tuple[str, ...] = (
     "attempt_no",
     "retry_after",
     "failure_code",
+    "error",
     "fetched_at",
     "completed_at",
     "_ingested_at",
@@ -6418,6 +6435,8 @@ class WhoScoredRepository:
                             OR m.availability_version IS DISTINCT FROM
                                 {_sql_string(MATCH_AVAILABILITY_VERSION)}
                             OR m.payload_sha256 IN ({_recoverable_parse_failed_sha_list()})
+                            OR COALESCE(m.error, '') LIKE
+                                {_sql_string(_RECOVERABLE_FRACTIONAL_EVENT_ID_SQL_LIKE)}
                         )
                     ){reprobe_filter}
                     {failed_filter}
@@ -6786,6 +6805,7 @@ class WhoScoredRepository:
                         or m.get("availability_version") != MATCH_AVAILABILITY_VERSION
                         or str(m.get("payload_sha256") or "")
                         in _RECOVERABLE_PARSE_FAILED_SHA256S
+                        or _is_recoverable_parse_failed_error(m.get("error"))
                     ):
                         ok = True
                 if not ok and daily and m_state == "not_available":
@@ -10194,14 +10214,18 @@ class WhoScoredRepository:
             )
         if len(event_ids) != len(set(event_ids)):
             raise ValueError(f"game {commit.game_id} has duplicate source_event_id")
-        team_event_ids = [row.get("team_event_id") for row in commit.events]
-        if any(value is None for value in team_event_ids):
-            raise ValueError(f"game {commit.game_id} has null team_event_id")
-        if any(
-            isinstance(value, bool) or not isinstance(value, int) or value <= 0
-            for value in team_event_ids
-        ):
-            raise ValueError(f"game {commit.game_id} has invalid team_event_id")
+        for row in commit.events:
+            team_event_id = row.get("team_event_id")
+            if team_event_id is None:
+                if row.get("type") != "OffsideGiven":
+                    raise ValueError(f"game {commit.game_id} has null team_event_id")
+                continue
+            if (
+                isinstance(team_event_id, bool)
+                or not isinstance(team_event_id, int)
+                or team_event_id <= 0
+            ):
+                raise ValueError(f"game {commit.game_id} has invalid team_event_id")
         # The team-local counter is not an identity on its own -- the source
         # reuses it for distinct actions (#1080).  A source record is the
         # counter plus the Opta id, so the Opta id is load-bearing here and gets
