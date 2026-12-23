@@ -121,6 +121,20 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
         ):
             break
 
+    fatal_stop = bool(
+        totals["stopped_reason"] and totals["stopped_reason"] != "max_duration_reached"
+    )
+    if (
+        totals["packet_errors"] > 0
+        or (totals["packets_planned"] > 0 and totals["packets_fetched"] == 0)
+        or fatal_stop
+    ):
+        raise RuntimeError(
+            "Transfermarkt daily signal scan failed: "
+            f"packets_fetched={totals['packets_fetched']}/{totals['packets_planned']} "
+            f"packet_errors={totals['packet_errors']} stopped_reason={totals['stopped_reason']}"
+        )
+
     return totals
 
 
@@ -151,6 +165,17 @@ def run_refresh_task(**context: Any) -> dict[str, Any]:
         )
     finally:
         client.close()
+    if summary.players_failed > 0 or (
+        summary.players_planned > 0
+        and summary.players_refreshed == 0
+        and summary.players_signal_only == 0
+        and summary.stopped_reason is not None
+    ):
+        raise RuntimeError(
+            "Transfermarkt daily refresh failed: "
+            f"players_refreshed={summary.players_refreshed}/{summary.players_planned} "
+            f"players_failed={summary.players_failed} stopped_reason={summary.stopped_reason}"
+        )
     return dataclasses.asdict(summary)
 
 

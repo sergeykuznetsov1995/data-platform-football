@@ -107,6 +107,14 @@ class _StubClient:
             status_code, payload, error = result
         else:
             payload = result
+        if status_code == 0:
+            return SimpleNamespace(
+                ok=False,
+                value=None,
+                raw_capture_id=None,
+                status_code=0,
+                error=error,
+            )
         body = (
             payload
             if isinstance(payload, bytes)
@@ -316,6 +324,58 @@ def test_scan_player_signals_marks_omitted_id_without_failing_packet(tmp_path):
     assert tombstone["missing_in_tmapi"] is True
     assert tombstone["scanned_at"]
     assert filter_due_players(universe, persisted, now=now + timedelta(minutes=5)) == []
+
+
+def test_scan_player_signals_stops_on_open_circuit_and_consecutive_failures(tmp_path):
+    from scrapers.transfermarkt.daily_refresh import pack_signal_packets
+
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    # Create 8 packets (701 players with max 100/packet -> 8 packets)
+    universe = [
+        PlayerUniverseEntry(str(i), "GB1", "2627", "2026", "1")
+        for i in range(1, 702)
+    ]
+    assert len(pack_signal_packets([e.player_id for e in universe])) == 8
+
+    # 1) Stops immediately once in-run circuit opens (no 495-iteration spam)
+    state_circuit = tmp_path / "state_circuit.json"
+
+    def serve_circuit(_url: str, _label: str):
+        if len(client_circuit.calls) >= 2:
+            return (0, b"", "in-run endpoint circuit is open after 5 failures; it admits a probe after 120s")
+        return (0, b"", "transport:connection:TransportStatusError")
+
+    client_circuit = _StubClient(raw_store, serve_circuit)
+    s_circuit = scan_player_signals(
+        universe=universe,
+        state_path=state_circuit,
+        client=client_circuit,
+        raw_store=raw_store,
+        cycle_id="scan-circuit",
+    )
+    assert s_circuit.packets_fetched == 0
+    assert s_circuit.packet_errors == 2
+    assert len(client_circuit.calls) == 2
+    assert str(s_circuit.stopped_reason or "").startswith("circuit_open:")
+
+    # 2) Stops after 5 consecutive transport failures even without explicit circuit string
+    state_consec = tmp_path / "state_consec.json"
+
+    def serve_5_errors(_url: str, _label: str):
+        return (0, b"", "transport:connection:TransportStatusError")
+
+    client_consec = _StubClient(raw_store, serve_5_errors)
+    s_consec = scan_player_signals(
+        universe=universe,
+        state_path=state_consec,
+        client=client_consec,
+        raw_store=raw_store,
+        cycle_id="scan-consec",
+    )
+    assert s_consec.packets_fetched == 0
+    assert s_consec.packet_errors == 5
+    assert len(client_consec.calls) == 5
+    assert str(s_consec.stopped_reason or "").startswith("consecutive_packet_errors:5:")
 
 
 def test_build_targeted_refresh_plan_and_commit_to_pyiceberg(tmp_path):

@@ -444,6 +444,7 @@ def scan_player_signals(
     players_seeded = 0
     players_missing = 0
     packet_errors = 0
+    consecutive_packet_errors = 0
     stopped_reason: str | None = None
     started_monotonic = time.monotonic()
 
@@ -493,6 +494,15 @@ def scan_player_signals(
                     error_text,
                 )
                 packet_errors += 1
+                consecutive_packet_errors += 1
+                if "circuit is open" in error_text.lower():
+                    stopped_reason = f"circuit_open:{error_text}"
+                    break
+                if consecutive_packet_errors >= 5:
+                    stopped_reason = (
+                        f"consecutive_packet_errors:{consecutive_packet_errors}:{error_text}"
+                    )
+                    break
                 continue
 
             payload = _decode_packet_payload(outcome, raw_store)
@@ -507,8 +517,15 @@ def scan_player_signals(
                     exc,
                 )
                 packet_errors += 1
+                consecutive_packet_errors += 1
+                if consecutive_packet_errors >= 5:
+                    stopped_reason = (
+                        f"consecutive_packet_errors:{consecutive_packet_errors}:{exc}"
+                    )
+                    break
                 continue
 
+            consecutive_packet_errors = 0
             packets_fetched += 1
             scanned_at = _utc_iso(current_time if now is not None else None)
             state["last_scan_at"] = scanned_at
