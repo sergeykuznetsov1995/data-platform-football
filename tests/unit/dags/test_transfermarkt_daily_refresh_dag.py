@@ -128,3 +128,94 @@ def test_compose_defaults_transfermarkt_ingest_engine_to_daily_refresh(monkeypat
     dag, py_tasks, _ = _load_entry(monkeypatch, "daily_refresh")
     assert dag.dag_id == "dag_ingest_transfermarkt"
     assert [t.task_id for t in py_tasks] == ["scan_player_signals", "refresh_changed_players"]
+
+
+@pytest.mark.parametrize(
+    "summary_kwargs,should_raise",
+    [
+        ({"packets_planned": 5, "packets_fetched": 0, "packet_errors": 5, "stopped_reason": "circuit_open:x"}, True),
+        ({"packets_planned": 5, "packets_fetched": 4, "packet_errors": 1, "stopped_reason": None}, True),
+        ({"packets_planned": 5, "packets_fetched": 0, "packet_errors": 0, "stopped_reason": None}, True),
+        ({"packets_planned": 5, "packets_fetched": 2, "packet_errors": 0, "stopped_reason": "stop_signal:Paused"}, True),
+        ({"packets_planned": 5, "packets_fetched": 3, "packet_errors": 0, "stopped_reason": "max_duration_reached"}, False),
+    ],
+)
+def test_run_scan_task_fails_closed_on_errors_or_fatal_stop(monkeypatch, tmp_path, summary_kwargs, should_raise):
+    from dags.utils import transfermarkt_daily_refresh_dag as mod
+    from scrapers.transfermarkt.daily_refresh import PlayerUniverseEntry, ScanSummary
+
+    monkeypatch.setenv("TM_STANDING_POLICY_ENABLED", "true")
+    monkeypatch.setenv("TM_DAILY_REFRESH_MAX_PACKETS", "5")
+    monkeypatch.setenv("TM_DAILY_REFRESH_PACKETS_PER_LEASE", "5")
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
+    monkeypatch.setattr("scrapers.base.pyiceberg_writer.PyIcebergBronzeWriter", lambda: object())
+    monkeypatch.setattr("scrapers.transfermarkt.raw_store.RawResponseStore.from_env", classmethod(lambda cls: object()))
+    monkeypatch.setattr(
+        "scrapers.transfermarkt.daily_refresh.load_player_universe",
+        lambda _w: [PlayerUniverseEntry("10", "GB1", "2627", "2026", "1")],
+    )
+
+    class _FakeClient:
+        def close(self):
+            return None
+
+    monkeypatch.setattr("scrapers.transfermarkt.daily_refresh.build_live_client", lambda **_kw: _FakeClient())
+    base = {
+        "universe_total": 1,
+        "due_players": 1,
+        "packets_planned": 1,
+        "packets_fetched": 1,
+        "players_scanned": 1,
+        "players_changed": 0,
+        "players_unchanged": 1,
+        "players_seeded": 0,
+        "packet_errors": 0,
+        "stopped_reason": None,
+        "requests": 1,
+        "provider_metered_bytes": 100,
+        "players_missing": 0,
+    }
+    base.update(summary_kwargs)
+    monkeypatch.setattr("scrapers.transfermarkt.daily_refresh.scan_player_signals", lambda **_kw: ScanSummary(**base))
+
+    if should_raise:
+        with pytest.raises(RuntimeError, match="daily signal scan failed"):
+            mod.run_scan_task(run_id="r_fail")
+    else:
+        res = mod.run_scan_task(run_id="r_ok")
+        assert res["stopped_reason"] == "max_duration_reached"
+
+
+def test_run_refresh_task_fails_closed_on_player_failures(monkeypatch, tmp_path):
+    from dags.utils import transfermarkt_daily_refresh_dag as mod
+    from scrapers.transfermarkt.daily_refresh import RefreshSummary
+
+    monkeypatch.setenv("TM_STANDING_POLICY_ENABLED", "true")
+    monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
+    monkeypatch.setattr("scrapers.base.pyiceberg_writer.PyIcebergBronzeWriter", lambda: object())
+    monkeypatch.setattr("scrapers.transfermarkt.raw_store.RawResponseStore.from_env", classmethod(lambda cls: object()))
+
+    class _FakeClient:
+        def close(self):
+            return None
+
+    monkeypatch.setattr("scrapers.transfermarkt.daily_refresh.build_live_client", lambda **_kw: _FakeClient())
+    monkeypatch.setattr(
+        "scrapers.transfermarkt.daily_refresh.refresh_changed_players",
+        lambda **_kw: RefreshSummary(
+            queued_total=2,
+            players_planned=2,
+            players_refreshed=1,
+            players_signal_only=0,
+            players_failed=1,
+            commits_executed=1,
+            receipts_written=1,
+            rows_written_by_entity={},
+            stopped_reason=None,
+            requests=1,
+            provider_metered_bytes=100,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="daily refresh failed"):
+        mod.run_refresh_task(run_id="r_refresh_fail")
