@@ -33,6 +33,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import stat
 import threading
 import time
@@ -91,6 +92,56 @@ _CF_MARKERS = (
     "just a moment", "checking your browser", "cf-browser-verification",
     "challenge-running", "cf_chl_opt",
 )
+
+# Facts of a Cloudflare interstitial, read when a warm-up attempt ran out
+# (#2819): the challenge type, whether a Turnstile widget is rendered and asks
+# for a click, the stage heading and the error block. Hostnames, sizes and
+# short texts only — never a path, query, address or challenge token.
+_CHALLENGE_SHELL_FACTS_JS = """() => {
+  const text = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? (el.innerText || el.textContent || '') : null;
+  };
+  const opt = globalThis._cf_chl_opt;
+  let timezone = null;
+  try { timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || null; } catch (e) {}
+  return {
+    cType: opt && typeof opt.cType === 'string' ? opt.cType : null,
+    cvId: opt && /^\\d{1,20}$/.test(String(opt.cvId)) ? String(opt.cvId) : null,
+    stageTitle: text('#challenge-stage .spacer-title, .spacer-title, h1'),
+    errorText: ['#challenge-error-text', '.cf-error-code']
+      .map(text).filter(Boolean).join(' | '),
+    containers: Array.from(document.querySelectorAll('.cf-turnstile'))
+      .slice(0, 3).map((el) => ({
+        size: el.getAttribute('data-size') || null,
+        width: el.clientWidth,
+        height: el.clientHeight,
+      })),
+    userAgent: navigator.userAgent,
+    webdriver: navigator.webdriver === true,
+    timezone,
+    cookieNames: document.cookie.split(';').map((c) => c.split('=')[0].trim())
+      .filter(Boolean).slice(0, 6),
+  };
+}"""
+
+_CHALLENGE_WIDGET_FACTS_JS = """() => {
+  const body = document.body;
+  return {
+    checkbox: !!document.querySelector('input[type=checkbox], [role=checkbox]'),
+    text: body ? (body.innerText || body.textContent || '') : '',
+    width: document.documentElement ? document.documentElement.scrollWidth : 0,
+    height: document.documentElement ? document.documentElement.scrollHeight : 0,
+  };
+}"""
+
+_CHALLENGE_FRAME_HOSTS = frozenset({
+    "challenges.cloudflare.com", "turnstile.cloudflare.com",
+})
+_DIAGNOSTIC_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+_DIAGNOSTIC_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{16,}")
+_DIAGNOSTIC_ERROR_CODE_RE = re.compile(r"\b(\d{3,7})\b")
+_DIAGNOSTIC_FIREFOX_RE = re.compile(r"Firefox/(\d+)")
 
 _HTTP_HANDOFF_HEADER_NAMES = (
     "accept",
@@ -257,6 +308,43 @@ def _diagnostic_hostname(url: Optional[str]) -> Optional[str]:
     except ValueError:
         return None
     return host.lower()[:253] if host else None
+
+
+def _diagnostic_text(value: object, limit: int) -> Optional[str]:
+    """Short page text for diagnostics, without addresses or long tokens."""
+
+    text = _DIAGNOSTIC_IPV4_RE.sub("<ip>", str(value or ""))
+    text = _DIAGNOSTIC_LONG_TOKEN_RE.sub("<id>", text)
+    return " ".join(text.split())[:limit] or None
+
+
+def _diagnostic_header(value: object, limit: int) -> Optional[str]:
+    """One response header value for diagnostics, whitespace-collapsed."""
+
+    return " ".join(str(value or "").split())[:limit] or None
+
+
+def _diagnostic_box(mapping: object) -> Optional[list]:
+    """``[width, height]`` of a rendered element, or None when unknown."""
+
+    if not isinstance(mapping, dict):
+        return None
+    try:
+        width, height = int(mapping.get("width")), int(mapping.get("height"))
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= width <= 100000 and 0 <= height <= 100000):
+        return None
+    return [width, height]
+
+
+def _cf_ray_colo(value: object) -> Optional[str]:
+    """Three-letter data-centre code of a ``cf-ray`` header; the id is dropped."""
+
+    parts = str(value or "").rsplit("-", 1)
+    if len(parts) == 2 and re.fullmatch(r"[A-Za-z]{3}", parts[1]):
+        return parts[1].upper()
+    return None
 
 
 def _exit_identity_hash(address: object) -> Optional[str]:
@@ -761,6 +849,8 @@ class CamoufoxFbrefTransport:
         self._attempt_cloudflare_websockets = 0
         self._cloudflare_challenge_websockets = 0
         self._attempt_document_statuses: list = []
+        self._attempt_document_facts: list = []
+        self._attempt_challenge_http: Dict[str, int] = {}
         self._last_solve_diagnostics: Optional[dict] = None
         # Env-tunables: script blocking + page-count restart
         # (Firefox memory creep on 380+-page backfills). A restart costs a
@@ -2008,6 +2098,87 @@ class CamoufoxFbrefTransport:
             pass
         return facts
 
+    def _challenge_diagnostic_facts(self) -> dict:
+        """What the Cloudflare interstitial showed when the attempt ran out.
+
+        Read only for a failed ``cloudflare`` verdict on a page that is still
+        answering. A widget that is rendered and holds a checkbox means the
+        site now waits for a click; a shell without any widget, or an error
+        code, means the challenge itself refused the browser or the exit.
+        Unreadable facts stay empty and never fail the verdict.
+        """
+
+        facts: dict = {
+            "c_type": None, "cv_id": None, "stage_title": None,
+            "error_code": None, "error_text": None, "containers": [],
+            "widgets": [], "ua_firefox": None, "webdriver": None,
+            "timezone": None, "cookie_names": [],
+        }
+        try:
+            shell = self._page.evaluate(_CHALLENGE_SHELL_FACTS_JS)
+        except Exception:  # noqa: BLE001 — page may be closing
+            shell = None
+        if isinstance(shell, dict):
+            error_text = str(shell.get("errorText") or "")
+            code = _DIAGNOSTIC_ERROR_CODE_RE.search(error_text)
+            firefox = _DIAGNOSTIC_FIREFOX_RE.search(
+                str(shell.get("userAgent") or "")
+            )
+            facts.update({
+                "c_type": _diagnostic_text(shell.get("cType"), 32),
+                "cv_id": (
+                    int(shell["cvId"])
+                    if isinstance(shell.get("cvId"), str) and shell["cvId"].isdigit()
+                    else None
+                ),
+                "stage_title": _diagnostic_text(shell.get("stageTitle"), 120),
+                "error_code": code.group(1) if code else None,
+                "error_text": _diagnostic_text(error_text, 160),
+                "ua_firefox": firefox.group(1) if firefox else None,
+                "webdriver": shell.get("webdriver") is True,
+                "timezone": _diagnostic_text(shell.get("timezone"), 40),
+                "cookie_names": sorted(
+                    name for name in shell.get("cookieNames") or []
+                    if isinstance(name, str) and 1 <= len(name) <= 40
+                )[:6],
+            })
+            for container in (shell.get("containers") or [])[:3]:
+                if isinstance(container, dict):
+                    facts["containers"].append({
+                        "size": _diagnostic_text(container.get("size"), 16),
+                        "box": _diagnostic_box(container),
+                    })
+        try:
+            frames = list(self._page.frames)
+        except Exception:  # noqa: BLE001 — frames can detach mid-navigation
+            frames = []
+        for frame in frames:
+            try:
+                host = _diagnostic_hostname(getattr(frame, "url", None))
+                if host not in _CHALLENGE_FRAME_HOSTS:
+                    continue
+                widget = frame.evaluate(_CHALLENGE_WIDGET_FACTS_JS)
+                widget = widget if isinstance(widget, dict) else {}
+                try:
+                    box = frame.locator("body").bounding_box()
+                except Exception:  # noqa: BLE001 — frame can detach mid-read
+                    box = None
+                facts["widgets"].append({
+                    "host": host,
+                    "rendered": box is not None,
+                    "box": _diagnostic_box(
+                        {"width": box["width"], "height": box["height"]}
+                    ) if box else None,
+                    "checkbox": widget.get("checkbox") is True,
+                    "text": _diagnostic_text(widget.get("text"), 120),
+                    "size": _diagnostic_box(widget),
+                })
+            except Exception:  # noqa: BLE001 — a detached frame is not a fact
+                continue
+            if len(facts["widgets"]) >= 3:
+                break
+        return facts
+
     def _note_document_status(self, req, response) -> None:
         """HTTP statuses of this attempt's document responses (diagnostics)."""
 
@@ -2019,6 +2190,52 @@ class CamoufoxFbrefTransport:
                     and len(self._attempt_document_statuses) < 6
                 ):
                     self._attempt_document_statuses.append(status)
+        except Exception:  # noqa: BLE001 — diagnostics never touch accounting
+            pass
+        self._note_challenge_response(req, response)
+
+    def _note_challenge_response(self, req, response) -> None:
+        """Per-document response facts and challenge-platform status counts.
+
+        A stuck warm-up says only that the shell stayed. Whether Cloudflare
+        answered the challenge flow, with which status and from which host, is
+        what tells a tightened threshold from a widget that waits for a click.
+        Hostnames, statuses and three Cloudflare headers only — never a path,
+        query, address or response body.
+        """
+
+        try:
+            url = urlsplit(str(self._request_url(req) or ""))
+            host = (url.hostname or "").lower()
+            if not host:
+                return
+            status = self._response_status(response)
+            if (
+                req.resource_type == "document"
+                and len(self._attempt_document_facts) < 6
+            ):
+                headers = self._response_headers(response)
+                self._attempt_document_facts.append({
+                    "status": status,
+                    "host": host,
+                    "cf_mitigated": _diagnostic_header(
+                        headers.get("cf-mitigated"), 24
+                    ),
+                    "server": _diagnostic_header(headers.get("server"), 32),
+                    "colo": _cf_ray_colo(headers.get("cf-ray")),
+                })
+            if (
+                url.path.startswith("/cdn-cgi/challenge-platform/")
+                and isinstance(status, int)
+            ):
+                key = f"{host}:{status}"
+                if (
+                    len(self._attempt_challenge_http) < 12
+                    or key in self._attempt_challenge_http
+                ):
+                    self._attempt_challenge_http[key] = (
+                        self._attempt_challenge_http.get(key, 0) + 1
+                    )
         except Exception:  # noqa: BLE001 — diagnostics never touch accounting
             pass
 
@@ -2049,6 +2266,10 @@ class CamoufoxFbrefTransport:
                 "has_table": solve.get("has_table"),
                 "cf_markers": solve.get("cf_markers"),
                 "document_statuses": list(self._attempt_document_statuses),
+                "document_facts": list(self._attempt_document_facts),
+                "challenge_http": dict(
+                    sorted(self._attempt_challenge_http.items())
+                ),
                 "websocket_hosts": sorted(self._attempt_websocket_hosts)[:4],
                 "network_policy_failure": self._network_policy_failure,
                 # This attempt's own traffic, then the transport totals.
@@ -2071,6 +2292,8 @@ class CamoufoxFbrefTransport:
             }
             if page_alive:
                 payload.update(self._page_diagnostic_facts())
+                if verdict == "cloudflare":
+                    payload["challenge"] = self._challenge_diagnostic_facts()
             else:
                 payload.update({"title": None, "host": None, "frame_hosts": []})
             logger.info(
@@ -2903,6 +3126,8 @@ class CamoufoxFbrefTransport:
             self._attempt_websocket_hosts = set()
             self._attempt_cloudflare_websockets = 0
             self._attempt_document_statuses = []
+            self._attempt_document_facts = []
+            self._attempt_challenge_http = {}
             if self._page is None:
                 if not self._lifecycle_action(self._start, 'start'):
                     if (
