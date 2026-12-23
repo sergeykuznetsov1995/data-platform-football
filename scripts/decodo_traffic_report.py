@@ -4,8 +4,7 @@
 Queries official Decodo Public API v2 endpoints:
   - GET  /v2/subscriptions
   - GET  /v2/sub-users
-  - POST /api/v2/statistics/traffic
-  - POST /api/v2/statistics/targets
+  - POST /api/v2/statistics/traffic (groupBy=day|hour and groupBy=target)
 
 Optionally appends read-only daily totals from local proxy-filter ``bytes.json``
 state files on this host for quick side-by-side comparison.
@@ -61,12 +60,12 @@ _WRAPPER_KEYS = (
 )
 
 _GB_KEYS = ("traffic_gb", "total_gb", "used_gb", "gb", "traffic")
-_BYTE_KEYS = ("total_bytes", "traffic_bytes", "bytes")
+_BYTE_KEYS = ("rx_tx_bytes", "total_bytes", "traffic_bytes", "bytes")
 _RX_BYTE_KEYS = ("download_bytes", "rx_bytes", "bytes_down", "down_bytes")
 _TX_BYTE_KEYS = ("upload_bytes", "tx_bytes", "bytes_up", "up_bytes")
 _REQUEST_KEYS = ("requests", "request_count", "total_requests", "count")
-_PERIOD_KEYS = ("date", "period", "timestamp", "day", "hour", "time", "bucket")
-_TARGET_KEYS = ("target", "domain", "host", "url", "name")
+_PERIOD_KEYS = ("key", "date", "period", "timestamp", "day", "hour", "time", "bucket")
+_TARGET_KEYS = ("key", "target", "domain", "host", "url", "name")
 
 
 class DecodoConfigError(RuntimeError):
@@ -298,15 +297,21 @@ class DecodoApiClient:
         limit: int,
         search: str | None = None,
     ) -> Any:
-        payload: dict[str, Any] = {
-            "proxyType": proxy_type,
-            "startDate": start_utc,
-            "endDate": end_utc,
-            "limit": limit,
-        }
-        if search:
-            payload["search"] = search
-        return self._request_json("POST", "/api/v2/statistics/targets", payload)
+        # Decodo's /api/v2/statistics/targets returns bare domain strings with zero
+        # byte totals; /api/v2/statistics/traffic with groupBy="target" returns
+        # per-domain rx_bytes/tx_bytes/rx_tx_bytes/requests.
+        del search  # Applied client-side in parse_targets().
+        return self._request_json(
+            "POST",
+            "/api/v2/statistics/traffic",
+            {
+                "proxyType": proxy_type,
+                "startDate": start_utc,
+                "endDate": end_utc,
+                "groupBy": "target",
+                "limit": max(100, limit),
+            },
+        )
 
 
 def _to_float(value: Any) -> float | None:
@@ -430,12 +435,18 @@ def parse_sub_users(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_traffic_series(payload: Any) -> list[dict[str, Any]]:
+def parse_traffic_series(
+    payload: Any,
+    *,
+    group_by: str = "day",
+) -> list[dict[str, Any]]:
     """Normalize chronological traffic series (by day or hour)."""
     rows: list[dict[str, Any]] = []
     for item in _extract_items(payload):
         period_raw = _first_present(item, _PERIOD_KEYS)
         period = str(period_raw) if period_raw is not None else ""
+        if group_by == "day" and period.endswith(" 00:00:00"):
+            period = period[: -len(" 00:00:00")]
         traffic_gb = _bytes_or_gb_to_gb(item)
         requests = _to_int(_first_present(item, _REQUEST_KEYS))
         if not period and traffic_gb is None and requests is None:
@@ -451,10 +462,16 @@ def parse_traffic_series(payload: Any) -> list[dict[str, Any]]:
     return rows
 
 
-def parse_targets(payload: Any, *, top_n: int = 15) -> list[dict[str, Any]]:
+def parse_targets(
+    payload: Any,
+    *,
+    top_n: int = 15,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
     """Normalize top target domains sorted by GB descending."""
     if top_n < 1:
         raise ValueError("top_n must be >= 1")
+    needle = (search or "").strip().lower()
     rows: list[dict[str, Any]] = []
     for item in _extract_items(payload):
         target_raw = _first_present(item, _TARGET_KEYS)
@@ -463,9 +480,12 @@ def parse_targets(payload: Any, *, top_n: int = 15) -> list[dict[str, Any]]:
         requests = _to_int(_first_present(item, _REQUEST_KEYS))
         if not target and traffic_gb is None:
             continue
+        normalized_target = target or "(unknown)"
+        if needle and needle not in normalized_target.lower():
+            continue
         rows.append(
             {
-                "target": target or "(unknown)",
+                "target": normalized_target,
                 "traffic_gb": round(traffic_gb, 6) if traffic_gb is not None else 0.0,
                 "requests": requests,
             }
@@ -629,7 +649,8 @@ def collect_report(
                 start_utc=start_str,
                 end_utc=end_str,
                 group_by=group_by,
-            )
+            ),
+            group_by=group_by,
         )
         succeeded += 1
     except DecodoApiError as exc:
@@ -646,6 +667,7 @@ def collect_report(
                 search=search,
             ),
             top_n=top_n,
+            search=search,
         )
         succeeded += 1
     except DecodoApiError as exc:
