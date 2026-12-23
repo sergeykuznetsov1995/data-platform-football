@@ -48,6 +48,14 @@ def _make_opener(routes: dict[str, object]):
                 "timeout": timeout,
             }
         )
+        if url.endswith("/api/v2/statistics/traffic") and isinstance(body, dict):
+            group_by = body.get("groupBy")
+            grouped_key = f"/api/v2/statistics/traffic#{group_by}"
+            if grouped_key in routes:
+                response = routes[grouped_key]
+                if isinstance(response, Exception):
+                    raise response
+                return _FakeResponse(response)
         for suffix, response in routes.items():
             if url.endswith(suffix):
                 if isinstance(response, Exception):
@@ -236,12 +244,88 @@ def test_parse_targets_normalizes_shares_and_truncates():
     assert rows[1]["requests"] == 300
 
 
+def test_parse_traffic_series_live_decodo_key_and_rx_tx_bytes():
+    payload = {
+        "metadata": {
+            "total_items": 2,
+            "sort_by": "grouping_key",
+            "sort_order": "desc",
+        },
+        "data": [
+            {
+                "key": "2026-12-23 00:00:00",
+                "rx_bytes": 2_145_134_304,
+                "tx_bytes": 104_338_847,
+                "rx_tx_bytes": 2_249_473_151,
+                "requests": 9507,
+            },
+            {
+                "key": "2026-12-22 00:00:00",
+                "rx_bytes": 3_009_480_323,
+                "tx_bytes": 156_112_351,
+                "rx_tx_bytes": 3_165_592_674,
+                "requests": 17468,
+            },
+        ],
+    }
+    rows_day = mod.parse_traffic_series(payload, group_by="day")
+    assert rows_day == [
+        {"period": "2026-12-22", "traffic_gb": 3.1656, "requests": 17468},
+        {"period": "2026-12-23", "traffic_gb": 2.2495, "requests": 9507},
+    ]
+
+    rows_hour = mod.parse_traffic_series(payload, group_by="hour")
+    assert [r["period"] for r in rows_hour] == [
+        "2026-12-22 00:00:00",
+        "2026-12-23 00:00:00",
+    ]
+
+
+def test_parse_targets_live_decodo_group_by_target_and_search():
+    # Live API returns rows sorted alphabetically by grouping_key descending.
+    payload = {
+        "metadata": {"total_items": 3, "sort_by": "grouping_key", "sort_order": "desc"},
+        "data": [
+            {
+                "key": "whoscored.com",
+                "rx_bytes": 2_063_254_872,
+                "tx_bytes": 44_314_844,
+                "rx_tx_bytes": 2_107_569_716,
+                "requests": 4235,
+            },
+            {
+                "key": "sofascore.com",
+                "rx_bytes": 1_484_217_294,
+                "tx_bytes": 101_826_430,
+                "rx_tx_bytes": 1_586_043_724,
+                "requests": 8059,
+            },
+            {
+                "key": "challenges.cloudflare.com",
+                "rx_bytes": 4_700_000_000,
+                "tx_bytes": 181_000_000,
+                "rx_tx_bytes": 4_881_000_000,
+                "requests": 5451,
+            },
+        ],
+    }
+    rows = mod.parse_targets(payload, top_n=2)
+    assert [r["target"] for r in rows] == ["challenges.cloudflare.com", "whoscored.com"]
+    assert rows[0]["traffic_gb"] == 4.881
+    assert rows[1]["traffic_gb"] == 2.1076
+    assert rows[1]["requests"] == 4235
+
+    filtered = mod.parse_targets(payload, top_n=10, search="SCOR")
+    assert [r["target"] for r in filtered] == ["whoscored.com", "sofascore.com"]
+    assert round(sum(r["share_pct"] for r in filtered), 1) == 100.0
+
+
 def test_partial_failure_returns_zero_and_all_fail_returns_one(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     key_file = _write_key_file(tmp_path / "api_key", "ok-token", 0o600)
     forbidden = urllib.error.HTTPError(
-        "https://api.decodo.com/api/v2/statistics/targets",
+        "https://api.decodo.com/api/v2/statistics/traffic",
         403,
         "Forbidden",
         hdrs=None,
@@ -251,8 +335,8 @@ def test_partial_failure_returns_zero_and_all_fail_returns_one(
         {
             "/v2/subscriptions": [{"traffic_limit": "50", "traffic": "10"}],
             "/v2/sub-users": [{"id": 1, "username": "main", "status": "active", "traffic": 10}],
-            "/api/v2/statistics/traffic": [{"date": "2026-12-23", "traffic": 2.5}],
-            "/api/v2/statistics/targets": forbidden,
+            "/api/v2/statistics/traffic#day": [{"key": "2026-12-23 00:00:00", "rx_tx_bytes": 2_500_000_000}],
+            "/api/v2/statistics/traffic#target": forbidden,
         }
     )
     rc_partial = mod.main(
@@ -263,6 +347,7 @@ def test_partial_failure_returns_zero_and_all_fail_returns_one(
     assert rc_partial == 0
     assert data_partial["meta"]["endpoints_succeeded"] == 3
     assert data_partial["traffic_total_gb"] == 2.5
+    assert data_partial["traffic_series"][0]["period"] == "2026-12-23"
     assert data_partial["errors"][0]["status"] == 403
 
     opener_fail, _ = _make_opener(
@@ -270,7 +355,6 @@ def test_partial_failure_returns_zero_and_all_fail_returns_one(
             "/v2/subscriptions": urllib.error.URLError("dns failed"),
             "/v2/sub-users": urllib.error.URLError("dns failed"),
             "/api/v2/statistics/traffic": urllib.error.URLError("dns failed"),
-            "/api/v2/statistics/targets": urllib.error.URLError("dns failed"),
         }
     )
     rc_fail = mod.main(
@@ -315,13 +399,13 @@ def test_end_to_end_table_and_local_gateways(
             "/v2/sub-users": [
                 {"id": 7, "username": "dpf_main", "status": "active", "traffic": 15.25}
             ],
-            "/api/v2/statistics/traffic": {
-                "data": [{"date": "2026-12-22", "traffic": 3.4, "requests": 1200}]
+            "/api/v2/statistics/traffic#day": {
+                "data": [{"key": "2026-12-22 00:00:00", "rx_tx_bytes": 3_400_000_000, "requests": 1200}]
             },
-            "/api/v2/statistics/targets": {
+            "/api/v2/statistics/traffic#target": {
                 "data": [
-                    {"target": "www.whoscored.com", "traffic": 2.9, "requests": 900},
-                    {"target": "challenges.cloudflare.com", "traffic": 0.5, "requests": 300},
+                    {"key": "www.whoscored.com", "rx_tx_bytes": 2_900_000_000, "requests": 900},
+                    {"key": "challenges.cloudflare.com", "rx_tx_bytes": 500_000_000, "requests": 300},
                 ]
             },
         }
@@ -347,14 +431,22 @@ def test_end_to_end_table_and_local_gateways(
     assert rc == 0
     assert "Отчёт по трафику Decodo" in out
     assert "dpf_main" in out
+    assert "2026-12-22" in out
     assert "www.whoscored.com" in out
+    assert "challenges.cloudflare.com" not in out
     assert "Локальные шлюзы" in out
     assert "0.350" in out
     assert "missing" in out
     assert "live-like-key" not in out
 
-    targets_call = next(c for c in calls if str(c["url"]).endswith("/api/v2/statistics/targets"))
-    assert targets_call["body"]["search"] == "whoscored"
+    targets_call = next(
+        c
+        for c in calls
+        if str(c["url"]).endswith("/api/v2/statistics/traffic")
+        and isinstance(c["body"], dict)
+        and c["body"].get("groupBy") == "target"
+    )
+    assert targets_call["body"]["limit"] == 100
 
 
 @pytest.mark.parametrize("bad_days", ["0", "181", "-5"])
