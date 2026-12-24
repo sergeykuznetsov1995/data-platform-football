@@ -1,0 +1,146 @@
+-- silver.sofascore_match_shots — один удар по воротам (shotmap) в матче SofaScore с сырыми словарями и координатами (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_match_shots).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,
+        NULLIF(TRIM(shot_id), '') AS resolved_shot_id,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(TRIM(league), ''), '^SS-([0-9]+)$', 1), ''),
+            CASE NULLIF(TRIM(league), '')
+                WHEN 'BEL-Pro League' THEN '38'
+                WHEN 'ENG-Premier League' THEN '17'
+                WHEN 'ESP-La Liga' THEN '8'
+                WHEN 'FRA-Ligue 1' THEN '34'
+                WHEN 'FRA-Ligue 2' THEN '182'
+                WHEN 'GER-2. Bundesliga' THEN '44'
+                WHEN 'GER-Bundesliga' THEN '35'
+                WHEN 'INT-Africa Cup of Nations' THEN '270'
+                WHEN 'INT-Copa America' THEN '133'
+                WHEN 'INT-European Championship' THEN '1'
+                WHEN 'INT-World Cup' THEN '16'
+                WHEN 'ITA-Serie A' THEN '23'
+                WHEN 'ITA-Serie B' THEN '53'
+                WHEN 'NED-Eredivisie' THEN '37'
+                WHEN 'POL-Ekstraklasa' THEN '202'
+                WHEN 'POR-Liga Portugal' THEN '238'
+                WHEN 'RUS-Premier League' THEN '203'
+                WHEN 'TUR-Süper Lig' THEN '52'
+            END
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug
+    FROM iceberg.bronze.sofascore_event_shotmap
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id, resolved_shot_id
+                ORDER BY
+                _ingested_at DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+      AND resolved_shot_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+    d.resolved_shot_id AS shot_id,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+
+    -- Post-match
+    d.id AS source_shot_id,
+    TRY_CAST(NULLIF(TRIM(d.player_id), '') AS BIGINT) AS player_id,
+    d.player_id AS player_id_raw,
+    TRY_CAST(NULLIF(TRIM(d.team_id), '') AS BIGINT) AS team_id,
+    d.team_id AS team_id_raw,
+    d.is_home,
+    TRY_CAST(COALESCE(d.minute, d.time) AS INTEGER) AS minute,
+    TRY_CAST(d.added_time AS INTEGER) AS added_time,
+    TRY_CAST(d.time_seconds AS INTEGER) AS time_seconds,
+    d.period,
+    TRY_CAST(d.period_time_seconds AS INTEGER) AS period_time_seconds,
+    TRY_CAST(d.reversed_period_time AS INTEGER) AS reversed_period_time,
+    TRY_CAST(d.reversed_period_time_seconds AS INTEGER) AS reversed_period_time_seconds,
+    d.shot_type,
+    d.incident_type,
+    d.situation,
+    d.body_part,
+    d.outcome,
+    d.goal_type,
+    d.goal_mouth_location,
+    d.xg,
+    d.xgot,
+    COALESCE(d.x, d.player_coordinates_x) AS x,
+    COALESCE(d.y, d.player_coordinates_y) AS y,
+    TRY_CAST(d.player_coordinates_z AS DOUBLE) AS z,
+    d.goal_x,
+    d.goal_y,
+    TRY_CAST(d.goal_mouth_coordinates_x AS DOUBLE) AS goal_mouth_x,
+    d.goal_mouth_coordinates_y AS goal_mouth_y,
+    d.goal_mouth_coordinates_z AS goal_mouth_z,
+    d.block_coordinates_x AS block_x,
+    d.block_coordinates_y AS block_y,
+    d.block_coordinates_z AS block_z,
+    d.draw_start_x,
+    d.draw_start_y,
+    d.draw_block_x,
+    d.draw_block_y,
+    d.draw_end_x,
+    TRY_CAST(d.draw_end_y AS DOUBLE) AS draw_end_y,
+    d.draw_goal_x,
+    d.draw_goal_y,
+    TRY_CAST(d.goalkeeper_id AS BIGINT) AS goalkeeper_id,
+    d.goalkeeper_name,
+    d.goalkeeper_short_name,
+    d.goalkeeper_slug,
+    d.goalkeeper_position,
+    TRY_CAST(d.shootout_order AS INTEGER) AS shootout_order,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d

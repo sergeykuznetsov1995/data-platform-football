@@ -1,0 +1,242 @@
+-- silver.sofascore_match_player_stats — матчевая статистика и рейтинг одного игрока SofaScore (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_match_player_stats).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,
+        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS resolved_player_id,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(TRIM(league), ''), '^SS-([0-9]+)$', 1), ''),
+            CASE NULLIF(TRIM(league), '')
+                WHEN 'BEL-Pro League' THEN '38'
+                WHEN 'ENG-Premier League' THEN '17'
+                WHEN 'ESP-La Liga' THEN '8'
+                WHEN 'FRA-Ligue 1' THEN '34'
+                WHEN 'FRA-Ligue 2' THEN '182'
+                WHEN 'GER-2. Bundesliga' THEN '44'
+                WHEN 'GER-Bundesliga' THEN '35'
+                WHEN 'INT-Africa Cup of Nations' THEN '270'
+                WHEN 'INT-Copa America' THEN '133'
+                WHEN 'INT-European Championship' THEN '1'
+                WHEN 'INT-World Cup' THEN '16'
+                WHEN 'ITA-Serie A' THEN '23'
+                WHEN 'ITA-Serie B' THEN '53'
+                WHEN 'NED-Eredivisie' THEN '37'
+                WHEN 'POL-Ekstraklasa' THEN '202'
+                WHEN 'POR-Liga Portugal' THEN '238'
+                WHEN 'RUS-Premier League' THEN '203'
+                WHEN 'TUR-Süper Lig' THEN '52'
+            END
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug
+    FROM iceberg.bronze.sofascore_event_player_stats
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id, resolved_player_id
+                ORDER BY
+                _ingested_at DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+      AND resolved_player_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+),
+ratings_staged AS (
+    SELECT
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS match_id,
+        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS player_id,
+        rating,
+        _ingested_at,
+        _batch_id,
+        raw_content_hash
+    FROM iceberg.bronze.sofascore_player_ratings
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+ratings_dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            r.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY r.bronze_season, r.match_id, r.player_id
+                ORDER BY r._ingested_at DESC NULLS LAST, r._batch_id DESC NULLS LAST, r.raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM ratings_staged r
+        WHERE r.bronze_season IS NOT NULL
+          AND r.match_id IS NOT NULL
+          AND r.player_id IS NOT NULL
+    ) ranked_r
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+    d.resolved_player_id AS player_id,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+
+    -- Pre-match
+    d.team_id,
+    d.team_name,
+    d.is_home,
+    d.player_name,
+    d.position,
+    d.position_specific,
+    d.captain AS is_captain,
+    d.substitute AS is_substitute,
+
+    -- Post-match
+    d.minutes_played,
+    COALESCE(d.rating, r.rating) AS rating,
+
+    -- Metadata
+    CASE
+        WHEN d.rating IS NOT NULL THEN 'event_player_stats'
+        WHEN r.rating IS NOT NULL THEN 'player_ratings'
+        ELSE 'none'
+    END AS rating_source,
+    d.rating_versions,
+    d.statistics_type,
+
+    -- Post-match
+    d.accurate_cross,
+    d.accurate_keeper_sweeper,
+    d.accurate_long_balls,
+    d.accurate_opposition_half_passes,
+    d.accurate_own_half_passes,
+    d.accurate_pass,
+    d.aerial_lost,
+    d.aerial_won,
+    d.ball_carries_count,
+    d.ball_recovery,
+    d.best_ball_carry_progression,
+    d.big_chance_created,
+    d.big_chance_missed,
+    d.blocked_scoring_attempt,
+    d.challenge_lost,
+    d.clearance_off_line,
+    d.cross_not_claimed,
+    d.defensive_value_normalized,
+    d.dispossessed,
+    d.dribble_value_normalized,
+    d.duel_lost,
+    d.duel_won,
+    d.error_lead_to_a_goal,
+    d.error_lead_to_a_shot,
+    d.expected_assists,
+    d.expected_goals,
+    d.expected_goals_on_target,
+    d.fouls,
+    d.goal_assist,
+    d.goalkeeper_value_normalized,
+    d.goals,
+    d.goals_conceded,
+    d.goals_prevented,
+    d.good_high_claim,
+    d.hit_woodwork,
+    d.interception_won,
+    d.keeper_save_value,
+    d.key_pass,
+    d.kilometers_covered,
+    d.last_man_tackle,
+    d.meters_covered_high_speed_running_km,
+    d.meters_covered_jogging_km,
+    d.meters_covered_running_km,
+    d.meters_covered_sprinting_km,
+    d.meters_covered_walking_km,
+    d.number_of_sprints,
+    d.on_target_scoring_attempt,
+    d.outfielder_block,
+    d.own_goals,
+    d.pass_value_normalized,
+    d.penalty_conceded,
+    d.penalty_faced,
+    d.penalty_miss,
+    d.penalty_save,
+    d.penalty_shootout_goal,
+    d.penalty_shootout_miss,
+    d.penalty_shootout_save,
+    d.penalty_won,
+    d.possession_lost_ctrl,
+    d.progressive_ball_carries_count,
+    d.punches,
+    d.saved_shots_from_inside_the_box,
+    d.saves,
+    d.shot_off_target,
+    d.shot_value_normalized,
+    d.top_speed,
+    d.total_ball_carries_distance,
+    d.total_clearance,
+    d.total_contest,
+    d.total_cross,
+    d.total_keeper_sweeper,
+    d.total_long_balls,
+    d.total_offside,
+    d.total_opposition_half_passes,
+    d.total_own_half_passes,
+    d.total_pass,
+    d.total_progression,
+    d.total_progressive_ball_carries_distance,
+    d.total_shots,
+    d.total_tackle,
+    d.touches,
+    d.unsuccessful_touch,
+    d.was_fouled,
+    d.won_contest,
+    d.won_tackle,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d
+LEFT JOIN ratings_dedup r
+  ON r.bronze_season = d.bronze_season
+ AND r.match_id = d.resolved_match_id
+ AND r.player_id = d.resolved_player_id
