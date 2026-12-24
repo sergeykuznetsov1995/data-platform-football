@@ -122,15 +122,11 @@ logger = logging.getLogger(__name__)
 SILVER_E4_TRANSFORMS = [
     # match_cards / match_substitutions were folded into the Gold facts (#382),
     # which were in turn superseded by gold.fct_match_timeline (#448).
+    # Legacy sofascore_player_ratings was retired in #2827 (SofaScore Silver C1).
     (
         'matchhistory_match_odds',
         'dags/sql/silver/matchhistory_match_odds.sql',
         'matchhistory_match_odds',
-    ),
-    (
-        'sofascore_player_ratings',
-        'dags/sql/silver/sofascore_player_ratings.sql',
-        'sofascore_player_ratings',
     ),
 ]
 
@@ -162,10 +158,7 @@ GOLD_E4_PARTITION_COLUMNS = ['league', 'season']
 #
 # NB: a present-but-stale Bronze is still treated as a normal upstream;
 # this guard only addresses the "table simply does not exist" race.
-OPTIONAL_BRONZE_FOR_E4_SILVER: Dict[str, str] = {
-    # silver task_id -> bronze table name (in iceberg.bronze.*)
-    'sofascore_player_ratings': 'sofascore_player_ratings',
-}
+OPTIONAL_BRONZE_FOR_E4_SILVER: Dict[str, str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -243,9 +236,9 @@ def _validate_e4(**context) -> Dict[str, Any]:
     """Run E4-scoped DQ checks and post a Telegram summary.
 
     DQ list comes from :func:`utils.e4_dq.build_all_e4_checks` (E4.7) —
-    standard checks across silver.matchhistory_match_odds /
-    sofascore_player_ratings and gold.fct_match_odds / fct_match_rating
-    (fct_goal/fct_card/fct_substitution dropped in #448).
+    standard checks across silver.matchhistory_match_odds and
+    gold.fct_match_odds / fct_match_rating (legacy silver.sofascore_player_ratings
+    retired in #2827; fct_goal/fct_card/fct_substitution dropped in #448).
 
     Severity model — ERROR-severity failures raise ``AirflowException``
     after the Telegram summary is posted. WARNING-severity failures are
@@ -293,9 +286,10 @@ with DAG(
     dag_id='dag_transform_e4',
     default_args=SILVER_ARGS,
     description=(
-        'Materialise E4 narrow facts: silver.matchhistory_match_odds / '
-        'sofascore_player_ratings -> gold.fct_match_odds / fct_match_rating '
-        '(fct_goal/fct_card/fct_substitution dropped in #448). '
+        'Materialise E4 narrow facts: silver.matchhistory_match_odds -> '
+        'gold.fct_match_odds / fct_match_rating '
+        '(legacy sofascore_player_ratings retired in #2827; '
+        'fct_goal/fct_card/fct_substitution dropped in #448). '
         'Triggered after dag_transform_e3 by master pipeline.'
     ),
     schedule=None,                 # Triggered by dag_master_pipeline (E4.10)

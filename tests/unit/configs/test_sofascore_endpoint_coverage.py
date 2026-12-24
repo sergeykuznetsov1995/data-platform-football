@@ -399,16 +399,7 @@ def test_claimed_physical_tables_are_the_exact_current_sofascore_set(coverage):
         "bronze.sofascore_participants",
         "bronze.sofascore_referee_profile",
     }
-    assert {name for name in claimed if name.startswith("silver.")} == {
-        "silver.sofascore_league_table",
-        "silver.sofascore_player_ratings",
-        "silver.sofascore_player_match_aggregate",
-        "silver.sofascore_team_match",
-        "silver.sofascore_shots",
-        "silver.sofascore_venue",
-        "silver.sofascore_player_profile",
-        "silver.sofascore_player_season_aggregate",
-    }
+    assert {name for name in claimed if name.startswith("silver.")} == set()
     assert {name for name in claimed if name.startswith("gold.")} == {
         "gold.fct_sofascore_team_match_post_shot_xg"
     }
@@ -421,10 +412,7 @@ def test_every_normalized_table_has_a_stage_appropriate_duplicate_gate(coverage)
     )
     assert not committed & later
     assert committed | later == set(coverage["tables"])
-    assert later == {"silver.sofascore_player_ratings"}
-    e4_dq = (ROOT / "dags/utils/e4_dq.py").read_text(encoding="utf-8")
-    assert "iceberg.silver.sofascore_player_ratings" in e4_dq
-    assert "CHECK.no_duplicates" in e4_dq
+    assert later == set()
 
 
 def test_normalized_match_endpoints_are_exactly_pipeline_event_paths(coverage):

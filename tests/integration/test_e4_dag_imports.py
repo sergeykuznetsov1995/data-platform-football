@@ -118,13 +118,13 @@ class TestE4DagImports:
         task_ids = {t.task_id for t in dag.tasks}
 
         expected_minima = {
-            # silver_e4: 2 source bridges (cards/subs folded into Gold — #382)
+            # silver_e4: matchhistory_match_odds (legacy sofascore_player_ratings retired in #2827)
             "silver_e4.matchhistory_match_odds",
-            "silver_e4.sofascore_player_ratings",
             # gold_e4: 2 narrow facts (goal/card/substitution dropped — #448)
             "gold_e4.fct_match_odds",
             "gold_e4.fct_match_rating",
         }
+        assert "silver_e4.sofascore_player_ratings" not in task_ids
         # The DAG also has start/end markers + a validate task; assert that
         # the union of expected_minima + ≥1 validate-style task is present.
         missing = expected_minima - task_ids

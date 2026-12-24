@@ -1,0 +1,4823 @@
+# SofaScore Silver — аналитическое ядро из 18 таблиц (#2827, эпик #2826). Правила — README.md рядом.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и тест структуры
+# tests/unit/configs/test_sofascore_silver_core_schema.py.
+# Группа A: 11 матчевых и календарных таблиц (task: 2828, partitioning: [bronze_season], полная разметка timing).
+# Группа B: 7 непартиционированных сезонных, турнирных и профильных таблиц (task: 2829, решение 2А для профилей).
+version: 1
+source: sofascore
+context_columns:
+- source_tournament_id
+- source_season_id
+lineage_columns:
+- name: _bronze_batch_id
+  type: VARCHAR
+  from: _batch_id
+- name: _bronze_ingested_at
+  type: TIMESTAMP(6)
+  from: _ingested_at
+  rule: naive UTC; для sofascore_player_heatmaps приводится через CAST(AT_TIMEZONE(_ingested_at, 'UTC') AS TIMESTAMP(6))
+- name: _raw_content_hash
+  type: VARCHAR
+  from: raw_content_hash
+  rule: NULL fallback для legacy-партиций Бронзы без raw_content_hash
+- name: _raw_blob_key
+  type: VARCHAR
+  from: raw_blob_key
+  rule: NULL fallback для legacy-партиций Бронзы без raw_blob_key
+xref_contract:
+  context_bridge:
+    competition_key: league
+    season_key: season_slug
+    partition_columns:
+    - bronze_season
+    notes: Future Gold/xref bridge (#2676); bare source IDs stay in Silver §8, Gold SQL is NOT modified in C1
+  entity_sources:
+    xref_match:
+      tables:
+      - sofascore_matches
+      - sofascore_schedule
+      columns:
+      - bronze_season
+      - match_id
+      - source_tournament_id
+      - source_season_id
+      - league
+      - season_slug
+      - match_date
+      - kickoff_at_utc
+      - home_team_id
+      - home_team_name
+      - away_team_id
+      - away_team_name
+    xref_team:
+      tables:
+      - sofascore_match_teams
+      - sofascore_season_teams
+      columns:
+      - source_tournament_id
+      - source_season_id
+      - league
+      - bronze_season
+      - season_slug
+      - team_id
+      - team_name
+      - short_name
+    xref_player:
+      tables:
+      - sofascore_match_lineups
+      - sofascore_player_profiles
+      columns:
+      - league
+      - bronze_season
+      - season_slug
+      - player_id
+      - player_name
+    xref_manager:
+      tables:
+      - sofascore_match_teams
+      columns:
+      - bronze_season
+      - match_id
+      - team_side
+      - team_id
+      - manager_id
+      - manager_name
+    xref_referee:
+      tables:
+      - sofascore_matches
+      - sofascore_referee_profiles
+      columns:
+      - source_tournament_id
+      - source_season_id
+      - league
+      - bronze_season
+      - season_slug
+      - referee_id
+  gold_consumers_deferred:
+    fct_player_match:
+      table: sofascore_match_player_stats
+      columns:
+      - bronze_season
+      - match_id
+      - player_id
+      - team_id
+      - minutes_played
+      - rating
+      - goals
+      - goal_assist
+      - expected_goals
+      - expected_assists
+    fct_team_match:
+      table: sofascore_match_team_stats
+      columns:
+      - bronze_season
+      - match_id
+      - period
+      - stat_group
+      - stat_key
+      - home_value
+      - away_value
+    fct_shot:
+      table: sofascore_match_shots
+      columns:
+      - bronze_season
+      - match_id
+      - shot_id
+      - player_id
+      - team_id
+      - xg
+      - xgot
+      - outcome
+    fct_lineup:
+      table: sofascore_match_lineups
+      columns:
+      - bronze_season
+      - match_id
+      - player_id
+      - team_id
+      - team_side
+      - is_starter
+      - is_captain
+      - participation_status
+    fct_standings:
+      table: sofascore_standings
+      columns:
+      - league
+      - bronze_season
+      - standing_group
+      - team_key
+      - team_id
+      - team_name
+      - position
+      - points
+    fct_match_rating:
+      table: sofascore_match_player_stats
+      columns:
+      - bronze_season
+      - match_id
+      - player_id
+      - rating
+      - rating_source
+      - position
+    fct_player_season_stats:
+      table: sofascore_player_season_stats
+      columns:
+      - source_tournament_id
+      - source_season_id
+      - player_id
+      - team_id
+      - minutes_played
+      - goals
+      - assists
+      - rating
+    dim_player_attributes:
+      table: sofascore_player_profiles
+      columns:
+      - league
+      - bronze_season
+      - player_id
+      - player_name
+      - date_of_birth
+      - height_cm
+      - preferred_foot
+      - country_name
+    dim_venue:
+      table: sofascore_match_venues
+      columns:
+      - bronze_season
+      - match_id
+      - venue_id
+      - stadium_name
+      - city_name
+      - country_name
+      - latitude
+      - longitude
+tables:
+  sofascore_schedule:
+    scope: context
+    task: 2828
+    grain: один матч расписания SofaScore в сезоне (все статусы, включая будущие notstarted)
+    natural_key:
+    - bronze_season
+    - match_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_schedule
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: все строки iceberg.bronze.sofascore_schedule с восстановлением 12,2 тыс. NULL source_tournament_id/source_season_id через TRY_CAST(tournament_unique_tournament_id/season_id
+      AS VARCHAR) и алиасом game_id -> match_id; будущие notstarted сохраняются для ML-инференса
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_schedule.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: sofascore_schedule.game_id
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.source_tournament_id), ''''), CAST(TRY_CAST(sofascore_schedule.tournament_unique_tournament_id
+        AS BIGINT) AS VARCHAR))'
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.source_season_id), ''''), CAST(TRY_CAST(sofascore_schedule.season_id AS BIGINT)
+        AS VARCHAR))'
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_schedule.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_schedule.source_tournament_id IS NOT NULL AND sofascore_schedule.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: custom_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.custom_id
+      timing: pre_match
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.slug
+      timing: pre_match
+    - name: kickoff_at_utc
+      type: TIMESTAMP(6)
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.date, FROM_UNIXTIME(CAST(sofascore_schedule.start_timestamp AS DOUBLE)))'
+      timing: pre_match
+    - name: match_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_schedule.date, FROM_UNIXTIME(CAST(sofascore_schedule.start_timestamp AS DOUBLE))) AS DATE)'
+      timing: pre_match
+    - name: kickoff_time_plausible
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: kickoff_at_utc BETWEEN TIMESTAMP ''1990-01-01 00:00:00'' AND TIMESTAMP ''2029-12-31 23:59:59'''
+      timing: metadata
+      rule: помечает 2 405 аномальных дат до 1990 или после 2029
+    - name: start_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.start_timestamp AS BIGINT)'
+      timing: pre_match
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.tournament_id AS BIGINT)'
+      timing: pre_match
+    - name: tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_name
+      timing: pre_match
+    - name: tournament_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_slug
+      timing: pre_match
+    - name: tournament_priority
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.tournament_priority AS INTEGER)'
+      timing: pre_match
+    - name: tournament_group_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_group_name
+      timing: pre_match
+    - name: tournament_group_sign
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_group_sign
+      timing: pre_match
+    - name: tournament_round_prefix
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_round_prefix
+      timing: pre_match
+    - name: tournament_is_group
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.tournament_is_group, sofascore_schedule.tournament_is_group_legacy_double = 1.0)'
+      timing: pre_match
+    - name: tournament_qualification_or_preliminary
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_schedule.tournament_qualification_or_preliminary
+      timing: pre_match
+    - name: unique_tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_unique_tournament_name
+      timing: pre_match
+    - name: unique_tournament_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_unique_tournament_slug
+      timing: pre_match
+    - name: category_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.tournament_category_id AS BIGINT)'
+      timing: pre_match
+    - name: category_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_category_name
+      timing: pre_match
+    - name: category_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_category_slug
+      timing: pre_match
+    - name: category_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.tournament_category_country_alpha2
+      timing: pre_match
+    - name: season_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.season_name
+      timing: pre_match
+    - name: season_year
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.season_year
+      timing: pre_match
+    - name: round_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_schedule.round_info_round, sofascore_schedule.round, sofascore_schedule.week) AS INTEGER)'
+      timing: pre_match
+    - name: round_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.round_info_name
+      timing: pre_match
+    - name: round_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.round_info_slug
+      timing: pre_match
+    - name: cup_round_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.round_info_cup_round_type AS INTEGER)'
+      timing: pre_match
+    - name: cup_matches_in_round
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.cup_matches_in_round AS INTEGER)'
+      timing: pre_match
+    - name: previous_leg_event_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.previous_leg_event_id AS BIGINT)'
+      timing: pre_match
+    - name: home_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_team_id AS BIGINT)'
+      timing: pre_match
+    - name: home_team_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.home_team_name), ''''), sofascore_schedule.home_team)'
+      timing: pre_match
+    - name: home_team_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.home_team_short_name
+      timing: pre_match
+    - name: home_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.home_team_slug
+      timing: pre_match
+    - name: home_team_name_code
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.home_team_name_code
+      timing: pre_match
+    - name: home_team_gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.home_team_gender
+      timing: pre_match
+    - name: home_team_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.home_team_country_alpha2
+      timing: pre_match
+    - name: home_team_national
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.home_team_national, sofascore_schedule.home_team_national_legacy_double = 1.0)'
+      timing: pre_match
+    - name: away_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_team_id AS BIGINT)'
+      timing: pre_match
+    - name: away_team_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.away_team_name), ''''), sofascore_schedule.away_team)'
+      timing: pre_match
+    - name: away_team_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.away_team_short_name
+      timing: pre_match
+    - name: away_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.away_team_slug
+      timing: pre_match
+    - name: away_team_name_code
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.away_team_name_code
+      timing: pre_match
+    - name: away_team_gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.away_team_gender
+      timing: pre_match
+    - name: away_team_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.away_team_country_alpha2
+      timing: pre_match
+    - name: away_team_national
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.away_team_national, sofascore_schedule.away_team_national_legacy_double = 1.0)'
+      timing: pre_match
+    - name: venue_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.venue_id AS BIGINT)'
+      timing: pre_match
+    - name: venue_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_schedule.venue_stadium_name), ''''), sofascore_schedule.venue_name)'
+      timing: pre_match
+    - name: venue_city_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.venue_city_name
+      timing: pre_match
+    - name: venue_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.venue_country_alpha2
+      timing: pre_match
+    - name: status_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.status_code AS INTEGER)'
+      timing: post_match
+    - name: status_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.status_type
+      timing: post_match
+    - name: status_description
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.status_description
+      timing: post_match
+    - name: winner_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.winner_code AS INTEGER)'
+      timing: post_match
+    - name: aggregated_winner_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.aggregated_winner_code AS INTEGER)'
+      timing: post_match
+    - name: is_awarded
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_schedule.is_awarded
+      timing: post_match
+    - name: home_score_current
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_schedule.home_score_current, sofascore_schedule.home_score) AS INTEGER)'
+      timing: post_match
+    - name: away_score_current
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_schedule.away_score_current, sofascore_schedule.away_score) AS INTEGER)'
+      timing: post_match
+    - name: home_score_display
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_display AS INTEGER)'
+      timing: post_match
+    - name: away_score_display
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_display AS INTEGER)'
+      timing: post_match
+    - name: home_score_period1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_period1 AS INTEGER)'
+      timing: post_match
+    - name: away_score_period1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_period1 AS INTEGER)'
+      timing: post_match
+    - name: home_score_period2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_period2 AS INTEGER)'
+      timing: post_match
+    - name: away_score_period2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_period2 AS INTEGER)'
+      timing: post_match
+    - name: home_score_normaltime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_normaltime AS INTEGER)'
+      timing: post_match
+    - name: away_score_normaltime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_normaltime AS INTEGER)'
+      timing: post_match
+    - name: home_score_extra1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_extra1 AS INTEGER)'
+      timing: post_match
+    - name: away_score_extra1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_extra1 AS INTEGER)'
+      timing: post_match
+    - name: home_score_extra2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_extra2 AS INTEGER)'
+      timing: post_match
+    - name: away_score_extra2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_extra2 AS INTEGER)'
+      timing: post_match
+    - name: home_score_overtime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_overtime AS INTEGER)'
+      timing: post_match
+    - name: away_score_overtime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_overtime AS INTEGER)'
+      timing: post_match
+    - name: home_score_penalties
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_penalties AS INTEGER)'
+      timing: post_match
+    - name: away_score_penalties
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_penalties AS INTEGER)'
+      timing: post_match
+    - name: home_score_aggregated
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_score_aggregated AS INTEGER)'
+      timing: post_match
+    - name: away_score_aggregated
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_score_aggregated AS INTEGER)'
+      timing: post_match
+    - name: home_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.home_red_cards AS INTEGER)'
+      timing: post_match
+    - name: away_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.away_red_cards AS INTEGER)'
+      timing: post_match
+    - name: injury_time1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.time_injury_time1 AS INTEGER)'
+      timing: post_match
+    - name: injury_time2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.time_injury_time2 AS INTEGER)'
+      timing: post_match
+    - name: injury_time3
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.time_injury_time3 AS INTEGER)'
+      timing: post_match
+    - name: injury_time4
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.time_injury_time4 AS INTEGER)'
+      timing: post_match
+    - name: has_xg
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_schedule.has_xg
+      timing: metadata
+    - name: has_event_player_statistics
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.has_event_player_statistics, sofascore_schedule.has_event_player_statistics_legacy_double =
+        1.0)'
+      timing: metadata
+    - name: has_event_player_heat_map
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.has_event_player_heat_map, sofascore_schedule.has_event_player_heat_map_legacy_double = 1.0)'
+      timing: metadata
+    - name: has_global_highlights
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.has_global_highlights, sofascore_schedule.has_global_highlights_legacy_double = 1.0)'
+      timing: metadata
+    - name: final_result_only
+      type: BOOLEAN
+      nullable: true
+      from: 'derived: COALESCE(sofascore_schedule.final_result_only, sofascore_schedule.final_result_only_legacy_double = 1.0)'
+      timing: metadata
+    - name: coverage
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_schedule.coverage AS INTEGER)'
+      timing: metadata
+    - name: source_page_direction
+      type: VARCHAR
+      nullable: true
+      from: sofascore_schedule.source_page_direction
+      timing: metadata
+    - name: source_page
+      type: BIGINT
+      nullable: true
+      from: sofascore_schedule.source_page
+      timing: metadata
+    raw_json: []
+  sofascore_matches:
+    scope: context
+    task: 2828
+    grain: один захваченный матч SofaScore (карточка события + дедуплицированные статусы эндпоинтов)
+    natural_key:
+    - bronze_season
+    - match_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_events
+    - sofascore_match_capture_status
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_events (дедуп по (season, TRY_CAST(match_id AS BIGINT))) LEFT JOIN предварительно дедуплицированный до
+      1 строки на match_id iceberg.bronze.sofascore_match_capture_status
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_events.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: COALESCE(TRY_CAST(sofascore_events.match_id AS BIGINT), sofascore_events.id)'
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_events.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_events.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_events.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_events.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_events.source_tournament_id IS NOT NULL AND sofascore_events.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: custom_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.custom_id
+      timing: pre_match
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.slug
+      timing: pre_match
+    - name: kickoff_at_utc
+      type: TIMESTAMP(6)
+      nullable: true
+      from: 'derived: FROM_UNIXTIME(CAST(sofascore_events.start_timestamp AS DOUBLE))'
+      timing: pre_match
+    - name: match_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(FROM_UNIXTIME(CAST(sofascore_events.start_timestamp AS DOUBLE)) AS DATE)'
+      timing: pre_match
+    - name: kickoff_time_plausible
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: kickoff_at_utc BETWEEN TIMESTAMP ''1990-01-01 00:00:00'' AND TIMESTAMP ''2029-12-31 23:59:59'''
+      timing: metadata
+      rule: помечает 2 405 аномальных дат до 1990 или после 2029
+    - name: start_timestamp
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.start_timestamp
+      timing: pre_match
+    - name: unique_tournament_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.unique_tournament_id
+      timing: pre_match
+    - name: unique_tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.unique_tournament_name
+      timing: pre_match
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.tournament_id
+      timing: pre_match
+    - name: tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_name
+      timing: pre_match
+    - name: tournament_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_slug
+      timing: pre_match
+    - name: tournament_group_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_group_name
+      timing: pre_match
+    - name: tournament_group_sign
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_group_sign
+      timing: pre_match
+    - name: tournament_round_prefix
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_round_prefix
+      timing: pre_match
+    - name: category_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.tournament_category_id
+      timing: pre_match
+    - name: category_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_category_name
+      timing: pre_match
+    - name: category_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.tournament_category_country_alpha2
+      timing: pre_match
+    - name: season_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.season_id
+      timing: pre_match
+    - name: season_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.season_name
+      timing: pre_match
+    - name: season_year
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.season_year
+      timing: pre_match
+    - name: round_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.round_info_round AS INTEGER)'
+      timing: pre_match
+    - name: round_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.round_info_name
+      timing: pre_match
+    - name: round_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.round_info_slug
+      timing: pre_match
+    - name: cup_round_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.round_info_cup_round_type AS INTEGER)'
+      timing: pre_match
+    - name: cup_matches_in_round
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.cup_matches_in_round AS INTEGER)'
+      timing: pre_match
+    - name: previous_leg_event_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_events.previous_leg_event_id AS BIGINT)'
+      timing: pre_match
+    - name: home_team_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.home_team_id
+      timing: pre_match
+    - name: home_team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.home_team_name
+      timing: pre_match
+    - name: home_team_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.home_team_short_name
+      timing: pre_match
+    - name: home_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.home_team_slug
+      timing: pre_match
+    - name: home_team_gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.home_team_gender
+      timing: pre_match
+    - name: home_team_ranking
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_team_ranking AS INTEGER)'
+      timing: pre_match
+    - name: away_team_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.away_team_id
+      timing: pre_match
+    - name: away_team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.away_team_name
+      timing: pre_match
+    - name: away_team_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.away_team_short_name
+      timing: pre_match
+    - name: away_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.away_team_slug
+      timing: pre_match
+    - name: away_team_gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.away_team_gender
+      timing: pre_match
+    - name: away_team_ranking
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_team_ranking AS INTEGER)'
+      timing: pre_match
+    - name: venue_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(sofascore_events.venue_id, sofascore_events.venue_stadium_id)'
+      timing: pre_match
+    - name: venue_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.venue_name
+      timing: pre_match
+    - name: venue_stadium_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.venue_stadium_name
+      timing: pre_match
+    - name: venue_stadium_capacity
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(sofascore_events.venue_stadium_capacity, sofascore_events.venue_capacity)'
+      timing: pre_match
+    - name: venue_city_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.venue_city_name
+      timing: pre_match
+    - name: venue_country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.venue_country_name
+      timing: pre_match
+    - name: venue_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.venue_country_alpha2
+      timing: pre_match
+    - name: venue_latitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_events.venue_venue_coordinates_latitude
+      timing: pre_match
+    - name: venue_longitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_events.venue_venue_coordinates_longitude
+      timing: pre_match
+    - name: referee_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.referee_id
+      timing: pre_match
+    - name: referee_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.referee_name
+      timing: pre_match
+    - name: referee_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.referee_slug
+      timing: pre_match
+    - name: referee_country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.referee_country_name
+      timing: pre_match
+    - name: referee_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.referee_country_alpha2
+      timing: pre_match
+    - name: referee_games
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.referee_games AS INTEGER)'
+      timing: pre_match
+    - name: referee_yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.referee_yellow_cards AS INTEGER)'
+      timing: pre_match
+    - name: referee_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.referee_red_cards AS INTEGER)'
+      timing: pre_match
+    - name: referee_yellow_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.referee_yellow_red_cards AS INTEGER)'
+      timing: pre_match
+    - name: home_manager_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.home_team_manager_id
+      timing: pre_match
+    - name: home_manager_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.home_team_manager_name
+      timing: pre_match
+    - name: away_manager_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_events.away_team_manager_id
+      timing: pre_match
+    - name: away_manager_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.away_team_manager_name
+      timing: pre_match
+    - name: status_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.status_code AS INTEGER)'
+      timing: post_match
+    - name: status_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.status_type
+      timing: post_match
+    - name: status_description
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.status_description
+      timing: post_match
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: sofascore_events.status_reason
+      timing: post_match
+    - name: winner_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.winner_code AS INTEGER)'
+      timing: post_match
+    - name: aggregated_winner_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.aggregated_winner_code AS INTEGER)'
+      timing: post_match
+    - name: is_awarded
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.is_awarded
+      timing: post_match
+    - name: home_score_current
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_current AS INTEGER)'
+      timing: post_match
+    - name: away_score_current
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_current AS INTEGER)'
+      timing: post_match
+    - name: home_score_display
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_display AS INTEGER)'
+      timing: post_match
+    - name: away_score_display
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_display AS INTEGER)'
+      timing: post_match
+    - name: home_score_period1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_period1 AS INTEGER)'
+      timing: post_match
+    - name: away_score_period1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_period1 AS INTEGER)'
+      timing: post_match
+    - name: home_score_period2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_period2 AS INTEGER)'
+      timing: post_match
+    - name: away_score_period2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_period2 AS INTEGER)'
+      timing: post_match
+    - name: home_score_normaltime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_normaltime AS INTEGER)'
+      timing: post_match
+    - name: away_score_normaltime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_normaltime AS INTEGER)'
+      timing: post_match
+    - name: home_score_extra1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_extra1 AS INTEGER)'
+      timing: post_match
+    - name: away_score_extra1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_extra1 AS INTEGER)'
+      timing: post_match
+    - name: home_score_extra2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_extra2 AS INTEGER)'
+      timing: post_match
+    - name: away_score_extra2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_extra2 AS INTEGER)'
+      timing: post_match
+    - name: home_score_overtime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_overtime AS INTEGER)'
+      timing: post_match
+    - name: away_score_overtime
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_overtime AS INTEGER)'
+      timing: post_match
+    - name: home_score_penalties
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_penalties AS INTEGER)'
+      timing: post_match
+    - name: away_score_penalties
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_penalties AS INTEGER)'
+      timing: post_match
+    - name: home_score_aggregated
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_score_aggregated AS INTEGER)'
+      timing: post_match
+    - name: away_score_aggregated
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_score_aggregated AS INTEGER)'
+      timing: post_match
+    - name: home_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.home_red_cards AS INTEGER)'
+      timing: post_match
+    - name: away_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.away_red_cards AS INTEGER)'
+      timing: post_match
+    - name: attendance
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_events.attendance AS BIGINT)'
+      timing: post_match
+    - name: injury_time1
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.time_injury_time1 AS INTEGER)'
+      timing: post_match
+    - name: injury_time2
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.time_injury_time2 AS INTEGER)'
+      timing: post_match
+    - name: injury_time3
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.time_injury_time3 AS INTEGER)'
+      timing: post_match
+    - name: injury_time4
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.time_injury_time4 AS INTEGER)'
+      timing: post_match
+    - name: default_period_count
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.default_period_count AS INTEGER)'
+      timing: pre_match
+    - name: default_period_length
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.default_period_length AS INTEGER)'
+      timing: pre_match
+    - name: default_overtime_length
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.default_overtime_length AS INTEGER)'
+      timing: pre_match
+    - name: has_xg
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.has_xg
+      timing: metadata
+    - name: has_event_player_statistics
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.has_event_player_statistics
+      timing: metadata
+    - name: has_event_player_heat_map
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.has_event_player_heat_map
+      timing: metadata
+    - name: has_global_highlights
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.has_global_highlights
+      timing: metadata
+    - name: final_result_only
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_events.final_result_only
+      timing: metadata
+    - name: coverage
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_events.coverage AS INTEGER)'
+      timing: metadata
+    - name: event_capture_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_capture_status.event_status
+      timing: metadata
+    - name: lineups_capture_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_capture_status.lineups_status
+      timing: metadata
+    - name: statistics_capture_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_capture_status.statistics_status
+      timing: metadata
+    - name: shotmap_capture_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_capture_status.shotmap_status
+      timing: metadata
+    - name: incidents_capture_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_capture_status.incidents_status
+      timing: metadata
+    - name: has_lineups
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(sofascore_match_capture_status.lineups_status IN (''ok'', ''success''), false)'
+      timing: metadata
+    - name: has_stats
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(sofascore_match_capture_status.statistics_status IN (''ok'', ''success''), false)'
+      timing: metadata
+    - name: has_shotmap
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(sofascore_match_capture_status.shotmap_status IN (''ok'', ''success''), false)'
+      timing: metadata
+    - name: has_incidents
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(sofascore_match_capture_status.incidents_status IN (''ok'', ''success''), false)'
+      timing: metadata
+    - name: capture_complete
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_match_capture_status.capture_complete
+      timing: metadata
+      rule: означает завершение попыток сбора, а не наличие данных всех эндпоинтов
+    raw_json: []
+  sofascore_match_teams:
+    scope: context
+    task: 2828
+    grain: одна сторона матча (home/away) в захваченном событии SofaScore
+    natural_key:
+    - bronze_season
+    - match_id
+    - team_side
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_event_participants
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: все строки iceberg.bronze.sofascore_event_participants после дедупликации по (season, TRY_CAST(match_id AS BIGINT), team_side)
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_participants.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_event_participants.match_id AS BIGINT)'
+      timing: identity
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_participants.team_side
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_participants.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_participants.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_event_participants.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_event_participants.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_event_participants.source_tournament_id IS NOT NULL AND sofascore_event_participants.source_season_id
+        IS NOT NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: COALESCE(TRY_CAST(sofascore_event_participants.team_id AS BIGINT), sofascore_event_participants.id)'
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.name
+      timing: pre_match
+    - name: short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.short_name
+      timing: pre_match
+    - name: full_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.full_name
+      timing: pre_match
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.slug
+      timing: pre_match
+    - name: name_code
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.name_code
+      timing: pre_match
+    - name: gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.gender
+      timing: pre_match
+    - name: team_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_participants.team_type AS INTEGER)'
+      timing: pre_match
+    - name: national
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_participants.national
+      timing: pre_match
+    - name: disabled
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_participants.disabled
+      timing: pre_match
+    - name: country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.country_alpha2
+      timing: pre_match
+    - name: country_alpha3
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.country_alpha3
+      timing: pre_match
+    - name: country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.country_name
+      timing: pre_match
+    - name: country_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.country_slug
+      timing: pre_match
+    - name: ranking
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_participants.ranking AS INTEGER)'
+      timing: pre_match
+    - name: user_count
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_participants.user_count
+      timing: pre_match
+    - name: foundation_date_timestamp
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_participants.foundation_date_timestamp
+      timing: pre_match
+    - name: team_colors_primary
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.team_colors_primary
+      timing: pre_match
+    - name: team_colors_secondary
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.team_colors_secondary
+      timing: pre_match
+    - name: team_colors_text
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.team_colors_text
+      timing: pre_match
+    - name: manager_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_participants.manager_id
+      timing: pre_match
+    - name: manager_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.manager_name
+      timing: pre_match
+    - name: manager_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.manager_short_name
+      timing: pre_match
+    - name: manager_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.manager_slug
+      timing: pre_match
+    - name: manager_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.manager_country_alpha2
+      timing: pre_match
+    - name: manager_country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.manager_country_name
+      timing: pre_match
+    - name: home_venue_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_participants.venue_id
+      timing: pre_match
+    - name: home_venue_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.venue_name
+      timing: pre_match
+    - name: home_venue_stadium_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.venue_stadium_name
+      timing: pre_match
+    - name: home_venue_capacity
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(sofascore_event_participants.venue_stadium_capacity, sofascore_event_participants.venue_capacity)'
+      timing: pre_match
+    - name: home_venue_city_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.venue_city_name
+      timing: pre_match
+    - name: home_venue_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.venue_country_alpha2
+      timing: pre_match
+    - name: home_venue_latitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_participants.venue_venue_coordinates_latitude
+      timing: pre_match
+    - name: home_venue_longitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_participants.venue_venue_coordinates_longitude
+      timing: pre_match
+    - name: parent_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_event_participants.parent_team_id AS BIGINT)'
+      timing: pre_match
+    - name: parent_team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.parent_team_name
+      timing: pre_match
+    - name: parent_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_participants.parent_team_slug
+      timing: pre_match
+    raw_json: []
+  sofascore_match_lineups:
+    scope: context
+    task: 2828
+    grain: один игрок в заявке на матч SofaScore (без дублирующихся JSON стороны матча)
+    natural_key:
+    - bronze_season
+    - match_id
+    - player_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_lineups
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_lineups (12,37 млн строк) без повторяющихся JSON missing_players_json/support_staff_json, вынесенных
+      в sofascore_match_lineup_meta
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_lineups.match_id AS BIGINT)'
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_lineups.player_id AS BIGINT)'
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_lineups.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_lineups.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_lineups.source_tournament_id IS NOT NULL AND sofascore_lineups.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: sofascore_lineups.team_id
+      timing: pre_match
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.team_side
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.player_name
+      timing: pre_match
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.position
+      timing: pre_match
+    - name: formation
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.formation
+      timing: pre_match
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_lineups.shirt_number AS INTEGER)'
+      timing: pre_match
+    - name: jersey_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_lineups.jersey_number AS INTEGER)'
+      timing: pre_match
+    - name: is_starter
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_lineups.is_starter
+      timing: pre_match
+    - name: is_bench
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_lineups.is_bench
+      timing: pre_match
+    - name: is_unused_substitute
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_lineups.is_unused_substitute
+      timing: post_match
+    - name: is_substitute
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_lineups.substitute
+      timing: pre_match
+    - name: participation_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.participation_status
+      timing: post_match
+    - name: is_captain
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_lineups.captain
+      timing: pre_match
+    raw_json: []
+  sofascore_match_lineup_meta:
+    scope: context
+    task: 2828
+    grain: метаданные заявки стороны матча (formation, травмы/дисквалификации missing_players_json, штаб support_staff_json)
+    natural_key:
+    - bronze_season
+    - match_id
+    - team_side
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_lineups
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: дедупликация iceberg.bronze.sofascore_lineups по (season, match_id, team_side) — ~628 тыс. строк вместо 12,37 млн копий JSON
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_lineups.match_id AS BIGINT)'
+      timing: identity
+    - name: team_side
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.team_side
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_lineups.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_lineups.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_lineups.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_lineups.source_tournament_id IS NOT NULL AND sofascore_lineups.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: sofascore_lineups.team_id
+      timing: pre_match
+    - name: formation
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.formation
+      timing: pre_match
+    raw_json:
+    - name: missing_players_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.missing_players_json
+      timing: pre_match
+      holds: JSON-массив отсутствующих игроков (травмы/дисквалификации) на стороне матча
+    - name: support_staff_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_lineups.support_staff_json
+      timing: pre_match
+      holds: JSON-список тренерского/вспомогательного штаба на стороне матча
+  sofascore_match_player_stats:
+    scope: context
+    task: 2828
+    grain: матчевая статистика и рейтинг одного игрока SofaScore
+    natural_key:
+    - bronze_season
+    - match_id
+    - player_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_event_player_stats
+    - sofascore_player_ratings
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_event_player_stats (вкл. 12,6 тыс. legacy-сирот без events) с per-season COALESCE рейтинга из iceberg.bronze.sofascore_player_ratings
+      (+2 137 рейтингов)
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_player_stats.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_event_player_stats.match_id AS BIGINT)'
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_event_player_stats.player_id AS BIGINT)'
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_event_player_stats.source_tournament_id), ''''), regexp_extract(sofascore_event_player_stats.league,
+        ''^SS-([0-9]+)$'', 1))'
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_event_player_stats.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_event_player_stats.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_event_player_stats.source_tournament_id IS NOT NULL AND sofascore_event_player_stats.source_season_id
+        IS NOT NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_player_stats.team_id
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.team_name
+      timing: pre_match
+    - name: is_home
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_player_stats.is_home
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.player_name
+      timing: pre_match
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.position
+      timing: pre_match
+    - name: position_specific
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.position_specific
+      timing: pre_match
+    - name: is_captain
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_player_stats.captain
+      timing: pre_match
+    - name: is_substitute
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_player_stats.substitute
+      timing: pre_match
+    - name: minutes_played
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.minutes_played
+      timing: post_match
+    - name: rating
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_event_player_stats.rating, sofascore_player_ratings.rating)'
+      timing: post_match
+    - name: rating_source
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_event_player_stats.rating IS NOT NULL THEN ''event_player_stats'' WHEN sofascore_player_ratings.rating
+        IS NOT NULL THEN ''player_ratings'' ELSE ''none'' END'
+      timing: metadata
+    - name: rating_versions
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.rating_versions
+      timing: metadata
+    - name: statistics_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_player_stats.statistics_type
+      timing: metadata
+    - name: accurate_cross
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_cross
+      timing: post_match
+    - name: accurate_keeper_sweeper
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_keeper_sweeper
+      timing: post_match
+    - name: accurate_long_balls
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_long_balls
+      timing: post_match
+    - name: accurate_opposition_half_passes
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_opposition_half_passes
+      timing: post_match
+    - name: accurate_own_half_passes
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_own_half_passes
+      timing: post_match
+    - name: accurate_pass
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.accurate_pass
+      timing: post_match
+    - name: aerial_lost
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.aerial_lost
+      timing: post_match
+    - name: aerial_won
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.aerial_won
+      timing: post_match
+    - name: ball_carries_count
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.ball_carries_count
+      timing: post_match
+    - name: ball_recovery
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.ball_recovery
+      timing: post_match
+    - name: best_ball_carry_progression
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.best_ball_carry_progression
+      timing: post_match
+    - name: big_chance_created
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.big_chance_created
+      timing: post_match
+    - name: big_chance_missed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.big_chance_missed
+      timing: post_match
+    - name: blocked_scoring_attempt
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.blocked_scoring_attempt
+      timing: post_match
+    - name: challenge_lost
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.challenge_lost
+      timing: post_match
+    - name: clearance_off_line
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.clearance_off_line
+      timing: post_match
+    - name: cross_not_claimed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.cross_not_claimed
+      timing: post_match
+    - name: defensive_value_normalized
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.defensive_value_normalized
+      timing: post_match
+    - name: dispossessed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.dispossessed
+      timing: post_match
+    - name: dribble_value_normalized
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.dribble_value_normalized
+      timing: post_match
+    - name: duel_lost
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.duel_lost
+      timing: post_match
+    - name: duel_won
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.duel_won
+      timing: post_match
+    - name: error_lead_to_a_goal
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.error_lead_to_a_goal
+      timing: post_match
+    - name: error_lead_to_a_shot
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.error_lead_to_a_shot
+      timing: post_match
+    - name: expected_assists
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.expected_assists
+      timing: post_match
+    - name: expected_goals
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.expected_goals
+      timing: post_match
+    - name: expected_goals_on_target
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.expected_goals_on_target
+      timing: post_match
+    - name: fouls
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.fouls
+      timing: post_match
+    - name: goal_assist
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.goal_assist
+      timing: post_match
+    - name: goalkeeper_value_normalized
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.goalkeeper_value_normalized
+      timing: post_match
+    - name: goals
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.goals
+      timing: post_match
+    - name: goals_conceded
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.goals_conceded
+      timing: post_match
+    - name: goals_prevented
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.goals_prevented
+      timing: post_match
+    - name: good_high_claim
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.good_high_claim
+      timing: post_match
+    - name: hit_woodwork
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.hit_woodwork
+      timing: post_match
+    - name: interception_won
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.interception_won
+      timing: post_match
+    - name: keeper_save_value
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.keeper_save_value
+      timing: post_match
+    - name: key_pass
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.key_pass
+      timing: post_match
+    - name: kilometers_covered
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.kilometers_covered
+      timing: post_match
+    - name: last_man_tackle
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.last_man_tackle
+      timing: post_match
+    - name: meters_covered_high_speed_running_km
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.meters_covered_high_speed_running_km
+      timing: post_match
+    - name: meters_covered_jogging_km
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.meters_covered_jogging_km
+      timing: post_match
+    - name: meters_covered_running_km
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.meters_covered_running_km
+      timing: post_match
+    - name: meters_covered_sprinting_km
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.meters_covered_sprinting_km
+      timing: post_match
+    - name: meters_covered_walking_km
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.meters_covered_walking_km
+      timing: post_match
+    - name: number_of_sprints
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.number_of_sprints
+      timing: post_match
+    - name: on_target_scoring_attempt
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.on_target_scoring_attempt
+      timing: post_match
+    - name: outfielder_block
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.outfielder_block
+      timing: post_match
+    - name: own_goals
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.own_goals
+      timing: post_match
+    - name: pass_value_normalized
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.pass_value_normalized
+      timing: post_match
+    - name: penalty_conceded
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_conceded
+      timing: post_match
+    - name: penalty_faced
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_faced
+      timing: post_match
+    - name: penalty_miss
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_miss
+      timing: post_match
+    - name: penalty_save
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_save
+      timing: post_match
+    - name: penalty_shootout_goal
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_shootout_goal
+      timing: post_match
+    - name: penalty_shootout_miss
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_shootout_miss
+      timing: post_match
+    - name: penalty_shootout_save
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_shootout_save
+      timing: post_match
+    - name: penalty_won
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.penalty_won
+      timing: post_match
+    - name: possession_lost_ctrl
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.possession_lost_ctrl
+      timing: post_match
+    - name: progressive_ball_carries_count
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.progressive_ball_carries_count
+      timing: post_match
+    - name: punches
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.punches
+      timing: post_match
+    - name: saved_shots_from_inside_the_box
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.saved_shots_from_inside_the_box
+      timing: post_match
+    - name: saves
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.saves
+      timing: post_match
+    - name: shot_off_target
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.shot_off_target
+      timing: post_match
+    - name: shot_value_normalized
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.shot_value_normalized
+      timing: post_match
+    - name: top_speed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.top_speed
+      timing: post_match
+    - name: total_ball_carries_distance
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_ball_carries_distance
+      timing: post_match
+    - name: total_clearance
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_clearance
+      timing: post_match
+    - name: total_contest
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_contest
+      timing: post_match
+    - name: total_cross
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_cross
+      timing: post_match
+    - name: total_keeper_sweeper
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_keeper_sweeper
+      timing: post_match
+    - name: total_long_balls
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_long_balls
+      timing: post_match
+    - name: total_offside
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_offside
+      timing: post_match
+    - name: total_opposition_half_passes
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_opposition_half_passes
+      timing: post_match
+    - name: total_own_half_passes
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_own_half_passes
+      timing: post_match
+    - name: total_pass
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_pass
+      timing: post_match
+    - name: total_progression
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_progression
+      timing: post_match
+    - name: total_progressive_ball_carries_distance
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_progressive_ball_carries_distance
+      timing: post_match
+    - name: total_shots
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_player_stats.total_shots
+      timing: post_match
+    - name: total_tackle
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.total_tackle
+      timing: post_match
+    - name: touches
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.touches
+      timing: post_match
+    - name: unsuccessful_touch
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.unsuccessful_touch
+      timing: post_match
+    - name: was_fouled
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.was_fouled
+      timing: post_match
+    - name: won_contest
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.won_contest
+      timing: post_match
+    - name: won_tackle
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_player_stats.won_tackle
+      timing: post_match
+    raw_json: []
+  sofascore_match_team_stats:
+    scope: context
+    task: 2828
+    grain: одна командная метрика EAV в периоде матча (ALL/1ST/2ND/ET1/ET2)
+    natural_key:
+    - bronze_season
+    - match_id
+    - period
+    - stat_group
+    - stat_key
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_match_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_match_stats (5 периодов, 55 ключей EAV) с полной fallback-цепочкой COALESCE(NULLIF(TRIM(statistic_key),
+      ''), NULLIF(TRIM(stat_key), ''), NULLIF(TRIM("key"), ''), NULLIF(TRIM(statistics_type), ''), NULLIF(TRIM(stat_name), ''), NULLIF(TRIM(name),
+      ''))
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_match_stats.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_match_stats.match_id AS BIGINT)'
+      timing: identity
+    - name: period
+      type: VARCHAR
+      nullable: false
+      from: sofascore_match_stats.period
+      timing: identity
+    - name: stat_group
+      type: VARCHAR
+      nullable: false
+      from: sofascore_match_stats.stat_group
+      timing: identity
+    - name: stat_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.statistic_key), ''''), NULLIF(TRIM(sofascore_match_stats.stat_key), ''''), NULLIF(TRIM(sofascore_match_stats."key"),
+        ''''), NULLIF(TRIM(sofascore_match_stats.statistics_type), ''''), NULLIF(TRIM(sofascore_match_stats.stat_name), ''''), NULLIF(TRIM(sofascore_match_stats.name),
+        ''''))'
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.source_tournament_id), ''''), regexp_extract(sofascore_match_stats.league, ''^SS-([0-9]+)$'',
+        1))'
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_stats.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_match_stats.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_match_stats.source_tournament_id IS NOT NULL AND sofascore_match_stats.source_season_id IS NOT NULL
+        THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: stat_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.stat_name), ''''), sofascore_match_stats.name)'
+      timing: post_match
+    - name: statistics_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_stats.statistics_type
+      timing: metadata
+    - name: value_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_match_stats.value_type
+      timing: metadata
+    - name: render_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_match_stats.render_type AS INTEGER)'
+      timing: metadata
+    - name: compare_code
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_match_stats.compare_code AS INTEGER)'
+      timing: post_match
+    - name: home_value
+      type: DOUBLE
+      nullable: true
+      from: sofascore_match_stats.home_value
+      timing: post_match
+    - name: away_value
+      type: DOUBLE
+      nullable: true
+      from: sofascore_match_stats.away_value
+      timing: post_match
+    - name: home_total
+      type: DOUBLE
+      nullable: true
+      from: sofascore_match_stats.home_total
+      timing: post_match
+    - name: away_total
+      type: DOUBLE
+      nullable: true
+      from: sofascore_match_stats.away_total
+      timing: post_match
+    - name: home_text
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.home_text), ''''), sofascore_match_stats.home)'
+      timing: post_match
+    - name: away_text
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_match_stats.away_text), ''''), sofascore_match_stats.away)'
+      timing: post_match
+    - name: avg_rating_version
+      type: DOUBLE
+      nullable: true
+      from: sofascore_match_stats.avg_rating_version
+      timing: metadata
+    raw_json: []
+  sofascore_match_incidents:
+    scope: context
+    task: 2828
+    grain: 'одно событие таймлайна матча SofaScore (все 8 типов: голы, карточки, замены, периоды, VAR и др.)'
+    natural_key:
+    - bronze_season
+    - match_id
+    - incident_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_incidents
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_incidents (9,29 млн строк, все 8 типов инцидентов; зарезервированное "from" -> incident_from; без раздутых
+      вложенных профилей игроков)
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_incidents.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_incidents.match_id AS BIGINT)'
+      timing: identity
+    - name: incident_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_incidents.incident_id
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_incidents.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_incidents.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_incidents.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_incidents.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_incidents.source_tournament_id IS NOT NULL AND sofascore_incidents.source_season_id IS NOT NULL THEN
+        ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: incident_order
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.incident_order AS INTEGER)'
+      timing: post_match
+    - name: source_incident_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_incidents.id
+      timing: post_match
+    - name: incident_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.incident_type
+      timing: post_match
+    - name: incident_class
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.incident_class
+      timing: post_match
+    - name: period
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.period
+      timing: post_match
+    - name: minute
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.time AS INTEGER)'
+      timing: post_match
+    - name: added_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.added_time AS INTEGER)'
+      timing: post_match
+    - name: time_seconds
+      type: DOUBLE
+      nullable: true
+      from: sofascore_incidents.time_seconds
+      timing: post_match
+    - name: reversed_period_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.reversed_period_time AS INTEGER)'
+      timing: post_match
+    - name: reversed_period_time_seconds
+      type: DOUBLE
+      nullable: true
+      from: sofascore_incidents.reversed_period_time_seconds
+      timing: post_match
+    - name: period_time_seconds
+      type: DOUBLE
+      nullable: true
+      from: sofascore_incidents.period_time_seconds
+      timing: post_match
+    - name: is_home
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.is_home
+      timing: post_match
+    - name: home_score
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.home_score AS INTEGER)'
+      timing: post_match
+    - name: away_score
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.away_score AS INTEGER)'
+      timing: post_match
+    - name: reason
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.reason
+      timing: post_match
+    - name: description
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.description
+      timing: post_match
+    - name: text
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.text
+      timing: post_match
+    - name: incident_from
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents."from"
+      timing: post_match
+      rule: переименовано из зарезервированного слова Trino "from"
+    - name: var_decision
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.var_decision
+      timing: post_match
+    - name: confirmed
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.confirmed
+      timing: post_match
+    - name: reversed
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.reversed
+      timing: post_match
+    - name: rescinded
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.rescinded
+      timing: post_match
+    - name: injury
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.injury
+      timing: post_match
+    - name: is_live
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_incidents.is_live
+      timing: metadata
+    - name: length
+      type: DOUBLE
+      nullable: true
+      from: sofascore_incidents.length
+      timing: post_match
+    - name: sequence
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.sequence AS INTEGER)'
+      timing: post_match
+    - name: bench_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.bench_time AS INTEGER)'
+      timing: post_match
+    - name: bench_added_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.bench_added_time AS INTEGER)'
+      timing: post_match
+    - name: player_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_incidents.player_id
+      timing: post_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.player_name
+      timing: post_match
+    - name: assist1_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_incidents.assist1_id
+      timing: post_match
+    - name: assist1_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.assist1_name
+      timing: post_match
+    - name: player_in_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_incidents.player_in_id
+      timing: post_match
+    - name: player_in_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_incidents.player_in_name), ''''), sofascore_incidents.player_name_in)'
+      timing: post_match
+    - name: player_out_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_incidents.player_out_id
+      timing: post_match
+    - name: player_out_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_incidents.player_out_name), ''''), sofascore_incidents.player_name_out)'
+      timing: post_match
+    - name: manager_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_incidents.manager_id AS BIGINT)'
+      timing: post_match
+    - name: manager_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_incidents.manager_name
+      timing: post_match
+    raw_json: []
+  sofascore_match_shots:
+    scope: context
+    task: 2828
+    grain: один удар по воротам (shotmap) в матче SofaScore с сырыми словарями и координатами
+    natural_key:
+    - bronze_season
+    - match_id
+    - shot_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_event_shotmap
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_event_shotmap (5,16 млн строк) без свёртки сырых значений и координат
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_shotmap.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_event_shotmap.match_id AS BIGINT)'
+      timing: identity
+    - name: shot_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_event_shotmap.shot_id
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_event_shotmap.source_tournament_id), ''''), regexp_extract(sofascore_event_shotmap.league,
+        ''^SS-([0-9]+)$'', 1))'
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_event_shotmap.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_event_shotmap.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_event_shotmap.source_tournament_id IS NOT NULL AND sofascore_event_shotmap.source_season_id IS NOT NULL
+        THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: source_shot_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_event_shotmap.id
+      timing: post_match
+    - name: player_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(sofascore_event_shotmap.player_id AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.player_id
+      timing: post_match
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(sofascore_event_shotmap.team_id AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: team_id_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.team_id
+      timing: post_match
+    - name: is_home
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_event_shotmap.is_home
+      timing: post_match
+    - name: minute
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_event_shotmap.minute, sofascore_event_shotmap.time) AS INTEGER)'
+      timing: post_match
+    - name: added_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.added_time AS INTEGER)'
+      timing: post_match
+    - name: time_seconds
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.time_seconds AS INTEGER)'
+      timing: post_match
+    - name: period
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.period
+      timing: post_match
+    - name: period_time_seconds
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.period_time_seconds AS INTEGER)'
+      timing: post_match
+    - name: reversed_period_time
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.reversed_period_time AS INTEGER)'
+      timing: post_match
+    - name: reversed_period_time_seconds
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.reversed_period_time_seconds AS INTEGER)'
+      timing: post_match
+    - name: shot_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.shot_type
+      timing: post_match
+    - name: incident_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.incident_type
+      timing: post_match
+    - name: situation
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.situation
+      timing: post_match
+    - name: body_part
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.body_part
+      timing: post_match
+    - name: outcome
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.outcome
+      timing: post_match
+    - name: goal_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goal_type
+      timing: post_match
+    - name: goal_mouth_location
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goal_mouth_location
+      timing: post_match
+    - name: xg
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.xg
+      timing: post_match
+    - name: xgot
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.xgot
+      timing: post_match
+    - name: x
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_event_shotmap.x, sofascore_event_shotmap.player_coordinates_x)'
+      timing: post_match
+    - name: y
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_event_shotmap.y, sofascore_event_shotmap.player_coordinates_y)'
+      timing: post_match
+    - name: z
+      type: DOUBLE
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.player_coordinates_z AS DOUBLE)'
+      timing: post_match
+    - name: goal_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.goal_x
+      timing: post_match
+    - name: goal_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.goal_y
+      timing: post_match
+    - name: goal_mouth_x
+      type: DOUBLE
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.goal_mouth_coordinates_x AS DOUBLE)'
+      timing: post_match
+    - name: goal_mouth_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.goal_mouth_coordinates_y
+      timing: post_match
+    - name: goal_mouth_z
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.goal_mouth_coordinates_z
+      timing: post_match
+    - name: block_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.block_coordinates_x
+      timing: post_match
+    - name: block_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.block_coordinates_y
+      timing: post_match
+    - name: block_z
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.block_coordinates_z
+      timing: post_match
+    - name: draw_start_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_start_x
+      timing: post_match
+    - name: draw_start_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_start_y
+      timing: post_match
+    - name: draw_block_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_block_x
+      timing: post_match
+    - name: draw_block_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_block_y
+      timing: post_match
+    - name: draw_end_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_end_x
+      timing: post_match
+    - name: draw_end_y
+      type: DOUBLE
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.draw_end_y AS DOUBLE)'
+      timing: post_match
+    - name: draw_goal_x
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_goal_x
+      timing: post_match
+    - name: draw_goal_y
+      type: DOUBLE
+      nullable: true
+      from: sofascore_event_shotmap.draw_goal_y
+      timing: post_match
+    - name: goalkeeper_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.goalkeeper_id AS BIGINT)'
+      timing: post_match
+    - name: goalkeeper_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goalkeeper_name
+      timing: post_match
+    - name: goalkeeper_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goalkeeper_short_name
+      timing: post_match
+    - name: goalkeeper_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goalkeeper_slug
+      timing: post_match
+    - name: goalkeeper_position
+      type: VARCHAR
+      nullable: true
+      from: sofascore_event_shotmap.goalkeeper_position
+      timing: post_match
+    - name: shootout_order
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_event_shotmap.shootout_order AS INTEGER)'
+      timing: post_match
+    raw_json: []
+  sofascore_match_venues:
+    scope: context
+    task: 2828
+    grain: исторический стадион на матч SofaScore (game_id -> match_id)
+    natural_key:
+    - bronze_season
+    - match_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_venue
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_venue с дедупликацией 71 дубля (season, game_id) и сохранением 12,6 тыс. legacy-сирот без events
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_venue.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: sofascore_venue.game_id
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_venue.source_tournament_id), ''''), regexp_extract(sofascore_venue.league, ''^SS-([0-9]+)$'',
+        1))'
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_venue.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_venue.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_venue.source_tournament_id IS NOT NULL AND sofascore_venue.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: venue_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_venue.id
+      timing: pre_match
+    - name: venue_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.name
+      timing: pre_match
+    - name: venue_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.slug
+      timing: pre_match
+    - name: stadium_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_venue.stadium_name), ''''), sofascore_venue.stadium)'
+      timing: pre_match
+    - name: stadium_capacity
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(sofascore_venue.stadium_capacity, sofascore_venue.capacity)'
+      timing: pre_match
+    - name: stadium_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.stadium_type
+      timing: pre_match
+    - name: surface_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.surface_type
+      timing: pre_match
+    - name: pitch_length
+      type: DOUBLE
+      nullable: true
+      from: sofascore_venue.length
+      timing: pre_match
+    - name: pitch_width
+      type: DOUBLE
+      nullable: true
+      from: sofascore_venue.width
+      timing: pre_match
+    - name: city_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_venue.city_id
+      timing: pre_match
+    - name: city_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_venue.city_name), ''''), sofascore_venue.city)'
+      timing: pre_match
+    - name: city_state
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.city_state
+      timing: pre_match
+    - name: country_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_venue.country_name), ''''), sofascore_venue.country)'
+      timing: pre_match
+    - name: country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.country_alpha2
+      timing: pre_match
+    - name: country_alpha3
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.country_alpha3
+      timing: pre_match
+    - name: country_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_venue.country_slug
+      timing: pre_match
+    - name: latitude
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_venue.venue_coordinates_latitude, sofascore_venue.venue_latitude)'
+      timing: pre_match
+    - name: longitude
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_venue.venue_coordinates_longitude, sofascore_venue.venue_longitude)'
+      timing: pre_match
+    - name: is_hidden
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_venue.hidden
+      timing: metadata
+    raw_json: []
+  sofascore_match_player_heatmaps:
+    scope: context
+    task: 2828
+    grain: тепловая карта (points_json и сводка координат) игрока в матче SofaScore
+    natural_key:
+    - bronze_season
+    - match_id
+    - player_id
+    partitioning:
+    - bronze_season
+    sources:
+    - sofascore_player_heatmaps
+    dedup_order:
+    - CAST(AT_TIMEZONE(_ingested_at, 'UTC') AS TIMESTAMP(6)) DESC
+    - _batch_id DESC
+    row_source: все строки iceberg.bronze.sofascore_player_heatmaps, сохраняя все 3 статуса ok/empty/not_found; _ingested_at (TIMESTAMPTZ) приводится
+      к naive UTC TIMESTAMP(6)
+    columns:
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_heatmaps.season
+      timing: identity
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: match_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_player_heatmaps.match_id AS BIGINT)'
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_player_heatmaps.player_id AS BIGINT)'
+      timing: identity
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_heatmaps.source_tournament_id
+      timing: pre_match
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_heatmaps.source_season_id
+      timing: pre_match
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_heatmaps.league), ''''), ''SS-'' || source_tournament_id)'
+      timing: pre_match
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_player_heatmaps.season'
+      timing: pre_match
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_player_heatmaps.source_tournament_id IS NOT NULL AND sofascore_player_heatmaps.source_season_id IS NOT
+        NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+      timing: metadata
+    - name: status
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_heatmaps.status
+      timing: metadata
+      rule: ok | empty | not_found
+    - name: http_status
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_player_heatmaps.http_status AS INTEGER)'
+      timing: metadata
+    - name: point_count
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_player_heatmaps.point_count AS INTEGER)'
+      timing: post_match
+    - name: x_min
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.x_min
+      timing: post_match
+    - name: x_max
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.x_max
+      timing: post_match
+    - name: x_mean
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.x_mean
+      timing: post_match
+    - name: y_min
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.y_min
+      timing: post_match
+    - name: y_max
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.y_max
+      timing: post_match
+    - name: y_mean
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_heatmaps.y_mean
+      timing: post_match
+    - name: coordinate_system
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_heatmaps.coordinate_system
+      timing: metadata
+    - name: parser_version
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_heatmaps.parser_version
+      timing: metadata
+    - name: bundle_content_hash
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_heatmaps.bundle_content_hash
+      timing: metadata
+    - name: fetched_at
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_heatmaps.fetched_at
+      timing: metadata
+    raw_json:
+    - name: points_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_heatmaps.points_json
+      timing: post_match
+      holds: JSON-массив координат точек тепловой карты игрока в матче
+  sofascore_standings:
+    scope: context
+    task: 2829
+    grain: строка турнирной таблицы (standings/total) команды в группе и сезоне
+    natural_key:
+    - league
+    - bronze_season
+    - standing_group
+    - team_key
+    partitioning: []
+    sources:
+    - sofascore_league_table
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_league_table (103 тыс. строк); зарезервированное "group" -> standing_group; 648 legacy-строк с NULL team_id
+      сохраняются через team_key = COALESCE(NULLIF(TRIM(team_id), ''), NULLIF(TRIM(team), ''))
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_league_table.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_league_table.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: standing_group
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_league_table."group"), ''''), ''__total__'')'
+    - name: team_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_league_table.team_id), ''''), NULLIF(TRIM(sofascore_league_table.team), ''''))'
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_league_table.source_tournament_id), ''''), regexp_extract(sofascore_league_table.league,
+        ''^SS-([0-9]+)$'', 1))'
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_league_table.source_season_id
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_league_table.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_league_table.source_tournament_id IS NOT NULL AND sofascore_league_table.source_season_id IS NOT NULL
+        THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(sofascore_league_table.team_id AS BIGINT)'
+      conform: try
+    - name: team_id_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_league_table.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_league_table.team
+    - name: position
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.position AS INTEGER)'
+    - name: matches_played
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.mp AS INTEGER)'
+    - name: wins
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.w AS INTEGER)'
+    - name: draws
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.d AS INTEGER)'
+    - name: losses
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.l AS INTEGER)'
+    - name: goals_for
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.gf AS INTEGER)'
+    - name: goals_against
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.ga AS INTEGER)'
+    - name: goal_diff
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.gd AS INTEGER)'
+    - name: points
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_league_table.pts AS INTEGER)'
+    - name: promotion
+      type: VARCHAR
+      nullable: true
+      from: sofascore_league_table.promotion
+    raw_json:
+    - name: promotion_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_league_table.promotion_json
+      holds: JSON-объект статуса квалификации/повышения/вылета команды
+  sofascore_rounds:
+    scope: context
+    task: 2829
+    grain: один тур/раунд в сезоне турнира SofaScore
+    natural_key:
+    - source_tournament_id
+    - source_season_id
+    - round_id
+    partitioning: []
+    sources:
+    - sofascore_rounds
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_rounds (round_id остаётся VARCHAR, т.к. содержит составные ключи prefix:round)
+    columns:
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_rounds.source_tournament_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_rounds.source_season_id
+    - name: round_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_rounds.round_id
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_rounds.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_rounds.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_rounds.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_rounds.source_tournament_id IS NOT NULL AND sofascore_rounds.source_season_id IS NOT NULL THEN ''source''
+        WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: round_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_rounds.round AS INTEGER)'
+    - name: name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_rounds.name
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_rounds.slug
+    - name: prefix
+      type: VARCHAR
+      nullable: true
+      from: sofascore_rounds.prefix
+    - name: is_current
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_rounds.is_current
+    raw_json: []
+  sofascore_cup_trees:
+    scope: context
+    task: 2829
+    grain: один узел турнирной сетки плей-офф (cup tree node) в сезоне турнира SofaScore
+    natural_key:
+    - source_tournament_id
+    - source_season_id
+    - cup_tree_id
+    - node_id
+    partitioning: []
+    sources:
+    - sofascore_cup_trees
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_cup_trees с сохранением вложенных структур children_json/participants_json/events_json; "order" -> node_order
+    columns:
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_cup_trees.source_tournament_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_cup_trees.source_season_id
+    - name: cup_tree_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_cup_trees.cup_tree_id
+    - name: node_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_cup_trees.node_id
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_cup_trees.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_cup_trees.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_cup_trees.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_cup_trees.source_tournament_id IS NOT NULL AND sofascore_cup_trees.source_season_id IS NOT NULL THEN
+        ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: parent_node_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.parent_node_id
+    - name: block_kind
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.block_kind
+    - name: block_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_cup_trees.block_id
+    - name: source_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_cup_trees.id
+    - name: round_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.round_id
+    - name: round_order
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_cup_trees.round_order AS INTEGER)'
+    - name: round_description
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.round_description
+    - name: round_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_cup_trees.round_type AS INTEGER)'
+    - name: matches_in_round
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_cup_trees.matches_in_round AS INTEGER)'
+    - name: node_order
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_cup_trees."order" AS INTEGER)'
+    - name: finished
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_cup_trees.finished
+    - name: event_in_progress
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_cup_trees.event_in_progress
+    - name: has_next_round_link
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_cup_trees.has_next_round_link
+    - name: automatic_progression
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_cup_trees.automatic_progression
+    - name: result
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.result
+    - name: home_team_score
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.home_team_score
+    - name: away_team_score
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.away_team_score
+    - name: series_start_date_timestamp
+      type: BIGINT
+      nullable: true
+      from: sofascore_cup_trees.series_start_date_timestamp
+    - name: venue_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_cup_trees.venue_id AS BIGINT)'
+    - name: venue_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_name
+    - name: venue_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_slug
+    - name: venue_stadium_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_stadium_name
+    - name: venue_city_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_city_name
+    - name: venue_city_state
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_city_state
+    - name: venue_capacity
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_cup_trees.venue_stadium_capacity, sofascore_cup_trees.venue_capacity) AS BIGINT)'
+    - name: venue_latitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_cup_trees.venue_venue_coordinates_latitude
+    - name: venue_longitude
+      type: DOUBLE
+      nullable: true
+      from: sofascore_cup_trees.venue_venue_coordinates_longitude
+    - name: venue_stadium_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.venue_stadium_type
+    - name: venue_hidden
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_cup_trees.venue_hidden
+    raw_json:
+    - name: children_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.children_json
+      holds: JSON-массив дочерних узлов сетки плей-офф
+    - name: participants_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.participants_json
+      holds: JSON-массив участников узла сетки плей-офф
+    - name: events_json
+      type: VARCHAR
+      nullable: true
+      from: sofascore_cup_trees.events_json
+      holds: JSON-массив событий/матчей узла сетки плей-офф
+  sofascore_season_teams:
+    scope: context
+    task: 2829
+    grain: одна команда-участник сезона турнира SofaScore
+    natural_key:
+    - source_tournament_id
+    - source_season_id
+    - team_id
+    partitioning: []
+    sources:
+    - sofascore_participants
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_participants (список команд-участников сезона)
+    columns:
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_participants.source_tournament_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_participants.source_season_id
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: COALESCE(TRY_CAST(sofascore_participants.team_id AS BIGINT), sofascore_participants.id)'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_participants.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_participants.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_participants.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_participants.source_tournament_id IS NOT NULL AND sofascore_participants.source_season_id IS NOT NULL
+        THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.name
+    - name: short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.short_name
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.slug
+    - name: name_code
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.name_code
+    - name: gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.gender
+    - name: team_type
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_participants.type AS INTEGER)'
+    - name: national
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_participants.national
+    - name: disabled
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_participants.disabled
+    - name: ranking
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_participants.ranking AS INTEGER)'
+    - name: user_count
+      type: BIGINT
+      nullable: true
+      from: sofascore_participants.user_count
+    - name: country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.country_alpha2
+    - name: country_alpha3
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.country_alpha3
+    - name: country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.country_name
+    - name: country_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.country_slug
+    - name: category_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_participants.category_id
+    - name: category_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.category_name
+    - name: category_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.category_slug
+    - name: team_colors_primary
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.team_colors_primary
+    - name: team_colors_secondary
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.team_colors_secondary
+    - name: team_colors_text
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.team_colors_text
+    - name: parent_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_participants.parent_team_id AS BIGINT)'
+    - name: parent_team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.parent_team_name
+    - name: parent_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_participants.parent_team_slug
+    raw_json: []
+  sofascore_player_season_stats:
+    scope: context
+    task: 2829
+    grain: сезонная статистика игрока SofaScore (type='overall', напрямую из API — Charter §7 COMPLIANT)
+    natural_key:
+    - source_tournament_id
+    - source_season_id
+    - player_id
+    partitioning: []
+    sources:
+    - sofascore_player_season_stats
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_player_season_stats (113 тыс. строк) с восстановлением 24,1 тыс. legacy NULL source_tournament_id/source_season_id
+      из unique_tournament_id/sofascore_season_id и COALESCE 7 *_legacy_bigint колонок
+    columns:
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_season_stats.source_tournament_id), ''''), CAST(sofascore_player_season_stats.unique_tournament_id
+        AS VARCHAR))'
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_season_stats.source_season_id), ''''), CAST(sofascore_player_season_stats.sofascore_season_id
+        AS VARCHAR))'
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_player_season_stats.player_id AS BIGINT)'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_season_stats.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_season_stats.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_player_season_stats.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_player_season_stats.source_tournament_id IS NOT NULL AND sofascore_player_season_stats.source_season_id
+        IS NOT NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.team_id
+      rule: допускает NULL (2 строки в live Bronze)
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_season_stats.team_name
+    - name: stats_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_season_stats.type
+    - name: statistics_type
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_season_stats.statistics_type
+    - name: source_record_id
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.id
+    - name: accurate_chipped_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_chipped_passes
+    - name: accurate_crosses
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_crosses
+    - name: accurate_crosses_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.accurate_crosses_percentage
+    - name: accurate_final_third_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_final_third_passes
+    - name: accurate_long_balls
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_long_balls
+    - name: accurate_long_balls_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.accurate_long_balls_percentage
+    - name: accurate_opposition_half_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_opposition_half_passes
+    - name: accurate_own_half_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_own_half_passes
+    - name: accurate_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.accurate_passes
+    - name: accurate_passes_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.accurate_passes_percentage
+    - name: aerial_duels_won
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.aerial_duels_won
+    - name: aerial_duels_won_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.aerial_duels_won_percentage
+    - name: aerial_lost
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.aerial_lost
+    - name: appearances
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.appearances
+    - name: assists
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.assists
+    - name: attempt_penalty_miss
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.attempt_penalty_miss
+    - name: attempt_penalty_post
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.attempt_penalty_post
+    - name: attempt_penalty_target
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.attempt_penalty_target
+    - name: average_top_speed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.average_top_speed
+    - name: ball_recovery
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.ball_recovery
+    - name: big_chances_created
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.big_chances_created
+    - name: big_chances_missed
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.big_chances_missed
+    - name: blocked_shots
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.blocked_shots
+    - name: clean_sheet
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.clean_sheet
+    - name: clearances
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.clearances
+    - name: corners_taken
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.corners_taken
+    - name: count_rating
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.count_rating
+    - name: crosses_not_claimed
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.crosses_not_claimed
+    - name: defensive_contributions
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.defensive_contributions
+    - name: direct_red_cards
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.direct_red_cards
+    - name: dispossessed
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.dispossessed
+    - name: dribbled_past
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.dribbled_past
+    - name: duel_lost
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.duel_lost
+    - name: error_lead_to_goal
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.error_lead_to_goal
+    - name: error_lead_to_shot
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.error_lead_to_shot
+    - name: expected_assists
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.expected_assists
+    - name: expected_goal_involvements
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.expected_goal_involvements, sofascore_player_season_stats.expected_goals_involvement)'
+    - name: expected_goals
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.expected_goals
+    - name: expected_goals_conceded
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.expected_goals_conceded
+    - name: expected_goals_on_target
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.expected_goals_on_target
+    - name: expected_goals_on_target_conceded
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.expected_goals_on_target_conceded
+    - name: fouls
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.fouls
+    - name: free_kick_goal
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.free_kick_goal
+    - name: goal_conversion_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.goal_conversion_percentage
+    - name: goal_involvements
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goal_involvements
+    - name: goal_kicks
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goal_kicks
+    - name: goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals
+    - name: goals_assists_sum
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_assists_sum
+    - name: goals_conceded
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_conceded
+    - name: goals_conceded_inside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_conceded_inside_the_box
+    - name: goals_conceded_outside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_conceded_outside_the_box
+    - name: goals_from_inside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_from_inside_the_box
+    - name: goals_from_outside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.goals_from_outside_the_box
+    - name: goals_prevented
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.goals_prevented
+    - name: ground_duels_won
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.ground_duels_won
+    - name: ground_duels_won_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.ground_duels_won_percentage
+    - name: headed_goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.headed_goals
+    - name: high_claims
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.high_claims
+    - name: high_speed_running_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.high_speed_running_percentage
+    - name: hit_woodwork
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.hit_woodwork
+    - name: inaccurate_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.inaccurate_passes
+    - name: interceptions
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.interceptions
+    - name: key_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.key_passes
+    - name: kilometers_covered
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.kilometers_covered
+    - name: kilometers_covered_per90
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.kilometers_covered_per90
+    - name: left_foot_goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.left_foot_goals
+    - name: matches_started
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.matches_started
+    - name: meters_covered
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered
+    - name: meters_covered_high_speed_running
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_high_speed_running
+    - name: meters_covered_high_speed_running_per90
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_high_speed_running_per90
+    - name: meters_covered_jogging
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.meters_covered_jogging, CAST(sofascore_player_season_stats.meters_covered_jogging_legacy_bigint
+        AS DOUBLE))'
+    - name: meters_covered_running
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_running
+    - name: meters_covered_running_per90
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_running_per90
+    - name: meters_covered_sprinting
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_sprinting
+    - name: meters_covered_sprinting_per90
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.meters_covered_sprinting_per90
+    - name: meters_covered_walking
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.meters_covered_walking, CAST(sofascore_player_season_stats.meters_covered_walking_legacy_bigint
+        AS DOUBLE))'
+    - name: meters_covered_walking_jogging
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.meters_covered_walking_jogging, CAST(sofascore_player_season_stats.meters_covered_walking_jogging_legacy_bigint
+        AS DOUBLE))'
+    - name: minutes_played
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.minutes_played
+    - name: number_of_sprints
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.number_of_sprints
+    - name: number_of_sprints_per90
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.number_of_sprints_per90
+    - name: offsides
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.offsides
+    - name: outfielder_blocks
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.outfielder_blocks
+    - name: own_goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.own_goals
+    - name: pass_to_assist
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.pass_to_assist
+    - name: penalties_taken
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalties_taken
+    - name: penalty_conceded
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalty_conceded
+    - name: penalty_conversion
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.penalty_conversion, CAST(sofascore_player_season_stats.penalty_conversion_legacy_bigint
+        AS DOUBLE))'
+    - name: penalty_faced
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalty_faced
+    - name: penalty_goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalty_goals
+    - name: penalty_save
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalty_save
+    - name: penalty_save_percentage
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.penalty_save_percentage, CAST(sofascore_player_season_stats.penalty_save_percentage_legacy_bigint
+        AS DOUBLE))'
+    - name: penalty_won
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.penalty_won
+    - name: possession_lost
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.possession_lost
+    - name: possession_won_att_third
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.possession_won_att_third
+    - name: punches
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.punches
+    - name: rating
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.rating
+    - name: red_cards
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.red_cards
+    - name: right_foot_goals
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.right_foot_goals
+    - name: running_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.running_percentage
+    - name: runs_out
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.runs_out
+    - name: saved_shots_from_inside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.saved_shots_from_inside_the_box
+    - name: saved_shots_from_outside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.saved_shots_from_outside_the_box
+    - name: saves
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.saves
+    - name: saves_caught
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.saves_caught
+    - name: saves_parried
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.saves_parried
+    - name: saves_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.saves_percentage
+    - name: scoring_frequency
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.scoring_frequency
+    - name: set_piece_conversion
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.set_piece_conversion, CAST(sofascore_player_season_stats.set_piece_conversion_legacy_bigint
+        AS DOUBLE))'
+    - name: shot_from_set_piece
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.shot_from_set_piece
+    - name: shots_from_inside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.shots_from_inside_the_box
+    - name: shots_from_outside_the_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.shots_from_outside_the_box
+    - name: shots_off_target
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.shots_off_target
+    - name: shots_on_target
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.shots_on_target
+    - name: sprinting_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.sprinting_percentage
+    - name: substitutions_in
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.substitutions_in
+    - name: substitutions_out
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.substitutions_out
+    - name: successful_dribbles
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.successful_dribbles
+    - name: successful_dribbles_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.successful_dribbles_percentage
+    - name: successful_runs_out
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.successful_runs_out
+    - name: tackles
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.tackles
+    - name: tackles_won
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.tackles_won
+    - name: tackles_won_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.tackles_won_percentage
+    - name: top_speed
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.top_speed
+    - name: total_attempt_assist
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_attempt_assist
+    - name: total_chipped_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_chipped_passes
+    - name: total_contest
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_contest
+    - name: total_cross
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_cross
+    - name: total_duels_won
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_duels_won
+    - name: total_duels_won_percentage
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.total_duels_won_percentage
+    - name: total_long_balls
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_long_balls
+    - name: total_opposition_half_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_opposition_half_passes
+    - name: total_own_half_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_own_half_passes
+    - name: total_passes
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_passes
+    - name: total_rating
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_season_stats.total_rating
+    - name: total_shots
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.total_shots
+    - name: totw_appearances
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.totw_appearances
+    - name: touches
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.touches
+    - name: touches_in_opp_box
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.touches_in_opp_box
+    - name: unsuccessful_touches
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.unsuccessful_touches
+    - name: walking_jogging_percentage
+      type: DOUBLE
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_season_stats.walking_jogging_percentage, CAST(sofascore_player_season_stats.walking_jogging_percentage_legacy_bigint
+        AS DOUBLE))'
+    - name: was_fouled
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.was_fouled
+    - name: yellow_cards
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.yellow_cards
+    - name: yellow_red_cards
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_season_stats.yellow_red_cards
+    raw_json: []
+  sofascore_player_profiles:
+    scope: context
+    task: 2829
+    grain: 'сезонный срез профиля игрока SofaScore (решение 2А: сохраняет историю рыночной стоимости, клуба и травм по сезонам)'
+    natural_key:
+    - league
+    - bronze_season
+    - player_id
+    partitioning: []
+    sources:
+    - sofascore_player_profile
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_player_profile (146 тыс. сезонных срезов; 23,5 тыс. legacy-строк без source_season_id защищены ключом
+      (league, bronze_season, player_id); 59 колонок переводов исключены)
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_player_profile.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_player_profile.player_id AS BIGINT)'
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.source_tournament_id), ''''), regexp_extract(sofascore_player_profile.league,
+        ''^SS-([0-9]+)$'', 1))'
+    - name: source_season_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.source_season_id
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_player_profile.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_player_profile.source_tournament_id IS NOT NULL AND sofascore_player_profile.source_season_id IS NOT
+        NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.name
+    - name: first_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.first_name
+    - name: last_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.last_name
+    - name: short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.short_name
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.slug
+    - name: sofascore_id
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.sofascore_id
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.position
+    - name: jersey_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: TRY_CAST(sofascore_player_profile.jersey_number AS INTEGER)'
+      conform: try
+    - name: jersey_number_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.jersey_number
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.shirt_number AS INTEGER)'
+    - name: height_cm
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(COALESCE(sofascore_player_profile.height_cm, sofascore_player_profile.height) AS INTEGER)'
+    - name: weight_kg
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_profile.weight
+    - name: preferred_foot
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.preferred_foot), ''''), sofascore_player_profile.community_suggested_properties_preferred_foot)'
+    - name: date_of_birth
+      type: DATE
+      nullable: true
+      from: 'derived: COALESCE(TRY_CAST(sofascore_player_profile.date_of_birth AS DATE), CAST(FROM_UNIXTIME(CAST(sofascore_player_profile.date_of_birth_timestamp
+        AS DOUBLE)) AS DATE))'
+      conform: try
+    - name: date_of_birth_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.date_of_birth
+    - name: date_of_birth_timestamp
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_profile.date_of_birth_timestamp
+    - name: date_of_death_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.date_of_death_timestamp AS BIGINT)'
+    - name: gender
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.gender
+    - name: underage
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_player_profile.underage
+    - name: retired
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_player_profile.retired
+    - name: deceased
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_player_profile.deceased
+    - name: disabled
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_player_profile.disabled
+    - name: user_count
+      type: BIGINT
+      nullable: true
+      from: sofascore_player_profile.user_count
+    - name: country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.country_alpha2), ''''), sofascore_player_profile.country_code)'
+    - name: country_alpha3
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.country_alpha3
+    - name: country_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.country_name), ''''), sofascore_player_profile.nationality, sofascore_player_profile.community_suggested_properties_country)'
+    - name: country_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.country_slug
+    - name: current_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(sofascore_player_profile.current_team_id, sofascore_player_profile.team_id)'
+    - name: current_team_name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_player_profile.current_team_name), ''''), sofascore_player_profile.team_name)'
+    - name: current_team_short_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_short_name
+    - name: current_team_slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_slug
+    - name: current_team_country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_country_alpha2
+    - name: current_team_country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_country_name
+    - name: current_team_tournament_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.team_tournament_id AS BIGINT)'
+    - name: current_team_tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_tournament_name
+    - name: current_team_primary_unique_tournament_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.team_primary_unique_tournament_id AS BIGINT)'
+    - name: current_team_primary_unique_tournament_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_primary_unique_tournament_name
+    - name: current_team_parent_team_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.team_parent_team_id AS BIGINT)'
+    - name: current_team_parent_team_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.team_parent_team_name
+    - name: proposed_market_value
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_profile.proposed_market_value
+    - name: proposed_market_value_raw
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_profile.proposed_market_value_raw
+    - name: contract_until_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.contract_until_timestamp AS BIGINT)'
+    - name: contract_until_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(FROM_UNIXTIME(sofascore_player_profile.contract_until_timestamp) AS DATE)'
+    - name: injury_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_id AS BIGINT)'
+    - name: injury_status
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.injury_status
+    - name: injury_reason
+      type: VARCHAR
+      nullable: true
+      from: sofascore_player_profile.injury_reason
+    - name: injury_start_date_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_start_date_timestamp AS BIGINT)'
+    - name: injury_update_date_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_update_date_timestamp AS BIGINT)'
+    - name: injury_end_date_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_end_date_timestamp AS BIGINT)'
+    - name: injury_expected_return
+      type: DOUBLE
+      nullable: true
+      from: sofascore_player_profile.injury_expected_return
+    - name: injury_expected_return_year
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_expected_return_date_data_year AS INTEGER)'
+    - name: injury_expected_return_month
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.injury_expected_return_date_data_month AS INTEGER)'
+    - name: manager_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_player_profile.manager_id AS BIGINT)'
+    raw_json: []
+  sofascore_referee_profiles:
+    scope: context
+    task: 2829
+    grain: сезонный срез профиля судьи SofaScore (решение 2А, с разделением requested_referee_id и наблюдаемого referee_id)
+    natural_key:
+    - source_tournament_id
+    - source_season_id
+    - requested_referee_id
+    partitioning: []
+    sources:
+    - sofascore_referee_profile
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: iceberg.bronze.sofascore_referee_profile (1,6 тыс. сезонных срезов; разделяет requested_referee_id и фактический referee_id; 4
+      колонки переводов исключены)
+    columns:
+    - name: source_tournament_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_referee_profile.source_tournament_id
+    - name: source_season_id
+      type: VARCHAR
+      nullable: false
+      from: sofascore_referee_profile.source_season_id
+    - name: requested_referee_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(sofascore_referee_profile.requested_referee_id AS BIGINT)'
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(sofascore_referee_profile.league), ''''), ''SS-'' || source_tournament_id)'
+    - name: bronze_season
+      type: VARCHAR
+      nullable: false
+      from: sofascore_referee_profile.season
+      rule: verbatim ключ партиции season в Bronze (гарантирует прямой Iceberg pruning)
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: 'derived: нормализованный 4-символьный слаг из season_year / sofascore_referee_profile.season'
+    - name: context_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN sofascore_referee_profile.source_tournament_id IS NOT NULL AND sofascore_referee_profile.source_season_id IS NOT
+        NULL THEN ''source'' WHEN source_tournament_id IS NOT NULL THEN ''recovered'' ELSE ''legacy_label'' END'
+    - name: referee_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: COALESCE(TRY_CAST(sofascore_referee_profile.referee_id AS BIGINT), sofascore_referee_profile.id)'
+      conform: try
+    - name: referee_id_raw
+      type: VARCHAR
+      nullable: true
+      from: sofascore_referee_profile.referee_id
+    - name: name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_referee_profile.name
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: sofascore_referee_profile.slug
+    - name: country_alpha2
+      type: VARCHAR
+      nullable: true
+      from: sofascore_referee_profile.country_alpha2
+    - name: country_name
+      type: VARCHAR
+      nullable: true
+      from: sofascore_referee_profile.country_name
+    - name: games
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.games AS INTEGER)'
+    - name: yellow_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.yellow_cards AS INTEGER)'
+    - name: red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.red_cards AS INTEGER)'
+    - name: yellow_red_cards
+      type: INTEGER
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.yellow_red_cards AS INTEGER)'
+    - name: date_of_birth_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.date_of_birth_timestamp AS BIGINT)'
+    - name: date_of_birth
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(FROM_UNIXTIME(sofascore_referee_profile.date_of_birth_timestamp) AS DATE)'
+    - name: first_league_debut_timestamp
+      type: BIGINT
+      nullable: true
+      from: 'derived: CAST(sofascore_referee_profile.first_league_debut_timestamp AS BIGINT)'
+    - name: first_league_debut_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(FROM_UNIXTIME(sofascore_referee_profile.first_league_debut_timestamp) AS DATE)'
+    - name: underage
+      type: BOOLEAN
+      nullable: true
+      from: sofascore_referee_profile.underage
+    raw_json: []

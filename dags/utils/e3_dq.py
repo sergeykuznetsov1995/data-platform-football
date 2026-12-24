@@ -1043,129 +1043,6 @@ def _build_fct_lineup_checks() -> List[Check]:
 # ---------------------------------------------------------------------------
 
 
-def _build_sofascore_player_profile_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.sofascore_player_profile``.
-
-    Snapshot-grain (one row per (player_id, league, season)) с canonical_id
-    bridge через silver.xref_player. Coverage thresholds отражают APL
-    2025/26 (526 rows, 95% canonical match при первой материализации).
-    """
-    table = "iceberg.silver.sofascore_player_profile"
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["player_id", "league", "season"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["player_id", "league", "season"],
-        ),
-        CHECK.row_count(table, min_rows=400, severity="WARNING"),
-        # Physical attribute bounds — high outliers flag ingest regression.
-        CHECK.value_range(
-            table,
-            "height_cm",
-            min_val=140,
-            max_val=220,
-            severity="WARNING",
-        ),
-    ]
-
-
-def _build_sofascore_league_table_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.sofascore_league_table`` (issue #702).
-
-    Conform-only season-grain standings snapshot из bronze.sofascore_league_table
-    (dedup ROW_NUMBER, cast, season-slug as-is). Natural key =
-    (league, season, standing_scope, team_key); canonical resolve отложен в Gold
-    (gold.fct_standings джойнит silver.xref_team).
-    Floor 18 = минимальный размер одной (league, season) таблицы (18 команд).
-    """
-    table = "iceberg.silver.sofascore_league_table"
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["league", "season", "standing_scope", "team_key"],
-            severity="ERROR",
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["league", "season", "standing_scope", "team_key", "points", "played"],
-            severity="ERROR",
-        ),
-        CHECK.row_count(table, min_rows=18, severity="WARNING"),
-        # Sanity bounds: 38 matches × 3 pts = 114 (→120 slack); ≤46 matchdays.
-        CHECK.value_range(
-            table,
-            "points",
-            min_val=0,
-            max_val=120,
-            severity="WARNING",
-        ),
-        CHECK.value_range(
-            table,
-            "played",
-            min_val=0,
-            max_val=46,
-            severity="WARNING",
-        ),
-        CHECK.freshness(
-            table,
-            ts_col="_bronze_ingested_at",
-            max_age_hours=72,
-            severity="WARNING",
-        ),
-    ]
-
-
-def _build_sofascore_team_match_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.sofascore_team_match`` (T6.4 / issue #93).
-
-    Two rows per match (home + away) — single-source conform: PIVOT of
-    ``bronze.sofascore_match_stats`` (period='ALL') + ``bronze.sofascore_schedule``
-    (outcome). The cross-entity minutes/assists rollup from
-    ``silver.sofascore_player_match_aggregate`` was removed (#367, Silver Charter
-    R2); ``minutes``/``assists`` are kept as NULL placeholders (they were always
-    NULL — the rollup never matched on team_id).
-    APL 2025/26 baseline: 380 matches × 2 sides = 760 rows.
-
-    PK is ``(match_id, team_id)`` — native SofaScore IDs; Gold (#95) bridges
-    via ``silver.xref_team(source='sofascore')``.
-    """
-    table = "iceberg.silver.sofascore_team_match"
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "team_id"],
-            severity="ERROR",
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "team_id", "opponent_id", "league", "season"],
-            severity="ERROR",
-        ),
-        # APL floor: 380 matches × 2 sides = 760 (allow slack for partial backfills).
-        CHECK.row_count(
-            table,
-            min_rows=700,
-            where="league = 'ENG-Premier League' AND season = '2526'",
-            severity="ERROR",
-        ),
-        # Core SofaScore metrics should be present for almost every match.
-        CHECK.no_nulls(
-            table,
-            cols=["expected_goals", "total_passes", "corner_kicks"],
-            severity="WARNING",
-        ),
-        CHECK.freshness(
-            table,
-            ts_col="_bronze_ingested_at",
-            max_age_hours=72,
-            severity="WARNING",
-        ),
-    ]
-
-
 def _build_understat_team_match_checks() -> List[Check]:
     """DQ for ``iceberg.silver.understat_team_match`` (T6.2 / #91).
 
@@ -1203,22 +1080,6 @@ def _build_understat_team_match_checks() -> List[Check]:
             max_age_hours=48,
             severity="ERROR",
         ),
-    ]
-
-
-def _build_sofascore_shots_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.sofascore_shots`` (issue #602).
-
-    Primary guard is the xref-JOIN fan-out footgun: the projection is one row
-    per shot, so a missing (league, season) predicate would multiply rows. PK
-    uniqueness + a row-count floor catch that. APL 2526 ≈ 9.5K shots smoke-
-    tested; 5K WARNING floor allows partial scrape.
-    """
-    table = "iceberg.silver.sofascore_shots"
-    return [
-        CHECK.no_duplicates(table, pk=["match_id", "shot_id"]),
-        CHECK.no_nulls(table, cols=["match_id", "shot_id"]),
-        CHECK.row_count(table, min_rows=5_000, severity="WARNING"),
     ]
 
 
@@ -1261,21 +1122,13 @@ def build_silver_e3_checks() -> List[Check]:
     """Return DQ checks for Silver E3 tables.
 
     Composition: ``whoscored_events_spadl`` + WhoScored team match-aggregate (T6.3) +
-    Understat team match-aggregate (T6.2) +
-    ``sofascore_player_profile`` + ``sofascore_league_table`` +
-    SofaScore team match-aggregate (T6.4) + ``sofascore_shots``.
-
-    The *_team_season rollups (whoscored/understat/sofascore) moved to the Gold
-    layer in #370 — their PK-uniqueness DQ now lives in ``validate_gold_quality``.
+    Understat team match-aggregate (T6.2).
+    Legacy pre-charter SofaScore Silver checks were retired in #2827.
     """
     return (
         _build_whoscored_events_spadl_checks()
         + _build_whoscored_team_match_checks()
         + _build_understat_team_match_checks()
-        + _build_sofascore_player_profile_checks()
-        + _build_sofascore_league_table_checks()
-        + _build_sofascore_team_match_checks()
-        + _build_sofascore_shots_checks()
     )
 
 

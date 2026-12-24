@@ -199,57 +199,6 @@ SILVER_E3_TRANSFORMS = [
         'understat_team_match',
     ),
     (
-        # T6: SofaScore per-(canonical_id, league, season) aggregate.
-        # Reads bronze.sofascore_player_season_stats + silver.xref_player
-        # (source='sofascore') — MUST run after dag_transform_xref has
-        # materialised the SofaScore bridge rows. Provides the SofaScore
-        # feed for gold.fct_player_season_stats.
-        'sofascore_player_season_aggregate',
-        'dags/sql/silver/sofascore_player_season_aggregate.sql',
-        'sofascore_player_season_aggregate',
-    ),
-    (
-        # issue #46: per-(canonical_id, match_id, league, season) SofaScore
-        # match-level aggregate. Passthrough из bronze.sofascore_event_player_stats
-        # (statistics struct уже flattened) с dedup ROW_NUMBER. Feeds SofaScore
-        # block of gold.fct_player_match (rating, xg, xa, shots, touches и т.п.).
-        # MUST run after dag_transform_xref (joins silver.xref_player / xref_match).
-        'sofascore_player_match_aggregate',
-        'dags/sql/silver/sofascore_player_match_aggregate.sql',
-        'sofascore_player_match_aggregate',
-    ),
-    (
-        # Time-invariant атрибуты игрока (height, foot, dob, nationality)
-        # из SofaScore. Снепшот-таблица per (player_id, league, season)
-        # с подтянутым canonical_id из silver.xref_player — feeds the
-        # SofaScore-block в gold.dim_player_attributes.
-        'sofascore_player_profile',
-        'dags/sql/silver/sofascore_player_profile.sql',
-        'sofascore_player_profile',
-    ),
-    (
-        # T6.4 (#93): per-(match_id, team_id) SofaScore team match-aggregate.
-        # Single-source conform: PIVOT bronze.sofascore_match_stats (period='ALL')
-        # + JOIN bronze.sofascore_schedule (goals_for/against). No silver.* reads
-        # (#367 removed the cross-entity minutes/assists rollup — Silver Charter R2).
-        # Feeds SofaScore block of gold.fct_team_match v2 (#95).
-        # Season rollup инлайнен CTE в gold.fct_team_season_stats (#478).
-        'sofascore_team_match',
-        'dags/sql/silver/sofascore_team_match.sql',
-        'sofascore_team_match',
-    ),
-    (
-        # issue #602: shot-grained SofaScore shotmap projection, canonicalised
-        # to fct_shot's match/team/player IDs. Reads bronze.sofascore_event_shotmap
-        # + sofascore_schedule + silver.xref_{match,team,player} (source='sofascore')
-        # — MUST run after dag_transform_xref. Consumers: gold.fct_shot_audit
-        # (cross-source xG/SoT validation vs Understat) AND gold.fct_shot (#699,
-        # match-level fallback source — runs in gold_e3, after this silver group).
-        'sofascore_shots',
-        'dags/sql/silver/sofascore_shots.sql',
-        'sofascore_shots',
-    ),
-    (
         # issue #704 (Gold one-hop): shot-grained Understat shotmap conform,
         # canonicalised to fct_shot's team/player IDs + enum domains. Reads
         # bronze.understat_shots + bronze.understat_players (assist name dict)
@@ -262,45 +211,12 @@ SILVER_E3_TRANSFORMS = [
         'dags/sql/silver/understat_shots.sql',
         'understat_shots',
     ),
-    (
-        # issue #702: conform-only SofaScore standings snapshot. Reads
-        # bronze.sofascore_league_table (dedup ROW_NUMBER, cast, season-slug as-is)
-        # — NO silver.xref reads (canonical resolve deferred to Gold per charter §5),
-        # so it does NOT depend on dag_transform_xref. Consumer: gold.fct_standings
-        # (single source since #1590 removed the FotMob fallback).
-        # Placed in e3 so it materialises before dag_transform_fbref_gold.
-        'sofascore_league_table',
-        'dags/sql/silver/sofascore_league_table.sql',
-        'sofascore_league_table',
-    ),
-    (
-        # issue #753: conform-only SofaScore venue snapshot from the per-match
-        # event-capture (bronze.sofascore_venue, dedup ROW_NUMBER to one row per
-        # stadium, season-slug as-is). NO silver.xref reads (canonical resolve
-        # deferred to Gold per charter §5) → no dag_transform_xref dependency.
-        # Consumer: gold.dim_venue (sofascore_venue enrichment CTE — fills
-        # country FotMob lacks + city/coords for moved grounds).
-        'sofascore_venue',
-        'dags/sql/silver/sofascore_venue.sql',
-        'sofascore_venue',
-    ),
 ]
 
 # Graceful-degrade for Silver tables whose Bronze source is OPTIONAL (#812).
-# Keyed by table_name → required Bronze table(s) + an empty-schema fallback SQL.
-# When any required Bronze table is absent, `_run_silver_e3` runs the fallback
-# (identical schema, zero rows) instead of failing on TABLE_NOT_FOUND — which
-# otherwise cascades to the whole Gold layer (gold_e3 here AND
-# dag_transform_fbref_gold's dim_venue). Mirrors the run_gold_transform
-# require_silver/fallback_sql_file pattern used across dag_transform_fbref_gold.
-SILVER_E3_FALLBACKS = {
-    # bronze.sofascore_venue is written only when a SofaScore capture pass
-    # carries a `.venue` block (#753) — absent until then.
-    'sofascore_venue': {
-        'require_bronze': ['sofascore_venue'],
-        'fallback_sql_file': 'dags/sql/silver/sofascore_venue_empty.sql',
-    },
-}
+# Legacy sofascore_venue fallback retired in #2827 (SofaScore Silver C1);
+# keep the mechanism intact for optional future E3 Silver transforms.
+SILVER_E3_FALLBACKS: Dict[str, Dict[str, Any]] = {}
 
 # Full-corpus SPADL has one necessary per-game ROW_NUMBER window (legacy event
 # id compatibility).  At 28M rows, evaluating it as one CTAS can exhaust the
@@ -392,10 +308,9 @@ def _run_silver_e3(
     window without introducing a new event-id formula or format.
 
     Graceful-degrade (#812): when ``require_bronze`` is given and any of those
-    Bronze tables is absent (optional source not yet populated, e.g.
-    bronze.sofascore_venue per #753), build ``fallback_sql_file`` instead — an
-    identical-schema, zero-row table — so the contract stays intact and the
-    Gold layer does not fail on TABLE_NOT_FOUND.
+    Bronze tables is absent (optional source not yet populated), build
+    ``fallback_sql_file`` instead — an identical-schema, zero-row table — so
+    the contract stays intact and the Gold layer does not fail on TABLE_NOT_FOUND.
     """
     from utils.silver_tasks import check_bronze_table_exists, run_silver_transform
 

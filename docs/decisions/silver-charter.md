@@ -79,7 +79,7 @@ many rows is a derivation (forbidden). `100*acc/total` on a match-row = OK;
 
 Every Silver table MUST have:
 
-> Sources with a declared core schema (§8; registered: FotMob, ClubElo, ESPN, FBref) replace the partition/
+> Sources with a declared core schema (§8; registered: FotMob, ClubElo, ESPN, FBref, SofaScore) replace the partition/
 > season/key-naming rules below with §8. Everything else in this section applies to them unchanged.
 
 - **Partition keys** (last in SELECT): `league` (varchar), `season` (varchar slug `'2425'`).
@@ -211,7 +211,8 @@ source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-
 `docs/legacy-root/FOTMOB-SILVER-GRILL-2026-10-31.md`, epic #1677), **ClubElo** (#2041, owner
 decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040),
 **ESPN** (#2703, owner decisions 2026-12-18, `configs/medallion/espn_silver/README.md`, epic #2702),
-and **FBref** (#2713, owner decisions 2026-12-18, `configs/medallion/fbref_silver/README.md`, epic #2712).
+**FBref** (#2713, owner decisions 2026-12-18, `configs/medallion/fbref_silver/README.md`, epic #2712),
+and **SofaScore** (#2827, owner decisions 2026-12-24, `configs/medallion/sofascore_silver/README.md`, epic #2826).
 
 1. **Source context instead of the `(league, season)` slug.** Context-scoped tables are keyed and
    partitioned by the schema's `context_columns` — the source's own competition and season keys.
@@ -269,6 +270,15 @@ and **FBref** (#2713, owner decisions 2026-12-18, `configs/medallion/fbref_silve
    twins without `_conform_issues_json`, match/schedule columns carry `timing`, and
    `fbref_squad_rosters` (`scope: global`) keeps `stats_standard_combined` (`source_competition_id
    IS NULL`) only for verified `eligible_male` squads.
+9. **Hybrid context + coarse `bronze_season` core (SofaScore, #2827 / epic #2826).** SofaScore registers
+   an 18-table core schema with `context_columns: [source_tournament_id, source_season_id]` (`VARCHAR`),
+   plus `league` (`SS-<tid>` / legacy label), `bronze_season` (verbatim Bronze `season` key), and
+   `season_slug` alongside. Eleven match, schedule, and heatmap tables partition coarsely by
+   `[bronze_season]` (62 partitions, `timing` legend on all columns and `raw_json`); seven season,
+   structure, and profile tables stay unpartitioned (`CREATE OR REPLACE`, including seasonal
+   `sofascore_player_profiles` and `sofascore_referee_profiles` slices per decision `2А`). Fields use
+   `TRY_CAST` + `*_raw` twins without `_conform_issues_json`, and all 9 legacy pre-charter
+   `sofascore_*.sql` tables were retired atomically with registration.
 
 Unchanged: pure SELECT (R6), dedup canon (§4; FotMob orders by `_observed_at` then
 `_ingested_at`; ESPN orders by `_ingested_at`, `_source_fetched_at`, `_batch_id`), the Silver/Gold
@@ -295,3 +305,4 @@ columns for context-scoped tables instead of `league`/`season`.
 | 2026-12-07 | §8: registered ClubElo (#2041) — seasonless/leagueless core schema: `context_columns: []`, all tables `scope: global` and unpartitioned (point 6); `club_key` identity, manifest `status='done'` fencing, match-column timing legend. | #2041 |
 | 2026-12-18 | §8: registered ESPN (#2703, epic #2702) — 7 `context` tables partitioned by `(competition_slug, season_year)`, parent/deep fencing, unified `0..100` percentage scale, `has_xg` mask, per-column `timing` legend, 0 legacy exceptions (after #2708). | #2703 |
 | 2026-12-18 | §8: registered FBref (#2713, epic #2712) — 19-table hybrid core schema: `context_columns: [source_competition_id, source_season_id]`, `season` slug alongside, 7 match+schedule tables partitioned by `[season]` + `timing` legend, 12 unpartitioned (`competition_seasons`, `standings`, `squad_rosters`, 9 season stats), `TRY_CAST` + `*_raw` twins. | #2713 |
+| 2026-12-24 | §8: registered SofaScore (#2827, epic #2826) — 18-table core schema (`context_columns: [source_tournament_id, source_season_id]`, 11 match/schedule/heatmap tables partitioned by `[bronze_season]` + `timing` legend, 7 unpartitioned season/structure/profile tables incl. seasonal profiles per `2А`, `TRY_CAST` + `*_raw`, 9 legacy pre-charter SQL retired atomically). | #2827 |

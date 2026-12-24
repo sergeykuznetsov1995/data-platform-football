@@ -1642,7 +1642,6 @@ def build_partition_dq_queries(
         else " OR (TRY_CAST(source_season_id AS double) <> TRY_CAST(season_id AS double))"
     )
     scope = f"league = {league_sql} AND season = {season_sql}"
-    ss_scope = f"ss.league = {league_sql} AND ss.season = {season_sql}"
     schedule_scope = f"s.league = {league_sql} AND s.season = {season_sql}"
     queries: list[DQQuery] = []
 
@@ -1818,76 +1817,6 @@ def build_partition_dq_queries(
                     f"WHERE {scope} AND player_id IS NOT NULL"
                 ),
                 expected_value=1,
-                comparator="gte",
-            ),
-            DQQuery(
-                name="player_profile_coverage",
-                sql=(
-                    "WITH universe AS ("
-                    "SELECT player_id FROM "
-                    "iceberg.bronze.sofascore_player_universe "
-                    f"WHERE {scope} AND player_id IS NOT NULL), "
-                    "profiles AS (SELECT DISTINCT player_id FROM "
-                    f"iceberg.silver.sofascore_player_profile WHERE {scope}) "
-                    "SELECT CASE WHEN COUNT(*) = 0 THEN 0e0 ELSE "
-                    "CAST(COUNT_IF(p.player_id IS NOT NULL) AS double) / COUNT(*) END "
-                    "FROM universe u LEFT JOIN profiles p ON p.player_id = u.player_id"
-                ),
-                expected_value=float(doc["quality_gates"]["player_profile_coverage"]),
-                comparator="gte",
-            ),
-            DQQuery(
-                name="player_rating_expected_appearances_nonempty",
-                sql=(
-                    "SELECT COUNT(*) FROM "
-                    "iceberg.silver.sofascore_player_match_aggregate "
-                    f"WHERE {scope} AND minutes_played > 0"
-                ),
-                expected_value=1,
-                comparator="gte",
-            ),
-            DQQuery(
-                name="player_rating_coverage",
-                sql=(
-                    "SELECT CASE WHEN COUNT(*) = 0 THEN 0e0 ELSE "
-                    "CAST(COUNT_IF(rating IS NOT NULL AND rating > 0) AS double) / "
-                    "COUNT(*) END FROM iceberg.silver.sofascore_player_match_aggregate "
-                    f"WHERE {scope} AND minutes_played > 0"
-                ),
-                expected_value=float(doc["quality_gates"]["player_rating_coverage"]),
-                comparator="gte",
-            ),
-            DQQuery(
-                name="silver_gold_expected_candidates_nonempty",
-                sql=(
-                    "SELECT COUNT(*) FROM "
-                    "iceberg.silver.sofascore_player_match_aggregate ss "
-                    f"WHERE {ss_scope}"
-                ),
-                expected_value=1,
-                comparator="gte",
-            ),
-            DQQuery(
-                name="silver_gold_attach_rate",
-                sql=(
-                    "WITH candidates AS (SELECT ss.match_id AS source_match_id, "
-                    "ss.player_id AS source_player_id, xm.canonical_id AS match_id, "
-                    "xp.canonical_id AS player_id FROM "
-                    "iceberg.silver.sofascore_player_match_aggregate ss "
-                    "LEFT JOIN iceberg.silver.xref_match xm ON xm.source = 'sofascore' "
-                    "AND xm.source_id = CAST(ss.match_id AS varchar) "
-                    "AND xm.league = ss.league AND xm.season = ss.season "
-                    "LEFT JOIN iceberg.silver.xref_player xp ON xp.source = 'sofascore' "
-                    "AND xp.source_id = CAST(ss.player_id AS varchar) "
-                    "AND xp.league = ss.league AND xp.season = ss.season "
-                    f"WHERE {ss_scope}), attached AS (SELECT c.*, "
-                    "g.match_id AS gold_match_id FROM candidates c LEFT JOIN "
-                    "iceberg.gold.fct_lineup g ON g.match_id = c.match_id "
-                    "AND g.player_id = c.player_id) SELECT CASE WHEN COUNT(*) = 0 "
-                    "THEN 0e0 ELSE CAST(COUNT_IF(gold_match_id IS NOT NULL) AS double) "
-                    "/ COUNT(*) END FROM attached"
-                ),
-                expected_value=float(doc["quality_gates"]["silver_gold_attach_rate"]),
                 comparator="gte",
             ),
         ]
