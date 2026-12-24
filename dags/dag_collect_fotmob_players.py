@@ -117,7 +117,7 @@ if os.environ.get(ISOLATED_STACK_ENV) == "1":
                     "binding": BINDING_TEMPLATE,
                 },
             },
-            execution_timeout=timedelta(hours=1),
+            execution_timeout=timedelta(hours=2),
             retries=0,
         )
 

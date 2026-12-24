@@ -428,6 +428,16 @@ def _validate_player_collector_selection(
         violations.append("player selection exceeds limit")
 
     outcomes = selection.get("target_outcomes")
+    deadline_partial = (
+        result.get("status") == "partial_success"
+        and result.get("complete") is False
+        and selection.get("deferred_reason") == "deadline"
+    )
+    allowed_statuses = (
+        {"success", "not_available", "deferred"}
+        if deadline_partial
+        else {"success", "not_available"}
+    )
     valid_outcomes = (
         isinstance(outcomes, list)
         and len(outcomes) == len(player_ids)
@@ -435,7 +445,7 @@ def _validate_player_collector_selection(
             isinstance(item, dict)
             and set(item) == {"player_id", "status"}
             and type(item.get("player_id")) is int
-            and item.get("status") in {"success", "not_available"}
+            and item.get("status") in allowed_statuses
             for item in outcomes
         )
     )
@@ -471,20 +481,28 @@ def _validate_player_collector_selection(
         isinstance(item, dict) and item.get("status") == "not_available"
         for item in outcomes or []
     )
+    deferred = sum(
+        isinstance(item, dict) and item.get("status") == "deferred"
+        for item in outcomes or []
+    )
+    if deadline_partial and deferred == 0:
+        violations.append("player collector partial_success requires deferred targets")
     if len(player_operations) != 1:
         violations.append("missing player collector operation")
     else:
         operation = player_operations[0]
         succeeded = int(operation.get("succeeded") or 0)
+        operation_meta = operation.get("metadata") or {}
         if (
             operation.get("status") != "success"
             or operation.get("attempted") != len(player_ids)
             or operation.get("skipped") != 0
             or operation.get("not_available") != unavailable
-            or succeeded + unavailable != len(player_ids)
+            or int(operation_meta.get("deferred_by_deadline") or 0) != deferred
+            or succeeded + unavailable + deferred != len(player_ids)
         ):
             violations.append("terminal player outcomes mismatch")
-        if (operation.get("metadata") or {}).get("typed_snapshot_writes") != succeeded:
+        if operation_meta.get("typed_snapshot_writes") != succeeded:
             violations.append("typed player write evidence mismatch")
         raw_tables = result.get("tables")
         if succeeded and (
@@ -842,6 +860,13 @@ def validate_data(
         violations.append(f"ban: blocked_until={result.get('blocked_until')}")
     if missing_budget:
         violations.append(f"missing budget metrics={missing_budget!r}")
+    player_deadline_partial = (
+        mode == PLAYER_COLLECTOR_MODE
+        and result.get("status") == "partial_success"
+        and result.get("complete") is False
+        and isinstance(selection, dict)
+        and selection.get("deferred_reason") == "deadline"
+    )
     if automatic_catalog:
         valid_status_shape = (
             result.get("status") == "success"
@@ -854,6 +879,8 @@ def validate_data(
             violations.append(
                 "automatic status/complete evidence is inconsistent"
             )
+    elif player_deadline_partial:
+        pass
     elif result.get("status") != "success" or result.get("complete") is not True:
         violations.append(
             f"status={result.get('status')!r}, complete={result.get('complete')!r}"

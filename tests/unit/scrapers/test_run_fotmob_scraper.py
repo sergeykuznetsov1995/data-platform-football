@@ -4390,6 +4390,59 @@ class TestFotmobNativeRunner:
         service.discover_catalog.assert_not_called()
 
     @pytest.mark.unit
+    def test_player_collector_emits_partial_success_when_deadline_defers_remaining_players(
+        self, monkeypatch
+    ):
+        from scrapers.fotmob.player_collector import PLAYER_COLLECTOR_MODE
+        from scrapers.fotmob.planner import RunMode
+        from scrapers.fotmob.service import OperationResult
+        from tests.unit.scrapers.test_fotmob_service import _service
+
+        mod = self._module()
+        publication_args, _publication = _publication_cli(monkeypatch)
+        parser = mod._argument_parser()
+        args = parser.parse_args(
+            [
+                "--mode",
+                PLAYER_COLLECTOR_MODE,
+                *_player_collector_cli(),
+                "--deadline",
+                "2026-08-08T19:15:00+00:00",
+                *publication_args,
+            ]
+        )
+        mod._validate_args(parser, args)
+        service, _transport, repository = _service({}, mode=RunMode.DAILY)
+        repository.missing_current_squad_player_ids = MagicMock(return_value=[21, 40])
+        repository.ensure_current_views = MagicMock(return_value=[])
+        outcomes = [
+            {"player_id": 21, "status": "success"},
+            {"player_id": 40, "status": "deferred"},
+        ]
+        service.sync_player_snapshots = MagicMock(
+            return_value=OperationResult(
+                "player_snapshots",
+                attempted=2,
+                succeeded=1,
+                metadata={
+                    "terminal_outcomes": outcomes,
+                    "typed_snapshot_writes": 1,
+                    "deferred_reason": "deadline",
+                    "deferred_by_deadline": 1,
+                },
+            )
+        )
+
+        rc, report = _run_native_admitted(mod, args, service=service)
+
+        assert rc == 0, report["errors"]
+        assert report["status"] == "partial_success"
+        assert report["complete"] is False
+        assert report["selection"]["deferred_reason"] == "deadline"
+        assert report["selection"]["deferred_count"] == 1
+        assert report["selection"]["target_outcomes"] == outcomes
+
+    @pytest.mark.unit
     @pytest.mark.parametrize("inject_service", [False, True])
     def test_native_service_cannot_run_outside_writer_guard(
         self, monkeypatch, inject_service

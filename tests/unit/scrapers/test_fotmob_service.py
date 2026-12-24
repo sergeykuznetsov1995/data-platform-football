@@ -2924,6 +2924,102 @@ def test_offline_player_replay_migrates_raw_bearing_v1_not_available(tmp_path):
     assert replay.cache_hit is True
 
 
+def test_sync_player_snapshots_stops_cooperatively_on_deadline_and_keeps_completed_chunks(
+    monkeypatch,
+):
+    from scrapers.fotmob import service as service_module
+
+    routes = {
+        f"https://www.fotmob.com/_next/data/build-1/players/{pid}.json": {
+            "pageProps": {
+                "data": {
+                    "id": pid,
+                    "name": f"Player {pid}",
+                    "primaryTeam": {"teamId": 1, "teamName": "Alpha"},
+                }
+            }
+        }
+        for pid in range(1, 31)
+    }
+    service, _transport, repository = _service(routes)
+    service.deadline_at = datetime(2026, 7, 11, 19, 15)
+    now_ref = [datetime(2026, 7, 11, 19, 14)]
+    monkeypatch.setattr(service_module, "utc_now", lambda: now_ref[0])
+
+    orig_commit = service._commit_for_fetch
+    committed = [0]
+
+    def _counting_commit(*args, **kwargs):
+        committed[0] += 1
+        out = orig_commit(*args, **kwargs)
+        if committed[0] >= 25:
+            now_ref[0] = datetime(2026, 7, 11, 19, 15)
+        return out
+
+    monkeypatch.setattr(service, "_commit_for_fetch", _counting_commit)
+
+    result = service.sync_player_snapshots(
+        range(1, 31),
+        build_id="build-1",
+        force_refresh=True,
+        repair_missing_snapshot=True,
+        capture_terminal_outcomes=True,
+    )
+
+    assert result.ok
+    assert result.succeeded == 25
+    assert result.skipped == 0
+    assert result.metadata["typed_snapshot_writes"] == 25
+    assert result.metadata["deferred_reason"] == "deadline"
+    assert result.metadata["deferred_by_deadline"] == 5
+    assert len(repository.tables["fotmob_player_snapshots"]) == 25
+    assert [
+        o for o in result.metadata["terminal_outcomes"] if o["status"] == "deferred"
+    ] == [{"player_id": pid, "status": "deferred"} for pid in range(26, 31)]
+
+
+def test_sync_player_snapshots_converts_mid_chunk_deadline_exception_to_deferred(
+    monkeypatch,
+):
+    from scrapers.fotmob import service as service_module
+
+    service, _transport, _repository = _service(
+        {
+            "https://www.fotmob.com/_next/data/build-1/players/1.json": {
+                "pageProps": {"data": {"id": 1, "name": "P1"}}
+            }
+        }
+    )
+    service.deadline_at = datetime(2026, 7, 11, 19, 15)
+    monkeypatch.setattr(
+        service_module,
+        "utc_now",
+        lambda: datetime(2026, 7, 11, 19, 14),
+    )
+
+    def _raise_deadline(*_args, **_kwargs):
+        raise RuntimeError("FotMob ingestion deadline reached")
+
+    monkeypatch.setattr(service, "_fetch_many", _raise_deadline)
+
+    result = service.sync_player_snapshots(
+        [1, 2],
+        build_id="build-1",
+        force_refresh=True,
+        repair_missing_snapshot=True,
+        capture_terminal_outcomes=True,
+    )
+
+    assert result.ok
+    assert result.succeeded == 0
+    assert result.metadata["deferred_reason"] == "deadline"
+    assert result.metadata["deferred_by_deadline"] == 2
+    assert result.metadata["terminal_outcomes"] == [
+        {"player_id": 1, "status": "deferred"},
+        {"player_id": 2, "status": "deferred"},
+    ]
+
+
 def test_infrastructure_faults_are_retryable_not_schema_drift():
     # A Trino restart used to be committed as schema_drift with an empty
     # unknown-path list (observed 2026-07-14). Drift is a claim about the

@@ -316,6 +316,8 @@ _LANE_CAPS = {
         TRANSFER_MAX_DIRECT_MIB,
         TRANSFER_RPM,
     ),
+    # 3_000 при 30 rpm (100 мин) покрывает 600 карточек с ретраями; при позднем старте
+    # после 17:35 UTC скрапер мягко останавливается по кооперативному дедлайну 19:15 UTC.
     FotMobLane.PLAYERS: (
         PLAYER_COLLECTOR_MAX_REQUESTS,
         PLAYER_COLLECTOR_MAX_DIRECT_MIB,
