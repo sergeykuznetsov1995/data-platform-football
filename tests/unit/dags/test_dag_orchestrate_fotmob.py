@@ -342,7 +342,7 @@ def test_daily_initializer_mints_exact_shared_1400_interval(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("lane", ("transfers", "refresh", "backfill"))
+@pytest.mark.parametrize("lane", ("transfers", "players", "refresh", "backfill"))
 def test_background_success_abandons_and_releases_generation(
     monkeypatch, lane
 ):
@@ -1003,11 +1003,14 @@ def test_observations_read_todays_orchestrated_children_in_one_query(monkeypatch
     ]
     log = _fake_metadb(monkeypatch, rows)
 
-    refresh_done_today, last_failure_ended_at = module._ingest_child_observations(
-        datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
+    refresh_done_today, last_failure_ended_at, players_done_today = (
+        module._ingest_child_observations(
+            datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
+        )
     )
 
     assert refresh_done_today is True
+    assert players_done_today is False
     assert last_failure_ended_at == failed_at
     filters = [entry for entry in log if entry[0] == "filter"]
     assert len(filters) == 1, "наблюдения обязаны стоить один запрос на тик"
@@ -1038,7 +1041,7 @@ def test_observations_forget_a_failure_once_a_later_wave_is_green(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-    ) == (True, None)
+    ) == (True, None, False)
 
 
 def test_empty_metadb_day_owes_a_refresh_and_holds_no_pause(monkeypatch):
@@ -1047,7 +1050,7 @@ def test_empty_metadb_day_owes_a_refresh_and_holds_no_pause(monkeypatch):
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
-    ) == (False, None)
+    ) == (False, None, False)
 
 
 def test_unavailable_metadb_raises_instead_of_reporting_a_quiet_day(monkeypatch):
@@ -1095,10 +1098,13 @@ def test_failure_backoff_survives_midnight(monkeypatch):
     _fake_metadb(monkeypatch, rows)
     now = datetime(2026, 8, 8, 0, 0, tzinfo=timezone.utc)
 
-    refresh_done_today, last_failure_ended_at = module._ingest_child_observations(now)
+    refresh_done_today, last_failure_ended_at, players_done_today = (
+        module._ingest_child_observations(now)
+    )
 
     assert last_failure_ended_at == yesterday_failed_at
     assert refresh_done_today is False
+    assert players_done_today is False
 
 
 def test_yesterdays_green_refresh_does_not_settle_todays_guarantee(monkeypatch):
@@ -1108,13 +1114,34 @@ def test_yesterdays_green_refresh_does_not_settle_todays_guarantee(monkeypatch):
             "success",
             "refresh",
             start_date=datetime(2026, 8, 7, 22, tzinfo=timezone.utc),
-        )
+        ),
+        _run(
+            "success",
+            "players",
+            start_date=datetime(2026, 8, 7, 22, 30, tzinfo=timezone.utc),
+        ),
     ]
     _fake_metadb(monkeypatch, rows)
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 0, 30, tzinfo=timezone.utc)
-    ) == (False, None)
+    ) == (False, None, False)
+
+
+def test_todays_green_players_wave_settles_players_guarantee_once(monkeypatch):
+    module = _reload_owner(monkeypatch, isolated=False)
+    rows = [
+        _run(
+            "success",
+            "players",
+            start_date=datetime(2026, 8, 8, 15, 0, tzinfo=timezone.utc),
+        ),
+    ]
+    _fake_metadb(monkeypatch, rows)
+
+    assert module._ingest_child_observations(
+        datetime(2026, 8, 8, 15, 25, tzinfo=timezone.utc)
+    ) == (False, None, True)
 
 
 def test_long_running_wave_keeps_its_pause_whatever_its_age(monkeypatch):
@@ -1136,12 +1163,15 @@ def test_long_running_wave_keeps_its_pause_whatever_its_age(monkeypatch):
     ]
     _fake_metadb(monkeypatch, rows)
 
-    refresh_done_today, last_failure_ended_at = module._ingest_child_observations(
-        datetime(2026, 8, 8, 6, 5, tzinfo=timezone.utc)
+    refresh_done_today, last_failure_ended_at, players_done_today = (
+        module._ingest_child_observations(
+            datetime(2026, 8, 8, 6, 5, tzinfo=timezone.utc)
+        )
     )
 
     assert last_failure_ended_at == failed_at
     assert refresh_done_today is False
+    assert players_done_today is False
 
 
 def test_an_old_failure_outside_the_backoff_does_not_reach_the_policy(monkeypatch):
@@ -1158,7 +1188,7 @@ def test_an_old_failure_outside_the_backoff_does_not_reach_the_policy(monkeypatc
 
     assert module._ingest_child_observations(
         datetime(2026, 8, 8, 6, 5, tzinfo=timezone.utc)
-    ) == (False, None)
+    ) == (False, None, False)
 
 
 def _transfer_status(*, complete=False, exhausted=False, day="2026-08-08"):
@@ -1500,3 +1530,66 @@ def test_ingest_dag_sets_bounded_dagrun_timeout_and_alerts_stale_queued(
     assert len(alerts) == 1
     assert module._ingest_child_active(now=now + timedelta(hours=1)) is True
     assert len(alerts) == 2
+
+
+def test_players_lane_selection_and_recheck_in_orchestrator(monkeypatch):
+    module = _reload_owner(monkeypatch, isolated=False)
+    state = module.FotMobSchedulerState(
+        next_background_lane=module.FotMobLane.REFRESH,
+        daily_date=datetime(2026, 8, 8, tzinfo=timezone.utc).date(),
+        generation=4,
+        updated_at=datetime(2026, 8, 8, 14, 30, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr(module, "_load_state", lambda: state)
+    now = datetime(2026, 8, 8, 15, 0, tzinfo=timezone.utc)
+
+    decision = module.select_fotmob_lane(
+        now_utc=now,
+        child_running=False,
+        refresh_done_today=True,
+        players_done_today=False,
+        last_failure_ended_at=None,
+    )
+    assert isinstance(decision, dict)
+    assert decision["lane"] == "players"
+    assert decision["conf"]["deadline"] == "2026-08-08T19:15:00+00:00"
+    assert decision["conf"]["catalog_contract"] == ""
+
+    assert (
+        module.select_fotmob_lane(
+            now_utc=now,
+            child_running=False,
+            refresh_done_today=True,
+            players_done_today=True,
+            last_failure_ended_at=None,
+        )
+        is False
+    )
+
+    ti = SimpleNamespace(xcom_pull=lambda **_kwargs: decision)
+    assert (
+        module._launch_still_admitted(
+            {
+                "ti": ti,
+                "now_utc": now,
+                "child_running": False,
+                "refresh_done_today": True,
+                "players_done_today": False,
+                "last_failure_ended_at": None,
+            }
+        )
+        is True
+    )
+    assert (
+        module._launch_still_admitted(
+            {
+                "ti": ti,
+                "now_utc": now,
+                "child_running": False,
+                "refresh_done_today": True,
+                "players_done_today": True,
+                "last_failure_ended_at": None,
+            }
+        )
+        is False
+    )

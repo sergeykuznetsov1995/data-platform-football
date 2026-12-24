@@ -4215,6 +4215,19 @@ class TestFotmobNativeRunner:
 
         assert mod._validate_args(parser, args) == publication
 
+        orchestrated_args = parser.parse_args(
+            [
+                "--mode",
+                PLAYER_COLLECTOR_MODE,
+                *base,
+                "--deadline",
+                "2026-08-08T19:15:00+00:00",
+                *publication_args,
+            ]
+        )
+        assert mod._validate_args(parser, orchestrated_args) == publication
+        assert orchestrated_args.deadline_at == datetime(2026, 8, 8, 19, 15)
+
         rejected = (
             ["--scope", "47=2026/2027"],
             ["--catalog-contract", "fotmob-catalog-v1"],
@@ -4223,10 +4236,10 @@ class TestFotmobNativeRunner:
             ["--season-limit", "1"],
             ["--match-limit", "1"],
             ["--team-limit", "1"],
-            ["--player-limit", "99"],
-            ["--max-requests", "499"],
-            ["--max-direct-mib", "65"],
-            ["--requests-per-minute", "31"],
+            ["--player-limit", str(args.player_limit - 1)],
+            ["--max-requests", str(args.max_requests - 1)],
+            ["--max-direct-mib", str(args.max_direct_mib + 1)],
+            ["--requests-per-minute", str(args.requests_per_minute + 1)],
             ["--max-attempts", "3"],
             ["--workers", "5"],
             ["--next-build-id", "operator-build"],
@@ -4302,6 +4315,7 @@ class TestFotmobNativeRunner:
         rc, report = _run_native_admitted(mod, args, service=service)
 
         assert rc == 0, report["errors"]
+        assert service.deadline_at is None
         assert report["mode"] == PLAYER_COLLECTOR_MODE
         assert report["selection"] == {
             "profile": PLAYER_COLLECTOR_PROFILE,
@@ -4348,6 +4362,8 @@ class TestFotmobNativeRunner:
                 "--mode",
                 PLAYER_COLLECTOR_MODE,
                 *_player_collector_cli(),
+                "--deadline",
+                "2026-08-08T19:15:00+00:00",
                 *publication_args,
             ]
         )
@@ -4362,6 +4378,7 @@ class TestFotmobNativeRunner:
         rc, report = _run_native_admitted(mod, args, service=service)
 
         assert rc == 0, report["errors"]
+        assert service.deadline_at == datetime(2026, 8, 8, 19, 15)
         player_operation = next(
             operation
             for operation in report["operations"]

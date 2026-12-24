@@ -89,6 +89,7 @@ _CONF_KEYS = (
     "max_proxy_mib",
     "competition_limit",
     "season_limit",
+    "player_limit",
     "requests_per_minute",
     "deadline",
 )
@@ -200,8 +201,8 @@ def _ingest_child_active(now: datetime | None = None) -> bool:
 
 def _ingest_child_observations(
     now: datetime | None = None,
-) -> tuple[bool, datetime | None]:
-    """Read today's refresh success and the last finished child failure.
+) -> tuple[bool, datetime | None, bool]:
+    """Read today's refresh/players success and the last finished child failure.
 
     Оба факта — наблюдения метабазы, а не поля состояния планировщика: форма
     Variable ``fotmob.scheduler.state.v1`` (четыре ключа) сверяется на равенство
@@ -244,6 +245,7 @@ def _ingest_child_observations(
         session.close()
 
     refresh_done_today = False
+    players_done_today = False
     last_failure_ended_at: Any = None
     for run in runs:
         raw_state = getattr(run, "state", None)
@@ -264,24 +266,35 @@ def _ingest_child_observations(
             continue
         conf = getattr(run, "conf", None)
         mode = conf.get("mode") if isinstance(conf, Mapping) else None
-        if str(mode or "").casefold() == FotMobLane.REFRESH.value:
+        normalized_mode = str(mode or "").casefold()
+        if normalized_mode == FotMobLane.REFRESH.value:
             refresh_done_today = True
+        elif normalized_mode == FotMobLane.PLAYERS.value:
+            players_done_today = True
     if last_failure_ended_at is not None:
         last_failure_ended_at = _utc_now(last_failure_ended_at)
-    return refresh_done_today, last_failure_ended_at
+    return refresh_done_today, last_failure_ended_at, players_done_today
 
 
 def _context_child_observations(
     context: Mapping[str, Any],
-) -> tuple[bool, datetime | None]:
+) -> tuple[bool, datetime | None, bool]:
     """Read the metadb observations, with deterministic test hooks."""
 
-    if "refresh_done_today" in context or "last_failure_ended_at" in context:
+    if (
+        "refresh_done_today" in context
+        or "last_failure_ended_at" in context
+        or "players_done_today" in context
+    ):
         return (
             bool(context.get("refresh_done_today")),
             context.get("last_failure_ended_at"),
+            bool(context.get("players_done_today")),
         )
-    return _ingest_child_observations()
+    observed = _ingest_child_observations()
+    if len(observed) == 2:
+        return observed[0], observed[1], False
+    return observed
 
 
 def _context_utc_now(context: Mapping[str, Any]) -> datetime:
@@ -410,7 +423,9 @@ def select_fotmob_lane(**context: Any) -> dict[str, Any] | bool:
     if _delivery_barrier_active(context):
         LOGGER.info("FotMob delivery barrier is active; skipping lane selection")
         return False
-    refresh_done_today, last_failure_ended_at = _context_child_observations(context)
+    refresh_done_today, last_failure_ended_at, players_done_today = (
+        _context_child_observations(context)
+    )
     transfer_status = _context_transfer_status(context, use_report=True)
     now = _context_utc_now(context)
     state = _load_state()
@@ -424,6 +439,7 @@ def select_fotmob_lane(**context: Any) -> dict[str, Any] | bool:
         state,
         child_running,
         refresh_done_today=refresh_done_today,
+        players_done_today=players_done_today,
         last_failure_ended_at=last_failure_ended_at,
         **_transfer_admission(transfer_status, now),
     )
@@ -477,7 +493,9 @@ def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
             raise AirflowException("FotMob background deadline is invalid")
         deadline = deadline.astimezone(UTC)
 
-    refresh_done_today, last_failure_ended_at = _context_child_observations(context)
+    refresh_done_today, last_failure_ended_at, players_done_today = (
+        _context_child_observations(context)
+    )
     transfer_status = _context_transfer_status(context)
     child_active = bool(
         context.get("child_running")
@@ -494,6 +512,7 @@ def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
             current,
             child_active,
             refresh_done_today=refresh_done_today,
+            players_done_today=players_done_today,
             last_failure_ended_at=last_failure_ended_at,
             **_transfer_admission(transfer_status, now),
         ).lane
@@ -735,7 +754,7 @@ dag = None
 if os.environ.get(ISOLATED_STACK_ENV) == "1":
     with DAG(
         dag_id=OWNER_DAG_ID,
-        description="Automatic adult-men FotMob transfers/daily/refresh/backfill owner",
+        description="Automatic adult-men FotMob transfers/daily/players/refresh/backfill owner",
         schedule="*/5 * * * *",
         start_date=datetime(2024, 1, 1, tzinfo=UTC),
         catchup=False,

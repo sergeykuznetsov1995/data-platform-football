@@ -48,6 +48,7 @@ from scrapers.fotmob.source_refresh import (
     REPLAY_MISSING_INPUT_PROOF_SCHEMA as REPLAY_MISSING_INPUT_SCHEMA,
 )
 from scrapers.fotmob.player_collector import (
+    PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
     PLAYER_COLLECTOR_MAX_DIRECT_MIB,
     PLAYER_COLLECTOR_MAX_REQUESTS,
@@ -1712,6 +1713,7 @@ def _run_native_wave(
 
     source_refresh = getattr(args, "source_refresh_contract", None)
     if args.mode == PLAYER_COLLECTOR_MODE:
+        service.deadline_at = getattr(args, "deadline_at", None)
         raw_player_ids = service.repository.missing_current_squad_player_ids(
             args.player_limit
         )
@@ -4202,8 +4204,11 @@ def _validate_args(
             violations.append("workers")
         if args.next_build_id:
             violations.append("Next build override must be empty")
-        if args.deadline:
-            violations.append("deadline must be empty")
+        if args.deadline and (
+            args.deadline_at is None
+            or args.deadline_at.time() != PLAYER_COLLECTOR_DEADLINE
+        ):
+            violations.append("player collector deadline must be empty or 19:15 UTC")
         if violations:
             parser.error(
                 "invalid FotMob player collector: " + ", ".join(violations)

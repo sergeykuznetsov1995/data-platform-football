@@ -826,30 +826,39 @@ def test_phase2_skips_green_transfers_and_judges_the_next_current_wave(
 
 
 @pytest.mark.unit
-def test_phase2_green_transfers_alone_do_not_accept_current(tmp_path: Path) -> None:
-    w = _phase2_world(tmp_path, "fotmob_orchestrated__transfer|success|2026-09-08T00:00:10|transfers")
+@pytest.mark.parametrize("lane", ["transfers", "players"])
+def test_phase2_green_non_current_alone_does_not_accept_current(
+    tmp_path: Path, lane: str,
+) -> None:
+    w = _phase2_world(tmp_path, f"fotmob_orchestrated__aux|success|2026-09-08T00:00:10|{lane}")
     proc = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"])
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert not (w["state"] / f"fotmob-wave-verdict-{w['two_short']}-{WAVE_TC}").exists()
-    assert not (w["state"] / "fotmob-wave-mode-unknown-fotmob_orchestrated__transfer").exists()
+    assert not (w["state"] / "fotmob-wave-mode-unknown-fotmob_orchestrated__aux").exists()
     assert not (w["state"] / "fotmob-auto-deliver.off").exists()
     assert _git(w["repo"], "rev-parse", "HEAD") == w["two"]
 
 
 @pytest.mark.unit
-def test_phase2_failed_transfers_do_not_accept_a_later_green_current(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("lane", "expected_msg"),
+    [("transfers", "красная волна трансферов"), ("players", "красная волна паспортов игроков")],
+)
+def test_phase2_failed_non_current_rolls_back_and_does_not_accept_later_current(
+    tmp_path: Path, lane: str, expected_msg: str,
+) -> None:
     w = _phase2_world(
         tmp_path,
-        "fotmob_orchestrated__transfer|failed|2026-09-08T00:00:10|transfers\n"
+        f"fotmob_orchestrated__aux|failed|2026-09-08T00:00:10|{lane}\n"
         "fotmob_orchestrated__current|success|2026-09-08T04:00:00|refresh",
     )
     proc = _run(w["auto"], env_file=w["env_file"], stubs=w["stubs"])
     assert proc.returncode == 1, proc.stderr + proc.stdout
     verdict = w["state"] / f"fotmob-wave-verdict-{w['two_short']}-{WAVE_TC}"
-    assert "fotmob_orchestrated__transfer rollback" in verdict.read_text(encoding="utf-8")
+    assert "fotmob_orchestrated__aux rollback" in verdict.read_text(encoding="utf-8")
     assert (w["state"] / "fotmob-auto-deliver.off").is_file()
     assert _git(w["repo"], "rev-parse", "HEAD") == w["one"]
-    assert "красная волна трансферов" in w["sent"].read_text(encoding="utf-8")
+    assert expected_msg in w["sent"].read_text(encoding="utf-8")
 
 
 @pytest.mark.unit

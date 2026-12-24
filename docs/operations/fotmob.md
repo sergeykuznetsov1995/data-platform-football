@@ -26,7 +26,7 @@
   [isolated.airflowignore](../../deploy/fotmob/isolated.airflowignore) (хостовая копия вне дерева).
 - DAG контура:
   - [dag_orchestrate_fotmob](../../dags/dag_orchestrate_fotmob.py) — `*/5 * * * *`, единственный
-    автоматический владелец полос `daily`, `refresh`, `backfill`, `transfers`; создаётся только при
+    автоматический владелец полос `daily`, `players`, `refresh`, `backfill`, `transfers`; создаётся только при
     `FOTMOB_ISOLATED_STACK=1`.
   - [dag_ingest_fotmob](../../dags/dag_ingest_fotmob.py) — без расписания, волны сбора по вызову оркестратора.
   - [dag_refresh_fotmob_c1](../../dags/dag_refresh_fotmob_c1.py) — `15 * * * *`, обновляет
@@ -35,8 +35,9 @@
     [dag_refresh_fotmob](../../dags/dag_refresh_fotmob.py), [dag_backfill_fotmob](../../dags/dag_backfill_fotmob.py),
     [dag_collect_fotmob_players](../../dags/dag_collect_fotmob_players.py).
 - Окна оркестратора (UTC): трансферы 00:00–02:00; `refresh`/`backfill` стартуют до 11:45 (мягкий
-  дедлайн 13:15); `daily` — 14:00–19:00 (дедлайн 21:00); после 19:00 новые волны не стартуют.
-  После красной волны оркестратор ждёт 30 минут.
+  дедлайн 13:15); `daily` — 14:00–19:00 (дедлайн 21:00); `players` — после завершения `daily` до 18:30
+  (дедлайн 19:15, 600 недостающих карточек/сутки при 30 rpm; legacy `dag_collect_fotmob_players`
+  остаётся на паузе); после 19:00 новые волны не стартуют. После красной волны оркестратор ждёт 30 минут.
 - Доставка автоматическая, без пересоздания контейнеров: cron `*/5` вызывает
   [auto_deliver.sh](../../deploy/fotmob/auto_deliver.sh); в окне 19:45–23:20 UTC (одна попытка за ночь)
   он запускает [b6_deliver.sh](../../deploy/fotmob/b6_deliver.sh) `apply`: барьер

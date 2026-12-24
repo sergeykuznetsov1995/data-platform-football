@@ -12,6 +12,15 @@ from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from typing import Any, Mapping
 
+from scrapers.fotmob.player_collector import (
+    PLAYER_COLLECTOR_DEADLINE,
+    PLAYER_COLLECTOR_ENTITIES,
+    PLAYER_COLLECTOR_MAX_DIRECT_MIB,
+    PLAYER_COLLECTOR_MAX_REQUESTS,
+    PLAYER_COLLECTOR_MODE,
+    PLAYER_COLLECTOR_PLAYER_LIMIT,
+    PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
+)
 from scrapers.fotmob.transfers import (
     TRANSFER_MAX_DIRECT_MIB,
     TRANSFER_MAX_REQUESTS,
@@ -56,6 +65,12 @@ TRANSFER_DEADLINE = time(2, 0)
 MIN_TRANSFER_RUNWAY = timedelta(minutes=15)
 TRANSFER_HOLD_START = _earlier(TRANSFER_DEADLINE, MIN_TRANSFER_RUNWAY)
 
+# Паспорта недостающих игроков собираются после завершения daily в том же дневном
+# окне, с запасом до ночного окна доставки (19:45 UTC).
+PLAYERS_DEADLINE = PLAYER_COLLECTOR_DEADLINE
+MIN_PLAYERS_RUNWAY = timedelta(minutes=45)
+PLAYERS_HOLD_START = _earlier(PLAYERS_DEADLINE, MIN_PLAYERS_RUNWAY)
+
 # Жёсткий стоп фона — это дедлайн и разбег, а не убийство живой волны: убитая волна
 # красит ран, автомат доставки трактует красноту как повод откатить пин, а буфер пачки
 # может разойтись с таблицей. Поэтому фон обязан САМ успеть закончиться до начала
@@ -92,6 +107,7 @@ class FotMobLane(str, Enum):
 
     TRANSFERS = "transfers"
     DAILY = "daily"
+    PLAYERS = PLAYER_COLLECTOR_MODE
     REFRESH = "refresh"
     BACKFILL = "backfill"
 
@@ -188,6 +204,7 @@ def choose_lane(
     transfers_done_today: bool = False,
     transfers_budget_exhausted: bool = False,
     refresh_done_today: bool = False,
+    players_done_today: bool = False,
     last_failure_ended_at: datetime | None = None,
 ) -> LaneDecision:
     """Choose one workload without mutating the durable cursor.
@@ -224,6 +241,8 @@ def choose_lane(
         return LaneDecision(None, "daily_window_approaching")
     if DAILY_WINDOW_START <= wall_time < DAILY_WINDOW_END:
         if state.daily_date == now.date():
+            if not players_done_today and wall_time < PLAYERS_HOLD_START:
+                return LaneDecision(FotMobLane.PLAYERS, "players_daily_guarantee")
             return LaneDecision(None, "daily_already_completed")
         return LaneDecision(FotMobLane.DAILY, "daily_window")
     if wall_time >= DAILY_WINDOW_END:
@@ -297,6 +316,11 @@ _LANE_CAPS = {
         TRANSFER_MAX_DIRECT_MIB,
         TRANSFER_RPM,
     ),
+    FotMobLane.PLAYERS: (
+        PLAYER_COLLECTOR_MAX_REQUESTS,
+        PLAYER_COLLECTOR_MAX_DIRECT_MIB,
+        PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
+    ),
     FotMobLane.DAILY: (24_000, 1_536, 60),
     FotMobLane.REFRESH: (27_000, 1_536, 60),
     FotMobLane.BACKFILL: (20_000, 1_024, 45),
@@ -320,6 +344,10 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
         TRANSFER_WINDOW_START <= now.time().replace(tzinfo=None) < TRANSFER_HOLD_START
     ):
         raise ValueError("FotMob transfers child cannot start outside its runway")
+    if normalized_lane is FotMobLane.PLAYERS and not (
+        DAILY_WINDOW_START <= now.time().replace(tzinfo=None) < PLAYERS_HOLD_START
+    ):
+        raise ValueError("FotMob players child cannot start outside its runway")
     if (
         normalized_lane in BACKGROUND_LANES
         and now.time().replace(tzinfo=None) >= BACKGROUND_HOLD_START
@@ -329,16 +357,23 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
             f"{BACKGROUND_HOLD_START.strftime('%H:%M')} UTC cutoff"
         )
     max_requests, max_direct_mib, rpm = _LANE_CAPS[normalized_lane]
+    catalog_contract = FOTMOB_CATALOG_CONTRACT_SCHEMA
+    player_limit = 0
     if normalized_lane is FotMobLane.TRANSFERS:
         deadline = datetime.combine(now.date(), TRANSFER_DEADLINE, tzinfo=UTC)
         entities = ("transfers",)
+    elif normalized_lane is FotMobLane.PLAYERS:
+        deadline = datetime.combine(now.date(), PLAYERS_DEADLINE, tzinfo=UTC)
+        entities = PLAYER_COLLECTOR_ENTITIES
+        catalog_contract = ""
+        player_limit = PLAYER_COLLECTOR_PLAYER_LIMIT
     else:
         deadline = (
             _daily_deadline(now)
             if normalized_lane is FotMobLane.DAILY
             else _background_deadline(now)
         )
-        # Карточки собирает отдельный DAG; актуальные полосы также
+        # Карточки собирает отдельная полоса; актуальные полосы также
         # не расходуют матчевый бюджет на повтор трансферов.
         entities = tuple(
             entity for entity in FOTMOB_DAILY_ENTITIES
@@ -347,13 +382,14 @@ def build_child_conf(lane: FotMobLane, now_utc: datetime) -> dict[str, Any]:
     return {
         "mode": normalized_lane.value,
         "scope": "",
-        "catalog_contract": FOTMOB_CATALOG_CONTRACT_SCHEMA,
+        "catalog_contract": catalog_contract,
         "entities": ",".join(entities),
         "max_requests": max_requests,
         "max_direct_mib": max_direct_mib,
         "max_proxy_mib": 0,
         "competition_limit": 0,
         "season_limit": 0,
+        "player_limit": player_limit,
         "requests_per_minute": rpm,
         "deadline": deadline.isoformat(),
     }

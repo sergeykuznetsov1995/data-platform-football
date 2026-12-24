@@ -1081,7 +1081,7 @@ wave_acceptance(){
   # есть у ВСЕХ волн (строку `FotMob wave metrics` пишут не все). Ручные прогоны
   # (manual__…) отсекаем: у них conf может быть пустым. Пробелов в ответе быть не
   # должно — metadb() их вырезает, поэтому дата идёт через to_char.
-  rows=$(metadb "SELECT run_id||'|'||state||'|'||to_char(start_date,'YYYY-MM-DD\"T\"HH24:MI:SS')||'|'||coalesce((regexp_match(regexp_replace(encode(conf,'escape'),'[^ -~]+','|','g'),'mode.{0,12}(refresh|backfill|daily|transfers)'))[1],'') FROM dag_run WHERE dag_id='dag_ingest_fotmob' AND run_id LIKE 'fotmob_orchestrated\_\_%' AND state IN ('success','failed') AND start_date > '$wave_t' ORDER BY start_date;")
+  rows=$(metadb "SELECT run_id||'|'||state||'|'||to_char(start_date,'YYYY-MM-DD\"T\"HH24:MI:SS')||'|'||coalesce((regexp_match(regexp_replace(encode(conf,'escape'),'[^ -~]+','|','g'),'mode.{0,12}(refresh|backfill|daily|transfers|players)'))[1],'') FROM dag_run WHERE dag_id='dag_ingest_fotmob' AND run_id LIKE 'fotmob_orchestrated\_\_%' AND state IN ('success','failed') AND start_date > '$wave_t' ORDER BY start_date;")
   if [ "$rows" = X ]; then
     log "вторая фаза приёмки: список волн после $wave_t не прочитан — проверю следующим заходом"
     return 0
@@ -1151,6 +1151,14 @@ wave_acceptance(){
       if [ "$st" = failed ]; then
         wave_rollback "$pending" "$verdict" "$run" \
           "красная волна трансферов, ошибки раннера нет — причина не установлена; проверить отчёт волны и ошибки операций перед отдельным разрешением на повторную доставку"
+        return 0
+      fi
+      continue
+    fi
+    if [ "$mode" = players ]; then
+      if [ "$st" = failed ]; then
+        wave_rollback "$pending" "$verdict" "$run" \
+          "красная волна паспортов игроков, ошибки раннера нет — причина не установлена; проверить отчёт волны и ошибки операций перед отдельным разрешением на повторную доставку"
         return 0
       fi
       continue
