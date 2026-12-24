@@ -1171,9 +1171,9 @@ def _collect_audit_counters(
     *,
     bronze_seasons: Sequence[str],
     max_batch: int,
-    matches_seasons: Sequence[str],
+    player_stats_seasons: Sequence[str],
 ) -> Dict[str, Any]:
-    orphan_seasons = list(bronze_seasons) if bronze_seasons else list(matches_seasons)
+    orphan_seasons = list(bronze_seasons) if bronze_seasons else list(player_stats_seasons)
     if orphan_seasons:
         orphan_rows, orphan_matches = _run_wave_with_oom_split(
             cur,
@@ -1224,7 +1224,7 @@ def reconcile_sofascore_silver_with_bronze(**context: Any) -> Dict[str, Any]:
     bronze_seasons, max_batch, _, _ = _resolve_params(context)
     problems: List[str] = []
     report: Dict[str, Dict[str, int]] = {}
-    matches_seasons: List[str] = []
+    player_stats_seasons: List[str] = []
 
     with sofascore_trino_cursor() as cur:
         for table_meta in SOFASCORE_SILVER_TABLES:
@@ -1238,8 +1238,8 @@ def reconcile_sofascore_silver_with_bronze(**context: Any) -> Dict[str, Any]:
                 leaked_empty_season = int((null_season_rows[0][0] if null_season_rows else 0) or 0)
 
                 seasons = _collect_table_seasons(cur, table_meta, scoped_seasons=bronze_seasons)
-                if table_name == "sofascore_matches":
-                    matches_seasons = list(seasons)
+                if table_name == "sofascore_match_player_stats":
+                    player_stats_seasons = list(seasons)
                 if seasons:
                     wave_cap = min(max_batch, table_meta.max_batch_cap)
 
@@ -1304,7 +1304,7 @@ def reconcile_sofascore_silver_with_bronze(**context: Any) -> Dict[str, Any]:
             cur,
             bronze_seasons=bronze_seasons,
             max_batch=max_batch,
-            matches_seasons=matches_seasons,
+            player_stats_seasons=player_stats_seasons,
         )
 
     logger.info("SofaScore Silver reconciliation summary: %s", report)

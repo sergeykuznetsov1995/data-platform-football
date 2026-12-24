@@ -435,6 +435,47 @@ class TestReconciliationAndParity:
         assert "NULL natural key" in msg
         assert "NULL _silver_created_at" in msg
 
+    def test_reconcile_legacy_orphan_counter_scans_player_stats_seasons(self, monkeypatch):
+        """Legacy orphan seasons absent from sofascore_matches must still be audited."""
+        orphan_queries: list[str] = []
+
+        def _hook(sql: str, executed: list[str]):
+            if sql.startswith("SELECT DISTINCT season FROM iceberg.bronze.sofascore_event_player_stats"):
+                return [("1314",), ("2526",)]
+            if sql.startswith("SELECT DISTINCT bronze_season FROM iceberg.silver.sofascore_match_player_stats"):
+                return [("1314",), ("2526",)]
+            if sql.startswith("SELECT DISTINCT season FROM"):
+                return [("2526",)]
+            if sql.startswith("SELECT DISTINCT bronze_season FROM"):
+                return [("2526",)]
+            if sql.startswith("SELECT COUNT_IF(bronze_season IS NULL OR bronze_season = '')"):
+                return [(0,)]
+            if "AS silver_rows" in sql:
+                return [(10, 10, 0, 0)]
+            if "AS expected_rows" in sql:
+                return [(10,)]
+            if "AS orphan_rows" in sql:
+                orphan_queries.append(sql)
+                return [(42, 3)]
+            if "AS player_ratings_rows" in sql:
+                return [(10, 1, 0)]
+            if "AS implausible_rows" in sql:
+                return [(0,)]
+            if "AS ok_rows" in sql:
+                return [(5, 3, 2, 0)]
+            return []
+
+        cur = _FakeCursor(hook=_hook)
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur))
+
+        res = mod.reconcile_sofascore_silver_with_bronze(params={})
+        assert res["status"] == "success"
+        assert orphan_queries and "'1314'" in orphan_queries[0]
+        assert res["audit_counters"]["legacy_orphan_player_stats"] == {
+            "orphan_rows": 42,
+            "orphan_matches": 3,
+        }
+
 
 class TestRevisionLog:
     def test_revision_log_idempotency_and_scoped_canary(self, monkeypatch):
