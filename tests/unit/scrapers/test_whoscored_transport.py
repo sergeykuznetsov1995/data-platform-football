@@ -6761,3 +6761,39 @@ def test_direct_http_403_rotated_member_404_propagates_without_browser(
     assert len(seen) == 2 and seen[0] != seen[1]
     assert len(fs.get_calls) == 0
     assert transport.stats.pool_rotations_cloudflare == 1
+
+
+@pytest.mark.unit
+def test_direct_http_403_does_not_rotate_onto_already_quarantined_proxies(
+    monkeypatch, tmp_path
+):
+    import time as _time
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    p1 = "http://poolu:poolpw@pool.example.io:10001"
+    p2 = "http://poolu:poolpw@pool.example.io:10002"
+    now = _time.time()
+    hs.record_proxy_failure(transport_module._proxy_member_hash(p1), now=now, error="direct_http_403")
+    hs.record_proxy_failure(transport_module._proxy_member_hash(p2), now=now, error="direct_http_403")
+
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    fs = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs,
+        pool_size=3,
+        direct_cf_rotations=2,
+    )
+
+    res = transport.fetch("https://www.whoscored.com/Matches/306/Live")
+
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert seen == ["http://poolu:poolpw@pool.example.io:10000"]
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert len(fs.get_calls) == 1

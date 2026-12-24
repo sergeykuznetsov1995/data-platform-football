@@ -105,6 +105,27 @@ from .transport import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_CONSECUTIVE_CF_FAILURES = 3
+MAX_CONSECUTIVE_CF_FAILURES_ENV = "WHOSCORED_MAX_CONSECUTIVE_CF_FAILURES"
+
+
+def _max_consecutive_cf_failures_from_env() -> int:
+    raw = os.environ.get(MAX_CONSECUTIVE_CF_FAILURES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_MAX_CONSECUTIVE_CF_FAILURES
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_CONSECUTIVE_CF_FAILURES
+    return value if value >= 0 else DEFAULT_MAX_CONSECUTIVE_CF_FAILURES
+
+
+def _is_cf_or_browser_challenge_failure(exc: WhoScoredTransportError) -> bool:
+    return isinstance(exc, CloudflareChallenge) or (
+        exc.retryable
+        and exc.kind in {FailureKind.CLOUDFLARE, FailureKind.BROWSER}
+    )
+
 
 def _is_lower_sha256(value: str) -> bool:
     return len(value) == 64 and all(
@@ -3222,7 +3243,9 @@ class WhoScoredIngestService:
         failure_rows: list[dict[str, Any]] = []
         failure_outcomes: list[tuple[str, str]] = []
         proxy_down: Optional[ProxyUnavailable] = None
-        for candidate in candidates:
+        max_cf_streak = _max_consecutive_cf_failures_from_env()
+        consecutive_cf_failures = 0
+        for idx, candidate in enumerate(candidates):
             target = match_page_target(candidate.game_id)
             response: Optional[TransportResponse] = None
             raw_uri: Optional[str] = None
@@ -3316,6 +3339,7 @@ class WhoScoredIngestService:
                 except ValueError as exc:
                     raise WhoScoredParseError(str(exc)) from exc
                 pending.append((commit, parsed))
+                consecutive_cf_failures = 0
             except WhoScoredTransportError as exc:
                 source_match_unavailable = (
                     exc.kind is FailureKind.CONTENT
@@ -3435,7 +3459,25 @@ class WhoScoredIngestService:
                         result.errors.append(f"game {candidate.game_id}: {exc}")
                     else:
                         failure_outcomes.append((state, str(candidate.game_id)))
+                if _is_cf_or_browser_challenge_failure(exc):
+                    consecutive_cf_failures += 1
+                    if max_cf_streak > 0 and consecutive_cf_failures >= max_cf_streak:
+                        remaining = len(candidates) - (idx + 1)
+                        if remaining > 0:
+                            logger.warning(
+                                "WhoScored stopping match batch early for %s after %d "
+                                "consecutive Cloudflare/browser failures "
+                                "(%d/%d candidates left untouched)",
+                                self.scope.spec,
+                                consecutive_cf_failures,
+                                remaining,
+                                len(candidates),
+                            )
+                        break
+                else:
+                    consecutive_cf_failures = 0
             except WhoScoredParseError as exc:
+                consecutive_cf_failures = 0
                 attempt_no = int(candidate.attempt_no)
                 truncated = isinstance(exc, WhoScoredTruncatedMatchError)
                 state = "parse_failed"
@@ -4028,7 +4070,9 @@ class WhoScoredIngestService:
         parser_replays = self.repository.list_profile_parser_replays(
             selected_player_ids
         )
-        for player_id in selected_player_ids:
+        max_cf_streak = _max_consecutive_cf_failures_from_env()
+        consecutive_cf_failures = 0
+        for idx, player_id in enumerate(selected_player_ids):
             target = profile_page_target(player_id)
             parsed_holder: dict[str, Any] = {}
 
@@ -4158,8 +4202,26 @@ class WhoScoredIngestService:
                             failure_outcomes.append(("not_available", failure_batch_id))
                     else:
                         failure_outcomes.append((state, str(player_id)))
+                if _is_cf_or_browser_challenge_failure(exc):
+                    consecutive_cf_failures += 1
+                    if max_cf_streak > 0 and consecutive_cf_failures >= max_cf_streak:
+                        remaining = len(selected_player_ids) - (idx + 1)
+                        if remaining > 0:
+                            logger.warning(
+                                "WhoScored stopping profile batch early for %s after %d "
+                                "consecutive Cloudflare/browser failures "
+                                "(%d/%d candidates left untouched)",
+                                self.scope.spec,
+                                consecutive_cf_failures,
+                                remaining,
+                                len(selected_player_ids),
+                            )
+                        break
+                else:
+                    consecutive_cf_failures = 0
                 continue
 
+            consecutive_cf_failures = 0
             try:
                 parsed = parsed_holder["profile"]
                 profile = dict(parsed.profiles.rows[0])

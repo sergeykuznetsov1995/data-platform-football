@@ -5598,3 +5598,195 @@ def test_exhausted_empty_http_200_records_retryable_not_parse_failed_across_enti
     assert profile_res.status == "retryable"
     assert profile_res.errors == []
     assert repository.profile_failures[-1]["state"] == "retryable"
+
+
+def _make_match_candidates(ids):
+    return [
+        MatchCandidate(
+            game_id=gid,
+            league="INT-World Cup",
+            season="2026",
+            game=f"Home-{gid}-Away",
+            kickoff=datetime(2026, 11, 28),
+            status=6,
+            match_is_opta=True,
+        )
+        for gid in ids
+    ]
+
+
+def _make_browser_cf_err(url, *, kind=FailureKind.BROWSER):
+    if kind is FailureKind.CLOUDFLARE:
+        return CloudflareChallenge(
+            "Cloudflare challenge not solved",
+            url=url,
+            route=TransportRoute.DIRECT_FLARESOLVERR,
+            status_code=403,
+        )
+    return WhoScoredTransportError(
+        "FlareSolverr HTTP 500: Timeout after 45.0 seconds.",
+        kind=kind,
+        url=url,
+        route=TransportRoute.DIRECT_FLARESOLVERR,
+        retryable=True,
+    )
+
+
+def test_sync_matches_stops_early_after_three_consecutive_cf_browser_failures(tmp_path):
+    service, repository, _ = _service(tmp_path)
+    repository.list_match_candidates = lambda *_a, **_k: _make_match_candidates(
+        [1, 2, 3, 4, 5, 6]
+    )
+    fetched_ids = []
+    outcomes = {
+        1: "ok",
+        2: _make_browser_cf_err("https://www.whoscored.com/Matches/2/Live", kind=FailureKind.BROWSER),
+        3: _make_browser_cf_err("https://www.whoscored.com/Matches/3/Live", kind=FailureKind.CLOUDFLARE),
+        4: _make_browser_cf_err("https://www.whoscored.com/Matches/4/Live", kind=FailureKind.BROWSER),
+        5: "ok",
+        6: "ok",
+    }
+
+    def fake_fetch(target, validator=None, **_kwargs):
+        gid = int(target.canonical_url.split("/Matches/")[1].split("/")[0])
+        fetched_ids.append(gid)
+        outcome = outcomes[gid]
+        if isinstance(outcome, Exception):
+            raise outcome
+        resp = TransportResponse(
+            url=target.canonical_url,
+            content=b"<html>ok</html>",
+            status_code=200,
+            headers={},
+            route=TransportRoute.DIRECT_HTTP,
+            sha256="a" * 64,
+            wire_bytes=15,
+        )
+        # Bypass HTML parser with a minimal valid match commit via stub below.
+        if validator is not None:
+            validator(resp)
+        return resp, f"s3://raw/{gid}"
+
+    import scrapers.whoscored.service as svc_mod
+    from unittest.mock import patch
+
+    def fake_parse(_html, *, scope, game_id, game):
+        class _Ds:
+            def __init__(self):
+                self.rows = []
+                self.status = DatasetStatus.AVAILABLE
+                self.row_count = 0
+
+        class _Parsed:
+            events = _Ds()
+            lineups = _Ds()
+            datasets = {}
+            event_types = ()
+            parser_version = "v-test"
+
+        return _Parsed()
+
+    service._fetch = fake_fetch
+    repository.validate_match_commit = lambda _commit: None
+    with patch.object(svc_mod, "parse_match_html", side_effect=fake_parse):
+        result = service.sync_matches(lane="history")
+
+    assert fetched_ids == [1, 2, 3, 4]
+    assert result.succeeded == 1
+    assert result.retryable == ["2", "3", "4"]
+    assert len(repository.failures) == 3
+    assert all(f.state == "retryable" for f in repository.failures)
+
+
+def test_sync_matches_resets_cf_streak_on_success_and_allows_disable_via_env(
+    tmp_path, monkeypatch
+):
+    import scrapers.whoscored.service as svc_mod
+    from unittest.mock import patch
+
+    def fake_parse(_html, *, scope, game_id, game):
+        class _Ds:
+            def __init__(self):
+                self.rows = []
+                self.status = DatasetStatus.AVAILABLE
+                self.row_count = 0
+
+        class _Parsed:
+            events = _Ds()
+            lineups = _Ds()
+            datasets = {}
+            event_types = ()
+            parser_version = "v-test"
+
+        return _Parsed()
+
+    def run_case(ids, outcomes):
+        service, repository, _ = _service(tmp_path)
+        repository.list_match_candidates = lambda *_a, **_k: _make_match_candidates(ids)
+        fetched_ids = []
+
+        def fake_fetch(target, validator=None, **_kwargs):
+            gid = int(target.canonical_url.split("/Matches/")[1].split("/")[0])
+            fetched_ids.append(gid)
+            outcome = outcomes[gid]
+            if isinstance(outcome, Exception):
+                raise outcome
+            resp = TransportResponse(
+                url=target.canonical_url,
+                content=b"<html>ok</html>",
+                status_code=200,
+                headers={},
+                route=TransportRoute.DIRECT_HTTP,
+                sha256="b" * 64,
+                wire_bytes=15,
+            )
+            if validator is not None:
+                validator(resp)
+            return resp, f"s3://raw/{gid}"
+
+        service._fetch = fake_fetch
+        repository.validate_match_commit = lambda _commit: None
+        with patch.object(svc_mod, "parse_match_html", side_effect=fake_parse):
+            service.sync_matches(lane="history")
+        return fetched_ids
+
+    monkeypatch.delenv(svc_mod.MAX_CONSECUTIVE_CF_FAILURES_ENV, raising=False)
+    fetched_reset = run_case(
+        [1, 2, 3, 4, 5],
+        {
+            1: _make_browser_cf_err("u1"),
+            2: _make_browser_cf_err("u2"),
+            3: "ok",
+            4: _make_browser_cf_err("u4"),
+            5: _make_browser_cf_err("u5"),
+        },
+    )
+    assert fetched_reset == [1, 2, 3, 4, 5]
+
+    monkeypatch.setenv(svc_mod.MAX_CONSECUTIVE_CF_FAILURES_ENV, "0")
+    fetched_disabled = run_case(
+        [1, 2, 3, 4],
+        {i: _make_browser_cf_err(f"u{i}") for i in (1, 2, 3, 4)},
+    )
+    assert fetched_disabled == [1, 2, 3, 4]
+
+
+def test_collect_profile_pages_stops_early_after_three_consecutive_cf_browser_failures(
+    tmp_path,
+):
+    service, repository, _ = _service(tmp_path)
+    repository.profile_candidates = [10, 11, 12, 13, 14]
+    fetched_ids = []
+
+    def fake_fetch(target, **_kwargs):
+        pid = int(target.canonical_url.split("/Players/")[1].split("/")[0])
+        fetched_ids.append(pid)
+        raise _make_browser_cf_err(target.canonical_url, kind=FailureKind.BROWSER)
+
+    service._fetch = fake_fetch
+    result = service.sync_profiles(limit=5)
+
+    assert fetched_ids == [10, 11, 12]
+    assert result.retryable == ["10", "11", "12"]
+    assert len(repository.profile_failures) == 3
+    assert all(f["state"] == "retryable" for f in repository.profile_failures)

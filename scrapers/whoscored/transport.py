@@ -2071,8 +2071,6 @@ class WhoScoredTransport:
                 if _proxy_member_hash(proxy.http_url) in bad_hashes:
                     excluded.add(proxy.http_url)
         rotated = self._rotate_pool_proxy(excluded, reason=reason)
-        if not rotated and excluded != unsolved_set:
-            rotated = self._rotate_pool_proxy(unsolved_set, reason=reason)
         if not rotated:
             return False
         _UNSOLVED_CHALLENGE_MEMBERS[old_member] = now
