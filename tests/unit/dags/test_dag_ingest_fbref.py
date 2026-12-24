@@ -54,6 +54,7 @@ class TestFBrefCurrentTopology:
             "shard_size",
             "wave_deadline_seconds",
             "max_batches",
+            "camoufox_profile",
         }
         source = Path(module.__file__).read_text(encoding="utf-8")
         assert "LEAGUES" not in source
@@ -76,6 +77,8 @@ class TestFBrefCurrentTopology:
         assert params["max_batches"].default is None
         assert params["max_batches"]._kw["minimum"] == 1
         assert params["max_batches"]._kw["maximum"] == 80
+        # Empty is the production browser launch (#2823).
+        assert params["camoufox_profile"].default == ""
 
         initialize = tasks["initialize_run"]
         assert initialize.python_callable.__name__ == "initialize_fbref_run"
@@ -337,6 +340,41 @@ def test_native_params_override_and_null_auto(loaded_dag):
         loaded_dag, conf={"wave_deadline_seconds": None, "max_batches": None}
     )
     assert (result["max_batches"], result["deadline_seconds"]) == (9, 10800)
+
+
+@pytest.mark.unit
+def test_camoufox_profile_renders_from_conf_and_defaults_to_nothing(loaded_dag):
+    """A manual run selects the warm-up launch profile with its conf; every
+    other run renders the empty default, which is the production launch."""
+
+    from types import SimpleNamespace
+    from jinja2 import StrictUndefined
+    from jinja2.nativetypes import NativeEnvironment
+
+    module, tasks = loaded_dag
+    dag_kwargs = module.dag._dag_kwargs
+    env = NativeEnvironment(undefined=StrictUndefined)
+    env.globals.update(dag_kwargs["user_defined_macros"])
+    template = env.from_string(
+        tasks["run_live_waves"].op_kwargs["camoufox_profile"]
+    )
+    defaults = {
+        name: param.default for name, param in dag_kwargs["params"].items()
+    }
+
+    def render(conf):
+        return template.render(
+            dag_run=SimpleNamespace(conf=conf), params=defaults
+        )
+
+    assert render({}) == ""
+    assert render({"camoufox_profile": "webrtc"}) == "webrtc"
+    # The other tasks never see the profile.
+    assert all(
+        "camoufox_profile" not in task.op_kwargs
+        for task_id, task in tasks.items()
+        if task_id != "run_live_waves"
+    )
 
 
 @pytest.mark.unit

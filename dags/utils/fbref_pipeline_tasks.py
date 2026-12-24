@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -117,6 +118,11 @@ DEFAULT_FBREF_ACCEPTANCE_OUTPUT_ROOT = (
     "/opt/airflow/logs/fbref_acceptance"
 )
 FBREF_RAW_BASELINE_FILENAME = "raw_inventory_before.json"
+# Opt-in Camoufox warm-up launch profile for a manual experiment (#2823),
+# passed to the live runner and read by scrapers.fbref.camoufox_fetch.
+FBREF_CAMOUFOX_PROFILE_ENV = "FBREF_CAMOUFOX_WARMUP_PROFILE"
+FBREF_MAX_CAMOUFOX_PROFILE_LENGTH = 64
+_CAMOUFOX_PROFILE_RE = re.compile(r"[a-z0-9_]+(?:,[a-z0-9_]+)*")
 
 
 class _LiveRunnerTermination(SystemExit):
@@ -272,8 +278,39 @@ def _legacy_scraper_python() -> str:
     return str(path)
 
 
-def _live_runner_environment() -> dict[str, str]:
-    """Return inherited runtime settings with one fixed child import root."""
+def _normalize_camoufox_profile(value: object) -> str:
+    """Accept a comma-separated list of profile names, or nothing at all.
+
+    Only the shape is checked here; the transport keeps the allowlist of
+    names and refuses an unknown one before any browser starts.
+    """
+
+    if value is None:
+        return ""
+    # Only a string can carry the conf value; nothing else counts as empty.
+    text = value.strip() if isinstance(value, str) else None
+    if text == "":
+        return ""
+    if (
+        text is None
+        or len(text) > FBREF_MAX_CAMOUFOX_PROFILE_LENGTH
+        or not _CAMOUFOX_PROFILE_RE.fullmatch(text)
+    ):
+        raise ValueError(
+            "camoufox_profile must be a comma-separated list of "
+            f"lowercase names of at most {FBREF_MAX_CAMOUFOX_PROFILE_LENGTH} "
+            "characters"
+        )
+    return text
+
+
+def _live_runner_environment(camoufox_profile: str = "") -> dict[str, str]:
+    """Return inherited runtime settings with one fixed child import root.
+
+    The warm-up launch profile is always written, empty included: an
+    inherited container value can never switch the production launch on its
+    own. Only the DAG conf decides.
+    """
 
     environment = dict(os.environ)
     # The isolated legacy venv does not inherit the scheduler interpreter's
@@ -281,6 +318,9 @@ def _live_runner_environment() -> dict[str, str]:
     # never trust a host/container PYTHONPATH or weaken safe-path handling.
     environment["PYTHONPATH"] = LIVE_WAVES_PYTHONPATH
     environment["PYTHONSAFEPATH"] = "1"
+    environment[FBREF_CAMOUFOX_PROFILE_ENV] = _normalize_camoufox_profile(
+        camoufox_profile
+    )
     return environment
 
 # Current-scope source SLAs.  ControlStore.get_run_summary owns the target
@@ -2380,7 +2420,7 @@ def _terminate_process_group(
 
 
 def _spawn_live_runner(
-    command, lifecycle: _LiveRunnerLifecycle
+    command, lifecycle: _LiveRunnerLifecycle, camoufox_profile: str = ""
 ) -> None:
     """Populate caller-owned state before arming cancellation exceptions."""
 
@@ -2396,7 +2436,7 @@ def _spawn_live_runner(
         raise _LiveRunnerTermination(pending_signum)
     lifecycle.process = subprocess.Popen(
         command,
-        env=_live_runner_environment(),
+        env=_live_runner_environment(camoufox_profile),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -2428,6 +2468,7 @@ def run_fbref_live_waves(
     domain_interval_seconds=DEFAULT_DOMAIN_INTERVAL_SECONDS,
     max_batches: int = FBREF_MAX_LIVE_BATCHES,
     deadline_seconds: float = 0,
+    camoufox_profile: str = "",
 ) -> dict:
     """Run all bounded live batches in one warm, unforked subprocess."""
 
@@ -2438,6 +2479,8 @@ def run_fbref_live_waves(
         shard_size=shard_size,
     )
     normalized_batches = _normalize_live_batch_count(max_batches)
+    # Refuse a malformed conf value before any control run is claimed.
+    camoufox_profile = _normalize_camoufox_profile(camoufox_profile)
     if run_type == "backfill":
         if dag_id != "dag_fbref_history_controller":
             raise RuntimeError("Legacy history runner is retired")
@@ -2519,7 +2562,7 @@ def run_fbref_live_waves(
             # outer exception table. Lifecycle state is caller-owned, so a
             # signal on an inner TimeoutExpired-handler boundary still reaches
             # the one cleanup path below.
-            _spawn_live_runner(command, lifecycle)
+            _spawn_live_runner(command, lifecycle, camoufox_profile)
             process = lifecycle.process
             process_group_id = lifecycle.process_group_id
             if process is None or process_group_id is None:

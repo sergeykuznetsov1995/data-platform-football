@@ -2731,6 +2731,124 @@ def test_live_waves_use_one_process_group_for_all_batches(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, ""),
+        ("", ""),
+        ("  ", ""),
+        ("webrtc", "webrtc"),
+        (" webrtc,webrtc ", "webrtc,webrtc"),
+        ("w" * 64, "w" * 64),
+    ],
+)
+def test_camoufox_profile_accepts_a_list_of_lowercase_names(value, expected):
+    assert fbref_pipeline_tasks._normalize_camoufox_profile(value) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    [
+        "webrtc;rm -rf /",
+        "stealth mode",
+        "WebRTC",
+        "webrtc,",
+        ",webrtc",
+        "webrtc,,x",
+        "webrtc, webrtc",
+        "w" * 65,
+        7,
+        0,
+        False,
+        ["webrtc"],
+        {},
+        True,
+    ],
+)
+def test_camoufox_profile_rejects_anything_else(value):
+    with pytest.raises(ValueError, match="camoufox_profile"):
+        fbref_pipeline_tasks._normalize_camoufox_profile(value)
+
+
+@pytest.mark.unit
+def test_live_runner_launch_profile_is_never_inherited(monkeypatch):
+    """The child always gets the conf value, empty included: a value left in
+    the container environment can never switch the production launch."""
+
+    monkeypatch.setenv(
+        fbref_pipeline_tasks.FBREF_CAMOUFOX_PROFILE_ENV, "webrtc"
+    )
+
+    environment = fbref_pipeline_tasks._live_runner_environment()
+    assert environment[fbref_pipeline_tasks.FBREF_CAMOUFOX_PROFILE_ENV] == ""
+
+    environment = fbref_pipeline_tasks._live_runner_environment("webrtc,webrtc")
+    assert (
+        environment[fbref_pipeline_tasks.FBREF_CAMOUFOX_PROFILE_ENV]
+        == "webrtc,webrtc"
+    )
+    with pytest.raises(ValueError, match="camoufox_profile"):
+        fbref_pipeline_tasks._live_runner_environment("webrtc;rm")
+
+
+@pytest.mark.unit
+def test_live_wave_wrapper_hands_the_launch_profile_to_the_runner(monkeypatch):
+    captured = {}
+
+    class Process:
+        pid = 1234
+        returncode = 0
+
+        def communicate(self, *, timeout=None):
+            return (
+                'FBREF_LIVE_WAVES_RESULT:{"batches": 0, "frontier_closed": true}\n',
+                "",
+            )
+
+    def popen(command, **kwargs):
+        captured["env"] = kwargs["env"]
+        return Process()
+
+    spawn = MagicMock(side_effect=popen)
+    monkeypatch.setattr(fbref_pipeline_tasks.subprocess, "Popen", spawn)
+    monkeypatch.setattr(
+        fbref_pipeline_tasks, "_process_group_exists", lambda _pgid: False
+    )
+    common = dict(
+        airflow_run_id="manual__launch_profile",
+        dag_id="dag_ingest_fbref",
+        worker_id="current-live",
+        page_kinds=["match"],
+        run_type="current",
+        request_limit=4096,
+        byte_limit_mb=2048,
+        shard_size=25,
+        max_batches=1,
+    )
+    name = fbref_pipeline_tasks.FBREF_CAMOUFOX_PROFILE_ENV
+
+    fbref_pipeline_tasks.run_fbref_live_waves(**common)
+    fbref_pipeline_tasks.run_fbref_live_waves(camoufox_profile="webrtc", **common)
+    assert [call.kwargs["env"][name] for call in spawn.call_args_list] == [
+        "", "webrtc",
+    ]
+    assert all(
+        call.kwargs["env"]["PYTHONPATH"]
+        == fbref_pipeline_tasks.LIVE_WAVES_PYTHONPATH
+        for call in spawn.call_args_list
+    )
+
+    # A malformed conf value fails the task before any runner is spawned.
+    spawn.reset_mock()
+    with pytest.raises(ValueError, match="camoufox_profile"):
+        fbref_pipeline_tasks.run_fbref_live_waves(
+            camoufox_profile="stealth; mode", **common
+        )
+    spawn.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     "parent_pythonpath",
     (None, "/tmp/untrusted-fbref-pythonpath"),
     ids=("empty", "hostile"),

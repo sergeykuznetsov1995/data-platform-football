@@ -108,7 +108,8 @@ _CHALLENGE_SHELL_FACTS_JS = """() => {
   return {
     cType: opt && typeof opt.cType === 'string' ? opt.cType : null,
     cvId: opt && /^\\d{1,20}$/.test(String(opt.cvId)) ? String(opt.cvId) : null,
-    stageTitle: text('#challenge-stage .spacer-title, .spacer-title, h1'),
+    optKeys: opt && typeof opt === 'object' ? Object.keys(opt).slice(0, 40) : null,
+    stageTitle: text('.spacer-title') || text('#challenge-stage h1') || text('h1'),
     errorText: ['#challenge-error-text', '.cf-error-code']
       .map(text).filter(Boolean).join(' | '),
     containers: Array.from(document.querySelectorAll('.cf-turnstile'))
@@ -142,6 +143,54 @@ _DIAGNOSTIC_IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _DIAGNOSTIC_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{16,}")
 _DIAGNOSTIC_ERROR_CODE_RE = re.compile(r"\b(\d{3,7})\b")
 _DIAGNOSTIC_FIREFOX_RE = re.compile(r"Firefox/(\d+)")
+_DIAGNOSTIC_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,23}")
+# A word a challenge reply may carry into the log: lowercase, no dot and
+# no colon, so no address and no dotted host can pass as one.
+_DIAGNOSTIC_WORD_RE = re.compile(r"[a-z][a-z0-9_-]{0,23}")
+_DIAGNOSTIC_HEX_ID_RE = re.compile(r"[0-9a-f]{8,}")
+# Site challenge replies kept as shapes per attempt, and the largest body
+# read for that.
+_CHALLENGE_REPLY_LIMIT = 4
+_CHALLENGE_REPLY_BYTES_LIMIT = 262144
+
+# One sample of the interstitial per poll. The challenge type is a word from
+# a fixed vocabulary (managed, non-interactive, interactive); it can be gone
+# by the time the attempt ends.
+_CHALLENGE_STAGE_FACTS_JS = """() => {
+  const el = document.querySelector('.spacer-title')
+    || document.querySelector('#challenge-stage h1') || document.querySelector('h1');
+  const opt = globalThis._cf_chl_opt;
+  const cType = opt && typeof opt.cType === 'string' && /^[a-z-]{1,24}$/.test(opt.cType)
+    ? opt.cType : null;
+  return {stage: el ? (el.innerText || el.textContent || '') : null, cType};
+}"""
+
+# Opt-in warm-up launch profiles (#2823), named by FBREF_CAMOUFOX_WARMUP_PROFILE
+# (comma-separated; every browser start takes the next one). Unset or empty is
+# the production launch, unchanged.
+WARMUP_LAUNCH_PROFILE_ENV = "FBREF_CAMOUFOX_WARMUP_PROFILE"
+
+# The metered preferences leave Firefox without an RTCPeerConnection at all
+# (media.peerconnection.enabled=false). A desktop Firefox always has one, so
+# the missing API is an easy way to tell this browser from a person's. The
+# profile brings the API back through Camoufox's own switch, and the ICE
+# guards keep it from opening one socket below the routing. Checked on the
+# pinned build: the page sees only the candidates Camoufox makes up for the
+# exit address, real gathering never starts, and the browser tree opens no
+# UDP or outbound TCP socket.
+WARMUP_LAUNCH_PROFILES = {
+    "webrtc": {
+        "launch": {"block_webrtc": False},
+        "prefs": {
+            "media.peerconnection.enabled": True,
+            "media.peerconnection.ice.proxy_only": True,
+            "media.peerconnection.ice.no_host": True,
+            "media.peerconnection.ice.default_address_only": True,
+            "media.peerconnection.ice.tcp": False,
+            "media.peerconnection.ice.link_local": False,
+        },
+    },
+}
 
 _HTTP_HANDOFF_HEADER_NAMES = (
     "accept",
@@ -336,6 +385,86 @@ def _diagnostic_box(mapping: object) -> Optional[list]:
     if not (0 <= width <= 100000 and 0 <= height <= 100000):
         return None
     return [width, height]
+
+
+def _diagnostic_shape(value: object, depth: int = 0) -> object:
+    """Keys and short scalars of a challenge-flow document.
+
+    A string stays only as a short lowercase word (``success``, ``reload``):
+    addresses, tokens, identifiers and hex request ids all become ``<s>``.
+    A number stays only below ten million. A list is shown by its first
+    element only.
+    """
+
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value if abs(value) < 10 ** 7 else "<n>"
+    if isinstance(value, str):
+        if (
+            len(value) <= 24
+            and _DIAGNOSTIC_WORD_RE.fullmatch(value)
+            and not _DIAGNOSTIC_IPV4_RE.search(value)
+            and not _DIAGNOSTIC_LONG_TOKEN_RE.search(value)
+            and not _DIAGNOSTIC_HEX_ID_RE.fullmatch(value)
+        ):
+            return value
+        return "<s>"
+    if depth >= 3:
+        return "<...>"
+    if isinstance(value, list):
+        return [_diagnostic_shape(value[0], depth + 1)] if value else []
+    if isinstance(value, dict):
+        return {
+            key if _DIAGNOSTIC_KEY_RE.fullmatch(key) else "<k>": (
+                _diagnostic_shape(item, depth + 1)
+            )
+            for key, item in list(value.items())[:24]
+        }
+    return "<s>"
+
+
+def _warmup_launch_profiles(raw: object) -> list:
+    """Profile names from an environment value; empty is the production launch.
+
+    Only names from the allowlist pass. An unknown value is refused before a
+    browser starts and is never replaced by the production launch.
+    """
+
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    names = [name.strip() for name in text.split(",")]
+    unknown = [name for name in names if name not in WARMUP_LAUNCH_PROFILES]
+    if unknown:
+        raise ValueError(
+            "unknown FBref Camoufox warm-up launch profile: "
+            + ", ".join(repr(name[:32]) for name in unknown[:3])
+        )
+    return names
+
+
+def warmup_launch_preferences(
+    metered: bool, launch_profile: Optional[str]
+) -> tuple:
+    """Firefox preferences and Camoufox options for one warm-up launch.
+
+    ``metered`` selects the production network preferences. A profile is
+    looked up in the allowlist and may only add to or override them.
+    """
+
+    if launch_profile is not None and launch_profile not in WARMUP_LAUNCH_PROFILES:
+        raise ValueError(
+            "unknown FBref Camoufox warm-up launch profile: "
+            + repr(str(launch_profile)[:32])
+        )
+    prefs: Dict[str, object] = dict(FIREFOX_METERED_NETWORK_PREFS) if metered else {}
+    options: Dict[str, object] = {}
+    if launch_profile is not None:
+        profile = WARMUP_LAUNCH_PROFILES[launch_profile]
+        prefs.update(profile["prefs"])
+        options.update(profile["launch"])
+    return prefs, options
 
 
 def _cf_ray_colo(value: object) -> Optional[str]:
@@ -752,6 +881,12 @@ class CamoufoxFbrefTransport:
         self._network_requests_started = 0
         self._billed_traffic: Dict[str, object] = {}
         self._browser_start_attempts = 0
+        # Opt-in launch profiles for a warm-up experiment (#2823); an empty
+        # list is the production launch.
+        self._launch_profiles = _warmup_launch_profiles(
+            os.environ.get(WARMUP_LAUNCH_PROFILE_ENV)
+        )
+        self._launch_profile_name: Optional[str] = None
         self._browser_watchdog_kills = 0
         self._navigation_attempts = 0
         self._budget_blocked_count = 0
@@ -851,6 +986,9 @@ class CamoufoxFbrefTransport:
         self._attempt_document_statuses: list = []
         self._attempt_document_facts: list = []
         self._attempt_challenge_http: Dict[str, int] = {}
+        self._attempt_challenge_timeline: list = []
+        self._attempt_challenge_replies: list = []
+        self._attempt_challenge_issued = 0
         self._last_solve_diagnostics: Optional[dict] = None
         # Env-tunables: script blocking + page-count restart
         # (Firefox memory creep on 380+-page backfills). A restart costs a
@@ -948,6 +1086,17 @@ class CamoufoxFbrefTransport:
             f"{username}:{password}".encode("ascii")
         ).decode("ascii")
         return f"Basic {encoded}"
+
+    def _next_launch_profile(self) -> Optional[str]:
+        """The opt-in profile of this browser start, cycling through the list."""
+
+        if not self._launch_profiles:
+            self._launch_profile_name = None
+            return None
+        self._launch_profile_name = self._launch_profiles[
+            (self._browser_start_attempts - 1) % len(self._launch_profiles)
+        ]
+        return self._launch_profile_name
 
     def _start(self) -> None:
         # Headers are fingerprint facts from one exact browser/proxy session.
@@ -1083,14 +1232,17 @@ class CamoufoxFbrefTransport:
             kwargs["geoip"] = geoip  # locale/timezone matched to exit IP
         elif geoip:
             kwargs["geoip"] = geoip
-        if (
+        launch_prefs, launch_options = warmup_launch_preferences(
             self._max_network_requests is not None
-            or self._max_network_bytes is not None
-        ):
+            or self._max_network_bytes is not None,
+            self._next_launch_profile(),
+        )
+        if launch_prefs:
             # Firefox otherwise follows an HTTP 3xx without re-entering the
             # route handler.  Zero makes that navigation fail closed; JS/meta
             # navigations are new requests and are admitted by _maybe_block.
-            kwargs["firefox_user_prefs"] = FIREFOX_METERED_NETWORK_PREFS.copy()
+            kwargs["firefox_user_prefs"] = launch_prefs
+        kwargs.update(launch_options)
         # The launch itself is unbounded (see BROWSER_START_TIMEOUT_S), so kill
         # the browser it spawned if it overruns: Playwright then raises out of
         # the launch and the caller rotates onto a fresh exit IP.
@@ -2109,10 +2261,11 @@ class CamoufoxFbrefTransport:
         """
 
         facts: dict = {
-            "c_type": None, "cv_id": None, "stage_title": None,
-            "error_code": None, "error_text": None, "containers": [],
-            "widgets": [], "ua_firefox": None, "webdriver": None,
-            "timezone": None, "cookie_names": [],
+            "c_type": None, "cv_id": None, "opt_keys": None,
+            "stage_title": None, "error_code": None, "error_text": None,
+            "containers": [], "widgets": [], "ua_firefox": None,
+            "webdriver": None, "timezone": None, "cookie_names": [],
+            "replies": [], "issued_replies": 0,
         }
         try:
             shell = self._page.evaluate(_CHALLENGE_SHELL_FACTS_JS)
@@ -2131,6 +2284,15 @@ class CamoufoxFbrefTransport:
                     if isinstance(shell.get("cvId"), str) and shell["cvId"].isdigit()
                     else None
                 ),
+                "opt_keys": [
+                    key
+                    if _DIAGNOSTIC_KEY_RE.fullmatch(key)
+                    and not _DIAGNOSTIC_IPV4_RE.search(key)
+                    and not _DIAGNOSTIC_LONG_TOKEN_RE.search(key)
+                    else "<k>"
+                    for key in (shell.get("optKeys") or [])[:40]
+                    if isinstance(key, str) and 1 <= len(key) <= 40
+                ],
                 "stage_title": _diagnostic_text(shell.get("stageTitle"), 120),
                 "error_code": code.group(1) if code else None,
                 "error_text": _diagnostic_text(error_text, 160),
@@ -2148,6 +2310,20 @@ class CamoufoxFbrefTransport:
                         "size": _diagnostic_text(container.get("size"), 16),
                         "box": _diagnostic_box(container),
                     })
+        # The interstitial can drop its options object before the attempt ends.
+        if facts["c_type"] is None:
+            for point in reversed(self._attempt_challenge_timeline):
+                if point.get("c_type"):
+                    facts["c_type"] = point["c_type"]
+                    break
+        facts["widgets"] = self._challenge_widget_facts()
+        facts["replies"] = list(self._attempt_challenge_replies)
+        facts["issued_replies"] = self._attempt_challenge_issued
+        return facts
+
+    def _challenge_frames(self):
+        """The Cloudflare frames of the page now, with their hostnames."""
+
         try:
             frames = list(self._page.frames)
         except Exception:  # noqa: BLE001 — frames can detach mid-navigation
@@ -2155,29 +2331,82 @@ class CamoufoxFbrefTransport:
         for frame in frames:
             try:
                 host = _diagnostic_hostname(getattr(frame, "url", None))
-                if host not in _CHALLENGE_FRAME_HOSTS:
-                    continue
+            except Exception:  # noqa: BLE001 — a detached frame is not a fact
+                continue
+            if host in _CHALLENGE_FRAME_HOSTS:
+                yield frame, host
+
+    def _challenge_frame_box(self, frame) -> Optional[list]:
+        """``[width, height]`` of a challenge frame's rendered body."""
+
+        try:
+            box = frame.locator("body").bounding_box()
+        except Exception:  # noqa: BLE001 — frame can detach mid-read
+            box = None
+        if not box:
+            return None
+        return _diagnostic_box({"width": box["width"], "height": box["height"]})
+
+    def _challenge_frame_facts(self) -> list:
+        """Cloudflare frames on the page now: host and rendered size only.
+
+        One layout read per frame, from Playwright's isolated world: between
+        the polls no script runs inside the challenge frame.
+        """
+
+        facts = []
+        for frame, host in self._challenge_frames():
+            box = self._challenge_frame_box(frame)
+            facts.append({"host": host, "rendered": box is not None, "box": box})
+            if len(facts) >= 3:
+                break
+        return facts
+
+    def _challenge_widget_facts(self) -> list:
+        """Cloudflare frames on the page now, with what each one shows."""
+
+        widgets = []
+        for frame, host in self._challenge_frames():
+            try:
                 widget = frame.evaluate(_CHALLENGE_WIDGET_FACTS_JS)
                 widget = widget if isinstance(widget, dict) else {}
-                try:
-                    box = frame.locator("body").bounding_box()
-                except Exception:  # noqa: BLE001 — frame can detach mid-read
-                    box = None
-                facts["widgets"].append({
+                box = self._challenge_frame_box(frame)
+                widgets.append({
                     "host": host,
                     "rendered": box is not None,
-                    "box": _diagnostic_box(
-                        {"width": box["width"], "height": box["height"]}
-                    ) if box else None,
+                    "box": box,
                     "checkbox": widget.get("checkbox") is True,
                     "text": _diagnostic_text(widget.get("text"), 120),
                     "size": _diagnostic_box(widget),
                 })
             except Exception:  # noqa: BLE001 — a detached frame is not a fact
                 continue
-            if len(facts["widgets"]) >= 3:
+            if len(widgets) >= 3:
                 break
-        return facts
+        return widgets
+
+    def _note_challenge_timeline_point(self, polls: int) -> None:
+        """Remember each change of the interstitial while the attempt waits."""
+
+        try:
+            sample = self._page.evaluate(_CHALLENGE_STAGE_FACTS_JS)
+            sample = sample if isinstance(sample, dict) else {}
+            point = {
+                "poll": polls,
+                "stage": _diagnostic_text(sample.get("stage"), 80),
+                "c_type": _diagnostic_text(sample.get("cType"), 24),
+                "frames": self._challenge_frame_facts(),
+            }
+        except Exception:  # noqa: BLE001 — page may be closing
+            return
+        timeline = self._attempt_challenge_timeline
+        previous = timeline[-1] if timeline else None
+        if len(timeline) < 12 and (
+            previous is None
+            or (previous["stage"], previous["c_type"], previous["frames"])
+            != (point["stage"], point["c_type"], point["frames"])
+        ):
+            timeline.append(point)
 
     def _note_document_status(self, req, response) -> None:
         """HTTP statuses of this attempt's document responses (diagnostics)."""
@@ -2270,6 +2499,8 @@ class CamoufoxFbrefTransport:
                 "challenge_http": dict(
                     sorted(self._attempt_challenge_http.items())
                 ),
+                "challenge_timeline": list(self._attempt_challenge_timeline),
+                "launch_profile": self._launch_profile_name,
                 "websocket_hosts": sorted(self._attempt_websocket_hosts)[:4],
                 "network_policy_failure": self._network_policy_failure,
                 # This attempt's own traffic, then the transport totals.
@@ -2755,7 +2986,69 @@ class CamoufoxFbrefTransport:
         self._inflight_byte_reservations[reservation_key] = desired
         self._inflight_reserved_bytes -= admitted - desired
 
+    def _note_challenge_flow(self, req) -> None:
+        """Shape of a finished challenge-flow reply from the site's own host.
+
+        A stuck warm-up cannot say whether the widget failed or passed and the
+        site still said no. The site's flow replies carry that decision, so
+        the keys and short words of the first few are kept. The body is read
+        when its request has finished: complete, so the read cannot wait on
+        the network. Keys and lowercase words only — never a token.
+        """
+
+        try:
+            url = urlsplit(str(self._request_url(req) or ""))
+            host = (url.hostname or "").lower()
+            if (
+                not url.path.startswith("/cdn-cgi/challenge-platform/")
+                or host in _CHALLENGE_FRAME_HOSTS
+            ):
+                return
+            response = req.response()
+            if response is None:
+                return
+            headers = self._response_headers(response)
+            # The site sends this header with the reply that lets the page
+            # through; its value stays out of the log. Counted for every reply.
+            issued = "cf-chl-gen" in headers
+            self._attempt_challenge_issued += int(issued)
+            if len(self._attempt_challenge_replies) >= _CHALLENGE_REPLY_LIMIT:
+                return
+            reply = {
+                "status": self._response_status(response),
+                "shape": None,
+                "issued": issued,
+                "redirects": "location" in headers,
+                "content_type": _diagnostic_text(headers.get("content-type"), 40),
+                "set_cookie_names": sorted(
+                    name.split("=", 1)[0].strip()
+                    for name in headers.get("set-cookie", "").split(",")
+                    if "=" in name and _DIAGNOSTIC_KEY_RE.fullmatch(
+                        name.split("=", 1)[0].strip()
+                    )
+                )[:6],
+            }
+            self._attempt_challenge_replies.append(reply)
+            # Read only a reply that declares a small body: one without a
+            # length or above the cap keeps its shape unread.
+            length = str(headers.get("content-length") or "")
+            if not (
+                length.isdigit()
+                and int(length) <= _CHALLENGE_REPLY_BYTES_LIMIT
+            ):
+                return
+            body = response.text()
+            if len(body) > _CHALLENGE_REPLY_BYTES_LIMIT:
+                return
+            try:
+                reply["shape"] = _diagnostic_shape(json.loads(body))
+            except ValueError:
+                reply["shape"] = {"non_json_chars": len(body)}
+        except Exception:  # noqa: BLE001 — diagnostics never touch accounting
+            pass
+
     def _on_request_finished(self, req) -> None:
+        self._note_challenge_flow(req)
         if self._byte_budget_exhausted:
             self._consume_intentional_abort(req)
             self._consume_unrouted_response(req)
@@ -2970,6 +3263,8 @@ class CamoufoxFbrefTransport:
             except Exception as e:  # noqa: BLE001 — navigation mid-poll
                 logger.debug("poll eval failed (navigating?): %s", e)
                 continue
+            if challenge_seen:
+                self._note_challenge_timeline_point(polls)
             if has_table:
                 # Uncomment FBref's comment-wrapped tables before snapshotting
                 # (belt-and-suspenders — the Python parser also handles them).
@@ -3128,6 +3423,9 @@ class CamoufoxFbrefTransport:
             self._attempt_document_statuses = []
             self._attempt_document_facts = []
             self._attempt_challenge_http = {}
+            self._attempt_challenge_timeline = []
+            self._attempt_challenge_replies = []
+            self._attempt_challenge_issued = 0
             if self._page is None:
                 if not self._lifecycle_action(self._start, 'start'):
                     if (

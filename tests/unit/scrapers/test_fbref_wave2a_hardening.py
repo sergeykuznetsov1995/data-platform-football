@@ -642,7 +642,7 @@ def test_acceptance_and_pipeline_tasks_close_trino_managers_without_masking_erro
     )
     monkeypatch.setattr(pipe_tasks, "_legacy_scraper_python", lambda: "/bin/true")
 
-    def _fake_spawn(_cmd, lifecycle):
+    def _fake_spawn(_cmd, lifecycle, *_args):
         lifecycle.process = fake_proc
         lifecycle.process_group_id = 43210
 
