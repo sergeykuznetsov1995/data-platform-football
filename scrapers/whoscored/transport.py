@@ -118,12 +118,13 @@ class FlareSolverrClient(_SharedFlareSolverrClient):
         return {**solution, "url": self._source_final_url}
 
 
-DEFAULT_DIRECT_BROWSER_ATTEMPTS = 4
+DEFAULT_DIRECT_BROWSER_ATTEMPTS = 2
 # #2473: an unsolved Cloudflare challenge belongs to the pool member, not to
 # the page, so the retry moves to another member. A member that failed to
 # solve is skipped by every transport of this process for a short while.
 DEFAULT_CF_ROTATIONS_PER_FETCH = 3
-CF_UNSOLVED_MEMBER_TTL_SECONDS = 600.0
+DEFAULT_DIRECT_CF_ROTATIONS = 2
+CF_UNSOLVED_MEMBER_TTL_SECONDS = 1800.0
 # Member proxy URL -> monotonic time of its last unsolved challenge. One runner
 # process works through its scopes in a single thread, so plain dict access is
 # enough; the URL is the same credential-bearing value the transport holds.
@@ -135,6 +136,7 @@ HISTORY_STATE_PATH_ENV = "WHOSCORED_HISTORY_STATE_PATH"
 BROWSER_TIMEOUT_MS_ENV = "WHOSCORED_BROWSER_TIMEOUT_MS"
 DIRECT_BROWSER_ATTEMPTS_ENV = "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
 CF_ROTATIONS_PER_FETCH_ENV = "WHOSCORED_CF_ROTATIONS_PER_FETCH"
+DIRECT_CF_ROTATIONS_ENV = "WHOSCORED_DIRECT_CF_ROTATIONS"
 DEFAULT_BROWSER_TIMEOUT_MS = 60_000
 DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS = 2.0
@@ -1290,6 +1292,7 @@ class WhoScoredTransport:
         ),
         direct_browser_attempts: Optional[int] = None,
         cf_rotations_per_fetch: Optional[int] = None,
+        direct_cf_rotations: Optional[int] = None,
         browser_retry_backoff_seconds: float = (DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS),
         browser_retry_jitter_seconds: float = DEFAULT_BROWSER_RETRY_JITTER_SECONDS,
         impersonate: str = "chrome142",
@@ -1320,6 +1323,13 @@ class WhoScoredTransport:
             default=DEFAULT_CF_ROTATIONS_PER_FETCH,
             min_value=0,
             error_message="cf_rotations_per_fetch must be an integer >= 0",
+        )
+        direct_cf_rotations = _resolve_int_setting(
+            direct_cf_rotations,
+            env_name=DIRECT_CF_ROTATIONS_ENV,
+            default=DEFAULT_DIRECT_CF_ROTATIONS,
+            min_value=0,
+            error_message="direct_cf_rotations must be an integer >= 0",
         )
         if (
             isinstance(direct_http_retry_backoff_seconds, bool)
@@ -1419,6 +1429,7 @@ class WhoScoredTransport:
         )
         self.direct_browser_attempts = direct_browser_attempts
         self.cf_rotations_per_fetch = cf_rotations_per_fetch
+        self.direct_cf_rotations = direct_cf_rotations
         self._pool_challenge_rotation = (
             os.environ.get(POOL_CHALLENGE_ROTATION_ENV, "").strip() == "1"
         )
@@ -2036,6 +2047,49 @@ class WhoScoredTransport:
         self._pool_rotation_pending = True
         return True
 
+    def _rotate_for_direct_cf(self, *, reason: str) -> bool:
+        """Leave a pool member that hit Cloudflare 403 on direct HTTP before opening a browser.
+
+        Records the previous member as unhealthy only after a spare member is
+        acquired, so a single-member pool never quarantines itself. Does not
+        spend ``self._cf_rotations`` so browser fallback keeps its own budget.
+        """
+        if not self._cf_rotation_allowed() or self._pool_manager is None:
+            return False
+        old_member = self._pool_proxy_url
+        if not old_member:
+            return False
+        now = time.monotonic()
+        for member, seen in list(_UNSOLVED_CHALLENGE_MEMBERS.items()):
+            if now - seen >= CF_UNSOLVED_MEMBER_TTL_SECONDS:
+                del _UNSOLVED_CHALLENGE_MEMBERS[member]
+        unsolved_set = set(_UNSOLVED_CHALLENGE_MEMBERS) | {old_member}
+        bad_hashes = self._load_bad_proxy_hashes()
+        excluded = set(unsolved_set)
+        if bad_hashes:
+            for proxy in self._pool_manager._proxies:
+                if _proxy_member_hash(proxy.http_url) in bad_hashes:
+                    excluded.add(proxy.http_url)
+        rotated = self._rotate_pool_proxy(excluded, reason=reason)
+        if not rotated and excluded != unsolved_set:
+            rotated = self._rotate_pool_proxy(unsolved_set, reason=reason)
+        if not rotated:
+            return False
+        _UNSOLVED_CHALLENGE_MEMBERS[old_member] = now
+        if self._history_state_path:
+            try:
+                from scrapers.whoscored.history_state import HistoryState
+
+                HistoryState(self._history_state_path).record_proxy_failure(
+                    _proxy_member_hash(old_member),
+                    now=time.time(),
+                    error="direct_http_403",
+                )
+            except Exception:
+                pass
+        self.stats.pool_rotations_cloudflare += 1
+        return True
+
     def _leave_unsolved_member(self) -> None:
         """Start a page on another member when the current one is remembered."""
         seen = _UNSOLVED_CHALLENGE_MEMBERS.get(self._pool_proxy_url)
@@ -2497,13 +2551,10 @@ class WhoScoredTransport:
         def _fresh_member_direct_phase() -> Optional[TransportResponse]:
             """Direct route for a member reached by a rotation.
 
-            The schedule document needs no solved cookie: on a member that is
-            not blocked its direct route answers at once. Every other page was
-            already challenged on the direct route, and a cookie-less member
-            only repeats that 403, so it goes straight to its browser attempt.
+            Try direct HTTP on every rotation-eligible page (not just schedule
+            documents): over 99% of match pages succeed via direct HTTP on a
+            clean residential IP without browser clearance cookies.
             """
-            if not (_is_schedule_month_url(url) or self._loaded_cached_cookies):
-                return None
             try:
                 return _direct_phase()
             except CloudflareChallenge:
@@ -2511,6 +2562,25 @@ class WhoScoredTransport:
             # Any other direct failure answers for the new member exactly as
             # it would have on the first one: it propagates and is not retried
             # in the browser.
+
+        def _try_direct_cf_rotations() -> Optional[TransportResponse]:
+            """Try up to ``direct_cf_rotations`` clean pool members via direct HTTP."""
+            if (
+                not rotation_candidate
+                or not self._cf_rotation_allowed()
+                or self.direct_cf_rotations <= 0
+            ):
+                return None
+            for _ in range(self.direct_cf_rotations):
+                if not self._rotate_for_direct_cf(reason="direct HTTP Cloudflare 403"):
+                    break
+                if before_network is not None:
+                    before_network()
+                try:
+                    return _store_direct(_direct_phase())
+                except CloudflareChallenge:
+                    continue
+            return None
 
         def _direct_once() -> TransportResponse:
             response = self._http_fetch(
@@ -2604,12 +2674,23 @@ class WhoScoredTransport:
             fresh = _fresh_member_direct_phase()
             if fresh is not None:
                 return _store_direct(fresh)
+            rotated_direct = _try_direct_cf_rotations()
+            if rotated_direct is not None:
+                return rotated_direct
 
         if not skip_direct and not fresh_member:
             try:
                 direct = _direct_phase()
             except CloudflareChallenge:
                 if (
+                    self.direct_cf_rotations > 0
+                    and rotation_candidate
+                    and self._cf_rotation_allowed()
+                ):
+                    rotated_direct = _try_direct_cf_rotations()
+                    if rotated_direct is not None:
+                        return rotated_direct
+                elif (
                     self._direct_403_after_replay >= 2
                     and rotation_candidate
                     and self._cf_rotation_allowed()

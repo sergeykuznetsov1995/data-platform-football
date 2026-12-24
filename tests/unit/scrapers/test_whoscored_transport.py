@@ -2355,6 +2355,7 @@ def test_production_browser_defaults_recover_two_masked_502s_with_backoff(
     transport = WhoScoredTransport(
         direct_http_session=direct,
         direct_fs_client=fs,
+        direct_browser_attempts=4,
     )
 
     result = transport.fetch(
@@ -2400,6 +2401,7 @@ def test_production_batch_defaults_recover_two_masked_502s_with_backoff(
     transport = WhoScoredTransport(
         direct_http_session=direct,
         direct_fs_client=fs,
+        direct_browser_attempts=4,
     )
 
     result = transport.fetch_many(
@@ -2448,6 +2450,7 @@ def test_production_browser_defaults_recover_three_cf_challenges_with_jitter(
         direct_http_session=direct,
         direct_fs_client=fs,
         raw_cache=cache,
+        direct_browser_attempts=4,
     )
 
     result = transport.fetch(
@@ -2490,6 +2493,7 @@ def test_production_batch_defaults_recover_three_cf_challenges_with_jitter(
     transport = WhoScoredTransport(
         direct_http_session=direct,
         direct_fs_client=fs,
+        direct_browser_attempts=4,
     )
 
     result = transport.fetch_many(
@@ -2560,6 +2564,7 @@ def test_production_batch_retries_only_four_cf_items_until_fourth_attempt(
         direct_http_session=direct,
         direct_fs_client=fs,
         raw_cache=cache,
+        direct_browser_attempts=4,
     )
 
     results = transport.fetch_many(
@@ -2604,6 +2609,7 @@ def test_production_browser_four_cf_challenges_fail_closed_without_paid(
     transport = WhoScoredTransport(
         direct_http_session=direct,
         direct_fs_client=fs,
+        direct_browser_attempts=4,
     )
 
     with pytest.raises(CloudflareChallenge):
@@ -3708,12 +3714,14 @@ def _cf_pool_transport(monkeypatch, tmp_path, sessions, fs, *, pool_size=3, atte
         seen.append(proxy_url)
         return queue.pop(0)
 
+    direct_cf_rotations = kwargs.pop("direct_cf_rotations", 0)
     transport = WhoScoredTransport(
         direct_fs_client=fs,
         http_session_factory=factory,
         direct_http_attempts=1,
         direct_http_retry_backoff_seconds=0,
         direct_browser_attempts=attempts,
+        direct_cf_rotations=direct_cf_rotations,
         browser_retry_backoff_seconds=0,
         browser_retry_jitter_seconds=0,
         context=TransportContext(transport_policy="direct_only"),
@@ -3799,23 +3807,41 @@ def test_pool_next_page_skips_the_members_that_failed_to_solve(monkeypatch, tmp_
 
 
 @pytest.mark.unit
-def test_pool_fresh_member_goes_straight_to_its_browser_attempt_for_a_match_page(
+def test_pool_fresh_member_tries_direct_http_before_browser_for_a_match_page(
     monkeypatch, tmp_path
 ):
-    # A cookie-less member only repeats the direct 403, and its direct route is
-    # not egress-validated: only the browser is asked, once.
-    first = FakeHTTPSession(CF_DIRECT)
-    second = FakeHTTPSession(FakeHTTPResponse())
-    fs = FakeFSClient(UNSOLVED_CHALLENGE, {"html": OK_HTML.decode(), "status": 200})
-    transport, seen = _cf_pool_transport(monkeypatch, tmp_path, [first, second], fs)
+    # Clean rotated members serve match pages directly without a second browser
+    # session; challenged rotated members still fall back to FlareSolverr.
+    first_clean = FakeHTTPSession(CF_DIRECT)
+    second_clean = FakeHTTPSession(FakeHTTPResponse())
+    fs_clean = FakeFSClient(UNSOLVED_CHALLENGE)
+    transport_clean, seen_clean = _cf_pool_transport(
+        monkeypatch, tmp_path, [first_clean, second_clean], fs_clean
+    )
 
-    result = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+    result_clean = transport_clean.fetch("https://www.whoscored.com/Matches/1/Live")
 
-    assert result.route is TransportRoute.DIRECT_FLARESOLVERR
-    assert len(seen) == 2 and seen[0] != seen[1]
-    assert len(first.calls) == 1 and second.calls == []
-    assert [proxy for _, proxy in fs.created] == seen
-    assert len(fs.get_calls) == 2
+    assert result_clean.route is TransportRoute.DIRECT_HTTP
+    assert len(seen_clean) == 2 and seen_clean[0] != seen_clean[1]
+    assert len(first_clean.calls) == 1 and len(second_clean.calls) == 1
+    assert [proxy for _, proxy in fs_clean.created] == [seen_clean[0]]
+    assert len(fs_clean.get_calls) == 1
+
+    transport_module._UNSOLVED_CHALLENGE_MEMBERS.clear()
+    first_cf = FakeHTTPSession(CF_DIRECT)
+    second_cf = FakeHTTPSession(CF_DIRECT)
+    fs_cf = FakeFSClient(UNSOLVED_CHALLENGE, {"html": OK_HTML.decode(), "status": 200})
+    transport_cf, seen_cf = _cf_pool_transport(
+        monkeypatch, tmp_path, [first_cf, second_cf], fs_cf
+    )
+
+    result_cf = transport_cf.fetch("https://www.whoscored.com/Matches/2/Live")
+
+    assert result_cf.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert len(seen_cf) == 2 and seen_cf[0] != seen_cf[1]
+    assert len(first_cf.calls) == 1 and len(second_cf.calls) == 1
+    assert [proxy for _, proxy in fs_cf.created] == seen_cf
+    assert len(fs_cf.get_calls) == 2
 
 
 @pytest.mark.unit
@@ -5644,12 +5670,14 @@ def _isp_pool_transport(
         seen.append(proxy_url)
         return queue.pop(0)
 
+    direct_cf_rotations = kwargs.pop("direct_cf_rotations", 0)
     transport = WhoScoredTransport(
         direct_fs_client=fs,
         http_session_factory=factory,
         direct_http_attempts=http_attempts,
         direct_http_retry_backoff_seconds=0,
         direct_browser_attempts=attempts,
+        direct_cf_rotations=direct_cf_rotations,
         browser_retry_backoff_seconds=0,
         browser_retry_jitter_seconds=0,
         context=TransportContext(transport_policy="direct_only"),
@@ -6526,3 +6554,210 @@ def test_probe_egress_skips_ipify_when_warm_and_runs_when_cold(monkeypatch, tmp_
     assert t_warm._loaded_cached_cookies is True
     t_warm.probe_egress()
     assert s_warm.calls == []
+
+
+@pytest.mark.unit
+def test_direct_http_403_rotates_to_clean_proxy_without_opening_browser(
+    monkeypatch, tmp_path
+):
+    import sqlite3
+    import time as _time
+    from scrapers.whoscored.history_state import (
+        HistoryState,
+        PROXY_HEALTH_FIRST_TTL_SECONDS,
+    )
+
+    state_db = tmp_path / "history.sqlite"
+    HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.delenv(transport_module.DIRECT_CF_ROTATIONS_ENV, raising=False)
+    monkeypatch.delenv(transport_module.DIRECT_BROWSER_ATTEMPTS_ENV, raising=False)
+
+    pool = tmp_path / "pool.txt"
+    pool.write_text(
+        "".join(f"pool.example.io:{10000 + i}:poolu:poolpw\n" for i in range(4))
+    )
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    monkeypatch.setenv(transport_module.POOL_CHALLENGE_ROTATION_ENV, "1")
+
+    seen = []
+    sessions = [FakeHTTPSession(CF_DIRECT), FakeHTTPSession(FakeHTTPResponse())]
+
+    def factory(proxy_url):
+        seen.append(proxy_url)
+        return sessions.pop(0)
+
+    fs = FakeFSClient(UNSOLVED_CHALLENGE)
+    transport = WhoScoredTransport(
+        direct_fs_client=fs,
+        http_session_factory=factory,
+        direct_http_attempts=1,
+        direct_http_retry_backoff_seconds=0,
+        browser_retry_backoff_seconds=0,
+        browser_retry_jitter_seconds=0,
+        context=TransportContext(transport_policy="direct_only"),
+    )
+    assert transport.direct_cf_rotations == 2
+    assert transport.direct_browser_attempts == 2
+    assert PROXY_HEALTH_FIRST_TTL_SECONDS == 1800.0
+    assert transport_module.CF_UNSOLVED_MEMBER_TTL_SECONDS == 1800.0
+
+    before = _time.time()
+    tokens = []
+    res = transport.fetch(
+        "https://www.whoscored.com/Matches/301/Live",
+        before_network=lambda: tokens.append("tok"),
+    )
+
+    assert res.route is TransportRoute.DIRECT_HTTP
+    assert len(seen) == 2 and seen[0] != seen[1]
+    assert len(fs.get_calls) == 0
+    assert tokens == ["tok", "tok"]
+    assert transport.stats.pool_rotations_cloudflare == 1
+    assert seen[0] in transport_module._UNSOLVED_CHALLENGE_MEMBERS
+
+    bad_hash = transport_module._proxy_member_hash(seen[0])
+    con = sqlite3.connect(state_db)
+    row = con.execute(
+        "SELECT bad_until, last_error FROM proxy_health WHERE member_hash=?",
+        (bad_hash,),
+    ).fetchone()
+    con.close()
+    assert row is not None
+    assert row[1] == "direct_http_403"
+    assert row[0] >= before + PROXY_HEALTH_FIRST_TTL_SECONDS - 1.0
+
+
+@pytest.mark.unit
+def test_direct_http_403_falls_back_to_browser_when_all_direct_rotations_challenged(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.delenv(transport_module.DIRECT_CF_ROTATIONS_ENV, raising=False)
+    monkeypatch.delenv(transport_module.DIRECT_BROWSER_ATTEMPTS_ENV, raising=False)
+
+    pool = tmp_path / "pool.txt"
+    pool.write_text(
+        "".join(f"pool.example.io:{10000 + i}:poolu:poolpw\n" for i in range(4))
+    )
+    monkeypatch.setenv("WHOSCORED_PROXY_FILE", str(pool))
+    monkeypatch.setenv(transport_module.POOL_CHALLENGE_ROTATION_ENV, "1")
+
+    seen = []
+    sessions = [FakeHTTPSession(CF_DIRECT) for _ in range(4)]
+
+    def factory(proxy_url):
+        seen.append(proxy_url)
+        return sessions.pop(0)
+
+    fs = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    transport = WhoScoredTransport(
+        direct_fs_client=fs,
+        http_session_factory=factory,
+        direct_http_attempts=1,
+        direct_http_retry_backoff_seconds=0,
+        browser_retry_backoff_seconds=0,
+        browser_retry_jitter_seconds=0,
+        context=TransportContext(transport_policy="direct_only"),
+    )
+
+    res = transport.fetch("https://www.whoscored.com/Matches/302/Live")
+
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    # Initial member + 2 direct HTTP rotations = 3 members tried before browser.
+    assert len(seen) == 3 and len(set(seen)) == 3
+    assert len(fs.get_calls) == 1
+    assert [proxy for _, proxy in fs.created] == [seen[2]]
+    assert transport.stats.pool_rotations_cloudflare == 2
+
+
+@pytest.mark.unit
+def test_direct_http_403_single_member_pool_does_not_quarantine_or_skip_browser(
+    monkeypatch, tmp_path
+):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    fs = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs,
+        pool_size=1,
+        direct_cf_rotations=2,
+    )
+
+    res = transport.fetch("https://www.whoscored.com/Matches/303/Live")
+
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert len(seen) == 1
+    assert len(fs.get_calls) == 1
+    assert transport.stats.pool_rotations_cloudflare == 0
+    assert transport_module._UNSOLVED_CHALLENGE_MEMBERS == {}
+    assert hs.bad_proxy_members(now=__import__("time").time()) == set()
+
+
+@pytest.mark.unit
+def test_direct_http_403_pinned_member_or_stage_bootstrap_skips_direct_rotation(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("WHOSCORED_PROXY_MEMBER", "1")
+    fs_pinned = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    t_pinned, seen_pinned = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs_pinned,
+        pool_size=3,
+        direct_cf_rotations=2,
+    )
+    res_pinned = t_pinned.fetch("https://www.whoscored.com/Matches/304/Live")
+    assert res_pinned.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert len(seen_pinned) == 1
+    assert len(fs_pinned.get_calls) == 1
+    assert t_pinned.stats.pool_rotations_cloudflare == 0
+
+    monkeypatch.delenv("WHOSCORED_PROXY_MEMBER", raising=False)
+    fs_stage = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    t_stage, seen_stage = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs_stage,
+        pool_size=3,
+        direct_cf_rotations=2,
+    )
+    res_stage = t_stage.fetch(TEAM_STATS_BOOTSTRAP)
+    assert res_stage.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert len(seen_stage) == 1
+    assert len(fs_stage.get_calls) == 1
+    assert t_stage.stats.pool_rotations_cloudflare == 0
+
+
+@pytest.mark.unit
+def test_direct_http_403_rotated_member_404_propagates_without_browser(
+    monkeypatch, tmp_path
+):
+    fs = FakeFSClient({"html": OK_HTML.decode(), "status": 200})
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT), FakeHTTPSession(FakeHTTPResponse(404, b"gone"))],
+        fs,
+        pool_size=3,
+        direct_cf_rotations=2,
+    )
+
+    with pytest.raises(WhoScoredTransportError) as caught:
+        transport.fetch("https://www.whoscored.com/Matches/305/Live")
+
+    assert (caught.value.kind, caught.value.status_code) == (FailureKind.HTTP_STATUS, 404)
+    assert len(seen) == 2 and seen[0] != seen[1]
+    assert len(fs.get_calls) == 0
+    assert transport.stats.pool_rotations_cloudflare == 1

@@ -1122,7 +1122,8 @@ def test_proxy_cookies_respect_cf_clearance_expiry_and_warm_order(tmp_path):
     assert checkpoint.get_proxy_cookies("pool:dddd4444", now=1200.0 + state.PROXY_COOKIE_MAX_TTL_SECONDS) is None
     checkpoint.clear_proxy_cookies("pool:dddd4444")
 
-    # Freshest non-quarantined warm member comes first; h2 unquarantines after 600s.
+    # Freshest non-quarantined warm member comes first; h2 unquarantines after PROXY_HEALTH_FIRST_TTL_SECONDS.
+    unquarantine_at = 1350.0 + state.PROXY_HEALTH_FIRST_TTL_SECONDS
     assert checkpoint.warm_proxy_members(now=1400.0) == [h3, h1]
-    assert checkpoint.warm_proxy_members(now=1949.0) == [h3, h1]
-    assert checkpoint.warm_proxy_members(now=2000.0) == [h2, h1]
+    assert checkpoint.warm_proxy_members(now=unquarantine_at - 1.0) == [h1]
+    assert checkpoint.warm_proxy_members(now=unquarantine_at) == [h2, h1]
