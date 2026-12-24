@@ -86,6 +86,12 @@ capture_status_dedup AS (
                 ORDER BY
                     cs._ingested_at DESC NULLS LAST,
                     cs._batch_id DESC NULLS LAST,
+                    CASE WHEN cs.capture_complete = TRUE THEN 0 ELSE 1 END ASC,
+                    CASE WHEN cs.event_status IN ('ok', 'success') THEN 0 WHEN cs.event_status = 'empty' THEN 1 WHEN cs.event_status IS NOT NULL THEN 2 ELSE 3 END ASC,
+                    CASE WHEN cs.lineups_status IN ('ok', 'success') THEN 0 WHEN cs.lineups_status = 'empty' THEN 1 WHEN cs.lineups_status IS NOT NULL THEN 2 ELSE 3 END ASC,
+                    CASE WHEN cs.statistics_status IN ('ok', 'success') THEN 0 WHEN cs.statistics_status = 'empty' THEN 1 WHEN cs.statistics_status IS NOT NULL THEN 2 ELSE 3 END ASC,
+                    CASE WHEN cs.shotmap_status IN ('ok', 'success') THEN 0 WHEN cs.shotmap_status = 'empty' THEN 1 WHEN cs.shotmap_status IS NOT NULL THEN 2 ELSE 3 END ASC,
+                    CASE WHEN cs.incidents_status IN ('ok', 'success') THEN 0 WHEN cs.incidents_status = 'empty' THEN 1 WHEN cs.incidents_status IS NOT NULL THEN 2 ELSE 3 END ASC,
                     cs.event_status DESC NULLS LAST,
                     cs.lineups_status DESC NULLS LAST,
                     cs.statistics_status DESC NULLS LAST,

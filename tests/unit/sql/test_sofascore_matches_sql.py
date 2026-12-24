@@ -75,18 +75,31 @@ def test_capture_status_pre_dedup_and_honest_flags():
         shotmap_status='empty', incidents_status='ok', capture_complete=True,
         _ingested_at=h.T1, _batch_id='cs-new',
     )
+    # Same timestamp & batch tie: success/ok/capture_complete=True must beat transport_error/False.
+    cs_tie_bad = _status_row(
+        '14023926', event_status='transport_error', lineups_status='transport_error',
+        statistics_status='server_error', shotmap_status='rate_limited', incidents_status='schema_error',
+        capture_complete=False, _ingested_at=h.T0, _batch_id='cs-tie',
+    )
+    cs_tie_good = _status_row(
+        '14023926', event_status='ok', lineups_status='ok',
+        statistics_status='success', shotmap_status='empty', incidents_status='ok',
+        capture_complete=True, _ingested_at=h.T0, _batch_id='cs-tie',
+    )
     no_cs_event = _event_row('14023926', id=14023926)
     no_cs_event['match_id'] = None
+    no_cs_event_2 = _event_row('14023927', id=14023927)
+    no_cs_event_2['match_id'] = None
 
     rows, _, _ = h.run_sofascore_sql(
         TABLE,
         {
-            'sofascore_events': [_event_row('14023925'), no_cs_event],
-            'sofascore_match_capture_status': [cs_old, cs_new],
+            'sofascore_events': [_event_row('14023925'), no_cs_event, no_cs_event_2],
+            'sofascore_match_capture_status': [cs_old, cs_new, cs_tie_bad, cs_tie_good],
         },
     )
     by_id = {r['match_id']: r for r in rows}
-    assert set(by_id) == {14023925, 14023926}
+    assert set(by_id) == {14023925, 14023926, 14023927}
 
     m1 = by_id[14023925]
     assert m1['has_lineups'] is True
@@ -95,7 +108,14 @@ def test_capture_status_pre_dedup_and_honest_flags():
     assert m1['has_incidents'] is True
     assert m1['capture_complete'] is True
 
-    m2 = by_id[14023926]
+    m_tie = by_id[14023926]
+    assert m_tie['has_lineups'] is True
+    assert m_tie['has_stats'] is True
+    assert m_tie['has_shotmap'] is False
+    assert m_tie['has_incidents'] is True
+    assert m_tie['capture_complete'] is True
+
+    m2 = by_id[14023927]
     assert (m2['has_lineups'], m2['has_stats'], m2['has_shotmap'], m2['has_incidents']) == (
         False, False, False, False
     )
