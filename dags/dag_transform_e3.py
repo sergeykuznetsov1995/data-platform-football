@@ -308,10 +308,9 @@ def _run_silver_e3(
     window without introducing a new event-id formula or format.
 
     Graceful-degrade (#812): when ``require_bronze`` is given and any of those
-    Bronze tables is absent (optional source not yet populated, e.g.
-    bronze.sofascore_venue per #753), build ``fallback_sql_file`` instead — an
-    identical-schema, zero-row table — so the contract stays intact and the
-    Gold layer does not fail on TABLE_NOT_FOUND.
+    Bronze tables is absent (optional source not yet populated), build
+    ``fallback_sql_file`` instead — an identical-schema, zero-row table — so
+    the contract stays intact and the Gold layer does not fail on TABLE_NOT_FOUND.
     """
     from utils.silver_tasks import check_bronze_table_exists, run_silver_transform
 

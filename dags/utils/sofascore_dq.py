@@ -1642,7 +1642,6 @@ def build_partition_dq_queries(
         else " OR (TRY_CAST(source_season_id AS double) <> TRY_CAST(season_id AS double))"
     )
     scope = f"league = {league_sql} AND season = {season_sql}"
-    ss_scope = f"ss.league = {league_sql} AND ss.season = {season_sql}"
     schedule_scope = f"s.league = {league_sql} AND s.season = {season_sql}"
     queries: list[DQQuery] = []
 

@@ -102,9 +102,7 @@ quality_gates:
   raw_array_loss: 0
   required_field_loss: 0
 
-# Tables available by the end of dag_transform_e3 and relevant to committed
-# season/match/profile state. silver.sofascore_player_ratings is checked later
-# by the existing E4 no-duplicates gate.
+# Bronze tables relevant to committed season/match/profile state.
 committed_state_dq:
   required_event_endpoints: [event, lineups, statistics, shotmap, incidents]
   duplicate_tables:

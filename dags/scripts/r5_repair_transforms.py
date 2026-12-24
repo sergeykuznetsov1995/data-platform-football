@@ -12,7 +12,7 @@
   xref      — xref_team/referee/manager/match (SQL) + xref_player (python
               resolver, rebuild → replace_league как в dag_transform_xref).
   silver    — canonical-embedding таблицы затронутых источников:
-              sofascore_player_ratings, sofascore_shots, understat_shots.
+              understat_shots (legacy sofascore_player_ratings/shots retired in #2827).
   gold-full — все gold-таблицы, читающие xref_player(sofascore)/shots:
               fct_player_match(+audit), fct_player_season_stats(+audit),
               fct_match_rating, fct_shot(+audit).

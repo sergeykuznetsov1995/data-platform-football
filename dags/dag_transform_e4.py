@@ -236,9 +236,9 @@ def _validate_e4(**context) -> Dict[str, Any]:
     """Run E4-scoped DQ checks and post a Telegram summary.
 
     DQ list comes from :func:`utils.e4_dq.build_all_e4_checks` (E4.7) —
-    standard checks across silver.matchhistory_match_odds /
-    sofascore_player_ratings and gold.fct_match_odds / fct_match_rating
-    (fct_goal/fct_card/fct_substitution dropped in #448).
+    standard checks across silver.matchhistory_match_odds and
+    gold.fct_match_odds / fct_match_rating (legacy silver.sofascore_player_ratings
+    retired in #2827; fct_goal/fct_card/fct_substitution dropped in #448).
 
     Severity model — ERROR-severity failures raise ``AirflowException``
     after the Telegram summary is posted. WARNING-severity failures are
@@ -286,9 +286,10 @@ with DAG(
     dag_id='dag_transform_e4',
     default_args=SILVER_ARGS,
     description=(
-        'Materialise E4 narrow facts: silver.matchhistory_match_odds / '
-        'sofascore_player_ratings -> gold.fct_match_odds / fct_match_rating '
-        '(fct_goal/fct_card/fct_substitution dropped in #448). '
+        'Materialise E4 narrow facts: silver.matchhistory_match_odds -> '
+        'gold.fct_match_odds / fct_match_rating '
+        '(legacy sofascore_player_ratings retired in #2827; '
+        'fct_goal/fct_card/fct_substitution dropped in #448). '
         'Triggered after dag_transform_e3 by master pipeline.'
     ),
     schedule=None,                 # Triggered by dag_master_pipeline (E4.10)

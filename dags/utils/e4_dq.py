@@ -9,9 +9,7 @@ Silver
 * ``iceberg.silver.matchhistory_match_odds``   — football-data.co.uk
   pre-match + closing odds (~47K rows; PK on bookmaker+market+
   closing_flag deduplicates the wide-schema upstream).
-* ``iceberg.silver.sofascore_player_ratings``  — Sofascore per-match
-  player ratings (smoke-test 200 rows on 5 APL 2526 fixtures;
-  thresholds intentionally low until full backfill in E4 Phase 1.5).
+  (Legacy ``silver.sofascore_player_ratings`` build/DQ retired in #2827.)
 
 Gold
 ----
@@ -85,7 +83,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Keep these in sync with the SQL CASE/literal expressions in
 #   dags/sql/silver/matchhistory_match_odds.sql
-#   dags/sql/silver/sofascore_player_ratings.sql
 #   dags/sql/gold/fct_match_odds.sql (odds_source — passthrough)
 #   dags/sql/gold/fct_match_rating.sql (rating_source — passthrough)
 SILVER_ODDS_SOURCES: List[str] = ['matchhistory']
