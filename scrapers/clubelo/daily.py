@@ -45,18 +45,17 @@ alert with dedup is the host watchdog ``clubelo_stall_watch.py``.
 
 from __future__ import annotations
 
-import gzip
 import logging
 import math
 import time
 import uuid
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pyarrow as pa
 
-from scrapers.base.pyiceberg_writer import WriteSpec
+from scrapers.base.pyiceberg_writer import DEFAULT_COMPARE_IGNORE_COLUMNS, WriteSpec
 from scrapers.clubelo import history
 from scrapers.clubelo.parse import (
     FixturesPage,
@@ -74,6 +73,7 @@ from scrapers.clubelo.transport import (
     ClubEloTransport,
     Page,
     get_source,
+    safe_gunzip,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,8 @@ FIXTURE_KEYS = ("rating_date", "game_id")
 EXPECTED_CLUBS = 1741  # eloData rows of /Ranking on 2026-09-22
 MIN_COMPLETENESS = 0.95
 MIN_REPLACE_RATIO = 0.9
+SNAPSHOT_LOOKBACK_DAYS = 14
+_REPLACE_COMPARE_IGNORE_COLUMNS = (*DEFAULT_COMPARE_IGNORE_COLUMNS, "fetched_at")
 RESULTS_RETRIES = 3
 RESULTS_RETRY_PAUSE = 600.0
 
@@ -212,6 +214,29 @@ def _coerce_date(value: Any, *, field_name: str) -> date:
     raise ValueError(f"{field_name} must be a date or YYYY-MM-DD string, got {value!r}")
 
 
+def _count_snapshot_table(
+    table: pa.Table, rating_date: date
+) -> Tuple[Optional[int], Optional[int]]:
+    if table.num_rows == 0:
+        return None, None
+    counts: Counter[date] = Counter()
+    for raw_day, is_prov in zip(
+        table["rating_date"].to_pylist(), table["is_provisional"].to_pylist()
+    ):
+        if raw_day is None or is_prov is not False:
+            continue
+        day = _coerce_date(raw_day, field_name="rating_date")
+        if day <= rating_date:
+            counts[day] += 1
+    same = previous = None
+    for day in sorted(counts, reverse=True)[:2]:
+        if day == rating_date:
+            same = counts[day]
+        elif previous is None:
+            previous = counts[day]
+    return same, previous
+
+
 class IcebergDailyStore:
     """Zero-Trino writer of daily ClubElo tables (replace_scope / upsert_scope)."""
 
@@ -245,30 +270,39 @@ class IcebergDailyStore:
             partition_columns=("rating_date",),
         )
 
+    def _scan_snapshot_window(self, rating_date: date) -> Optional[pa.Table]:
+        if not hasattr(self.writer, "load_table"):
+            return None
+        target = self.writer.load_table(self.database, SNAPSHOT_TABLE)
+        scanner = getattr(target, "scan", None)
+        if not callable(scanner):
+            return None
+        from pyiceberg.expressions import And, GreaterThanOrEqual, LessThanOrEqual
+
+        min_date = (rating_date - timedelta(days=SNAPSHOT_LOOKBACK_DAYS)).isoformat()
+        max_date = rating_date.isoformat()
+        table = scanner(
+            row_filter=And(
+                GreaterThanOrEqual("rating_date", min_date),
+                LessThanOrEqual("rating_date", max_date),
+            ),
+            selected_fields=("rating_date", "is_provisional"),
+        ).to_arrow()
+        return table if isinstance(table, pa.Table) else None
+
     def snapshot_counts(self, rating_date: date) -> Tuple[Optional[int], Optional[int]]:
         """eloData rows ``(of this rating date, of the latest earlier date)``."""
+
+        window = self._scan_snapshot_window(rating_date)
+        if window is not None:
+            same, previous = _count_snapshot_table(window, rating_date)
+            if previous is not None:
+                return same, previous
 
         table = self.writer.scan_keys(
             self.database, SNAPSHOT_TABLE, ("rating_date", "is_provisional")
         )
-        if table.num_rows == 0:
-            return None, None
-        counts: Counter[date] = Counter()
-        for raw_day, is_prov in zip(
-            table["rating_date"].to_pylist(), table["is_provisional"].to_pylist()
-        ):
-            if raw_day is None or is_prov is not False:
-                continue
-            day = _coerce_date(raw_day, field_name="rating_date")
-            if day <= rating_date:
-                counts[day] += 1
-        same = previous = None
-        for day in sorted(counts, reverse=True)[:2]:
-            if day == rating_date:
-                same = counts[day]
-            elif previous is None:
-                previous = counts[day]
-        return same, previous
+        return _count_snapshot_table(table, rating_date)
 
     def results_present(self, rating_date: date) -> bool:
         """Whether ``clubelo_result`` already holds rows of this /Results date."""
@@ -316,6 +350,7 @@ class IcebergDailyStore:
             source=SNAPSHOT_SOURCE,
             batch_id=history._batch_id_from_rows(rows),
             min_replace_ratio=MIN_REPLACE_RATIO,
+            compare_ignore_columns=_REPLACE_COMPARE_IGNORE_COLUMNS,
         )
         result = self.writer.commit_batch(rows, spec)
         return result.rows_deduped
@@ -323,21 +358,21 @@ class IcebergDailyStore:
     def merge_results(self, rows: List[Dict[str, Any]]) -> None:
         if not rows:
             return
-        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE, upsert_scope_values
+        from scrapers.clubelo.iceberg_writer import SNAPSHOT_SOURCE
 
-        match_dates = sorted(
-            {_coerce_date(row.get("match_date"), field_name="match_date") for row in rows}
-        )
-        upsert_scope_values(
-            self.writer,
+        grouped: Dict[date, List[Dict[str, Any]]] = {}
+        for row in rows:
+            match_date = _coerce_date(row.get("match_date"), field_name="match_date")
+            grouped.setdefault(match_date, []).append(row)
+        scopes = [({"match_date": match_date}, grouped[match_date]) for match_date in sorted(grouped)]
+        self.writer.commit_upsert_scopes(
+            scopes,
             database=self.database,
             table=RESULT_TABLE,
-            rows=rows,
-            scope_column="match_date",
-            scope_values=match_dates,
             natural_key=RESULT_KEYS,
             source=SNAPSHOT_SOURCE,
             batch_id=history._batch_id_from_rows(rows),
+            compare_ignore_columns=_REPLACE_COMPARE_IGNORE_COLUMNS,
         )
 
 
@@ -365,7 +400,7 @@ def check_completeness(
 
 
 def _html(raw: Dict[str, Any]) -> str:
-    return gzip.decompress(raw["body"]).decode("utf-8")
+    return safe_gunzip(raw["body"]).decode("utf-8")
 
 
 class _Daily:

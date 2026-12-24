@@ -57,8 +57,8 @@ class PlayersLaneOnRealAirflow(unittest.TestCase):
             "SOFASCORE_PLAYERS_STATE": str(cls.state_path),
             "SOFASCORE_PLAYERS_RESULT_DIR": str(cls.tmp / "results"),
             "SOFASCORE_PROXY_BUDGET_ARTIFACT": str(cls.tmp / "budget.json"),
-            "SOFASCORE_PLAYERS_BATCH_SIZE": "3",
-            "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS": "1",
+            "SOFASCORE_PLAYERS_BATCH_SIZE": "9",
+            "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS": "3",
         })
         cls.env_patch = patch.dict(os.environ, environment, clear=True)
         cls.env_patch.start()
@@ -133,14 +133,14 @@ class PlayersLaneOnRealAirflow(unittest.TestCase):
         self.assertFalse(self.dag.catchup)
         self.assertFalse(self.dag.render_template_as_native_obj)
         self.assertEqual(self.dag.max_active_runs, 1)
-        self.assertEqual(self.dag.max_active_tasks, 1)
+        self.assertEqual(self.dag.max_active_tasks, 3)
         self.assertEqual(self.dag.dagrun_timeout, timedelta(hours=4, minutes=30))
         self.assertEqual(self.dag.schedule_interval, "5 6,7,9,11,13,15,17 * * *")
         run = self.dag.get_task("run_players_scope")
         self.assertIsInstance(run, MappedOperator)
         self.assertEqual(run.pool, POOL)
         self.assertEqual(run.pool_slots, 1)
-        self.assertEqual(run.partial_kwargs["max_active_tis_per_dag"], 1)
+        self.assertEqual(run.partial_kwargs["max_active_tis_per_dag"], 3)
         self.assertEqual(run.partial_kwargs["execution_timeout"], timedelta(minutes=40))
         self.assertEqual(run.partial_kwargs["retries"], 1)
         self.assertEqual(run.partial_kwargs["retry_delay"], timedelta(minutes=2))

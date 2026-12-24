@@ -40,20 +40,21 @@ def test_dag_metadata_schedule_and_paused_until_c5():
 
     assert module.dag.dag_id == "dag_transform_espn_silver"
     assert kwargs["default_args"] == SILVER_ARGS
-    assert kwargs["schedule"] == "22 5 * * *"
+    assert kwargs["schedule"] == "53 5 * * *"
     assert kwargs["is_paused_upon_creation"] is True
     assert kwargs["catchup"] is False
     assert kwargs["max_active_runs"] == 1
     assert kwargs["max_active_tasks"] == 1
 
-    # 22 5 * * * UTC = 08:22 MSK: strictly outside 03:00–05:00 MSK (00:00–02:00 UTC)
-    # compaction, 03:00–05:00 UTC Iceberg maintenance, and between :07/:37 history ticks.
+    # 53 5 * * * UTC = 08:53 MSK: strictly outside 03:00–05:00 MSK (00:00–02:00 UTC)
+    # compaction, 03:00–05:00 UTC Iceberg maintenance, and in the quiet :51–:07
+    # window after hourly :07 dag_espn_history ticks finish.
     minute_s, hour_s, *_ = kwargs["schedule"].split()
     utc_hour = int(hour_s)
     msk_hour = (utc_hour + 3) % 24
     assert not (3 <= msk_hour < 5)
     assert not (3 <= utc_hour < 5)
-    assert int(minute_s) == 22
+    assert int(minute_s) == 53
 
     assert set(kwargs["params"]) == {
         "competitions",

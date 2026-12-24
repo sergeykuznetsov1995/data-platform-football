@@ -66,6 +66,8 @@ _STATUS = {
     'CURRENT_NATIONAL_PLAYER': 'current',
     'RECENT_NATIONAL_PLAYER': 'recent',
     'FORMER_NATIONAL_PLAYER': 'former',
+    'RETIRED_NATIONAL_PLAYER': 'retired',
+    'UNKNOWN': 'unknown',
 }
 
 

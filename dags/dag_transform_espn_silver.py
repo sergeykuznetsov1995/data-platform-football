@@ -18,9 +18,10 @@ Uses the dedicated standalone runner (``utils.espn_silver_tasks``) under the
        ``xg``/``xgot >= 0`` and masked when ``has_xg IS DISTINCT FROM TRUE``,
        non-null non-negative score when ``played_final = true``).
 
-Schedule: ``22 5 * * *`` UTC (08:22 MSK) — quiet window between ``dag_espn_history``
-``:07/:37`` ticks and outside both 03:00–05:00 MSK compaction and 03:00–05:00 UTC
-daily Iceberg maintenance. Created paused until C5 (#2707).
+Schedule: ``53 5 * * *`` UTC (08:53 MSK) — quiet window after hourly ``dag_espn_history``
+``:07`` ticks (which finish at ``:49–:50``, leaving ``:51–:07`` quiet) and outside
+both 03:00–05:00 MSK compaction and 03:00–05:00 UTC daily Iceberg maintenance.
+Created paused until C5 (#2707).
 """
 
 from __future__ import annotations
@@ -41,9 +42,9 @@ from utils.espn_silver_tasks import (
     run_espn_silver_transform,
 )
 
-# 22 5 * * * UTC = 08:22 MSK: between dag_espn_history :07/:37 ticks and
-# outside both 03:00–05:00 MSK compaction and 03:00–05:00 UTC Iceberg maintenance.
-ESPN_SILVER_SCHEDULE = "22 5 * * *"
+# 53 5 * * * UTC = 08:53 MSK: quiet :51–:07 window after hourly dag_espn_history
+# :07 ticks (42m budget ends :49–:50) and outside 03:00–05:00 MSK / UTC maintenance.
+ESPN_SILVER_SCHEDULE = "53 5 * * *"
 TRANSFORM_EXECUTION_TIMEOUT = timedelta(hours=2)
 RECONCILE_EXECUTION_TIMEOUT = timedelta(minutes=30)
 
@@ -110,7 +111,7 @@ with DAG(
        logs `in_flight_unfenced_keys`, checks 0 duplicate/NULL keys, and validates
        percentage, xG, and `played_final` score DQ invariants.
 
-    Schedule `22 5 * * *` UTC (08:22 MSK) stays paused until C5 (#2707).
+    Schedule `53 5 * * *` UTC (08:53 MSK) stays paused until C5 (#2707).
     """,
 ) as dag:
     with TaskGroup(group_id="silver_transforms") as transforms_group:

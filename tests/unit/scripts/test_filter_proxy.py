@@ -473,10 +473,12 @@ def test_sofascore_has_a_dedicated_production_metered_proxy_service():
         # Каждая полоса арендует прокси у СВОЕГО шлюза: общий lease-url свёл бы
         # три полосы обратно в один слот аренды — дефект, который чинит #1244.
         assert command[command.index("--lease-proxy-url") + 1] == f"http://{name}:8900", name
-        # One active SofaScore lease at a time, except on the history lane which
-        # #1248 stage 1 widened to three so a batch of scopes runs side by side;
-        # the ceiling stays an operator knob on every lane.
-        expected_leases = ":-3}" if name == "sofascore_gw_history" else ":-1}"
+        # Wave A lease concurrency ceilings by lane (#1365).
+        expected_leases = {
+            "sofascore_proxy_filter": ":-2}",
+            "sofascore_gw_history": ":-3}",
+            "sofascore_gw_players": ":-3}",
+        }[name]
         assert command[command.index("--max-active-leases") + 1].endswith(expected_leases), name
         # Isolation contract: the contour's own EXTERNAL network (the isolated
         # scheduler reaches every gateway by service alias; #1155 stage 3 dropped
@@ -4566,6 +4568,8 @@ def test_shipped_blocklist_blocks_adtech_but_not_cf_or_sites(mod):
         "cdn.sofifa.net",
         "www.whoscored.com",
         "cdn.whoscored.com",
+        "www.google.com",
+        "fonts.googleapis.com",
         "fonts.gstatic.com",
     ):
         assert mod._is_blocked(keep) is False, f"{keep} must NOT be blocked"
@@ -4576,6 +4580,11 @@ def test_shipped_blocklist_blocks_adtech_but_not_cf_or_sites(mod):
         "ib.adnxs.com",
         "connect.facebook.net",
         "cdn.intergient.com",
+        "pluggedlabs.com",
+        "cdn.tagdeliver.com",
+        "mtalk.google.com",
+        "android.clients.google.com",
+        "content-autofill.googleapis.com",
     ):
         assert mod._is_blocked(drop) is True, f"{drop} must be blocked"
 
@@ -9723,3 +9732,397 @@ def test_wal_compaction_releases_registry_lock_during_scan_and_passes_retired_ru
     monkeypatch.setattr(shared_mod, "_compact_registry", fake_compact)
     assert shared_mod._compact_sofascore_registry(str(tmp_path / "paid.jsonl"), kind="paid") == {"kind": "paid"}
     assert observed["paid_retired"] == frozenset({"a" * 64})
+
+
+def test_transfermarkt_exit_refusal_quarantines_single_exit_and_isolates_tmapi(
+    shared_mod, monkeypatch, tmp_path
+):
+    from scrapers.transfermarkt.streams import TransfermarktStreams
+
+    clock = [100.0]
+    _boot_transfermarkt_only(shared_mod, monkeypatch, tmp_path)
+    monkeypatch.setattr(shared_mod, "_wall_time", lambda: clock[0])
+    monkeypatch.setattr(shared_mod, "WAF_EXITS", {})
+    monkeypatch.setattr(shared_mod, "DEAD_EXITS", {})
+
+    web_ctrl = shared_mod.TransfermarktStreamPermitController(
+        streams=TransfermarktStreams(),
+        state_path=str(tmp_path / "tm-permits.json"),
+        clock=lambda: clock[0],
+    )
+    tmapi_ctrl = shared_mod.TransfermarktStreamPermitController(
+        streams=TransfermarktStreams(),
+        state_path=str(tmp_path / "tm-permits.json.tmapi"),
+        clock=lambda: clock[0],
+    )
+    shared_mod.TRANSFERMARKT_REQUEST_PERMITS = web_ctrl
+    shared_mod.TRANSFERMARKT_TMAPI_REQUEST_PERMITS = tmapi_ctrl
+
+    pool = [
+        "http://u:p@exit1.invalid:10001",
+        "http://u:p@exit2.invalid:10002",
+        "http://u:p@exit3.invalid:10003",
+    ]
+    mgr = _FakeManager(pool)
+
+    def invoke(path, payload, token="t" * 32):
+        data = json.dumps(payload).encode()
+
+        class Reader:
+            async def readexactly(self, length):
+                return data
+
+        class Writer:
+            def __init__(self):
+                self.payload = bytearray()
+
+            def write(self, value):
+                self.payload.extend(value)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        writer = Writer()
+        asyncio.run(
+            shared_mod._handle_control(
+                "POST",
+                path,
+                {"content-length": str(len(data)), "x-proxy-control-token": token},
+                Reader(),
+                writer,
+                mgr,
+            )
+        )
+        head, body = bytes(writer.payload).split(b"\r\n\r\n", 1)
+        return int(head.split()[1]), json.loads(body)
+
+    # Strict validation on host-aware routes
+    lease1 = shared_mod._create_lease(
+        mgr, max_bytes=1000, ttl_seconds=60, metadata=_tm_metadata()
+    )
+    bad_req = dict(
+        dag_id=lease1.dag_id,
+        run_id=lease1.run_id,
+        request_id="bad-host",
+        lease_id=lease1.lease_id,
+        lease_token=lease1.token,
+        host="evil.example.com",
+    )
+    assert invoke("/v1/transfermarkt/request-permits/origin", bad_req)[0] == 400
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/origin",
+            {**bad_req, "host": "www.transfermarkt.com", "extra": 1},
+        )[0]
+        == 400
+    )
+
+    # 1st exit hits AWS WAF 202 on www.transfermarkt.com -> quarantined, NO 3h stop, NO slow
+    clock[0] = 105.0
+    web_req1 = dict(
+        dag_id=lease1.dag_id,
+        run_id=lease1.run_id,
+        request_id="web-1",
+        lease_id=lease1.lease_id,
+        lease_token=lease1.token,
+        host="www.transfermarkt.com",
+    )
+    st, dec1 = invoke("/v1/transfermarkt/request-permits/origin", web_req1)
+    assert st == 200 and dec1["granted"] is True
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/consume-origin",
+            {**web_req1, "permit_id": dec1["permit_id"], "permit_token": dec1["permit_token"]},
+        )[0]
+        == 200
+    )
+    st, ref1 = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**web_req1, "permit_id": dec1["permit_id"], "status": 202, "challenge": True},
+    )
+    assert st == 200
+    assert ref1 == {
+        "recorded": True,
+        "quarantined": True,
+        "source_stopped": False,
+        "distinct_exits": 1,
+    }
+    fp1 = shared_mod._upstream_fingerprint(lease1.upstream)
+    assert (fp1, "web") in shared_mod.WAF_EXITS
+    assert (fp1, "tmapi") not in shared_mod.WAF_EXITS
+    assert shared_mod.DEAD_EXITS == {}
+    assert not web_ctrl.stop.active
+    assert web_ctrl.rate.slow["current-0"] == 0.0
+    health = shared_mod._transfermarkt_permit_health()
+    assert health["transfermarkt_waf_quarantined_exits"] == {"web": 1, "tmapi": 0}
+
+    # Repeated feedback for same permit_id stays idempotent
+    st, ref1_dup = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**web_req1, "permit_id": dec1["permit_id"], "status": 202, "challenge": True},
+    )
+    assert st == 200 and ref1_dup == ref1
+
+    # Same exit fingerprint on a new permit does NOT count as 2 distinct exits
+    clock[0] = 110.0
+    web_req1b = {**web_req1, "request_id": "web-1b"}
+    st, dec1b = invoke("/v1/transfermarkt/request-permits/origin", web_req1b)
+    assert st == 200
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/consume-origin",
+            {**web_req1b, "permit_id": dec1b["permit_id"], "permit_token": dec1b["permit_token"]},
+        )[0]
+        == 200
+    )
+    st, ref1b = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**web_req1b, "permit_id": dec1b["permit_id"], "status": 405, "challenge": True},
+    )
+    assert st == 200 and ref1b["source_stopped"] is False and ref1b["distinct_exits"] == 1
+
+    # Next web lease skips quarantined fp1
+    lease1.closed = True
+    for _ in range(10):
+        picked = shared_mod._pick_transfermarkt_upstream(mgr, host_group="web")
+        assert shared_mod._upstream_fingerprint(picked) != fp1
+
+    # 2nd distinct exit hits challenge within 600s -> arms 3h human_verification stop on web ONLY
+    lease2 = shared_mod._create_lease(
+        mgr, max_bytes=1000, ttl_seconds=60, metadata=_tm_metadata()
+    )
+    assert shared_mod._upstream_fingerprint(lease2.upstream) != fp1
+    clock[0] = 115.0
+    web_req2 = dict(
+        dag_id=lease2.dag_id,
+        run_id=lease2.run_id,
+        request_id="web-2",
+        lease_id=lease2.lease_id,
+        lease_token=lease2.token,
+        host="www.transfermarkt.com",
+    )
+    st, dec2 = invoke("/v1/transfermarkt/request-permits/origin", web_req2)
+    assert st == 200
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/consume-origin",
+            {**web_req2, "permit_id": dec2["permit_id"], "permit_token": dec2["permit_token"]},
+        )[0]
+        == 200
+    )
+    st, ref2 = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**web_req2, "permit_id": dec2["permit_id"], "status": 202, "challenge": True},
+    )
+    assert st == 200
+    assert ref2 == {
+        "recorded": True,
+        "quarantined": True,
+        "source_stopped": True,
+        "distinct_exits": 2,
+    }
+    assert web_ctrl.stop.active and web_ctrl.stop.reason == "human_verification"
+    assert not tmapi_ctrl.stop.active
+
+    # While web is stopped, tmapi permits keep flowing at full speed AND fp1 is usable for tmapi
+    lease2.closed = True
+    tmapi_lease = shared_mod._create_lease(
+        mgr,
+        max_bytes=1000,
+        ttl_seconds=60,
+        metadata={**_tm_metadata(), "canonical_url": "https://tmapi.transfermarkt.technology/players?ids[]=1"},
+    )
+    clock[0] = 120.0
+    tmapi_req = dict(
+        dag_id=tmapi_lease.dag_id,
+        run_id=tmapi_lease.run_id,
+        request_id="tmapi-1",
+        lease_id=tmapi_lease.lease_id,
+        lease_token=tmapi_lease.token,
+        host="tmapi.transfermarkt.technology",
+    )
+    st, dec_tm = invoke("/v1/transfermarkt/request-permits/origin", tmapi_req)
+    assert st == 200 and dec_tm["granted"] is True
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/consume-origin",
+            {**tmapi_req, "permit_id": dec_tm["permit_id"], "permit_token": dec_tm["permit_token"]},
+        )[0]
+        == 200
+    )
+    # Non-challenge 429 on tmapi routes to tmapi_ctrl only (no 409 mismatch, web_ctrl untouched)
+    st, tmapi_429 = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**tmapi_req, "permit_id": dec_tm["permit_id"], "status": 429, "challenge": False},
+    )
+    assert st == 200 and tmapi_429["source_stopped"] is False
+    assert tmapi_ctrl.rate.slow["current-0"] == 1920.0
+    assert web_ctrl.rate.slow["current-0"] == 0.0
+    # Web stays paused
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/origin",
+            {**tmapi_req, "request_id": "web-blocked", "host": "www.transfermarkt.com"},
+        )[0]
+        == 429
+    )
+
+    # Probe refusal on web via /exit-refusal escalates via _probe_failed (never bypassed)
+    tmapi_lease.closed = True
+    clock[0] = web_ctrl.stop.until
+    lease3 = shared_mod._create_lease(
+        mgr, max_bytes=1000, ttl_seconds=60, metadata=_tm_metadata()
+    )
+    probe_req = dict(
+        dag_id=lease3.dag_id,
+        run_id=lease3.run_id,
+        request_id="web-probe",
+        lease_id=lease3.lease_id,
+        lease_token=lease3.token,
+        host="www.transfermarkt.com",
+    )
+    st, probe_dec = invoke("/v1/transfermarkt/request-permits/origin", probe_req)
+    assert st == 200 and probe_dec["probe"] is True
+    assert (
+        invoke(
+            "/v1/transfermarkt/request-permits/consume-origin",
+            {**probe_req, "permit_id": probe_dec["permit_id"], "permit_token": probe_dec["permit_token"]},
+        )[0]
+        == 200
+    )
+    st, probe_ref = invoke(
+        "/v1/transfermarkt/request-permits/exit-refusal",
+        {**probe_req, "permit_id": probe_dec["permit_id"], "status": 202, "challenge": True},
+    )
+    assert st == 200 and probe_ref["source_stopped"] is True
+    assert web_ctrl.stop.failed_probes == 1
+
+    # Owner resume clears active stop AND recent challenge exits (next single exit does NOT re-stop)
+    assert invoke("/v1/transfermarkt/source-stop/resume", {}) == (200, {"resumed": True})
+    assert not web_ctrl.stop.active
+    assert web_ctrl._recent_challenge_exits == {}
+    assert invoke("/v1/transfermarkt/source-stop/resume", {})[0] == 409
+
+    # Isolated tmapi stop (while web is healthy) must also be resumable via source-stop/resume
+    lease3.closed = True
+    clock[0] += 10.0
+    tmapi_only_lease = shared_mod._create_lease(
+        mgr,
+        max_bytes=1000,
+        ttl_seconds=60,
+        metadata={**_tm_metadata(), "canonical_url": "https://tmapi.transfermarkt.technology/players?ids[]=2"},
+    )
+    tmapi_ctrl._stop(clock[0], "human_verification")
+    assert tmapi_ctrl.stop.active and not web_ctrl.stop.active
+    assert invoke("/v1/transfermarkt/source-stop/resume", {}) == (200, {"resumed": True})
+    assert not tmapi_ctrl.stop.active
+    tmapi_only_lease.closed = True
+
+
+def test_transfermarkt_exit_refusal_stops_immediately_when_no_alternate_exit_left(
+    shared_mod, monkeypatch, tmp_path
+):
+    from scrapers.transfermarkt.streams import TransfermarktStreams
+
+    clock = [0.0]
+    _boot_transfermarkt_only(shared_mod, monkeypatch, tmp_path)
+    monkeypatch.setattr(shared_mod, "_wall_time", lambda: clock[0])
+    monkeypatch.setattr(shared_mod, "WAF_EXITS", {})
+    monkeypatch.setattr(shared_mod, "DEAD_EXITS", {})
+    ctrl = shared_mod.TransfermarktStreamPermitController(
+        streams=TransfermarktStreams(),
+        state_path=str(tmp_path / "single-pool.json"),
+        clock=lambda: clock[0],
+    )
+    shared_mod.TRANSFERMARKT_REQUEST_PERMITS = ctrl
+    mgr = _FakeManager(["http://u:p@only-exit.invalid:10001"])
+    lease = shared_mod._create_lease(
+        mgr, max_bytes=1000, ttl_seconds=60, metadata=_tm_metadata()
+    )
+    clock[0] = 5.0
+    payload = dict(
+        dag_id=lease.dag_id,
+        run_id=lease.run_id,
+        request_id="only-1",
+        lease_id=lease.lease_id,
+        lease_token=lease.token,
+        host="www.transfermarkt.com",
+    )
+    for suffix, extra in (("/origin", {}), ("/consume-origin", None), ("/exit-refusal", {"status": 202, "challenge": True})):
+        body_dict = dict(payload)
+        if extra is None:
+            body_dict.update(permit_id=dec["permit_id"], permit_token=dec["permit_token"])
+        elif extra:
+            body_dict.update(permit_id=dec["permit_id"], **extra)
+        data = json.dumps(body_dict).encode()
+
+        class Reader:
+            async def readexactly(self, length):
+                return data
+
+        class Writer:
+            def __init__(self):
+                self.payload = bytearray()
+
+            def write(self, value):
+                self.payload.extend(value)
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        w = Writer()
+        asyncio.run(
+            shared_mod._handle_control(
+                "POST",
+                "/v1/transfermarkt/request-permits" + suffix,
+                {"content-length": str(len(data)), "x-proxy-control-token": "t" * 32},
+                Reader(),
+                w,
+                mgr,
+            )
+        )
+        head, raw_body = bytes(w.payload).split(b"\r\n\r\n", 1)
+        code = int(head.split()[1])
+        parsed = json.loads(raw_body)
+        assert code == 200
+        if suffix == "/origin":
+            dec = parsed
+    assert parsed["source_stopped"] is True
+    assert ctrl.stop.active and ctrl.stop.reason == "human_verification"
+
+
+def test_sofascore_1365_finished_claim_latched_lease_releases_retained_reservation(shared_mod):
+    mgr = _FakeManager(["http://u:p@pool.invalid:10000"])
+    lease = _make_sofascore_lease(shared_mod, mgr, budget=65536)
+    shared_mod._reserve_lease_bytes(lease, 65536)
+    shared_mod._finish_endpoint_request(lease, lease.current_request_id)
+    shared_mod._finish_sofascore_claim(lease, completed=False, reaped_after_latch=False)
+    shared_mod._latch_lease_accounting_uncertainty(lease, reason="test_finished_claim")
+    assert lease.allocation_finished is True
+    assert lease.reserved_bytes == 65536
+    snap = lease.report()
+    assert snap["latched_at"] == lease.latched_at
+
+    # Inside the grace window the retained reservation still stays held.
+    assert shared_mod._reap_expired_leases() == 0
+    assert lease.reserved_bytes == 65536
+
+    # Ambiguous paid-ledger append stays fail-closed even past the grace window.
+    lease.latched_at -= shared_mod.LATCHED_SLOT_RECLAIM_GRACE_SECONDS + 1
+    lease.paid_ledger_uncertain = True
+    assert shared_mod._reap_expired_leases() == 0
+    assert lease.reserved_bytes == 65536
+
+    # Past grace with clean paid-ledger accounting, even when allocation_finished
+    # is already True, the reaper frees the retained concurrency reservation in-process.
+    lease.paid_ledger_uncertain = False
+    assert shared_mod._reap_expired_leases() == 1
+    assert lease.reserved_bytes == 0
+    assert lease.provider_reserved_bytes == 0
+    assert shared_mod._daily_reserved_bytes == 0

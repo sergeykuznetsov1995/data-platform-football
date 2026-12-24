@@ -128,8 +128,14 @@ CF_UNSOLVED_MEMBER_TTL_SECONDS = 600.0
 # process works through its scopes in a single thread, so plain dict access is
 # enough; the URL is the same credential-bearing value the transport holds.
 _UNSOLVED_CHALLENGE_MEMBERS: dict[str, float] = {}
-# The daily runner opts in; history, replay and tooling keep their member.
+# The daily and history runners opt in; tooling keeps its member unless enabled.
 POOL_CHALLENGE_ROTATION_ENV = "WHOSCORED_POOL_CHALLENGE_ROTATION"
+PROXY_START_OFFSET_ENV = "WHOSCORED_PROXY_START_OFFSET"
+HISTORY_STATE_PATH_ENV = "WHOSCORED_HISTORY_STATE_PATH"
+BROWSER_TIMEOUT_MS_ENV = "WHOSCORED_BROWSER_TIMEOUT_MS"
+DIRECT_BROWSER_ATTEMPTS_ENV = "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
+CF_ROTATIONS_PER_FETCH_ENV = "WHOSCORED_CF_ROTATIONS_PER_FETCH"
+DEFAULT_BROWSER_TIMEOUT_MS = 60_000
 DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_BROWSER_RETRY_JITTER_SECONDS = 2.0
@@ -590,7 +596,15 @@ class TransportResponse:
 
     @property
     def text(self) -> str:
-        return self.content.decode("utf-8", errors="replace")
+        cached = self.__dict__.get("_decoded_text")
+        if cached is None:
+            cached = self.content.decode("utf-8", errors="replace")
+            object.__setattr__(self, "_decoded_text", cached)
+        return cached
+
+
+def _proxy_member_hash(proxy_url: str) -> str:
+    return f"pool:{hashlib.sha256(proxy_url.encode('utf-8')).hexdigest()[:8]}"
 
 
 @dataclass(frozen=True)
@@ -617,6 +631,7 @@ class TransportStats:
     cf_marker_pages_accepted: int = 0
     # #2473: pool members left after an unsolved Cloudflare challenge.
     pool_rotations_cloudflare: int = 0
+    browser_cloudflare_unsolved: int = 0
     stage_xhr_token: Counter[str] = field(default_factory=Counter)
 
     def as_dict(self) -> dict[str, Any]:
@@ -632,6 +647,7 @@ class TransportStats:
             "browser_batch_items": self.browser_batch_items,
             "cf_marker_pages_accepted": self.cf_marker_pages_accepted,
             "pool_rotations_cloudflare": self.pool_rotations_cloudflare,
+            "browser_cloudflare_unsolved": self.browser_cloudflare_unsolved,
             "stage_xhr_token": dict(self.stage_xhr_token),
         }
 
@@ -1225,6 +1241,35 @@ class _BrowserBatchOutcome:
             raise ValueError("browser batch outcome requires one response or error")
 
 
+def _resolve_int_setting(
+    value: Optional[int],
+    *,
+    env_name: str,
+    default: int,
+    min_value: int,
+    error_message: str,
+) -> int:
+    if value is None:
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            try:
+                parsed = int(raw)
+            except ValueError as exc:
+                raise ValueError(error_message) from exc
+            resolved: Any = parsed
+        else:
+            resolved = default
+    else:
+        resolved = value
+    if (
+        isinstance(resolved, bool)
+        or not isinstance(resolved, int)
+        or resolved < min_value
+    ):
+        raise ValueError(error_message)
+    return resolved
+
+
 class WhoScoredTransport:
     """Direct-first WhoScored fetcher with typed failure and traffic accounting."""
 
@@ -1238,13 +1283,13 @@ class WhoScoredTransport:
         raw_cache: Optional[RawCacheHook] = None,
         budgets: Optional[TransportBudgets] = None,
         request_timeout: float = 30.0,
-        browser_timeout_ms: int = 60_000,
+        browser_timeout_ms: Optional[int] = None,
         direct_http_attempts: int = 3,
         direct_http_retry_backoff_seconds: float = (
             DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS
         ),
-        direct_browser_attempts: int = DEFAULT_DIRECT_BROWSER_ATTEMPTS,
-        cf_rotations_per_fetch: int = DEFAULT_CF_ROTATIONS_PER_FETCH,
+        direct_browser_attempts: Optional[int] = None,
+        cf_rotations_per_fetch: Optional[int] = None,
         browser_retry_backoff_seconds: float = (DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS),
         browser_retry_jitter_seconds: float = DEFAULT_BROWSER_RETRY_JITTER_SECONDS,
         impersonate: str = "chrome142",
@@ -1262,14 +1307,20 @@ class WhoScoredTransport:
     ) -> None:
         if direct_http_attempts < 1:
             raise ValueError("direct_http_attempts must be >= 1")
-        if direct_browser_attempts < 1:
-            raise ValueError("direct_browser_attempts must be >= 1")
-        if (
-            isinstance(cf_rotations_per_fetch, bool)
-            or not isinstance(cf_rotations_per_fetch, int)
-            or cf_rotations_per_fetch < 0
-        ):
-            raise ValueError("cf_rotations_per_fetch must be an integer >= 0")
+        direct_browser_attempts = _resolve_int_setting(
+            direct_browser_attempts,
+            env_name=DIRECT_BROWSER_ATTEMPTS_ENV,
+            default=DEFAULT_DIRECT_BROWSER_ATTEMPTS,
+            min_value=1,
+            error_message="direct_browser_attempts must be >= 1",
+        )
+        cf_rotations_per_fetch = _resolve_int_setting(
+            cf_rotations_per_fetch,
+            env_name=CF_ROTATIONS_PER_FETCH_ENV,
+            default=DEFAULT_CF_ROTATIONS_PER_FETCH,
+            min_value=0,
+            error_message="cf_rotations_per_fetch must be an integer >= 0",
+        )
         if (
             isinstance(direct_http_retry_backoff_seconds, bool)
             or not isinstance(direct_http_retry_backoff_seconds, (int, float))
@@ -1339,7 +1390,15 @@ class WhoScoredTransport:
         self.raw_cache = raw_cache
         self.budgets = budgets or TransportBudgets()
         self.request_timeout = request_timeout
-        self.browser_timeout_ms = browser_timeout_ms
+        if browser_timeout_ms is None:
+            raw_browser_timeout = os.environ.get(BROWSER_TIMEOUT_MS_ENV, "").strip()
+            self.browser_timeout_ms = (
+                int(raw_browser_timeout)
+                if raw_browser_timeout.isdigit() and int(raw_browser_timeout) > 0
+                else DEFAULT_BROWSER_TIMEOUT_MS
+            )
+        else:
+            self.browser_timeout_ms = browser_timeout_ms
         for backoff_name, backoff_raw in (
             ("direct_http_retry_backoff_seconds", direct_http_retry_backoff_seconds),
             ("browser_retry_backoff_seconds", browser_retry_backoff_seconds),
@@ -1366,6 +1425,13 @@ class WhoScoredTransport:
         self._cf_rotations = 0
         self._pool_rotation_pending = False
         self._pool_member_pinned = False
+        self._history_state_path = (
+            os.environ.get(HISTORY_STATE_PATH_ENV, "").strip() or None
+        )
+        self._member_had_failure = False
+        self._direct_403_after_replay = 0
+        self._replayed_browser_identity = False
+        self._loaded_cached_cookies = False
         self.browser_retry_backoff_seconds = float(browser_retry_backoff_seconds)
         self.browser_retry_jitter_seconds = float(browser_retry_jitter_seconds)
         self.impersonate = impersonate
@@ -1402,6 +1468,7 @@ class WhoScoredTransport:
             self._pool_proxy_url
         )
         self._owns_direct_http_session = direct_http_session is None
+        self._restore_cached_proxy_cookies()
         if direct_http_session is not None:
             # An injected session is not ours to replace on a member swap.
             self._pool_manager = None
@@ -1630,13 +1697,51 @@ class WhoScoredTransport:
             manager._proxies = [proxy for line, proxy in enumerate(manager._proxies)
                                 if line % int(count) == int(index)]
         member = os.environ.get("WHOSCORED_PROXY_MEMBER", "").strip()
+        start_offset = os.environ.get(PROXY_START_OFFSET_ENV, "").strip()
         if member.isdigit() and manager.total_count:
-            # A history worker keeps this exact start line (#1481): the
-            # challenge rotation below never moves a pinned member.
+            # A pinned line never rotates (#1481).
             self._pool_member_pinned = True
             proxy_url = manager._proxies[int(member) % manager.total_count].http_url
+        elif start_offset.isdigit() and manager.total_count:
+            bad_hashes = self._load_bad_proxy_hashes()
+            warm_url = self._select_warm_proxy(
+                getattr(manager, "_proxies", ()),
+                excluded_urls=set(),
+                bad_hashes=bad_hashes,
+            )
+            if warm_url is not None:
+                proxy_url = warm_url
+            else:
+                total = manager.total_count
+                base_idx = int(start_offset) % total
+                chosen = manager._proxies[base_idx].http_url
+                for step in range(total):
+                    cand = manager._proxies[(base_idx + step) % total].http_url
+                    if _proxy_member_hash(cand) not in bad_hashes:
+                        chosen = cand
+                        break
+                proxy_url = chosen
         else:
-            proxy_url = manager.get_http_proxy_url()
+            bad_hashes = self._load_bad_proxy_hashes()
+            warm_url = self._select_warm_proxy(
+                getattr(manager, "_proxies", ()),
+                excluded_urls=set(),
+                bad_hashes=bad_hashes,
+            )
+            if warm_url is not None:
+                proxy_url = warm_url
+            elif bad_hashes:
+                excluded = {
+                    proxy.http_url
+                    for proxy in manager._proxies
+                    if _proxy_member_hash(proxy.http_url) in bad_hashes
+                }
+                proxy_url = (
+                    manager.get_http_proxy_url(excluded_http_urls=excluded)
+                    or manager.get_http_proxy_url()
+                )
+            else:
+                proxy_url = manager.get_http_proxy_url()
         if proxy_url is None and required:
             raise ValueError("WHOSCORED_PROXY_FILE has no usable pool member")
         if proxy_url is not None:
@@ -1703,7 +1808,13 @@ class WhoScoredTransport:
         excluded_urls = set(excluded or ())
         if current is not None:
             excluded_urls.add(current)
-        replacement = manager.get_http_proxy_url(excluded_http_urls=excluded_urls)
+        replacement = self._select_warm_proxy(
+            getattr(manager, "_proxies", ()),
+            excluded_urls=excluded_urls,
+            bad_hashes=self._load_bad_proxy_hashes(),
+        )
+        if replacement is None:
+            replacement = manager.get_http_proxy_url(excluded_http_urls=excluded_urls)
         if replacement is None:
             return False
         new_session = self._new_http_session(replacement)
@@ -1712,6 +1823,10 @@ class WhoScoredTransport:
         self._pool_member_ids.setdefault(replacement, len(self._pool_member_ids) + 1)
         self._direct_http = new_session
         self._stage_http_context = None
+        self._direct_403_after_replay = 0
+        self._replayed_browser_identity = False
+        self._loaded_cached_cookies = False
+        self._restore_cached_proxy_cookies()
         # A browser session keeps the member it was opened with.
         self._drop_browser_session(self._direct_fs, TransportRoute.DIRECT_FLARESOLVERR)
         close = getattr(previous, "close", None)
@@ -1736,10 +1851,158 @@ class WhoScoredTransport:
             and not self._source_probe_active()
         )
 
-    def _remember_unsolved_member(self) -> None:
+    def _load_bad_proxy_hashes(self) -> set[str]:
+        if not self._history_state_path:
+            return set()
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            return HistoryState(self._history_state_path).bad_proxy_members(
+                now=time.time()
+            )
+        except Exception:
+            return set()
+
+    def _load_warm_proxy_hashes(self) -> list[str]:
+        if not self._history_state_path:
+            return []
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            return HistoryState(self._history_state_path).warm_proxy_members(
+                now=time.time()
+            )
+        except Exception:
+            return []
+
+    def _select_warm_proxy(
+        self,
+        proxies: Sequence[Any],
+        *,
+        excluded_urls: set[str],
+        bad_hashes: set[str],
+    ) -> Optional[str]:
+        if not self._history_state_path or not proxies:
+            return None
+        by_hash: dict[str, str] = {}
+        for proxy in proxies:
+            url = getattr(proxy, "http_url", None)
+            if not url or url in excluded_urls:
+                continue
+            member_hash = _proxy_member_hash(url)
+            if member_hash not in bad_hashes and member_hash not in by_hash:
+                by_hash[member_hash] = url
+        if not by_hash:
+            return None
+        for member_hash in self._load_warm_proxy_hashes():
+            if member_hash in by_hash:
+                return by_hash[member_hash]
+        return None
+
+    def _apply_cookies_and_ua(
+        self, cookies: Sequence[Mapping[str, Any]], user_agent: str
+    ) -> None:
+        jar = getattr(self._direct_http, "cookies", None)
+        if jar is not None:
+            for item in cookies:
+                if not isinstance(item, Mapping) or not item.get("name"):
+                    continue
+                kwargs: dict[str, Any] = {}
+                if item.get("domain"):
+                    kwargs["domain"] = item["domain"]
+                if item.get("path"):
+                    kwargs["path"] = item["path"]
+                try:
+                    jar.set(str(item["name"]), str(item.get("value", "")), **kwargs)
+                except Exception:
+                    logger.debug("Could not replay browser cookie", exc_info=True)
+        headers = getattr(self._direct_http, "headers", None)
+        if user_agent and headers is not None:
+            headers["User-Agent"] = user_agent
+
+    def _restore_cached_proxy_cookies(self) -> None:
+        if not self._history_state_path or not self._pool_proxy_url:
+            return
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            cached = HistoryState(self._history_state_path).get_proxy_cookies(
+                _proxy_member_hash(self._pool_proxy_url),
+                now=time.time(),
+            )
+        except Exception:
+            return
+        if not cached:
+            return
+        cookies, user_agent = cached
+        self._apply_cookies_and_ua(cookies, user_agent)
+        self._loaded_cached_cookies = True
+
+    def _persist_cached_proxy_cookies(self, solution: Mapping[str, Any]) -> None:
+        self._loaded_cached_cookies = False
+        if not self._history_state_path or not self._pool_proxy_url:
+            return
+        cookies = solution.get("cookies") or []
+        if not cookies:
+            return
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            HistoryState(self._history_state_path).put_proxy_cookies(
+                _proxy_member_hash(self._pool_proxy_url),
+                cookies,
+                user_agent=str(solution.get("userAgent") or "").strip(),
+                now=time.time(),
+            )
+        except Exception:
+            pass
+
+    def _clear_cached_proxy_cookies(self) -> None:
+        self._loaded_cached_cookies = False
+        if not self._history_state_path or not self._pool_proxy_url:
+            return
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            HistoryState(self._history_state_path).clear_proxy_cookies(
+                _proxy_member_hash(self._pool_proxy_url)
+            )
+        except Exception:
+            pass
+
+    def _record_proxy_health_failure(self, *, error: str) -> None:
+        if not self._history_state_path or not self._pool_proxy_url:
+            return
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            HistoryState(self._history_state_path).record_proxy_failure(
+                _proxy_member_hash(self._pool_proxy_url),
+                now=time.time(),
+                error=error,
+            )
+            self._member_had_failure = True
+        except Exception:
+            pass
+
+    def _record_proxy_health_success(self) -> None:
+        if not self._member_had_failure or not self._history_state_path or not self._pool_proxy_url:
+            return
+        try:
+            from scrapers.whoscored.history_state import HistoryState
+
+            HistoryState(self._history_state_path).record_proxy_success(
+                _proxy_member_hash(self._pool_proxy_url)
+            )
+            self._member_had_failure = False
+        except Exception:
+            pass
+
+    def _remember_unsolved_member(self, *, error: str = "") -> None:
         """Note that the current pool member did not solve a Cloudflare challenge."""
         if self._cf_rotation_allowed():
             _UNSOLVED_CHALLENGE_MEMBERS[self._pool_proxy_url] = time.monotonic()
+            self._record_proxy_health_failure(error=error)
 
     def _rotate_after_unsolved_challenge(self, *, reason: str) -> bool:
         """#2473: leave a pool member that did not solve a Cloudflare challenge.
@@ -1756,9 +2019,17 @@ class WhoScoredTransport:
         for member, seen in list(_UNSOLVED_CHALLENGE_MEMBERS.items()):
             if now - seen >= CF_UNSOLVED_MEMBER_TTL_SECONDS:
                 del _UNSOLVED_CHALLENGE_MEMBERS[member]
-        if not self._rotate_pool_proxy(
-            set(_UNSOLVED_CHALLENGE_MEMBERS), reason=reason
-        ):
+        unsolved_set = set(_UNSOLVED_CHALLENGE_MEMBERS)
+        bad_hashes = self._load_bad_proxy_hashes()
+        excluded = set(unsolved_set)
+        if bad_hashes and self._pool_manager is not None:
+            for proxy in self._pool_manager._proxies:
+                if _proxy_member_hash(proxy.http_url) in bad_hashes:
+                    excluded.add(proxy.http_url)
+        rotated = self._rotate_pool_proxy(excluded, reason=reason)
+        if not rotated and excluded != unsolved_set:
+            rotated = self._rotate_pool_proxy(unsolved_set, reason=reason)
+        if not rotated:
             return False
         self._cf_rotations += 1
         self.stats.pool_rotations_cloudflare += 1
@@ -1781,9 +2052,11 @@ class WhoScoredTransport:
         """Check ipify on at most ten distinct pool members before work.
 
         Authentication failures keep the previous two-member budget. Injected
-        sessions without a residential pool retain the no-op behavior.
+        sessions without a residential pool retain the no-op behavior. Warm
+        members with restored clearance cookies skip the redundant probe; any
+        proxy failure during the first fetch still probes and rotates.
         """
-        if self._pool_manager is not None:
+        if self._pool_manager is not None and not self._loaded_cached_cookies:
             self._probe_pool_egress(set(), replace_first=False)
 
     def _probe_pool_egress(self, tested: set[str], *, replace_first: bool) -> None:
@@ -2023,24 +2296,10 @@ class WhoScoredTransport:
         """Replay solved CF cookies into direct HTTP when the session supports it."""
         self._stage_http_context = None
         cookies = solution.get("cookies") or []
-        jar = getattr(self._direct_http, "cookies", None)
-        if jar is not None:
-            for item in cookies:
-                if not isinstance(item, Mapping) or not item.get("name"):
-                    continue
-                kwargs: dict[str, Any] = {}
-                if item.get("domain"):
-                    kwargs["domain"] = item["domain"]
-                if item.get("path"):
-                    kwargs["path"] = item["path"]
-                try:
-                    jar.set(str(item["name"]), str(item.get("value", "")), **kwargs)
-                except Exception:
-                    logger.debug("Could not replay browser cookie", exc_info=True)
         user_agent = str(solution.get("userAgent") or "").strip()
-        headers = getattr(self._direct_http, "headers", None)
-        if user_agent and headers is not None:
-            headers["User-Agent"] = user_agent
+        self._apply_cookies_and_ua(cookies, user_agent)
+        self._replayed_browser_identity = True
+        self._persist_cached_proxy_cookies(solution)
 
     def _activate_request(
         self,
@@ -2206,10 +2465,12 @@ class WhoScoredTransport:
             if _matched_cf_markers(network.content):
                 self.stats.cf_marker_pages_accepted += 1
             stored = self._store_and_return(key, network)
+            self._record_proxy_health_success()
             self._source_succeeded(url)
             return stored
 
         def _store_direct(direct: TransportResponse) -> TransportResponse:
+            self._direct_403_after_replay = 0
             if direct_gate_key is not None:
                 self._direct_gate_circuits.discard(direct_gate_key)
             return _store(direct)
@@ -2220,6 +2481,10 @@ class WhoScoredTransport:
                 direct = _direct_with_retries()
             except CloudflareChallenge:
                 self.stats.failures[FailureKind.CLOUDFLARE.value] += 1
+                if self._loaded_cached_cookies:
+                    self._clear_cached_proxy_cookies()
+                if self._replayed_browser_identity:
+                    self._direct_403_after_replay += 1
                 if direct_gate_key is not None:
                     self._direct_gate_circuits.add(direct_gate_key)
                 raise
@@ -2237,7 +2502,7 @@ class WhoScoredTransport:
             already challenged on the direct route, and a cookie-less member
             only repeats that 403, so it goes straight to its browser attempt.
             """
-            if not _is_schedule_month_url(url):
+            if not (_is_schedule_month_url(url) or self._loaded_cached_cookies):
                 return None
             try:
                 return _direct_phase()
@@ -2344,12 +2609,21 @@ class WhoScoredTransport:
             try:
                 direct = _direct_phase()
             except CloudflareChallenge:
-                pass
+                if (
+                    self._direct_403_after_replay >= 2
+                    and rotation_candidate
+                    and self._cf_rotation_allowed()
+                ):
+                    self._remember_unsolved_member(error="direct_http_403_after_replay")
+                    self._rotate_after_unsolved_challenge(
+                        reason="repeated direct 403 after browser replay"
+                    )
             else:
                 return _store_direct(direct)
 
         last_cf: Optional[CloudflareChallenge] = None
         last_transient: Optional[WhoScoredTransportError] = None
+        same_member_failures = 0
         for attempt in range(self.direct_browser_attempts):
             if self._pool_rotation_pending:
                 self._pool_rotation_pending = False
@@ -2371,16 +2645,19 @@ class WhoScoredTransport:
                 )
                 last_cf = exc
                 self.stats.failures[FailureKind.CLOUDFLARE.value] += 1
+                self.stats.browser_cloudflare_unsolved += 1
                 self._source_tripped(exc)
                 if rotation_candidate:
-                    self._remember_unsolved_member()
-                if (
+                    self._remember_unsolved_member(error=type(exc).__name__)
+                rotated = (
                     rotation_candidate
                     and attempt + 1 < self.direct_browser_attempts
                     and self._rotate_after_unsolved_challenge(
                         reason="an unsolved challenge in the browser"
                     )
-                ):
+                )
+                if rotated:
+                    same_member_failures = 0
                     # #2473: another attempt on this member succeeds in 3-4 % of
                     # cases; the next member starts from its own direct route.
                     # A rotation still spaces the physical restart (#WS-81).
@@ -2388,6 +2665,10 @@ class WhoScoredTransport:
                     if before_network is not None:
                         before_network()
                     continue
+                if rotation_candidate and self._cf_rotation_allowed() and self._cf_rotations > 0:
+                    same_member_failures += 1
+                    if same_member_failures >= 2:
+                        break
                 if not exc.source_wide and self._source_inconclusive(url):
                     raise
                 if (
@@ -2433,7 +2714,7 @@ class WhoScoredTransport:
                     # An unsolved-challenge timeout, a broken proxy tunnel and
                     # the censoring ISP block page all describe the member, not
                     # the page.
-                    self._remember_unsolved_member()
+                    self._remember_unsolved_member(error=f"{exc.kind.value}:{type(exc).__name__}")
                 if (
                     exc.retryable
                     and exc.kind
@@ -2457,6 +2738,7 @@ class WhoScoredTransport:
                             reason="a browser failure in the solver"
                         )
                     ):
+                        same_member_failures = 0
                         # A rotation still spaces the physical restart (#WS-81).
                         self._wait_before_browser_retry(attempt)
                         if before_network is not None:
@@ -2469,10 +2751,20 @@ class WhoScoredTransport:
                             reason="an ISP/geo-block page in the browser"
                         )
                     ):
+                        same_member_failures = 0
                         self._wait_before_browser_retry(attempt)
                         if before_network is not None:
                             before_network()
                         continue
+                    if (
+                        rotation_candidate
+                        and (member_blaming_browser or isp_block_browser)
+                        and self._cf_rotation_allowed()
+                        and self._cf_rotations > 0
+                    ):
+                        same_member_failures += 1
+                        if same_member_failures >= 2:
+                            break
                     self._wait_before_browser_retry(attempt)
                     if before_network is not None:
                         before_network()
@@ -2596,6 +2888,8 @@ class WhoScoredTransport:
                     self._validate(direct, item.validator)
                 except CloudflareChallenge:
                     self.stats.failures[FailureKind.CLOUDFLARE.value] += 1
+                    if self._loaded_cached_cookies:
+                        self._clear_cached_proxy_cookies()
                     self._direct_gate_circuits.add(gate_key)
                     gated.append((index, item, True))
                     break
@@ -2661,6 +2955,7 @@ class WhoScoredTransport:
                         self._direct_fs, TransportRoute.DIRECT_FLARESOLVERR
                     )
                     self.stats.failures[FailureKind.CLOUDFLARE.value] += len(pending)
+                    self.stats.browser_cloudflare_unsolved += 1
                     last_cf = exc
                     for _, item, _ in pending:
                         last_item_errors[item.cache_key] = exc
@@ -2741,6 +3036,7 @@ class WhoScoredTransport:
                         self._validate(browser, item.validator)
                     except CloudflareChallenge as exc:
                         self.stats.failures[FailureKind.CLOUDFLARE.value] += 1
+                        self.stats.browser_cloudflare_unsolved += 1
                         last_cf = exc
                         last_item_errors[item.cache_key] = exc
                         cf_failure_counts[item.cache_key] += 1

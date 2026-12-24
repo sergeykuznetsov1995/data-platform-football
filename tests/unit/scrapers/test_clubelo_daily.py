@@ -416,21 +416,21 @@ def test_store_replace_snapshot_uses_replace_scope():
     assert spec.min_replace_ratio == daily.MIN_REPLACE_RATIO
 
 
-def test_store_merge_results_single_date_delegates_to_commit_batch():
+def test_store_merge_results_delegates_to_commit_upsert_scopes():
     writer = MagicMock()
     rows = [
         {"match_date": RATING_DATE, "home_key": "a", "away_key": "~COL:Jaguares",
          "home_rank": None, "away_rank": 12, "is_final": False, "_batch_id": "b-res"},
     ]
     daily.IcebergDailyStore(writer).merge_results(rows)
-    writer.commit_batch.assert_called_once()
-    sent_rows, spec = writer.commit_batch.call_args.args
-    assert sent_rows == rows
-    assert (spec.database, spec.table, spec.mode, spec.natural_key) == (
-        "bronze", "clubelo_result", "upsert_scope", ("match_date", "home_key", "away_key")
+    writer.commit_upsert_scopes.assert_called_once()
+    (scopes,) = writer.commit_upsert_scopes.call_args.args
+    kwargs = writer.commit_upsert_scopes.call_args.kwargs
+    assert scopes == [({"match_date": RATING_DATE}, rows)]
+    assert (kwargs["database"], kwargs["table"], kwargs["natural_key"], kwargs["source"], kwargs["batch_id"]) == (
+        "bronze", "clubelo_result", ("match_date", "home_key", "away_key"), "clubelo", "b-res"
     )
-    assert dict(spec.scope_filter) == {"match_date": RATING_DATE}
-    assert spec.source == "clubelo"
+    assert "fetched_at" in kwargs["compare_ignore_columns"]
 
 
 def test_store_merge_results_multi_date_is_atomic_on_sqlcatalog(tmp_path):
@@ -529,6 +529,25 @@ def test_store_merge_results_multi_date_is_atomic_on_sqlcatalog(tmp_path):
     for snap in writer.load_table("bronze", daily.RESULT_TABLE).snapshots():
         assert snap.summary.additional_properties["dpf.source"] == "clubelo"
         assert snap.summary.additional_properties["dpf.operation"] == "upsert-scope"
+
+    # Re-merging identical rows with newer fetched_at is idempotent (0 new snapshots).
+    from datetime import timedelta
+
+    snaps_before = len(writer.load_table("bronze", daily.RESULT_TABLE).snapshots())
+    t1 = T0 + timedelta(hours=4)
+
+    def _row_later(mdate, home, away, *, is_final, game_delta, rdate, batch_id):
+        row = _row(mdate, home, away, is_final=is_final, game_delta=game_delta, rdate=rdate, batch_id=batch_id)
+        row["fetched_at"] = t1
+        row["_ingested_at"] = t1
+        return row
+
+    store.merge_results([
+        _row_later(d1, "C", "D", is_final=True, game_delta=3.0, rdate=rdate2, batch_id="b3"),
+        _row_later(d2, "E", "F", is_final=True, game_delta=4.0, rdate=rdate2, batch_id="b3"),
+        _row_later(d3, "G", "H", is_final=False, game_delta=None, rdate=rdate2, batch_id="b3"),
+    ])
+    assert len(writer.load_table("bronze", daily.RESULT_TABLE).snapshots()) == snaps_before
 
 
 def test_store_snapshot_counts_same_and_previous():
@@ -819,3 +838,68 @@ def test_store_fixtures_present_by_rating_date():
     )
     writer.scan_keys.return_value = pa.table({"rating_date": pa.array([], type=pa.date32())})
     assert daily.IcebergDailyStore(writer).fixtures_present(RATING_DATE) is False
+
+
+def test_snapshot_counts_window_scan_and_idempotent_replace_on_sqlcatalog(tmp_path):
+    """snapshot_counts uses bounded window scan and replace_snapshot ignores fetched_at."""
+    from datetime import timedelta
+    from pyiceberg.catalog.sql import SqlCatalog
+    from scrapers.clubelo.iceberg_writer import ClubEloIcebergWriter
+
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    cat_db = tmp_path / "cat.db"
+    writer = ClubEloIcebergWriter(
+        catalog_factory=lambda: SqlCatalog("win", uri=f"sqlite:///{cat_db}", warehouse=warehouse.as_uri()),
+    )
+    store = daily.IcebergDailyStore(writer)
+    store.ensure_tables()
+
+    def _snap_row(rdate, elo=1900, fetched=T0):
+        return {
+            "rating_date": rdate,
+            "page_created_at": T0,
+            "fetched_at": fetched,
+            "club_key": "Arsenal",
+            "slug": "Arsenal",
+            "name": "Arsenal",
+            "country": "ENG",
+            "level": 1,
+            "level_group": "Level 1",
+            "level_section": "England",
+            "rank": 1,
+            "elo": elo,
+            "elo_precise": 1900.1,
+            "golo": 2.0,
+            "elo_delta_1d_raw": "+0.00",
+            "is_provisional": False,
+            "model_version": "web-2026",
+            "_source": "clubelo_html",
+            "_ingested_at": fetched,
+            "_batch_id": f"b-{fetched.isoformat()}",
+        }
+
+    old_date = date(2026, 9, 1)
+    recent_date = date(2026, 9, 21)
+    store.replace_snapshot(old_date, [_snap_row(old_date)])
+    snaps_1 = len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots())
+
+    # Same data with newer fetched_at must be skipped idempotently (0 new snapshots).
+    store.replace_snapshot(old_date, [_snap_row(old_date, fetched=T0 + timedelta(hours=4))])
+    assert len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots()) == snaps_1
+
+    # Changed Elo on same date must commit a replacement.
+    store.replace_snapshot(old_date, [_snap_row(old_date, elo=1905, fetched=T0 + timedelta(hours=8))])
+    assert len(writer.load_table("bronze", daily.SNAPSHOT_TABLE).snapshots()) > snaps_1
+
+    # Window misses old_date (> 14 days ago), so fallback scan_keys finds it.
+    with patch.object(writer, "scan_keys", wraps=writer.scan_keys) as spy_scan:
+        assert store.snapshot_counts(recent_date) == (None, 1)
+        assert spy_scan.call_count == 1
+
+    # Once recent_date and RATING_DATE are stored, bounded window finds (1, 1) without scan_keys.
+    store.replace_snapshot(recent_date, [_snap_row(recent_date)])
+    store.replace_snapshot(RATING_DATE, [_snap_row(RATING_DATE)])
+    with patch.object(writer, "scan_keys", wraps=writer.scan_keys) as spy_scan:
+        assert store.snapshot_counts(RATING_DATE) == (1, 1)
+        spy_scan.assert_not_called()

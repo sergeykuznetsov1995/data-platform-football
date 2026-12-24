@@ -41,20 +41,10 @@ DEFAULT_ARGS: dict[str, Any] = {
     "retry_delay": timedelta(minutes=3),
 }
 
-# Every statement waits in the per-table limiter (scrapers/espn/trino_budget.py)
-# while another process commits to the same relation, and for INTERVAL +
-# WRITE_TIMEOUT of scrapers/whoscored/trino_budget.py after a crashed holder.
-# A task budget below that fence turns the wait into a failed wave: 22.11.2026
-# plan_wave spent three 20-min attempts inside the fence, 25.11.2026 three
-# groups waited 23 min behind one replay MERGE and their retries no longer
-# fitted into 55 min (#2472).
-LIMITER_FENCE = timedelta(minutes=46)
-# A task waits the fence out and still does its work (plan <= 6 min,
-# a group <= 11 min observed) instead of burning its attempts inside the wait.
-TASK_TIMEOUT = LIMITER_FENCE + timedelta(minutes=14)
-# The run absorbs the fence once and still gives the slowest task its budget;
-# waves are six hours apart, so the longer run keeps a delivery window free.
-DAGRUN_TIMEOUT = LIMITER_FENCE + TASK_TIMEOUT + timedelta(minutes=14)
+# Zero-Trino PyIceberg commits directly via Lakekeeper + S3; waves complete
+# cleanly in ~8-11 min without waiting on Trino per-table limiter fences.
+TASK_TIMEOUT = timedelta(minutes=25)
+DAGRUN_TIMEOUT = timedelta(minutes=50)
 
 
 def _trino():

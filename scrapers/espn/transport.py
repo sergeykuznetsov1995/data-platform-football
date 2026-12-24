@@ -32,7 +32,6 @@ from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from urllib3.exceptions import ReadTimeoutError as Urllib3ReadTimeoutError
 
 from .gate import Permit, TransportGate
-from .attempts import AttemptJournal, exception_chain, safe_error_type
 from .raw_store import (
     EspnRawStore,
     RawJsonRecord,
@@ -72,6 +71,24 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_HTTP_STATUSES = frozenset({408, 425, 429})
 PROXY_VARIABLES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
+
+# Never propagate arbitrary third-party exception names/messages onto diagnostics.
+_SAFE_ERROR_TYPES = frozenset({
+    "RequestException", "ConnectionError", "SSLError", "ProxyError", "HTTPError",
+    "Timeout", "ConnectTimeout", "ReadTimeout", "ReadTimeoutError", "TimeoutError",
+    "ConnectTimeoutError", "NewConnectionError", "NameResolutionError",
+    "MaxRetryError", "ProtocolError", "ResponseError", "DecodeError",
+    "ChunkedEncodingError", "ContentDecodingError", "TooManyRedirects",
+    "InvalidURL", "InvalidSchema", "MissingSchema", "InvalidHeader",
+    "RetryError", "IncompleteRead", "InvalidChunkLength", "OSError",
+    "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError",
+    "BrokenPipeError", "ValueError", "error", "_ReadLimitExceeded",
+    "gaierror", "herror", "SSLCertVerificationError", "RemoteDisconnected",
+})
+
+
+def _safe_error_type(value: object) -> str:
+    return value if type(value) is str and value in _SAFE_ERROR_TYPES else "OtherTransportError"
 
 
 def _transport_origin(url: str) -> str:
@@ -158,10 +175,8 @@ class EspnHttpClient:
         monotonic_fn: Callable[[], float] = time.monotonic,
         utcnow_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         environ: Optional[Mapping[str, str]] = None,
-        attempt_journal: Optional[AttemptJournal] = None,
         run_id: Optional[str] = None,
         task_id: Optional[str] = None,
-        measurement_id: Optional[str] = None,
         before_attempt: Optional[Callable[[], None]] = None,
     ) -> None:
         environment = os.environ if environ is None else environ
@@ -226,16 +241,11 @@ class EspnHttpClient:
         self.session = self._configure_session(requests.Session() if session is None else session)
         self._session_lock = threading.RLock() if self._owns_session and self.lane == 'history' else None
         self._session_last_finished = None
-        self._session_sequence = 0
         self.sleep_fn = sleep_fn
         self.monotonic_fn = monotonic_fn
         self.utcnow_fn = utcnow_fn
-        self.attempt_journal = attempt_journal or AttemptJournal(
-            gate.state_path.with_name("http-attempts.sqlite3"), utcnow_fn=utcnow_fn
-        )
         self.run_id = run_id or environment.get("AIRFLOW_CTX_DAG_RUN_ID") or uuid.uuid4().hex
         self.task_id = task_id or environment.get("AIRFLOW_CTX_TASK_ID") or "unknown"
-        self.measurement_id = measurement_id
         self.before_attempt = before_attempt
         self._ledger: list[RequestLedgerEntry] = []
         self._lock = threading.RLock()
@@ -248,17 +258,6 @@ class EspnHttpClient:
     def flush(self) -> None:
         """Wait for queued raw writes; raises the first write failure."""
         self.raw_writer.flush()
-
-    def flush_attempts(self, conn, *, blocking: bool = True) -> int:
-        """Publish/recover this owner's rows of the shared attempt outbox.
-
-        The owner is the lane plus measurement/non-measurement traffic: crashed
-        workers of the same owner are recovered, other owners' tails are not.
-        ``blocking=False`` returns 0 while another publisher holds the lock.
-        """
-        return self.attempt_journal.flush(
-            conn, lane=self.lane, measured=self.measurement_id is not None, blocking=blocking
-        )
 
     def close(self) -> None:
         try:
@@ -296,7 +295,7 @@ class EspnHttpClient:
             response_cap_bytes=self.response_cap_bytes, max_attempts=self.max_attempts,
             sleep_fn=sleep_fn or self.sleep_fn, monotonic_fn=self.monotonic_fn,
             utcnow_fn=self.utcnow_fn, run_id=self.run_id, task_id=self.task_id,
-            measurement_id=self.measurement_id, before_attempt=before_attempt,
+            before_attempt=before_attempt,
         )
 
     def _append_ledger(self, entry: RequestLedgerEntry) -> RequestLedgerEntry:
@@ -370,27 +369,17 @@ class EspnHttpClient:
     def _run_http_attempt(self, permit, request_url, endpoint, tries):
         if self.before_attempt is not None:
             self.before_attempt()
-        attempt_id = self.attempt_journal.begin(
-            run_id=self.run_id, task_id=self.task_id, requested_at=self.utcnow_fn(),
-            origin=permit.origin, endpoint=endpoint, lane=permit.lane,
-            step=permit.step, measurement_id=self.measurement_id,
-        )
-        tries.http_diagnostics = dict(attempt_id=attempt_id)
         response = None
         direct_bytes = 0
-        timed_out = False
-        complete = True
         request_failed = False
-        error_chain = None
         error_phase = 'request'
-        session_diagnostics = None
+        session_ready = False
         started = self.monotonic_fn()
         try:
             if self._session_lock is not None:
                 idle = (max(0.0, started - self._session_last_finished)
                         if self._session_last_finished is not None else None)
-                recycled = idle is not None and idle >= 20.0
-                if recycled:
+                if idle is not None and idle >= 20.0:
                     replacement = self._configure_session(requests.Session())
                     try:
                         self.session.close()
@@ -401,11 +390,7 @@ class EspnHttpClient:
                             pass  # Cleanup must not mask the original close failure.
                         raise
                     self.session = replacement
-                    self._session_sequence = 0
-                self._session_sequence += 1
-                session_diagnostics = dict(session_sequence=self._session_sequence,
-                                           session_idle_ms=idle * 1000 if idle is not None else None,
-                                           session_recycled=recycled)
+                session_ready = True
             response = self.session.get(
                 request_url, timeout=(self.connect_timeout, self.read_timeout),
                 stream=True, allow_redirects=False,
@@ -418,54 +403,27 @@ class EspnHttpClient:
             return response, body, direct_bytes, encoding
         except BaseException as exc:
             request_failed = True
-            direct_bytes = getattr(exc, "direct_bytes", 0)
-            timed_out = isinstance(exc, (_ResponseReadTimeout, requests.Timeout,
-                                        Urllib3ReadTimeoutError, TimeoutError))
-            complete = timed_out  # other aborts cannot attest complete HTTP evidence
             original_type = (exc.error_type if isinstance(exc, (
                 _ResponseReadTimeout, _ResponseReadFailure, _ResponseEncodingError,
             )) else type(exc).__name__)
-            tries.http_diagnostics.update(error_type=safe_error_type(original_type),
+            tries.http_diagnostics.update(error_type=_safe_error_type(original_type),
                                           error_phase=error_phase)
-            error_chain = exception_chain(exc)
             raise
         finally:
             try:
                 if response is not None:
                     response.close()
             except Exception as exc:
-                complete = False
                 # Preserve an existing timeout/read exception so #1500 sees
                 # its original classification. Otherwise use the read-failure
                 # path, which still reports an observed 403/429 to the gate.
                 if not request_failed:
-                    tries.http_diagnostics.update(error_type=safe_error_type(type(exc).__name__),
+                    tries.http_diagnostics.update(error_type=_safe_error_type(type(exc).__name__),
                                                   error_phase='close')
-                    error_chain = exception_chain(exc)
                     raise _ResponseReadFailure(direct_bytes, type(exc).__name__) from None
             finally:
-                finished = self.monotonic_fn()
-                elapsed = max(0.0, (finished - started) * 1000.0)
-                if session_diagnostics is not None:
-                    self._session_last_finished = finished
-                try:
-                    self.attempt_journal.finish(
-                        attempt_id, status=int(response.status_code) if response is not None else None,
-                        timeout=timed_out, http_ms=elapsed, direct_bytes=direct_bytes,
-                        complete=complete,
-                        error_type=tries.http_diagnostics.get('error_type'),
-                        error_phase=tries.http_diagnostics.get('error_phase'),
-                        error_chain=error_chain,
-                        session_diagnostics=session_diagnostics,
-                    )
-                except BaseException:
-                    # A failed measurement write stops this request, but must
-                    # never suppress #1500's response protections.
-                    self.gate.report(
-                        permit, status=int(response.status_code) if response is not None else None,
-                        timeout=timed_out, direct_bytes=direct_bytes,
-                    )
-                    raise
+                if session_ready:
+                    self._session_last_finished = self.monotonic_fn()
 
     def _now_iso(self) -> str:
         return self.utcnow_fn().astimezone(timezone.utc).isoformat()
@@ -613,7 +571,10 @@ class EspnHttpClient:
                     tries.direct_bytes += direct_bytes
                     tries.content_encoding = encoding
                     self.gate.report(
-                        permit, status=tries.status, direct_bytes=direct_bytes
+                        permit,
+                        status=tries.status,
+                        direct_bytes=direct_bytes,
+                        count_outcome=(tries.count == 1),
                     )
                     if encoding == "identity" and (
                         direct_bytes > self.gate.policy.uncompressed_warn_bytes
@@ -624,11 +585,20 @@ class EspnHttpClient:
                             permit.origin,
                         )
                 else:
-                    outcome = self.gate.report(permit, status=tries.status)
+                    outcome = self.gate.report(
+                        permit,
+                        status=tries.status,
+                        count_outcome=(tries.count == 1),
+                    )
             except _ResponseReadTimeout as exc:
                 tries.direct_bytes += exc.direct_bytes
                 tries.finish(None)
-                self.gate.report(permit, timeout=True, direct_bytes=exc.direct_bytes)
+                self.gate.report(
+                    permit,
+                    timeout=True,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
+                )
                 last_error = "timeout"
                 if tries.count >= self.max_attempts:
                     break
@@ -636,7 +606,11 @@ class EspnHttpClient:
                 continue
             except (requests.Timeout, Urllib3ReadTimeoutError, TimeoutError):
                 tries.finish(None)
-                self.gate.report(permit, timeout=True)
+                self.gate.report(
+                    permit,
+                    timeout=True,
+                    count_outcome=(tries.count == 1),
+                )
                 last_error = "timeout"
                 if tries.count >= self.max_attempts:
                     break
@@ -645,7 +619,10 @@ class EspnHttpClient:
             except _ResponseReadFailure as exc:
                 tries.direct_bytes += exc.direct_bytes
                 self.gate.report(
-                    permit, status=tries.status, direct_bytes=exc.direct_bytes
+                    permit,
+                    status=tries.status,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
                 )
                 tries.finish(None)
                 self._raise_terminal(
@@ -661,7 +638,10 @@ class EspnHttpClient:
             except _ReadLimitExceeded as exc:
                 tries.direct_bytes += exc.direct_bytes
                 self.gate.report(
-                    permit, status=tries.status, direct_bytes=exc.direct_bytes
+                    permit,
+                    status=tries.status,
+                    direct_bytes=exc.direct_bytes,
+                    count_outcome=(tries.count == 1),
                 )
                 self._raise_terminal(
                     ResponseTooLarge,
@@ -680,6 +660,7 @@ class EspnHttpClient:
                     permit,
                     status=tries.status,
                     direct_bytes=getattr(exc, "direct_bytes", 0),
+                    count_outcome=(tries.count == 1),
                 )
                 self._raise_terminal(
                     DirectTransportError,
@@ -693,7 +674,7 @@ class EspnHttpClient:
                 )
             except (requests.RequestException, Urllib3HTTPError) as exc:
                 tries.finish(None)
-                self.gate.report(permit)
+                self.gate.report(permit, count_outcome=(tries.count == 1))
                 self._raise_terminal(
                     DirectTransportError,
                     "Non-retryable ESPN transport error: " + type(exc).__name__,

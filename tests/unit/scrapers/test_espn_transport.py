@@ -693,6 +693,25 @@ def test_retryable_failure_stays_bounded(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
+def test_retried_504_counts_once_toward_error_share(monkeypatch, tmp_path):
+    gate = _gate(tmp_path)
+    client, session, _, _ = _client(
+        monkeypatch,
+        tmp_path,
+        [FakeResponse(504), FakeResponse(504), FakeResponse(504)],
+        gate=gate,
+        max_attempts=3,
+    )
+    with pytest.raises(RetryExhausted):
+        client.fetch_json(SUMMARY, EndpointType.SUMMARY, {"event": 99})
+    assert len(session.calls) == 3
+    raw_gate = json.loads(gate.state_path.read_text(encoding="utf-8"))
+    total = sum(entry[1] for entry in raw_gate["outcomes"])
+    errors = sum(entry[2] for entry in raw_gate["outcomes"])
+    assert (total, errors) == (1, 1)
+
+
+@pytest.mark.unit
 def test_ledger_records_address_status_bytes_encoding_latency_step_lane(
     monkeypatch, tmp_path
 ):
@@ -837,7 +856,7 @@ def test_raw_alias_versions_reject_mixed_provenance_schema(tmp_path):
         store.load(target)
 
 
-def test_attempt_measurement_excludes_gate_wait_retry_sleep_and_store(monkeypatch, tmp_path):
+def test_retry_records_ledger_latency_and_never_creates_sqlite_sidecars(monkeypatch, tmp_path):
     clock = GateClock()
     gate = _gate(tmp_path, clock)
     responses = [FakeResponse(502), FakeResponse(200, b'{}')]
@@ -857,58 +876,13 @@ def test_attempt_measurement_excludes_gate_wait_retry_sleep_and_store(monkeypatc
         response.close = close
     result = client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
     assert result.attempts == 2
-    rows = client.attempt_journal.rows()
-    assert [r['status'] for r in rows] == [502, 200]
-    assert [r['http_ms'] for r in rows] == pytest.approx([300, 300], abs=.01)
     assert client.ledger[-1].latency_ms > 30000
+    assert result.raw_uri
+    assert not (tmp_path / "gate" / "http-attempts.sqlite3").exists()
+    assert not (tmp_path / "gate" / "pace.sqlite3").exists()
+    assert (tmp_path / "gate" / "gate.json").exists()
     client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
-    assert len(client.attempt_journal.rows()) == 2  # cache hit adds no attempt
-
-
-def test_attempt_timeout_and_retry_survive_client_restart(monkeypatch, tmp_path):
-    client, _, _, _ = _client(monkeypatch, tmp_path, [requests.Timeout('secret'), FakeResponse(200, b'{}')])
-    client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
-    restarted, _, _, _ = _client(monkeypatch, tmp_path, [])
-    rows = restarted.attempt_journal.rows()
-    assert len(rows) == 2 and rows[0]['timeout'] and rows[0]['status'] is None
-    assert rows[1]['status'] == 200
-    assert all(r['complete'] for r in rows)
-    assert 'secret' not in json.dumps(rows)
-
-
-def test_failed_attempt_completion_does_not_disable_auto_reset(monkeypatch, tmp_path):
-    client, _, _, _ = _client(monkeypatch, tmp_path, [FakeResponse(429)])
-    def broken(*args, **kwargs): raise OSError('disk full')
-    monkeypatch.setattr(client.attempt_journal, 'finish', broken)
-    with pytest.raises(OSError, match='disk full'):
-        client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
-    assert client.gate.snapshot()['resets']
-    assert not client.attempt_journal.rows()[0]['complete']
-
-
-def test_partial_200_non_timeout_read_failure_is_incomplete_evidence(monkeypatch, tmp_path):
-    class BrokenBody:
-        def __init__(self): self.calls = 0
-        def read(self, size):
-            self.calls += 1
-            if self.calls == 1: return b'{"partial":'
-            raise requests.ConnectionError('private error detail')
-    response = FakeResponse(200)
-    response.raw = BrokenBody()
-    client, _, _, _ = _client(monkeypatch, tmp_path, [response])
-    start = client.utcnow_fn()
-    with pytest.raises(DirectTransportError):
-        client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
-    row, = client.attempt_journal.rows()
-    assert row['status'] == 200 and not row['timeout']
-    assert not row['complete'] and row['direct_bytes'] == len(b'{"partial":')
-    assert not client.attempt_journal.coverage(start, start+timedelta(minutes=1))
-    from tests.unit.scrapers.test_espn_pace_report import Connection, query
-    from scrapers.espn.pace_report import render_attempt_sql
-    conn = Connection(); client.flush_attempts(conn)
-    evidence, = query(conn, render_attempt_sql(start, start+timedelta(minutes=1)))
-    assert evidence[-1] == 1
-    assert 'private' not in json.dumps(row)
+    assert len(session.calls) == 2  # cache hit makes no HTTP attempt
 
 
 def test_response_close_failure_still_reports_429_once(monkeypatch, tmp_path):
@@ -916,20 +890,16 @@ def test_response_close_failure_still_reports_429_once(monkeypatch, tmp_path):
     def broken_close(): raise requests.ConnectionError('close failed')
     response.close = broken_close
     client, _, _, _ = _client(monkeypatch, tmp_path, [response])
-    with pytest.raises(DirectTransportError):
+    with pytest.raises(DirectTransportError) as caught:
         client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary', 'summary', params={'event': '1'})
     assert len(client.gate.snapshot()['resets']) == 1
-    row, = client.attempt_journal.rows()
-    assert row['status'] == 429 and not row['complete']
+    assert caught.value.error_type == 'ConnectionError'
+    assert caught.value.error_phase == 'close'
 
 
 @pytest.mark.parametrize('phase', ['request', 'read', 'close'])
 @pytest.mark.parametrize('error_class', [requests.ConnectionError, requests.exceptions.SSLError, ProtocolError])
-def test_transport_failure_diagnostics_survive_restart_and_publication(monkeypatch, tmp_path, phase, error_class):
-    from scrapers.espn.attempts import AttemptJournal, ATTEMPT_COLUMNS
-    from tests.unit.scrapers.test_espn_pace_report import Connection, query
-    from scrapers.espn.pace_report import render_attempt_sql
-
+def test_transport_failure_diagnostics_redact_secrets(monkeypatch, tmp_path, phase, error_class):
     secret = 'https://private.invalid/?token=secret'
     response = FakeResponse(200, b'{}')
     if phase == 'read':
@@ -947,129 +917,29 @@ def test_transport_failure_diagnostics_survive_restart_and_publication(monkeypat
         response.close = broken_close
     responses = [error_class(secret)] if phase == 'request' else [response]
     client, session, _, _ = _client(monkeypatch, tmp_path, responses)
-    start = client.utcnow_fn()
     try:
         with pytest.raises(DirectTransportError) as caught:
             client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary',
                               'summary', {'event': '1'}, force_refresh=True)
         assert len(session.calls) == 1
-        row, = client.attempt_journal.rows()
-        assert row['error_type'] == error_class.__name__
-        assert row['error_phase'] == phase
-        assert caught.value.attempt_id == row['attempt_id']
-        assert caught.value.error_type == row['error_type']
+        assert caught.value.error_type == error_class.__name__
         assert caught.value.error_phase == phase
-        assert not row['complete'] and not row['timeout'] and row['http_ms'] is not None
-        assert row['status'] == (None if phase == 'request' else 200)
-        assert row['direct_bytes'] == {'request': 0, 'read': len(b'{"partial":'), 'close': 2}[phase]
-        assert 'private' not in json.dumps(row)
-        restarted = AttemptJournal(client.attempt_journal.path)
-        assert restarted.rows() == [row]
-        end = start + timedelta(minutes=1)
-        # #2090: a request-phase break is a recorded failed request, not lost evidence.
-        assert restarted.coverage(start, end) is (phase == 'request')
-        conn = Connection()
-        assert restarted.flush(conn) == 1
-        assert restarted.pending() == 0 and restarted.flush(conn) == 0
-        assert restarted.rows() == [row]
-        assert query(conn, render_attempt_sql(start, end))[0][-1] == 1
-        assert not {'error_type', 'error_phase'} & {name for name, _ in ATTEMPT_COLUMNS}
+        assert 'private' not in str(caught.value)
+        assert 'secret' not in str(caught.value)
     finally:
         client.close()
 
 
-@pytest.mark.parametrize('phase,close_fails', [('request', False), ('read', False), ('read', True)])
-def test_timeout_diagnostics_preserve_original_failure(monkeypatch, tmp_path, phase, close_fails):
-    response = FakeResponse(200)
-    if phase == 'read':
-        response.raw = PartialTimeoutRaw(b'{"partial":')
-    if close_fails:
-        def broken_close():
-            raise requests.ConnectionError('private close details')
-        response.close = broken_close
-    responses = [requests.Timeout('private timeout details')] if phase == 'request' else [response]
-    client, _, _, _ = _client(monkeypatch, tmp_path, responses, max_attempts=1)
-    try:
-        with pytest.raises(RetryExhausted):
-            client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary',
-                              'summary', {'event': '1'}, force_refresh=True)
-        row, = client.attempt_journal.rows()
-        assert row['timeout'] and row['status'] == (None if phase == 'request' else 200)
-        assert row['complete'] is (not (phase == 'read' and close_fails))
-        assert row['error_type'] == 'Timeout' and row['error_phase'] == phase
-        assert any(node['type'] == 'Timeout' for node in row['error_chain'])
-        assert not any(node['type'] == 'ConnectionError' for node in row['error_chain'])
-        assert 'private' not in json.dumps(row)
-    finally:
-        client.close()
-
-
-def test_exception_class_name_is_allowlisted_before_persistence(monkeypatch, tmp_path):
+def test_exception_class_name_is_allowlisted_on_transport_error(monkeypatch, tmp_path):
     private_error = type('private_token_secret', (requests.ConnectionError,), {})
     client, _, _, _ = _client(monkeypatch, tmp_path, [private_error('secret')])
     try:
         with pytest.raises(DirectTransportError) as caught:
             client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary',
                               'summary', {'event': '1'}, force_refresh=True)
-        row, = client.attempt_journal.rows()
-        assert row['error_type'] == 'OtherTransportError'
         assert caught.value.error_type == 'OtherTransportError'
-        assert 'private' not in json.dumps(row)
-    finally:
-        client.close()
-
-
-@pytest.mark.parametrize('phase', ['request', 'read', 'close'])
-@pytest.mark.parametrize('kind', ['dns', 'tcp', 'tls'])
-def test_nested_connection_failure_keeps_safe_local_cause_after_restart(monkeypatch, tmp_path, phase, kind):
-    import errno
-    import socket
-    import ssl
-    from urllib3.exceptions import MaxRetryError, NameResolutionError, NewConnectionError, SSLError
-    from scrapers.espn.attempts import AttemptJournal, ATTEMPT_COLUMNS
-    from tests.unit.scrapers.test_espn_pace_report import Connection
-
-    secret = 'https://private.invalid/?token=secret'
-    if kind == 'dns':
-        underlying = socket.gaierror(socket.EAI_NONAME, secret)
-        reason = NameResolutionError('private.invalid', None, underlying)
-    elif kind == 'tcp':
-        underlying = ConnectionRefusedError(errno.ECONNREFUSED, secret)
-        reason = NewConnectionError(None, secret)
-    else:
-        underlying = ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, secret)
-        reason = SSLError(underlying)
-    reason.__cause__ = underlying
-    failure = requests.ConnectionError(MaxRetryError(None, secret, reason))
-    response = FakeResponse(200, b'{}')
-    if phase == 'read':
-        class BrokenBody:
-            def read(self, _size): raise failure
-        response.raw = BrokenBody()
-    elif phase == 'close':
-        def broken_close(): raise failure
-        response.close = broken_close
-    client, session, _, _ = _client(monkeypatch, tmp_path, [failure] if phase == 'request' else [response])
-    try:
-        with pytest.raises(DirectTransportError):
-            client.fetch_json(WEB+'/apis/site/v2/sports/soccer/eng.1/summary',
-                              'summary', {'event': '1'}, force_refresh=True)
-        row, = client.attempt_journal.rows()
-        chain = row['error_chain']
-        assert {'type': type(underlying).__name__, 'errno': underlying.errno} in chain
-        assert {'type': 'MaxRetryError', 'errno': None} in chain
-        assert {'type': 'ConnectionError', 'errno': None} in chain
-        assert row['error_type'] == 'ConnectionError' and row['error_phase'] == phase
-        assert not row['complete'] and not row['timeout'] and len(session.calls) == 1
-        assert row['status'] == (None if phase == 'request' else 200)
-        assert 'private' not in json.dumps(row) and 'secret' not in json.dumps(row)
-        restarted = AttemptJournal(client.attempt_journal.path)
-        assert restarted.rows() == [row]
-        connection = Connection()
-        assert restarted.flush(connection) == 1
-        assert restarted.rows() == [row] and restarted.pending() == 0
-        assert 'error_chain' not in {name for name, _ in ATTEMPT_COLUMNS}
-        assert all('private' not in sql and 'secret' not in sql for sql in connection.statements)
+        assert 'private' not in caught.value.error_type
+        assert 'secret' not in caught.value.error_type
     finally:
         client.close()
 
@@ -1088,11 +958,10 @@ def test_pre_attempt_rechecks_stop_after_wait_before_http(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match='deadline'):
         client.fetch_json(WEB + '/apis/site/v2/sports/soccer/eng.1/summary', 'summary', {'event': 1})
     assert session.calls == []
-    assert client.attempt_journal.rows() == []
     client.close()
 
 
-def test_worker_has_own_session_ledger_queue_but_shared_gate_and_spool(tmp_path, monkeypatch):
+def test_worker_has_own_session_ledger_queue_but_shared_gate(tmp_path, monkeypatch):
     _clear_proxy_env(monkeypatch)
     gate = _gate(tmp_path)
     client = EspnHttpClient(EspnRawStore.from_uri(tmp_path.as_uri()), gate=gate)
@@ -1103,7 +972,8 @@ def test_worker_has_own_session_ledger_queue_but_shared_gate_and_spool(tmp_path,
         assert worker._ledger is not client._ledger
         assert worker.gate is not client.gate
         assert worker.gate.state_path == client.gate.state_path
-        assert worker.attempt_journal.path == client.attempt_journal.path
+        assert not hasattr(client, "attempt_journal")
+        assert not hasattr(worker, "attempt_journal")
     finally:
         worker.close()
         worker.session.close()
@@ -1157,12 +1027,6 @@ def test_owned_history_session_idle_boundary(monkeypatch, tmp_path, idle, recycl
     assert _history_fetch(client).status == 200
     assert len(sessions) == (2 if recycled else 1)
     assert sessions[0].close_calls == int(recycled)
-    rows = client.attempt_journal.rows()
-    assert len(rows) == 2 and all(row['complete'] for row in rows)
-    assert rows[0]['session_sequence'] == 1 and rows[0]['session_idle_ms'] is None
-    assert rows[1]['session_sequence'] == (1 if recycled else 2)
-    assert rows[1]['session_idle_ms'] == pytest.approx(idle * 1000)
-    assert rows[1]['session_recycled'] is recycled
     for session in sessions:
         assert session.trust_env is False and session.proxies == {}
         assert session.headers['User-Agent'] == 'data-platform-football/espn-native-v2'
@@ -1177,7 +1041,6 @@ def test_history_idle_starts_after_slow_http_and_cache_does_not_reset_it(monkeyp
     client, clock, sessions = _owned_history(monkeypatch, tmp_path, duration=30)
     _history_fetch(client)
     assert clock[0] == 30
-    assert client.attempt_journal.rows()[0]['http_ms'] == 30000
     clock[0] = 49.999
     _history_fetch(client)
     assert len(sessions) == 1  # 49.999 seconds since start, 19.999 since finish
@@ -1186,7 +1049,6 @@ def test_history_idle_starts_after_slow_http_and_cache_does_not_reset_it(monkeyp
     clock[0] += 1
     _history_fetch(client)
     assert len(sessions) == 2
-    assert len(client.attempt_journal.rows()) == 3
     client.close()
 
 
@@ -1195,7 +1057,6 @@ def test_idle_session_scope_live_external_and_false_external(monkeypatch, tmp_pa
     client, clock, sessions = _owned_history(monkeypatch, tmp_path / 'live', lane='live')
     _history_fetch(client); clock[0] = 100; _history_fetch(client)
     assert len(sessions) == 1 and sessions[0].close_calls == 0
-    assert 'session_sequence' not in client.attempt_journal.rows()[0]
     client.close()
 
     class FalseSession(OwnedSession):
@@ -1209,7 +1070,6 @@ def test_idle_session_scope_live_external_and_false_external(monkeypatch, tmp_pa
                                session=external, environ={}, monotonic_fn=lambda: clock[0])
         _history_fetch(other); clock[0] += 100; _history_fetch(other)
         assert other.session is external and external.close_calls == 0
-        assert 'session_sequence' not in other.attempt_journal.rows()[0]
         other.close()
 
 
@@ -1266,28 +1126,25 @@ def test_owned_session_never_closes_during_an_inflight_response(monkeypatch, tmp
             release.set()
         first.result(timeout=5); second.result(timeout=5)
     assert len(sessions) == 1 and sessions[0].close_calls == 0
-    assert [r['session_sequence'] for r in client.attempt_journal.rows()] == [1, 2, 3]
     client.close()
 
+
 @pytest.mark.unit
-def test_history_failed_pool_close_is_incomplete_and_does_not_hide_primary_error(monkeypatch, tmp_path):
+def test_history_failed_pool_close_is_nonfatal_on_retry_and_preserves_rotation(monkeypatch, tmp_path):
     client, clock, sessions = _owned_history(monkeypatch, tmp_path)
     _history_fetch(client)
     clock[0] = 20
     def broken_close():
         raise requests.ConnectionError('private close failure')
     sessions[0].close = broken_close
-    with pytest.raises(DirectTransportError):
+    with pytest.raises(DirectTransportError) as caught:
         _history_fetch(client)
-    row = client.attempt_journal.rows()[-1]
-    assert row['complete'] is False and row['status'] is None and not row['timeout']
-    assert row['error_type'] == 'ConnectionError' and 'private' not in str(row)
+    assert caught.value.error_type == 'ConnectionError' and 'private' not in str(caught.value)
     assert len(sessions[0].calls) == 1 and sessions[1].close_calls == 1
     # A failed preparation must not reset network idle and defer a required rotation.
     sessions[0].close = lambda: None
     _history_fetch(client)
     assert len(sessions) == 3 and len(sessions[2].calls) == 1
-    assert client.attempt_journal.rows()[-1]['session_recycled'] is True
     client.close()
 
 
@@ -1307,63 +1164,5 @@ def test_recycled_history_keeps_read_timeout_when_response_close_also_fails(monk
     monkeypatch.setattr(requests, 'Session', factory)
     client.max_attempts = 1
     with pytest.raises(RetryExhausted): _history_fetch(client)
-    row = client.attempt_journal.rows()[-1]
-    assert row['timeout'] and not row['complete'] and row['status'] == 200
-    assert row['error_type'] == 'Timeout' and row['error_phase'] == 'read'
-    assert row['session_sequence'] == 1 and row['session_recycled'] is True
-    assert not any(n['type'] == 'ConnectionError' for n in row['error_chain'])
+    assert client.ledger[-1].error == 'timeout'
     client.close()
-
-
-def _seed_outbox(journal, lane, count, *, measurement_id=None):
-    for index in range(count):
-        identity = journal.begin(
-            run_id="r", task_id="t", requested_at=datetime(2026, 7, 31, tzinfo=timezone.utc),
-            origin=WEB, endpoint="summary", lane=lane, step=0, measurement_id=measurement_id,
-        )
-        journal.finish(identity, status=200, timeout=False, http_ms=1, direct_bytes=1)
-
-
-@pytest.mark.unit
-def test_live_flush_publishes_only_its_lane_and_leaves_measurement_tail(monkeypatch, tmp_path):
-    from tests.unit.scrapers.test_espn_pace_report import Connection
-    client, _, _, _ = _client(monkeypatch, tmp_path, [])
-    journal = client.attempt_journal
-    _seed_outbox(journal, "history", 450, measurement_id="m1")
-    _seed_outbox(journal, "history", 3)
-    _seed_outbox(journal, "live", 5)
-    conn = Connection()
-    assert client.flush_attempts(conn) == 5
-    assert sum(sql.startswith("MERGE") for sql in conn.statements) == 1
-    assert journal.pending() == 453
-    published = conn.db.execute("SELECT lane, COUNT(*) FROM iceberg.ops.espn_http_attempt_v1 GROUP BY lane").fetchall()
-    assert published == [("live", 5)]
-
-
-@pytest.mark.unit
-def test_history_dag_flush_skips_measurement_rows(monkeypatch, tmp_path):
-    from tests.unit.scrapers.test_espn_pace_report import Connection
-    client, _, _, _ = _client(monkeypatch, tmp_path, [], gate=_gate(tmp_path, lane="history"))
-    journal = client.attempt_journal
-    _seed_outbox(journal, "history", 250, measurement_id="m1")
-    _seed_outbox(journal, "history", 3)
-    _seed_outbox(journal, "live", 2)
-    assert client.flush_attempts(Connection()) == 3
-    assert journal.pending() == 252
-
-
-@pytest.mark.unit
-def test_nonblocking_flush_returns_while_another_publisher_holds_the_lock(monkeypatch, tmp_path):
-    import fcntl
-    import os
-    from tests.unit.scrapers.test_espn_pace_report import Connection
-    client, _, _, _ = _client(monkeypatch, tmp_path, [], gate=_gate(tmp_path, lane="history"))
-    journal = client.attempt_journal
-    _seed_outbox(journal, "history", 3)
-    descriptor = os.open(str(journal.path) + ".publish.lock", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        assert client.flush_attempts(Connection(), blocking=False) == 0
-    finally:
-        os.close(descriptor)
-    assert journal.pending() == 3

@@ -2929,11 +2929,20 @@ def test_infrastructure_faults_are_retryable_not_schema_drift():
     # unknown-path list (observed 2026-07-14). Drift is a claim about the
     # source payload; it must not fire when our own catalog blinks, or the
     # backfill driver stops and the canary's drift signal becomes meaningless.
+    import pyarrow as pa
+    from pyiceberg.exceptions import (
+        CommitFailedException,
+        CommitStateUnknownException,
+        RESTError,
+        ServiceUnavailableError,
+        WaitingForLockException,
+    )
     import requests
 
     from scrapers.base.trino_manager import TrinoError
     from scrapers.fotmob.repository import ManifestStatus
     from scrapers.fotmob.service import _failure_status
+    from scrapers.fotmob.writer_lock import WriterLockBusy, WriterLockLost
 
     class WrappedTrinoError(TrinoError):
         """Subclasses of the platform error must still classify as infra."""
@@ -2941,12 +2950,27 @@ def test_infrastructure_faults_are_retryable_not_schema_drift():
     retryable = [
         TrinoError("SQL execution failed"),
         WrappedTrinoError("SQL execution failed inside a batch"),
+        RESTError("Lakekeeper REST catalog fault"),
+        ServiceUnavailableError("503 Service Unavailable"),
+        CommitFailedException("Iceberg optimistic commit conflict"),
+        CommitStateUnknownException("Uncertain commit response"),
+        WaitingForLockException("Catalog lock wait"),
+        pa.ArrowIOError("S3 storage read error"),
         requests.exceptions.ConnectionError("connection refused"),
         ConnectionResetError("peer reset"),
         TimeoutError("catalog timeout"),
     ]
     for exc in retryable:
         assert _failure_status(exc) == ManifestStatus.RETRYABLE_FAILURE, exc
+
+    # Payload data/type errors must remain SCHEMA_DRIFT.
+    assert _failure_status(ValueError("bad field")) == ManifestStatus.SCHEMA_DRIFT
+    assert _failure_status(pa.ArrowInvalid("bad payload dtype")) == ManifestStatus.SCHEMA_DRIFT
+
+    # Writer-lock contention or lease loss must propagate directly, never as drift.
+    for lock_exc in (WriterLockBusy("busy"), WriterLockLost("lost")):
+        with pytest.raises(type(lock_exc)):
+            _failure_status(lock_exc)
 
     drift = [KeyError("matchFacts"), ValueError("unexpected shape"), TypeError("int")]
     for exc in drift:

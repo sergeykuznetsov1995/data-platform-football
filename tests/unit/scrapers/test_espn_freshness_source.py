@@ -7,7 +7,6 @@ import pytest
 import sqlglot
 
 from scrapers.espn import criterion, urls
-from scrapers.espn.measure_pace import read_freshness
 from scrapers.espn.raw_store import EspnRawStore
 from scrapers.espn.transport_contracts import canonicalize_target
 from tests.unit.scrapers import test_espn_criterion as meter_tests
@@ -95,6 +94,21 @@ def archive(tmp_path, monkeypatch, meter):
 
 def played(event_id, when="2026-10-10T15:00Z"):
     return _event(TARGET, event_id=event_id, when=when, status="STATUS_FULL_TIME")
+
+
+def read_freshness(trino, targets, now):
+    day = (now.date() - timedelta(days=1)).isoformat()
+    result = criterion.read_day(trino, day, targets)
+    return dict(
+        day=day,
+        due=result.due,
+        ok=result.ok,
+        state=result.state,
+        eligible=result.eligible,
+        coverage_gaps=list(result.coverage_gaps),
+        missing_ids=list(result.missing_ids),
+        checked_at=now.timestamp(),
+    )
 
 
 def test_missing_match_is_named_by_report_and_acceptance(archive, meter):

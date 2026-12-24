@@ -111,6 +111,18 @@ def _country_sections(doc):
     ]
 
 
+def _regional_sections(doc):
+    """Linked regional catch-all sections (World, Europe, Africa, ...)."""
+    return [
+        section for section in doc.xpath(
+            '//div[@class="stamm"]//div[@class="accordion-item"]'
+            '[div[@class="accordion-header"]/a/@href]'
+        )
+        if _text(section.xpath('./div[@class="accordion-header"]')[0])
+        in _REGIONAL_SECTIONS
+    ]
+
+
 def _section_elements(section, xpath):
     # lxml repairs malformed markup into nested accordion items. Descendant
     # rows/links belong to their nearest section, not to a country ancestor.
@@ -395,6 +407,42 @@ H1_SLUG_ALIASES = {
     "UNAM": "pumas-unam",
     "VVarenNagasaki": "v-varen-nagasaki",
     "YokohamaMarinos": "yokohama-f-marinos",
+    "AguilasDoradas": "aguilas-doradas",
+    "AtleticoJunior": "atletico-junior",
+    "BoyacaChico": "boyaca-chico",
+    "Bucaramanga": "atletico-bucaramanga",
+    "Envigado": "envigado-fc",
+    "ExeterCity": "exeter-city",
+    "FortalezaFC": "fortaleza-fc",
+    "Gimcheon": "gimcheon-sangmu",
+    "Goias": "goias-go",
+    "IndMedellin": "independiente-medellin",
+    "Jaguares": "jaguares-de-cordoba",
+    "LaEquidad": "la-equidad",
+    "OnceCaldas": "once-caldas",
+    "Pasto": "deportivo-pasto",
+    "Rochdale": "rochdale-afc",
+    "Tolima": "deportes-tolima",
+    "AlAhly": "alahly",
+    "AlMasry": "al-masry-club",
+    "AlMokawloon": "al-mokawloon",
+    "Berkane": "rs-berkane",
+    "ENPPI": "enppi",
+    "ElGaish": "talaea-el-gaish-sc",
+    "ElGouna": "el-gouna",
+    "ElIskandary": "ittihad-el-iskandary",
+    "ElJadida": "difaa-del-jadida",
+    "FUS": "fus-de-rabat",
+    "Fes": "maghrib-de-fes",
+    "KACM": "lsapi-927",
+    "Meknes": "cod-meknes",
+    "MoghrebTetouan": "moghreb-de-tetouan",
+    "Pyramids": "pyramids-fc",
+    "Smouha": "smouha-sporting-club",
+    "Tanger": "ittihad-tanger",
+    "WydadTemara": "lsapi-5197",
+    "Zamalek": "zamalek",
+    "Zemamra": "cr-khemis-zemamra",
 }
 
 
@@ -484,7 +532,8 @@ def parse_club_page(html: str, slug: str) -> ClubPage:
 # ---------------------------------------------------------------------------
 
 RANKING_MIN_ROWS = 1500  # eloData rows; 1741 on 2026-09-22 (C5)
-LEVELS_MIN_RATIO = 0.97  # eloData clubs found in a country table (1722/1741)
+LEVELS_MIN_RATIO = 0.97  # eloData clubs matched in country or regional tables (C6)
+COUNTRY_LEVELS_MIN_RATIO = 0.75  # eloData clubs found in country tables (C6 floor)
 # Club-page links of the country tables: 498 on 22–25.09.2026 (the history
 # queue, same floor as history.MIN_QUEUE). Fewer = the link markup changed and
 # the new-slug branch would silently see nothing (Sol r1 #5).
@@ -497,15 +546,6 @@ RESULT_ROW_CELLS = (5, 10)  # 5 = fixture without a result, 10 = played match
 _ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PAGE_CREATED = re.compile(r"Page created on (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _ELO_DATA_MARKER = "eloData = ["
-# eloData cell 0: optional flag link, optional rank, the club link.
-# Since 2026-10-02 the flag image can carry these rendering hints; they do
-# not change country/club identity. Keep the remaining cell contract strict.
-_ELO_CELL = re.compile(
-    r'\A<td class="l">(?:<a href="/(?P<cc>[^"]*)"><img(?: loading="lazy")?(?: decoding="async")?'
-    r' src="[^"]*" alt="(?P<alt>[^"]*)"  '
-    r'style="width:20px; opacity:0\.8;"></a>)? (?:<small> (?P<rank>\d+) </small>)?'
-    r'<a href="/(?P<slug>[^"/]+)">(?P<n1>[^<]*)<span class="min481">(?P<n2>[^<]*)</span></a></td>\Z'
-)
 _ELO_INT = re.compile(r"\A-?\d+\Z")
 _ELO_DECIMAL = re.compile(r"\A-?\d+\.\d+\Z")
 _ELO_DELTA = re.compile(r"\A[-+]?\d+\.\d+\Z")  # "-0.00" and "+0.00" both occur (25.09)
@@ -524,10 +564,19 @@ class RankingPage:
     elo_precise_matched: int
     elo_precise_ambiguous: int
     linked_slugs: List[str]
+    regional_matched: int = 0
 
     @property
     def levels_matched_pct(self) -> float:
         return round(100.0 * self.levels_matched / self.elo_rows, 2) if self.elo_rows else 0.0
+
+    @property
+    def accordion_matched(self) -> int:
+        return self.levels_matched + self.regional_matched
+
+    @property
+    def accordion_matched_pct(self) -> float:
+        return round(100.0 * self.accordion_matched / self.elo_rows, 2) if self.elo_rows else 0.0
 
 
 @dataclass
@@ -545,6 +594,90 @@ def page_created_at(html: str) -> datetime:
     if not match:
         raise LayoutChanged("C1 'Page created on …' not found")
     return datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+
+
+def _parse_elo_cell(cell_html: str, seq: int) -> Dict[str, Any]:
+    """Parse cell 0 of an ``eloData`` row via lxml, failing closed on structural drift."""
+    err = f"C3 eloData row {seq} club cell unparsed: {cell_html!r:.200}"
+    try:
+        td = lxml_html.fragment_fromstring(cell_html, create_parent=False)
+    except (etree.ParserError, ValueError, TypeError):
+        raise LayoutChanged(err) from None
+    if td.tag != "td" or dict(td.attrib) != {"class": "l"}:
+        raise LayoutChanged(err)
+    if (td.text or "").strip() or (td.tail or "").strip():
+        raise LayoutChanged(err)
+    children = list(td)
+    if not 1 <= len(children) <= 3:
+        raise LayoutChanged(err)
+
+    idx = 0
+    country: Optional[str] = None
+    if children[idx].tag == "a" and len(children[idx]) == 1 and children[idx][0].tag == "img":
+        flag_a = children[idx]
+        flag_href = flag_a.get("href") or ""
+        if (
+            dict(flag_a.attrib) != {"href": flag_href}
+            or not flag_href.startswith("/")
+            or (flag_a.text or "").strip()
+            or (flag_a.tail or "").strip()
+        ):
+            raise LayoutChanged(err)
+        img = flag_a[0]
+        if (
+            len(img) != 0
+            or (img.tail or "").strip()
+            or "alt" not in img.attrib
+            or not (img.get("src") or "").strip()
+        ):
+            raise LayoutChanged(err)
+        country = img.get("alt") or None
+        idx += 1
+
+    rank: Optional[int] = None
+    if idx < len(children) and children[idx].tag == "small":
+        small = children[idx]
+        if (
+            dict(small.attrib)
+            or len(small) != 0
+            or (small.tail or "").strip()
+        ):
+            raise LayoutChanged(err)
+        rank_text = (small.text or "").strip()
+        if not rank_text.isascii() or not rank_text.isdigit():
+            raise LayoutChanged(err)
+        rank = _integer(rank_text, f"C3 eloData row {seq} rank")
+        idx += 1
+
+    if idx != len(children) - 1:
+        raise LayoutChanged(err)
+    club_a = children[idx]
+    if club_a.tag != "a":
+        raise LayoutChanged(err)
+    href = club_a.get("href") or ""
+    if (
+        dict(club_a.attrib) != {"href": href}
+        or not href.startswith("/")
+        or "/" in href[1:]
+        or len(href) < 2
+        or (club_a.tail or "").strip()
+        or len(club_a) != 1
+    ):
+        raise LayoutChanged(err)
+    span = club_a[0]
+    if (
+        span.tag != "span"
+        or dict(span.attrib) != {"class": "min481"}
+        or len(span) != 0
+        or (span.tail or "").strip()
+    ):
+        raise LayoutChanged(err)
+    return {
+        "slug": href[1:],
+        "name": (club_a.text or "") + (span.text or ""),
+        "country": country,
+        "rank": rank,
+    }
 
 
 def _elo_data(html: str) -> List[Dict[str, Any]]:
@@ -567,9 +700,7 @@ def _elo_data(html: str) -> List[Dict[str, Any]]:
             isinstance(v, str) for v in row
         ):
             raise LayoutChanged(f"C2 eloData row {seq} is not 4 strings: {row!r:.200}")
-        cell = _ELO_CELL.match(row[0])
-        if not cell:
-            raise LayoutChanged(f"C3 eloData row {seq} club cell unparsed: {row[0]!r:.200}")
+        cell = _parse_elo_cell(row[0], seq)
         if not _ELO_INT.match(row[1]):
             raise LayoutChanged(f"C3 eloData row {seq} Elo is not an integer: {row[1]!r}")
         if not _ELO_DELTA.match(row[2]):
@@ -578,10 +709,7 @@ def _elo_data(html: str) -> List[Dict[str, Any]]:
             raise LayoutChanged(f"C3 eloData row {seq} Golo unparsed: {row[3]!r}")
         rows.append(
             {
-                "slug": cell["slug"],
-                "name": cell["n1"] + cell["n2"],
-                "country": cell["alt"] or None,
-                "rank": _integer(cell["rank"], f"C3 eloData row {seq} rank") if cell["rank"] else None,
+                **cell,
                 "elo": _integer(row[1], f"C3 eloData row {seq} Elo"),
                 "elo_delta_1d_raw": row[2],
                 "golo": _number(row[3], f"C3 eloData row {seq} Golo"),
@@ -675,6 +803,30 @@ def _country_tables(doc) -> List[Dict[str, Any]]:
     return rows
 
 
+def _regional_table_index(doc) -> Dict[str, List[Tuple[Optional[str], str]]]:
+    """Index non-provisional club links inside regional catch-all sections."""
+
+    by_slug: Dict[str, List[Tuple[Optional[str], str]]] = {}
+    for section in _regional_sections(doc):
+        for tr in _section_elements(section, './/table[@class="ast"]//tr'):
+            if tr.xpath('.//div[@class="accordion-item"]') or tr.xpath('./td[@class="l"]/i'):
+                continue
+            tds = tr.xpath("./td")
+            if len(tds) != 2:
+                continue
+            club, elo_cell = tds
+            elo_raw = _text(elo_cell)
+            elo_match = _TABLE_ELO.match(elo_raw)
+            if not elo_match or elo_match.group(2):
+                continue
+            href = _first(club.xpath('.//a[span[@class="NonAst"]]/@href'))
+            if not href or not href.startswith("/") or "/" in href[1:] or len(href) < 2:
+                continue
+            country = _first(club.xpath(".//img/@alt"))
+            by_slug.setdefault(href[1:], []).append((country, elo_raw))
+    return by_slug
+
+
 def _unique(candidates: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     return candidates[0] if len(candidates) == 1 else None
 
@@ -699,7 +851,9 @@ def parse_ranking(html: str) -> RankingPage:
     created = page_created_at(html)
     elo_rows = _elo_data(html)
     vega = _vega_ranking(html)
-    table_rows = _country_tables(_parse_html(html, "/Ranking"))
+    doc = _parse_html(html, "/Ranking")
+    table_rows = _country_tables(doc)
+    regional_by_slug = _regional_table_index(doc)
 
     precise: Dict[Tuple[Optional[str], str], List[float]] = {}
     for row in vega:
@@ -713,7 +867,7 @@ def parse_ranking(html: str) -> RankingPage:
             unlinked.setdefault((row["country"], row["elo_raw"]), []).append(row)
 
     rows: List[Dict[str, Any]] = []
-    levels_matched = precise_matched = precise_ambiguous = 0
+    levels_matched = regional_matched = precise_matched = precise_ambiguous = 0
     for club in elo_rows:
         if club["slug"] in by_slug:
             table = _unique(by_slug[club["slug"]])
@@ -723,6 +877,10 @@ def parse_ranking(html: str) -> RankingPage:
                 if club["name"].startswith(r["name"])
             ])
         levels_matched += table is not None
+        if table is None:
+            reg = regional_by_slug.get(club["slug"], [])
+            if len(reg) == 1 and reg[0] == (club["country"], str(club["elo"])):
+                regional_matched += 1
         values = precise.get((club["country"], club["name"]), [])
         precise_matched += len(values) == 1
         precise_ambiguous += len(values) > 1
@@ -775,6 +933,7 @@ def parse_ranking(html: str) -> RankingPage:
         elo_precise_matched=precise_matched,
         elo_precise_ambiguous=precise_ambiguous,
         linked_slugs=list(dict.fromkeys(r["slug"] for r in table_rows if r["slug"])),
+        regional_matched=regional_matched,
     )
 
 
@@ -783,16 +942,24 @@ def check_ranking(
     *,
     min_rows: int = RANKING_MIN_ROWS,
     min_levels_ratio: float = LEVELS_MIN_RATIO,
+    min_country_levels_ratio: float = COUNTRY_LEVELS_MIN_RATIO,
     min_linked: int = RANKING_MIN_LINKED,
 ) -> None:
     """Fail-closed thresholds of a parsed /Ranking (C5 rows, C6 levels, C7 links)."""
 
     if page.elo_rows < min_rows:
         raise LayoutChanged(f"C5 eloData has {page.elo_rows} rows, expected >= {min_rows}")
-    if page.levels_matched < min_levels_ratio * page.elo_rows:
+    covered = page.accordion_matched
+    if covered < min_levels_ratio * page.elo_rows:
         raise LayoutChanged(
-            f"C6 levels matched {page.levels_matched}/{page.elo_rows} "
-            f"({page.levels_matched_pct}%), expected >= {min_levels_ratio:.0%}"
+            f"C6 levels matched {covered}/{page.elo_rows} "
+            f"({page.accordion_matched_pct}%, country {page.levels_matched}, "
+            f"regional {page.regional_matched}), expected >= {min_levels_ratio:.0%}"
+        )
+    if page.levels_matched < min_country_levels_ratio * page.elo_rows:
+        raise LayoutChanged(
+            f"C6 country levels matched {page.levels_matched}/{page.elo_rows} "
+            f"({page.levels_matched_pct}%), expected >= {min_country_levels_ratio:.0%}"
         )
     if len(page.linked_slugs) < min_linked:
         raise LayoutChanged(

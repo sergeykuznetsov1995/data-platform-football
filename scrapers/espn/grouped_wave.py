@@ -9,7 +9,7 @@ from typing import Iterable, Literal, Sequence
 
 from scrapers.base.trino_manager import TrinoAmbiguousWriteError
 
-from . import bronze_writer, ready_replace, recheck, wave
+from . import bronze_writer, recheck, wave
 from .bronze_schema import BRONZE_DATABASE, MATCH_TABLE
 from .deep_store import client_state_dir
 from .journal import OPS_DATABASE
@@ -319,7 +319,6 @@ def _publish(editions, *, client, trino, conn, child_trino_factory):
         receipts = bronze_writer.write_ready_batches(
             [e.prepared.batch for e in ready], trino=trino,
             state_dir=client_state_dir(client), child_trino_factory=child_trino_factory,
-            replace_frame=ready_replace.replace_ready_frame,
         )
     except Exception as exc:
         # Commit state is unknown. Leave the candidates and journal alone.
@@ -350,7 +349,7 @@ def run_tournament_group(
 ) -> list[wave.TournamentOutcome]:
     """Return outcomes in plan order, carrying partial results on GroupRunError."""
     editions = _editions(works)
-    if hasattr(client, "attempt_journal"):
+    if hasattr(client, "gate"):
         client.run_id, client.task_id = run_id, task_id
     gate = None
     try:

@@ -6137,3 +6137,392 @@ def test_empty_http_200_response_retries_and_does_not_crash_raw_cache():
     assert caught.value.kind is FailureKind.CONTENT
     assert caught.value.retryable is True
     assert "empty response" in str(caught.value)
+
+
+@pytest.mark.unit
+def test_start_offset_does_not_pin_and_skips_quarantined_pool_members(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    # Quarantine member 0 and member 2; member 1 stays healthy.
+    bad0 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10000")
+    bad2 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10002")
+    now = __import__("time").time()
+    hs.record_proxy_failure(bad0, now=now, error="Timeout")
+    hs.record_proxy_failure(bad2, now=now, error="Timeout")
+
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.setenv(transport_module.BROWSER_TIMEOUT_MS_ENV, "45000")
+
+    fs = FakeFSClient(UNSOLVED_CHALLENGE)
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(FakeHTTPResponse())],
+        fs,
+        pool_size=3,
+        attempts=2,
+    )
+
+    assert transport._pool_member_pinned is False
+    assert transport._cf_rotation_allowed() is True
+    assert transport.browser_timeout_ms == 45_000
+    assert seen == ["http://poolu:poolpw@pool.example.io:10001"]
+
+    res = transport.fetch(SCHEDULE_MONTH)
+    assert res.route is TransportRoute.DIRECT_HTTP
+    # TransportResponse.text caches decoded content cleanly.
+    assert res.text is res.text
+
+
+@pytest.mark.unit
+def test_repeated_direct_403_after_browser_replay_rotates_member(monkeypatch, tmp_path):
+    fs = FakeFSClient(
+        {
+            "html": OK_HTML.decode(),
+            "status": 200,
+            "cookies": [{"name": "cf_clearance", "value": "c1"}],
+            "userAgent": "UA-1",
+        },
+        {"html": OK_HTML.decode(), "status": 200},
+    )
+    # Member 0 solves in FS, then fails direct_http 403 twice on next 2 match requests,
+    # triggering rotation to member 1 on the 3rd request.
+    s0 = FakeHTTPSession(CF_DIRECT, CF_DIRECT, CF_DIRECT)
+    s1 = FakeHTTPSession(FakeHTTPResponse())
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [s0, s1],
+        fs,
+        pool_size=2,
+        attempts=2,
+    )
+
+    r1 = transport.fetch("https://www.whoscored.com/Matches/1/Live")
+    assert r1.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert transport._replayed_browser_identity is True
+
+    # Next two fetches hit direct_http 403 after replay -> 2nd triggers rotation to s1.
+    r2 = transport.fetch("https://www.whoscored.com/Matches/2/Live")
+    assert r2.route is TransportRoute.DIRECT_FLARESOLVERR
+    r3 = transport.fetch("https://www.whoscored.com/tournaments/2/data/?d=202611")
+    assert r3.route is TransportRoute.DIRECT_HTTP
+    assert len(seen) == 2
+    assert transport.stats.pool_rotations_cloudflare >= 1
+
+
+@pytest.mark.unit
+def test_warm_proxy_cookies_reused_across_transports_and_cleared_on_403(monkeypatch, tmp_path):
+    import sqlite3
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    fs1 = FakeFSClient(
+        {
+            "html": OK_HTML.decode(),
+            "status": 200,
+            "cookies": [{"name": "cf_clearance", "value": "warm-tok", "domain": ".whoscored.com"}],
+            "userAgent": "WarmUA/1.0",
+        }
+    )
+    t1, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        fs1,
+        pool_size=1,
+        attempts=2,
+    )
+    r1 = t1.fetch("https://www.whoscored.com/Matches/10/Live")
+    assert r1.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert t1.stats.browser_cloudflare_unsolved == 0
+    assert t1.stats.failures["cloudflare"] == 1
+
+    # Raw proxy URL / credentials never stored in SQLite proxy_cookies.
+    con = sqlite3.connect(state_db)
+    dumped = str(con.execute("SELECT member_hash, cookies_json FROM proxy_cookies").fetchall())
+    con.close()
+    assert "poolu" not in dumped
+    assert "poolpw" not in dumped
+    assert "pool.example.io" not in dumped
+    assert "pool:" in dumped
+
+    # Second transport restores warm cookie + UA and succeeds via direct HTTP with 0 browser calls.
+    import requests as _requests
+
+    s2 = FakeHTTPSession(FakeHTTPResponse())
+    s2.cookies = _requests.cookies.RequestsCookieJar()
+    s2.headers = {}
+    fs2 = FakeFSClient(UNSOLVED_CHALLENGE)
+    t2, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [s2],
+        fs2,
+        pool_size=1,
+        attempts=2,
+    )
+    r2 = t2.fetch("https://www.whoscored.com/Matches/11/Live")
+    assert r2.route is TransportRoute.DIRECT_HTTP
+    assert len(fs2.get_calls) == 0
+    assert s2.cookies.get("cf_clearance") == "warm-tok"
+    assert s2.headers["User-Agent"] == "WarmUA/1.0"
+
+    # Cached cookie 403 clears stored cookie entry before FlareSolverr retries.
+    t3, _ = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT)],
+        FakeFSClient(FlareSolverrCFChallengeFailed("Cloudflare challenge not solved")),
+        pool_size=1,
+        attempts=1,
+    )
+    assert t3._loaded_cached_cookies is True
+    with pytest.raises(transport_module.CloudflareChallenge):
+        t3.fetch("https://www.whoscored.com/Matches/12/Live")
+    assert t3.stats.browser_cloudflare_unsolved == 1
+    assert t3._loaded_cached_cookies is False
+    con = sqlite3.connect(state_db)
+    remaining = con.execute("SELECT COUNT(*) FROM proxy_cookies").fetchone()[0]
+    con.close()
+    assert remaining == 0
+
+
+@pytest.mark.unit
+def test_random_pool_startup_skips_quarantined_members(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    bad0 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10000")
+    bad1 = transport_module._proxy_member_hash("http://poolu:poolpw@pool.example.io:10001")
+    now = __import__("time").time()
+    hs.record_proxy_failure(bad0, now=now, error="ProxyError")
+    hs.record_proxy_failure(bad1, now=now, error="Timeout")
+
+    monkeypatch.delenv(transport_module.PROXY_START_OFFSET_ENV, raising=False)
+    monkeypatch.delenv("WHOSCORED_PROXY_MEMBER", raising=False)
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(FakeHTTPResponse())],
+        FakeFSClient(UNSOLVED_CHALLENGE),
+        pool_size=3,
+        attempts=2,
+    )
+    assert seen == ["http://poolu:poolpw@pool.example.io:10002"]
+    res = transport.fetch(SCHEDULE_MONTH)
+    assert res.route is TransportRoute.DIRECT_HTTP
+
+
+@pytest.mark.unit
+def test_rotated_fresh_member_with_cached_cookies_uses_direct_http_before_browser(
+    monkeypatch, tmp_path
+):
+    from scrapers.whoscored.history_state import HistoryState
+    import requests as _requests
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    p1 = "http://poolu:poolpw@pool.example.io:10001"
+    hs.put_proxy_cookies(
+        transport_module._proxy_member_hash(p1),
+        [{"name": "cf_clearance", "value": "warm-p1", "domain": ".whoscored.com"}],
+        user_agent="WarmUA/2.0",
+        now=__import__("time").time(),
+    )
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.setattr(
+        transport_module.WhoScoredTransport,
+        "_select_warm_proxy",
+        lambda self, proxies, *, excluded_urls, bad_hashes: (
+            p1 if p1 not in excluded_urls and not excluded_urls else None
+        ) if excluded_urls else None,
+    )
+
+    s0 = FakeHTTPSession(CF_DIRECT)
+    s1 = FakeHTTPSession(FakeHTTPResponse())
+    s1.cookies = _requests.cookies.RequestsCookieJar()
+    s1.headers = {}
+    fs = FakeFSClient(UNSOLVED_CHALLENGE)
+    transport, seen = _cf_pool_transport(
+        monkeypatch, tmp_path, [s0, s1], fs, pool_size=2, attempts=2
+    )
+
+    res = transport.fetch("https://www.whoscored.com/Matches/101/Live")
+
+    assert res.route is TransportRoute.DIRECT_HTTP
+    assert seen == [p0, p1]
+    assert len(fs.get_calls) == 1
+    assert len(s1.calls) == 1
+    assert s1.cookies.get("cf_clearance") == "warm-p1"
+
+
+@pytest.mark.unit
+def test_rotated_fresh_member_with_rejected_cached_cookies_falls_back_to_browser(
+    monkeypatch, tmp_path
+):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    p1 = "http://poolu:poolpw@pool.example.io:10001"
+    hs.put_proxy_cookies(
+        transport_module._proxy_member_hash(p1),
+        [{"name": "cf_clearance", "value": "stale-p1", "domain": ".whoscored.com"}],
+        user_agent="WarmUA/2.0",
+        now=__import__("time").time(),
+    )
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    s0 = FakeHTTPSession(CF_DIRECT)
+    s1 = FakeHTTPSession(CF_DIRECT)
+    fs = FakeFSClient(UNSOLVED_CHALLENGE, {"html": OK_HTML.decode(), "status": 200})
+    # Start on p0 (no cookies), rotate to warm p1, get 403 on p1, clear cookies, solve via FS on p1.
+    orig_select = transport_module.WhoScoredTransport._select_warm_proxy
+
+    def select_only_on_rotation(self, proxies, *, excluded_urls, bad_hashes):
+        if not excluded_urls:
+            return None
+        return orig_select(self, proxies, excluded_urls=excluded_urls, bad_hashes=bad_hashes)
+
+    monkeypatch.setattr(
+        transport_module.WhoScoredTransport, "_select_warm_proxy", select_only_on_rotation
+    )
+    transport, seen = _cf_pool_transport(
+        monkeypatch, tmp_path, [s0, s1], fs, pool_size=2, attempts=2
+    )
+
+    res = transport.fetch("https://www.whoscored.com/Matches/102/Live")
+
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert seen == [p0, p1]
+    assert len(s1.calls) == 1
+    assert len(fs.get_calls) == 2
+    assert hs.get_proxy_cookies(transport_module._proxy_member_hash(p1), now=__import__("time").time()) is None
+
+
+@pytest.mark.unit
+def test_startup_and_rotation_prefer_warm_non_quarantined_proxy(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    p1 = "http://poolu:poolpw@pool.example.io:10001"
+    p2 = "http://poolu:poolpw@pool.example.io:10002"
+    now = __import__("time").time()
+    hs.put_proxy_cookies(
+        transport_module._proxy_member_hash(p1),
+        [{"name": "cf_clearance", "value": "older"}],
+        now=now - 200.0,
+    )
+    hs.put_proxy_cookies(
+        transport_module._proxy_member_hash(p2),
+        [{"name": "cf_clearance", "value": "freshest"}],
+        now=now - 50.0,
+    )
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    # Startup picks freshest warm p2 instead of start_offset p0; rotation picks warm p1.
+    s_p2 = FakeHTTPSession(FakeHTTPResponse())
+    s_p1 = FakeHTTPSession(FakeHTTPResponse())
+    transport, seen = _cf_pool_transport(
+        monkeypatch, tmp_path, [s_p2, s_p1], FakeFSClient(), pool_size=3, attempts=2
+    )
+    assert seen == [p2]
+    assert transport._loaded_cached_cookies is True
+    assert transport._rotate_pool_proxy(reason="test") is True
+    assert seen == [p2, p1]
+
+    # When p2 is quarantined, startup picks p1 instead.
+    hs.record_proxy_failure(transport_module._proxy_member_hash(p2), now=now, error="Timeout")
+    transport2, seen2 = _cf_pool_transport(
+        monkeypatch, tmp_path, [FakeHTTPSession(FakeHTTPResponse())], FakeFSClient(), pool_size=3, attempts=2
+    )
+    assert seen2 == [p1]
+
+
+@pytest.mark.unit
+def test_env_direct_browser_attempts_one_caps_retries_and_rotates_on_next_fetch(
+    monkeypatch, tmp_path
+):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    HistoryState(state_db)
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+    monkeypatch.setenv(transport_module.DIRECT_BROWSER_ATTEMPTS_ENV, "1")
+
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    p1 = "http://poolu:poolpw@pool.example.io:10001"
+    fs = FakeFSClient(UNSOLVED_CHALLENGE, {"html": OK_HTML.decode(), "status": 200})
+    transport, seen = _cf_pool_transport(
+        monkeypatch,
+        tmp_path,
+        [FakeHTTPSession(CF_DIRECT), FakeHTTPSession(CF_DIRECT)],
+        fs,
+        pool_size=2,
+        attempts=None,
+    )
+    assert transport.direct_browser_attempts == 1
+
+    with pytest.raises(transport_module.WhoScoredTransportError):
+        transport.fetch("https://www.whoscored.com/Matches/201/Live")
+    assert len(fs.get_calls) == 1
+    assert seen == [p0]
+    assert p0 in transport_module._UNSOLVED_CHALLENGE_MEMBERS
+
+    # Next fetch leaves the failed member p0 before starting on p1.
+    res = transport.fetch("https://www.whoscored.com/Matches/202/Live")
+    assert res.route is TransportRoute.DIRECT_FLARESOLVERR
+    assert seen == [p0, p1]
+    assert len(fs.get_calls) == 2
+
+
+@pytest.mark.unit
+def test_probe_egress_skips_ipify_when_warm_and_runs_when_cold(monkeypatch, tmp_path):
+    from scrapers.whoscored.history_state import HistoryState
+
+    state_db = tmp_path / "history.sqlite"
+    hs = HistoryState(state_db)
+    p0 = "http://poolu:poolpw@pool.example.io:10000"
+    monkeypatch.setenv(transport_module.PROXY_START_OFFSET_ENV, "0")
+    monkeypatch.setenv(transport_module.HISTORY_STATE_PATH_ENV, str(state_db))
+
+    # Cold proxy runs ipify probe.
+    s_cold = FakeHTTPSession(FakeHTTPResponse(200, b"1.2.3.4"))
+    t_cold, _ = _cf_pool_transport(
+        monkeypatch, tmp_path, [s_cold], FakeFSClient(), pool_size=1
+    )
+    t_cold.probe_egress()
+    assert len(s_cold.calls) == 1
+
+    # Warm proxy skips ipify probe.
+    hs.put_proxy_cookies(
+        transport_module._proxy_member_hash(p0),
+        [{"name": "cf_clearance", "value": "warm"}],
+        now=__import__("time").time(),
+    )
+    s_warm = FakeHTTPSession(FakeHTTPResponse(200, b"1.2.3.4"))
+    t_warm, _ = _cf_pool_transport(
+        monkeypatch, tmp_path, [s_warm], FakeFSClient(), pool_size=1
+    )
+    assert t_warm._loaded_cached_cookies is True
+    t_warm.probe_egress()
+    assert s_warm.calls == []

@@ -12,10 +12,8 @@
   ],
   "tables": [
     {
-      "user": "airflow|src_fotmob",
+      "user": "airflow|src_(fbref|fotmob|sofascore|whoscored|transfermarkt|espn|understat|clubelo)",
       "catalog": "iceberg",
-      "schema": "bronze",
-      "table": "fotmob_.*",
       "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT"]
     },
     {

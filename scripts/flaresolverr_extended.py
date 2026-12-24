@@ -685,6 +685,11 @@ SAFE_ADTECH_BLOCK_DOMAINS = (
     "ad.gt",
     "creativecdn.com",
     "d2zywfiolv4f83.cloudfront.net",
+    "pluggedlabs.com",
+    "tagdeliver.com",
+    "mtalk.google.com",
+    "android.clients.google.com",
+    "content-autofill.googleapis.com",
 )
 ADTECH_BLOCK_PATTERNS = tuple(
     pattern

@@ -38,7 +38,7 @@ MAX_WORKERS = 4
 CHUNK_TIMEOUT = timedelta(minutes=45)
 
 # Cooldown between continuous runs: short while draining, long while idle.
-ACTIVE_COOLDOWN = timedelta(seconds=30)
+ACTIVE_COOLDOWN = timedelta(seconds=15)
 IDLE_COOLDOWN = timedelta(minutes=15)
 
 _TASK_ENV = {
@@ -208,13 +208,14 @@ with DAG(
         python_callable=finalize_chunk,
         templates_dict={"result_path": RESULT_PATH},
         trigger_rule="all_done",
+        retries=0,
     )
 
     cooldown = PythonSensor(
         task_id="wait_before_next_continuous_run",
         python_callable=_poll_ready,
         mode="reschedule",
-        poke_interval=60,
+        poke_interval=15,
         timeout=int(IDLE_COOLDOWN.total_seconds()) + 600,
     )
 
@@ -245,6 +246,7 @@ with DAG(
         python_callable=finalize_replay,
         templates_dict={"result_path": REPLAY_RESULT_PATH},
         trigger_rule="all_done",
+        retries=0,
     )
 
     # Both all_done finalizers hang off the branch as well, so the unchosen

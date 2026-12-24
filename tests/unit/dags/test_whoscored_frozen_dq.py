@@ -709,3 +709,107 @@ def test_incomplete_final_games_metric_mirrors_the_repository_gate(
 
     assert (mismatches, invalid) == (0, 0)
     assert incomplete_games == incomplete
+
+
+@pytest.mark.parametrize(
+    ("raw_event", "team_event_id", "expected_invalid"),
+    [
+        # Valid historical 17/18 OffsideGiven: .1 id, no eventId -> allowed NULL team_event_id.
+        ({"id": 1988384934.1, "type": {"displayName": "OffsideGiven"}}, None, 0),
+        # Non-OffsideGiven with NULL team_event_id -> still rejected.
+        ({"id": 100, "type": {"displayName": "Pass"}}, None, 1),
+        # OffsideGiven that DOES carry raw eventId cannot drop team_event_id.
+        (
+            {"id": 2835168657.0, "eventId": 11154, "type": {"displayName": "OffsideGiven"}},
+            None,
+            1,
+        ),
+    ],
+)
+def test_historical_offside_given_identity_allowance_in_frozen_dq(
+    raw_event, team_event_id, expected_invalid
+):
+    duckdb = pytest.importorskip("duckdb")
+    relation = _relation()
+    cursor = _Cursor(relation)
+    frozen_historical_integrity(
+        cursor,
+        {"staged_relation": relation},
+        parser_version="parser-v1",
+        availability_version="availability-v1",
+        match_dataset_tables={},
+        preview_dataset_tables={},
+    )
+    query = next(
+        query for query in cursor.queries if "whoscored_frozen_events" in query
+    ).replace(f" FOR VERSION AS OF {relation['snapshot_id']}", "")
+
+    con = duckdb.connect()
+    try:
+        con.execute("ATTACH ':memory:' AS iceberg")
+        con.execute("CREATE SCHEMA iceberg.bronze")
+        con.execute(
+            f"CREATE TABLE {DQ_STAGE_QUALIFIED} (population_sha256 VARCHAR, "
+            "row_kind VARCHAR, league VARCHAR, season VARCHAR, game_id BIGINT)"
+        )
+        con.execute(
+            f"INSERT INTO {DQ_STAGE_QUALIFIED} VALUES (?, 'match', 'WS-1', '2026', 42)",
+            [relation["population_sha256"]],
+        )
+        con.execute(
+            "CREATE TABLE iceberg.bronze.whoscored_match_ingest_manifest ("
+            "league VARCHAR, season VARCHAR, game_id BIGINT, batch_id VARCHAR, "
+            "state VARCHAR, parser_version VARCHAR, availability_version VARCHAR, "
+            "raw_uri VARCHAR, payload_sha256 VARCHAR, is_final BOOLEAN, "
+            "is_opta BOOLEAN, events_count BIGINT, dataset_statuses_json VARCHAR, "
+            "completed_at TIMESTAMP, fetched_at TIMESTAMP, _ingested_at TIMESTAMP)"
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_match_ingest_manifest VALUES "
+            "('WS-1', '2026', 42, 'ws2-42', 'success', 'parser-v1', "
+            "'availability-v1', 's3://raw/42', 'sha', TRUE, TRUE, 2, "
+            "'{\"events\":\"available\"}', NOW(), NOW(), NOW())"
+        )
+        con.execute(
+            "CREATE TABLE iceberg.bronze.whoscored_events_current ("
+            "league VARCHAR, season VARCHAR, game_id BIGINT, source_event_id BIGINT, "
+            "opta_event_id BIGINT, team_id BIGINT, team_event_id BIGINT, "
+            "related_team_event_id BIGINT, expanded_minute BIGINT, minute BIGINT, "
+            "source_raw_json VARCHAR, _game_batch_id VARCHAR)"
+        )
+        con.executemany(
+            "INSERT INTO iceberg.bronze.whoscored_events_current VALUES "
+            "('WS-1', '2026', 42, ?, ?, 1364, ?, NULL, 4, 4, ?, 'ws2-42')",
+            [
+                [
+                    1988384934,
+                    1988384934,
+                    71,
+                    json.dumps({"id": 1988384934.0, "eventId": 71}),
+                ],
+                [
+                    999_000_001,
+                    int(raw_event["id"]),
+                    team_event_id,
+                    json.dumps(raw_event),
+                ],
+            ],
+        )
+        con.execute(
+            "CREATE TABLE iceberg.bronze.whoscored_matches_current ("
+            "league VARCHAR, season VARCHAR, game_id BIGINT, "
+            "expanded_max_minute BIGINT, _game_batch_id VARCHAR)"
+        )
+        con.execute(
+            "INSERT INTO iceberg.bronze.whoscored_matches_current VALUES "
+            "('WS-1', '2026', 42, 90, 'ws2-42')"
+        )
+
+        rendered = sqlglot.transpile(query, read="trino", write="duckdb")[0]
+        _mismatches, _inc, invalid, dup_source, dup_team = con.execute(
+            rendered
+        ).fetchone()
+        assert invalid == expected_invalid
+        assert (dup_source, dup_team) == (0, 0)
+    finally:
+        con.close()

@@ -53,17 +53,15 @@ between matches.  Each run appends a run row (``slug = '(run)'``, state = why
 it ended, matches written) that the morning report reads.
 """
 
+
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-import json
 import logging
-import os
 from pathlib import Path
 import re
 import sys
-import time
 import threading
 from typing import Any, Callable, Iterable, Sequence
 
@@ -78,22 +76,58 @@ from .bronze_writer import (
     write_ready_batches,
     write_tournament_batch,
 )
-from .deep_store import client_state_dir, edition_lock
 from .core_lists import CoreSeason, collect_refs, event_ids as core_event_ids, parse_season
+from .deep_store import client_state_dir, edition_lock
 from .denominator import Denominator
 from .editions import EditionState
-from .history_report import render_live_debt_sql, render_live_debt_where
-from .journal import (
-    JOURNAL_SCHEMA,
-    OPS_DATABASE,
-    _execute,
-    _literal,
-    flush_journal,
-    journal_rows,
-    ops_table_exists,
-    sql_columns_to_arrow_schema,
+from .history_store import (
+    ALL_SEASONS,
+    BUDGET,
+    DEFAULT_SCOPE_PATH,
+    DONE,
+    EMPTY,
+    ERROR,
+    HISTORY_YEARS,
+    IDLE,
+    INVENTORY,
+    LANE_CLOSED,
+    LISTED,
+    LIVE_DEBT,
+    PENDING,
+    QUEUE_ARROW_SCHEMA,
+    QUEUE_COLUMNS,
+    QUEUE_TABLE,
+    QUEUE_TABLE_NAME,
+    RED,
+    RUN_ROW,
+    SEASON,
+    STOPPED,
+    QueueRow,
+    _MATCH,
+    _Stop,
+    _build_type_match_state_query,
+    _collected,
+    _is_qual,
+    _load_type_match_state,
+    _merge_literal,
+    _query,
+    _queue_row_to_dict,
+    _values,
+    _where,
+    append_run_row,
+    default_stop_file,
+    duplicate_owners,
+    ensure_queue_table,
+    history_stopped,
+    history_years,
+    live_debt,
+    load_queue,
+    load_scope,
+    save_rows,
 )
+from .journal import flush_journal, journal_rows
 from .models import Competition, Edition, SeasonType
+from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
 from .parser_common import EspnParseError
 from .raw_store import RawStoreError
 from .schedule_parser import STATUS_MAP, schedule_row_from_header
@@ -104,514 +138,29 @@ from .trino_manager import (
     extract_pyiceberg_writer,
     scan_pyiceberg_rows,
 )
-from .parallel import WORKERS, bounded_fetch, interruptible_sleep, protected
-from .pace_store import PaceStore
-from .wave import (
-    _MATCH_COLUMNS,
-    _STATUS_ERRORS,
-    BronzeMatch,
-    _fetch,
-    _raw_ref,
-    build_competition,
-    is_live_debt_match_row,
-    live_debt_bounds,
-)
+from .wave import _STATUS_ERRORS, BronzeMatch, _fetch, _raw_ref, build_competition
 
 logger = logging.getLogger(__name__)
 
-QUEUE_TABLE_NAME = "espn_history_queue_v1"
-QUEUE_TABLE = f"{JOURNAL_SCHEMA}.{QUEUE_TABLE_NAME}"
-QUEUE_COLUMNS = (
-    ("slug", "varchar"),
-    ("season_year", "integer"),
-    ("season_type", "integer"),
-    ("state", "varchar"),
-    ("matches", "integer"),
-    ("done", "integer"),
-    ("failed", "integer"),
-    ("attempts", "integer"),
-    ("last_error", "varchar"),
-    ("updated_at", "timestamp(6)"),
-    ("run_id", "varchar"),
-)
-QUEUE_ARROW_SCHEMA = sql_columns_to_arrow_schema(QUEUE_COLUMNS)
-# ``season_year`` of a slug's inventory row; ``season_type`` of a season whose
-# types are not read yet; ``slug`` of the row each run appends.
-INVENTORY = 0
-SEASON = 0
-# ``season_type`` of the inventory row made for an empty ``allow`` (every past
-# season of the slug); a non-empty ``allow`` inventories under ``SEASON``.
-ALL_SEASONS = 1
-RUN_ROW = "(run)"
-PENDING, LISTED, DONE, RED, EMPTY = "pending", "listed", "done", "red", "empty"
-# Why a run ended (state of its run row).
-IDLE, BUDGET, LIVE_DEBT, LANE_CLOSED, STOPPED, ERROR = (
-    "idle",
-    "budget",
-    "live_debt",
-    "lane_closed",
-    "stopped",
-    "error",
-)
-HISTORY_YEARS = 10
 LIST_LIMIT = 100
-# #2142 / #2582: a batch is written after the fetch, even past the budget, so
-# its write must fit the 6-min gap between BUDGET (12 min) and TASK_TIMEOUT
-# (18 min) while honoring #2130's 60 s per-table trino_budget.  With
-# ready_replace, parallel child writes, and single-statement queue/prior reads,
-# 40 matches keep match/team_stats in inline MERGE and lineup/events within
-# 1-3 compact CTAS/INSERT statements (~1-3 min per batch, safely under 6 min).
-BATCH_MATCHES = 40
-# Match TrinoBudget's 60 s per-table scan interval (#2130) when checking live_debt
-# back-to-back across run start / season expand / type start; between batches we
-# still force a fresh check.
+# #2142 / #2582: a batch is written after the fetch, even past the budget.
+# PyIceberg removes Trino's 850KB SQL ceiling, so 160 matches (and up to 10
+# small cup editions coalesced per flush) amortize Iceberg snapshot overhead
+# while keeping writes well inside the 6-min gap between BUDGET (12 min) and
+# TASK_TIMEOUT (18 min).
+BATCH_MATCHES = 160
+MAX_BUFFERED_EDITIONS = 10
+# Re-use one live-debt check interval across run start / season expand /
+# type start; between batches we still force a fresh check.
 LIVE_DEBT_REFRESH_INTERVAL = timedelta(seconds=60)
 # Flush journal/attempts mid-run only once this many entries accumulate;
 # _finish() always flushes everything remaining once at run end.
 _MID_RUN_JOURNAL_THRESHOLD = 500
 MAX_ATTEMPTS = 2
 CLOSED_AFTER = timedelta(days=7)
-DEFAULT_SCOPE_PATH = (
-    Path(__file__).resolve().parents[2] / "configs" / "espn" / "history_scope.json"
-)
 _SEASON_REF_RE = re.compile(r"/seasons/(\d+)(?:[/?#]|$)")
 
-
-# ------------------------------------------------------------------ scope
-
-
-def load_scope(path: Path | None = None) -> tuple[tuple[str, int], ...]:
-    """``allow`` of the scope file: ``(slug, year)`` pairs; empty = all targets."""
-
-    data = json.loads(Path(path or DEFAULT_SCOPE_PATH).read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or set(data) not in ({"allow"}, {"allow", "excluded"}) or not isinstance(
-        data["allow"], list
-    ):
-        raise ValueError("history scope must be {\"allow\": [[slug, year], ...]}")
-    pairs = []
-    for item in data["allow"]:
-        if (
-            not isinstance(item, list)
-            or len(item) != 2
-            or not isinstance(item[0], str)
-            or type(item[1]) is not int
-        ):
-            raise ValueError(f"history scope item {item!r} is not [slug, year]")
-        pairs.append((item[0], item[1]))
-    if len(set(pairs)) != len(pairs):
-        raise ValueError("history scope repeats a season")
-    excluded = data.get("excluded", [])
-    if not isinstance(excluded, list):
-        raise ValueError("history excluded must be a list of [slug, year, reason]")
-    omitted = set()
-    for item in excluded:
-        if (not isinstance(item, list) or len(item) != 3
-                or not isinstance(item[0], str) or type(item[1]) is not int
-                or not isinstance(item[2], str) or not item[2].strip()
-                or tuple(item[:2]) not in pairs or tuple(item[:2]) in omitted):
-            raise ValueError("history exclusion needs a unique allowed pair and reason")
-        omitted.add(tuple(item[:2]))
-    if omitted and len(omitted) == len(pairs):
-        raise ValueError("history exclusions cannot empty the scope")
-    return tuple(pair for pair in pairs if pair not in omitted)
-
-
-def history_years(listed: Iterable[int], current: int) -> tuple[int, ...]:
-    """Past seasons that started in the last ``HISTORY_YEARS`` years, newest first."""
-
-    return tuple(
-        sorted(
-            {year for year in listed if current - HISTORY_YEARS <= year < current},
-            reverse=True,
-        )
-    )
-
-
-def default_stop_file() -> Path:
-    return Path(os.environ.get("AIRFLOW_HOME", "/opt/airflow")) / "state" / "espn" / "history.off"
-
-
-def history_stopped(path: Path | None) -> bool:
-    """The stop file: while it exists the history lane does nothing."""
-
-    return path is not None and Path(path).exists()
-
-
-# ------------------------------------------------------------------ queue
-
-
-@dataclass(frozen=True, slots=True)
-class QueueRow:
-    slug: str
-    season_year: int
-    season_type: int
-    state: str
-    matches: int = 0
-    done: int = 0
-    failed: int = 0
-    attempts: int = 0
-    last_error: str | None = None
-    updated_at: datetime | None = None
-    run_id: str | None = None
-
-    @property
-    def key(self) -> tuple[str, int, int]:
-        return (self.slug, self.season_year, self.season_type)
-
-
-def _query(conn, sql: str) -> list:
-    cursor = conn.cursor()
-    try:
-        cursor.execute(sql)
-        return cursor.fetchall()
-    finally:
-        cursor.close()
-
-
-def _queue_row_to_dict(row: QueueRow) -> dict[str, Any]:
-    return {name: getattr(row, name) for name, _ in QUEUE_COLUMNS}
-
-
-def ensure_queue_table(conn) -> None:
-    pywriter = extract_pyiceberg_writer(conn)
-    if pywriter is not None:
-        ensure_pyiceberg_table(
-            pywriter, OPS_DATABASE, QUEUE_TABLE_NAME, QUEUE_ARROW_SCHEMA
-        )
-        return
-    if ops_table_exists(conn, QUEUE_TABLE_NAME):
-        return
-    _execute(conn, f"CREATE SCHEMA IF NOT EXISTS {JOURNAL_SCHEMA}")
-    columns = ", ".join(f"{name} {sql_type}" for name, sql_type in QUEUE_COLUMNS)
-    _execute(conn, f"CREATE TABLE IF NOT EXISTS {QUEUE_TABLE} ({columns})")
-
-
-def load_queue(conn) -> dict[tuple[str, int, int], QueueRow]:
-    col_names = [name for name, _ in QUEUE_COLUMNS]
-    pywriter = extract_pyiceberg_writer(conn)
-    if pywriter is not None:
-        records = scan_pyiceberg_rows(
-            pywriter,
-            OPS_DATABASE,
-            QUEUE_TABLE_NAME,
-            columns=col_names,
-            missing_ok=True,
-        )
-        rows = [
-            tuple(rec[name] for name in col_names)
-            for rec in records
-            if rec.get("slug") != RUN_ROW
-        ]
-    else:
-        names = ", ".join(col_names)
-        rows = _query(conn, f"SELECT {names} FROM {QUEUE_TABLE} WHERE slug <> '{RUN_ROW}'")
-    queue = {}
-    for values in rows:
-        row = QueueRow(*values)
-        row = replace(
-            row,
-            season_year=int(row.season_year),
-            season_type=int(row.season_type),
-            matches=int(row.matches or 0),
-            done=int(row.done or 0),
-            failed=int(row.failed or 0),
-            attempts=int(row.attempts or 0),
-        )
-        queue[row.key] = row
-    return queue
-
-
-def _values(rows: Sequence[QueueRow]) -> str:
-    return ", ".join(
-        "("
-        + ", ".join(
-            _literal(getattr(row, name), sql_type) for name, sql_type in QUEUE_COLUMNS
-        )
-        + ")"
-        for row in rows
-    )
-
-
-def _where(keys: Iterable[tuple[str, int, int]]) -> str:
-    return " OR ".join(
-        f"(slug = {_literal(slug, 'varchar')} AND season_year = {int(year)} "
-        f"AND season_type = {int(kind)})"
-        for slug, year, kind in keys
-    )
-
-
-def _merge_literal(value: Any, sql_type: str) -> str:
-    if value is None:
-        return f"CAST(NULL AS {sql_type})"
-    return _literal(value, sql_type)
-
-
-def save_rows(conn, rows: Sequence[QueueRow], drop: Iterable[tuple[str, int, int]] = ()) -> None:
-    """Atomically upsert ``rows`` and delete ``drop`` keys."""
-    row_by_key: dict[tuple[str, int, int], QueueRow] = {}
-    for row in rows:
-        row_by_key[row.key] = row
-    drop_only = [key for key in dict.fromkeys(drop) if key not in row_by_key]
-    if not row_by_key and not drop_only:
-        return
-
-    pywriter = extract_pyiceberg_writer(conn)
-    if pywriter is not None:
-        from pyiceberg.exceptions import NoSuchTableError
-
-        if any(key[0] == RUN_ROW for key in (*row_by_key, *drop_only)):
-            raise ValueError("save_rows must not target RUN_ROW; use append_run_row")
-        ensure_queue_table(pywriter)
-        col_names = [name for name, _ in QUEUE_COLUMNS]
-        affected_slugs = sorted({key[0] for key in (*row_by_key, *drop_only)})
-        for slug in affected_slugs:
-            slug_upserts = [
-                _queue_row_to_dict(item)
-                for key, item in row_by_key.items()
-                if key[0] == slug
-            ]
-            slug_drops = {
-                (key[0], int(key[1]), int(key[2]))
-                for key in drop_only
-                if key[0] == slug
-            }
-            if not slug_drops:
-                spec = WriteSpec(
-                    database=OPS_DATABASE,
-                    table=QUEUE_TABLE_NAME,
-                    mode="upsert_scope",
-                    natural_key=("slug", "season_year", "season_type"),
-                    scope_filter={"slug": slug},
-                    source="espn",
-                    dedup_policy="keep_last",
-                )
-                try:
-                    pywriter.commit_batch(slug_upserts, spec)
-                except NoSuchTableError:
-                    ensure_queue_table(pywriter)
-                    pywriter.commit_batch(slug_upserts, spec)
-            else:
-                existing = scan_pyiceberg_rows(
-                    pywriter,
-                    OPS_DATABASE,
-                    QUEUE_TABLE_NAME,
-                    columns=col_names,
-                    scope_filter={"slug": slug},
-                    missing_ok=True,
-                )
-                upsert_keys = {
-                    (r["slug"], int(r["season_year"]), int(r["season_type"]))
-                    for r in slug_upserts
-                }
-                kept = [
-                    rec
-                    for rec in existing
-                    if (
-                        rec["slug"],
-                        int(rec["season_year"]),
-                        int(rec["season_type"]),
-                    )
-                    not in (slug_drops | upsert_keys)
-                ]
-                combined = kept + slug_upserts
-                spec = WriteSpec(
-                    database=OPS_DATABASE,
-                    table=QUEUE_TABLE_NAME,
-                    mode="replace_scope",
-                    natural_key=("slug", "season_year", "season_type"),
-                    scope_filter={"slug": slug},
-                    source="espn",
-                    min_replace_ratio=1e-9,
-                    allow_empty_replace=len(combined) == 0,
-                    dedup_policy="keep_last",
-                )
-                pywriter.commit_batch(combined, spec)
-        return
-
-    if not row_by_key:
-        _execute(conn, f"DELETE FROM {QUEUE_TABLE} WHERE {_where(drop_only)}")
-        return
-
-    col_names = [name for name, _ in QUEUE_COLUMNS]
-    names = ", ".join(col_names)
-    non_key = col_names[3:]
-    updates = ", ".join(f"{name} = s.{name}" for name in non_key)
-    inserts = ", ".join(f"s.{name}" for name in col_names)
-    on_clause = (
-        "t.slug = s.slug AND t.season_year = s.season_year "
-        "AND t.season_type = s.season_type"
-    )
-    if not drop_only:
-        values = ", ".join(
-            "("
-            + ", ".join(
-                _merge_literal(getattr(row, name), sql_type)
-                for name, sql_type in QUEUE_COLUMNS
-            )
-            + ")"
-            for row in row_by_key.values()
-        )
-        sql = (
-            f"MERGE INTO {QUEUE_TABLE} AS t USING (VALUES {values}) AS s ({names}) "
-            f"ON {on_clause} "
-            f"WHEN MATCHED THEN UPDATE SET {updates} "
-            f"WHEN NOT MATCHED THEN INSERT ({names}) VALUES ({inserts})"
-        )
-    else:
-        tuples = []
-        for slug, year, kind in drop_only:
-            vals = [
-                "TRUE",
-                _merge_literal(slug, "varchar"),
-                _merge_literal(int(year), "integer"),
-                _merge_literal(int(kind), "integer"),
-                *(f"CAST(NULL AS {sql_type})" for _, sql_type in QUEUE_COLUMNS[3:]),
-            ]
-            tuples.append("(" + ", ".join(vals) + ")")
-        for row in row_by_key.values():
-            vals = [
-                "FALSE",
-                *(
-                    _merge_literal(getattr(row, name), sql_type)
-                    for name, sql_type in QUEUE_COLUMNS
-                ),
-            ]
-            tuples.append("(" + ", ".join(vals) + ")")
-        sql = (
-            f"MERGE INTO {QUEUE_TABLE} AS t USING (VALUES {', '.join(tuples)}) "
-            f"AS s (_delete_marker, {names}) ON {on_clause} "
-            "WHEN MATCHED AND s._delete_marker THEN DELETE "
-            f"WHEN MATCHED THEN UPDATE SET {updates} "
-            f"WHEN NOT MATCHED AND NOT s._delete_marker THEN INSERT ({names}) VALUES ({inserts})"
-        )
-    _execute(conn, sql)
-
-
-def append_run_row(conn, row: QueueRow) -> None:
-    pywriter = extract_pyiceberg_writer(conn)
-    if pywriter is not None:
-        from pyiceberg.exceptions import NoSuchTableError
-
-        spec = WriteSpec(
-            database=OPS_DATABASE,
-            table=QUEUE_TABLE_NAME,
-            mode="append",
-            natural_key=(),
-            scope_filter={},
-            source="espn",
-        )
-        payload = [_queue_row_to_dict(row)]
-        try:
-            pywriter.commit_batch(payload, spec)
-        except NoSuchTableError:
-            ensure_queue_table(pywriter)
-            pywriter.commit_batch(payload, spec)
-        return
-    names = ", ".join(name for name, _ in QUEUE_COLUMNS)
-    _execute(conn, f"INSERT INTO {QUEUE_TABLE} ({names}) VALUES {_values([row])}")
-
-
-# ------------------------------------------------------------------ bronze
-
-_MATCH = f"iceberg.{BRONZE_DATABASE}.{MATCH_TABLE}"
-_DEBT_COLUMNS = (
-    "duplicate_of",
-    "competition_slug",
-    "kickoff",
-    "first_published_at",
-    "disposition",
-    "terminal_nonplayed",
-    "status",
-    "status_checked_at",
-)
-
-
-def live_debt(trino, live_targets: Iterable[str], now: datetime) -> int:
-    pywriter = extract_pyiceberg_writer(trino)
-    if pywriter is not None:
-        from pyiceberg.expressions import And, GreaterThan, IsNull, LessThan
-
-        target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
-        expr = And(
-            GreaterThan("kickoff", since_naive),
-            LessThan("kickoff", until_naive),
-            IsNull("first_published_at"),
-            IsNull("duplicate_of"),
-        )
-        records = scan_pyiceberg_rows(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            columns=_DEBT_COLUMNS,
-            row_filter_expr=expr,
-            missing_ok=False,
-        )
-        return sum(
-            1
-            for rec in records
-            if is_live_debt_match_row(rec, target_set, since_naive, until_naive)
-        )
-
-    rows = trino.execute_query(render_live_debt_sql(live_targets, now))
-    return int(rows[0][0]) if rows else 0
-
-
-def _is_qual(slug: str) -> bool:
-    return slug.endswith("_qual")
-
-
-def duplicate_owners(
-    trino, slug: str, year: int, event_ids: Sequence[int]
-) -> tuple[dict[int, str], dict[tuple[str, int], list[int]]]:
-    """Owners of the batch ids stored under another (slug, season).
-
-    Returns ``event_id -> "<slug>:<year>"`` for the ids this batch writes as
-    duplicates, and ``(slug, year) -> ids`` of stored ``_qual`` rows that the
-    batch (a main competition) takes over: they become its duplicates.
-    """
-
-    ids = sorted({int(event_id) for event_id in event_ids})
-    if not ids:
-        return {}, {}
-    pywriter = extract_pyiceberg_writer(trino)
-    if pywriter is not None:
-        from pyiceberg.expressions import And, In, IsNull
-
-        expr = And(In("event_id", ids), IsNull("duplicate_of"))
-        records = scan_pyiceberg_rows(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            columns=("event_id", "competition_slug", "season_year", "duplicate_of"),
-            row_filter_expr=expr,
-            missing_ok=True,
-        )
-        rows = [
-            (rec["event_id"], rec["competition_slug"], rec["season_year"])
-            for rec in records
-            if rec.get("duplicate_of") is None
-            and (rec.get("competition_slug"), int(rec["season_year"])) != (slug, int(year))
-        ]
-    else:
-        rows = trino.execute_query(
-            f"SELECT event_id, competition_slug, season_year FROM {_MATCH} "
-            "WHERE duplicate_of IS NULL AND event_id IN ("
-            + ", ".join(str(event_id) for event_id in ids)
-            + ") AND NOT (competition_slug = ? AND season_year = ?)",
-            (slug, int(year)),
-        )
-    owners: dict[int, str] = {}
-    retake: dict[tuple[str, int], list[int]] = {}
-    for event_id, other_slug, other_year in rows:
-        if not _is_qual(slug) and _is_qual(other_slug):
-            retake.setdefault((other_slug, int(other_year)), []).append(int(event_id))
-        else:
-            owners.setdefault(int(event_id), f"{other_slug}:{int(other_year)}")
-    for event_id in owners:
-        for ids_of in retake.values():
-            if event_id in ids_of:
-                ids_of.remove(event_id)
-    return owners, {key: value for key, value in retake.items() if value}
+# ------------------------------------------------------------------ runner
 
 
 def mark_duplicates(
@@ -677,139 +226,6 @@ def mark_duplicates(
     )
 
 
-def _build_type_match_state_query(
-    live_targets: Iterable[str],
-    now: datetime,
-    slug: str,
-    year: int,
-    event_ids: Sequence[int],
-) -> tuple[str, tuple[Any, ...]]:
-    """Build one single-scan ``espn_match`` query for live debt, stored rows, and duplicates."""
-    ids = sorted({int(event_id) for event_id in event_ids})
-    id_list = ", ".join(str(event_id) for event_id in ids)
-    cols = ", ".join(_MATCH_COLUMNS)
-    prefixed = ", ".join(f"relevant.{name}" for name in _MATCH_COLUMNS)
-    debt_where = render_live_debt_where(live_targets, now)
-    rel_pred = (
-        f"event_id IN ({id_list}) "
-        "AND ((competition_slug = ? AND season_year = ?) OR duplicate_of IS NULL)"
-    )
-    sql = (
-        f"WITH scanned AS ("
-        f"SELECT {cols}, "
-        f"CASE WHEN ({debt_where}) THEN 1 ELSE 0 END AS is_debt, "
-        f"CASE WHEN {rel_pred} THEN 1 ELSE 0 END AS is_relevant "
-        f"FROM {_MATCH} "
-        f"WHERE ({debt_where}) OR ({rel_pred})"
-        f"), "
-        "debt AS (SELECT coalesce(sum(is_debt), 0) AS debt FROM scanned), "
-        f"relevant AS (SELECT {cols} FROM scanned WHERE is_relevant = 1) "
-        f"SELECT debt.debt, {prefixed} FROM debt LEFT JOIN relevant ON true"
-    )
-    return sql, (slug, int(year), slug, int(year))
-
-
-def _load_type_match_state(
-    trino,
-    live_targets: Iterable[str],
-    now: datetime,
-    slug: str,
-    year: int,
-    event_ids: Sequence[int],
-) -> tuple[int, dict[int, BronzeMatch], dict[int, str], dict[tuple[str, int], list[int]]]:
-    """Read live debt, stored matches of ``(slug, year)``, and cross-edition duplicates in 1 scan."""
-    ids = sorted({int(event_id) for event_id in event_ids})
-    if not ids:
-        return live_debt(trino, live_targets, now), {}, {}, {}
-
-    pywriter = extract_pyiceberg_writer(trino)
-    if pywriter is not None:
-        from pyiceberg.expressions import And, EqualTo, GreaterThan, In, IsNull, LessThan, Or
-
-        target_set, since_naive, until_naive = live_debt_bounds(live_targets, now)
-        debt_expr = And(
-            GreaterThan("kickoff", since_naive),
-            LessThan("kickoff", until_naive),
-            IsNull("first_published_at"),
-            IsNull("duplicate_of"),
-        )
-        edition_expr = And(
-            EqualTo("competition_slug", slug),
-            EqualTo("season_year", int(year)),
-            In("event_id", ids),
-        )
-        dup_expr = And(In("event_id", ids), IsNull("duplicate_of"))
-        expr = Or(Or(debt_expr, edition_expr), dup_expr)
-        records = scan_pyiceberg_rows(
-            pywriter,
-            BRONZE_DATABASE,
-            MATCH_TABLE,
-            columns=_MATCH_COLUMNS,
-            row_filter_expr=expr,
-            missing_ok=False,
-        )
-        id_set = set(ids)
-        target_key = (slug, int(year))
-        debt = 0
-        stored: dict[int, BronzeMatch] = {}
-        owners: dict[int, str] = {}
-        retake: dict[tuple[str, int], list[int]] = {}
-        for rec in records:
-            if is_live_debt_match_row(rec, target_set, since_naive, until_naive):
-                debt += 1
-            eid = int(rec["event_id"])
-            if eid not in id_set:
-                continue
-            other_slug = rec["competition_slug"]
-            other_year = int(rec["season_year"])
-            if (other_slug, other_year) == target_key:
-                match = BronzeMatch.from_row([rec[col] for col in _MATCH_COLUMNS])
-                stored[match.event_id] = match
-            elif rec.get("duplicate_of") is None:
-                if not _is_qual(slug) and _is_qual(other_slug):
-                    retake.setdefault((other_slug, other_year), []).append(eid)
-                else:
-                    owners.setdefault(eid, f"{other_slug}:{other_year}")
-        for event_id in owners:
-            for ids_of in retake.values():
-                if event_id in ids_of:
-                    ids_of.remove(event_id)
-        return debt, stored, owners, {key: value for key, value in retake.items() if value}
-
-    sql, params = _build_type_match_state_query(live_targets, now, slug, year, ids)
-    rows = trino.execute_query(sql, params)
-    if not rows or rows[0][0] is None:
-        raise _Stop(LIVE_DEBT, "unknown live state")
-    debt = int(rows[0][0])
-    stored = {}
-    owners = {}
-    retake = {}
-    target_key = (slug, int(year))
-    for row in rows:
-        if row[1] is None:
-            continue
-        other_slug, other_year, event_id = row[1], int(row[2]), int(row[3])
-        if (other_slug, other_year) == target_key:
-            match = BronzeMatch.from_row(row[1:])
-            stored[match.event_id] = match
-        elif not _is_qual(slug) and _is_qual(other_slug):
-            retake.setdefault((other_slug, other_year), []).append(event_id)
-        else:
-            owners.setdefault(event_id, f"{other_slug}:{other_year}")
-    for event_id in owners:
-        for ids_of in retake.values():
-            if event_id in ids_of:
-                ids_of.remove(event_id)
-    return debt, stored, owners, {key: value for key, value in retake.items() if value}
-
-
-def _collected(known: BronzeMatch | None) -> bool:
-    return known is not None and (known.summary_captured or known.terminal_nonplayed)
-
-
-# ------------------------------------------------------------------ runner
-
-
 @dataclass(frozen=True, slots=True)
 class HistoryRun:
     reason: str
@@ -827,12 +243,6 @@ class HistoryRun:
             "detail": self.detail,
         }
 
-
-class _Stop(Exception):
-    def __init__(self, reason: str, detail: str | None = None) -> None:
-        super().__init__(detail or reason)
-        self.reason = reason
-        self.detail = detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -878,14 +288,13 @@ class _Runner:
         now_fn: Callable[[], datetime],
         worker_client_factory=None,
         child_trino_factory=None,
-        replace_frame=None,
     ) -> None:
         self.client = client
         self.trino = trino
         self.conn = conn
         self.denominator = denominator
         self.scope = tuple(scope)
-        if hasattr(client, "attempt_journal"):
+        if hasattr(client, "gate"):
             client.run_id, client.task_id = run_id, task_id
         self.run_id = run_id
         self.task_id = task_id
@@ -897,18 +306,20 @@ class _Runner:
         self._journalled = 0
         self.worker_client_factory = worker_client_factory
         self.child_trino_factory = child_trino_factory
-        self.replace_frame = replace_frame
         self._workers = []
         self._worker_slots = {}
         self._worker_journalled = {}
         self._cancel = threading.Event()
-        self._pace_store = (PaceStore(client.gate.state_path.with_name('pace.sqlite3'))
-                            if hasattr(client, 'gate') else None)
         self._seasons: dict[tuple[str, int], _Season] = {}
         # Event ids of a season handled by an earlier type in this run.
         self._seen: dict[tuple[str, int], set[int]] = {}
         self._touched: set[tuple[str, int, int]] = set()
         self._last_debt_check: datetime | None = None
+        self._use_write_buffer = extract_pyiceberg_writer(trino) is not None
+        self._pending_payloads: dict[tuple[str, int], list[MatchPayload]] = {}
+        self._pending_dup_owners: dict[tuple[str, int], dict[int, str]] = {}
+        self._pending_dup_retake: dict[tuple[str, int], dict[tuple[str, int], list[int]]] = {}
+        self._pending_queue_rows: dict[tuple[str, int, int], QueueRow] = {}
         if hasattr(client, 'before_attempt'):
             client.before_attempt = self._worker_check
             client.sleep_fn = lambda seconds: interruptible_sleep(seconds, self._worker_check)
@@ -979,9 +390,6 @@ class _Runner:
             queue[row.key] = row
 
     def flush_journal(self) -> None:
-        if hasattr(self.client, "flush_attempts"):
-            # Same lane as the measurement publisher: never queue behind its MERGE.
-            self.client.flush_attempts(self.conn, blocking=False)
         pending = list(self.client.ledger[self._journalled :])
         client_end = self._journalled + len(pending)
         worker_ends: list[tuple[int, int]] = []
@@ -993,8 +401,7 @@ class _Runner:
                 pending.extend(chunk)
                 worker_ends.append((id(worker), offset + len(chunk)))
         if pending:
-            # #2582: combine client + every parallel worker into one journal INSERT
-            # so trino_budget does not sleep 60 s per worker on espn_request_journal_v1.
+            # #2582: combine client + every parallel worker into one espn_request_journal_v1 append.
             flush_journal(
                 self.conn,
                 journal_rows(pending, run_id=self.run_id, task_id=self.task_id),
@@ -1147,35 +554,119 @@ class _Runner:
         self.client.flush()
         for worker in self._workers:
             worker.flush()
-        write_started = time.monotonic()
-        step = self.client.gate.snapshot()['step'] if hasattr(self.client, 'gate') else 0
-        succeeded = False
-        try:
-            batch = TournamentBatch(slug, year, payloads)
-            if self.child_trino_factory is not None or self.replace_frame is not None:
-                write_ready_batches(
-                    [batch],
-                    trino=self.trino,
-                    state_dir=state_dir,
-                    child_trino_factory=self.child_trino_factory,
-                    replace_frame=self.replace_frame,
-                )
-            else:
-                write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
-            succeeded = True
-        finally:
-            if self._pace_store is not None:
-                self._pace_store.record(
-                    'write', self.now_fn().timestamp(), run_id=self.run_id,
-                    slug=slug, year=year, step=step, matches=len(payloads),
-                    write_seconds=time.monotonic() - write_started,
-                    batch_seconds=time.monotonic() - self._batch_started,
-                    success=succeeded, isolated=False,
-                )
+        batch = TournamentBatch(slug, year, payloads)
+        if self.child_trino_factory is not None:
+            write_ready_batches(
+                [batch],
+                trino=self.trino,
+                state_dir=state_dir,
+                child_trino_factory=self.child_trino_factory,
+            )
+        else:
+            write_tournament_batch(batch, trino=self.trino, state_dir=state_dir)
         if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
             self.flush_journal()
         self.matches += len(payloads)
         self.batches += 1
+
+    def _buffer_size(self) -> int:
+        return sum(len(items) for items in self._pending_payloads.values())
+
+    def _buffer_payloads(
+        self,
+        slug: str,
+        year: int,
+        payloads: Sequence[MatchPayload],
+        dup_info: tuple[dict[int, str], dict[tuple[str, int], list[int]]],
+    ) -> None:
+        key = (slug, year)
+        bucket = self._pending_payloads.setdefault(key, [])
+        seen_ids = {p.schedule.event_id for p in bucket}
+        for payload in payloads:
+            eid = payload.schedule.event_id
+            if eid not in seen_ids:
+                seen_ids.add(eid)
+                bucket.append(payload)
+        all_owners, all_retake = dup_info
+        if all_owners:
+            self._pending_dup_owners.setdefault(key, {}).update(all_owners)
+        if all_retake:
+            retake_bucket = self._pending_dup_retake.setdefault(key, {})
+            for other_key, ids in all_retake.items():
+                existing_ids = retake_bucket.setdefault(other_key, [])
+                existing_set = set(existing_ids)
+                for eid in ids:
+                    if eid not in existing_set:
+                        existing_set.add(eid)
+                        existing_ids.append(eid)
+
+    def _flush_pending(self, queue) -> None:
+        if not self._pending_payloads and not self._pending_queue_rows:
+            return
+        pending_payloads = self._pending_payloads
+        pending_owners = self._pending_dup_owners
+        pending_retake = self._pending_dup_retake
+        pending_queue_rows = self._pending_queue_rows
+        self._pending_payloads = {}
+        self._pending_dup_owners = {}
+        self._pending_dup_retake = {}
+        self._pending_queue_rows = {}
+
+        if pending_payloads:
+            state_dir = client_state_dir(self.client)
+            batches: list[TournamentBatch] = []
+            total_matches = 0
+            for key in sorted(pending_payloads):
+                slug, year = key
+                payloads = pending_payloads[key]
+                if not payloads:
+                    continue
+                batch_id_set = {p.schedule.event_id for p in payloads}
+                owners = {
+                    eid: owner
+                    for eid, owner in pending_owners.get(key, {}).items()
+                    if eid in batch_id_set
+                }
+                retake = {
+                    other_key: filtered
+                    for other_key, ids in pending_retake.get(key, {}).items()
+                    if (filtered := [eid for eid in ids if eid in batch_id_set])
+                }
+                for (other_slug, other_year), ids in sorted(retake.items()):
+                    mark_duplicates(
+                        self.trino,
+                        f"{slug}:{year}",
+                        other_slug,
+                        other_year,
+                        ids,
+                        state_dir=state_dir,
+                    )
+                prepared = [
+                    replace(payload, schedule=replace(payload.schedule, duplicate_of=owners[eid]))
+                    if (eid := payload.schedule.event_id) in owners
+                    else payload
+                    for payload in payloads
+                ]
+                batches.append(TournamentBatch(slug, year, prepared))
+                total_matches += len(prepared)
+
+            if batches:
+                self.client.flush()
+                for worker in self._workers:
+                    worker.flush()
+                write_ready_batches(
+                    batches,
+                    trino=self.trino,
+                    state_dir=state_dir,
+                    child_trino_factory=self.child_trino_factory,
+                )
+                if _pending_journal_count(self) >= _MID_RUN_JOURNAL_THRESHOLD:
+                    self.flush_journal()
+                self.matches += total_matches
+                self.batches += 1
+
+        if pending_queue_rows:
+            self._save(queue, list(pending_queue_rows.values()))
 
     # -------------------------------------------------------------- steps
 
@@ -1401,11 +892,14 @@ class _Runner:
             )
 
         if (
-            row.state != LISTED
-            or row.matches != len(ids)
-            or row.done != done
-            or row.failed != failed
-            or row.last_error != first_error
+            not (self._use_write_buffer and len(todo) <= BATCH_MATCHES)
+            and (
+                row.state != LISTED
+                or row.matches != len(ids)
+                or row.done != done
+                or row.failed != failed
+                or row.last_error != first_error
+            )
         ):
             self._save(queue, [progress(state=LISTED)])
         type_dup_info = (dup_owners, dup_retake)
@@ -1414,7 +908,6 @@ class _Runner:
                 self._before_batch(force_debt=True)
             payloads: list[MatchPayload] = []
             interrupted: BaseException | None = None
-            self._batch_started = time.monotonic()
             self._cancel.clear()
             fetched = bounded_fetch(
                 todo[start : start + BATCH_MATCHES],
@@ -1449,18 +942,41 @@ class _Runner:
                 interrupted = interrupted or exc
             finally:
                 fetched.close()
-            if payloads:
-                self._write(slug, year, payloads, dup_info=type_dup_info)
-                done += sum(payload.schedule.terminal for payload in payloads)
-            if interrupted is not None:
-                self._save(queue, [progress(state=LISTED)])
-                raise interrupted
-            if start + BATCH_MATCHES < len(todo):
-                self._save(queue, [progress(state=LISTED)])
-        self._save(queue, [progress(state=DONE if failed == 0 else RED, attempts=attempts)])
+            if self._use_write_buffer:
+                if payloads:
+                    self._buffer_payloads(slug, year, payloads, type_dup_info)
+                    done += sum(payload.schedule.terminal for payload in payloads)
+                if interrupted is not None:
+                    self._pending_queue_rows[row.key] = progress(state=LISTED)
+                    self._flush_pending(queue)
+                    raise interrupted
+                if start + BATCH_MATCHES < len(todo):
+                    self._pending_queue_rows[row.key] = progress(state=LISTED)
+                    self._flush_pending(queue)
+            else:
+                if payloads:
+                    self._write(slug, year, payloads, dup_info=type_dup_info)
+                    done += sum(payload.schedule.terminal for payload in payloads)
+                if interrupted is not None:
+                    self._save(queue, [progress(state=LISTED)])
+                    raise interrupted
+                if start + BATCH_MATCHES < len(todo):
+                    self._save(queue, [progress(state=LISTED)])
+        final_row = progress(state=DONE if failed == 0 else RED, attempts=attempts)
+        if self._use_write_buffer:
+            self._pending_queue_rows[row.key] = final_row
+            if (
+                self._buffer_size() >= BATCH_MATCHES
+                or len(self._pending_payloads) >= MAX_BUFFERED_EDITIONS
+                or len(self._pending_queue_rows) >= MAX_BUFFERED_EDITIONS
+            ):
+                self._flush_pending(queue)
+        else:
+            self._save(queue, [final_row])
 
     def run(self) -> HistoryRun:
         reason, detail = IDLE, None
+        queue: dict[tuple[str, int, int], QueueRow] | None = None
         try:
             self._between()
             queue = load_queue(self.conn)
@@ -1471,9 +987,23 @@ class _Runner:
                     self._expand(row, queue)
                 else:
                     self._run_type(row, queue)
+            if self._use_write_buffer and queue is not None:
+                self._flush_pending(queue)
         except _Stop as stop:
+            if self._use_write_buffer and queue is not None:
+                try:
+                    self._flush_pending(queue)
+                except BaseException as flush_exc:
+                    reason, detail = ERROR, f"{type(flush_exc).__name__}: {flush_exc}"
+                    raise
             reason, detail = stop.reason, stop.detail
         except (LaneClosed, AllOriginsBlocked) as exc:
+            if self._use_write_buffer and queue is not None:
+                try:
+                    self._flush_pending(queue)
+                except BaseException as flush_exc:
+                    reason, detail = ERROR, f"{type(flush_exc).__name__}: {flush_exc}"
+                    raise
             reason, detail = LANE_CLOSED, f"{type(exc).__name__}: {exc}"
         except BaseException as exc:
             reason, detail = ERROR, f"{type(exc).__name__}: {exc}"
@@ -1540,7 +1070,6 @@ def run_history(
     now_fn: Callable[[], datetime] = _utcnow,
     worker_client_factory=None,
     child_trino_factory=None,
-    replace_frame=None,
 ) -> HistoryRun:
     """One run of the history lane until the queue, the budget or the gate ends it.
 
@@ -1565,7 +1094,6 @@ def run_history(
         now_fn=now_fn,
         worker_client_factory=worker_client_factory,
         child_trino_factory=child_trino_factory,
-        replace_frame=replace_frame,
     ).run()
 
 

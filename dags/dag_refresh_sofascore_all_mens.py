@@ -197,7 +197,10 @@ REFRESH_POOL = (
     os.environ.get("SOFASCORE_REFRESH_POOL", "").strip() or INGEST_SCRAPER_POOL
 )
 REFRESH_MAX_ACTIVE_TASKS = state.env_int(
-    "SOFASCORE_REFRESH_MAX_ACTIVE_TASKS", 1, 1, 16
+    "SOFASCORE_REFRESH_MAX_ACTIVE_TASKS", 2, 1, 16
+)
+REFRESH_RATE_LIMIT_PER_MINUTE = state.env_int(
+    "SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE", 40, 1, 60
 )
 # #1358: the sweep is sized by PAGES, not by fixed class caps.  Its budget is
 # what the fetch window holds at the lane's pace with a 20 % margin:
@@ -241,7 +244,9 @@ REFRESH_PER_LEASE_MAX_BYTES = state.env_int(
     "SOFASCORE_REFRESH_PER_LEASE_MAX_BYTES", 8 * 1024 * 1024, 1, 1024 ** 3
 )
 # Forwarded to every task of the lane only when set: a gateway of its own.
-REFRESH_TASK_ENV: dict[str, str] = {}
+REFRESH_TASK_ENV: dict[str, str] = {
+    "SOFASCORE_RATE_LIMIT_PER_MINUTE": str(REFRESH_RATE_LIMIT_PER_MINUTE),
+}
 _control_url = os.environ.get("SOFASCORE_REFRESH_PROXY_CONTROL_URL", "").strip()
 if _control_url:
     REFRESH_TASK_ENV["SOFASCORE_PROXY_CONTROL_URL"] = _control_url
@@ -2176,10 +2181,11 @@ with DAG(
     validate >> refill
     run >> enrich
     refill >> enrich
-    # #1368: the seasonal renewal runs after the match work and the status
-    # propagation waits for it alongside the metadata enrichment.
+    # #1368: the seasonal renewal runs after the match work and before metadata
+    # enrichment rewrites SNAPSHOT_PATH; status propagation waits for both.
     validate >> season_fields
     refill >> season_fields
+    season_fields >> enrich
     season_fields >> propagate
 
 

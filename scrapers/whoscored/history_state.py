@@ -8,12 +8,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import uuid
 from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from .catalog import CLASS_A_TOURNAMENT_IDS, PROBE_SCOPE_SPECS, CatalogSeason
 from .domain import SeasonFormat, base_season_id
@@ -25,11 +26,23 @@ COOLDOWN_SECONDS = 3600
 DEFERRED_REFRESH_SECONDS = 24 * 3600
 # Longer than the task's 45-minute execution timeout, including kill grace.
 LEASE_SECONDS = 3600
-# After browser-level Cloudflare evidence only worker 0 keeps working (#1481).
-DEGRADED_SECONDS = 3600
-# Content-addressed roster cache fallback TTL, staggered across scopes (2-3h).
-ROSTER_CACHE_SECONDS = 2 * 3600
+# After unsolved browser-level Cloudflare evidence only worker 0 keeps working (#1481, #1488).
+DEGRADED_SECONDS = 900
+# Warm cookie reuse TTL per opaque proxy member hash.
+PROXY_COOKIE_TTL_SECONDS = 1800.0
+PROXY_COOKIE_MAX_TTL_SECONDS = 3600.0
+PROXY_COOKIE_EXPIRY_MARGIN_SECONDS = 30.0
+# Content-addressed roster cache fallback TTL, staggered across scopes (24-25h).
+ROSTER_CACHE_SECONDS = 24 * 3600
 ROSTER_CACHE_JITTER_SECONDS = 3600
+# Closed cup/stage feed redirect & defer cooldowns (#1488).
+FEEDS_REDIRECT_COOLDOWN_SECONDS = 24 * 3600
+FEEDS_REDIRECT_LONG_COOLDOWN_SECONDS = 72 * 3600
+FEEDS_REDIRECT_LONG_STREAK = 3
+# Persistent proxy quarantine TTLs keyed strictly by opaque member hash.
+PROXY_HEALTH_FIRST_TTL_SECONDS = 600.0
+PROXY_HEALTH_REPEAT_TTL_SECONDS = 1800.0
+PROXY_HEALTH_MAX_TTL_SECONDS = 3600.0
 TOP_FIVE = {2, 3, 4, 5, 22}
 
 
@@ -140,6 +153,42 @@ def pace(scopes: list[dict], *, parked: int) -> dict:
             "text": f"темп истории: {closed} матчей/сутки; остаток {remaining}; парковки {parked}"}
 
 
+def _decode_proxy_cookies(raw_json: Any) -> list[dict[str, Any]] | None:
+    try:
+        decoded = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(decoded, list):
+        return None
+    cookies = [dict(c) for c in decoded if isinstance(c, dict) and c.get("name")]
+    return cookies or None
+
+
+def _cookies_still_valid(
+    cookies: list[dict[str, Any]],
+    updated_at: float,
+    *,
+    now: float,
+    ttl_seconds: float,
+) -> bool:
+    """Return True while cached cookies are fresh and within cf_clearance expiry."""
+    now_f = float(now)
+    updated_f = float(updated_at)
+    if updated_f > now_f + 60.0 or now_f - updated_f >= PROXY_COOKIE_MAX_TTL_SECONDS:
+        return False
+    for cookie in cookies:
+        if cookie.get("name") == "cf_clearance":
+            expiry = cookie.get("expiry")
+            if (
+                not isinstance(expiry, bool)
+                and isinstance(expiry, (int, float))
+                and math.isfinite(float(expiry))
+                and float(expiry) > 0.0
+            ):
+                return now_f < float(expiry) - PROXY_COOKIE_EXPIRY_MARGIN_SECONDS
+    return now_f - updated_f < float(ttl_seconds)
+
+
 class HistoryState:
     def __init__(self, path: str | Path):
         path = Path(path)
@@ -153,6 +202,12 @@ class HistoryState:
             columns = {row[1] for row in con.execute("PRAGMA table_info(scopes)")}
             if "schedule_next_at" not in columns:
                 con.execute("ALTER TABLE scopes ADD COLUMN schedule_next_at REAL NOT NULL DEFAULT 0")
+            if "feeds_next_at" not in columns:
+                con.execute("ALTER TABLE scopes ADD COLUMN feeds_next_at REAL NOT NULL DEFAULT 0")
+            if "feeds_redirect_streak" not in columns:
+                con.execute(
+                    "ALTER TABLE scopes ADD COLUMN feeds_redirect_streak INTEGER NOT NULL DEFAULT 0"
+                )
             con.execute("CREATE TABLE IF NOT EXISTS circuit (name TEXT PRIMARY KEY, "
                         "until REAL NOT NULL)")
             con.execute(
@@ -160,6 +215,20 @@ class HistoryState:
                 "scope TEXT PRIMARY KEY, "
                 "fingerprint TEXT NOT NULL, "
                 "player_ids_json TEXT NOT NULL, "
+                "updated_at REAL NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS proxy_health ("
+                "member_hash TEXT PRIMARY KEY, "
+                "bad_until REAL NOT NULL, "
+                "failures INTEGER NOT NULL DEFAULT 0, "
+                "last_error TEXT NOT NULL DEFAULT '')"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS proxy_cookies ("
+                "member_hash TEXT PRIMARY KEY, "
+                "cookies_json TEXT NOT NULL, "
+                "user_agent TEXT NOT NULL DEFAULT '', "
                 "updated_at REAL NOT NULL)"
             )
 
@@ -298,3 +367,212 @@ class HistoryState:
                 "updated_at=excluded.updated_at",
                 (key, fingerprint, payload, float(now)),
             )
+
+    def feeds_due_allowed(self, key: str, *, now: float) -> bool:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT feeds_next_at FROM scopes WHERE scope=?",
+                (key,),
+            ).fetchone()
+            return row is None or float(row[0]) <= float(now)
+
+    def defer_feeds(
+        self,
+        key: str,
+        token: str,
+        *,
+        now: float,
+        until: float | None = None,
+        redirected: bool = False,
+    ) -> float:
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT feeds_next_at, feeds_redirect_streak FROM scopes "
+                "WHERE scope=? AND token=?",
+                (key, token),
+            ).fetchone()
+            if row is None:
+                return float(now)
+            current_until = float(row[0])
+            streak = int(row[1])
+            if redirected:
+                streak += 1
+                cooldown = (
+                    FEEDS_REDIRECT_LONG_COOLDOWN_SECONDS
+                    if streak >= FEEDS_REDIRECT_LONG_STREAK
+                    else FEEDS_REDIRECT_COOLDOWN_SECONDS
+                )
+                target_until = max(current_until, float(now) + cooldown)
+                con.execute(
+                    "UPDATE scopes SET feeds_next_at=?, feeds_redirect_streak=? "
+                    "WHERE scope=? AND token=?",
+                    (target_until, streak, key, token),
+                )
+            else:
+                target_until = max(
+                    current_until,
+                    float(until) if until is not None else float(now) + COOLDOWN_SECONDS,
+                )
+                con.execute(
+                    "UPDATE scopes SET feeds_next_at=? WHERE scope=? AND token=?",
+                    (target_until, key, token),
+                )
+            return target_until
+
+    def clear_feeds_redirect(self, key: str, token: str) -> None:
+        with self._connect() as con:
+            con.execute(
+                "UPDATE scopes SET feeds_next_at=0, feeds_redirect_streak=0 "
+                "WHERE scope=? AND token=?",
+                (key, token),
+            )
+
+    def record_proxy_failure(
+        self,
+        member_hash: str,
+        *,
+        now: float,
+        error: str = "",
+    ) -> float:
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                "SELECT bad_until, failures FROM proxy_health WHERE member_hash=?",
+                (member_hash,),
+            ).fetchone()
+            if row is not None and float(row[0]) > float(now) - PROXY_HEALTH_MAX_TTL_SECONDS:
+                failures = int(row[1]) + 1
+            else:
+                failures = 1
+            if failures <= 1:
+                ttl = PROXY_HEALTH_FIRST_TTL_SECONDS
+            elif failures <= 3:
+                ttl = PROXY_HEALTH_REPEAT_TTL_SECONDS
+            else:
+                ttl = PROXY_HEALTH_MAX_TTL_SECONDS
+            bad_until = float(now) + ttl
+            con.execute(
+                "INSERT INTO proxy_health(member_hash, bad_until, failures, last_error) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(member_hash) DO UPDATE SET "
+                "bad_until=excluded.bad_until, "
+                "failures=excluded.failures, "
+                "last_error=excluded.last_error",
+                (member_hash, bad_until, failures, str(error)[:200]),
+            )
+            return bad_until
+
+    def record_proxy_success(self, member_hash: str) -> None:
+        with self._connect() as con:
+            con.execute("DELETE FROM proxy_health WHERE member_hash=?", (member_hash,))
+
+    def bad_proxy_members(self, *, now: float) -> set[str]:
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT member_hash FROM proxy_health WHERE bad_until > ?",
+                (float(now),),
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    def get_proxy_cookies(
+        self,
+        member_hash: str,
+        *,
+        now: float,
+        ttl_seconds: float = PROXY_COOKIE_TTL_SECONDS,
+    ) -> tuple[list[dict[str, Any]], str] | None:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT cookies_json, user_agent, updated_at FROM proxy_cookies "
+                "WHERE member_hash=?",
+                (member_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        cookies = _decode_proxy_cookies(row[0])
+        if not cookies:
+            return None
+        if not _cookies_still_valid(
+            cookies, float(row[2]), now=now, ttl_seconds=ttl_seconds
+        ):
+            return None
+        return cookies, str(row[1] or "")
+
+    def warm_proxy_members(
+        self,
+        *,
+        now: float,
+        ttl_seconds: float = PROXY_COOKIE_TTL_SECONDS,
+    ) -> list[str]:
+        """Return non-quarantined warm member hashes ordered freshest-first."""
+        bad = self.bad_proxy_members(now=now)
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT member_hash, cookies_json, updated_at "
+                "FROM proxy_cookies ORDER BY updated_at DESC"
+            ).fetchall()
+        warm: list[str] = []
+        for member_hash, cookies_json, updated_at in rows:
+            member = str(member_hash)
+            if member in bad:
+                continue
+            cookies = _decode_proxy_cookies(cookies_json)
+            if not cookies:
+                continue
+            if _cookies_still_valid(
+                cookies, float(updated_at), now=now, ttl_seconds=ttl_seconds
+            ):
+                warm.append(member)
+        return warm
+
+    def put_proxy_cookies(
+        self,
+        member_hash: str,
+        cookies: Any,
+        *,
+        user_agent: str = "",
+        now: float,
+    ) -> None:
+        sanitized: list[dict[str, Any]] = []
+        for item in cookies or ():
+            if not isinstance(item, dict) and not hasattr(item, "get"):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            entry: dict[str, Any] = {
+                "name": name,
+                "value": str(item.get("value", "")),
+            }
+            if item.get("domain"):
+                entry["domain"] = str(item["domain"])
+            if item.get("path"):
+                entry["path"] = str(item["path"])
+            raw_expiry = item.get("expiry")
+            if raw_expiry is None:
+                raw_expiry = item.get("expires")
+            if (
+                not isinstance(raw_expiry, bool)
+                and isinstance(raw_expiry, (int, float))
+                and math.isfinite(float(raw_expiry))
+                and float(raw_expiry) > 0.0
+            ):
+                entry["expiry"] = float(raw_expiry)
+            sanitized.append(entry)
+        if not sanitized:
+            return
+        with self._connect() as con:
+            con.execute(
+                "INSERT INTO proxy_cookies(member_hash, cookies_json, user_agent, updated_at) "
+                "VALUES(?, ?, ?, ?) "
+                "ON CONFLICT(member_hash) DO UPDATE SET "
+                "cookies_json=excluded.cookies_json, "
+                "user_agent=excluded.user_agent, "
+                "updated_at=excluded.updated_at",
+                (member_hash, json.dumps(sanitized), str(user_agent or "").strip(), float(now)),
+            )
+
+    def clear_proxy_cookies(self, member_hash: str) -> None:
+        with self._connect() as con:
+            con.execute("DELETE FROM proxy_cookies WHERE member_hash=?", (member_hash,))

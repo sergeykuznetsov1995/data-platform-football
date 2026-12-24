@@ -153,6 +153,22 @@ def test_null_metric_does_not_record_zero_wrong_player_and_conflicts_fail_closed
     assert observe('national_career', CAREER_URL, raw)[0].status == 'error'
 
 
+def test_national_career_accepts_retired_and_unknown_states_and_rejects_unmapped():
+    raw = recorded('player-28003-national-career.json.gz')
+    rows = raw['data']['history']
+    rows[0]['careerState'] = 'RETIRED_NATIONAL_PLAYER'
+    rows[1]['careerState'] = 'UNKNOWN'
+    outcome, = observe('national_career', CAREER_URL, raw)
+    assert outcome.status == 'observed_present'
+    statuses = {r['national_team_id']: r['national_career_status'] for r in outcome.rows}
+    assert statuses[str(rows[0]['clubId'])] == 'retired'
+    assert statuses[str(rows[1]['clubId'])] == 'unknown'
+
+    rows[0]['careerState'] = 'BOGUS_STATE'
+    bad, = observe('national_career', CAREER_URL, raw)
+    assert bad.status == 'error' and 'national_career_attributes_invalid' in bad.status_reason
+
+
 def test_missing_requested_team_or_domestic_club_never_certifies_the_packet():
     raw = recorded('argentina-national-teams.json.gz')
     raw['data'][0]['baseDetails']['isNationalTeam'] = False

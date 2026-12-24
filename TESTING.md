@@ -62,13 +62,14 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -
 no:cacheprovider ...`.
 
 Между итерациями и перед PR запускай локально только затронутые тесты, детерминированно
-выбранные `scripts/select_tests_by_diff.py` по diff ветки (`tests/fixtures/<src>/**`,
-`configs/<src>/**` (включая `tests/unit/configs/test_tournament_source_ids.py` и связанные кросс-тесты) и
-`deploy/<src>/**/*.{py,sh,patch,sql,sql.j2}` также маппятся на тесты `<src>`, тогда
-как общие `tests/fixtures/bronze_schemas.json`, общие `configs/**` (`configs/medallion/**`,
-`configs/seaweedfs/**` и т.п.), `deploy/shared_writer/**` и `deploy/shared_dependencies/**`
-дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
-запускай для изменений высокого риска (определение — в `AGENTS.md`) и проверок host-only пломб WhoScored;
+выбранные `scripts/select_tests_by_diff.py` по diff ветки (`scrapers/<src>/**` изолируются по
+своему источнику, `tests/fixtures/<src>/**`, `configs/<src>/**` (включая
+`tests/unit/configs/test_tournament_source_ids.py` и связанные кросс-тесты),
+`configs/openmetadata/descriptions/*_<src>_*.yaml` и `deploy/<src>/**/*.{py,sh,patch,sql,sql.j2}`
+также маппятся на тесты `<src>`, тогда как общие `tests/fixtures/bronze_schemas.json`, общие
+`configs/**` (`configs/medallion/**`, `configs/seaweedfs/**` и т.п.), `deploy/shared_writer/**`
+и `deploy/shared_dependencies/**` дают `FULL`). Локальный `FULL` (`dpf-pytest -q tests/unit`)
+запускай для изменений высокого риска (определение — в `AGENTS.md`);
 если переменные боевого окружения хоста мешают тестам, очищай среду через
 `env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root`. Обязательный CI `unit-suite`
 использует тот же selector: маленькая изолированная правка получает focused tests, а не
@@ -115,17 +116,7 @@ env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/root \
 
 Полный suite содержит проверки предпосылок рабочего хоста. На другом компьютере
 они могут падать; сохраняй вывод и сравнивай с базой в таком же окружении. Не убирай
-их ради зелёного результата. Процессные unit-тесты WhoScored используют явную
-fixture с `/usr/bin/unshare`, версией util-linux 2.39.3 и двумя закреплёнными SHA256
-сборок; остальные байты отвергаются. Fixture действует только в выбранных тестах,
-production admission pins не меняет. Реальные PID namespaces, prctl, завершение
-потомков и проверки metadata/seals сохраняются; нужен root Linux-хост с разрешением
-на PID namespace. Проверки Python-зависимостей отдельно изолируют host-preflight;
-негативные тесты helper подтверждают отказ до запуска worker.
-Общий [CI unit-suite](.github/workflows/ci.yml)
-явно исключает шесть WhoScored host-seal файлов; это существующее разделение CI и
-локального full suite, не разрешение копировать исключения в локальную команду.
-Source workflows в [.github/workflows](.github/workflows/) проверяют более глубокие
+их ради зелёного результата. Source workflows в [.github/workflows](.github/workflows/) проверяют более глубокие
 контракты и настоящий DagBag в образе. Их профили и обязательность сохраняются.
 
 Не используй голый `pytest`: [pyproject.toml](pyproject.toml) выбирает всё `tests`,

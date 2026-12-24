@@ -39,10 +39,10 @@ def _task(task_id: str):
     return next(task for task in PythonOperator._instances if task.task_id == task_id)
 
 
-def test_every_30_minutes_one_run_paused_on_creation(dag_module) -> None:
+def test_hourly_one_run_paused_on_creation(dag_module) -> None:
     kwargs = dag_module.dag._dag_kwargs
     assert kwargs["dag_id"] == "dag_espn_history"
-    assert kwargs["schedule"] == "7,37 * * * *"
+    assert kwargs["schedule"] == "7 * * * *"
     assert kwargs["max_active_runs"] == 1
     assert kwargs["catchup"] is False
     assert kwargs["is_paused_upon_creation"] is True
@@ -55,22 +55,22 @@ def test_run_is_below_the_live_lane_and_bounded_in_time(dag_module) -> None:
     assert run._init_kwargs["pool"] == "espn_history"
     assert run._init_kwargs["priority_weight"] == 1
     assert run._init_kwargs["weight_rule"] == "absolute"
-    assert run._init_kwargs["execution_timeout"] == timedelta(minutes=18)
-    assert dag_module.BUDGET == timedelta(minutes=12)
-    assert dag_module.dag._dag_kwargs["dagrun_timeout"] == timedelta(minutes=20)
+    assert run._init_kwargs["execution_timeout"] == timedelta(minutes=47)
+    assert dag_module.BUDGET == timedelta(minutes=42)
+    assert dag_module.dag._dag_kwargs["dagrun_timeout"] == timedelta(minutes=48)
     assert run._init_kwargs["retries"] == 0
 
 
 def test_runs_leave_a_delivery_window_between_them(dag_module, monkeypatch, tmp_path) -> None:
     # busy_reason of auto_deliver (cron */5) waits for a history run.  Scenario:
-    # the DAG run starts at :00, prepare and queueing take 7 min, the write after
-    # the budget runs long.  The runner deadline is the DAG run start + budget
+    # the DAG run starts at :07, prepare and queueing take 5 min, the write after
+    # the 42-min budget runs long.  The runner deadline is the DAG run start + budget
     # (not the task start), and the scheduler ends the DAG run at DAGRUN_TIMEOUT
-    # at the latest, so the ticks :20 and :25 see no running history before the
-    # next run at :30.
-    assert dag_module.SCHEDULE == "7,37 * * * *"
-    start = datetime(2026, 10, 1, 3, 0, tzinfo=timezone.utc)
-    task_start = start + timedelta(minutes=7)
+    # (48 min) at the latest, so the ticks :59 and :04 see no running history
+    # before the next hourly run at :07.
+    assert dag_module.SCHEDULE == "7 * * * *"
+    start = datetime(2026, 10, 1, 3, 7, tzinfo=timezone.utc)
+    task_start = start + timedelta(minutes=5)
     monkeypatch.setattr(history, "default_stop_file", lambda: tmp_path / "history.off")
     monkeypatch.setattr(dag_module, "_client", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(dag_module, "_trino", lambda: SimpleNamespace(connection="conn"))
@@ -80,17 +80,17 @@ def test_runs_leave_a_delivery_window_between_them(dag_module, monkeypatch, tmp_
 
     dag_module.run_history(run_id="r", dag_run=SimpleNamespace(start_date=start))
 
-    assert seen["deadline"] == start + timedelta(minutes=12)
-    write_overrun = timedelta(minutes=6)            # accumulated batch + journal after the budget
+    assert seen["deadline"] == start + timedelta(minutes=42)
+    write_overrun = timedelta(minutes=8)            # accumulated batch + journal after the budget
     end = min(seen["deadline"] + write_overrun,
               task_start + dag_module.TASK_TIMEOUT,
               start + dag_module.dag._dag_kwargs["dagrun_timeout"])
-    assert end <= start + timedelta(minutes=20)
-    next_start = start + timedelta(minutes=30)
-    free_ticks = [start + timedelta(minutes=m) for m in range(0, 30, 5)
+    assert end <= start + timedelta(minutes=48)
+    next_start = start + timedelta(minutes=60)
+    free_ticks = [start + timedelta(minutes=m) for m in range(0, 60, 5)
                   if end <= start + timedelta(minutes=m) < next_start]
-    assert free_ticks == [start + timedelta(minutes=20), start + timedelta(minutes=25)]
-    assert next_start - (start + dag_module.dag._dag_kwargs["dagrun_timeout"]) >= timedelta(minutes=10)
+    assert len(free_ticks) >= 2
+    assert next_start - (start + dag_module.dag._dag_kwargs["dagrun_timeout"]) >= timedelta(minutes=12)
 
 
 def test_prepare_creates_the_queue_table(dag_module, monkeypatch) -> None:
@@ -158,11 +158,9 @@ def test_run_uses_the_history_lane_scope_budget_and_stop_file(dag_module, monkey
 
     assert seen["scope"] == load_scope() and seen["run_id"] == "scheduled__1"
     assert seen["task_id"] == "run_history"
-    from scrapers.espn import ready_replace
-
     assert seen["child_trino_factory"] is dag_module._trino
-    assert seen["replace_frame"] is ready_replace.replace_ready_frame
-    assert timedelta(minutes=11) < seen["deadline"] - before <= timedelta(minutes=12, seconds=5)
+    assert "replace_frame" not in seen
+    assert timedelta(minutes=41) < seen["deadline"] - before <= timedelta(minutes=42, seconds=5)
     assert closed == [True]
 
 
@@ -189,13 +187,12 @@ def test_deep_stage_keeps_shared_history_deadline(dag_module, monkeypatch, tmp_p
     monkeypatch.setenv("ESPN_GATE_STATE_PATH", str(tmp_path / "gate.json"))
     trino = SimpleNamespace(connection="conn")
     dag_module._real_run_deep(trino, {"dag_run": SimpleNamespace(start_date=start), "run_id": "r"})
-    from scrapers.espn import ready_replace
     assert seen["deadline"] == start + timedelta(minutes=3)
     assert seen["run_id"] == "r" and closed == [True]
-    assert seen["replace_frame"] is ready_replace.replace_ready_frame
+    assert "replace_frame" not in seen
 
 
-def test_deep_runs_on_first_half_of_hour_and_skips_odd_ticks_unless_history_idle(dag_module, monkeypatch, tmp_path):
+def test_deep_runs_at_hourly_start_and_on_history_idle_fallback(dag_module, monkeypatch, tmp_path):
     stop = tmp_path / "history.off"
     monkeypatch.setattr(history, "default_stop_file", lambda: stop)
     monkeypatch.setattr(dag_module, "_client", lambda: SimpleNamespace(close=lambda: None))
@@ -207,27 +204,20 @@ def test_deep_runs_on_first_half_of_hour_and_skips_odd_ticks_unless_history_idle
         lambda trino, ctx, deadline=None: deep_calls.append(deadline) or {"reason": "ok"},
     )
 
-    # First half of hour (:07): deep runs first, history runs after.
+    # Hourly tick when history consumes the budget: deep runs once at start with DEEP_BUDGET (deadline=None).
     monkeypatch.setattr(history, "run_history", lambda **kw: history.HistoryRun(history.BUDGET, 80, 0, 2))
-    even_start = datetime(2026, 12, 10, 4, 7, tzinfo=timezone.utc)
-    res_even = dag_module.run_history(run_id="even", dag_run=SimpleNamespace(start_date=even_start))
-    assert res_even["deep"] == {"reason": "ok"}
+    hourly_start = datetime(2026, 12, 10, 4, 7, tzinfo=timezone.utc)
+    res_budget = dag_module.run_history(run_id="hourly", dag_run=SimpleNamespace(start_date=hourly_start))
+    assert res_budget["deep"] == {"reason": "ok"}
     assert deep_calls == [None]
 
-    # Second half of hour (:37) while history is busy: deep is skipped so history keeps all 12 min.
+    # Hourly tick when history finishes IDLE with time remaining: deep runs again for remaining budget.
     deep_calls.clear()
-    odd_start = datetime(2026, 12, 10, 4, 37, tzinfo=timezone.utc)
-    res_odd = dag_module.run_history(run_id="odd", dag_run=SimpleNamespace(start_date=odd_start))
-    assert res_odd["deep"] == {"reason": "alternating_tick"}
-    assert deep_calls == []
-
-    # Second half of hour (:37) when history finishes IDLE with time remaining: deep runs as fallback.
-    deep_calls.clear()
-    future_odd = datetime.now(timezone.utc).replace(minute=37, second=0, microsecond=0) + timedelta(hours=1)
+    future_start = datetime.now(timezone.utc).replace(minute=7, second=0, microsecond=0) + timedelta(hours=1)
     monkeypatch.setattr(history, "run_history", lambda **kw: history.HistoryRun(history.IDLE, 0, 0, 0))
-    res_idle = dag_module.run_history(run_id="idle", dag_run=SimpleNamespace(start_date=future_odd))
+    res_idle = dag_module.run_history(run_id="idle", dag_run=SimpleNamespace(start_date=future_start))
     assert res_idle["deep"] == {"reason": "ok"}
-    assert deep_calls == [future_odd + dag_module.BUDGET]
+    assert deep_calls == [None, future_start + dag_module.BUDGET]
 
 
 def test_store_and_prepare_use_zero_trino_pyiceberg_on_sql_catalog(

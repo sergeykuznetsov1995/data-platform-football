@@ -3490,6 +3490,178 @@ def test_warmup_verdict_is_also_written_for_a_passed_challenge(caplog):
     assert verdict["has_table"] is True
     assert verdict["cf_markers"] is None  # the DOM is only re-read on failure
     assert transport.cf_challenges_passed == 1
+    assert "challenge" not in verdict  # only a refused challenge is described
+    assert verdict["document_facts"] == []
+    assert verdict["challenge_http"] == {}
+
+
+_CHALLENGE_SHELL = {
+    "cType": "managed",
+    "cvId": "2968910087765920",
+    "stageTitle": "Verifying you are human.\n\n  203.0.113.7",
+    "errorText": "600010 | Ray 0123456789abcdef0123",
+    "containers": [{"size": "invisible", "width": 0, "height": 0}],
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:152.0) Firefox/152.0",
+    "webdriver": False,
+    "timezone": "Europe/Tashkent",
+    "cookieNames": ["__cf_bm", "cf_clearance", ""],
+}
+
+
+def _challenge_frame(host, path, box, *, checkbox=True, text="Verify you are human"):
+    """One Cloudflare frame; ``box`` None is a widget that is not rendered."""
+
+    def evaluate(script):
+        if script is not camoufox_runtime._CHALLENGE_WIDGET_FACTS_JS:
+            return None
+        return {
+            "checkbox": checkbox,
+            "text": f"{text} 203.0.113.7 token-abcdefghijklmnop",
+            "width": 65,
+            "height": 65,
+        }
+
+    return SimpleNamespace(
+        url=f"https://{host}/cdn-cgi/challenge-platform/{path}?ray=do-not-log",
+        evaluate=evaluate,
+        locator=lambda selector: SimpleNamespace(
+            bounding_box=lambda: dict(box, x=10, y=20) if box else None
+        ),
+    )
+
+
+def _interactive_challenge_page(shell=_CHALLENGE_SHELL):
+    """A warm-up page whose Cloudflare widget is rendered, waiting for a click."""
+
+    page = MagicMock()
+    page.title.return_value = "Just a moment..."
+    page.url = "https://fbref.com/en/?challenge_secret=do-not-log"
+    page.frames = [
+        SimpleNamespace(url="https://fbref.com/en/"),
+        _challenge_frame(
+            "challenges.cloudflare.com", "turnstile/if/ov2/rcv/secret-widget-token",
+            {"width": 65, "height": 65},
+        ),
+        _challenge_frame("turnstile.cloudflare.com", "hidden/secret-hidden-token", None),
+    ]
+    page.evaluate.side_effect = lambda script, *args, **kwargs: (
+        dict(shell)
+        if script is camoufox_runtime._CHALLENGE_SHELL_FACTS_JS
+        else False
+    )
+    page.content.return_value = (
+        "<html><head><title>Just a moment...</title></head>"
+        "<script>window._cf_chl_opt = {};</script></body></html>"
+    )
+    return page
+
+
+@pytest.mark.unit
+def test_warmup_verdict_tells_a_widget_waiting_for_a_click_from_a_refused_challenge(
+    caplog,
+):
+    """The verdict of a stuck warm-up carries the Cloudflare facts that "did
+    not satisfy" cannot: challenge type, a rendered widget with its checkbox,
+    the stage heading, the error code and what the challenge flow answered —
+    and never a path, query, address or challenge token."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _interactive_challenge_page()
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+    document = MagicMock(
+        resource_type="document",
+        url="https://fbref.com/en/?secret=query-do-not-log",
+        redirected_from=None,
+    )
+    transport._note_challenge_response(
+        document,
+        _Response(
+            document,
+            {"cf-mitigated": "challenge", "server": "cloudflare",
+             "cf-ray": "0123456789abcdef-TBS"},
+            status=403,
+        ),
+    )
+    flow = MagicMock(
+        resource_type="xhr",
+        url="https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/secret-flow-token",
+        redirected_from=None,
+    )
+    transport._note_challenge_response(flow, _Response(flow, {}, status=403))
+    transport._note_challenge_response(flow, _Response(flow, {}, status=403))
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["clicks"] == 3  # the rendered widget was clicked, to no effect
+    assert verdict["document_facts"] == [
+        {"status": 403, "host": "fbref.com", "cf_mitigated": "challenge",
+         "server": "cloudflare", "colo": "TBS"}
+    ]
+    assert verdict["challenge_http"] == {"fbref.com:403": 2}
+    challenge = verdict["challenge"]
+    assert challenge["c_type"] == "managed"
+    assert challenge["cv_id"] == 2968910087765920
+    assert challenge["stage_title"] == "Verifying you are human. <ip>"
+    assert challenge["error_code"] == "600010"
+    assert challenge["error_text"] == "600010 | Ray <id>"
+    assert challenge["containers"] == [{"size": "invisible", "box": [0, 0]}]
+    assert challenge["ua_firefox"] == "152"
+    assert challenge["webdriver"] is False
+    assert challenge["timezone"] == "Europe/Tashkent"
+    assert challenge["cookie_names"] == ["__cf_bm", "cf_clearance"]
+    assert challenge["widgets"] == [
+        {"host": "challenges.cloudflare.com", "rendered": True, "box": [65, 65],
+         "checkbox": True, "text": "Verify you are human <ip> <id>", "size": [65, 65]},
+        {"host": "turnstile.cloudflare.com", "rendered": False, "box": None,
+         "checkbox": True, "text": "Verify you are human <ip> <id>", "size": [65, 65]},
+    ]
+    for secret in (
+        "do-not-log", "secret", "203.0.113.7", "0123456789abcdef",
+        "/cdn-cgi/", "turnstile/if", "rcv", "ov2", "flow",
+    ):
+        assert secret not in caplog.text
+
+
+@pytest.mark.unit
+def test_challenge_facts_stay_empty_when_the_page_stops_answering(caplog):
+    """Diagnostics never turn a stuck challenge into another verdict: a page
+    or frame that cannot be read yields empty facts and nothing else changes."""
+
+    def detached(script):
+        raise RuntimeError("Execution context was destroyed")
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = _stuck_challenge_page()
+    page.evaluate.side_effect = detached
+    page.frames = [
+        SimpleNamespace(url="https://challenges.cloudflare.com/x", evaluate=detached),
+        SimpleNamespace(
+            url="https://challenges.cloudflare.com/x",
+            evaluate=lambda script: {"checkbox": False, "text": "Success!"},
+            locator=lambda selector: SimpleNamespace(bounding_box=lambda: detached(selector)),
+        ),
+    ]
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["challenge"]["c_type"] is None
+    assert verdict["challenge"]["error_code"] is None
+    assert verdict["challenge"]["widgets"] == [
+        {"host": "challenges.cloudflare.com", "rendered": False, "box": None,
+         "checkbox": False, "text": "Success!", "size": None},
+    ]
+    assert transport.cf_challenges_failed == 1
+    assert transport.traffic_stats()["network_policy_failed"] is False
 
 
 @pytest.mark.unit
@@ -3850,6 +4022,46 @@ def test_document_statuses_are_noted_before_any_accounting_decision():
     )
     other._on_response(_Response(asset, {}, status=200))
     assert other._attempt_document_statuses == []
+
+
+@pytest.mark.unit
+def test_document_facts_and_challenge_platform_statuses_are_noted_with_the_status():
+    """The status of a document response is kept with its host and three
+    Cloudflare headers; responses of the challenge flow are counted per host
+    and status. A path or query is never kept."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    unrouted = MagicMock(
+        resource_type="document",
+        url="https://fbref.com/en/?secret=query-do-not-log",
+        redirected_from=None,
+    )
+    unrouted.is_navigation_request.return_value = True
+    transport._on_response(
+        _Response(
+            unrouted,
+            {"cf-mitigated": "challenge", "server": "cloudflare",
+             "cf-ray": "0123456789abcdef-TBS"},
+            status=403,
+        )
+    )
+    assert transport._attempt_document_statuses == [403]
+    assert transport._attempt_document_facts == [
+        {"status": 403, "host": "fbref.com", "cf_mitigated": "challenge",
+         "server": "cloudflare", "colo": "TBS"}
+    ]
+    assert transport._attempt_challenge_http == {}
+
+    other = CamoufoxFbrefTransport(geoip=False)
+    asset = MagicMock(
+        resource_type="xhr",
+        url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x?secret=do-not-log",
+        redirected_from=None,
+    )
+    other._on_response(_Response(asset, {}, status=200))
+    other._on_response(_Response(asset, {}, status=200))
+    assert other._attempt_document_facts == []
+    assert other._attempt_challenge_http == {"challenges.cloudflare.com:200": 2}
 
 
 @pytest.mark.unit

@@ -139,22 +139,23 @@ def test_daily_shares_turns_after_a_match_or_preview_failure(ingest, monkeypatch
             "WHOSCORED_PREVIEW_FIRST_SCOPES", ingest._preview_first_scopes(previous, run_id)
         )
         rc, previous, service, _ = _run(monkeypatch, tmp_path, scopes, behaviors=behaviors)
-        calls = {
-            item._scope_spec(): [name for name, *_ in item.calls]
-            for item in service.instances
-        }
+        calls: dict[str, list[str]] = {}
+        for item in service.instances:
+            calls.setdefault(item._scope_spec(), []).extend(
+                name for name, *_ in item.calls
+            )
         return rc, calls
 
     match_error = {"matches": _result("matches", retryable=["123"])}
-    assert collect("first", match_error) == (2, {england: ["schedule", "matches"]})
+    assert collect("first", match_error) == (2, {england: ["schedule", "matches", "matches"]})
 
     preview = _result("previews", counts={"missing_players": 3})
     rc, calls = collect(
         "second", {**match_error, "previews": preview}, [*args, "--scope", world_cup]
     )
     assert rc == 2
-    assert calls[england] == ["schedule", "previews", "matches"]
-    assert calls[world_cup] == ["schedule", "matches"]
+    assert calls[england] == ["schedule", "previews", "matches", "matches"]
+    assert calls[world_cup] == ["schedule", "matches", "matches"]
     assert previous["entities"]["missing_players"]["rows_written"] == 3
 
     preview_error = {"previews": TimeoutError("preview unavailable")}
@@ -741,13 +742,18 @@ def test_branch_topology_keeps_history_and_adds_replay(backfill):
     chunk = _bash("run_backfill_chunk")
     assert chunk.downstream_task_ids == {"finalize_chunk"}
     finalize = _python("finalize_chunk")
+    assert finalize._init_kwargs["retries"] == 0
     assert finalize.downstream_task_ids == {"wait_before_next_continuous_run"}
-    assert _python("wait_before_next_continuous_run")._init_kwargs["mode"] == "reschedule"
+    cooldown = _python("wait_before_next_continuous_run")
+    assert cooldown._init_kwargs["mode"] == "reschedule"
+    assert cooldown._init_kwargs["poke_interval"] == 15
+    assert backfill.ACTIVE_COOLDOWN.total_seconds() == 15
     replay = _bash("run_replay_matches")
     assert replay.upstream_task_ids == {"choose_backfill_or_replay"}
     assert replay.downstream_task_ids == {"finalize_replay"}
     finalize_replay = _python("finalize_replay")
     assert finalize_replay._init_kwargs["trigger_rule"] == "all_done"
+    assert finalize_replay._init_kwargs["retries"] == 0
     assert finalize_replay.downstream_task_ids == set()
 
 

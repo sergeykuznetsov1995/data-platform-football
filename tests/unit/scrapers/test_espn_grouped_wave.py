@@ -10,7 +10,7 @@ from trino.exceptions import (
 )
 
 from scrapers.base.trino_manager import TrinoAmbiguousWriteError
-from scrapers.espn import bronze_writer, grouped_wave as grouped, ready_replace, recheck, wave
+from scrapers.espn import bronze_writer, grouped_wave as grouped, recheck, wave
 from scrapers.espn.bronze_schema import EVENTS_TABLE, LINEUP_TABLE, MATCH_TABLE, TEAM_STATS_TABLE
 from tests.unit.scrapers.test_espn_bronze_writer import _match
 from tests.unit.scrapers.test_espn_grouped_writer import GroupTrino, _edition
@@ -27,13 +27,12 @@ def work(slug, *, year=2024, ids=(17,), days=(), **changes):
 @pytest.fixture
 def group(monkeypatch):
     calls = []
-    client = SimpleNamespace(attempt_journal=object(), flush=lambda: calls.append("raw"))
+    client = SimpleNamespace(gate=object(), flush=lambda: calls.append("raw"))
     trino = SimpleNamespace(execute_query=lambda *args: [])
     conn, factory = SimpleNamespace(), object()
 
     def write(batches, **kwargs):
-        assert kwargs == dict(trino=trino, state_dir="shared", child_trino_factory=factory,
-                              replace_frame=ready_replace.replace_ready_frame)
+        assert kwargs == dict(trino=trino, state_dir="shared", child_trino_factory=factory)
         keys = [(b.competition_slug, b.season_year) for b in batches]
         calls.append(("write", keys))
         return dict.fromkeys(keys, object())
@@ -448,22 +447,22 @@ def test_parallel_child_failures_set_mapped_retry_policy(monkeypatch, events_err
     def prepare(edition, **kwargs):
         edition.prepared = SimpleNamespace(batch=batch, journal=[object()])
 
-    def publish(manager, table, frame, *, match_keys, delete_filter, staging_id):
+    orig_insert = trino.insert_dataframe_atomic
+
+    def publish(database, table, frame, **kwargs):
         if table != MATCH_TABLE:
             barrier.wait()
         if table == LINEUP_TABLE:
             raise ValueError("invalid lineup")
         if table == EVENTS_TABLE:
             raise RuntimeError("events write failed") from events_error
-        return manager.insert_dataframe_atomic(
-            bronze_writer.BRONZE_DATABASE, table, frame, delete_filter=delete_filter,
-        )
+        return orig_insert(database, table, frame, **kwargs)
 
     monkeypatch.setattr(grouped, "_previous_state", lambda *args: ({}, {}))
     monkeypatch.setattr(grouped, "client_state_dir", lambda _: None)
     monkeypatch.setattr(grouped, "_prepare", prepare)
     monkeypatch.setattr(wave, "finish_requests", lambda *args, **kwargs: None)
-    monkeypatch.setattr(ready_replace, "replace_ready_frame", publish)
+    monkeypatch.setattr(trino, "insert_dataframe_atomic", publish)
     monkeypatch.setattr(recheck, "flush_rechecks", journal)
     with pytest.raises(grouped.GroupRunError) as raised:
         grouped.run_tournament_group(

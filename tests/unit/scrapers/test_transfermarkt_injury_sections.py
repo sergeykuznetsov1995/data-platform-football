@@ -804,3 +804,191 @@ def test_player_absence_history_keeps_corrected_and_original_observations_in_phy
         "SELECT until_date,games_missed FROM transfermarkt_player_absence_history_observations "
         "WHERE since='2026-07-20' ORDER BY observed_at"
     ).fetchall() == [("2026-07-31", 2), (None, None)]
+
+
+def test_player_absence_history_accepts_wave2_reasons_unicode_competitions_and_dates():
+    doc = {
+        "success": True,
+        "message": "OK",
+        "data": {
+            "playerId": "744074",
+            "absences": [
+                {
+                    "playerId": "744074",
+                    "absenceId": 11,
+                    "missedGamesCount": 1,
+                    "possibleMissingGamesCount": 1,
+                    "competitionId": "JUSÖ",
+                    "seasonId": 2024,
+                    "start": "2024-08-03",
+                    "end": "2024-08-14",
+                    "durationDetails": {"days": 11},
+                    "name": "In training camp with first team",
+                },
+                {
+                    "playerId": "744074",
+                    "absenceId": 12,
+                    "missedGamesCount": 2,
+                    "possibleMissingGamesCount": 2,
+                    "competitionId": "ofb",
+                    "seasonId": 2024,
+                    "start": "2024-09-01",
+                    "end": "2024-09-05",
+                    "durationDetails": {"days": 4},
+                    "name": "Doping ban",
+                },
+                {
+                    "playerId": "744074",
+                    "absenceId": 13,
+                    "missedGamesCount": 3,
+                    "possibleMissingGamesCount": 3,
+                    "competitionId": "CL",
+                    "seasonId": 2024,
+                    "start": None,
+                    "end": "2025-01-31",
+                    "durationDetails": {"days": None},
+                    "name": "Military service",
+                },
+                {
+                    "playerId": "744074",
+                    "absenceId": 2,
+                    "missedGamesCount": 0,
+                    "possibleMissingGamesCount": 1,
+                    "competitionId": "A1",
+                    "seasonId": 2010,
+                    "start": "2010-12-13",
+                    "end": "2010-02-15",
+                    "durationDetails": {"days": 301},
+                    "name": "Indirect card suspension",
+                },
+            ],
+            "competitionIds": ["JUSÖ", "ofb", "CL", "A1"],
+        },
+    }
+    url = "https://tmapi.transfermarkt.technology/player/744074/absence"
+    source = cap("player_absence_history", url, doc)
+    (out,) = extract(source, player_id="744074")
+    assert out.status == "observed_present" and len(out.rows) == 4
+    by_comp = {r["competition_id"]: r for r in out.rows}
+    assert by_comp["JUSÖ"]["absence_kind"] == "other"
+    assert by_comp["ofb"]["absence_kind"] == "suspension"
+    assert by_comp["CL"]["absence_kind"] == "other"
+    assert by_comp["CL"]["since"] is None and by_comp["CL"]["until_date"] == "2025-01-31"
+    assert by_comp["A1"]["since"] == "2010-12-13" and by_comp["A1"]["until_date"] == "2010-02-15"
+    assert by_comp["A1"]["days"] is None and by_comp["A1"]["duration_days"] == 301
+    plan = core.plan_for_outcome(
+        out, captured_at=source.captured_at, scope_values={"player_id": "744074"}
+    )
+    assert len(plan.rows) == 4
+
+    bad_reversed = json.loads(json.dumps(doc))
+    bad_reversed["data"]["absences"][3]["durationDetails"] = {"days": 99}
+    (fail,) = extract(cap("player_absence_history", url, bad_reversed), player_id="744074")
+    assert fail.status == "error" and "episode_duration_conflict" in fail.status_reason
+
+    bad_inj = {
+        "success": True,
+        "message": "OK",
+        "data": {
+            "playerId": "807124",
+            "injuries": [
+                {
+                    "playerId": "807124",
+                    "injuryId": 195,
+                    "missedGamesCount": 48,
+                    "seasonId": 2022,
+                    "start": None,
+                    "end": "2023-05-01",
+                    "durationDetails": {"days": None},
+                    "name": "Knee injury",
+                    "category": "Unknown",
+                }
+            ],
+        },
+    }
+    (inj_fail,) = extract(
+        cap("player_injury_history", "https://tmapi.transfermarkt.technology/player/807124/injury", bad_inj),
+        player_id="807124",
+    )
+    assert inj_fail.status == "error" and "invalid_injury_date" in inj_fail.status_reason
+
+
+def test_player_history_duplicate_natural_key_deterministically_keeps_more_complete_row():
+    inj_doc = {
+        "success": True,
+        "message": "OK",
+        "data": {
+            "playerId": "77563",
+            "injuries": [
+                {
+                    "playerId": "77563",
+                    "injuryId": 58,
+                    "missedGamesCount": 1,
+                    "seasonId": 2020,
+                    "start": "2020-12-10",
+                    "end": "2020-12-15",
+                    "durationDetails": {"days": 5},
+                    "name": "muscular problems",
+                    "category": "Unknown",
+                },
+                {
+                    "playerId": "77563",
+                    "injuryId": 58,
+                    "missedGamesCount": 2,
+                    "seasonId": 2020,
+                    "start": "2020-12-10",
+                    "end": "2020-12-21",
+                    "durationDetails": {"days": 11},
+                    "name": "muscular problems",
+                    "category": "Unknown",
+                },
+            ],
+        },
+    }
+    inj_url = "https://tmapi.transfermarkt.technology/player/77563/injury"
+    (fwd,) = extract(cap("player_injury_history", inj_url, inj_doc), player_id="77563")
+    rev_doc = json.loads(json.dumps(inj_doc))
+    rev_doc["data"]["injuries"].reverse()
+    (rev,) = extract(cap("player_injury_history", inj_url, rev_doc), player_id="77563")
+    assert fwd.status == "observed_present" and len(fwd.rows) == 1
+    assert fwd.rows[0]["until_date"] == rev.rows[0]["until_date"] == "2020-12-21"
+    assert fwd.rows[0]["games_missed"] == rev.rows[0]["games_missed"] == 2
+
+    abs_doc = {
+        "success": True,
+        "message": "OK",
+        "data": {
+            "playerId": "225693",
+            "absences": [
+                {
+                    "playerId": "225693",
+                    "absenceId": 2,
+                    "missedGamesCount": 1,
+                    "possibleMissingGamesCount": 1,
+                    "competitionId": "SA1",
+                    "seasonId": 2023,
+                    "start": "2023-12-27",
+                    "end": "2024-02-08",
+                    "durationDetails": {"days": 43},
+                    "name": "Indirect card suspension",
+                },
+                {
+                    "playerId": "225693",
+                    "absenceId": 2,
+                    "missedGamesCount": 0,
+                    "possibleMissingGamesCount": 1,
+                    "competitionId": "SA1",
+                    "seasonId": 2023,
+                    "start": "2023-12-27",
+                    "end": "2023-12-31",
+                    "durationDetails": {"days": 4},
+                    "name": "Indirect card suspension",
+                },
+            ],
+            "competitionIds": ["SA1"],
+        },
+    }
+    abs_url = "https://tmapi.transfermarkt.technology/player/225693/absence"
+    (abs_out,) = extract(cap("player_absence_history", abs_url, abs_doc), player_id="225693")
+    assert abs_out.status == "observed_present" and len(abs_out.rows) == 1
+    assert abs_out.rows[0]["until_date"] == "2024-02-08" and abs_out.rows[0]["days"] == 44

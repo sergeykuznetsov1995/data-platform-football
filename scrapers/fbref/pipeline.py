@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from scrapers.base.trino_manager import TrinoError
@@ -121,6 +121,7 @@ from scrapers.fbref.typed_bronze import (
     FBrefTypedBronzeAdapter,
     FBrefTypedBronzeWriter,
     TypedMatchPersistItem,
+    TypedSquadRosterPersistItem,
     TypedBronzeError,
     TypedSourceContext,
     parse_match_html as parse_typed_match_html,
@@ -7029,6 +7030,7 @@ class FBrefPipeline:
         is_latest: Optional[bool],
         stateful_run_id: str,
         stateful_run_type: str,
+        typed_preparsed: Optional[Mapping[str, object]] = None,
         typed_batch_counts: Optional[Mapping[str, int]] = None,
         progress: Optional[dict[str, int]] = None,
         processing_work_seconds: Optional[float] = None,
@@ -7075,6 +7077,13 @@ class FBrefPipeline:
                             persisted=typed_batch_counts,
                         )
                         self._record_typed_completion(record, has_score=typed_match.has_score)
+                elif typed_preparsed is not None and typed_batch_counts is not None:
+                    self._record_typed_results(
+                        record,
+                        typed_preparsed,
+                        persisted=typed_batch_counts,
+                    )
+                    self._record_typed_completion(record, has_score=False)
                 else:
                     self._persist_typed(run_id, html, record)
                 typed_promoted = 1
@@ -7449,7 +7458,8 @@ class FBrefPipeline:
             ]
 
         items = self._add_shared_processing_work(items, work_started)
-        outcomes: list[_ProcessedObservation] = []
+        outcomes: dict[str, _ProcessedObservation] = {}
+        active_items: list[_ClaimedGenericObservation] = []
         for item in items:
             work_started = self.stage_clock()
             # The per-page path records these right after its own write; the
@@ -7458,7 +7468,7 @@ class FBrefPipeline:
             try:
                 self._record_generic_table_results(item.record, item.page)
             except Exception as exc:
-                outcomes.append(
+                outcomes[item.record.logical_refresh_id] = (
                     self._failed_claimed_observation(
                         record=item.record,
                         page=item.page,
@@ -7466,14 +7476,182 @@ class FBrefPipeline:
                         exc=exc,
                     )
                 )
-                continue
-            item = self._add_shared_processing_work([item], work_started)[0]
-            outcomes.append(
+            else:
+                active_items.extend(
+                    self._add_shared_processing_work([item], work_started)
+                )
+
+        squad_batch_items = [
+            item
+            for item in active_items
+            if item.record.page_kind == "squad"
+            and _has_typed_output(item.record.page_kind, item.record.canonical_url)
+        ]
+        if len(squad_batch_items) > 1 and callable(
+            getattr(self.typed_adapter.writer, "persist_squad_rosters", None)
+        ):
+            self._persist_and_finish_squad_cohort(
+                squad_batch_items=squad_batch_items,
+                outcomes=outcomes,
+            )
+            squad_ids = {id(item) for item in squad_batch_items}
+            other_items = [item for item in active_items if id(item) not in squad_ids]
+        else:
+            other_items = active_items
+
+        for item in other_items:
+            outcomes[item.record.logical_refresh_id] = (
                 self._process_claimed_observation(
                     **item.sequential_args(generic_persisted=True)
                 )
             )
-        return outcomes
+        return [outcomes[item.record.logical_refresh_id] for item in items]
+
+    def _persist_and_finish_squad_cohort(
+        self,
+        *,
+        squad_batch_items: Sequence[_ClaimedGenericObservation],
+        outcomes: dict[str, _ProcessedObservation],
+    ) -> None:
+        finish_failures: list[
+            tuple[_ClaimedGenericObservation, Exception, dict[str, int]]
+        ] = []
+        lock_errors: list[Exception] = []
+        work_started = self.stage_clock()
+        with _captured_exit_stack(lock_errors) as stack:
+            verdicts = stack.enter_context(
+                self.control.guard_latest_contents(
+                    [
+                        (
+                            item.record.target_id,
+                            item.record.content_hash,
+                            item.record.logical_refresh_id,
+                        )
+                        for item in squad_batch_items
+                    ]
+                )
+            )
+            eligible = [
+                item
+                for item in squad_batch_items
+                if verdicts[item.record.target_id] is True
+            ]
+            parsed_rosters: dict[str, Mapping[str, object]] = {}
+            parse_failures: dict[str, tuple[Optional[Mapping[str, object]], Exception]] = {}
+            persist_items: list[TypedSquadRosterPersistItem] = []
+            valid_eligible: list[_ClaimedGenericObservation] = []
+            for item in eligible:
+                refresh_id = item.record.logical_refresh_id
+                try:
+                    roster, season_id = parse_squad_roster_html(
+                        item.html,
+                        canonical_url=item.record.canonical_url,
+                        squad_id=str(item.record.source_ids.get("squad_id") or ""),
+                    )
+                except Exception as exc:
+                    parse_failures[refresh_id] = (None, exc)
+                    continue
+                parsed = {"squad_roster": roster}
+                if roster.status.value == "error":
+                    parse_failures[refresh_id] = (
+                        parsed,
+                        TypedBronzeError(roster.error_message or "squad roster parse"),
+                    )
+                    continue
+                parsed_rosters[refresh_id] = parsed
+                valid_eligible.append(item)
+                persist_items.append(
+                    TypedSquadRosterPersistItem(
+                        result=roster,
+                        source_target_id=item.record.target_id,
+                        season_id=season_id,
+                        run_id=item.run_id,
+                        context=None,
+                    )
+                )
+
+            counts_by_refresh: dict[str, Mapping[str, int]] = {}
+            batch_error: Optional[Exception] = None
+            if persist_items:
+                try:
+                    batch_counts = self.typed_adapter.writer.persist_squad_rosters(
+                        persist_items
+                    )
+                    if len(batch_counts) != len(valid_eligible):
+                        raise TypedBronzeError(
+                            "Squad batch returned misaligned item counts"
+                        )
+                    counts_by_refresh = {
+                        item.record.logical_refresh_id: count
+                        for item, count in zip(valid_eligible, batch_counts)
+                    }
+                except Exception as exc:
+                    batch_error = exc
+
+            guarded_items = self._add_shared_processing_work(
+                squad_batch_items, work_started
+            )
+            for item in guarded_items:
+                refresh_id = item.record.logical_refresh_id
+                verdict = verdicts[item.record.target_id]
+                if verdict is None:
+                    finish_failures.append((
+                        item,
+                        TypedPromotionDeferred(
+                            "Stateful promotion deferred for active target "
+                            f"{item.record.target_id}"
+                        ),
+                        {},
+                    ))
+                    continue
+                if refresh_id in parse_failures:
+                    parsed_obj, parse_exc = parse_failures[refresh_id]
+                    if parsed_obj is not None:
+                        try:
+                            self._record_typed_results(
+                                item.record,
+                                parsed_obj,
+                                persisted=None,
+                                error=parse_exc,
+                            )
+                        except Exception as rec_exc:
+                            parse_exc = rec_exc
+                    finish_failures.append((item, parse_exc, {}))
+                    continue
+                progress: dict[str, int] = {}
+                try:
+                    typed_counts = (
+                        None
+                        if batch_error is not None
+                        else counts_by_refresh.get(refresh_id)
+                    )
+                    outcomes[refresh_id] = self._finish_claimed_observation(
+                        run_id=item.run_id,
+                        html=item.html,
+                        record=item.record,
+                        observation_lease=item.observation_lease,
+                        page=item.page,
+                        typed_match=None,
+                        typed_context=None,
+                        match_id=None,
+                        is_latest=verdict,
+                        stateful_run_id=item.stateful_run_id,
+                        stateful_run_type=item.stateful_run_type,
+                        typed_preparsed=parsed_rosters.get(refresh_id),
+                        typed_batch_counts=typed_counts,
+                        progress=progress,
+                        processing_work_seconds=item.processing_work_seconds,
+                    )
+                except Exception as exc:
+                    finish_failures.append((item, exc, progress))
+
+        self._finalize_guarded_batch_outcomes(
+            items=squad_batch_items,
+            active_items=squad_batch_items,
+            outcomes=outcomes,
+            finish_failures=finish_failures,
+            lock_errors=lock_errors,
+        )
 
     def _persist_and_finish_match_batch(
         self, items: Sequence[_ClaimedMatchObservation]
@@ -7626,6 +7804,24 @@ class FBrefPipeline:
                 except Exception as exc:
                     finish_failures.append((item, exc, progress))
 
+        self._finalize_guarded_batch_outcomes(
+            items=items,
+            active_items=active_items,
+            outcomes=outcomes,
+            finish_failures=finish_failures,
+            lock_errors=lock_errors,
+        )
+        return [outcomes[item.record.logical_refresh_id] for item in items]
+
+    def _finalize_guarded_batch_outcomes(
+        self,
+        *,
+        items: Sequence[Any],
+        active_items: Sequence[Any],
+        outcomes: dict[str, _ProcessedObservation],
+        finish_failures: list[tuple[Any, Exception, dict[str, int]]],
+        lock_errors: Sequence[Exception],
+    ) -> None:
         pending_lock_failure: Optional[BaseException] = None
         if lock_errors:
             scheduled = {
@@ -7703,7 +7899,6 @@ class FBrefPipeline:
                     f"{pending_lock_failure}",
                 ),
             )
-        return [outcomes[item.record.logical_refresh_id] for item in items]
 
     def _load_and_claim_observation(
         self, item: Mapping[str, object]
@@ -8129,6 +8324,7 @@ class FBrefPipeline:
         _batch_limit: Optional[int] = None,
         _group_pages: Optional[int] = None,
         _sample_timing: Optional[bool] = None,
+        _include_version_lag: Optional[bool] = None,
     ) -> WaveResult:
         """Parse raw under a database-held publication-generation fence."""
 
@@ -8146,6 +8342,7 @@ class FBrefPipeline:
                 _batch_limit=_batch_limit,
                 _group_pages=_group_pages,
                 _sample_timing=_sample_timing,
+                _include_version_lag=_include_version_lag,
             )
 
     def _parse_wave_under_publication_guard(
@@ -8162,6 +8359,7 @@ class FBrefPipeline:
         _batch_limit: Optional[int] = None,
         _group_pages: Optional[int] = None,
         _sample_timing: Optional[bool] = None,
+        _include_version_lag: Optional[bool] = None,
     ) -> WaveResult:
         """Parse and persist a bounded handoff using raw storage only."""
 
@@ -8218,6 +8416,8 @@ class FBrefPipeline:
                 limit=settings.shard_size,
                 **({"history_run_id": run_id} if (self.control.get_run(run_id) or {}).get(
                     "metadata", {}).get("history_campaign") else {}),
+                **({"include_version_lag": _include_version_lag}
+                   if _include_version_lag is not None else {}),
             )
         elif _reparse_lag:
             fetches = self.control.list_version_lagging_fetches(
@@ -8524,6 +8724,7 @@ class FBrefPipeline:
         page_kinds: Sequence[str],
         settings: PipelineSettings,
         deadline: Optional[float] = None,
+        include_version_lag: Optional[bool] = None,
     ) -> WaveResult:
         """Drain committed raw left unprocessed by this lane's source runs.
 
@@ -8540,6 +8741,7 @@ class FBrefPipeline:
             settings=settings,
             _recover_cross_run=True,
             _deadline=deadline,
+            _include_version_lag=include_version_lag,
         )
 
     def reparse_version_lag_wave(

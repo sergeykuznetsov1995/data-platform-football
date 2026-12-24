@@ -88,7 +88,14 @@ def _worker_env(tmp_path, monkeypatch, traffic):
     monkeypatch.setattr(history, "final_feeds", lambda *a, **k: True)
     monkeypatch.setattr(history, "run_chunk", __import__("functools").partial(
         history.run_chunk, now=kwargs["now"]))
-    for name in ("WHOSCORED_PROXY_MEMBER", "WHOSCORED_PROXY_WORKER"):
+    for name in (
+        "WHOSCORED_PROXY_MEMBER",
+        "WHOSCORED_PROXY_START_OFFSET",
+        "WHOSCORED_PROXY_WORKER",
+        "WHOSCORED_POOL_CHALLENGE_ROTATION",
+        "WHOSCORED_HISTORY_STATE_PATH",
+        "WHOSCORED_BROWSER_TIMEOUT_MS",
+    ):
         monkeypatch.setenv(name, "")  # restored after the test
         monkeypatch.delenv(name)
     monkeypatch.setenv("AIRFLOW_CTX_DAG_RUN_ID", "run-1")
@@ -104,16 +111,82 @@ def test_non_cloudflare_failures_do_not_cut_workers(tmp_path, monkeypatch):
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
 
 
-def test_worker_owns_its_share_takes_a_pool_line_and_trips_on_any_cf(tmp_path, monkeypatch):
-    # Owner decision: a curl challenge the browser solved still counts.
-    kwargs, s, repo, args = _worker_env(tmp_path, monkeypatch, {"failures": {"cloudflare": 1}})
+def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, monkeypatch):
+    # Cold-start curl 403 solved by FlareSolverr must keep all parallel workers running (#1488).
+    kwargs, s, repo, args = _worker_env(
+        tmp_path,
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 0},
+    )
+    seen_env: dict[str, str | None] = {}
+    orig_service_cls = kwargs["service_cls"]
+
+    def _capturing_service_cls(season, **skwargs):
+        for key in (
+            "WHOSCORED_PROXY_MEMBER",
+            "WHOSCORED_PROXY_START_OFFSET",
+            "WHOSCORED_PROXY_WORKER",
+            "WHOSCORED_POOL_CHALLENGE_ROTATION",
+            "WHOSCORED_HISTORY_STATE_PATH",
+            "WHOSCORED_BROWSER_TIMEOUT_MS",
+            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS",
+        ):
+            seen_env[key] = runner.os.environ.get(key)
+        return orig_service_cls(season, **skwargs)
+
+    owner = state.share(s.scope.spec, 3)
+    report = runner._new_report("history", [])
+    monkeypatch.delenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", raising=False)
+    runner._run_history_chunk(args, _capturing_service_cls, report, repo,
+                              kwargs["checkpoint"], (owner, 3))
+    assert report["history"]["scope"] == s.scope.spec
+    assert seen_env["WHOSCORED_PROXY_MEMBER"] is None
+    assert seen_env["WHOSCORED_PROXY_START_OFFSET"] is not None
+    assert seen_env["WHOSCORED_PROXY_START_OFFSET"].isdigit()
+    assert seen_env["WHOSCORED_PROXY_WORKER"] == f"{owner}/3"
+    assert seen_env["WHOSCORED_POOL_CHALLENGE_ROTATION"] == "1"
+    assert seen_env["WHOSCORED_HISTORY_STATE_PATH"] == str(kwargs["checkpoint"].path)
+    assert seen_env["WHOSCORED_BROWSER_TIMEOUT_MS"] == "45000"
+    assert seen_env["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "1"
+    assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
+
+    # Explicit override is respected on a fresh chunk.
+    kwargs2, s2, repo2, args2 = _worker_env(
+        tmp_path / "override",
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 0},
+    )
+    seen_env2: dict[str, str | None] = {}
+
+    def _capturing_service_cls2(season, **skwargs):
+        seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] = runner.os.environ.get(
+            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
+        )
+        return kwargs2["service_cls"](season, **skwargs)
+
+    monkeypatch.setenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", "2")
+    runner._run_history_chunk(
+        args2,
+        _capturing_service_cls2,
+        runner._new_report("history", []),
+        repo2,
+        kwargs2["checkpoint"],
+        (state.share(s2.scope.spec, 3), 3),
+    )
+    assert seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "2"
+
+
+def test_unsolved_browser_cf_trips_degraded_for_15_minutes(tmp_path, monkeypatch):
+    assert state.DEGRADED_SECONDS == 900
+    kwargs, s, repo, args = _worker_env(
+        tmp_path,
+        monkeypatch,
+        {"failures": {"cloudflare": 1}, "browser_cloudflare_unsolved": 1},
+    )
     owner = state.share(s.scope.spec, 3)
     report = runner._new_report("history", [])
     runner._run_history_chunk(args, kwargs["service_cls"], report, repo,
                               kwargs["checkpoint"], (owner, 3))
-    assert report["history"]["scope"] == s.scope.spec
-    assert runner.os.environ["WHOSCORED_PROXY_MEMBER"].isdigit()
-    assert runner.os.environ["WHOSCORED_PROXY_WORKER"] == f"{owner}/3"
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is True
 
     # Degraded: worker 0 takes every scope, others leave before any query.

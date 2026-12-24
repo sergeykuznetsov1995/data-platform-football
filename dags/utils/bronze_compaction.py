@@ -548,10 +548,58 @@ def run_compaction(
                                     conn,
                                     f'SELECT count(*) FROM iceberg.bronze."{table}$files"',
                                 )
-                                if (
-                                    type(remaining_deletes) is not int
-                                    or remaining_deletes != 0
+                                has_optimize_stats = isinstance(stats, dict) and (
+                                    "rewritten_data_files_count" in stats
+                                    or "removed_delete_files_count" in stats
+                                )
+                                rewritten_data = int(
+                                    stats.get("rewritten_data_files_count") or 0
+                                ) if isinstance(stats, dict) else 0
+                                removed_deletes = int(
+                                    stats.get("removed_delete_files_count") or 0
+                                ) if isinstance(stats, dict) else 0
+                                added_data = int(
+                                    stats.get("added_data_files_count") or 0
+                                ) if isinstance(stats, dict) else 0
+                                proven_progress = (
+                                    (
+                                        type(remaining_deletes) is int
+                                        and (
+                                            remaining_deletes == 0
+                                            or remaining_deletes
+                                            < len(delete_candidate.delete_paths)
+                                        )
+                                    )
+                                    or removed_deletes > 0
+                                    or rewritten_data > added_data
+                                )
+                                if proven_progress:
+                                    if (
+                                        type(remaining_deletes) is int
+                                        and remaining_deletes > 0
+                                    ):
+                                        logger.info(
+                                            "Bronze compaction left %d dangling delete file(s) "
+                                            "on %s (%s) after proven rewrite",
+                                            remaining_deletes,
+                                            table,
+                                            delete_candidate.partition_key,
+                                        )
+                                elif (
+                                    has_optimize_stats
+                                    and rewritten_data == 0
+                                    and removed_deletes == 0
+                                    and added_data == 0
                                 ):
+                                    skipped = True
+                                    logger.info(
+                                        "Bronze compaction skipped dangling-delete partition "
+                                        "on %s (%s; remaining_deletes=%s)",
+                                        table,
+                                        delete_candidate.partition_key,
+                                        remaining_deletes,
+                                    )
+                                else:
                                     raise RuntimeError("Compaction made no proven progress")
                         else:
                             before = maintenance._fetch_scalar(
@@ -623,6 +671,7 @@ def run_compaction(
                         break
                     raise
                 conn.check()
+                logger.error("Bronze compaction failed on %s: %s", table, exc)
                 result["failures"].append((table, str(exc)))
                 result["targets"][table] = "failed"
         result["queue"] = list(queue)

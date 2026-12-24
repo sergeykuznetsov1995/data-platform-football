@@ -25,7 +25,10 @@ def test_policy_file_parses_with_s0_ladder_and_half_for_live():
     assert policy.live_share == 0.5
     assert set(policy.lanes) == {"live", "history"}
     assert all(set(spec) == {"daily_requests"} for spec in policy.lanes.values())
+    assert policy.reset["error_share"] == 0.05
+    assert policy.reset["error_min_requests"] == 100
     assert policy.reset["cooldown_seconds"] == 900
+    assert policy.reset["error_cooldown_seconds"] == 300
     assert policy.uncompressed_warn_bytes == 102400
 
 
@@ -58,6 +61,8 @@ def _mutated(path, value):
         (("lanes", "live", "daily_bytes"), 10**9),
         (("reset", "error_share"), 2),
         (("reset", "cooldown_seconds"), KeyError),
+        (("reset", "error_cooldown_seconds"), KeyError),
+        (("reset", "error_cooldown_seconds"), 0),
         (("clusters", "site", "primary"), "http://site.web.api.espn.com"),
         (("clusters", "core", "reserve"), "https://site.api.espn.com"),
         (("origin_block_seconds",), -1),

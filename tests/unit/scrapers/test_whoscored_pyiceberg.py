@@ -1882,6 +1882,48 @@ def test_orphan_scope_batch_recovery_parser_replay_and_retry_caps(tmp_path):
     repo.write_profile_failure_rows([old_prof_fail])
     assert repo.list_profile_parser_replays([777, 888]) == {777}
 
+    # Historical fractional OffsideGiven parse_failed row under the CURRENT
+    # parser_version must re-enter candidates without a PARSER_VERSION bump,
+    # whereas an unrelated parse_failed error under the current parser stays out.
+    frac_fail_row, _ = repo.build_failure_row(
+        ManifestFailure(
+            game_id=7001,
+            league=league,
+            season=season,
+            state="parse_failed",
+            failure_code="content_error",
+            error=(
+                "content validator failed: events[75].id is not an exactly "
+                "representable integer: 1988384934.1"
+            ),
+            retry_after=None,
+            attempt_no=1,
+            raw_uri="s3://raw/7001.html.gz",
+            payload_sha256="9" * 64,
+        )
+    )
+    frac_fail_row["fetched_at"] = now + timedelta(minutes=1)
+    repo.write_failure_rows([frac_fail_row])
+    assert 7001 in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
+
+    unrelated_fail_row, _ = repo.build_failure_row(
+        ManifestFailure(
+            game_id=7001,
+            league=league,
+            season=season,
+            state="parse_failed",
+            failure_code="content_error",
+            error="unrelated current parse failure",
+            retry_after=None,
+            attempt_no=2,
+            raw_uri="s3://raw/7001.html.gz",
+            payload_sha256="7" * 64,
+        )
+    )
+    unrelated_fail_row["fetched_at"] = now + timedelta(minutes=2)
+    repo.write_failure_rows([unrelated_fail_row])
+    assert 7001 not in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
+
 
 @pytest.mark.unit
 def test_pyiceberg_arrow_timezone_normalization_and_snapshot_cache_invalidation(
@@ -2458,3 +2500,162 @@ def test_pyiceberg_history_wave1_fast_scan_reaches_wave2_and_invalidates_on_new_
     assert out3["scope"] == "ENG-Premier League=2526"
     assert out3["wave"] == 1
     assert touched_services == [("ENG-Premier League=2526", "profiles", [909])]
+
+
+def test_pyiceberg_filtered_batch_counts_identities_and_legacy_check(tmp_path):
+    repo = _make_repo(tmp_path)
+    repo.ensure_schema()
+
+    ko1 = datetime(2025, 10, 1, 15, 0)
+    ko2 = datetime(2025, 10, 8, 15, 0)
+    c1 = _sample_match_commit(
+        league="ENG-Premier League",
+        season="2526",
+        game_id=7101,
+        payload_sha256="1" * 64,
+        kickoff=ko1,
+        fetched_at=ko1 + timedelta(hours=2),
+        player_ids=(101, 202),
+    )
+    c2 = _sample_match_commit(
+        league="ENG-Premier League",
+        season="2526",
+        game_id=7102,
+        payload_sha256="2" * 64,
+        kickoff=ko2,
+        fetched_at=ko2 + timedelta(hours=2),
+        player_ids=(303, 404),
+    )
+    repo.commit_matches([c1, c2])
+
+    # Filtered match physical counts match exact event counts for only the requested batch.
+    ev_counts = repo._match_physical_counts(
+        "whoscored_events",
+        [c1.batch_id, "missing-batch"],
+        league="ENG-Premier League",
+        season="2526",
+    )
+    assert ev_counts == {c1.batch_id: len(c1.events)}
+    assert repo.has_physical_legacy_rows("ENG-Premier League", "2526") is False
+
+    # Filtered profile counts & identities work and detect player_id BatchConflict.
+    p1 = ProfileCommit(
+        player_id=101,
+        profile={
+            "name": "Player-101",
+            "current_team_id": 13,
+            "current_team_name": "Arsenal",
+            "shirt_number": 7,
+            "age": 24,
+            "date_of_birth": date(2002, 1, 1),
+            "height_cm": 180,
+            "nationality": "England",
+            "country_code": "gb-eng",
+            "positions": "FW",
+        },
+        payload_sha256="a" * 64,
+        raw_uri="s3://raw/p101.html.gz",
+        transport_mode="direct",
+        participations=(
+            {
+                "record_type": "season",
+                "region_id": 252,
+                "tournament_id": 2,
+                "source_season_id": 10901,
+                "stage_id": 22001,
+                "game_id": None,
+                "tournament": "Premier League",
+                "season": "2025/2026",
+                "stage": None,
+                "team_id": 13,
+                "team": "Arsenal",
+                "position": "FW",
+                "source_path": "/Players/101/Show",
+                "payload_json": "{}",
+            },
+        ),
+        participations_status="available",
+        characteristics=({"kind": "strength", "name": "Passing", "category": "Passing", "level": "Very Strong"},),
+        fetched_at=ko1 + timedelta(hours=3),
+    )
+    repo.commit_profiles([p1])
+    assert repo._profile_batch_counts_pyiceberg(
+        "whoscored_player_characteristics", [p1.batch_id, "other"]
+    ) == {p1.batch_id: 1}
+    assert repo._profile_version_identities_pyiceberg([p1.batch_id]) == [
+        (p1.batch_id, 101, p1.payload_sha256, p1.parser_version, 1)
+    ]
+
+    # Legacy NULL-batch detection via IsNull(batch_col) fast path.
+    repo.writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "league": "ENG-Premier League",
+                    "season": "2526",
+                    "game_id": 7199,
+                    "team_id": 13,
+                    "team": "Arsenal",
+                    "player_id": 999,
+                    "player": "Legacy",
+                    "shirt_no": 9,
+                    "position": "FW",
+                    "is_first_eleven": True,
+                    "is_man_of_the_match": False,
+                    "rating": 7.0,
+                    "formation": "433",
+                    "_game_batch_id": None,
+                    "_ingested_at": ko1,
+                }
+            ]
+        ),
+        database=repo.schema,
+        table="whoscored_lineups",
+        mode="append",
+        partition_spec=[("league", "identity"), ("season", "identity")],
+        source="whoscored",
+    )
+    assert repo.has_physical_legacy_rows("ENG-Premier League", "2526") is True
+
+
+def test_whoscored_writer_append_arrow_fast_path_handles_nullable_float_ints(tmp_path):
+    from unittest.mock import patch
+
+    repo = _make_repo(tmp_path)
+    df = pd.DataFrame(
+        [
+            {"league": "L1", "season": "2526", "game_id": 10, "minute": 1.0, "label": "goal"},
+            {"league": "L1", "season": "2526", "game_id": 11, "minute": float("nan"), "label": "card"},
+        ]
+    )
+    contracts = {
+        "league": "VARCHAR",
+        "season": "VARCHAR",
+        "game_id": "BIGINT",
+        "minute": "BIGINT",
+        "label": "VARCHAR",
+        "_source": "VARCHAR",
+        "_ingested_at": "TIMESTAMP(6)",
+        "_batch_id": "VARCHAR",
+    }
+    with patch.object(
+        repo.writer,
+        "commit_arrow_append",
+        wraps=repo.writer.commit_arrow_append,
+    ) as arrow_spy:
+        repo.writer.write_dataframe(
+            df,
+            database="bronze",
+            table="whoscored_arrow_fast",
+            partition_spec=[("league", "identity"), ("season", "identity")],
+            mode="append",
+            column_contracts=contracts,
+        )
+    arrow_spy.assert_called_once()
+    rows = repo.writer.scan_keys(
+        "bronze", "whoscored_arrow_fast", ("game_id", "minute", "label")
+    ).to_pylist()
+    assert sorted(rows, key=lambda r: r["game_id"]) == [
+        {"game_id": 10, "minute": 1, "label": "goal"},
+        {"game_id": 11, "minute": None, "label": "card"},
+    ]

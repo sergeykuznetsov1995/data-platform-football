@@ -82,10 +82,8 @@ def no_network(monkeypatch):
 
     monkeypatch.setattr(EspnHttpClient, "__init__", forbidden)
     from scrapers.espn.gate import TransportGate
-    from scrapers.espn.pace_store import PaceStore
 
     monkeypatch.setattr(TransportGate, "__init__", forbidden)
-    monkeypatch.setattr(PaceStore, "__init__", forbidden)
 
 
 def corpus(tmp_path, competition=None):

@@ -51,9 +51,8 @@ DEFAULT_POOL = "default_pool"   # пул Airflow, не наш: в pools.json е�
 ARCHIVE_PATHS = ("deploy/espn", "scrapers", "configs/espn")
 # Пути контура сверх замыкания импортов DAG: код доставки и данные, которые читает код.
 STATIC_PATHS = ("deploy/espn", "configs/espn")
-# Точки входа вне DAG, которые исполняются из смонтированного кода (замер темпа #1510
-# и offline replay #2108).
-ENTRY_MODULES = ("scrapers/espn/measure_pace.py", "scrapers/espn/reparse_raw.py")
+# Точки входа вне DAG, которые исполняются из смонтированного кода (offline replay #2108).
+ENTRY_MODULES = ("scrapers/espn/reparse_raw.py",)
 # Байты в контейнере = корню релиза: путь в корне → путь в контейнере.
 BYTE_CHECK = {"deploy/espn/dags": "/opt/airflow/dags", "scrapers/espn": "/opt/airflow/scrapers/espn"}
 DAGS_TARGET = "/opt/airflow/dags"
@@ -308,22 +307,6 @@ def busy_reason(h: Host) -> str | None:
             return f"metadb {METADB} не отвечает"
         if n != "0":
             return f"идёт {what}: {dag_id} running/queued = {n}"
-    return None
-
-
-def measurement_reason(h: Host) -> str | None:
-    rc, out, err = h.run(["docker", "exec", SCHEDULER, "python", "-m",
-                          "scrapers.espn.measure_pace", "status", "--format", "json"], timeout=60)
-    if rc != 0:
-        return f"статус замера #1510 недоступен: rc={rc}: {err.strip()[:200]}"
-    try:
-        report = json.loads(out)
-    except ValueError:
-        return "статус замера #1510 недоступен: невалидный JSON"
-    if not isinstance(report, dict):
-        return "статус замера #1510 недоступен: JSON не объект"
-    if report.get("status") in ("starting", "running", "draining"):
-        return f"идёт замер темпа #1510 (status={report['status']}, step={report.get('step')})"
     return None
 
 
@@ -642,11 +625,6 @@ def run(h: Host, args) -> int:
         if args.target or args.rollback:
             raise Stop(f"{label} {target[:12]} не выполнен: {busy}")
         return 0
-    if not args.target and not args.rollback:
-        reason = measurement_reason(h)
-        if reason:
-            h.log(f"{label} {target[:12]}: не в окне — {reason}")
-            return 0
     check_env_file(h)
 
     def promote():

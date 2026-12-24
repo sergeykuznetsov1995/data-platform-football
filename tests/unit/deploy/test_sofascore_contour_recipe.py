@@ -49,7 +49,7 @@ GATEWAY_LANES = {
     "sofascore_proxy_filter": {
         "container": "sofascore_gw_951",
         "budget": "${SOFASCORE_PROXY_DAILY_BUDGET_MB:-600}",
-        "leases": "${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-1}",
+        "leases": "${SOFASCORE_PROXY_MAX_ACTIVE_LEASES:-2}",
         "state": "${SOFASCORE_GATEWAY_STATE_HOST_DIR:?",
     },
     "sofascore_gw_history": {
@@ -61,7 +61,7 @@ GATEWAY_LANES = {
     "sofascore_gw_players": {
         "container": "sofascore_gw_players",
         "budget": "${SOFASCORE_PLAYERS_GW_DAILY_BUDGET_MB:-400}",
-        "leases": "${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-1}",
+        "leases": "${SOFASCORE_PLAYERS_GW_MAX_ACTIVE_LEASES:-3}",
         "state": "${SOFASCORE_PLAYERS_GW_STATE_HOST_DIR:?",
     },
 }
@@ -193,19 +193,23 @@ def test_airflow_compose_pins_the_live_scheduler_shape() -> None:
     )
     assert env["SOFASCORE_REFRESH_POOL"] == "ingest_scraper_pool"
     assert env["SOFASCORE_REFRESH_PROXY_CONTROL_URL"] == "http://sofascore_proxy_filter:8899"
+    assert env["SOFASCORE_REFRESH_MAX_ACTIVE_TASKS"] == "${SOFASCORE_REFRESH_MAX_ACTIVE_TASKS:-2}"
+    assert env["SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE"] == "${SOFASCORE_REFRESH_RATE_LIMIT_PER_MINUTE:-40}"
     # #1374: полоса игроков вернулась (третий шлюз и пул, имена с #1244
     # сохранены); состояние и результаты — в том же runtime-каталоге all-men.
     assert env["SOFASCORE_PLAYERS_POOL"] == "sofascore_players_pool"
     assert env["SOFASCORE_PLAYERS_PROXY_CONTROL_URL"] == "http://sofascore_gw_players:8899"
     assert env["SOFASCORE_PLAYERS_STATE"] == "/opt/airflow/runtime/sofascore/all-men/players-state.json"
     assert env["SOFASCORE_PLAYERS_RESULT_DIR"] == "/opt/airflow/runtime/sofascore/all-men/players-results"
-    assert env["SOFASCORE_PLAYERS_BATCH_SIZE"] == "${SOFASCORE_PLAYERS_BATCH_SIZE:-3}"
+    assert env["SOFASCORE_PLAYERS_BATCH_SIZE"] == "${SOFASCORE_PLAYERS_BATCH_SIZE:-9}"
+    assert env["SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS"] == "${SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS:-3}"
+    assert env["SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE"] == "${SOFASCORE_PLAYERS_RATE_LIMIT_PER_MINUTE:-60}"
     # deploy.sh не пересоздаёт airflow-init, поэтому пулы ставятся и здесь (первый
     # подъём контура), и шагом pools самого deploy.sh (ротация).
     init = "\n".join(cfg["services"]["airflow-init"]["command"])
-    assert "airflow pools set 'ingest_scraper_pool' 1 " in init
+    assert 'airflow pools set \'ingest_scraper_pool\' "${SOFASCORE_REFRESH_POOL_SLOTS:-2}" ' in init
     assert 'airflow pools set \'sofascore_history_pool\' "${SOFASCORE_HISTORY_POOL_SLOTS:-3}" ' in init
-    assert 'airflow pools set \'sofascore_players_pool\' "${SOFASCORE_PLAYERS_POOL_SLOTS:-1}" ' in init
+    assert 'airflow pools set \'sofascore_players_pool\' "${SOFASCORE_PLAYERS_POOL_SLOTS:-3}" ' in init
     assert "dp-backend" not in cfg["networks"]
     assert set(scheduler["networks"]) == {"sofascore-net", "dp-storage"}
     assert scheduler["deploy"]["resources"]["limits"]["memory"] == "10G"
@@ -248,12 +252,8 @@ def test_gateway_compose_pins_the_live_gateway_shape() -> None:
         assert command[command.index("--lease-proxy-url") + 1] == f"http://{service}:8900", service
         assert command[command.index("--daily-budget-mb") + 1] == lane["budget"], service
         assert command[command.index("--max-active-leases") + 1] == lane["leases"], service
-        # Общий лимит аренд поднимает per-source потолок ТОЛЬКО на полосе истории (#1248):
-        # у двух других шлюзов флага нет, и `sofascore` там остаётся сериализован дефолтом 1.
-        if service == "sofascore_gw_history":
-            assert command[command.index("--sofascore-max-active-leases") + 1] == lane["leases"], service
-        else:
-            assert "--sofascore-max-active-leases" not in command, service
+        # Общий лимит аренд поднимает и per-source потолок на каждом шлюзе.
+        assert command[command.index("--sofascore-max-active-leases") + 1] == lane["leases"], service
         assert gateway["healthcheck"]["test"][:4] == [
             "CMD", "python", "/opt/sofascore-repo/scripts/sofascore_runtime_preflight.py", "gateway-health",
         ], service

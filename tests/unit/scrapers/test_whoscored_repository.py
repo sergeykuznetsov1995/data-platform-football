@@ -1012,6 +1012,15 @@ def test_contract_normalizer_preserves_nullable_populated_values():
     assert normalised.loc[1, "x"] == 12.5
     assert normalised.loc[1, "type"] == "Pass"
 
+    events_norm = WhoScoredRepository._normalise_frame_types(
+        pd.DataFrame({"team_event_id": [None, 71]}),
+        table="whoscored_events",
+    )
+    events_schema = pa.Table.from_pandas(events_norm, preserve_index=False).schema
+    assert events_schema.field("team_event_id").type == pa.int64()
+    assert pd.isna(events_norm.loc[0, "team_event_id"])
+    assert events_norm.loc[1, "team_event_id"] == 71
+
 
 @pytest.mark.unit
 def test_contract_normalizer_rejects_unregistered_parser_columns():
@@ -1152,6 +1161,27 @@ def test_commit_matches_identifies_a_record_by_counter_and_opta_id():
             replace(
                 _commit(),
                 events=({**base, "source_event_id": 10},),
+            )
+        )
+
+    # Historical OffsideGiven events omit team_event_id while sharing opta_event_id
+    # with the paired OffsidePass (#1488 17/18).
+    repository._prepare_match_commit(
+        replace(
+            _commit(),
+            events=(
+                {"source_event_id": 10, "opta_event_id": 10, "team_event_id": 71, "team_id": 1, "type": "OffsidePass"},
+                {"source_event_id": 999, "opta_event_id": 10, "team_event_id": None, "team_id": 1, "type": "OffsideGiven"},
+            ),
+        )
+    )
+    with pytest.raises(ValueError, match="has null team_event_id"):
+        repository._prepare_match_commit(
+            replace(
+                _commit(),
+                events=(
+                    {"source_event_id": 10, "opta_event_id": 10, "team_event_id": None, "team_id": 1, "type": "Pass"},
+                ),
             )
         )
 
@@ -3275,6 +3305,8 @@ def test_match_candidates_reselect_isp_block_parse_failed_payloads():
     # The re-selection is part of the parse_failed branch, not a new verdict.
     assert "m.parser_version IS DISTINCT FROM" in sql
     assert "m.availability_version IS DISTINCT FROM" in sql
+    assert "COALESCE(m.error, '') LIKE" in sql
+    assert "%].id is not an exactly representable integer: %.1%" in sql
 
 
 @pytest.mark.unit

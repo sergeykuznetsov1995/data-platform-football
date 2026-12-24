@@ -9,14 +9,16 @@ Mapping convention (basename stem search across all of tests/unit, because
 test layout is cross-directory, e.g. dags/scripts/run_sofascore_scraper.py ->
 tests/unit/scrapers/test_run_sofascore_scraper.py):
 
-    scrapers/<src>/<module>.py             -> test_<src>_<module>.py / test_<module>.py
-    dags/dag_<name>.py                     -> tests/unit/dags/test_dag_<name>.py
+    scrapers/<src>/<module>.py             -> source-scoped test_<src>_<module>.py /
+                                              source-wide tests for SOURCE_WIDE_SCRAPERS
+    dags/dag_<name>.py                     -> tests/unit/dags/test_dag_<name>.py (+extras)
     dags/utils/<module>.py                 -> tests/unit/**/test_<module>*.py
-    dags/scripts/<x>.py                    -> tests/unit/**/test_<x>*.py
-    scripts/<x>.py                         -> tests/unit/scripts/test_<x>*.py
+    dags/scripts/<x>.py                    -> tests/unit/**/test_<x>*.py (+src fallback)
+    scripts/<x>.py                         -> tests/unit/scripts/test_<x>*.py (+src fallback)
     dags/sql/**/<x>.sql[.j2]               -> tests/unit/sql/test_<x>_*.py
     tests/fixtures/<src>/**                -> tests/unit/**/*<src>*.py
     configs/<src>/**                       -> tests/unit/**/*<src>*.py + tournament_source_ids
+    configs/openmetadata/descriptions/<layer>_<src>_*.yaml -> tests/unit/**/*<src>*.py
     deploy/<src>/**/*.{py,sh,patch,sql*}   -> tests/unit/**/*<src>*.py
 
 CLI contract:
@@ -62,15 +64,48 @@ R_NO_TEST_MAPPING = "no-test-mapping"
 R_UNMAPPED_PATH = "unmapped-path"
 
 KNOWN_SOURCES: tuple[str, ...] = (
+    "capology",
     "clubelo",
     "espn",
     "fbref",
     "fotmob",
+    "matchhistory",
     "sofascore",
+    "sofifa",
     "transfermarkt",
     "understat",
     "whoscored",
 )
+
+# Cross-source imports inside scrapers/<src>/ that must remain fail-closed (FULL).
+CROSS_SOURCE_SHARED_MODULES: dict[str, str] = {
+    "scrapers/whoscored/trino_budget.py": R_SCRAPER_SHARED_UTILS,
+    "scrapers/fbref/browser_runtime.py": R_SCRAPER_SHARED_UTILS,
+    "scrapers/fbref/control/store.py": R_SCRAPER_SHARED_UTILS,
+}
+
+# Sources whose scraper modules share tightly coupled unit/PyIceberg/golden-fixture
+# tests and fit in a fast focused run (<1 min on xdist).
+SOURCE_WIDE_SCRAPERS: frozenset[str] = frozenset({"whoscored"})
+
+# Cross-named unit tests that directly import or verify specific modules.
+MODULE_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
+    "scrapers/whoscored/catalog.py": (
+        "tests/unit/scripts/test_coverage_report.py",
+    ),
+    "scrapers/whoscored/service.py": (
+        "tests/unit/scripts/test_flaresolverr_extended.py",
+    ),
+    "dags/dag_ingest_whoscored.py": (
+        "tests/unit/dags/test_dag_whoscored_thin.py",
+    ),
+    "dags/dag_backfill_whoscored.py": (
+        "tests/unit/dags/test_dag_whoscored_thin.py",
+    ),
+    "dags/scripts/run_whoscored_scraper.py": (
+        "tests/unit/scrapers/test_whoscored_history_workers.py",
+    ),
+}
 
 # Cross-named unit tests that directly load or render source-owned configs.
 CONFIG_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
@@ -117,15 +152,43 @@ def _parts(path: str) -> list[str]:
     return [p for p in path.split("/") if p and p != "."]
 
 
+def _openmetadata_source(parts: list[str]) -> str | None:
+    """Return source for configs/openmetadata/descriptions/<layer>_<src>_*.yaml."""
+    if (
+        len(parts) == 4
+        and parts[0] == "configs"
+        and parts[1] == "openmetadata"
+        and parts[2] == "descriptions"
+        and parts[3].endswith((".yaml", ".yml"))
+    ):
+        name = parts[3]
+        for layer in ("bronze_", "silver_"):
+            if name.startswith(layer):
+                return _source_prefix(name[len(layer) :])
+    return None
+
+
+def _is_other_source_test(test_path: str, src: str) -> bool:
+    """True when test_path belongs to another KNOWN_SOURCES package, not src."""
+    body = test_body(test_path)
+    if _match_pattern(src).search(body):
+        return False
+    return any(
+        other != src and _match_pattern(other).search(body)
+        for other in KNOWN_SOURCES
+    )
+
+
 def classify(path: str) -> tuple[str, str]:
     """Map one changed path to a verdict component.
 
     Returns one of:
-        ("full", reason)       escalate to the full local suite
-        ("test", path)         the changed path is itself a unit test file
-        ("map", stem)          search tests by basename stem
-        ("map_config", src)    map source-owned configs/<src>/** + cross-named consumers
-        ("none", "")           documentation/process change; contributes nothing
+        ("full", reason)                escalate to the full local suite
+        ("test", path)                  the changed path is itself a unit test file
+        ("map", stem)                   search tests by basename stem
+        ("map_source_module", src:stem) source-scoped search for scrapers/<src>/*.py
+        ("map_config", src)             map source-owned configs/<src>/** + cross-named consumers
+        ("none", "")                    documentation/process change; contributes nothing
     """
     parts = _parts(path)
     norm = "/".join(parts)
@@ -153,6 +216,8 @@ def classify(path: str) -> tuple[str, str]:
         return "full", R_SCRAPER_BASE
     if under("scrapers") and "utils" in parts[1:-1]:
         return "full", R_SCRAPER_SHARED_UTILS
+    if norm in CROSS_SOURCE_SHARED_MODULES:
+        return "full", CROSS_SOURCE_SHARED_MODULES[norm]
     if basename == "__init__.py" and parts and parts[0] in (
         "scrapers",
         "dags",
@@ -171,6 +236,9 @@ def classify(path: str) -> tuple[str, str]:
         src = _source_prefix(parts[1])
         if src is not None:
             return "map_config", src
+        om_src = _openmetadata_source(parts)
+        if om_src is not None:
+            return "map", om_src
         return "full", R_CONFIGS
     if parts and parts[0] == "configs":
         return "full", R_CONFIGS
@@ -194,6 +262,8 @@ def classify(path: str) -> tuple[str, str]:
         # characters matches too broadly (e.g. "x", "abc") -> FULL.
         if len(stem) < 4:
             return "full", R_SHORT_STEM
+        if under("scrapers") and len(parts) >= 3 and parts[1] in KNOWN_SOURCES:
+            return "map_source_module", f"{parts[1]}:{stem}"
         return "map", stem
 
     if parts and parts[0] in ("docs", ".github"):
@@ -234,17 +304,50 @@ def select_tests(changed: list[str], available: list[str]):
     triggers: list[tuple[str, str]] = []
     selected: set[str] = set()
     for path in changed:
+        norm = "/".join(_parts(path))
         kind, value = classify(path)
         if kind == "full":
             triggers.append((path, value))
         elif kind == "test":
             if value in available:
                 selected.add(value)
+        elif kind == "map_source_module":
+            src, stem = value.split(":", 1)
+            src_pattern = _match_pattern(src)
+            src_tests = [t for t in available if src_pattern.search(test_body(t))]
+            if src in SOURCE_WIDE_SCRAPERS:
+                matches = src_tests
+            else:
+                eligible = (
+                    src_tests
+                    if src_tests
+                    else [t for t in available if not _is_other_source_test(t, src)]
+                )
+                pattern = _match_pattern(stem)
+                matches = [t for t in eligible if pattern.search(test_body(t))]
+            if matches:
+                selected.update(matches)
+                for extra in MODULE_EXTRA_TESTS.get(norm, ()):
+                    if extra in available:
+                        selected.add(extra)
+            else:
+                triggers.append((path, R_NO_TEST_MAPPING))
         elif kind == "map":
             pattern = _match_pattern(value)
             matches = [t for t in available if pattern.search(test_body(t))]
+            if not matches:
+                for src in sorted(SOURCE_WIDE_SCRAPERS):
+                    if _match_pattern(src).search(value):
+                        src_pattern = _match_pattern(src)
+                        matches = [
+                            t for t in available if src_pattern.search(test_body(t))
+                        ]
+                        break
             if matches:
                 selected.update(matches)
+                for extra in MODULE_EXTRA_TESTS.get(norm, ()):
+                    if extra in available:
+                        selected.add(extra)
             else:
                 triggers.append((path, R_NO_TEST_MAPPING))
         elif kind == "map_config":

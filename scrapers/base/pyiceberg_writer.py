@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 from scrapers.base.iceberg_writer import _pyiceberg_s3_properties
 
@@ -342,6 +343,121 @@ def rows_to_aligned_arrow(
     return pa.Table.from_arrays(arrays, schema=target_schema)
 
 
+def _strip_tz_to_naive_utc(col: pa.Array | pa.ChunkedArray, unit: str) -> pa.Array:
+    """Convert a timestamp column to UTC and strip timezone metadata."""
+    utc_col = pc.cast(col, pa.timestamp(unit, tz="UTC"), safe=False)
+    flat = utc_col.combine_chunks() if isinstance(utc_col, pa.ChunkedArray) else utc_col
+    return pa.Array.from_buffers(
+        pa.timestamp(unit),
+        len(flat),
+        flat.buffers(),
+        flat.null_count,
+        flat.offset,
+    )
+
+
+def _align_arrow_column(col: pa.ChunkedArray | pa.Array, field: pa.Field) -> pa.Array | pa.ChunkedArray:
+    """Align an Arrow column to *field.type*, matching `_convert_column_values`."""
+    target_type = field.type
+    size = len(col)
+    if size == 0:
+        return pa.nulls(0, type=target_type)
+    src_type = col.type
+
+    if pa.types.is_null(src_type) or col.null_count == size:
+        return pa.nulls(size, type=target_type)
+
+    if pa.types.is_floating(src_type):
+        all_nan_or_null = bool(pc.all(pc.fill_null(pc.is_nan(col), True)).as_py())
+        if all_nan_or_null:
+            return pa.nulls(size, type=target_type)
+
+    if pa.types.is_timestamp(target_type) and pa.types.is_timestamp(src_type):
+        try:
+            work = col
+            if target_type.tz is None:
+                if src_type.tz is not None:
+                    work = _strip_tz_to_naive_utc(work, src_type.unit)
+                return pc.cast(work, pa.timestamp(target_type.unit), safe=False)
+            if src_type.tz is None:
+                work = pc.assume_timezone(work, "UTC")
+            return pc.cast(
+                work,
+                pa.timestamp(target_type.unit, tz=target_type.tz),
+                safe=False,
+            )
+        except Exception:
+            return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_date(target_type):
+        if pa.types.is_date(src_type):
+            return pc.cast(col, target_type, safe=False)
+        if pa.types.is_timestamp(src_type):
+            try:
+                work = (
+                    _strip_tz_to_naive_utc(col, src_type.unit)
+                    if src_type.tz is not None
+                    else col
+                )
+                return pc.cast(pc.cast(work, pa.date32(), safe=False), target_type, safe=False)
+            except Exception:
+                return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_boolean(target_type):
+        if pa.types.is_boolean(src_type):
+            return pc.cast(col, target_type, safe=False)
+        return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_integer(target_type):
+        if pa.types.is_integer(src_type):
+            try:
+                return pc.cast(col, target_type, safe=True)
+            except Exception:
+                return _convert_column_values(col.to_pylist(), field)
+        return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_floating(target_type):
+        if pa.types.is_floating(src_type):
+            cleaned = pc.if_else(
+                pc.fill_null(pc.is_nan(col), False),
+                pa.scalar(None, type=src_type),
+                col,
+            )
+            if bool(pc.any(pc.fill_null(pc.is_inf(cleaned), False)).as_py()):
+                raise ValueError(f"Column {field.name!r} received non-finite float")
+            return pc.cast(cleaned, target_type, safe=False)
+        if pa.types.is_integer(src_type):
+            return pc.cast(col, target_type, safe=False)
+        return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_string(target_type) or pa.types.is_large_string(target_type):
+        if pa.types.is_string(src_type) or pa.types.is_large_string(src_type):
+            return pc.cast(col, target_type, safe=False)
+        return _convert_column_values(col.to_pylist(), field)
+
+    if pa.types.is_binary(target_type) or pa.types.is_large_binary(target_type):
+        if pa.types.is_binary(src_type) or pa.types.is_large_binary(src_type):
+            return pc.cast(col, target_type, safe=False)
+        return _convert_column_values(col.to_pylist(), field)
+
+    return _convert_column_values(col.to_pylist(), field)
+
+
+def align_arrow_table_to_schema(
+    arrow_table: pa.Table, target_schema: pa.Schema
+) -> pa.Table:
+    """Align an Arrow Table to *target_schema* without row-wise Python round-trips."""
+    available = set(arrow_table.column_names)
+    arrays: list[pa.Array | pa.ChunkedArray] = []
+    num_rows = arrow_table.num_rows
+    for field in target_schema:
+        if field.name not in available:
+            arrays.append(pa.nulls(num_rows, type=field.type))
+        else:
+            arrays.append(_align_arrow_column(arrow_table.column(field.name), field))
+    return pa.Table.from_arrays(arrays, schema=target_schema)
+
+
 def _canonical_arrow_rows(
     table: pa.Table,
     *,
@@ -510,6 +626,19 @@ class PyIcebergBronzeWriter:
         self._retry_base_seconds = retry_base_seconds
         self._retry_cap_seconds = retry_cap_seconds
         self._sleep = sleep
+        self._catalog_lock = threading.RLock()
+        self._cached_catalog: Any = None
+        self._cached_catalog_key: tuple[str, str, str] | None = None
+        self._cached_file_io: Any = None
+        self._cached_file_io_sig: tuple[tuple[str, str], ...] | None = None
+
+    def invalidate_catalog_cache(self) -> None:
+        """Drop cached REST catalog and PyArrowFileIO instances."""
+        with self._catalog_lock:
+            self._cached_catalog = None
+            self._cached_catalog_key = None
+            self._cached_file_io = None
+            self._cached_file_io_sig = None
 
     def _open_catalog(self):
         if self._catalog_factory is not None:
@@ -520,22 +649,50 @@ class PyIcebergBronzeWriter:
         rest_warehouse = os.environ.get("ICEBERG_REST_WAREHOUSE", "football").strip()
         if not rest_warehouse:
             raise RuntimeError("ICEBERG_REST_WAREHOUSE is required")
-        return load_catalog(
-            self._catalog_name,
-            type="rest",
-            uri=os.environ.get("ICEBERG_REST_URI", "http://lakekeeper:8181/catalog"),
-            warehouse=rest_warehouse,
-        )
+        rest_uri = os.environ.get("ICEBERG_REST_URI", "http://lakekeeper:8181/catalog")
+        cache_key = (self._catalog_name, rest_uri, rest_warehouse)
+        with self._catalog_lock:
+            if self._cached_catalog is None or self._cached_catalog_key != cache_key:
+                self._cached_catalog = load_catalog(
+                    self._catalog_name,
+                    type="rest",
+                    uri=rest_uri,
+                    warehouse=rest_warehouse,
+                )
+                self._cached_catalog_key = cache_key
+            return self._cached_catalog
+
+    def _get_rest_file_io(self):
+        props = _pyiceberg_s3_properties(os.environ)
+        sig = tuple(sorted((str(k), str(v)) for k, v in props.items()))
+        with self._catalog_lock:
+            if self._cached_file_io is None or self._cached_file_io_sig != sig:
+                from pyiceberg.io.pyarrow import PyArrowFileIO
+
+                self._cached_file_io = PyArrowFileIO(props)
+                self._cached_file_io_sig = sig
+            return self._cached_file_io
 
     def load_table(self, database: str, table: str):
         """Load one Iceberg table; bind explicit S3 FileIO for REST catalog writes."""
         _ensure_pyiceberg_delta_delete_compat()
-        catalog = self._open_catalog()
-        target = catalog.load_table(f"{database}.{table}")
-        if self._catalog_factory is None:
-            from pyiceberg.io.pyarrow import PyArrowFileIO
+        ident = f"{database}.{table}"
+        if self._catalog_factory is not None:
+            catalog = self._open_catalog()
+            return catalog.load_table(ident)
 
-            target.io = PyArrowFileIO(_pyiceberg_s3_properties(os.environ))
+        from pyiceberg.exceptions import NoSuchTableError
+
+        try:
+            catalog = self._open_catalog()
+            target = catalog.load_table(ident)
+        except NoSuchTableError:
+            raise
+        except Exception:
+            self.invalidate_catalog_cache()
+            catalog = self._open_catalog()
+            target = catalog.load_table(ident)
+        target.io = self._get_rest_file_io()
         return target
 
     @staticmethod
@@ -678,54 +835,19 @@ class PyIcebergBronzeWriter:
         snapshot = target.current_snapshot()
         return int(snapshot.snapshot_id) if snapshot is not None else None
 
-    def commit_batch(
+    def _run_with_commit_retries(
         self,
-        rows: Sequence[Mapping[str, Any]],
-        spec: WriteSpec,
+        table_fqn: str,
+        fn: Callable[[], WriteResult],
     ) -> WriteResult:
-        """Commit one batch of rows to Iceberg without Trino."""
+        """Execute a catalog commit operation with exponential backoff on conflicts."""
         from pyiceberg.exceptions import CommitFailedException
-
-        batch_id = spec.batch_id or f"pyiceberg-{uuid.uuid4().hex[:16]}"
-        deduped = deduplicate_rows(
-            rows,
-            spec.natural_key,
-            policy=spec.dedup_policy,
-            ignore_columns=spec.compare_ignore_columns,
-        )
-        rows_input = len(rows)
-        rows_deduped = len(deduped)
-        table_fqn = f"iceberg.{spec.database}.{spec.table}"
 
         for attempt in range(self._max_commit_retries):
             try:
-                if spec.mode == "replace_scope":
-                    return self._commit_replace_scope(
-                        deduped,
-                        spec=spec,
-                        rows_input=rows_input,
-                        rows_deduped=rows_deduped,
-                        batch_id=batch_id,
-                        table_fqn=table_fqn,
-                    )
-                if spec.mode == "upsert_scope":
-                    return self._commit_upsert_scope(
-                        deduped,
-                        spec=spec,
-                        rows_input=rows_input,
-                        rows_deduped=rows_deduped,
-                        batch_id=batch_id,
-                        table_fqn=table_fqn,
-                    )
-                return self._commit_append(
-                    deduped,
-                    spec=spec,
-                    rows_input=rows_input,
-                    rows_deduped=rows_deduped,
-                    batch_id=batch_id,
-                    table_fqn=table_fqn,
-                )
+                return fn()
             except CommitFailedException as exc:
+                self.invalidate_catalog_cache()
                 if attempt >= self._max_commit_retries - 1:
                     raise
                 delay = min(
@@ -744,6 +866,123 @@ class PyIcebergBronzeWriter:
                 self._sleep(delay)
 
         raise RuntimeError(f"Exhausted commit retries for {table_fqn}")  # pragma: no cover
+
+    def commit_batch(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        spec: WriteSpec,
+    ) -> WriteResult:
+        """Commit one batch of rows to Iceberg without Trino."""
+        batch_id = spec.batch_id or f"pyiceberg-{uuid.uuid4().hex[:16]}"
+        deduped = deduplicate_rows(
+            rows,
+            spec.natural_key,
+            policy=spec.dedup_policy,
+            ignore_columns=spec.compare_ignore_columns,
+        )
+        rows_input = len(rows)
+        rows_deduped = len(deduped)
+        table_fqn = f"iceberg.{spec.database}.{spec.table}"
+
+        def _once() -> WriteResult:
+            if spec.mode == "replace_scope":
+                return self._commit_replace_scope(
+                    deduped,
+                    spec=spec,
+                    rows_input=rows_input,
+                    rows_deduped=rows_deduped,
+                    batch_id=batch_id,
+                    table_fqn=table_fqn,
+                )
+            if spec.mode == "upsert_scope":
+                return self._commit_upsert_scope(
+                    deduped,
+                    spec=spec,
+                    rows_input=rows_input,
+                    rows_deduped=rows_deduped,
+                    batch_id=batch_id,
+                    table_fqn=table_fqn,
+                )
+            return self._commit_append(
+                deduped,
+                spec=spec,
+                rows_input=rows_input,
+                rows_deduped=rows_deduped,
+                batch_id=batch_id,
+                table_fqn=table_fqn,
+            )
+
+        return self._run_with_commit_retries(table_fqn, _once)
+
+    def commit_arrow_append(
+        self,
+        arrow_table: pa.Table,
+        spec: WriteSpec,
+    ) -> WriteResult:
+        """Commit an Arrow Table directly in append mode without row-wise dicts."""
+        if spec.mode != "append":
+            raise ValueError(f"commit_arrow_append requires mode='append', got {spec.mode!r}")
+        if spec.natural_key:
+            raise ValueError("commit_arrow_append requires empty natural_key")
+        batch_id = spec.batch_id or f"pyiceberg-{uuid.uuid4().hex[:16]}"
+        rows_input = arrow_table.num_rows
+        table_fqn = f"iceberg.{spec.database}.{spec.table}"
+        return self._run_with_commit_retries(
+            table_fqn,
+            lambda: self._commit_arrow_append_once(
+                arrow_table,
+                spec=spec,
+                rows_input=rows_input,
+                batch_id=batch_id,
+                table_fqn=table_fqn,
+            ),
+        )
+
+    def _commit_arrow_append_once(
+        self,
+        arrow_table: pa.Table,
+        *,
+        spec: WriteSpec,
+        rows_input: int,
+        batch_id: str,
+        table_fqn: str,
+    ) -> WriteResult:
+        from pyiceberg.io.pyarrow import schema_to_pyarrow
+
+        target = self.load_table(spec.database, spec.table)
+        if rows_input == 0:
+            return WriteResult(
+                table_fqn=table_fqn,
+                mode=spec.mode,
+                rows_input=0,
+                rows_deduped=0,
+                rows_written=0,
+                existing_scope_rows=0,
+                skipped_idempotent=True,
+                snapshot_id=self._current_snapshot_id(target),
+                batch_id=batch_id,
+            )
+
+        aligned_arrow = align_arrow_table_to_schema(
+            arrow_table, schema_to_pyarrow(target.schema())
+        )
+        props = {
+            "dpf.source": spec.source,
+            "dpf.operation": "raw-first-append",
+            "dpf.batch_id": batch_id,
+        }
+        target.append(aligned_arrow, snapshot_properties=props)
+        return WriteResult(
+            table_fqn=table_fqn,
+            mode=spec.mode,
+            rows_input=rows_input,
+            rows_deduped=rows_input,
+            rows_written=aligned_arrow.num_rows,
+            existing_scope_rows=0,
+            skipped_idempotent=False,
+            snapshot_id=self._current_snapshot_id(target),
+            batch_id=batch_id,
+        )
 
     def commit_upsert_scopes(
         self,
@@ -866,6 +1105,7 @@ class PyIcebergBronzeWriter:
                     table_fqn=table_fqn,
                 )
             except CommitFailedException as exc:
+                self.invalidate_catalog_cache()
                 if attempt >= self._max_commit_retries - 1:
                     raise
                 delay = min(
@@ -1587,7 +1827,6 @@ class PyIcebergBronzeWriter:
             "dpf.batch_id": batch_id,
         }
         target.append(aligned_arrow, snapshot_properties=props)
-        refreshed = self.load_table(spec.database, spec.table)
         return WriteResult(
             table_fqn=table_fqn,
             mode=spec.mode,
@@ -1596,6 +1835,6 @@ class PyIcebergBronzeWriter:
             rows_written=aligned_arrow.num_rows,
             existing_scope_rows=existing_count,
             skipped_idempotent=False,
-            snapshot_id=self._current_snapshot_id(refreshed),
+            snapshot_id=self._current_snapshot_id(target),
             batch_id=batch_id,
         )

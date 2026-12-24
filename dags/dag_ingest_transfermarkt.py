@@ -1244,6 +1244,10 @@ if _engine == "core":
     from utils.transfermarkt_core_dag import build_core_dag
 
     dag = build_core_dag()
+elif _engine == "daily_refresh":
+    from utils.transfermarkt_daily_refresh_dag import build_daily_refresh_dag
+
+    dag = build_daily_refresh_dag()
 elif _engine == "native_v2":
     with DAG(
         dag_id='dag_ingest_transfermarkt',

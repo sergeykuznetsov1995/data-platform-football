@@ -716,3 +716,27 @@ def test_transport_close_clears_proxies_and_rejects_oversized_response(monkeypat
         with pytest.raises(ClubEloFetchError, match="exceeded"):
             t.get("/Ranking")
     assert session.proxies == {}
+
+
+def test_gzip_bomb_fails_without_retry_and_fallback_without_safe_raw(monkeypatch):
+    from scrapers.clubelo import transport as ce_transport
+
+    monkeypatch.setattr(ce_transport, "MAX_DECOMPRESSED_BYTES", 16)
+    payload = gzip.compress(b"A" * 64, mtime=0)
+    session = FakeSession({"/Ranking": FakeResponse(200, payload, {"content-encoding": "gzip"})})
+    with _transport(session, retries=2) as t:
+        with pytest.raises(ClubEloFetchError, match="exceeds limit"):
+            t.get("/Ranking")
+    assert len(session.calls) == 1
+
+    real_import = builtins.__import__
+
+    def no_safe_raw(name, *args, **kwargs):
+        if name == "scrapers.base.safe_raw":
+            raise ImportError("missing on prod")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_safe_raw)
+    assert ce_transport.safe_gunzip(gzip.compress(b"ok", mtime=0), max_bytes=16) == b"ok"
+    with pytest.raises(ValueError, match="exceeds limit"):
+        ce_transport.safe_gunzip(payload, max_bytes=16)

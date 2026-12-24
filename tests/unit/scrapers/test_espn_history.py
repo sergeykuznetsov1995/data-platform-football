@@ -272,8 +272,8 @@ def test_league_with_one_type_over_four_pages_is_written_whole(conn) -> None:
     listed = _ids(*ENG_2015_PAGES)
     assert len(listed) == len(set(listed)) == 380
     assert run.reason == history.IDLE and run.matches == 380 and run.failed == 0
-    # #2142 / #2582: a season is published in batches sized for trino_budget + task timeout.
-    assert run.batches == 10 and history.BATCH_MATCHES == 40
+    # PyIceberg batch size (160 matches) writes 380 matches in 3 batches.
+    assert run.batches == 3 and history.BATCH_MATCHES == 160
     rows = _matches(trino)
     assert set(rows) == set(listed)
     assert all(row["disposition"] == "captured" and row["season_year"] == 2015 for row in rows.values())
@@ -882,23 +882,8 @@ def test_real_history_parallel_workers_write_on_main_thread(conn, tmp_path):
     assert len(workers) == 4
     assert len({id(worker.network) for worker in workers}) == 4
     assert not _summaries(client)
-    from scrapers.espn.pace_store import PaceStore
-    timings = PaceStore(tmp_path / 'pace.sqlite3').rows('write', 0, NOW.timestamp())
-    assert [t['matches'] for t in timings] == [40] * 9 + [20]
-    timing = timings[0]
-    assert timing['step'] == 2
-    assert 0 <= timing['write_seconds'] <= timing['batch_seconds']
-
-
-def test_history_attempt_publication_never_waits_for_the_publish_lock():
-    from types import SimpleNamespace
-
-    calls = []
-    client = SimpleNamespace(ledger=(), flush_attempts=lambda conn, **kwargs: calls.append(kwargs) or 0)
-    runner = SimpleNamespace(client=client, conn=object(), _journalled=0, _workers=(),
-                             _worker_journalled={})
-    history._Runner.flush_journal(runner)
-    assert calls == [dict(blocking=False)]
+    assert not (tmp_path / 'http-attempts.sqlite3').exists()
+    assert not (tmp_path / 'pace.sqlite3').exists()
 
 
 def test_flush_journal_batches_client_and_all_workers_into_one_insert(monkeypatch):
@@ -928,7 +913,7 @@ def test_flush_journal_batches_client_and_all_workers_into_one_insert(monkeypatc
 
 
 def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
-    """#2582: when child_trino_factory/replace_frame are set, _write uses write_ready_batches."""
+    """#2582: when child_trino_factory is set, _write uses write_ready_batches."""
     from types import SimpleNamespace
 
     seen = {}
@@ -944,7 +929,6 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
     monkeypatch.setattr(history, "client_state_dir", lambda _c: None)
 
     factory = object()
-    replace_fn = object()
     trino = object()
     payload = SimpleNamespace(schedule=SimpleNamespace(event_id=1))
     runner = SimpleNamespace(
@@ -952,8 +936,6 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
         client=SimpleNamespace(flush=lambda: None),
         _workers=(),
         child_trino_factory=factory,
-        replace_frame=replace_fn,
-        _pace_store=None,
         flush_journal=lambda: None,
         matches=0,
         batches=0,
@@ -962,16 +944,13 @@ def test_history_write_uses_write_ready_batches_when_configured(monkeypatch):
     history._Runner._write(runner, "uefa.europa", 2016, [payload])
     assert seen["trino"] is trino
     assert seen["child_trino_factory"] is factory
-    assert seen["replace_frame"] is replace_fn
+    assert "replace_frame" not in seen
     assert len(seen["batches"]) == 1 and seen["batches"][0].matches == [payload]
     assert (runner.matches, runner.batches) == (1, 1)
 
 
-def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
-    """save_rows executes one MERGE INTO (upsert and drop+upsert) with 0s TrinoBudget sleep."""
-    from scrapers.espn.trino_budget import BudgetConnection, statement_keys
-    from scrapers.whoscored.trino_budget import TrinoBudget
-
+def test_save_rows_emits_single_merge(conn, tmp_path):
+    """save_rows executes one MERGE INTO (upsert and drop+upsert)."""
     recorded: list[str] = []
 
     class LoggingCursor:
@@ -992,27 +971,14 @@ def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
         def cursor(self):
             return LoggingCursor(conn.cursor())
 
-    now = [1000.0]
-    sleeps: list[float] = []
-    budget = TrinoBudget(
-        tmp_path / "budget",
-        clock=lambda: now[0],
-        sleep=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s)),
-    )
-    bconn = BudgetConnection(LoggingConn(), budget, "iceberg")
+    bconn = LoggingConn()
 
-    # Upsert-only: single MERGE, 0s sleep.
+    # Upsert-only: single MERGE.
     history.save_rows(bconn, [history.QueueRow("eng.1", 2020, 0, history.PENDING, updated_at=NOW, run_id="r1")])
     assert len(recorded) == 1
     assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
-    assert statement_keys(recorded[0]) == {
-        "commit:iceberg.ops.espn_history_queue_v1",
-        "scan:iceberg.ops.espn_history_queue_v1",
-    }
-    assert sleeps == []
 
-    # Advance past 60s window; expand (drop season row + insert type rows) is also 1 MERGE, 0s sleep.
-    now[0] += 61.0
+    # Expand (drop season row + insert type rows) is also 1 MERGE.
     recorded.clear()
     history.save_rows(
         bconn,
@@ -1021,7 +987,6 @@ def test_save_rows_single_merge_avoids_trino_budget_sleep(conn, tmp_path):
     )
     assert len(recorded) == 1
     assert recorded[0].startswith("MERGE INTO iceberg.ops.espn_history_queue_v1")
-    assert sleeps == []
     q = history.load_queue(conn)
     assert ("eng.1", 2020, 0) not in q and ("eng.1", 2020, 1) in q
 
@@ -1043,27 +1008,26 @@ def test_history_caches_duplicate_owners_and_startup_debt_across_batches(conn):
     trino.execute_query = tracked
     run = _run(client, trino, conn)
 
-    assert run.reason == history.IDLE and run.matches == 380 and run.batches == 10
-    # Zero separate duplicate_owners scans; one combined scan for the whole 10-batch type.
+    assert run.reason == history.IDLE and run.matches == 380 and run.batches == 3
+    # Zero separate duplicate_owners scans; one combined scan for the whole 3-batch type.
     assert dup_queries == []
     assert len(combined_queries) == 1
-    # live_debt: 1 inventory/expand check + 1 combined scan + 9 inter-batch checks.
+    # live_debt: 1 inventory/expand check + 1 combined scan + 2 inter-batch checks.
     debt_queries = [q for q in trino.queries if "AS debt" in q]
-    assert len(debt_queries) == 11
+    assert len(debt_queries) == 4
 
 
 def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
     """Combined _build_type_match_state_query executes in DuckDB and uses 1 scan of espn_match."""
     import duckdb
     from scrapers.espn.bronze_schema import BRONZE_DATABASE, MATCH_TABLE, TABLES
-    from scrapers.espn.trino_budget import statement_keys
     from scrapers.espn.trino_manager import EspnTrinoTableManager
 
     mgr = object.__new__(EspnTrinoTableManager)
     sql, params = history._build_type_match_state_query(
         ["eng.1"], NOW, "esp.1", 2020, [10, 20, 30]
     )
-    assert statement_keys(sql) == {"scan:iceberg.bronze.espn_match"}
+    assert sql.count(f"FROM iceberg.{BRONZE_DATABASE}.{MATCH_TABLE}") == 1
 
     db = duckdb.connect(":memory:")
     try:
@@ -1104,8 +1068,9 @@ def test_type_match_state_sql_executes_in_duckdb_and_classifies_single_scan():
         db.close()
 
 
-def test_resumed_closed_season_does_single_espn_match_scan_before_batch_1(conn):
+def test_resumed_closed_season_does_single_espn_match_scan_before_batch_1(conn, monkeypatch):
     """On a resumed tick with cached closed-season metadata, only 1 espn_match scan runs before batch 1."""
+    monkeypatch.setattr(history, "BATCH_MATCHES", 40)
     client, trino = HistoryClient(_eng_2015()), HistoryTrino()
     # Warm raw cache + queue by running 1 batch (stopped after 40 summaries).
     def stop_after_one(key: str) -> None:
