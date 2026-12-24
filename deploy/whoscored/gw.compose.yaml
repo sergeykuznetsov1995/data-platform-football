@@ -6,9 +6,9 @@
 # делится с fbref/sofifa и принадлежит чужому дереву.
 #
 # Образ локально; его расширение байт-в-байт == master scripts/flaresolverr_extended.py
-# (sha256 480a910b3a5390df3303bf8ea5cb91605c634447d5af503863c63c8028586a51,
-# с SAFE ad-tech блоклистом, отключением Component Updater и автоуборкой /tmp и idle-сессий).
-# Предыдущий digest для отката: sha256:6bbc000b4e8151dd44f6c8d9489a06005c06a39d6a35396bf400c3d4cb891a5d
+# (sha256 6d5deb50b4fc6416b42d7f1b095aaec10b536c8ffdb7dd2cb9b04ae809f40a55,
+# с расширенным SAFE ad-tech/telemetry блоклистом, отключением Component Updater и автоуборкой /tmp и idle-сессий).
+# Предыдущий digest для отката: sha256:ea361d2c5e42affba3435791e57fb35be3f2343e53a0dd41ac6ce17c71cf766d
 # direct_only использует POST /v1/xhr — ванильный flaresolverr:v3.4.6 не подходит.
 # Конфигурация (read_only + tmpfs + user 1000) зеркалит рабочий контейнер.
 #
@@ -19,7 +19,7 @@ name: whoscored-gw
 
 services:
   whoscored_flaresolverr:
-    image: 127.0.0.1:5000/ws954/flaresolverr-whoscored@sha256:ea361d2c5e42affba3435791e57fb35be3f2343e53a0dd41ac6ce17c71cf766d
+    image: 127.0.0.1:5000/ws954/flaresolverr-whoscored@sha256:5ee727215b10a8bef91370eacf811d46b034f724fbaa7e8e869576e57582d684
     pull_policy: never
     container_name: whoscored_flaresolverr
     read_only: true
