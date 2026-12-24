@@ -891,7 +891,6 @@ def test_replay_finalize_rejects_not_available_only(backfill, tmp_path):
 def _write_backfill_report(tmp_path, monkeypatch, ts_nodash, report):
     report_path = tmp_path / f"whoscored_backfill_{ts_nodash}.json"
     report_path.write_text(json.dumps(report), encoding="utf-8")
-    orig_path = backfill_path = None
     monkeypatch.setattr(
         "dag_backfill_whoscored.Path",
         lambda raw: report_path if str(raw) == f"/tmp/whoscored_backfill_{ts_nodash}.json" else __import__("pathlib").Path(raw),
@@ -902,8 +901,8 @@ def _write_backfill_report(tmp_path, monkeypatch, ts_nodash, report):
 def test_backfill_tasks_attach_noise_filtering_callbacks(backfill):
     chunk = _bash("run_backfill_chunk")
     finalize = _python("finalize_chunk")
-    assert chunk._init_kwargs["on_failure_callback"] is backfill._backfill_chunk_on_failure
-    assert finalize._init_kwargs["on_failure_callback"] is backfill._finalize_chunk_on_failure
+    assert chunk.on_failure_callback is backfill._backfill_chunk_on_failure
+    assert finalize.on_failure_callback is backfill._finalize_chunk_on_failure
 
 
 def test_backfill_chunk_on_failure_suppresses_routine_retryable_only(

@@ -313,7 +313,6 @@ with DAG(
         # #1481 took 5 min median, 32 min max end to end.
         execution_timeout=CHUNK_TIMEOUT,
         retries=0,
-        on_failure_callback=_backfill_chunk_on_failure,
     )
 
     finalize = PythonOperator(
@@ -322,7 +321,6 @@ with DAG(
         templates_dict={"result_path": RESULT_PATH},
         trigger_rule="all_done",
         retries=0,
-        on_failure_callback=_finalize_chunk_on_failure,
     )
 
     cooldown = PythonSensor(
@@ -362,6 +360,11 @@ with DAG(
         trigger_rule="all_done",
         retries=0,
     )
+
+    # Attach noise-filtering failure callbacks after construction so the
+    # existing BashOperator Jinja template stays untouched in the diff.
+    run_chunk.on_failure_callback = _backfill_chunk_on_failure
+    finalize.on_failure_callback = _finalize_chunk_on_failure
 
     # Both all_done finalizers hang off the branch as well, so the unchosen
     # path is skipped outright instead of running on a skipped producer.
