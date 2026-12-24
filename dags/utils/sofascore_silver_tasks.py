@@ -1120,6 +1120,11 @@ def build_audit_counters_queries(
         if bronze_seasons
         else ""
     )
+    join_season_on = (
+        f"\n AND m.bronze_season IN ({_sql_in(bronze_seasons)})"
+        if bronze_seasons
+        else ""
+    )
     where_p = (
         f"WHERE p.bronze_season IN ({_sql_in(bronze_seasons)})\n  AND m.match_id IS NULL"
         if bronze_seasons
@@ -1133,7 +1138,7 @@ def build_audit_counters_queries(
             f"FROM {SILVER_SCHEMA_FQN}.sofascore_match_player_stats p\n"
             f"LEFT JOIN {SILVER_SCHEMA_FQN}.sofascore_matches m\n"
             "  ON m.bronze_season = p.bronze_season\n"
-            " AND m.match_id = p.match_id\n"
+            f" AND m.match_id = p.match_id{join_season_on}\n"
             f"{where_p}"
         ),
         "player_ratings_fallback": (

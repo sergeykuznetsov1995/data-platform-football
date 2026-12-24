@@ -629,3 +629,28 @@ def test_staged_wave_completeness_guard_oom_split_and_scoped_canary(tmp_path):
         cur, cfg, ref_spec, render_sql=render, current_signal=('s1', 10), run_id='u3',
         force_rebuild=True,
     ) == 1
+
+    # Scoped canary refuses schema drift without wiping out-of-scope partitions.
+    class DriftCursor(StagedCursor):
+        def _answer(self, sql: str):
+            if 'information_schema.columns' in sql:
+                if "table_name = 'sofascore_matches_schema_probe'" in sql:
+                    return [('bronze_season', 'varchar'), ('match_id', 'bigint'), ('new_col', 'varchar')]
+                return [('bronze_season', 'varchar'), ('match_id', 'bigint')]
+            return super()._answer(sql)
+
+    drift_cur = DriftCursor()
+    drift_cur.tables.add('sofascore_matches')
+    drift_cur.state = [
+        {'table_name': 'sofascore_matches', 'partition_key': '["2425"]', 'signal_hash': 'h2', 'signal_rows': 105, 'sql_sha': 'old'},
+        {'table_name': 'sofascore_matches', 'partition_key': '["2526"]', 'signal_hash': 'h3', 'signal_rows': 50, 'sql_sha': 'old'},
+    ]
+    with pytest.raises(RuntimeError, match='schema drift detected during scoped build'):
+        runner.build_partitioned_table(
+            drift_cur, cfg, spec, render_sql=render,
+            target_signals={('2425',): ('h2', 105), ('2526',): ('h3', 50)},
+            run_id='r6', scope_keys=[('2526',)],
+        )
+    assert 'sofascore_matches_schema_probe' not in drift_cur.tables
+    assert not any(s.startswith('CREATE OR REPLACE TABLE iceberg.silver.sofascore_matches') for s in drift_cur.sql)
+    assert not any(s.startswith('DELETE FROM iceberg.silver.sofascore_matches') for s in drift_cur.sql)

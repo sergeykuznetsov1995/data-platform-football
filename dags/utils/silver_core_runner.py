@@ -890,22 +890,40 @@ def _build_partition_wave(
 
 
 def _output_matches_table(cur, cfg: SilverSourceConfig, spec: SilverTableSpec, empty_select: str) -> bool:
-    """Return True if live physical table columns match ``DESCRIBE OUTPUT`` (when supported)."""
-    desc_rows = _run(cur, f'DESCRIBE OUTPUT ({empty_select})')
-    if not desc_rows or len(desc_rows[0]) < 5:
-        return True
-    expected = [(r[0], re.sub(r'\bvarchar\(\d+\)', 'varchar', str(r[4]))) for r in desc_rows]
+    """Return True if live physical table columns match a ``WITH NO DATA`` probe."""
     catalog, schema_name = cfg.schema.split('.')
-    actual_rows = _run(cur, (
-        'SELECT column_name, data_type\n'
-        f'FROM {catalog}.information_schema.columns\n'
-        f'WHERE table_schema = {_str(schema_name)}\n'
-        f'  AND table_name = {_str(spec.table_name)}\n'
-        'ORDER BY ordinal_position'
-    ))
-    if not actual_rows:
+    probe_name = f'{spec.table_name}_schema_probe'
+    probe_rel = f'{cfg.schema}.{probe_name}'
+    _run(cur, f'DROP TABLE IF EXISTS {probe_rel}')
+    succeeded = False
+    try:
+        _run(cur, (
+            f'CREATE TABLE {probe_rel}\n'
+            "WITH (format = 'PARQUET')\n"
+            f'AS\n{empty_select}\nWITH NO DATA'
+        ))
+        col_sql = (
+            'SELECT column_name, data_type\n'
+            f'FROM {catalog}.information_schema.columns\n'
+            f'WHERE table_schema = {_str(schema_name)}\n'
+            '  AND table_name = {tbl}\n'
+            'ORDER BY ordinal_position'
+        )
+        expected_rows = _run(cur, col_sql.format(tbl=_str(probe_name)))
+        actual_rows = _run(cur, col_sql.format(tbl=_str(spec.table_name)))
+        succeeded = True
+    finally:
+        _drop_stage_best_effort(cur, probe_rel, ignore_all=not succeeded)
+    if (
+        not expected_rows
+        or not actual_rows
+        or len(expected_rows[0]) < 2
+        or len(actual_rows[0]) < 2
+    ):
         return True
-    return [tuple(r) for r in actual_rows] == expected
+    expected = [(str(r[0]), re.sub(r'\bvarchar\(\d+\)', 'varchar', str(r[1]))) for r in expected_rows]
+    actual = [(str(r[0]), re.sub(r'\bvarchar\(\d+\)', 'varchar', str(r[1]))) for r in actual_rows]
+    return actual == expected
 
 
 def build_partitioned_table(

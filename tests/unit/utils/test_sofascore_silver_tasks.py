@@ -471,6 +471,7 @@ class TestReconciliationAndParity:
         res = mod.reconcile_sofascore_silver_with_bronze(params={})
         assert res["status"] == "success"
         assert orphan_queries and "'1314'" in orphan_queries[0]
+        assert "m.bronze_season IN ('1314'" in orphan_queries[0]
         assert res["audit_counters"]["legacy_orphan_player_stats"] == {
             "orphan_rows": 42,
             "orphan_matches": 3,
