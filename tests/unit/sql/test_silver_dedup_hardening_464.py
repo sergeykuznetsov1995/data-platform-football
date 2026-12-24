@@ -38,8 +38,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SILVER_DIR = PROJECT_ROOT / "dags" / "sql" / "silver"
 
 UNDERSTAT_PM_SQL = SILVER_DIR / "understat_player_match_aggregate.sql"
-SOFASCORE_PS_SQL = SILVER_DIR / "sofascore_player_season_aggregate.sql"
-SOFASCORE_TM_SQL = SILVER_DIR / "sofascore_team_match.sql"
 MATCHHISTORY_ODDS_SQL = SILVER_DIR / "matchhistory_match_odds.sql"
 
 pytestmark = pytest.mark.unit
@@ -217,38 +215,6 @@ class TestUnderstatShotsDedupStructure:
         for _, order in shot_windows:
             assert _TIEBREAKER.search(order), (
                 f"shots dedup lacks deterministic tiebreaker (#464): {order!r}"
-            )
-
-
-class TestSofascoreSeasonCanonicalDedup:
-    def test_canonical_rn_window_present(self):
-        body = _strip_comments(_read(SOFASCORE_PS_SQL))
-        canonical_windows = [(p, o) for p, o in _windows(_read(SOFASCORE_PS_SQL))
-                             if "canonical_id" in p.lower()]
-        assert canonical_windows, (
-            "sofascore_player_season needs a ROW_NUMBER PARTITION BY "
-            "canonical_id, league, season after the xref_player JOIN (#464)"
-        )
-        assert re.search(r"WHERE\s+canonical_rn\s*=\s*1", body, re.IGNORECASE), (
-            "canonical dedup window not filtered with WHERE canonical_rn = 1"
-        )
-
-
-class TestSofascoreTeamScheduleDedup:
-    def test_schedule_dim_not_select_distinct(self):
-        body = _strip_comments(_read(SOFASCORE_TM_SQL))
-        # schedule_dim must dedup by game_id, not rely on SELECT DISTINCT
-        assert not re.search(
-            r"schedule_dim\s+AS\s*\(\s*SELECT\s+DISTINCT", body, re.IGNORECASE), (
-            "schedule_dim still uses SELECT DISTINCT — two snapshots of one "
-            "game_id with different scores (live 0:0 vs final) both survive (#464)"
-        )
-        game_windows = [(p, o) for p, o in _windows(_read(SOFASCORE_TM_SQL))
-                        if re.search(r"\bgame_id\b", p, re.IGNORECASE)]
-        assert game_windows, "no PARTITION BY game_id dedup window in schedule_dim (#464)"
-        for _, order in game_windows:
-            assert _TIEBREAKER.search(order), (
-                f"schedule_dim dedup lacks deterministic tiebreaker (#464): {order!r}"
             )
 
 

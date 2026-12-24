@@ -122,15 +122,11 @@ logger = logging.getLogger(__name__)
 SILVER_E4_TRANSFORMS = [
     # match_cards / match_substitutions were folded into the Gold facts (#382),
     # which were in turn superseded by gold.fct_match_timeline (#448).
+    # Legacy sofascore_player_ratings was retired in #2827 (SofaScore Silver C1).
     (
         'matchhistory_match_odds',
         'dags/sql/silver/matchhistory_match_odds.sql',
         'matchhistory_match_odds',
-    ),
-    (
-        'sofascore_player_ratings',
-        'dags/sql/silver/sofascore_player_ratings.sql',
-        'sofascore_player_ratings',
     ),
 ]
 
@@ -162,10 +158,7 @@ GOLD_E4_PARTITION_COLUMNS = ['league', 'season']
 #
 # NB: a present-but-stale Bronze is still treated as a normal upstream;
 # this guard only addresses the "table simply does not exist" race.
-OPTIONAL_BRONZE_FOR_E4_SILVER: Dict[str, str] = {
-    # silver task_id -> bronze table name (in iceberg.bronze.*)
-    'sofascore_player_ratings': 'sofascore_player_ratings',
-}
+OPTIONAL_BRONZE_FOR_E4_SILVER: Dict[str, str] = {}
 
 
 # ---------------------------------------------------------------------------

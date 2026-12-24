@@ -45,34 +45,27 @@ class TestCheckCounts:
     """Per-table check counts must match the contract documented in e3_dq.py."""
 
     def test_silver_e3_total_check_count(self):
-        """Silver builders compose 7 sub-builders = 35 standard checks.
+        """Silver builders compose 3 sub-builders = 17 standard checks.
 
         whoscored_events_spadl (8 standard + one custom ratio check in DAG) +
-        whoscored_team_match (T6.3) +
-        understat_team_match (T6.2) + sofascore_player_profile +
-        sofascore_league_table (6, #702) + sofascore_team_match (T6.4) +
-        sofascore_shots (3, #602). Legacy espn_lineup (4) was removed in #2708.
-        The 3 *_team_season rollups migrated to Gold in #370 (their
-        PK-uniqueness DQ now lives in validate_gold_quality).
-        Bump this number whenever a builder is added to
-        ``build_silver_e3_checks``.
+        whoscored_team_match (4, T6.3) + understat_team_match (5, T6.2).
+        Legacy espn_lineup (4) was removed in #2708; legacy pre-charter
+        sofascore Silver checks (18) were retired in #2827.
         """
         checks = e3_dq.build_silver_e3_checks()
-        assert len(checks) == 35, (
-            f"Silver E3 expected 35 checks, got {len(checks)}: "
+        assert len(checks) == 17, (
+            f"Silver E3 expected 17 checks, got {len(checks)}: "
             f"{[c.name for c in checks]}"
         )
 
-    def test_sofascore_league_table_dq_uses_declared_natural_key(self):
-        checks = [
-            c for c in e3_dq.build_silver_e3_checks()
-            if c.params.get("table") == "iceberg.silver.sofascore_league_table"
+    def test_legacy_sofascore_silver_checks_removed(self):
+        checks = e3_dq.build_silver_e3_checks()
+        sofascore_tables = [
+            c.params.get("table")
+            for c in checks
+            if str(c.params.get("table", "")).startswith("iceberg.silver.sofascore_")
         ]
-        duplicate = next(c for c in checks if c.kind == "no_duplicates")
-        nulls = next(c for c in checks if c.kind == "no_nulls")
-        expected_key = ["league", "season", "standing_scope", "team_key"]
-        assert duplicate.params["pk"] == expected_key
-        assert nulls.params["cols"][:4] == expected_key
+        assert sofascore_tables == []
 
     def test_silver_whoscored_events_spadl_count(self):
         """whoscored_events_spadl has 8 registry checks; its scale-aware
@@ -158,13 +151,9 @@ class TestCheckCounts:
         assert len(fct_lineup) == 12
 
     def test_build_all_e3_checks_total(self):
-        """35 silver + 34 gold = 69 total E3 standard DQ checks.
-
-        Bump when either ``build_silver_e3_checks`` (35) or
-        ``build_gold_e3_checks`` (34) gains a builder.
-        """
+        """17 silver + 34 gold = 51 total E3 standard DQ checks."""
         all_checks = e3_dq.build_all_e3_checks()
-        assert len(all_checks) == 69
+        assert len(all_checks) == 51
 
 
 # ===========================================================================
@@ -583,25 +572,7 @@ class TestOrphanAndCoverageGuards:
 
 
 class TestSofaScoreShotsAndAudit:
-    """issue #602: SofaScore shotmap projection + cross-source shot audit."""
-
-    def test_sofascore_shots_check_count(self):
-        """silver.sofascore_shots: no_duplicates + no_nulls + row_count = 3."""
-        checks = [
-            c for c in e3_dq.build_silver_e3_checks()
-            if c.params.get("table") == "iceberg.silver.sofascore_shots"
-        ]
-        assert len(checks) == 3, [c.name for c in checks]
-
-    def test_sofascore_shots_pk_is_error(self):
-        checks = e3_dq.build_silver_e3_checks()
-        pk = next(
-            c for c in checks
-            if c.kind == "no_duplicates"
-            and c.params.get("table") == "iceberg.silver.sofascore_shots"
-        )
-        assert pk.severity == "ERROR"
-        assert pk.params["pk"] == ["match_id", "shot_id"]
+    """issue #602 / #2827: Gold cross-source shot audit stays intact after legacy Silver cleanup."""
 
     def test_fct_shot_audit_check_count(self):
         """gold.fct_shot_audit: no_duplicates + no_nulls + coverage + divergence = 4."""

@@ -127,18 +127,9 @@ committed_state_dq:
     - bronze.sofascore_cup_trees
     - bronze.sofascore_participants
     - bronze.sofascore_referee_profile
-    - silver.sofascore_league_table
-    - silver.sofascore_player_match_aggregate
-    - silver.sofascore_team_match
-    - silver.sofascore_shots
-    - silver.sofascore_venue
-    - silver.sofascore_player_profile
-    - silver.sofascore_player_season_aggregate
     - gold.fct_sofascore_team_match_post_shot_xg
-  # Materialized by E4 after this E3 gate. dags/utils/e4_dq.py owns its
-  # equivalent no_duplicates check on the same declared natural key.
-  later_stage_duplicate_tables:
-    - silver.sofascore_player_ratings
+  # Legacy silver.sofascore_* tables retired in #2827 (SofaScore Silver C1).
+  later_stage_duplicate_tables: []
 
 # Silver SQL and committed-state DQ reference both legacy and source-key Bronze
 # columns. The writers create this nullable superset so a fresh Iceberg catalog
@@ -192,7 +183,7 @@ tables:
       - dags/scripts/run_sofascore_scraper.py#_run_season_capture_engine
       - dags/scripts/run_sofascore_schedule_refresh.py#write_schedule_rows
     production_write_status: raw replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [silver.xref_match, silver.sofascore_team_match, silver.sofascore_shots]
+    downstream: [silver.xref_match]
 
   bronze.sofascore_league_table:
     grain: one team in one total standings block
@@ -201,7 +192,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_season_capture_engine
     production_write_status: raw replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [silver.sofascore_league_table]
+    downstream: []
 
   bronze.sofascore_rounds:
     grain: one round in one competition season partition
@@ -402,7 +393,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.sofascore_player_ratings]
+    downstream: []
 
   bronze.sofascore_event_player_stats:
     grain: one player statistics block in one event
@@ -421,7 +412,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.sofascore_player_match_aggregate]
+    downstream: []
 
   bronze.sofascore_match_stats:
     grain: one statistic key in one event period
@@ -441,7 +432,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.sofascore_team_match]
+    downstream: []
 
   bronze.sofascore_event_shotmap:
     grain: one shot in one event
@@ -460,7 +451,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.sofascore_shots]
+    downstream: []
 
   bronze.sofascore_venue:
     grain: one observed venue in one event
@@ -478,7 +469,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_match_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified budget
-    downstream: [silver.sofascore_venue]
+    downstream: []
 
   bronze.sofascore_match_capture_status:
     grain: one compatibility endpoint-state projection per event
@@ -506,7 +497,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_player_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [silver.sofascore_player_profile]
+    downstream: []
 
   bronze.sofascore_player_universe:
     grain: one registered or match-observed player in one competition season
@@ -538,88 +529,7 @@ tables:
     partition_columns: [league, season]
     materialized_by: dags/scripts/run_sofascore_scraper.py#_run_player_capture
     production_write_status: replay/no-op wired; paid live capture fails closed pending verified provider meter
-    downstream: [silver.sofascore_player_season_aggregate]
-
-  silver.sofascore_league_table:
-    grain: one team in one legacy total standings snapshot
-    natural_key: [league, season, standing_scope, team_key]
-    required_columns: [team_key, team_id, team_name, played, wins, draws, losses, goals_for, goals_against, goal_diff, points, group_id, standing_scope, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_standings]
-
-  silver.sofascore_player_ratings:
-    grain: one resolved player rating in one event
-    natural_key: [match_id_canonical, player_id_canonical, league, season]
-    required_columns:
-      - match_id_canonical
-      - player_id_canonical
-      - rating
-      - source
-      - source_version
-      - league
-      - season
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e4.py#SILVER_E4_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_match_rating]
-
-  silver.sofascore_player_match_aggregate:
-    grain: one played player statistics row in one event
-    natural_key: [match_id, player_id, league, season]
-    required_columns: [match_id, player_id, team_id, is_starter, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_player_match, gold.fct_lineup]
-
-  silver.sofascore_team_match:
-    grain: one team in one event
-    natural_key: [match_id, team_id, league, season]
-    required_columns: [match_id, team_id, opponent_id, is_home, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_team_match]
-
-  silver.sofascore_shots:
-    grain: one canonicalized SofaScore shot
-    natural_key: [match_id, shot_id]
-    required_columns: [match_id, shot_id, team_id, xg, shot_source, league, season]
-    allowed_values:
-      shot_source: [sofascore_v1]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_shot, gold.fct_shot_audit]
-
-  silver.sofascore_venue:
-    grain: one venue observed in one competition season
-    natural_key: [league, season, stadium]
-    required_columns: [stadium, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.dim_venue]
-
-  silver.sofascore_player_profile:
-    grain: one player profile snapshot in one competition season
-    natural_key: [player_id, league, season]
-    required_columns: [player_id, player_name, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.dim_player, gold.dim_player_attributes]
-
-  silver.sofascore_player_season_aggregate:
-    grain: one player in one competition season
-    natural_key: [canonical_id, league, season]
-    required_columns: [canonical_id, league, season]
-    partition_columns: [league, season]
-    materialized_by: dags/dag_transform_e3.py#SILVER_E3_TRANSFORMS
-    production_write_status: transform active over existing Bronze
-    downstream: [gold.fct_player_season_stats]
+    downstream: []
 
   gold.fct_sofascore_team_match_post_shot_xg:
     grain: one team in one two-team match with complete SofaScore xGOT
@@ -640,7 +550,7 @@ tables:
       metric_definition: [sum_shotmap_xgot_on_target]
     partition_columns: [league, season]
     materialized_by: dags/dag_transform_e3.py#GOLD_E3_TRANSFORMS
-    production_write_status: transform active over silver.sofascore_shots
+    production_write_status: transform active over retired legacy silver.sofascore_shots (Gold frozen #2676)
     downstream: [source-explicit goalkeeper and finishing models]
 
 endpoints:
@@ -752,7 +662,7 @@ endpoints:
     preserved_arrays: [/standings, /standings/*/rows]
     normalized_cardinality_paths: [/standings/*/rows]
     required_json_paths: [/standings]
-    destination: [bronze.sofascore_league_table, silver.sofascore_league_table]
+    destination: [bronze.sofascore_league_table]
     grain: one team in one total standings block
     natural_key: [source_season_id, group_name, team_id]
     empty_semantics: a schema-valid empty standings array or source 404 is legitimate for cups
@@ -770,7 +680,6 @@ endpoints:
       - bronze.sofascore_events
       - bronze.sofascore_event_participants
       - bronze.sofascore_venue
-      - silver.sofascore_venue
     grain: one event plus two participant projections and optional venue
     natural_key: [event_id]
     empty_semantics: never legitimate for a scheduled event
@@ -789,8 +698,6 @@ endpoints:
       - bronze.sofascore_lineups
       - bronze.sofascore_player_ratings
       - bronze.sofascore_event_player_stats
-      - silver.sofascore_player_ratings
-      - silver.sofascore_player_match_aggregate
     grain: one listed player per event side; statistics is a second projection
     natural_key: [event_id, player_id]
     empty_semantics: legitimate only when the source returns a valid empty lineup payload
@@ -805,7 +712,7 @@ endpoints:
     preserved_arrays: [/statistics, /statistics/*/groups, /statistics/*/groups/*/statisticsItems]
     normalized_cardinality_paths: [/statistics/*/groups/*/statisticsItems]
     required_json_paths: [/statistics]
-    destination: [bronze.sofascore_match_stats, silver.sofascore_team_match]
+    destination: [bronze.sofascore_match_stats]
     grain: one statistic key per event period
     natural_key: [event_id, period, stat_group, statistic_key]
     empty_semantics: legitimate for a structurally valid empty endpoint response
@@ -836,7 +743,6 @@ endpoints:
     required_json_paths: [/shotmap]
     destination:
       - bronze.sofascore_event_shotmap
-      - silver.sofascore_shots
       - gold.fct_sofascore_team_match_post_shot_xg
     grain: one shot
     natural_key: [event_id, shot_id]
@@ -939,7 +845,7 @@ endpoints:
     raw_collection: player
     preserved_arrays: []
     required_json_paths: [/player/id]
-    destination: [bronze.sofascore_player_profile, silver.sofascore_player_profile]
+    destination: [bronze.sofascore_player_profile]
     grain: one player profile snapshot
     natural_key: [player_id]
     empty_semantics: never legitimate for a player in the resolved universe
@@ -953,7 +859,7 @@ endpoints:
     raw_collection: statistics
     preserved_arrays: []
     required_json_paths: [/statistics]
-    destination: [bronze.sofascore_player_season_stats, silver.sofascore_player_season_aggregate]
+    destination: [bronze.sofascore_player_season_stats]
     grain: one player in one tournament season
     natural_key: [source_season_id, player_id]
     empty_semantics: a schema-valid missing/null statistics object is legitimate for players without an aggregate

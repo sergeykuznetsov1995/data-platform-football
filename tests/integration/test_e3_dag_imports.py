@@ -122,9 +122,9 @@ class TestE3DagImports:
                 f"Top-level task {tid!r} missing. Tasks: {sorted(task_ids)}"
             )
 
-        # TaskGroup-prefixed silver_e3 (sofascore_shots added in #602;
-        # legacy espn_lineup/espn_matchsheet removed in #2708)
-        for suffix in ("whoscored_events_spadl", "whoscored_lineup", "sofascore_shots"):
+        # TaskGroup-prefixed silver_e3 (legacy espn_* removed in #2708;
+        # legacy pre-charter sofascore_* retired in #2827)
+        for suffix in ("whoscored_events_spadl", "whoscored_lineup"):
             present = any(
                 tid == f"silver_e3.{suffix}" or tid.endswith(f".{suffix}")
                 for tid in task_ids
@@ -132,7 +132,17 @@ class TestE3DagImports:
             assert present, (
                 f"silver_e3 task {suffix!r} missing. Tasks: {sorted(task_ids)}"
             )
-        for retired in ("espn_lineup", "espn_matchsheet"):
+        for retired in (
+            "espn_lineup",
+            "espn_matchsheet",
+            "sofascore_player_season_aggregate",
+            "sofascore_player_match_aggregate",
+            "sofascore_player_profile",
+            "sofascore_team_match",
+            "sofascore_shots",
+            "sofascore_league_table",
+            "sofascore_venue",
+        ):
             assert f"silver_e3.{retired}" not in task_ids
 
         # TaskGroup-prefixed gold_e3 (fct_shot_audit added in #602)
@@ -158,7 +168,6 @@ class TestE3DagImports:
         for tid in (
             "silver_e3.whoscored_events_spadl",
             "silver_e3.whoscored_lineup",
-            "silver_e3.sofascore_shots",
             "gold_e3.fct_event",
             "gold_e3.fct_shot",
             "gold_e3.fct_shot_audit",

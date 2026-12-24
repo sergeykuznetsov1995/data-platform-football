@@ -71,20 +71,7 @@ class _ScalarCursor:
             self.value = self.connection.values.popleft()
         elif "CASE WHEN COUNT(*) = 0" in sql:
             self.value = self.connection.coverage
-        elif (
-            "SELECT COUNT(DISTINCT player_id)" in sql
-            or (
-                "SELECT COUNT(*) FROM "
-                "iceberg.silver.sofascore_player_match_aggregate WHERE league ="
-                in sql
-                and "minutes_played > 0" in sql
-            )
-            or (
-                "SELECT COUNT(*) FROM "
-                "iceberg.silver.sofascore_player_match_aggregate ss WHERE ss.league ="
-                in sql
-            )
-        ):
+        elif "SELECT COUNT(DISTINCT player_id)" in sql:
             self.value = 1
         else:
             self.value = 0
@@ -714,12 +701,8 @@ def test_partition_sql_contract_contains_all_hard_gates_and_is_injection_safe():
     } <= names
     assert "required_endpoint_completeness" in names
     assert "adult_men_gender_tripwire" in names
-    assert "player_profile_coverage" in names
-    assert "player_rating_coverage" in names
-    assert "silver_gold_attach_rate" in names
     assert "player_profile_expected_universe_nonempty" in names
-    assert "player_rating_expected_appearances_nonempty" in names
-    assert "silver_gold_expected_candidates_nonempty" in names
+    assert not any("iceberg.silver.sofascore_" in q.sql.lower() for q in queries)
     assert any(name.startswith("duplicate_natural_key[") for name in names)
     assert any(name.startswith("null_natural_key[") for name in names)
     ops_manifest = next(
@@ -732,10 +715,6 @@ def test_partition_sql_contract_contains_all_hard_gates_and_is_injection_safe():
     assert "FROM iceberg.ops.sofascore_capture_manifest" in ops_manifest.sql
     assert "freshness_key" in ops_manifest.sql
     assert "HAVING COUNT(*) > 1" in ops_manifest.sql
-    profile_query = next(
-        query for query in queries if query.name == "player_profile_coverage"
-    )
-    assert "bronze.sofascore_player_universe" in profile_query.sql
     schedule_season_query = next(
         query for query in queries if query.name == "schedule_season_mismatches"
     )
@@ -749,38 +728,12 @@ def test_partition_sql_contract_contains_all_hard_gates_and_is_injection_safe():
     assert "CAST(source_season_id AS varchar)" not in event_season_query.sql
     assert "TRY_CAST(season_id AS double)" in event_season_query.sql
     assert {
-        query.name: query.expected_value
-        for query in queries
-        if query.name
-        in {
-            "player_profile_coverage",
-            "player_rating_coverage",
-            "silver_gold_attach_rate",
-        }
-    } == {
-        "player_profile_coverage": 0.95,
-        "player_rating_coverage": 0.95,
-        "silver_gold_attach_rate": 0.95,
-    }
-    assert {
         query.name: (query.expected_value, query.comparator)
         for query in queries
         if query.name.endswith("_nonempty")
     } == {
         "player_profile_expected_universe_nonempty": (1, "gte"),
-        "player_rating_expected_appearances_nonempty": (1, "gte"),
-        "silver_gold_expected_candidates_nonempty": (1, "gte"),
     }
-    assert all(
-        "THEN 0e0" in query.sql
-        for query in queries
-        if query.name
-        in {
-            "player_profile_coverage",
-            "player_rating_coverage",
-            "silver_gold_attach_rate",
-        }
-    )
     with pytest.raises(ValueError):
         build_partition_dq_queries("ENG'; DROP TABLE x; --", "2526", 17, 76986)
 
@@ -894,9 +847,6 @@ def test_partition_sql_references_only_materialized_contract_tables():
     )
     allowed = set(contract["tables"]) | {
         "ops.sofascore_capture_manifest",
-        "silver.xref_match",
-        "silver.xref_player",
-        "gold.fct_lineup",
     }
     assert table_refs <= allowed
     assert {
@@ -1013,13 +963,13 @@ def test_committed_partition_dq_executes_every_gate_and_closes_cursors():
     assert all(check["passed"] for check in result["results"])
 
 
-def test_committed_partition_dq_enforces_rating_threshold():
+def test_committed_partition_dq_enforces_completeness_threshold():
     connection = _ScalarConnection(
         overrides={
-            "END FROM iceberg.silver.sofascore_player_match_aggregate ": 0.949,
+            "FROM expected x LEFT JOIN": 1,
         }
     )
-    with pytest.raises(SofaScoreDQViolation, match="player_rating_coverage"):
+    with pytest.raises(SofaScoreDQViolation, match="required_endpoint_completeness"):
         run_committed_partition_dq(
             ActiveRegistryPartition("ENG-Premier League", "2526", 17, 76986),
             connection,
@@ -1030,8 +980,6 @@ def test_committed_partition_dq_rejects_empty_expected_universe():
     connection = _ScalarConnection(
         overrides={
             "SELECT COUNT(DISTINCT player_id)": 0,
-            "SELECT COUNT(*) FROM iceberg.silver.sofascore_player_match_aggregate WHERE": 0,
-            "SELECT COUNT(*) FROM iceberg.silver.sofascore_player_match_aggregate ss WHERE": 0,
         }
     )
 

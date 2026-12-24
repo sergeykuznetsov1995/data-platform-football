@@ -86,8 +86,6 @@ def phase_xref(fbref_control_run_id):
 def phase_silver(fbref_control_run_id):
     from utils.silver_tasks import run_silver_transform
     for sql, table in [
-        ('dags/sql/silver/sofascore_player_ratings.sql', 'sofascore_player_ratings'),
-        ('dags/sql/silver/sofascore_shots.sql', 'sofascore_shots'),
         ('dags/sql/silver/understat_shots.sql', 'understat_shots'),
     ]:
         r = run_silver_transform(

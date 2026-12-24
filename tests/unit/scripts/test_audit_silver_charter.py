@@ -208,8 +208,8 @@ class TestFotmobCoreSchema:
         assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
 
     def test_other_sources_keep_league_season_and_bare_id_rules(self):
-        # The FotMob rules must not weaken the charter for any other source.
-        found = _schema('sofascore_shots', [('shot_id', 'bigint'),
+        # The FotMob rules must not weaken the charter for any non-core source.
+        found = _schema('understat_shots', [('shot_id', 'bigint'),
                                             ('_silver_created_at', 'timestamp(6)')])
         rules = {(f['rule'], f['sev']) for f in found}
         assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
@@ -239,15 +239,15 @@ class TestFotmobCoreLayerA:
         assert mod.audit_file(f, cores) == []
 
     def test_non_fotmob_naming_rule_unchanged(self, tmp_path):
-        f = tmp_path / 'sofascore_standings.sql'
-        f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_standings\n')
+        f = tmp_path / 'understat_standings.sql'
+        f.write_text('SELECT 1 AS x FROM iceberg.bronze.understat_standings\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref; other sources opt in with their own schema file.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn', 'fbref'}
+        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref, #2827 SofaScore.
+        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn', 'fbref', 'sofascore'}
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo', 'espn', 'fbref'):
+        for src in ('fotmob', 'clubelo', 'espn', 'fbref', 'sofascore'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -324,8 +324,8 @@ class TestClubeloCoreLayerA:
         assert mod.has_unsanctioned_error('clubelo_extra', found)
 
     def test_non_registered_sources_keep_naming_rule(self, tmp_path):
-        f = tmp_path / 'sofascore_clubs.sql'
-        f.write_text('SELECT 1 AS x FROM iceberg.bronze.sofascore_league_table\n')
+        f = tmp_path / 'understat_clubs.sql'
+        f.write_text('SELECT 1 AS x FROM iceberg.bronze.understat_clubs\n')
         assert [f_['rule'] for f_ in mod.audit_file(f, {'clubelo': _CLUBELO_CORE})] == ['R5']
 
 
@@ -470,3 +470,86 @@ class TestEspnCoreLayerA:
         espn_only = mod.filter_sql_files(files, source='espn')
         assert [f.name for f in espn_only] == ['espn_matches.sql', 'espn_match_plays.sql']
         assert mod.filter_sql_files([tmp_path / 'fotmob_matches.sql.j2'], source='espn') == []
+
+
+# ---- Charter §8: SofaScore core schema (#2827) ------------------------------
+
+_SOFASCORE_CORE = mod.load_core_schemas()['sofascore']
+
+
+def _sofascore_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared SofaScore Silver table."""
+    spec = _SOFASCORE_CORE['tables'][table]
+    cols = [(c['name'], c['type'].lower()) for c in spec['columns']]
+    cols += [(r['name'], r.get('type', 'VARCHAR').lower()) for r in spec.get('raw_json', [])]
+    cols += [(c['name'], c['type'].lower()) for c in _SOFASCORE_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestSofascoreCoreSchema:
+    """Layer B against the real 18-table SofaScore schema (#2827)."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'sofascore': _SOFASCORE_CORE})
+
+    def test_all_18_declared_tables_clean(self):
+        assert len(_SOFASCORE_CORE['tables']) == 18
+        for table in _SOFASCORE_CORE['tables']:
+            assert self._schema(table, _sofascore_cols(table)) == [], table
+
+    def test_source_ids_do_not_trip_s3(self):
+        assert self._schema('sofascore_matches', _sofascore_cols('sofascore_matches')) == []
+        assert self._schema('sofascore_referee_profiles', _sofascore_cols('sofascore_referee_profiles')) == []
+
+    def test_missing_context_or_silver_created_at_is_error(self):
+        cols = _sofascore_cols('sofascore_matches', drop=('source_season_id',))
+        rules = {(f['rule'], f['sev']) for f in self._schema('sofascore_matches', cols)}
+        assert ('S1', 'ERROR') in rules and ('S4', 'ERROR') in rules
+
+        cols_ts = _sofascore_cols('sofascore_standings', drop=('_silver_created_at',))
+        assert [(f['rule'], f['sev']) for f in self._schema('sofascore_standings', cols_ts)] == [
+            ('S1', 'ERROR')
+        ]
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'varchar' if n == 'match_id' else t) for n, t in _sofascore_cols('sofascore_matches')]
+        found = self._schema('sofascore_matches', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _sofascore_cols('sofascore_rounds', extra=[('extra_col', 'varchar')])
+        found = self._schema('sofascore_rounds', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_sofascore_table_falls_back_to_standard_rules(self):
+        cols = [('match_id', 'bigint'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('sofascore_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestSofascoreCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql.j2'
+        f.write_text('SELECT match_id FROM iceberg.bronze.sofascore_events\n')
+        return mod.audit_file(f, {'sofascore': _SOFASCORE_CORE})
+
+    def test_all_18_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _SOFASCORE_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_retired_and_undeclared_sofascore_files_fail_r7(self, tmp_path):
+        for bad in (
+            'sofascore_league_table',
+            'sofascore_player_match_aggregate',
+            'sofascore_player_profile',
+            'sofascore_player_ratings',
+            'sofascore_player_season_aggregate',
+            'sofascore_shots',
+            'sofascore_team_match',
+            'sofascore_venue',
+            'sofascore_extra',
+        ):
+            found = self._audit(tmp_path, bad)
+            assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
+            assert mod.has_unsanctioned_error(bad, found), bad

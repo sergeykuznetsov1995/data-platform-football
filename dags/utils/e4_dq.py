@@ -174,81 +174,6 @@ def _build_silver_matchhistory_match_odds_checks() -> List[Check]:
 
 
 # ---------------------------------------------------------------------------
-# Silver — sofascore_player_ratings
-# ---------------------------------------------------------------------------
-
-def _build_silver_sofascore_player_ratings_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.sofascore_player_ratings`` (E4.4).
-
-    Smoke-test status (May 2026): 200 rows on 5 APL 2526 fixtures.
-    Thresholds intentionally low until E4 Phase 1.5 backfill.
-
-    PK = (match_id_canonical, player_id_canonical, team_side) —
-    team_side ∈ {'home', 'away'} disambiguates the rare case where
-    the same player played for both teams across two fixtures of the
-    same match window (does not happen in APL; defensive PK column).
-
-    Rating ∈ [0, 10] is the Sofascore native scale. NULL ratings are
-    legitimate for players who played 0 minutes (subbed off after a
-    red card to a teammate and recorded in the lineup). We apply the
-    value_range only to NOT NULL rows via WHERE clause — the runner
-    already filters NULL values internally for value_range.
-    """
-    table = 'iceberg.silver.sofascore_player_ratings'
-    return [
-        # Volume floor — smoke 200; min 50 to allow Phase 1.5 partial
-        # bronze sync (could drop to 0 if bronze empty).
-        CHECK.row_count(table, min_rows=50, severity='ERROR'),
-
-        # PK — strict (canonical-trio is required by E4 spec for
-        # ratings; orphan-mode is at the resolver level via NULL on
-        # player_id_canonical → those rows skipped from the table).
-        CHECK.no_duplicates(
-            table,
-            pk=['match_id_canonical', 'player_id_canonical', 'team_side'],
-            where='player_id_canonical IS NOT NULL',
-            severity='WARNING',
-        ),
-
-        # NULL guards on canonical-trio + contract columns (ERROR).
-        CHECK.no_nulls(
-            table,
-            cols=['match_id_canonical', 'team_side',
-                  'source', 'source_version', 'league', 'season'],
-            severity='ERROR',
-        ),
-
-        # Rating bounds — Sofascore native [0, 10] scale.
-        CHECK.value_range(
-            table=table, column='rating',
-            min_val=0, max_val=10,
-            severity='ERROR',
-        ),
-
-        # team_side ENUM presence.
-        CHECK.row_count(
-            table=table, min_rows=1,
-            where="team_side = 'home'",
-            severity='WARNING',
-            name='ratings_team_side_home',
-        ),
-        CHECK.row_count(
-            table=table, min_rows=1,
-            where="team_side = 'away'",
-            severity='WARNING',
-            name='ratings_team_side_away',
-        ),
-
-        # Freshness.
-        CHECK.freshness(
-            table=table, ts_col='_ingested_at',
-            max_age_hours=14 * 24,
-            severity='WARNING',
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
 # Gold — fct_match_odds
 # ---------------------------------------------------------------------------
 
@@ -453,21 +378,14 @@ def _build_gold_fct_match_rating_checks() -> List[Check]:
     ]
 
 
-# ---------------------------------------------------------------------------
-# Public builder API
-# ---------------------------------------------------------------------------
-
 def build_silver_e4_checks() -> List[Check]:
     """Return DQ checks for Silver E4 tables.
 
-    Composition: ``matchhistory_match_odds`` + ``sofascore_player_ratings``.
-    (``match_cards`` / ``match_substitutions`` were folded into the Gold
-    facts — their DQ now lives in the gold builders; #382.)
+    Composition: ``matchhistory_match_odds``.
+    (``match_cards`` / ``match_substitutions`` were folded into Gold #382;
+    legacy ``sofascore_player_ratings`` was retired in #2827.)
     """
-    return (
-        _build_silver_matchhistory_match_odds_checks()
-        + _build_silver_sofascore_player_ratings_checks()
-    )
+    return _build_silver_matchhistory_match_odds_checks()
 
 
 def build_gold_e4_checks() -> List[Check]:

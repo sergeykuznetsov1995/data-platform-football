@@ -49,10 +49,23 @@ def _fake_silver_tasks(bronze_exists: bool, calls: list):
 
 
 class TestVenueFallbackConfig:
-    def test_fallback_map_points_to_empty_sql(self, e3):
-        fb = e3.SILVER_E3_FALLBACKS["sofascore_venue"]
-        assert fb["fallback_sql_file"] == "dags/sql/silver/sofascore_venue_empty.sql"
-        assert fb["require_bronze"] == ["sofascore_venue"]
+    def test_legacy_sofascore_silver_transforms_and_fallback_removed(self, e3):
+        from airflow.operators.python import PythonOperator
+
+        assert "sofascore_venue" not in e3.SILVER_E3_FALLBACKS
+        silver_tables = [t for _tid, _sql, t in e3.SILVER_E3_TRANSFORMS]
+        for retired in (
+            "sofascore_player_season_aggregate",
+            "sofascore_player_match_aggregate",
+            "sofascore_player_profile",
+            "sofascore_team_match",
+            "sofascore_shots",
+            "sofascore_league_table",
+            "sofascore_venue",
+        ):
+            assert retired not in silver_tables
+        task_ids = {op.task_id for op in PythonOperator._instances}
+        assert not any(tid.startswith("silver_e3.sofascore_") for tid in task_ids)
 
     def test_spadl_uses_partition_staged_runner(self, e3):
         version_sql = e3.WHOSCORED_EVENTS_SOURCE_VERSION_SQL
