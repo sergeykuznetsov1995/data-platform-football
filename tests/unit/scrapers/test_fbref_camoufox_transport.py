@@ -28,6 +28,7 @@ from scrapers.fbref.camoufox_fetch import (
     GeoIPTransportError,
     UNEXPECTED_BROWSER_NETWORK_RESERVATION_BYTES,
     _navigation_error_type,
+    warmup_launch_preferences,
     is_cloudflare_blocked,
     require_camoufox_geoip_database,
     resolve_geoip_without_redirects,
@@ -2712,6 +2713,8 @@ def test_each_start_preadmits_geoip_and_disables_automatic_redirects(
         )
         assert call.kwargs["ff_version"] == 152
         assert call.kwargs["i_know_what_im_doing"] is True
+        # The production launch passes no profile switch of its own.
+        assert "block_webrtc" not in call.kwargs
         assert [addon.name for addon in call.kwargs["exclude_addons"]] == [
             "UBO"
         ]
@@ -4062,6 +4065,386 @@ def test_document_facts_and_challenge_platform_statuses_are_noted_with_the_statu
     other._on_response(_Response(asset, {}, status=200))
     assert other._attempt_document_facts == []
     assert other._attempt_challenge_http == {"challenges.cloudflare.com:200": 2}
+
+
+@pytest.mark.unit
+def test_warmup_launch_profile_is_off_unless_the_env_names_a_known_one(monkeypatch):
+    """Unset or empty is the production launch. A name must be on the
+    allowlist and is refused at construction, before any lease or browser."""
+
+    monkeypatch.delenv("FBREF_CAMOUFOX_WARMUP_PROFILE", raising=False)
+    assert CamoufoxFbrefTransport(geoip=False)._launch_profiles == []
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "  ")
+    assert CamoufoxFbrefTransport(geoip=False)._launch_profiles == []
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", " webrtc,webrtc ")
+    assert CamoufoxFbrefTransport(geoip=False)._launch_profiles == [
+        "webrtc", "webrtc",
+    ]
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "webrtc,stealth")
+    with pytest.raises(
+        ValueError,
+        match=r"unknown FBref Camoufox warm-up launch profile: 'stealth'",
+    ):
+        CamoufoxFbrefTransport(geoip=False)
+
+
+_WEBRTC_LAUNCH_PREFS = {
+    **FIREFOX_METERED_NETWORK_PREFS,
+    "media.peerconnection.enabled": True,
+    "media.peerconnection.ice.proxy_only": True,
+    "media.peerconnection.ice.no_host": True,
+    "media.peerconnection.ice.default_address_only": True,
+    "media.peerconnection.ice.tcp": False,
+    "media.peerconnection.ice.link_local": False,
+}
+
+
+@pytest.mark.unit
+def test_webrtc_profile_restores_the_peer_connection_and_nothing_else():
+    """Without a profile the launch is the production one. ``webrtc`` flips
+    only the preference that removes RTCPeerConnection, adds the ICE guards
+    and hands Camoufox its own WebRTC switch."""
+
+    prefs, options = warmup_launch_preferences(True, None)
+    assert prefs == FIREFOX_METERED_NETWORK_PREFS
+    assert prefs is not FIREFOX_METERED_NETWORK_PREFS
+    assert options == {}
+    assert warmup_launch_preferences(False, None) == ({}, {})
+
+    prefs, options = warmup_launch_preferences(True, "webrtc")
+    assert options == {"block_webrtc": False}
+    assert prefs == _WEBRTC_LAUNCH_PREFS
+    with pytest.raises(
+        ValueError,
+        match=r"unknown FBref Camoufox warm-up launch profile: 'stealth'",
+    ):
+        warmup_launch_preferences(True, "stealth")
+
+
+@pytest.mark.unit
+def test_each_browser_start_launches_the_named_profile(monkeypatch):
+    page = MagicMock()
+    page.evaluate.return_value = True
+    context = MagicMock()
+    context.new_page.return_value = page
+    browser = MagicMock()
+    browser.new_context.return_value = context
+    camoufox = MagicMock()
+    camoufox.return_value.__enter__.return_value = browser
+    _install_camoufox_mocks(monkeypatch, camoufox)
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "webrtc")
+    transport = CamoufoxFbrefTransport(
+        proxy={
+            "server": "http://fbref_proxy_filter:8900",
+            "username": "lease",
+            "password": "lease-token",
+        },
+        max_network_requests=10,
+        geoip_resolver=lambda _proxy: "203.0.113.9",
+        geoip_database_check=lambda: None,
+        preemptive_proxy_auth=True,
+    )
+
+    transport._start()
+    transport._stop()
+    transport._start()
+
+    assert camoufox.call_count == 2
+    for call in camoufox.call_args_list:
+        assert call.kwargs["block_webrtc"] is False
+        assert call.kwargs["geoip"] == "203.0.113.9"
+        assert call.kwargs["firefox_user_prefs"] == _WEBRTC_LAUNCH_PREFS
+    assert transport._launch_profile_name == "webrtc"
+
+
+@pytest.mark.unit
+def test_each_browser_start_takes_the_next_profile_of_the_list(monkeypatch):
+    page = MagicMock()
+    page.evaluate.return_value = True
+    context = MagicMock()
+    context.new_page.return_value = page
+    browser = MagicMock()
+    browser.new_context.return_value = context
+    camoufox = MagicMock()
+    camoufox.return_value.__enter__.return_value = browser
+    _install_camoufox_mocks(monkeypatch, camoufox)
+    monkeypatch.setitem(
+        camoufox_runtime.WARMUP_LAUNCH_PROFILES,
+        "second",
+        {"launch": {"block_webrtc": True}, "prefs": {}},
+    )
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "webrtc,second")
+    transport = CamoufoxFbrefTransport(
+        proxy={
+            "server": "http://fbref_proxy_filter:8900",
+            "username": "lease",
+            "password": "lease-token",
+        },
+        max_network_requests=10,
+        geoip_resolver=lambda _proxy: "203.0.113.9",
+        geoip_database_check=lambda: None,
+        preemptive_proxy_auth=True,
+    )
+
+    names = []
+    for _ in range(3):
+        transport._start()
+        names.append(transport._launch_profile_name)
+        transport._stop()
+
+    assert names == ["webrtc", "second", "webrtc"]
+    assert [call.kwargs.get("block_webrtc") for call in camoufox.call_args_list] == [
+        False, True, False,
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("success", "success"),
+        ("non-interactive", "non-interactive"),
+        ("Reload", "<s>"),
+        ("ip:203.0.113.7", "<s>"),
+        ("fe80::1", "<s>"),
+        ("a.203.0.113.7", "<s>"),
+        ("tok_abcdefghijklmn", "<s>"),
+        ("8f1a2b3c4d5e6f70", "<s>"),
+        ("x" * 25, "<s>"),
+        ("/en/comps/9", "<s>"),
+        (1734000000000, "<n>"),
+        (3258168039, "<n>"),  # an address packed as an integer
+        (9_999_999, 9_999_999),
+        (600010, 600010),
+        (None, None),
+        (True, True),
+        (["x", "y"], ["x"]),
+        ([], []),
+        (
+            {"ok": 1, "Bad Key!": "v", "x": {"y": {"z": {"w": 1}}}},
+            {"ok": 1, "<k>": "v", "x": {"y": {"z": "<...>"}}},
+        ),
+        (object(), "<s>"),
+    ],
+)
+def test_challenge_reply_shape_keeps_keys_and_lowercase_words_only(value, expected):
+    assert camoufox_runtime._diagnostic_shape(value) == expected
+
+
+class _ChangingChallengePage:
+    """A refused challenge whose widget leaves after the second poll."""
+
+    url = "https://fbref.com/en/?challenge_secret=do-not-log"
+    mouse = MagicMock()
+
+    def __init__(self):
+        self.polls = 0
+        self.frame = _challenge_frame(
+            "challenges.cloudflare.com",
+            "turnstile/if/ov2/rcv/secret-widget-token",
+            {"width": 65, "height": 65},
+        )
+
+    @property
+    def frames(self):
+        return [self.frame] if self.polls <= 2 else []
+
+    def title(self):
+        return "Just a moment..."
+
+    def stage(self):
+        return _CHALLENGE_SHELL["stageTitle"] if self.polls <= 2 else "One moment..."
+
+    def evaluate(self, script, *args, **kwargs):
+        if script is camoufox_runtime._CHALLENGE_SHELL_FACTS_JS:
+            # The interstitial has dropped its options object by now.
+            return {
+                **_CHALLENGE_SHELL,
+                "cType": None,
+                "stageTitle": self.stage(),
+                "optKeys": ["cType", "cvId", "cRay", "cFPWv"],
+            }
+        if script is camoufox_runtime._CHALLENGE_STAGE_FACTS_JS:
+            return {
+                "stage": self.stage(),
+                "cType": "interactive" if self.polls <= 2 else None,
+            }
+        if script == "!!document.querySelector('table')":
+            self.polls += 1
+        return False
+
+    def content(self):
+        return (
+            "<html><head><title>Just a moment...</title></head>"
+            "<script>window._cf_chl_opt = {};</script></body></html>"
+        )
+
+
+def _finished_challenge_request(url, body, headers=None, status=200):
+    """A finished request whose response body is already complete."""
+
+    response = SimpleNamespace(
+        headers=dict(headers or {}), status=status, text=lambda: body
+    )
+    return SimpleNamespace(url=url, response=lambda: response)
+
+
+@pytest.mark.unit
+def test_production_verdict_names_no_launch_profile_and_still_notes_the_wait(
+    caplog, monkeypatch
+):
+    monkeypatch.delenv("FBREF_CAMOUFOX_WARMUP_PROFILE", raising=False)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _stuck_challenge_page()
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["launch_profile"] is None
+    assert verdict["challenge_timeline"] == [
+        {"poll": 1, "stage": None, "c_type": None, "frames": [
+            {"host": "challenges.cloudflare.com", "rendered": False, "box": None},
+        ]},
+    ]
+    assert verdict["challenge"]["opt_keys"] is None
+    assert verdict["challenge"]["replies"] == []
+    assert verdict["challenge"]["issued_replies"] == 0
+
+
+@pytest.mark.unit
+def test_refused_challenge_verdict_tells_how_the_wait_went_and_what_the_site_replied(
+    caplog, monkeypatch
+):
+    """The verdict of a stuck warm-up names the launch profile, each change of
+    the interstitial (heading and Cloudflare frames by host and size), the keys
+    of the challenge options and the shape of the site's own challenge replies:
+    keys and lowercase words, never a path, query, address or token."""
+
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "webrtc")
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _ChangingChallengePage()
+    transport.CF_SOLVE_TIMEOUT_S = 0.3
+    transport.POLL_INTERVAL_S = 0
+    # What the first browser start records before it launches.
+    transport._browser_start_attempts = 1
+    assert transport._next_launch_profile() == "webrtc"
+    reply = json.dumps({
+        "status": "success",
+        "ray": "8f1a2b3c4d5e6f70",
+        "token": "abcDEF123-_",
+        "nested": {"reload": True, "n": 1734000000000,
+                   "path": "/en/comps/9/secret-path"},
+        "list": [{"a": "b"}, {"c": "d"}],
+    })
+    html = "<html>secret body</html>"
+    # Not the site's own challenge flow: never read, whatever their headers.
+    for ignored in (
+        "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/flow/ov1/x",
+        "https://fbref.com/en/comps/9/secret-page",
+    ):
+        transport._note_challenge_flow(
+            _finished_challenge_request(ignored, reply, headers={"cf-chl-gen": "x"})
+        )
+    transport._note_challenge_flow(_finished_challenge_request(
+        "https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/0123456789abcdef/"
+        "secret-flow-token",
+        reply,
+        headers={
+            "cf-chl-gen": "secret-generation-value",
+            "content-type": "text/plain; charset=UTF-8",
+            "content-length": str(len(reply)),
+            "set-cookie": "cf_chl_rc_i=secret-cookie; Path=/; Secure, "
+                          "__cf_bm=secret-cookie-2; Path=/",
+        },
+    ))
+    transport._note_challenge_flow(_finished_challenge_request(
+        "https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/second", html,
+        headers={"location": "/cdn-cgi/challenge-platform/h/g/secret-target",
+                 "content-length": str(len(html))},
+    ))
+    # Too large, then without a declared length: replies whose body is not read.
+    transport._note_challenge_flow(_finished_challenge_request(
+        "https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/too-large", reply,
+        headers={"content-length": "300000"},
+    ))
+    transport._note_challenge_flow(_finished_challenge_request(
+        "https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/chunked", reply,
+        headers={"transfer-encoding": "chunked"},
+    ))
+    transport._note_challenge_flow(_finished_challenge_request(
+        "https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/fifth", reply,
+        headers={"content-length": str(len(reply))},
+    ))
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["launch_profile"] == "webrtc"
+    assert verdict["challenge_timeline"] == [
+        {"poll": 1, "stage": "Verifying you are human. <ip>", "c_type": "interactive",
+         "frames": [
+             {"host": "challenges.cloudflare.com", "rendered": True, "box": [65, 65]},
+         ]},
+        {"poll": 3, "stage": "One moment...", "c_type": None, "frames": []},
+    ]
+    challenge = verdict["challenge"]
+    assert challenge["stage_title"] == "One moment..."
+    # Dropped from the page before the attempt ended: read from the timeline.
+    assert challenge["c_type"] == "interactive"
+    assert challenge["opt_keys"] == ["cType", "cvId", "cRay", "cFPWv"]
+    shape = {
+        "status": "success", "ray": "<s>", "token": "<s>",
+        "nested": {"reload": True, "n": "<n>", "path": "<s>"},
+        "list": [{"a": "b"}],
+    }
+    plain = {"issued": False, "redirects": False, "content_type": None,
+             "set_cookie_names": []}
+    # The fifth reply is over the cap of four and is not listed.
+    assert challenge["replies"] == [
+        {"status": 200, "shape": shape, "issued": True, "redirects": False,
+         "content_type": "text/plain; charset=UTF-8",
+         "set_cookie_names": ["__cf_bm", "cf_chl_rc_i"]},
+        {"status": 200, "shape": {"non_json_chars": len(html)}, "issued": False,
+         "redirects": True, "content_type": None, "set_cookie_names": []},
+        {"status": 200, "shape": None, **plain},
+        {"status": 200, "shape": None, **plain},
+    ]
+    assert challenge["issued_replies"] == 1
+    for secret in (
+        "do-not-log", "secret", "203.0.113.7", "0123456789abcdef",
+        "8f1a2b3c4d5e6f70", "abcDEF123", "/cdn-cgi/", "turnstile/if",
+        "rcv", "ov2", "flow", "comps", "1734000000000",
+        "generation-value", "secret-cookie", "secret-target", "Path=/",
+    ):
+        assert secret not in caplog.text
+
+
+@pytest.mark.unit
+def test_a_challenge_reply_that_cannot_be_read_leaves_the_accounting_intact():
+    """The reply note runs first in the finished-request handler: whatever it
+    hits, the request is still accounted and an unrouted one still latches."""
+
+    transport = CamoufoxFbrefTransport(max_network_requests=10)
+    request = MagicMock(
+        resource_type="xhr",
+        url="https://fbref.com/cdn-cgi/challenge-platform/h/g/flow/ov1/x",
+        redirected_from=None,
+    )
+    request.response.side_effect = RuntimeError(
+        "Response body is not available after navigation"
+    )
+
+    transport._on_request_finished(request)
+
+    stats = transport.traffic_stats()
+    assert stats["network_policy_failed"] is True
+    assert stats["network_policy_failure"] == "unrouted_http_completion"
+    assert transport._attempt_challenge_replies == []
 
 
 @pytest.mark.unit

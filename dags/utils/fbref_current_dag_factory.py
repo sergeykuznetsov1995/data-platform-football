@@ -101,6 +101,9 @@ BYTE_LIMIT_MB = (
     "{{ dag_run.conf.get('byte_limit_mb', params.byte_limit_mb) }}"
 )
 SHARD_SIZE = "{{ dag_run.conf.get('shard_size', params.shard_size) }}"
+CAMOUFOX_PROFILE = (
+    "{{ dag_run.conf.get('camoufox_profile', params.camoufox_profile) }}"
+)
 
 
 def _window_parameter(name: str) -> str:
@@ -151,6 +154,14 @@ def _scheduled_params() -> dict:
             maximum=6 * 60 * 60,
             description=(
                 "Batch-loop seconds; null selects the UTC window, 0 disables it"
+            ),
+        ),
+        "camoufox_profile": Param(
+            "",
+            type="string",
+            description=(
+                "Camoufox warm-up launch profile for a manual experiment; "
+                "empty is the production launch"
             ),
         ),
     }
@@ -348,6 +359,7 @@ def build_fbref_current_dag(*, bootstrap_only: bool) -> DAG:
                 "domain_interval_seconds": DEFAULT_DOMAIN_INTERVAL_SECONDS,
                 "max_batches": max_batches,
                 "deadline_seconds": wave_deadline_seconds,
+                **({"camoufox_profile": CAMOUFOX_PROFILE} if not bootstrap_only else {}),
             },
             pool=FBREF_SCRAPER_POOL,
             execution_timeout=timedelta(hours=6, minutes=5),
