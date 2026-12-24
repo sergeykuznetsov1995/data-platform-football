@@ -29,7 +29,7 @@
 
 | Источник | Точка входа в сбор | Контракт / описание данных | Runbook |
 | --- | --- | --- | --- |
-| ESPN | [current](../../deploy/espn/dags/dag_espn_current.py), [history](../../deploy/espn/dags/dag_espn_history.py) | [parser contracts](../../scrapers/espn/parser_contracts.py), [реестр/transport](../../configs/espn/README.md) | [паспорт espn-bronze](espn-bronze-passport.md), [детали контура и доставки](../../deploy/espn/README.md) |
+| ESPN | [current](../../deploy/espn/dags/dag_espn_current.py), [history](../../deploy/espn/dags/dag_espn_history.py), [silver](../../dags/dag_transform_espn_silver.py) | [parser contracts](../../scrapers/espn/parser_contracts.py), [реестр/transport](../../configs/espn/README.md), [silver schema](../../configs/medallion/espn_silver/core_schema.yaml) | [паспорт espn-bronze](espn-bronze-passport.md), [детали контура и доставки](../../deploy/espn/README.md) |
 | FBref | [ingest](../../dags/dag_ingest_fbref.py), [backfill](../../dags/dag_backfill_fbref.py) | [typed Bronze](../../scrapers/fbref/typed_bronze.py), [поля страницы матча](fbref-match-fields.md) | [шестичасовые окна](fbref-six-hour-windows-1322.md), [maintenance lock](fbref-maintenance-lock-1322.md), [транспорт](fbref-paid-transport.md), [Silver retirement](fbref-silver-retirement-1634.md), [сводка областей страниц](fbref-page-scope-summary-1805.md) |
 | Understat | [ingest](../../dags/dag_ingest_understat.py) | [table contracts](../../scrapers/understat/contracts.py) | [сбор и приёмка](understat-production.md), [автомат доставки](../../deploy/understat/README.md) |
 | ClubElo | [ingest](../../dags/dag_ingest_clubelo.py) | [parser](../../scrapers/clubelo/parse.py), [daily](../../scrapers/clubelo/daily.py) | [автомат и приёмка](../../deploy/clubelo/README.md) |
@@ -37,8 +37,10 @@
 | SoFIFA | [ingest](../../dags/dag_ingest_sofifa.py) | [scraper](../../scrapers/sofifa/scraper.py) | Отдельного актуального versioned runbook нет; до live-действий получить host passport/handoff |
 | Football-Data / MatchHistory | [ingest](../../dags/dag_ingest_matchhistory.py) | [scraper](../../scrapers/matchhistory/scraper.py) | Отдельного актуального versioned runbook нет; до live-действий получить host passport/handoff |
 
-Легаси-DAG ESPN (`dag_ingest_espn.py`, `dag_transform_espn_silver.py`) выведены из `master` (`#1515`);
-действующий вход ESPN — изолированный контур `espn-live` ([паспорт](espn-bronze-passport.md)). FotMob orchestrator
+Легаси-DAG ESPN (`dag_ingest_espn.py` и прежний native-v2 Silver DAG) выведены из `master` (`#1515`);
+действующий сбор ESPN — изолированный контур `espn-live` ([паспорт](espn-bronze-passport.md)), а актуальный
+витринный [dag_transform_espn_silver.py](../../dags/dag_transform_espn_silver.py) (7 таблиц Charter §8 под `src_espn`,
+`08:53 МСК`, принят в `#2707` / `#2702`) работает на общем Airflow как read-only потребитель нативного Bronze. FotMob orchestrator
 создаётся только для изолированного стека; не включай его в общем scheduler.
 Наличие нескольких DAG у источника не разрешает запускать все или поднимать вторую
 копию работающего процесса. Не выполняй команды установки из runbook только потому,
