@@ -36,7 +36,7 @@ from scrapers.sofascore.heatmaps import (
 from scrapers.sofascore.lease_client import _DiscoveryLeaseProvider, redact_sensitive
 from scrapers.sofascore.partition_keys import assert_canonical_leagues
 from scrapers.sofascore.raw_store import RawPayloadStore
-from scrapers.sofascore.writer_lock import bronze_writer_lock
+from scrapers.sofascore.writer_lock import heatmaps_writer_lock
 from scrapers.utils.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
@@ -769,7 +769,7 @@ def run_heatmap_collection(
         with flush_lock:
             if pyiceberg_writer is not None and batch_rows:
                 try:
-                    lock_cm = bronze_writer_lock() if use_bronze_writer_lock else nullcontext()
+                    lock_cm = heatmaps_writer_lock() if use_bronze_writer_lock else nullcontext()
                     with lock_cm:
                         res = write_heatmap_rows_pyiceberg(
                             batch_rows,
@@ -1006,7 +1006,7 @@ def replay_match_bundles_to_bronze(
         nonlocal rows_written
         if not pending_rows:
             return
-        lock_cm = bronze_writer_lock() if use_bronze_writer_lock else nullcontext()
+        lock_cm = heatmaps_writer_lock() if use_bronze_writer_lock else nullcontext()
         with lock_cm:
             res = write_heatmap_rows_pyiceberg(
                 pending_rows,

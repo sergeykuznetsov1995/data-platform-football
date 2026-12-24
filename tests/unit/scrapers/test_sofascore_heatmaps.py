@@ -1041,3 +1041,64 @@ def test_shared_403_counts_per_lease_generation_not_concurrent_threads(tmp_path:
     with pytest.raises(HeatmapCircuitOpenError):
         tr_trip.fetch_player_heatmap("2000", "10")
     assert len(provider_trip.closed_ids) == 3
+
+
+def test_heatmap_collection_and_replay_use_dedicated_heatmaps_writer_lock(tmp_path: Path, monkeypatch):
+    from contextlib import contextmanager
+    import scrapers.sofascore.heatmap_worker as heatmap_worker
+
+    assert not hasattr(heatmap_worker, "bronze_writer_lock")
+    calls: list[str] = []
+
+    @contextmanager
+    def _spy_heatmaps_lock(*_args, **_kwargs):
+        calls.append("heatmaps_writer_lock")
+        yield True
+
+    monkeypatch.setattr(heatmap_worker, "heatmaps_writer_lock", _spy_heatmaps_lock)
+
+    raw_store = RawPayloadStore(pafs.LocalFileSystem(), str(tmp_path / "raw_lock"))
+    pywriter = _make_pywriter(tmp_path)
+    plans = [MatchHeatmapPlan("SS-17", "2627", "17", "76986", "3001", ("10",))]
+    b1 = (FIXTURES / "heatmap_single_point.json").read_bytes()
+
+    class _SingleTransport:
+        def __init__(self, _idx: int) -> None:
+            self.stats = {"requests": 0, "ok_200": 0, "not_found_404": 0, "http_429": 0, "http_403": 0, "provider_bytes": 0}
+
+        def fetch_player_heatmap(self, match_id: str, player_id: str) -> PlayerFetchOutcome:
+            self.stats["requests"] += 1
+            self.stats["ok_200"] += 1
+            return PlayerFetchOutcome(
+                match_id=match_id,
+                player_id=player_id,
+                http_status=200,
+                raw_body=b1,
+                fetched_at="2026-12-24T06:00:00Z",
+                request_path=f"/api/v1/event/{match_id}/player/{player_id}/heatmap",
+            )
+
+        def close(self) -> None:
+            pass
+
+    collect_summary = run_heatmap_collection(
+        plans,
+        raw_store=raw_store,
+        transport_factory=_SingleTransport,
+        pyiceberg_writer=pywriter,
+        workers=1,
+        flush_matches=1,
+        use_bronze_writer_lock=True,
+    )
+    assert collect_summary.matches_completed == 1
+    assert calls == ["heatmaps_writer_lock"]
+
+    replay_summary = replay_match_bundles_to_bronze(
+        plans,
+        raw_store=raw_store,
+        pyiceberg_writer=pywriter,
+        flush_matches=1,
+        use_bronze_writer_lock=True,
+    )
+    assert replay_summary.matches_completed == 1
+    assert calls == ["heatmaps_writer_lock", "heatmaps_writer_lock"]

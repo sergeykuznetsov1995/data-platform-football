@@ -55,7 +55,7 @@ def test_heatmaps_dag_topology_schedule_and_isolation(monkeypatch):
     operators = _operators()
 
     assert dag.dag_id == "dag_heatmaps_sofascore_all_mens"
-    assert dag.schedule == "30 8,10,12,14,16,22 * * *"
+    assert dag.schedule == "30 0,3,8,10,12,14,16,22 * * *"
     assert dag._dag_kwargs["max_active_runs"] == 1
     assert dag._dag_kwargs["max_active_tasks"] == 1
     assert dag._dag_kwargs["catchup"] is False
@@ -89,11 +89,15 @@ def test_heatmaps_dag_topology_schedule_and_isolation(monkeypatch):
     assert "pool" not in plan._init_kwargs
     assert "${MAX_MATCHES_ARGS[@]+\"${MAX_MATCHES_ARGS[@]}\"}" in plan.bash_command
 
-    # Schedule minutes/hours stay outside 01:20-03:15, Sun 05:00-06:00, and 20:10-21:30 UTC windows.
+    # Schedule stays clear of Trino plan at 01:20-03:15, Sun 05:00-06:00, dag_players 06:05/07:05 squeeze,
+    # and 20:10-21:30 UTC windows, with >= 2h gap between runs and daily budget cap under gateway 400 MB limit.
     minute_part, hour_part = dag.schedule.split()[:2]
     assert int(minute_part) == 30
-    hours = {int(h) for h in hour_part.split(",")}
-    assert hours.isdisjoint({1, 2, 3, 5, 18, 19, 20, 21})
+    hours = sorted(int(h) for h in hour_part.split(","))
+    assert set(hours).isdisjoint({1, 2, 5, 6, 7, 18, 19, 20, 21})
+    gaps = [((hours[(i + 1) % len(hours)] - hours[i]) % 24) for i in range(len(hours))]
+    assert min(gaps) >= 2
+    assert len(hours) * module.DEFAULT_BUDGET_CAP_MB <= 320
 
 
 @pytest.mark.unit
@@ -119,6 +123,15 @@ def test_prepare_and_validate_heatmaps_run(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("SOFASCORE_HEATMAPS_RUN_DIR", str(tmp_path / "runs"))
     monkeypatch.setenv("SOFASCORE_HEATMAPS_CHECKPOINT", str(tmp_path / "ckpt" / "heatmaps.json"))
     monkeypatch.setenv("SOFASCORE_PLAYERS_PROXY_CONTROL_URL", "http://sofascore_gw_players:8899")
+
+    default_envs = module.prepare_heatmaps_run(
+        run_id="scheduled__2026-12-24T00:30:00+00:00",
+        params={},
+    )
+    assert default_envs[0]["HEATMAP_WORKERS"] == "4"
+    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "480"
+    assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "35"
+    assert default_envs[0]["HEATMAP_FLUSH_MATCHES"] == "100"
 
     envs = module.prepare_heatmaps_run(
         run_id="scheduled__2026-12-22T18:30:00+00:00",
