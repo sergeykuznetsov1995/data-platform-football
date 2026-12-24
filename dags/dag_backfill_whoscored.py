@@ -14,6 +14,7 @@ from airflow.operators.bash import BashOperator
 from airflow.operators.python import BranchPythonOperator, PythonOperator
 from airflow.sensors.python import PythonSensor
 
+from utils.alerts import telegram_on_failure
 from utils.config import DAG_TAGS
 from utils.default_args import SCRAPER_ARGS
 
@@ -48,6 +49,117 @@ _TASK_ENV = {
     # No default: an unset pool fails the chunk instead of using the host IP.
     "WHOSCORED_PROXY_FILE": os.environ.get("WHOSCORED_PROXY_FILE", ""),
 }
+
+
+_WORKER_FATAL_REASONS = frozenset({"timeout", "no_report", "spawn_failed"})
+
+
+def _is_routine_retryable_only_report(report: Any) -> bool:
+    """Return True only when every failure in a history report is RetryableWork."""
+    if (
+        not isinstance(report, dict)
+        or report.get("schema_version") != 3
+        or report.get("command") != "history"
+        or report.get("source_unavailable")
+    ):
+        return False
+    history = report.get("history")
+    if isinstance(history, dict):
+        pace = history.get("pace")
+        if isinstance(pace, dict) and pace.get("alert") is True:
+            return False
+        workers = history.get("workers")
+        if isinstance(workers, list) and any(
+            isinstance(w, dict) and w.get("reason") in _WORKER_FATAL_REASONS
+            for w in workers
+        ):
+            return False
+
+    details = report.get("error_details")
+    if not isinstance(details, list) or not details:
+        return False
+
+    retryable_msgs: set[str] = set()
+    allowed_error_strings: set[str] = set()
+    for detail in details:
+        if not isinstance(detail, dict):
+            return False
+        if detail.get("type") == "RetryableWork" and detail.get("retryable") is True:
+            msg = detail.get("message")
+            if not isinstance(msg, str) or not msg:
+                return False
+            retryable_msgs.add(msg)
+            allowed_error_strings.add(msg)
+            entity = detail.get("entity")
+            scope = detail.get("scope")
+            if isinstance(entity, str) and entity:
+                if isinstance(scope, str) and scope:
+                    allowed_error_strings.add(f"{entity} [{scope}]: {msg}")
+                else:
+                    allowed_error_strings.add(f"{entity}: {msg}")
+
+    if not retryable_msgs:
+        return False
+
+    for detail in details:
+        if detail.get("type") == "RetryableWork" and detail.get("retryable") is True:
+            continue
+        if (
+            detail.get("entity") == "history"
+            and detail.get("type") == "RuntimeError"
+            and isinstance(detail.get("message"), str)
+        ):
+            parts = [p.strip() for p in detail["message"].split("; ") if p.strip()]
+            if parts and all(part in retryable_msgs for part in parts):
+                allowed_error_strings.add(detail["message"])
+                allowed_error_strings.add(f"history: {detail['message']}")
+                continue
+        return False
+
+    errors = report.get("errors")
+    if errors is not None:
+        if not isinstance(errors, list):
+            return False
+        if any(not isinstance(err, str) or err not in allowed_error_strings for err in errors):
+            return False
+
+    return True
+
+
+def _load_backfill_report_from_context(context: dict[str, Any]) -> Any:
+    ts_nodash = context.get("ts_nodash")
+    if not isinstance(ts_nodash, str) or not ts_nodash:
+        return None
+    report_path = Path(f"/tmp/whoscored_backfill_{ts_nodash}.json")
+    try:
+        with report_path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def _backfill_chunk_on_failure(context: dict[str, Any]) -> None:
+    """Suppress Telegram alerts for routine RetryableWork-only history deferrals."""
+    report = _load_backfill_report_from_context(context)
+    if _is_routine_retryable_only_report(report):
+        logger.info(
+            "Suppressing Telegram alert for routine retryable-only WhoScored history chunk"
+        )
+        return
+    telegram_on_failure(context)
+
+
+def _finalize_chunk_on_failure(context: dict[str, Any]) -> None:
+    """Avoid duplicate alerts when run_backfill_chunk already failed."""
+    dag_run = context.get("dag_run")
+    run_task = (
+        dag_run.get_task_instance("run_backfill_chunk")
+        if dag_run is not None
+        else None
+    )
+    if run_task is not None and getattr(run_task, "state", None) != "success":
+        return
+    telegram_on_failure(context)
 
 
 def finalize_chunk(**context: Any) -> None:
@@ -201,6 +313,7 @@ with DAG(
         # #1481 took 5 min median, 32 min max end to end.
         execution_timeout=CHUNK_TIMEOUT,
         retries=0,
+        on_failure_callback=_backfill_chunk_on_failure,
     )
 
     finalize = PythonOperator(
@@ -209,6 +322,7 @@ with DAG(
         templates_dict={"result_path": RESULT_PATH},
         trigger_rule="all_done",
         retries=0,
+        on_failure_callback=_finalize_chunk_on_failure,
     )
 
     cooldown = PythonSensor(
