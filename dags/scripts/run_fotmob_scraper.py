@@ -48,6 +48,7 @@ from scrapers.fotmob.source_refresh import (
     REPLAY_MISSING_INPUT_PROOF_SCHEMA as REPLAY_MISSING_INPUT_SCHEMA,
 )
 from scrapers.fotmob.player_collector import (
+    PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
     PLAYER_COLLECTOR_MAX_DIRECT_MIB,
     PLAYER_COLLECTOR_MAX_REQUESTS,
@@ -1712,6 +1713,7 @@ def _run_native_wave(
 
     source_refresh = getattr(args, "source_refresh_contract", None)
     if args.mode == PLAYER_COLLECTOR_MODE:
+        service.deadline_at = getattr(args, "deadline_at", None)
         raw_player_ids = service.repository.missing_current_squad_player_ids(
             args.player_limit
         )
@@ -1729,6 +1731,15 @@ def _run_native_wave(
         )
         operations.append(player_operation)
         raw_outcomes = player_operation.metadata.get("terminal_outcomes")
+        deadline_deferred = (
+            getattr(args, "deadline_at", None) is not None
+            and player_operation.metadata.get("deferred_reason") == "deadline"
+        )
+        allowed_statuses = (
+            {"success", "not_available", "deferred"}
+            if deadline_deferred
+            else {"success", "not_available"}
+        )
         valid_outcomes = (
             isinstance(raw_outcomes, list)
             and len(raw_outcomes) == len(player_ids)
@@ -1736,7 +1747,7 @@ def _run_native_wave(
                 isinstance(item, Mapping)
                 and set(item) == {"player_id", "status"}
                 and type(item.get("player_id")) is int
-                and item.get("status") in {"success", "not_available"}
+                and item.get("status") in allowed_statuses
                 for item in raw_outcomes
             )
         )
@@ -1758,13 +1769,22 @@ def _run_native_wave(
         unavailable = sum(
             item["status"] == "not_available" for item in target_outcomes
         )
+        deferred = sum(
+            item["status"] == "deferred" for item in target_outcomes
+        )
+        deferred_meta = int(
+            player_operation.metadata.get("deferred_by_deadline") or 0
+        )
         if (
             not valid_outcomes
             or outcome_ids != player_ids
             or player_operation.attempted != len(player_ids)
-            or player_operation.succeeded + player_operation.not_available
+            or player_operation.succeeded
+            + player_operation.not_available
+            + deferred
             != len(player_ids)
             or player_operation.not_available != unavailable
+            or deferred_meta != deferred
             or player_operation.skipped != 0
             or player_operation.metadata.get("typed_snapshot_writes")
             != player_operation.succeeded
@@ -1777,7 +1797,7 @@ def _run_native_wave(
             contract_operation.counts["terminal_targets"] = len(player_ids)
         operations.append(contract_operation)
         rc, payload = finish()
-        payload["selection"] = {
+        selection_payload = {
             "profile": PLAYER_COLLECTOR_PROFILE,
             "entities": list(PLAYER_COLLECTOR_ENTITIES),
             "explicit_scopes": [],
@@ -1797,6 +1817,13 @@ def _run_native_wave(
             },
             "target_outcomes": target_outcomes,
         }
+        if deferred > 0 and deadline_deferred:
+            selection_payload["deferred_reason"] = "deadline"
+            selection_payload["deferred_count"] = deferred
+            if rc == 0 and payload.get("stop_reason") != "ban":
+                payload["status"] = "partial_success"
+                payload["complete"] = False
+        payload["selection"] = selection_payload
         return rc, payload
 
     if isinstance(source_refresh, Mapping):
@@ -4202,8 +4229,11 @@ def _validate_args(
             violations.append("workers")
         if args.next_build_id:
             violations.append("Next build override must be empty")
-        if args.deadline:
-            violations.append("deadline must be empty")
+        if args.deadline and (
+            args.deadline_at is None
+            or args.deadline_at.time() != PLAYER_COLLECTOR_DEADLINE
+        ):
+            violations.append("player collector deadline must be empty or 19:15 UTC")
         if violations:
             parser.error(
                 "invalid FotMob player collector: " + ", ".join(violations)

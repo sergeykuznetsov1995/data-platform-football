@@ -4212,6 +4212,38 @@ class FotMobIngestService:
             attach_terminal_outcomes()
             return result
 
+        deadline = getattr(self, "deadline_at", None)
+        if isinstance(deadline, datetime) and deadline.tzinfo is not None:
+            deadline = deadline.astimezone(timezone.utc).replace(tzinfo=None)
+        deadline_active = deadline is not None and self.mode != RunMode.REPLAY
+        deadline_reached = False
+        deferred_deadline: list[int] = []
+
+        def is_deadline_error(exc: BaseException) -> bool:
+            return (
+                isinstance(exc, RuntimeError)
+                and str(exc) == "FotMob ingestion deadline reached"
+            )
+
+        def defer_remaining(remaining_ids: Iterable[int]) -> None:
+            nonlocal deadline_reached
+            deadline_reached = True
+            for pid in remaining_ids:
+                if str(pid) not in terminal_outcomes:
+                    deferred_deadline.append(int(pid))
+                    terminal_outcomes[str(pid)] = "deferred"
+
+        def finalize_result() -> OperationResult:
+            if self.mode == RunMode.REPLAY:
+                result.metadata["missing_raw_player_ids"] = sorted(
+                    missing_raw_player_ids
+                )
+            if deadline_reached or deferred_deadline:
+                result.metadata["deferred_reason"] = "deadline"
+                result.metadata["deferred_by_deadline"] = len(deferred_deadline)
+            attach_terminal_outcomes()
+            return result
+
         def requests_for(values: Iterable[int], active_build: str):
             return [
                 (
@@ -4224,146 +4256,204 @@ class FotMobIngestService:
             ]
 
         if self.mode == RunMode.REPLAY and build_id is None:
-            target_keys: dict[str, Mapping[str, Any]] = {}
-            fetched: dict[str, FetchResult | Exception] = {}
-            for player_id in due:
-                previous = self.repository.latest_entity_raw_target("player", player_id)
-                target_key = (
-                    str(previous.get("target_key") or "")
-                    if isinstance(previous, Mapping)
-                    else ""
-                )
-                if not re.fullmatch(r"[0-9a-f]{64}", target_key):
-                    missing_raw_player_ids.add(player_id)
-                    fetched[str(player_id)] = RuntimeError(
-                        "no raw-bearing v1/v2 player manifest for offline replay"
-                    )
-                else:
-                    target_keys[str(player_id)] = previous
-            fetched.update(self._replay_many_target_keys(target_keys))
-            current_build = None
+            chunks = [due]
+        elif deadline_active:
+            chunks = [due[idx : idx + 25] for idx in range(0, len(due), 25)]
         else:
-            try:
-                current_build = build_id or self._resolve_next_build_id()
-            except Exception as exc:
-                result.record_exception(f"Next build discovery: {type(exc).__name__}: {exc}", exc)
-                for player_id in due:
-                    terminal_outcomes[str(player_id)] = "build_discovery_failure"
-                attach_terminal_outcomes()
-                return result
-            fetched = self._fetch_many(requests_for(due, current_build))
-        rotated: list[int] = []
-        for key, outcome in fetched.items():
-            if (
-                not isinstance(outcome, Exception)
-                and outcome.outcome == FetchOutcome.NOT_AVAILABLE
-                and build_id is None
-                and self.mode != RunMode.REPLAY
-            ):
-                rotated.append(int(key))
-        if rotated:
-            try:
-                refreshed_build = self._resolve_next_build_id(force=True)
-                if refreshed_build != current_build:
-                    fetched.update(
-                        self._fetch_many(requests_for(rotated, refreshed_build))
-                    )
-            except Exception as exc:
-                result.record_exception(f"Next build refresh: {type(exc).__name__}: {exc}", exc)
+            chunks = [due]
 
-        for key, outcome in fetched.items():
-            if isinstance(outcome, Exception):
-                result.record_exception(f"player {key}: {outcome}", outcome)
-                terminal_outcomes[str(key)] = (
-                    "missing_raw_input"
-                    if int(key) in missing_raw_player_ids
-                    else "error"
+        cached_build = build_id
+        for chunk_index, chunk in enumerate(chunks):
+            if deadline_active and utc_now() >= deadline:
+                defer_remaining(
+                    pid for rest in chunks[chunk_index:] for pid in rest
                 )
-                continue
-            fetch = outcome
-            if not fetch.ok:
-                self._commit_for_fetch(fetch, target_type="player", entity_id=key)
-                self._record_failure(result, key, fetch)
-                terminal_outcomes[str(key)] = fetch.outcome.value
-                continue
-            if _is_source_missing_player(fetch.data):
-                self._commit_for_fetch(
-                    fetch,
-                    target_type="player",
-                    status=ManifestStatus.NOT_AVAILABLE,
-                    entity_id=key,
-                    error_code="source_player_no_data",
-                    error="player Next payload has null pageProps.data",
-                )
-                result.not_available += 1
-                result.metadata["intentional_not_available"] = (
-                    int(result.metadata.get("intentional_not_available", 0)) + 1
-                )
-                terminal_outcomes[str(key)] = ManifestStatus.NOT_AVAILABLE.value
-                continue
-            try:
-                observed = _aware_datetime(fetch.fetched_at) or utc_now()
-                row = self._player_snapshot_row(int(key), fetch.data, observed)
-                inventory, unknown = self._inventory_rows(
-                    "player", inventory_json_paths(fetch.data)
-                )
-                if unknown:
-                    raise CatalogShapeError(
-                        f"unclassified player JSON paths: {list(unknown)}"
+                break
+            if self.mode == RunMode.REPLAY and build_id is None:
+                target_keys: dict[str, Mapping[str, Any]] = {}
+                fetched: dict[str, FetchResult | Exception] = {}
+                for player_id in chunk:
+                    previous = self.repository.latest_entity_raw_target(
+                        "player", player_id
                     )
-                paths = self._commit_for_fetch(
-                    fetch,
-                    target_type="player",
-                    entity_id=key,
-                    datasets=[
-                        TableRows(
-                            "fotmob_player_snapshots",
-                            [row],
-                            "player_snapshots",
-                        ),
-                        TableRows(
-                            "fotmob_field_inventory",
-                            inventory,
-                            "field_inventory",
-                            partition_cols=("target_type",),
-                        ),
-                    ],
-                    expected_counts={"player_snapshots": 1},
-                    capabilities={
-                        "has_market_values": bool(row.get("market_values_json")),
-                        "has_career_history": bool(row.get("career_history_json")),
-                    },
-                    unknown_paths=unknown,
-                    # The missing-player collector selects identities by a
-                    # typed-table anti-join. A byte-identical successful
-                    # manifest is therefore evidence of the gap, not proof
-                    # that this dataset may be suppressed.
-                    force_dataset_write=repair_missing_snapshot,
+                    target_key = (
+                        str(previous.get("target_key") or "")
+                        if isinstance(previous, Mapping)
+                        else ""
+                    )
+                    if not re.fullmatch(r"[0-9a-f]{64}", target_key):
+                        missing_raw_player_ids.add(player_id)
+                        fetched[str(player_id)] = RuntimeError(
+                            "no raw-bearing v1/v2 player manifest for offline replay"
+                        )
+                    else:
+                        target_keys[str(player_id)] = previous
+                fetched.update(self._replay_many_target_keys(target_keys))
+                current_build = None
+            else:
+                try:
+                    current_build = cached_build or self._resolve_next_build_id()
+                    cached_build = current_build
+                except Exception as exc:
+                    if deadline_active and is_deadline_error(exc):
+                        defer_remaining(
+                            pid for rest in chunks[chunk_index:] for pid in rest
+                        )
+                        break
+                    result.record_exception(
+                        f"Next build discovery: {type(exc).__name__}: {exc}", exc
+                    )
+                    for pid in (pid for rest in chunks[chunk_index:] for pid in rest):
+                        terminal_outcomes[str(pid)] = "build_discovery_failure"
+                    return finalize_result()
+                try:
+                    fetched = self._fetch_many(requests_for(chunk, current_build))
+                except Exception as exc:
+                    if deadline_active and is_deadline_error(exc):
+                        defer_remaining(
+                            pid for rest in chunks[chunk_index:] for pid in rest
+                        )
+                        break
+                    raise
+            rotated: list[int] = []
+            for key, outcome in fetched.items():
+                if (
+                    not isinstance(outcome, Exception)
+                    and outcome.outcome == FetchOutcome.NOT_AVAILABLE
+                    and build_id is None
+                    and self.mode != RunMode.REPLAY
+                ):
+                    rotated.append(int(key))
+            hit_chunk_deadline = False
+            if rotated:
+                if deadline_active and utc_now() >= deadline:
+                    hit_chunk_deadline = True
+                    for pid in rotated:
+                        fetched.pop(str(pid), None)
+                    defer_remaining(rotated)
+                else:
+                    try:
+                        refreshed_build = self._resolve_next_build_id(force=True)
+                        cached_build = refreshed_build
+                        if refreshed_build != current_build:
+                            fetched.update(
+                                self._fetch_many(
+                                    requests_for(rotated, refreshed_build)
+                                )
+                            )
+                    except Exception as exc:
+                        if deadline_active and is_deadline_error(exc):
+                            hit_chunk_deadline = True
+                            for pid in rotated:
+                                fetched.pop(str(pid), None)
+                            defer_remaining(rotated)
+                        else:
+                            result.record_exception(
+                                f"Next build refresh: {type(exc).__name__}: {exc}", exc
+                            )
+            for key, outcome in fetched.items():
+                if isinstance(outcome, Exception):
+                    if deadline_active and is_deadline_error(outcome):
+                        hit_chunk_deadline = True
+                        defer_remaining([int(key)])
+                        continue
+                    result.record_exception(f"player {key}: {outcome}", outcome)
+                    terminal_outcomes[str(key)] = (
+                        "missing_raw_input"
+                        if int(key) in missing_raw_player_ids
+                        else "error"
+                    )
+                    continue
+                fetch = outcome
+                if not fetch.ok:
+                    self._commit_for_fetch(fetch, target_type="player", entity_id=key)
+                    self._record_failure(result, key, fetch)
+                    terminal_outcomes[str(key)] = fetch.outcome.value
+                    continue
+                if _is_source_missing_player(fetch.data):
+                    self._commit_for_fetch(
+                        fetch,
+                        target_type="player",
+                        status=ManifestStatus.NOT_AVAILABLE,
+                        entity_id=key,
+                        error_code="source_player_no_data",
+                        error="player Next payload has null pageProps.data",
+                    )
+                    result.not_available += 1
+                    result.metadata["intentional_not_available"] = (
+                        int(result.metadata.get("intentional_not_available", 0)) + 1
+                    )
+                    terminal_outcomes[str(key)] = ManifestStatus.NOT_AVAILABLE.value
+                    continue
+                try:
+                    observed = _aware_datetime(fetch.fetched_at) or utc_now()
+                    row = self._player_snapshot_row(int(key), fetch.data, observed)
+                    inventory, unknown = self._inventory_rows(
+                        "player", inventory_json_paths(fetch.data)
+                    )
+                    if unknown:
+                        raise CatalogShapeError(
+                            f"unclassified player JSON paths: {list(unknown)}"
+                        )
+                    paths = self._commit_for_fetch(
+                        fetch,
+                        target_type="player",
+                        entity_id=key,
+                        datasets=[
+                            TableRows(
+                                "fotmob_player_snapshots",
+                                [row],
+                                "player_snapshots",
+                            ),
+                            TableRows(
+                                "fotmob_field_inventory",
+                                inventory,
+                                "field_inventory",
+                                partition_cols=("target_type",),
+                            ),
+                        ],
+                        expected_counts={"player_snapshots": 1},
+                        capabilities={
+                            "has_market_values": bool(row.get("market_values_json")),
+                            "has_career_history": bool(row.get("career_history_json")),
+                        },
+                        unknown_paths=unknown,
+                        # The missing-player collector selects identities by a
+                        # typed-table anti-join. A byte-identical successful
+                        # manifest is therefore evidence of the gap, not proof
+                        # that this dataset may be suppressed.
+                        force_dataset_write=repair_missing_snapshot,
+                    )
+                    result.tables.extend(paths)
+                    result.succeeded += 1
+                    result.counts["players"] = result.counts.get("players", 0) + 1
+                    if repair_missing_snapshot:
+                        result.metadata["typed_snapshot_writes"] = int(
+                            result.metadata["typed_snapshot_writes"]
+                        ) + 1
+                    terminal_outcomes[str(key)] = ManifestStatus.SUCCESS.value
+                except Exception as exc:
+                    result.record_exception(
+                        f"player {key} parse: {type(exc).__name__}: {exc}", exc
+                    )
+                    failure_status = _failure_status(exc)
+                    self._commit_for_fetch(
+                        fetch,
+                        target_type="player",
+                        status=failure_status,
+                        entity_id=key,
+                        error_code=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    terminal_outcomes[str(key)] = failure_status.value
+            if hit_chunk_deadline or (
+                deadline_active and utc_now() >= deadline
+            ):
+                defer_remaining(
+                    pid for rest in chunks[chunk_index + 1 :] for pid in rest
                 )
-                result.tables.extend(paths)
-                result.succeeded += 1
-                result.counts["players"] = result.counts.get("players", 0) + 1
-                if repair_missing_snapshot:
-                    result.metadata["typed_snapshot_writes"] = int(
-                        result.metadata["typed_snapshot_writes"]
-                    ) + 1
-                terminal_outcomes[str(key)] = ManifestStatus.SUCCESS.value
-            except Exception as exc:
-                result.record_exception(f"player {key} parse: {type(exc).__name__}: {exc}", exc)
-                failure_status = _failure_status(exc)
-                self._commit_for_fetch(
-                    fetch,
-                    target_type="player",
-                    status=failure_status,
-                    entity_id=key,
-                    error_code=type(exc).__name__,
-                    error=str(exc),
-                )
-                terminal_outcomes[str(key)] = failure_status.value
-        if self.mode == RunMode.REPLAY:
-            result.metadata["missing_raw_player_ids"] = sorted(missing_raw_player_ids)
-        attach_terminal_outcomes()
-        return result
+                break
+        return finalize_result()
 
     @staticmethod
     def _resolved_coverage_hash(

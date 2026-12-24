@@ -14,7 +14,10 @@ from utils.fotmob_orchestration import (
     FAILURE_BACKOFF,
     MIN_BACKGROUND_RUNWAY,
     MIN_DAILY_RUNWAY,
+    MIN_PLAYERS_RUNWAY,
     MIN_TRANSFER_RUNWAY,
+    PLAYERS_DEADLINE,
+    PLAYERS_HOLD_START,
     TRANSFER_DEADLINE,
     TRANSFER_HOLD_START,
     TRANSFER_WINDOW_START,
@@ -83,7 +86,15 @@ def test_daily_is_selected_only_once_after_its_success():
 
     advanced = advance_after_success(state, selected.lane, _at(14, 40))
     assert advanced.daily_date == date(2026, 8, 8)
-    assert choose_lane(_at(14, 45), advanced, child_running=False).lane is None
+    players = choose_lane(_at(14, 45), advanced, child_running=False)
+    assert players.lane is FotMobLane.PLAYERS
+    assert players.reason == "players_daily_guarantee"
+    assert (
+        choose_lane(
+            _at(14, 45), advanced, child_running=False, players_done_today=True
+        ).lane
+        is None
+    )
 
 
 def test_child_running_never_selects_another_lane():
@@ -219,7 +230,9 @@ def test_daily_start_window_closes_before_the_nightly_delivery_window():
 
 def test_daily_is_not_repeated_after_its_success_in_the_same_day():
     done = _state(daily_date=date(2026, 8, 8))
-    decision = choose_lane(_at(16), done, child_running=False)
+    decision = choose_lane(
+        _at(16), done, child_running=False, players_done_today=True
+    )
     assert decision.lane is None
     assert decision.reason == "daily_already_completed"
 
@@ -334,6 +347,7 @@ def test_every_lane_gets_a_cooperative_deadline():
     for lane in FotMobLane:
         now = {
             FotMobLane.DAILY: _at(14),
+            FotMobLane.PLAYERS: _at(15),
             FotMobLane.TRANSFERS: _at(0),
         }.get(lane, _at(9))
         deadline = build_child_conf(lane, now)["deadline"]
@@ -362,8 +376,9 @@ def test_lane_request_caps_are_reachable():
 
     windows = {
         FotMobLane.TRANSFERS: _minutes(TRANSFER_WINDOW_START, TRANSFER_DEADLINE),
-        # фоновые полосы стартуют с полуночи, дневная — не раньше своего окна
+        # фоновые полосы стартуют с полуночи, дневная и паспорта — не раньше дневного окна
         FotMobLane.DAILY: _minutes(DAILY_WINDOW_START, DAILY_DEADLINE),
+        FotMobLane.PLAYERS: _minutes(DAILY_WINDOW_START, PLAYERS_DEADLINE),
         FotMobLane.REFRESH: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.BACKFILL: _minutes(time(0, 0), BACKGROUND_DEADLINE),
     }
@@ -397,10 +412,11 @@ def test_hard_timeout_outlasts_every_lane_window():
 
     windows = {
         FotMobLane.TRANSFERS: _minutes(TRANSFER_WINDOW_START, TRANSFER_DEADLINE),
-        # фоновая полоса допускается к старту с полуночи, дневная — со своего окна
+        # фоновая полоса допускается к старту с полуночи, дневная и паспорта — с 14:00
         FotMobLane.REFRESH: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.BACKFILL: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.DAILY: _minutes(DAILY_WINDOW_START, DAILY_DEADLINE),
+        FotMobLane.PLAYERS: _minutes(DAILY_WINDOW_START, PLAYERS_DEADLINE),
     }
     for lane, window in windows.items():
         assert CHILD_TIMEOUT_MINUTES > window, (
@@ -510,3 +526,55 @@ def test_automatic_current_lanes_skip_transfers_but_history_keeps_its_contract()
         ]
     history = build_child_conf(FotMobLane.BACKFILL, _at(9))
     assert history["entities"].split(",") == list(FOTMOB_DAILY_ENTITIES)
+
+
+def test_players_lane_runs_after_daily_before_cutoff_without_mutating_rollback_state():
+    from scrapers.fotmob.player_collector import (
+        PLAYER_COLLECTOR_MAX_DIRECT_MIB,
+        PLAYER_COLLECTOR_MAX_REQUESTS,
+        PLAYER_COLLECTOR_PLAYER_LIMIT,
+        PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
+    )
+
+    done = _state(FotMobLane.BACKFILL, daily_date=date(2026, 8, 8))
+    cutoff = _on(PLAYERS_HOLD_START)
+    assert cutoff + MIN_PLAYERS_RUNWAY == _on(PLAYERS_DEADLINE)
+    assert PLAYERS_DEADLINE == time(19, 15)
+
+    # DAILY keeps priority until daily_date is today.
+    assert choose_lane(_at(15), _state(), child_running=False).lane is FotMobLane.DAILY
+
+    decision = choose_lane(cutoff - timedelta(seconds=1), done, child_running=False)
+    assert decision.lane is FotMobLane.PLAYERS
+    assert decision.reason == "players_daily_guarantee"
+    assert choose_lane(_at(15), done, child_running=True).reason == "ingest_child_running"
+    assert choose_lane(
+        _at(15, 29), done, child_running=False, last_failure_ended_at=_at(15)
+    ).reason == "failure_backoff"
+    assert choose_lane(cutoff, done, child_running=False).lane is None
+    assert choose_lane(_at(15), done, child_running=False, players_done_today=True).lane is None
+
+    conf = build_child_conf(FotMobLane.PLAYERS, _at(15))
+    assert conf == {
+        "mode": "players",
+        "scope": "",
+        "catalog_contract": "",
+        "entities": "players",
+        "max_requests": PLAYER_COLLECTOR_MAX_REQUESTS,
+        "max_direct_mib": PLAYER_COLLECTOR_MAX_DIRECT_MIB,
+        "max_proxy_mib": 0,
+        "competition_limit": 0,
+        "season_limit": 0,
+        "player_limit": PLAYER_COLLECTOR_PLAYER_LIMIT,
+        "requests_per_minute": PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
+        "deadline": _on(PLAYERS_DEADLINE).isoformat(),
+    }
+    for outside in (_at(13, 59), cutoff):
+        with pytest.raises(ValueError, match="outside its runway"):
+            build_child_conf(FotMobLane.PLAYERS, outside)
+
+    advanced = advance_after_success(done, FotMobLane.PLAYERS, _at(15, 20))
+    assert advanced.next_background_lane is done.next_background_lane
+    assert advanced.daily_date == done.daily_date
+    assert advanced.generation == done.generation + 1
+    assert FotMobSchedulerState.from_dict(advanced.to_dict()) == advanced

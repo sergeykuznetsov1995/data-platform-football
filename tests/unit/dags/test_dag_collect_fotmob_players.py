@@ -49,7 +49,7 @@ def test_exact_isolated_opt_in_materializes_daily_player_collector(monkeypatch):
     )
     assert trigger._init_kwargs["trigger_dag_id"] == "dag_ingest_fotmob"
     assert trigger._init_kwargs["trigger_run_id"].startswith("fotmob_players__")
-    assert trigger._init_kwargs["execution_timeout"].total_seconds() == 3600
+    assert trigger._init_kwargs["execution_timeout"].total_seconds() == 7200
     conf = trigger._init_kwargs["conf"]
     assert conf == {
         "mode": module.PLAYER_COLLECTOR_MODE,

@@ -932,15 +932,15 @@ def test_active_player_collector_writer_requires_exact_child_and_profile(
         "scope": "",
         "catalog_contract": "",
         "entities": "players",
-        "max_requests": 500,
-        "max_direct_mib": 64,
+        "max_requests": publication.PLAYER_COLLECTOR_MAX_REQUESTS,
+        "max_direct_mib": publication.PLAYER_COLLECTOR_MAX_DIRECT_MIB,
         "max_proxy_mib": 0,
         "competition_limit": 0,
         "season_limit": 0,
         "match_limit": 0,
         "team_limit": 0,
-        "player_limit": 100,
-        "requests_per_minute": 30,
+        "player_limit": publication.PLAYER_COLLECTOR_PLAYER_LIMIT,
+        "requests_per_minute": publication.PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
         "max_attempts": 4,
         "deadline": "",
         "source_refresh_profile": "",
@@ -972,7 +972,10 @@ def test_active_player_collector_writer_requires_exact_child_and_profile(
     )
     assert admitted["automatic_writer_lifecycle"]["lane"] == "players"
 
-    ingest.conf = {**ingest.conf, "player_limit": 101}
+    ingest.conf = {
+        **ingest.conf,
+        "player_limit": publication.PLAYER_COLLECTOR_PLAYER_LIMIT + 1,
+    }
     with pytest.raises(Exception, match="player collector profile differs"):
         publication.attest_fotmob_isolated_runtime(
             environ=environment,
@@ -981,6 +984,92 @@ def test_active_player_collector_writer_requires_exact_child_and_profile(
             require_scheduled_owner=False,
             dag_run=ingest,
         )
+
+
+def test_active_orchestrated_players_writer_allows_1915_deadline_and_runner_defaults(
+    tmp_path, monkeypatch
+):
+    roots, _path, _report, environment, _dag_run = _isolated_runtime_evidence(tmp_path)
+    binding = _binding()
+    generation_id = publication.make_generation_id(binding)
+    payload = {"generation_id": generation_id, "binding": binding}
+    deadline = f"2026-08-08T{publication.PLAYER_COLLECTOR_DEADLINE.isoformat()}+00:00"
+    owner_conf = {
+        "mode": "players",
+        "scope": "",
+        "catalog_contract": "",
+        "entities": "players",
+        "max_requests": publication.PLAYER_COLLECTOR_MAX_REQUESTS,
+        "max_direct_mib": publication.PLAYER_COLLECTOR_MAX_DIRECT_MIB,
+        "max_proxy_mib": 0,
+        "competition_limit": 0,
+        "season_limit": 0,
+        "player_limit": publication.PLAYER_COLLECTOR_PLAYER_LIMIT,
+        "requests_per_minute": publication.PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
+        "deadline": deadline,
+    }
+    authorization = {
+        "owner_dag_id": publication.FOTMOB_AUTOMATIC_OWNER_DAG_ID,
+        "owner_run_id": "scheduled__owner",
+        "ingest_run_id": f"fotmob_orchestrated__{generation_id}",
+        "lane": "players",
+        "conf": owner_conf,
+    }
+    monkeypatch.setattr(
+        publication,
+        "_active_owner_writer_authorization",
+        lambda *_args, **_kwargs: dict(authorization),
+    )
+
+    ingest = SimpleNamespace(
+        dag_id="dag_ingest_fotmob",
+        run_id=authorization["ingest_run_id"],
+        conf={**owner_conf, publication.FOTMOB_PUBLICATION_CONF_KEY: payload},
+    )
+    admitted = publication.attest_fotmob_isolated_runtime(
+        environ=environment,
+        hostname="1" * 12,
+        roots=roots,
+        require_scheduled_owner=False,
+        dag_run=ingest,
+    )
+    assert admitted["automatic_writer_lifecycle"]["lane"] == "players"
+
+    runner_identity = {
+        "component": "bronze_runner",
+        "dag_id": "dag_ingest_fotmob",
+        "run_id": authorization["ingest_run_id"],
+        "scopes": [],
+        **owner_conf,
+        "match_limit": 0,
+        "team_limit": 0,
+        "max_attempts": 4,
+        "next_build_id": "",
+        "source_refresh_profile": "",
+        "source_refresh_targets_sha256": "",
+        "source_refresh_target_count": 0,
+        "publication": payload,
+    }
+    assert publication._validate_active_automatic_writer(runner_identity)["lane"] == "players"
+
+    for bad_deadline in ("", "2026-08-08T20:00:00+00:00"):
+        bad_ingest = SimpleNamespace(
+            dag_id="dag_ingest_fotmob",
+            run_id=authorization["ingest_run_id"],
+            conf={
+                **owner_conf,
+                "deadline": bad_deadline,
+                publication.FOTMOB_PUBLICATION_CONF_KEY: payload,
+            },
+        )
+        with pytest.raises(Exception, match="player collector profile differs"):
+            publication.attest_fotmob_isolated_runtime(
+                environ=environment,
+                hostname="1" * 12,
+                roots=roots,
+                require_scheduled_owner=False,
+                dag_run=bad_ingest,
+            )
 
 
 @pytest.mark.parametrize("lane", ["daily", "transfers"])

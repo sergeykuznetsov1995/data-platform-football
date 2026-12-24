@@ -26,6 +26,7 @@ from typing import Any, Iterator, Mapping, Sequence
 
 from scrapers.fotmob.scope_codec import parse_scope_token, validate_scope_tokens
 from scrapers.fotmob.player_collector import (
+    PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
     PLAYER_COLLECTOR_MAX_DIRECT_MIB,
     PLAYER_COLLECTOR_MAX_REQUESTS,
@@ -649,7 +650,14 @@ def _active_owner_writer_authorization(
                 owner_dag_id == FOTMOB_AUTOMATIC_OWNER_DAG_ID
                 and (
                     not isinstance(conf, Mapping)
-                    or lane not in {"daily", "refresh", "backfill", "transfers"}
+                    or lane
+                    not in {
+                        "daily",
+                        "refresh",
+                        "backfill",
+                        "transfers",
+                        PLAYER_COLLECTOR_MODE,
+                    }
                     or conf.get("mode") != lane
                 )
             )
@@ -735,9 +743,27 @@ def _validate_active_automatic_writer(
             if str(item).strip()
         )
 
-    def exact_collector_profile(value: Mapping[str, Any]) -> bool:
-        def exact_int(key: str, expected: int) -> bool:
+    def _valid_orchestrated_player_deadline(raw: Any) -> bool:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return False
+        return parsed.astimezone(timezone.utc).time() == PLAYER_COLLECTOR_DEADLINE
+
+    def exact_collector_profile(
+        value: Mapping[str, Any],
+        *,
+        allow_omitted_defaults: bool = False,
+        expected_deadline: Any = None,
+    ) -> bool:
+        def exact_int(key: str, expected: int, *, optional: bool = False) -> bool:
             raw = value.get(key)
+            if raw is None and optional:
+                return True
             return type(raw) is int and raw == expected
 
         raw_scopes = value.get("scopes", value.get("scope", ""))
@@ -746,6 +772,13 @@ def _validate_active_automatic_writer(
             if isinstance(raw_scopes, str)
             else list(raw_scopes or ())
         )
+        deadline_raw = str(value.get("deadline") or "")
+        if expected_deadline is not None:
+            deadline_ok = deadline_raw == expected_deadline
+        elif orchestrated_collector:
+            deadline_ok = _valid_orchestrated_player_deadline(value.get("deadline"))
+        else:
+            deadline_ok = deadline_raw == ""
         return (
             not scopes
             and normalized_entities(value.get("entities"))
@@ -760,23 +793,36 @@ def _validate_active_automatic_writer(
                 for key, expected in (
                     ("competition_limit", 0),
                     ("season_limit", 0),
-                    ("match_limit", 0),
-                    ("team_limit", 0),
                     ("player_limit", PLAYER_COLLECTOR_PLAYER_LIMIT),
                 )
+            )
+            and all(
+                exact_int(key, 0, optional=allow_omitted_defaults)
+                for key in ("match_limit", "team_limit")
             )
             and exact_int(
                 "requests_per_minute", PLAYER_COLLECTOR_REQUESTS_PER_MINUTE
             )
-            and exact_int("max_attempts", 4)
-            and str(value.get("deadline") or "") == ""
+            and exact_int("max_attempts", 4, optional=allow_omitted_defaults)
+            and deadline_ok
             and str(value.get("next_build_id") or "") == ""
             and str(value.get("source_refresh_profile") or "") == ""
             and str(value.get("source_refresh_targets_sha256") or "") == ""
             and value.get("source_refresh_target_count") in {None, "", 0, "0"}
         )
 
-    if collector_lane and not exact_collector_profile(authorized_conf):
+    orchestrated_collector = (
+        collector_lane
+        and (
+            authorization.get("owner_dag_id") == FOTMOB_AUTOMATIC_OWNER_DAG_ID
+            or str(authorization.get("ingest_run_id") or "").startswith(
+                "fotmob_orchestrated__"
+            )
+        )
+    )
+    if collector_lane and not exact_collector_profile(
+        authorized_conf, allow_omitted_defaults=orchestrated_collector
+    ):
         raise _airflow_exception("FotMob player collector profile differs")
     component = str(identity.get("component") or "")
     dag_id = str(identity.get("dag_id") or "")
@@ -792,7 +838,16 @@ def _validate_active_automatic_writer(
         raise _airflow_exception("FotMob active writer component is not authorized")
 
     if collector_lane:
-        if not exact_collector_profile(identity):
+        if not exact_collector_profile(
+            identity,
+            allow_omitted_defaults=orchestrated_collector
+            and component == "airflow_task",
+            expected_deadline=(
+                str(authorized_conf.get("deadline") or "")
+                if orchestrated_collector
+                else None
+            ),
+        ):
             raise _airflow_exception("FotMob player collector profile differs")
         return {
             "generation_id": generation_id,

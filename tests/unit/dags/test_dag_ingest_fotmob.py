@@ -978,6 +978,43 @@ class TestNativeValidation:
             mod.validate_data(str(report))
 
     @pytest.mark.unit
+    def test_player_collector_accepts_cooperative_deadline_partial_success(
+        self, tmp_path
+    ):
+        import json
+
+        from airflow.exceptions import AirflowException
+
+        mod = _reload_dag_module()
+        payload = _player_collector_report(mod)
+        outcomes = [
+            {"player_id": 21, "status": "success"},
+            {"player_id": 40, "status": "deferred"},
+        ]
+        payload["status"] = "partial_success"
+        payload["complete"] = False
+        payload["operations"][0]["not_available"] = 0
+        payload["operations"][0]["metadata"]["deferred_reason"] = "deadline"
+        payload["operations"][0]["metadata"]["deferred_by_deadline"] = 1
+        payload["operations"][1]["metadata"]["target_outcomes"] = outcomes
+        payload["selection"]["target_outcomes"] = outcomes
+        payload["selection"]["deferred_reason"] = "deadline"
+        payload["selection"]["deferred_count"] = 1
+
+        report = tmp_path / "player-collector-partial.json"
+        report.write_text(json.dumps(payload), encoding="utf-8")
+
+        summary = mod.validate_data(str(report))
+        assert summary["status"] == "partial_success"
+
+        bad_payload = json.loads(json.dumps(payload))
+        del bad_payload["selection"]["deferred_reason"]
+        bad_report = tmp_path / "player-collector-partial-bad.json"
+        bad_report.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(AirflowException, match="status='partial_success'"):
+            mod.validate_data(str(bad_report))
+
+    @pytest.mark.unit
     @pytest.mark.parametrize(
         ("mutation", "message"),
         [

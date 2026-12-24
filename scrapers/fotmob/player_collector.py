@@ -5,16 +5,17 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable
-from datetime import timedelta
+from datetime import time, timedelta
 
 
 PLAYER_COLLECTOR_MODE = "players"
 PLAYER_COLLECTOR_PROFILE = "missing_current_squad_players_v1"
 PLAYER_COLLECTOR_ENTITIES = ("players",)
+PLAYER_COLLECTOR_DEADLINE = time(19, 15)
 PLAYER_COLLECTOR_NOT_AVAILABLE_COOLDOWN = timedelta(hours=24)
-PLAYER_COLLECTOR_PLAYER_LIMIT = 100
-PLAYER_COLLECTOR_MAX_REQUESTS = 500
-PLAYER_COLLECTOR_MAX_DIRECT_MIB = 64
+PLAYER_COLLECTOR_PLAYER_LIMIT = 600
+PLAYER_COLLECTOR_MAX_REQUESTS = 3_000
+PLAYER_COLLECTOR_MAX_DIRECT_MIB = 256
 PLAYER_COLLECTOR_REQUESTS_PER_MINUTE = 30
 
 
@@ -55,6 +56,7 @@ def player_collector_plan_signature(player_ids: Iterable[int]) -> str:
 
 
 __all__ = [
+    "PLAYER_COLLECTOR_DEADLINE",
     "PLAYER_COLLECTOR_ENTITIES",
     "PLAYER_COLLECTOR_MAX_DIRECT_MIB",
     "PLAYER_COLLECTOR_MAX_REQUESTS",
