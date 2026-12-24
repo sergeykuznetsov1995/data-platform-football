@@ -3957,3 +3957,175 @@ def test_catalog_discovery_skips_unchanged_competitions_in_inventory_preload():
     ]
     assert not any("SELECT DISTINCT i.competition_id" in q for q in trino.queries)
     trino.db.close()
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_discover_competitions_reuses_fresh_raw_without_http_or_extra_commits(
+    tmp_path, bounded
+):
+    from scrapers.fotmob.raw_store import FotMobRawStore
+    from scrapers.fotmob.wave_memory import WaveStore
+    from tests.unit.scrapers.test_fotmob_transport import FakeResponse, FakeSession
+
+    store = FotMobRawStore.from_uri(tmp_path.as_uri())
+    all_leagues = {"countries": [{"leagues": [{"id": 47, "name": "Premier League"}]}]}
+    league_payload = _league_payload()
+
+    first_session = FakeSession(
+        [
+            FakeResponse(200, json.dumps(all_leagues).encode("utf-8")),
+            FakeResponse(200, json.dumps(league_payload).encode("utf-8")),
+        ]
+    )
+    repo = MemoryFotMobRepository()
+    first_transport = FotMobTransport(store, session=first_session, max_attempts=1)
+    first_service = FotMobIngestService(
+        transport=first_transport,
+        repository=repo,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="seed-fresh-discovery",
+        max_workers=2,
+    )
+    catalog = first_service.discover_catalog()
+    first_results = first_service.discover_competitions(
+        catalog.classifications, profile_payloads=catalog.profile_payloads
+    )
+    assert len(first_results) == 1 and first_results[0].seasons
+    assert len(first_session.calls) == 2
+    commits_before = len(repo.commits)
+
+    second_session = FakeSession(
+        [FakeResponse(200, json.dumps(all_leagues).encode("utf-8"))]
+    )
+    second_transport = FotMobTransport(store, session=second_session, max_attempts=1)
+    second_service = FotMobIngestService(
+        transport=second_transport,
+        repository=repo,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="reuse-fresh-discovery",
+        max_workers=2,
+    )
+    if bounded:
+        with WaveStore() as wave_store:
+            second_catalog = second_service.discover_catalog(wave_store=wave_store)
+            assert len(second_catalog.profile_payloads) == 0
+            reused = list(
+                second_service.discover_competitions(
+                    second_catalog.classifications,
+                    profile_payloads=second_catalog.profile_payloads,
+                    wave_store=wave_store,
+                    fresh_reuse_ttl=timedelta(hours=2),
+                )
+            )
+    else:
+        second_catalog = second_service.discover_catalog()
+        assert second_catalog.profile_payloads == {}
+        reused = second_service.discover_competitions(
+            second_catalog.classifications,
+            profile_payloads=second_catalog.profile_payloads,
+            fresh_reuse_ttl=timedelta(hours=2),
+        )
+
+    assert len(second_session.calls) == 1  # only allLeagues, zero /leagues HTTP
+    assert len(reused) == 1
+    assert reused[0].operation.ok
+    assert reused[0].operation.metadata["reused_fresh_discovery"] is True
+    assert reused[0].fetch is not None and reused[0].fetch.attempts == 0
+    assert [s.source_season_key for s in reused[0].seasons] == [
+        s.source_season_key for s in first_results[0].seasons
+    ]
+    assert reused[0].selected_bundle is not None
+    assert len(reused[0].selected_bundle.matches) == len(first_results[0].selected_bundle.matches)
+    assert len(repo.commits) == commits_before + 1  # all_leagues only, no extra season/profile commits
+
+
+def test_discover_competitions_falls_back_to_http_when_stale_or_missing_raw(tmp_path):
+    from scrapers.fotmob.raw_store import FotMobRawStore
+    from tests.unit.scrapers.test_fotmob_transport import FakeResponse, FakeSession
+
+    store = FotMobRawStore.from_uri(tmp_path.as_uri())
+    all_leagues = {"countries": [{"leagues": [{"id": 47, "name": "Premier League"}]}]}
+    league_payload = _league_payload()
+
+    first_session = FakeSession(
+        [
+            FakeResponse(200, json.dumps(all_leagues).encode("utf-8")),
+            FakeResponse(200, json.dumps(league_payload).encode("utf-8")),
+        ]
+    )
+    repo = MemoryFotMobRepository()
+    first_service = FotMobIngestService(
+        transport=FotMobTransport(store, session=first_session, max_attempts=1),
+        repository=repo,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="seed-fallback-discovery",
+        max_workers=2,
+    )
+    first_catalog = first_service.discover_catalog()
+    first_service.discover_competitions(
+        first_catalog.classifications, profile_payloads=first_catalog.profile_payloads
+    )
+
+    # Corrupt/remove the raw manifest for /leagues?id=47 so replay fails -> HTTP fallback.
+    league_target = canonicalize_target("leagues", {"id": 47})
+    manifest_path = store._path(store._manifest_key(league_target.target_key))
+    store.filesystem.delete_file(manifest_path)
+
+    fallback_session = FakeSession(
+        [
+            FakeResponse(200, json.dumps(all_leagues).encode("utf-8")),
+            FakeResponse(200, json.dumps(league_payload).encode("utf-8")),
+        ]
+    )
+    fallback_service = FotMobIngestService(
+        transport=FotMobTransport(store, session=fallback_session, max_attempts=1),
+        repository=repo,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="fallback-missing-raw",
+        max_workers=2,
+    )
+    cat2 = fallback_service.discover_catalog()
+    res2 = fallback_service.discover_competitions(
+        cat2.classifications,
+        profile_payloads=cat2.profile_payloads,
+        fresh_reuse_ttl=timedelta(hours=2),
+    )
+    assert len(fallback_session.calls) == 2
+    assert res2[0].operation.ok and not res2[0].operation.metadata.get("reused_fresh_discovery")
+
+    # Now raw exists, but mark the latest competition_seasons observation stale (> TTL).
+    old_dt = datetime.now(timezone.utc) - timedelta(hours=5)
+    old_ts = old_dt.isoformat()
+    repo.commits = [
+        replace(
+            commit,
+            fetched_at=old_dt,
+            validated_at=old_dt,
+            capabilities={**commit.capabilities, "validated_at": old_ts, "source_observed_at": old_ts},
+        )
+        if commit.target_type == "competition_seasons" and str(commit.competition_id) == "47"
+        else commit
+        for commit in repo.commits
+    ]
+
+    stale_session = FakeSession(
+        [
+            FakeResponse(200, json.dumps(all_leagues).encode("utf-8")),
+            FakeResponse(200, json.dumps(league_payload).encode("utf-8")),
+        ]
+    )
+    stale_service = FotMobIngestService(
+        transport=FotMobTransport(store, session=stale_session, max_attempts=1),
+        repository=repo,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="fallback-stale-ttl",
+        max_workers=2,
+    )
+    cat3 = stale_service.discover_catalog()
+    res3 = stale_service.discover_competitions(
+        cat3.classifications,
+        profile_payloads=cat3.profile_payloads,
+        fresh_reuse_ttl=timedelta(hours=2),
+    )
+    assert len(stale_session.calls) == 2
+    assert res3[0].operation.ok and not res3[0].operation.metadata.get("reused_fresh_discovery")

@@ -200,3 +200,62 @@ def test_raw_store_rejects_path_traversal_and_oversized_gzip_blobs(
         store.store(target, body)
     with pytest.raises(RawTargetCorrupt, match="Invalid gzip blob"):
         store.load_target_key(target.target_key)
+
+
+def test_touch_validated_updates_manifest_without_recompressing(
+    tmp_path, monkeypatch
+):
+    store = _store(tmp_path)
+    target = canonicalize_target("leagues", {"id": 47})
+    body = b'{"name":"Premier League","id":47}'
+    initial = store.store(
+        target,
+        body,
+        fetched_at="2026-12-20T10:00:00+00:00",
+        validated_at="2026-12-20T10:00:00+00:00",
+        etag='"v1"',
+        last_modified="Sun, 20 Dec 2026 10:00:00 GMT",
+        source_encoded_bytes=18,
+    )
+
+    monkeypatch.setattr(
+        gzip,
+        "compress",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected gzip.compress")),
+    )
+    updated = store.touch_validated(
+        target,
+        initial,
+        validated_at="2026-12-21T10:00:00+00:00",
+        etag='"v2"',
+    )
+
+    assert updated.validated_at == "2026-12-21T10:00:00+00:00"
+    assert updated.etag == '"v2"'
+    assert updated.last_modified == "Sun, 20 Dec 2026 10:00:00 GMT"
+    assert updated.fetched_at == "2026-12-20T10:00:00+00:00"
+    assert updated.content_hash == initial.content_hash
+    assert updated.stored_bytes == initial.stored_bytes
+
+    loaded_body, loaded_record = store.load(target)
+    assert loaded_body == body
+    assert loaded_record == updated
+
+
+def test_touch_validated_rejects_unverified_blob_or_target_mismatch(tmp_path):
+    from dataclasses import replace
+
+    store = _store(tmp_path)
+    target = canonicalize_target("leagues", {"id": 47})
+    other = canonicalize_target("leagues", {"id": 42})
+    record = store.store(target, b'{"id":47}')
+
+    fresh_store = _store(tmp_path)
+    with pytest.raises(RawTargetCorrupt, match="verified"):
+        fresh_store.touch_validated(target, record)
+
+    with pytest.raises(RawTargetCorrupt, match="Target mismatch"):
+        store.touch_validated(other, record)
+
+    with pytest.raises(RawTargetCorrupt, match="Target mismatch"):
+        store.touch_validated(target, replace(record, raw_uri="s3://wrong/blob"))

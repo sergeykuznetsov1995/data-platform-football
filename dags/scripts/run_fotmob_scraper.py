@@ -140,6 +140,8 @@ _CAMPAIGN_SCOPE_ENTITIES = frozenset({"season", "matches"})
 # 44 ч, из них 16 ч фактического простоя: кандидат в дыру считается
 # активностью), а шесть суток слепоты 26.08–01.09 (#1227) краснеют.
 LANE_STALL_AFTER = timedelta(hours=36)
+BACKFILL_DISCOVERY_REUSE_TTL = timedelta(hours=6)
+REFRESH_DISCOVERY_REUSE_TTL = timedelta(hours=2)
 
 PUBLICATION_BINDING_ARGUMENTS = {
     "schema": "publication_schema",
@@ -2088,6 +2090,17 @@ def _run_native_wave(
             targets=discovery_plan.metadata["budget_deferred_competition_ids"],
             reason="request budget deferred competition discovery",
         )
+    discovery_reuse_ttl = None
+    if automatic_catalog and not explicit_scopes:
+        if args.mode == "backfill":
+            discovery_reuse_ttl = BACKFILL_DISCOVERY_REUSE_TTL
+        elif args.mode == "refresh":
+            discovery_reuse_ttl = REFRESH_DISCOVERY_REUSE_TTL
+    discovery_kwargs = (
+        {"fresh_reuse_ttl": discovery_reuse_ttl}
+        if discovery_reuse_ttl is not None
+        else {}
+    )
     if bounded_wave:
         # WaveProfiles membership/keys are cheap: never materialize a dict.
         # Bounded discovery returns a ONE-SHOT iterable, consumed exactly once
@@ -2096,6 +2109,7 @@ def _run_native_wave(
             candidates,
             profile_payloads=catalog.profile_payloads,
             wave_store=wave_store,
+            **discovery_kwargs,
         )
         revalidated_by_id = {}
         selected_scope_identities = []
@@ -2113,7 +2127,9 @@ def _run_native_wave(
                 bundle.scope, details={}, capabilities={}, matches=bundle.matches,
             )
             selected_scope_identities.append(identity)
-            if discovered.fetch is None:
+            if discovered.fetch is None or discovered.operation.metadata.get(
+                "reused_fresh_discovery"
+            ):
                 continue
             if competition_id in catalog.profile_payloads:
                 # Previously probed catalog root: reuse the stored fetch offset.
@@ -2135,6 +2151,7 @@ def _run_native_wave(
         discovery_results = service.discover_competitions(
             candidates,
             profile_payloads=candidate_profile_payloads,
+            **discovery_kwargs,
         )
         revalidated_by_id = {
             discovered.competition.competition_id: discovered.classification
@@ -2143,7 +2160,11 @@ def _run_native_wave(
         for discovered in discovery_results:
             operations.append(discovered.operation)
             seasons.extend(discovered.seasons)
-            if discovered.selected_bundle is not None and discovered.fetch is not None:
+            if (
+                discovered.selected_bundle is not None
+                and discovered.fetch is not None
+                and not discovered.operation.metadata.get("reused_fresh_discovery")
+            ):
                 selected_fetches[discovered.selected_bundle.scope.identity[:2]] = (
                     discovered.fetch
                 )
@@ -3224,9 +3245,22 @@ def _run_native_wave(
                             limit=min(per_run_limit, capacity),
                             phase=("primary" if mode != RunMode.REPLAY else None),
                             # A stale scope marker starts a genuine review; partial
-                            # retries alone may reuse previously committed absences.
+                            # retries and unconfirmed automatic-history gaps
+                            # reuse previously committed absences (> 72h old).
                             reuse_history_source_gaps=(
-                                explicit_history and item.identity not in explicit_gap_records
+                                (
+                                    explicit_history
+                                    and item.identity not in explicit_gap_records
+                                )
+                                or (
+                                    automatic_catalog
+                                    and mode == RunMode.BACKFILL
+                                    and automatic_lane == ScopeLane.HISTORY
+                                    and (
+                                        previous_attempt is None
+                                        or previous_attempt.outcome != "source_gap"
+                                    )
+                                )
                             ),
                         )
                         operations.append(match_operation)

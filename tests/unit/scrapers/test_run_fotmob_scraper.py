@@ -6644,6 +6644,229 @@ def test_wave_chunks_scope_inventory_and_stops_on_deferral(monkeypatch):
     ]
 
 
+@pytest.mark.unit
+def test_automatic_backfill_reuses_committed_source_gap_matches_on_retry_and_confirmation(
+    monkeypatch,
+):
+    from dags.scripts import run_fotmob_scraper as mod
+    from scrapers.fotmob import planner
+    from scrapers.fotmob.planner import RunMode, SOURCE_GAP_REVIEW_AFTER, TransportBudget
+    from scrapers.fotmob.repository import MemoryFotMobRepository
+    from scrapers.fotmob.service import FotMobIngestService
+    from scrapers.fotmob.transport import canonicalize_target
+    from scripts.fotmob_catalog_acceptance import validate_report
+    from tests.unit.scrapers.test_fotmob_service import StubTransport, _league_payload
+
+    current_payload = _league_payload("2025/2026")
+    current_payload["allAvailableSeasons"] = ["2025/2026", "2013/2014"]
+    history_payload = _league_payload("2013/2014")
+    history_payload["details"]["selectedSeason"] = "2013/2014"
+    history_payload["allAvailableSeasons"] = ["2025/2026", "2013/2014"]
+    history_payload["fixtures"]["allMatches"] = [
+        {
+            "id": 1001,
+            "pageUrl": "/matches/old-a-vs-old-b/x#1001",
+            "home": {"id": 1, "name": "Alpha"},
+            "away": {"id": 2, "name": "Beta"},
+            "status": {
+                "finished": True,
+                "scoreStr": "1 - 0",
+                "utcTime": "2014-03-01T12:00:00.000Z",
+            },
+        },
+        {
+            "id": 1002,
+            "pageUrl": "/matches/young-a-vs-young-b/x#1002",
+            "home": {"id": 1, "name": "Alpha"},
+            "away": {"id": 2, "name": "Beta"},
+            "status": {
+                "finished": True,
+                "scoreStr": "2 - 0",
+                "utcTime": (datetime.now(timezone.utc) - timedelta(hours=12)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.000Z"
+                ),
+            },
+        },
+    ]
+
+    match_1001_url = canonicalize_target("matchDetails", {"matchId": "1001"}).canonical_url
+    match_1002_url = canonicalize_target("matchDetails", {"matchId": "1002"}).canonical_url
+    responses = {
+        canonicalize_target("allLeagues").canonical_url: {
+            "countries": [{"leagues": [{"id": 47, "name": "Premier League"}]}]
+        },
+        canonicalize_target("leagues", {"id": 47}).canonical_url: current_payload,
+        canonicalize_target("leagues", {"id": 47, "season": "2013/2014"}).canonical_url: history_payload,
+        match_1001_url: {"error": True, "message": "Data not found", "matchId": "1001"},
+        match_1002_url: {"error": True, "message": "Data not found", "matchId": "1002"},
+    }
+    repository = MemoryFotMobRepository()
+    transports = []
+
+    def make_service(run_id):
+        transport = StubTransport(dict(responses))
+        transports.append(transport)
+        return FotMobIngestService(
+            transport=transport,
+            repository=repository,
+            mode=RunMode.BACKFILL,
+            budget=TransportBudget(max_requests=200, max_direct_bytes=10_000_000),
+            run_id=run_id,
+            max_workers=2,
+        )
+
+    args = mod._argument_parser().parse_args(
+        [
+            "--mode", "backfill",
+            "--catalog-contract", "fotmob-catalog-v1",
+            "--entities", "season,matches",
+            "--run-id", "auto-hist-1",
+        ]
+    )
+    rc1, report1 = _run_native_admitted(mod, args, service=make_service("auto-hist-1"))
+    assert rc1 == 0, report1["errors"]
+    assert report1["status"] == "partial_success"
+    assert report1["selection"]["source_gap_candidate_scopes"] == ["47=2013/2014"]
+    assert {url for url, _ in transports[0].calls} >= {match_1001_url, match_1002_url}
+
+    real_datetime = datetime
+
+    def shift_clocks(delta):
+        class ShiftedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + delta
+
+        monkeypatch.setattr(planner, "datetime", ShiftedDatetime)
+        monkeypatch.setattr(mod, "datetime", ShiftedDatetime)
+
+    shift_clocks(timedelta(hours=3))
+    args.run_id = "auto-hist-2"
+    rc2, report2 = _run_native_admitted(mod, args, service=make_service("auto-hist-2"))
+    assert rc2 == 0, report2["errors"]
+    assert report2["status"] == "success"
+    attempt2 = next(
+        a
+        for a in report2["selection"]["scope_attempts"]
+        if a["competition_id"] == 47 and a["source_season_key"] == "2013/2014"
+    )
+    assert attempt2["outcome"] == "source_gap"
+    assert validate_report(report2, now=real_datetime.now(timezone.utc) + timedelta(hours=3), require_full_completion=False).ok
+    # Old match (> 72h) was reused with 0 HTTP requests; young match (< 72h) was re-checked over HTTP.
+    calls2 = [url for url, _ in transports[1].calls]
+    assert match_1001_url not in calls2
+    assert match_1002_url in calls2
+
+    # After SOURCE_GAP_REVIEW_AFTER (30d), genuine re-check hits HTTP for match 1001 again.
+    shift_clocks(SOURCE_GAP_REVIEW_AFTER + timedelta(hours=1))
+    args.run_id = "auto-hist-3"
+    rc3, report3 = _run_native_admitted(mod, args, service=make_service("auto-hist-3"))
+    assert rc3 == 0, report3["errors"]
+    calls3 = [url for url, _ in transports[2].calls]
+    assert match_1001_url in calls3
+
+
+@pytest.mark.unit
+def test_automatic_backfill_and_refresh_pass_discovery_ttl_and_skip_cached_selected_fetches(
+    monkeypatch, tmp_path
+):
+    from dags.scripts import run_fotmob_scraper as mod
+    from scrapers.fotmob.planner import RunMode, TransportBudget
+    from scrapers.fotmob.raw_store import FotMobRawStore
+    from scrapers.fotmob.repository import MemoryFotMobRepository
+    from scrapers.fotmob.service import FotMobIngestService
+    from scrapers.fotmob.transport import FotMobTransport, canonicalize_target
+    from tests.unit.scrapers.test_fotmob_service import _league_payload
+    from tests.unit.scrapers.test_fotmob_transport import FakeResponse, FakeSession
+
+    store = FotMobRawStore.from_uri(tmp_path.as_uri())
+    all_leagues = {"countries": [{"leagues": [{"id": 47, "name": "Premier League"}]}]}
+    league_payload = _league_payload("2025/2026")
+    league_payload["allAvailableSeasons"] = ["2025/2026"]
+    league_payload["fixtures"]["allMatches"] = []
+
+    repo = MemoryFotMobRepository()
+    seed_session = FakeSession(
+        [
+            FakeResponse(200, json.dumps(all_leagues).encode("utf-8")),
+            FakeResponse(200, json.dumps(league_payload).encode("utf-8")),
+        ]
+    )
+    seed_service = FotMobIngestService(
+        transport=FotMobTransport(store, session=seed_session, max_attempts=1),
+        repository=repo,
+        mode=RunMode.DAILY,
+        budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+        run_id="seed-ttl",
+        max_workers=2,
+    )
+    cat = seed_service.discover_catalog()
+    seed_service.discover_competitions(
+        cat.classifications, profile_payloads=cat.profile_payloads
+    )
+
+    observed_ttls = []
+    seen_sync_season_prefetched = []
+
+    for mode_arg, run_mode, expected_ttl in (
+        ("backfill", RunMode.BACKFILL, mod.BACKFILL_DISCOVERY_REUSE_TTL),
+        ("refresh", RunMode.DAILY, mod.REFRESH_DISCOVERY_REUSE_TTL),
+        ("daily", RunMode.DAILY, None),
+    ):
+        responses = [FakeResponse(200, json.dumps(all_leagues).encode("utf-8"))]
+        if expected_ttl is None:
+            responses.append(FakeResponse(200, json.dumps(league_payload).encode("utf-8")))
+        else:
+            # refresh runs sync_season for 47=2025/2026 and must NOT reuse selected_fetches
+            # from the reused discovery fetch; backfill has no history seasons here.
+            if mode_arg == "refresh":
+                responses.append(FakeResponse(200, json.dumps(league_payload).encode("utf-8")))
+        session = FakeSession(responses)
+        service = FotMobIngestService(
+            transport=FotMobTransport(store, session=session, max_attempts=1),
+            repository=repo,
+            mode=run_mode,
+            budget=TransportBudget(max_requests=50, max_direct_bytes=10_000_000),
+            run_id=f"ttl-{mode_arg}",
+            max_workers=2,
+        )
+        orig_discover = service.discover_competitions
+        orig_sync_season = service.sync_season
+
+        def wrap_discover(*a, _orig=orig_discover, **kw):
+            observed_ttls.append((mode_arg, kw.get("fresh_reuse_ttl")))
+            return _orig(*a, **kw)
+
+        def wrap_sync_season(*a, _orig=orig_sync_season, _mode=mode_arg, **kw):
+            seen_sync_season_prefetched.append((_mode, kw.get("prefetched")))
+            return _orig(*a, **kw)
+
+        monkeypatch.setattr(service, "discover_competitions", wrap_discover)
+        monkeypatch.setattr(service, "sync_season", wrap_sync_season)
+
+        args = mod._argument_parser().parse_args(
+            [
+                "--mode", mode_arg,
+                "--catalog-contract", "fotmob-catalog-v1",
+                "--entities", "season",
+                "--run-id", f"ttl-{mode_arg}",
+            ]
+        )
+        rc, report = _run_native_admitted(mod, args, service=service)
+        assert rc == 0, report["errors"]
+        league_root_url = canonicalize_target("leagues", {"id": 47}).canonical_url
+        league_root_calls = [u for u, _ in session.calls if u == league_root_url]
+        assert len(league_root_calls) == (1 if expected_ttl is None else 0)
+
+    assert observed_ttls == [
+        ("backfill", mod.BACKFILL_DISCOVERY_REUSE_TTL),
+        ("refresh", mod.REFRESH_DISCOVERY_REUSE_TTL),
+        ("daily", None),
+    ]
+    refresh_prefetched = [p for m, p in seen_sync_season_prefetched if m == "refresh"]
+    assert refresh_prefetched == [None]
+
+
 def test_build_native_service_scopes_preload_only_for_transfer_mode(monkeypatch, tmp_path):
     from dags.scripts import run_fotmob_scraper as mod
 

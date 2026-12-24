@@ -1223,6 +1223,56 @@ def test_other_403_is_a_ban_signal_even_with_a_pass(tmp_path):
     ) == (0, 0, 0)
 
 
+def test_304_parses_json_once_and_avoids_gzip_recompression(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    target = canonicalize_target("leagues", {"id": 47})
+    body = b'{"details":{"id":47}}'
+    initial = store.store(
+        target,
+        body,
+        fetched_at="2026-12-20T10:00:00+00:00",
+        validated_at="2026-12-20T10:00:00+00:00",
+        etag='"v1"',
+        last_modified="Sun, 20 Dec 2026 10:00:00 GMT",
+        source_encoded_bytes=15,
+    )
+
+    monkeypatch.setattr(
+        gzip,
+        "compress",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected gzip.compress on 304")),
+    )
+    json_calls = 0
+    real_json_loads = json.loads
+
+    def counting_loads(value, *args, **kwargs):
+        nonlocal json_calls
+        if value == body:
+            json_calls += 1
+        return real_json_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    transport, session = _transport(
+        [FakeResponse(304, headers={"ETag": '"v2"'})],
+        raw_store=store,
+        max_attempts=1,
+    )
+
+    result = transport.fetch_json("leagues", {"id": 47})
+
+    assert result.outcome == FetchOutcome.NOT_MODIFIED
+    assert result.json_data == {"details": {"id": 47}}
+    assert result.etag == '"v2"'
+    assert result.fetched_at == initial.fetched_at
+    assert result.validated_at != initial.validated_at
+    assert json_calls == 1
+    assert session.calls[0][1]["headers"]["If-None-Match"] == '"v1"'
+    reloaded_body, reloaded_record = store.load(target)
+    assert reloaded_body == body
+    assert reloaded_record.etag == '"v2"'
+    assert reloaded_record.validated_at == result.validated_at
+
+
 def test_unreadable_403_body_still_counts_towards_the_ban_series(tmp_path):
     class BrokenBody:
         def read(self, **kwargs):
@@ -1271,3 +1321,53 @@ def test_transport_without_a_pass_provider_reads_the_refusal_as_any_403():
         stats.turnstile_refreshes,
         stats.turnstile_refresh_failures,
     ) == (0, 0, 0)
+
+
+def test_304_parses_json_once_and_avoids_gzip_recompression(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    target = canonicalize_target("leagues", {"id": 47})
+    body = b'{"details":{"id":47}}'
+    initial = store.store(
+        target,
+        body,
+        fetched_at="2026-12-20T10:00:00+00:00",
+        validated_at="2026-12-20T10:00:00+00:00",
+        etag='"v1"',
+        last_modified="Sun, 20 Dec 2026 10:00:00 GMT",
+        source_encoded_bytes=15,
+    )
+
+    monkeypatch.setattr(
+        gzip,
+        "compress",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected gzip.compress on 304")),
+    )
+    json_calls = 0
+    real_json_loads = json.loads
+
+    def counting_loads(value, *args, **kwargs):
+        nonlocal json_calls
+        if value == body:
+            json_calls += 1
+        return real_json_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", counting_loads)
+    transport, session = _transport(
+        [FakeResponse(304, headers={"ETag": '"v2"'})],
+        raw_store=store,
+        max_attempts=1,
+    )
+
+    result = transport.fetch_json("leagues", {"id": 47})
+
+    assert result.outcome == FetchOutcome.NOT_MODIFIED
+    assert result.json_data == {"details": {"id": 47}}
+    assert result.etag == '"v2"'
+    assert result.fetched_at == initial.fetched_at
+    assert result.validated_at != initial.validated_at
+    assert json_calls == 1
+    assert session.calls[0][1]["headers"]["If-None-Match"] == '"v1"'
+    reloaded_body, reloaded_record = store.load(target)
+    assert reloaded_body == body
+    assert reloaded_record.etag == '"v2"'
+    assert reloaded_record.validated_at == result.validated_at

@@ -2090,6 +2090,7 @@ class FotMobIngestService:
         *,
         profile_payloads: Optional[Mapping[int, Mapping[str, Any]]] = None,
         wave_store: Optional[WaveStore] = None,
+        fresh_reuse_ttl: Optional[timedelta] = None,
     ) -> list[CompetitionDiscoveryResult] | Iterator[CompetitionDiscoveryResult]:
         """Fetch included competition roots concurrently, commit sequentially.
 
@@ -2125,10 +2126,130 @@ class FotMobIngestService:
             classifications,
             profile_payloads=profile_payloads,
             wave_store=wave_store if bounded else None,
+            fresh_reuse_ttl=fresh_reuse_ttl,
         )
         if bounded:
             return results
         return list(results)
+
+    def _is_fresh_discovery_candidate(
+        self,
+        item: ScopeClassification,
+        *,
+        fresh_reuse_ttl: timedelta,
+        now: datetime,
+    ) -> bool:
+        if (
+            fresh_reuse_ttl <= timedelta(0)
+            or item.decision != ScopeDecision.INCLUDED
+            or getattr(self.transport, "raw_store", None) is None
+        ):
+            return False
+        competition_id = item.competition.competition_id
+        evidence = self._catalog_evidence.get(competition_id)
+        if (
+            evidence is None
+            or evidence.decision != ScopeDecision.INCLUDED
+            or evidence.classifier_version != CLASSIFIER_VERSION
+            or evidence.catalog_fingerprint
+            != self._catalog_fingerprints.get(competition_id)
+        ):
+            return False
+        previous = self.repository.latest_entity_success(
+            "competition_seasons", competition_id
+        )
+        if not previous or previous.get("stale") or not previous.get("content_hash"):
+            return False
+        validated = _validated_at(previous)
+        return (
+            validated is not None
+            and timedelta(0) <= now - validated < fresh_reuse_ttl
+        )
+
+    def _try_reuse_fresh_competition(
+        self,
+        item: ScopeClassification,
+        *,
+        fresh_reuse_ttl: timedelta,
+        now: datetime,
+    ) -> Optional[CompetitionDiscoveryResult]:
+        if not self._is_fresh_discovery_candidate(
+            item, fresh_reuse_ttl=fresh_reuse_ttl, now=now
+        ):
+            return None
+        competition = item.competition
+        competition_id = competition.competition_id
+        previous = self.repository.latest_entity_success(
+            "competition_seasons", competition_id
+        )
+        if not previous:
+            return None
+        try:
+            replayed = self.transport.replay_json("leagues", {"id": competition_id})
+        except Exception:
+            return None
+        if (
+            not replayed.ok
+            or replayed.attempts != 0
+            or not isinstance(replayed.data, Mapping)
+            or not replayed.content_hash
+            or replayed.content_hash != previous.get("content_hash")
+        ):
+            return None
+        expected_batch_id = deterministic_target_batch_id(
+            replayed.target_key,
+            replayed.content_hash,
+            PARSER_VERSION,
+            f"seasons-parser:{SEASONS_PARSER_VERSION}",
+        )
+        if previous.get("batch_id") != expected_batch_id:
+            return None
+        try:
+            seasons = parse_seasons(replayed.data, competition)
+            selected = next((season for season in seasons if season.is_selected), None)
+            calendar_available = True
+            try:
+                bundle = (
+                    parse_season_bundle(
+                        replayed.data, ScopeRef.from_season(selected)
+                    )
+                    if selected is not None
+                    else None
+                )
+            except CalendarMissingError:
+                if self.mode == RunMode.REPLAY or not _is_calendar_unavailable_stub(
+                    replayed.data
+                ):
+                    return None
+                bundle = None
+                calendar_available = False
+            if selected is not None and bundle is not None:
+                if any(
+                    issue.code in _BLOCKING_PARSE_ISSUES for issue in bundle.issues
+                ):
+                    return None
+        except Exception:
+            return None
+        operation = OperationResult(
+            "competition_seasons",
+            attempted=1,
+            succeeded=len(seasons),
+            skipped=1,
+            counts={"seasons": len(seasons)},
+            metadata={
+                "competition_id": competition_id,
+                "calendar_available": calendar_available,
+                "reused_fresh_discovery": True,
+            },
+        )
+        return CompetitionDiscoveryResult(
+            competition,
+            item,
+            operation,
+            seasons,
+            bundle,
+            replayed,
+        )
 
     def _iter_competition_discoveries(
         self,
@@ -2136,6 +2257,7 @@ class FotMobIngestService:
         *,
         profile_payloads: Optional[Mapping[int, Mapping[str, Any]]] = None,
         wave_store: Optional[WaveStore] = None,
+        fresh_reuse_ttl: Optional[timedelta] = None,
     ) -> Iterator[CompetitionDiscoveryResult]:
         """Yield results in caller order; shared by list and bounded callers."""
 
@@ -2143,6 +2265,12 @@ class FotMobIngestService:
         supplied_profiles = profile_payloads or {}
         reusable: dict[str, FetchResult] = {}
         reusable_keys: set[str] = set()
+        fresh_candidate_ids: set[int] = set()
+        fresh_now = (
+            utc_now()
+            if fresh_reuse_ttl is not None and fresh_reuse_ttl > timedelta(0)
+            else None
+        )
         for item in classifications:
             if item.decision != ScopeDecision.INCLUDED:
                 continue
@@ -2152,15 +2280,25 @@ class FotMobIngestService:
                 # membership); never materialize a dict of all FetchResults.
                 if competition_id in supplied_profiles:
                     reusable_keys.add(str(competition_id))
-                continue
-            saved = self._catalog_profile_fetches.get(competition_id)
-            supplied = supplied_profiles.get(competition_id)
+                    continue
+            else:
+                saved = self._catalog_profile_fetches.get(competition_id)
+                supplied = supplied_profiles.get(competition_id)
+                if (
+                    saved is not None
+                    and supplied is not None
+                    and (saved.data is supplied or saved.data == supplied)
+                ):
+                    reusable[str(competition_id)] = saved
+                    continue
             if (
-                saved is not None
-                and supplied is not None
-                and (saved.data is supplied or saved.data == supplied)
+                fresh_now is not None
+                and fresh_reuse_ttl is not None
+                and self._is_fresh_discovery_candidate(
+                    item, fresh_reuse_ttl=fresh_reuse_ttl, now=fresh_now
+                )
             ):
-                reusable[str(competition_id)] = saved
+                fresh_candidate_ids.add(competition_id)
         requests = [
             (
                 str(item.competition.competition_id),
@@ -2171,6 +2309,7 @@ class FotMobIngestService:
             if item.decision == ScopeDecision.INCLUDED
             and str(item.competition.competition_id) not in reusable
             and str(item.competition.competition_id) not in reusable_keys
+            and item.competition.competition_id not in fresh_candidate_ids
         ]
         try:
             if bounded:
@@ -2195,6 +2334,9 @@ class FotMobIngestService:
             "profile_payloads": profile_payloads,
             "wave_store": wave_store if bounded else None,
             "reusable_keys": reusable_keys,
+            "fresh_candidate_ids": fresh_candidate_ids,
+            "fresh_reuse_ttl": fresh_reuse_ttl,
+            "fresh_now": fresh_now,
         }
         if preload is None:
             yield from self._iter_fetched_group(classifications, fetched, **group_kwargs)
@@ -2205,13 +2347,16 @@ class FotMobIngestService:
         for item in classifications:
             group.append(item)
             cid = item.competition.competition_id
-            key = str(cid)
-            reused = bounded and key in reusable_keys
-            value = (
-                wave_store.load(profile_payloads.fetches.offset(key))
-                if reused
-                else fetched.get(key)
-            )
+            if cid in fresh_candidate_ids:
+                value = None
+            else:
+                key = str(cid)
+                reused = bounded and key in reusable_keys
+                value = (
+                    wave_store.load(profile_payloads.fetches.offset(key))
+                    if reused
+                    else fetched.get(key)
+                )
             if (
                 isinstance(value, FetchResult)
                 and value.ok
@@ -2244,6 +2389,9 @@ class FotMobIngestService:
         profile_payloads: Mapping[int, Mapping[str, Any]] | None,
         wave_store: WaveStore | None,
         reusable_keys: set[str],
+        fresh_candidate_ids: set[int] | frozenset[int] = frozenset(),
+        fresh_reuse_ttl: Optional[timedelta] = None,
+        fresh_now: Optional[datetime] = None,
     ) -> Iterator[CompetitionDiscoveryResult]:
         """Yield one discovery per classification; shared by plain and grouped callers."""
 
@@ -2268,6 +2416,19 @@ class FotMobIngestService:
                 yield CompetitionDiscoveryResult(item.competition, item, operation)
                 continue
             competition_id = item.competition.competition_id
+            if (
+                competition_id in fresh_candidate_ids
+                and fresh_reuse_ttl is not None
+                and fresh_now is not None
+            ):
+                reused_result = self._try_reuse_fresh_competition(
+                    item, fresh_reuse_ttl=fresh_reuse_ttl, now=fresh_now
+                )
+                if reused_result is not None:
+                    yield reused_result
+                    continue
+                yield self.discover_competition(item)
+                continue
             key = str(competition_id)
             reused = bounded and key in reusable_keys
             if reused:
