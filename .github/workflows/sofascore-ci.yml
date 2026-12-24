@@ -128,6 +128,7 @@ jobs:
           pytest -q \
             tests/unit/configs/test_sofascore_endpoint_coverage.py \
             tests/unit/configs/test_sofascore_denominator_file.py \
+            tests/unit/configs/test_sofascore_silver_core_schema.py \
             tests/unit/dags/test_dag_backfill_sofascore_all_mens.py \
             tests/unit/dags/test_dag_ingest_sofascore.py \
             tests/unit/dags/test_dag_refresh_sofascore_all_mens.py \
@@ -197,7 +198,6 @@ jobs:
             tests/unit/scripts/test_run_sofascore_scope_cycle.py \
             tests/unit/scripts/test_run_sofascore_workload.py \
             tests/unit/scripts/test_sofascore_runtime_preflight.py \
-            tests/unit/sql/test_sofascore_league_table_silver.py \
             tests/unit/sql/test_sofascore_post_shot_xg.py \
             tests/unit/utils/test_sofascore_all_mens_state.py \
             tests/unit/utils/test_sofascore_pool_wait.py \
