@@ -1,0 +1,98 @@
+-- silver.sofascore_match_player_heatmaps — тепловая карта (points_json и сводка координат) игрока в матче SofaScore (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_match_player_heatmaps).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,
+        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS resolved_player_id,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug,
+        CAST(AT_TIMEZONE(_ingested_at, 'UTC') AS TIMESTAMP(6)) AS _ingested_at_utc
+    FROM iceberg.bronze.sofascore_player_heatmaps
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id, resolved_player_id
+                ORDER BY
+                _ingested_at_utc DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+      AND resolved_player_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+    d.resolved_player_id AS player_id,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+    d.status,
+    TRY_CAST(d.http_status AS INTEGER) AS http_status,
+
+    -- Post-match
+    TRY_CAST(d.point_count AS INTEGER) AS point_count,
+    d.x_min,
+    d.x_max,
+    d.x_mean,
+    d.y_min,
+    d.y_max,
+    d.y_mean,
+
+    -- Metadata
+    d.coordinate_system,
+    d.parser_version,
+    d.bundle_content_hash,
+    d.fetched_at,
+
+    -- Post-match
+    d.points_json,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at_utc AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d

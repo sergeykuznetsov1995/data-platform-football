@@ -1,0 +1,249 @@
+-- silver.sofascore_matches — один захваченный матч SofaScore (карточка события + дедуплицированные статусы эндпоинтов) (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_matches).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        COALESCE(TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT), id) AS resolved_match_id,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(NULLIF(TRIM(season_year), ''), '^\d{4}$') THEN NULLIF(TRIM(season_year), '')
+                WHEN REGEXP_LIKE(NULLIF(TRIM(season_year), ''), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(NULLIF(TRIM(season_year), ''), 1, 2) || SUBSTR(NULLIF(TRIM(season_year), ''), 4, 2)
+                WHEN REGEXP_LIKE(NULLIF(TRIM(season_year), ''), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(NULLIF(TRIM(season_year), ''), 3, 2) || SUBSTR(NULLIF(TRIM(season_year), ''), 6, 2)
+                WHEN REGEXP_LIKE(NULLIF(TRIM(season_year), ''), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(NULLIF(TRIM(season_year), ''), 3, 2) || SUBSTR(NULLIF(TRIM(season_year), ''), 8, 2)
+            END,
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug,
+        CASE
+                WHEN start_timestamp BETWEEN -62135596800 AND 253402300799
+                    THEN CAST(AT_TIMEZONE(FROM_UNIXTIME(CAST(start_timestamp AS DOUBLE)), 'UTC') AS TIMESTAMP(6))
+            END AS resolved_kickoff_at_utc
+    FROM iceberg.bronze.sofascore_events
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id
+                ORDER BY
+                _ingested_at DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+),
+capture_status_staged AS (
+    SELECT
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS match_id,
+        capture_complete,
+        event_status,
+        lineups_status,
+        statistics_status,
+        shotmap_status,
+        incidents_status,
+        _ingested_at,
+        _batch_id
+    FROM iceberg.bronze.sofascore_match_capture_status
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+capture_status_dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            cs.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY cs.bronze_season, cs.match_id
+                ORDER BY cs._ingested_at DESC NULLS LAST, cs._batch_id DESC NULLS LAST
+            ) AS rn
+        FROM capture_status_staged cs
+        WHERE cs.bronze_season IS NOT NULL
+          AND cs.match_id IS NOT NULL
+    ) ranked_cs
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+
+    -- Pre-match
+    d.custom_id,
+    d.slug,
+    d.resolved_kickoff_at_utc AS kickoff_at_utc,
+    CAST(d.resolved_kickoff_at_utc AS DATE) AS match_date,
+
+    -- Metadata
+    COALESCE(
+        d.resolved_kickoff_at_utc >= TIMESTAMP '1990-01-01 00:00:00'
+        AND d.resolved_kickoff_at_utc < TIMESTAMP '2030-01-01 00:00:00',
+        FALSE
+    ) AS kickoff_time_plausible,
+
+    -- Pre-match
+    d.start_timestamp,
+    d.unique_tournament_id,
+    d.unique_tournament_name,
+    d.tournament_id,
+    d.tournament_name,
+    d.tournament_slug,
+    d.tournament_group_name,
+    d.tournament_group_sign,
+    d.tournament_round_prefix,
+    d.tournament_category_id AS category_id,
+    d.tournament_category_name AS category_name,
+    d.tournament_category_country_alpha2 AS category_country_alpha2,
+    d.season_id,
+    d.season_name,
+    d.season_year,
+    TRY_CAST(d.round_info_round AS INTEGER) AS round_number,
+    d.round_info_name AS round_name,
+    d.round_info_slug AS round_slug,
+    TRY_CAST(d.round_info_cup_round_type AS INTEGER) AS cup_round_type,
+    TRY_CAST(d.cup_matches_in_round AS INTEGER) AS cup_matches_in_round,
+    TRY_CAST(d.previous_leg_event_id AS BIGINT) AS previous_leg_event_id,
+    d.home_team_id,
+    d.home_team_name,
+    d.home_team_short_name,
+    d.home_team_slug,
+    d.home_team_gender,
+    TRY_CAST(d.home_team_ranking AS INTEGER) AS home_team_ranking,
+    d.away_team_id,
+    d.away_team_name,
+    d.away_team_short_name,
+    d.away_team_slug,
+    d.away_team_gender,
+    TRY_CAST(d.away_team_ranking AS INTEGER) AS away_team_ranking,
+    COALESCE(d.venue_id, d.venue_stadium_id) AS venue_id,
+    d.venue_name,
+    d.venue_stadium_name,
+    COALESCE(d.venue_stadium_capacity, d.venue_capacity) AS venue_stadium_capacity,
+    d.venue_city_name,
+    d.venue_country_name,
+    d.venue_country_alpha2,
+    d.venue_venue_coordinates_latitude AS venue_latitude,
+    d.venue_venue_coordinates_longitude AS venue_longitude,
+    d.referee_id,
+    d.referee_name,
+    d.referee_slug,
+    d.referee_country_name,
+    d.referee_country_alpha2,
+    TRY_CAST(d.referee_games AS INTEGER) AS referee_games,
+    TRY_CAST(d.referee_yellow_cards AS INTEGER) AS referee_yellow_cards,
+    TRY_CAST(d.referee_red_cards AS INTEGER) AS referee_red_cards,
+    TRY_CAST(d.referee_yellow_red_cards AS INTEGER) AS referee_yellow_red_cards,
+    d.home_team_manager_id AS home_manager_id,
+    d.home_team_manager_name AS home_manager_name,
+    d.away_team_manager_id AS away_manager_id,
+    d.away_team_manager_name AS away_manager_name,
+
+    -- Post-match
+    TRY_CAST(d.status_code AS INTEGER) AS status_code,
+    d.status_type,
+    d.status_description,
+    d.status_reason,
+    TRY_CAST(d.winner_code AS INTEGER) AS winner_code,
+    TRY_CAST(d.aggregated_winner_code AS INTEGER) AS aggregated_winner_code,
+    d.is_awarded,
+    TRY_CAST(d.home_score_current AS INTEGER) AS home_score_current,
+    TRY_CAST(d.away_score_current AS INTEGER) AS away_score_current,
+    TRY_CAST(d.home_score_display AS INTEGER) AS home_score_display,
+    TRY_CAST(d.away_score_display AS INTEGER) AS away_score_display,
+    TRY_CAST(d.home_score_period1 AS INTEGER) AS home_score_period1,
+    TRY_CAST(d.away_score_period1 AS INTEGER) AS away_score_period1,
+    TRY_CAST(d.home_score_period2 AS INTEGER) AS home_score_period2,
+    TRY_CAST(d.away_score_period2 AS INTEGER) AS away_score_period2,
+    TRY_CAST(d.home_score_normaltime AS INTEGER) AS home_score_normaltime,
+    TRY_CAST(d.away_score_normaltime AS INTEGER) AS away_score_normaltime,
+    TRY_CAST(d.home_score_extra1 AS INTEGER) AS home_score_extra1,
+    TRY_CAST(d.away_score_extra1 AS INTEGER) AS away_score_extra1,
+    TRY_CAST(d.home_score_extra2 AS INTEGER) AS home_score_extra2,
+    TRY_CAST(d.away_score_extra2 AS INTEGER) AS away_score_extra2,
+    TRY_CAST(d.home_score_overtime AS INTEGER) AS home_score_overtime,
+    TRY_CAST(d.away_score_overtime AS INTEGER) AS away_score_overtime,
+    TRY_CAST(d.home_score_penalties AS INTEGER) AS home_score_penalties,
+    TRY_CAST(d.away_score_penalties AS INTEGER) AS away_score_penalties,
+    TRY_CAST(d.home_score_aggregated AS INTEGER) AS home_score_aggregated,
+    TRY_CAST(d.away_score_aggregated AS INTEGER) AS away_score_aggregated,
+    TRY_CAST(d.home_red_cards AS INTEGER) AS home_red_cards,
+    TRY_CAST(d.away_red_cards AS INTEGER) AS away_red_cards,
+    TRY_CAST(d.attendance AS BIGINT) AS attendance,
+    TRY_CAST(d.time_injury_time1 AS INTEGER) AS injury_time1,
+    TRY_CAST(d.time_injury_time2 AS INTEGER) AS injury_time2,
+    TRY_CAST(d.time_injury_time3 AS INTEGER) AS injury_time3,
+    TRY_CAST(d.time_injury_time4 AS INTEGER) AS injury_time4,
+
+    -- Pre-match
+    TRY_CAST(d.default_period_count AS INTEGER) AS default_period_count,
+    TRY_CAST(d.default_period_length AS INTEGER) AS default_period_length,
+    TRY_CAST(d.default_overtime_length AS INTEGER) AS default_overtime_length,
+
+    -- Metadata
+    d.has_xg,
+    d.has_event_player_statistics,
+    d.has_event_player_heat_map,
+    d.has_global_highlights,
+    d.final_result_only,
+    TRY_CAST(d.coverage AS INTEGER) AS coverage,
+    cs.event_status AS event_capture_status,
+    cs.lineups_status AS lineups_capture_status,
+    cs.statistics_status AS statistics_capture_status,
+    cs.shotmap_status AS shotmap_capture_status,
+    cs.incidents_status AS incidents_capture_status,
+    COALESCE(cs.lineups_status IN ('ok', 'success'), FALSE) AS has_lineups,
+    COALESCE(cs.statistics_status IN ('ok', 'success'), FALSE) AS has_stats,
+    COALESCE(cs.shotmap_status IN ('ok', 'success'), FALSE) AS has_shotmap,
+    COALESCE(cs.incidents_status IN ('ok', 'success'), FALSE) AS has_incidents,
+    cs.capture_complete AS capture_complete,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d
+LEFT JOIN capture_status_dedup cs
+  ON cs.bronze_season = d.bronze_season
+ AND cs.match_id = d.resolved_match_id

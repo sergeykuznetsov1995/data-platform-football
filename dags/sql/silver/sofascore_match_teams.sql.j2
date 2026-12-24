@@ -1,0 +1,117 @@
+-- silver.sofascore_match_teams — одна сторона матча (home/away) в захваченном событии SofaScore (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_match_teams).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,
+        COALESCE(TRY_CAST(NULLIF(TRIM(team_id), '') AS BIGINT), id) AS resolved_team_id,
+        NULLIF(TRIM(team_side), '') AS resolved_team_side,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug
+    FROM iceberg.bronze.sofascore_event_participants
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id, resolved_team_side
+                ORDER BY
+                _ingested_at DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+      AND resolved_team_side IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+    d.resolved_team_side AS team_side,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+
+    -- Pre-match
+    d.resolved_team_id AS team_id,
+    d.name AS team_name,
+    d.short_name,
+    d.full_name,
+    d.slug,
+    d.name_code,
+    d.gender,
+    TRY_CAST(TRY_CAST(NULLIF(TRIM(d.team_type), '') AS DOUBLE) AS INTEGER) AS team_type,
+    d.national,
+    d.disabled,
+    d.country_alpha2,
+    d.country_alpha3,
+    d.country_name,
+    d.country_slug,
+    TRY_CAST(d.ranking AS INTEGER) AS ranking,
+    d.user_count,
+    d.foundation_date_timestamp,
+    d.team_colors_primary,
+    d.team_colors_secondary,
+    d.team_colors_text,
+    d.manager_id,
+    d.manager_name,
+    d.manager_short_name,
+    d.manager_slug,
+    d.manager_country_alpha2,
+    d.manager_country_name,
+    d.venue_id AS home_venue_id,
+    d.venue_name AS home_venue_name,
+    d.venue_stadium_name AS home_venue_stadium_name,
+    COALESCE(d.venue_stadium_capacity, d.venue_capacity) AS home_venue_capacity,
+    d.venue_city_name AS home_venue_city_name,
+    d.venue_country_alpha2 AS home_venue_country_alpha2,
+    d.venue_venue_coordinates_latitude AS home_venue_latitude,
+    d.venue_venue_coordinates_longitude AS home_venue_longitude,
+    TRY_CAST(d.parent_team_id AS BIGINT) AS parent_team_id,
+    d.parent_team_name,
+    d.parent_team_slug,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d

@@ -1,0 +1,121 @@
+-- silver.sofascore_match_incidents — одно событие таймлайна матча SofaScore (все 8 типов: голы, карточки, замены, периоды, VAR и др.) (#2828, эпик #2826).
+-- Схема-истина: configs/medallion/sofascore_silver/core_schema.yaml (tables.sofascore_match_incidents).
+-- Pure SELECT: DDL, партиционирование по [bronze_season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        season AS bronze_season,
+        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,
+        NULLIF(TRIM(incident_id), '') AS resolved_incident_id,
+        NULLIF(TRIM(source_tournament_id), '') AS raw_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS raw_source_season_id,
+        NULLIF(TRIM(league), '') AS raw_league,
+        COALESCE(
+            NULLIF(TRIM(source_tournament_id), ''),
+            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+        ) AS resolved_source_tournament_id,
+        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
+        COALESCE(
+            CASE
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}$') THEN TRIM(season)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{2}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 1, 2) || SUBSTR(TRIM(season), 4, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{2}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 6, 2)
+                WHEN REGEXP_LIKE(TRIM(season), '^\d{4}[/\-–]\d{4}$') THEN SUBSTR(TRIM(season), 3, 2) || SUBSTR(TRIM(season), 8, 2)
+            END,
+            TRIM(season)
+        ) AS resolved_season_slug
+    FROM iceberg.bronze.sofascore_incidents
+    WHERE
+        {{ partition_scope }}
+      AND season IS NOT NULL
+      AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY bronze_season, resolved_match_id, resolved_incident_id
+                ORDER BY
+                _ingested_at DESC NULLS LAST,
+                _batch_id DESC NULLS LAST,
+                raw_content_hash DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE bronze_season IS NOT NULL
+      AND resolved_match_id IS NOT NULL
+      AND resolved_incident_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.bronze_season,
+    d.resolved_match_id AS match_id,
+    d.resolved_incident_id AS incident_id,
+
+    -- Pre-match
+    d.resolved_source_tournament_id AS source_tournament_id,
+    d.resolved_source_season_id AS source_season_id,
+    COALESCE(d.raw_league, 'SS-' || d.resolved_source_tournament_id, 'UNKNOWN') AS league,
+    d.resolved_season_slug AS season_slug,
+
+    -- Metadata
+    CASE
+        WHEN d.raw_source_tournament_id IS NOT NULL AND d.raw_source_season_id IS NOT NULL THEN 'source'
+        WHEN d.resolved_source_tournament_id IS NOT NULL THEN 'recovered'
+        ELSE 'legacy_label'
+    END AS context_origin,
+
+    -- Post-match
+    TRY_CAST(d.incident_order AS INTEGER) AS incident_order,
+    d.id AS source_incident_id,
+    d.incident_type,
+    d.incident_class,
+    d.period,
+    TRY_CAST(d.time AS INTEGER) AS minute,
+    TRY_CAST(d.added_time AS INTEGER) AS added_time,
+    d.time_seconds,
+    TRY_CAST(d.reversed_period_time AS INTEGER) AS reversed_period_time,
+    d.reversed_period_time_seconds,
+    d.period_time_seconds,
+    d.is_home,
+    TRY_CAST(d.home_score AS INTEGER) AS home_score,
+    TRY_CAST(d.away_score AS INTEGER) AS away_score,
+    d.reason,
+    d.description,
+    d.text,
+    d."from" AS incident_from,
+    d.var_decision,
+    d.confirmed,
+    d.reversed,
+    d.rescinded,
+    d.injury,
+
+    -- Metadata
+    d.is_live,
+
+    -- Post-match
+    d.length,
+    TRY_CAST(d.sequence AS INTEGER) AS sequence,
+    TRY_CAST(d.bench_time AS INTEGER) AS bench_time,
+    TRY_CAST(d.bench_added_time AS INTEGER) AS bench_added_time,
+    d.player_id,
+    d.player_name,
+    d.assist1_id,
+    d.assist1_name,
+    d.player_in_id,
+    COALESCE(NULLIF(TRIM(d.player_in_name), ''), d.player_name_in) AS player_in_name,
+    d.player_out_id,
+    COALESCE(NULLIF(TRIM(d.player_out_name), ''), d.player_name_out) AS player_out_name,
+    TRY_CAST(d.manager_id AS BIGINT) AS manager_id,
+    d.manager_name,
+
+    -- Lineage
+    d._batch_id AS _bronze_batch_id,
+    d._ingested_at AS _bronze_ingested_at,
+    d.raw_content_hash AS _raw_content_hash,
+    d.raw_blob_key AS _raw_blob_key
+FROM dedup d
