@@ -1,4 +1,4 @@
-"""Trigger-only FotMob Silver core build with A/B slots (#2020, epic #1677)."""
+"""Nightly FotMob Silver core build with A/B slots (#2020, #2694)."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ BUILD_TASKS = {
     "build_global_tables": "global",
 }
 BUILD_TIMEOUT = timedelta(hours=6)
+# 00:35 MSK daily inside the 00:30–02:45 MSK admission window (#2694).
+FOTMOB_SILVER_V2_SCHEDULE = "35 21 * * *"
 
 
 def _config(params: Dict[str, Any]) -> build.BuildConfig:
@@ -114,7 +116,7 @@ with DAG(
     dag_id="dag_transform_fotmob_silver_v2",
     default_args=SILVER_ARGS,
     description="Build FotMob Silver core (24 tables incl. heatmaps) into an inactive A/B slot and switch readers",
-    schedule=None,
+    schedule=FOTMOB_SILVER_V2_SCHEDULE,
     start_date=datetime(2026, 11, 1),
     catchup=False,
     max_active_runs=1,
@@ -162,7 +164,8 @@ with DAG(
       is cached for up to 15s (always refreshed on reader-state mutations). Busy/closed
       admission fails the run; completed waves remain available for the next nightly resume.
       No partial publication.
-    * No schedule until #2021 authorization; not triggered by ingest.
+    * Scheduled nightly at 00:35 MSK (35 21 * * * UTC) inside the 00:30–02:45 MSK
+      admission window; not triggered by ingest.
     """,
 ) as dag:
     bootstrap_reader = PythonOperator(task_id="bootstrap_reader", python_callable=_bootstrap_reader)
