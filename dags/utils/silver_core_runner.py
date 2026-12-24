@@ -283,11 +283,12 @@ class SilverTableSpec:
     buckets: int = 1
     bucket_type: str = 'bigint'
     partition_types: Mapping[str, str] = field(default_factory=dict)
+    bronze_partition_columns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not _IDENT_RE.fullmatch(self.table_name):
             raise ValueError(f'invalid table_name: {self.table_name!r}')
-        for attr in ('partition_columns', 'natural_key', 'signal_sources'):
+        for attr in ('partition_columns', 'bronze_partition_columns', 'natural_key', 'signal_sources'):
             val = getattr(self, attr)
             if isinstance(val, (str, bytes)):
                 raise TypeError(f'{attr} must be a sequence of column names, not str')
@@ -295,6 +296,11 @@ class SilverTableSpec:
         for col in self.partition_columns:
             if not _IDENT_RE.fullmatch(col):
                 raise ValueError(f'invalid partition column: {col!r}')
+        for col in self.bronze_partition_columns:
+            if not _IDENT_RE.fullmatch(col):
+                raise ValueError(f'invalid bronze partition column: {col!r}')
+        if self.bronze_partition_columns and len(self.bronze_partition_columns) != len(self.partition_columns):
+            raise ValueError('bronze_partition_columns must match partition_columns length')
         for col in self.natural_key:
             if not _IDENT_RE.fullmatch(col):
                 raise ValueError(f'invalid natural_key column: {col!r}')
@@ -335,6 +341,7 @@ class SilverSourceConfig:
     build_state_table: str | None = None
     max_partitions_per_batch: int = DEFAULT_MAX_PARTITIONS_PER_BATCH
     min_completeness_ratio: float = DEFAULT_MIN_COMPLETENESS_RATIO
+    stage_before_delete: bool = False
 
     def __post_init__(self) -> None:
         clean = self.source.strip().lower()
@@ -358,6 +365,8 @@ class SilverSourceConfig:
         if not math.isfinite(ratio) or not (0.0 < ratio <= 1.0):
             raise ValueError('min_completeness_ratio must be in (0, 1]')
         object.__setattr__(self, 'min_completeness_ratio', ratio)
+        if not isinstance(self.stage_before_delete, bool):
+            raise TypeError('stage_before_delete must be a bool')
 
 
 def _run(cur, sql: str) -> list:
@@ -526,20 +535,28 @@ def ensure_build_state_table(cur, cfg: SilverSourceConfig) -> None:
     ))
 
 
-def read_build_state(
+def _read_build_state_rows(
     cur, cfg: SilverSourceConfig, table_name: str, *, n_cols: int = 0,
-) -> tuple[dict[tuple[str, ...], Signal], set[str]]:
+) -> tuple[dict[tuple[str, ...], Signal], dict[tuple[str, ...], str]]:
     rows = _run(cur, (
         'SELECT partition_key, signal_hash, signal_rows, sql_sha\n'
         f'FROM {cfg.build_state_table}\n'
         f'WHERE table_name = {_str(table_name)}'
     ))
-    state = {
-        decode_partition_key(raw_key, n_cols): (str(sig_hash), int(sig_rows))
-        for raw_key, sig_hash, sig_rows, _ in rows
-    }
-    shas = {str(row[3]) for row in rows}
-    return state, shas
+    state: dict[tuple[str, ...], Signal] = {}
+    shas_by_key: dict[tuple[str, ...], str] = {}
+    for raw_key, sig_hash, sig_rows, sha in rows:
+        key = decode_partition_key(raw_key, n_cols)
+        state[key] = (str(sig_hash), int(sig_rows))
+        shas_by_key[key] = str(sha)
+    return state, shas_by_key
+
+
+def read_build_state(
+    cur, cfg: SilverSourceConfig, table_name: str, *, n_cols: int = 0,
+) -> tuple[dict[tuple[str, ...], Signal], set[str]]:
+    state, shas_by_key = _read_build_state_rows(cur, cfg, table_name, n_cols=n_cols)
+    return state, set(shas_by_key.values())
 
 
 def _delete_table_state(
@@ -657,6 +674,7 @@ def build_unpartitioned_table(
     render_sql: Callable[..., str],
     current_signal: Signal,
     run_id: str,
+    force_rebuild: bool = False,
     log: Callable[[str], Any] = _LOG.info,
 ) -> int:
     """Build an unpartitioned Silver table atomically via CTAS when signal or SQL changed."""
@@ -667,7 +685,12 @@ def build_unpartitioned_table(
     state, shas = read_build_state(cur, cfg, spec.table_name, n_cols=0)
     relation = f'{cfg.schema}.{spec.table_name}'
 
-    if shas == {sql_sha} and state.get(()) == current_signal and _table_exists(cur, cfg.schema, spec.table_name):
+    if (
+        not force_rebuild
+        and shas == {sql_sha}
+        and state.get(()) == current_signal
+        and _table_exists(cur, cfg.schema, spec.table_name)
+    ):
         return 0
 
     if spec.buckets <= 1:
@@ -705,6 +728,37 @@ def build_unpartitioned_table(
     return 1
 
 
+def _bronze_where(spec: SilverTableSpec, wave_keys: Sequence[tuple[str, ...]]) -> str:
+    b_cols = spec.bronze_partition_columns or spec.partition_columns
+    b_types = {
+        b_col: spec.partition_types.get(s_col, 'varchar')
+        for s_col, b_col in zip(spec.partition_columns, b_cols)
+    }
+    return partitions_where(b_cols, wave_keys, column_types=b_types)
+
+
+def _group_partition_counts(
+    cur, relation: str, partition_columns: Sequence[str], where: str | None = None,
+) -> tuple[dict[tuple[str, ...], int], bool]:
+    """Return ``({partition_key: count}, has_null_partition_key)`` from ``relation``."""
+    cols_sql = ', '.join(partition_columns)
+    where_sql = f'\nWHERE {where}' if where else ''
+    rows = _run(cur, f'SELECT {cols_sql}, COUNT(*)\nFROM {relation}{where_sql}\nGROUP BY {cols_sql}')
+    n_cols = len(partition_columns)
+    counts: dict[tuple[str, ...], int] = {}
+    has_null = False
+    for row in rows:
+        raw_key = row[:n_cols]
+        cnt = int(row[n_cols] or 0)
+        if any(v is None for v in raw_key):
+            if cnt > 0:
+                has_null = True
+            continue
+        k = _normalize_key_tuple(raw_key, n_cols)
+        counts[k] = counts.get(k, 0) + cnt
+    return counts, has_null
+
+
 def _build_partition_wave(
     cur,
     cfg: SilverSourceConfig,
@@ -716,40 +770,123 @@ def _build_partition_wave(
     state: dict[tuple[str, ...], Signal],
     sql_sha: str,
     run_id: str,
-    log: Callable[[str], Any],
+    allow_shrink: bool = False,
+    log: Callable[[str], Any] = _LOG.info,
 ) -> int:
     relation = f'{cfg.schema}.{spec.table_name}'
     where = partitions_where(spec.partition_columns, wave_keys, column_types=spec.partition_types)
+    bronze_where = _bronze_where(spec, wave_keys)
     select = wrap_select(
-        render_sql(spec, partition_scope=where, partition_keys=tuple(wave_keys)),
+        render_sql(spec, partition_scope=bronze_where, partition_keys=tuple(wave_keys)),
         where,
     )
+    if not cfg.stage_before_delete:
+        try:
+            _run(cur, f'DELETE FROM {relation}\nWHERE {where}')
+            _run(cur, f'INSERT INTO {relation}\n{select}')
+        except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+            if len(wave_keys) == 1 or not _is_memory_error(exc):
+                raise
+            half = len(wave_keys) // 2
+            log(f'{spec.table_name}: memory limit on {len(wave_keys)} partitions, splitting in half')
+            return (
+                _build_partition_wave(
+                    cur, cfg, spec, render_sql=render_sql, wave_keys=wave_keys[:half],
+                    target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id,
+                    allow_shrink=allow_shrink, log=log,
+                )
+                + _build_partition_wave(
+                    cur, cfg, spec, render_sql=render_sql, wave_keys=wave_keys[half:],
+                    target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id,
+                    allow_shrink=allow_shrink, log=log,
+                )
+            )
+
+        batch_signals = {k: target_signals[k] for k in wave_keys}
+        write_build_state_batch(
+            cur, cfg, spec.table_name, batch_signals, sql_sha, run_id,
+            existing_keys=set(state),
+        )
+        state.update(batch_signals)
+        return len(wave_keys)
+
+    stage_rel = f'{relation}_stage'
+    # Pre-build cleanup must fail closed if admission is closed or Trino errors.
+    _run(cur, f'DROP TABLE IF EXISTS {stage_rel}')
     try:
-        _run(cur, f'DELETE FROM {relation}\nWHERE {where}')
-        _run(cur, f'INSERT INTO {relation}\n{select}')
+        _run(cur, f"CREATE TABLE {stage_rel}\nWITH (format = 'PARQUET')\nAS\n{select}")
     except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+        _drop_stage_best_effort(cur, stage_rel, ignore_all=True)
         if len(wave_keys) == 1 or not _is_memory_error(exc):
             raise
         half = len(wave_keys) // 2
-        log(f'{spec.table_name}: memory limit on {len(wave_keys)} partitions, splitting in half')
+        log(f'{spec.table_name}: memory limit staging {len(wave_keys)} partitions, splitting in half')
         return (
             _build_partition_wave(
                 cur, cfg, spec, render_sql=render_sql, wave_keys=wave_keys[:half],
-                target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id, log=log,
+                target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id,
+                allow_shrink=allow_shrink, log=log,
             )
             + _build_partition_wave(
                 cur, cfg, spec, render_sql=render_sql, wave_keys=wave_keys[half:],
-                target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id, log=log,
+                target_signals=target_signals, state=state, sql_sha=sql_sha, run_id=run_id,
+                allow_shrink=allow_shrink, log=log,
             )
         )
 
-    batch_signals = {k: target_signals[k] for k in wave_keys}
-    write_build_state_batch(
-        cur, cfg, spec.table_name, batch_signals, sql_sha, run_id,
-        existing_keys=set(state),
-    )
-    state.update(batch_signals)
-    return len(wave_keys)
+    succeeded = False
+    try:
+        stage_counts, has_null_stage = _group_partition_counts(cur, stage_rel, spec.partition_columns)
+        if has_null_stage:
+            raise RuntimeError(f'{spec.table_name}: stage leaked NULL partition key')
+        unexpected_keys = sorted(set(stage_counts) - set(wave_keys))
+        if unexpected_keys:
+            raise RuntimeError(f'{spec.table_name}: stage leaked out-of-scope partition(s): {unexpected_keys}')
+
+        live_counts, _ = _group_partition_counts(cur, relation, spec.partition_columns, where=where)
+        for k in wave_keys:
+            staged_cnt = stage_counts.get(k, 0)
+            live_cnt = live_counts.get(k, 0)
+            if not allow_shrink:
+                if live_cnt > 0:
+                    assert_completeness(
+                        staged_cnt, live_cnt,
+                        min_ratio=cfg.min_completeness_ratio,
+                        label=f'{spec.table_name}[{k}]',
+                    )
+                elif k in state and target_signals[k][1] > 0 and staged_cnt == 0:
+                    raise RuntimeError(
+                        f'{spec.table_name}[{k}]: completeness guard refused empty stage '
+                        'for previously populated partition'
+                    )
+
+        def _apply_from_stage(apply_keys: list[tuple[str, ...]]) -> int:
+            apply_where = partitions_where(
+                spec.partition_columns, apply_keys, column_types=spec.partition_types,
+            )
+            try:
+                _run(cur, f'DELETE FROM {relation}\nWHERE {apply_where}')
+                _run(cur, f'INSERT INTO {relation}\nSELECT * FROM {stage_rel}\nWHERE {apply_where}')
+            except Exception as exc:  # noqa: BLE001 - connector exception hierarchy varies
+                if len(apply_keys) == 1 or not _is_memory_error(exc):
+                    raise
+                half = len(apply_keys) // 2
+                log(f'{spec.table_name}: memory limit applying {len(apply_keys)} staged partitions, splitting in half')
+                return _apply_from_stage(apply_keys[:half]) + _apply_from_stage(apply_keys[half:])
+
+            batch_signals = {k: target_signals[k] for k in apply_keys}
+            write_build_state_batch(
+                cur, cfg, spec.table_name, batch_signals, sql_sha, run_id,
+                existing_keys=set(state),
+            )
+            state.update(batch_signals)
+            return len(apply_keys)
+
+        rebuilt = _apply_from_stage(wave_keys)
+        succeeded = True
+        return rebuilt
+    finally:
+        _drop_stage_best_effort(cur, stage_rel, ignore_all=not succeeded)
 
 
 def _output_matches_table(cur, cfg: SilverSourceConfig, spec: SilverTableSpec, empty_select: str) -> bool:
@@ -779,6 +916,9 @@ def build_partitioned_table(
     render_sql: Callable[..., str],
     target_signals: Mapping[tuple[Any, ...], Signal],
     run_id: str,
+    scope_keys: Iterable[tuple[Any, ...]] | None = None,
+    force_rebuild: bool = False,
+    allow_shrink: bool = False,
     allow_full_wipe: bool = False,
     log: Callable[[str], Any] = _LOG.info,
 ) -> int:
@@ -795,16 +935,39 @@ def build_partitioned_table(
     # Validate integer partition keys upfront before any DDL or state mutation.
     _sort_partition_keys(spec.partition_columns, normalized_targets, spec.partition_types)
 
+    scope_set: set[tuple[str, ...]] | None = None
+    if scope_keys is not None:
+        if isinstance(scope_keys, (str, bytes)):
+            raise TypeError('scope_keys must be an iterable of partition key tuples, not str')
+        normalized_scope = _sort_partition_keys(
+            spec.partition_columns,
+            {_normalize_key_tuple(k, n_cols) for k in scope_keys},
+            spec.partition_types,
+        )
+        if not normalized_scope:
+            raise ValueError('scope_keys must not be empty when provided')
+        scope_set = set(normalized_scope)
+
     ensure_build_state_table(cur, cfg)
     sql_sha = template_sha(cfg.sql_dir / spec.sql_file)
     relation = f'{cfg.schema}.{spec.table_name}'
-    state, shas = read_build_state(cur, cfg, spec.table_name, n_cols=n_cols)
+    state, shas_by_key = _read_build_state_rows(cur, cfg, spec.table_name, n_cols=n_cols)
+    shas = set(shas_by_key.values())
 
-    if state and not allow_full_wipe:
-        assert_completeness(
-            len(normalized_targets), len(state),
-            min_ratio=cfg.min_completeness_ratio, label=spec.table_name,
-        )
+    if scope_set is None:
+        if state and not (allow_full_wipe or allow_shrink):
+            assert_completeness(
+                len(normalized_targets), len(state),
+                min_ratio=cfg.min_completeness_ratio, label=spec.table_name,
+            )
+    else:
+        scoped_state = {k for k in state if k in scope_set}
+        scoped_targets = {k for k in normalized_targets if k in scope_set}
+        if scoped_state and not (allow_full_wipe or allow_shrink):
+            assert_completeness(
+                len(scoped_targets), len(scoped_state),
+                min_ratio=cfg.min_completeness_ratio, label=spec.table_name,
+            )
 
     part_arr = ', '.join(_str(c) for c in spec.partition_columns)
     empty_select = wrap_select(
@@ -814,16 +977,24 @@ def build_partitioned_table(
         if state:
             _delete_table_state(cur, cfg, spec.table_name)
         state = {}
+        shas_by_key = {}
         _run(cur, (
             f'CREATE TABLE IF NOT EXISTS {relation}\n'
             f"WITH (format = 'PARQUET', partitioning = ARRAY[{part_arr}])\n"
             f'AS\n{empty_select}\nWITH NO DATA'
         ))
+    elif scope_set is not None:
+        if not _output_matches_table(cur, cfg, spec, empty_select):
+            raise RuntimeError(
+                f'{spec.table_name}: schema drift detected during scoped build; '
+                'run an unscoped build to replace table'
+            )
     elif not state or (shas - {sql_sha}) or not _output_matches_table(cur, cfg, spec, empty_select):
         log(f'{spec.table_name}: template/schema changed, replacing table and rebuilding in full')
         if state:
             _delete_table_state(cur, cfg, spec.table_name)
         state = {}
+        shas_by_key = {}
         _create_or_replace_table(
             cur, relation,
             (
@@ -834,11 +1005,12 @@ def build_partitioned_table(
             log=log,
         )
 
-    gone = _sort_partition_keys(
-        spec.partition_columns,
-        (k for k in state if k not in normalized_targets),
-        spec.partition_types,
+    gone_iter = (
+        (k for k in state if k not in normalized_targets)
+        if scope_set is None
+        else (k for k in state if k in scope_set and k not in normalized_targets)
     )
+    gone = _sort_partition_keys(spec.partition_columns, gone_iter, spec.partition_types)
     rebuilt = 0
     for start in range(0, len(gone), cfg.max_partitions_per_batch):
         wave_gone = gone[start:start + cfg.max_partitions_per_batch]
@@ -850,18 +1022,21 @@ def build_partitioned_table(
         )
         for k in wave_gone:
             state.pop(k, None)
+            shas_by_key.pop(k, None)
         rebuilt += len(wave_gone)
 
-    changed = _sort_partition_keys(
-        spec.partition_columns,
-        (k for k, sig in normalized_targets.items() if state.get(k) != sig),
-        spec.partition_types,
+    changed_iter = (
+        k for k, sig in normalized_targets.items()
+        if (scope_set is None or k in scope_set)
+        and (force_rebuild or state.get(k) != sig or shas_by_key.get(k) != sql_sha)
     )
+    changed = _sort_partition_keys(spec.partition_columns, changed_iter, spec.partition_types)
     for start in range(0, len(changed), cfg.max_partitions_per_batch):
         rebuilt += _build_partition_wave(
             cur, cfg, spec, render_sql=render_sql,
             wave_keys=changed[start:start + cfg.max_partitions_per_batch],
-            target_signals=normalized_targets, state=state, sql_sha=sql_sha, run_id=run_id, log=log,
+            target_signals=normalized_targets, state=state, sql_sha=sql_sha, run_id=run_id,
+            allow_shrink=allow_shrink, log=log,
         )
     return rebuilt
 
