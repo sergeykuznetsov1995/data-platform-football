@@ -88,18 +88,25 @@ class _FakeCursor:
         return self._cols
 
 
+def is_partitioned(table: str) -> bool:
+    return bool(SCHEMA['tables'][table]['partitioning'])
+
+
 def sql_path(table: str) -> Path:
-    return SILVER_DIR / f'{table}.sql.j2'
+    suffix = '.sql.j2' if is_partitioned(table) else '.sql'
+    return SILVER_DIR / f'{table}{suffix}'
 
 
 def render_sofascore_sql(table: str, *, partition_scope: str = 'TRUE') -> str:
-    """Render using medallion_config and assert StrictUndefined Jinja2 parity."""
+    """Render `.sql.j2` via medallion_config+Jinja2 or read plain `.sql` directly."""
     path = sql_path(table)
+    raw = path.read_text(encoding='utf-8')
+    if not is_partitioned(table):
+        assert '{{' not in raw and '}}' not in raw, f'{table}: unexpected Jinja marker in unpartitioned SQL'
+        return raw
     rendered_mc = MEDALLION_CONFIG.render_sql_template(path, partition_scope=partition_scope)
     env = jinja2.Environment(undefined=jinja2.StrictUndefined, keep_trailing_newline=True)
-    rendered_j2 = env.from_string(path.read_text(encoding='utf-8')).render(
-        partition_scope=partition_scope
-    )
+    rendered_j2 = env.from_string(raw).render(partition_scope=partition_scope)
     assert rendered_mc == rendered_j2
     return rendered_mc
 
@@ -118,6 +125,7 @@ def run_sofascore_sql(
     table_rows: Mapping[str, list[dict[str, Any]]] | None = None,
     *,
     partition_scope: str = 'TRUE',
+    session_timezone: str = 'UTC',
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]], str]:
     """Materialize Bronze tables in DuckDB from bronze_schemas.json and execute transpiled SQL."""
     spec = SCHEMA['tables'][table]
@@ -130,7 +138,7 @@ def run_sofascore_sql(
 
     con = duckdb.connect(':memory:')
     try:
-        con.execute("SET TimeZone = 'UTC'")
+        con.execute(f"SET TimeZone = '{session_timezone}'")
         con.execute('CREATE MACRO at_timezone(ts, tz) AS timezone(tz, ts)')
         con.execute('CREATE SCHEMA bronze')
         for b_name in needed_bronze:
@@ -167,29 +175,32 @@ def assert_contract_and_charter(table: str) -> None:
     sql_body = '\n'.join(
         line for line in raw_template.splitlines() if not line.lstrip().startswith('--')
     )
-    # 1. Pure SELECT and {{ partition_scope }} placement in every Bronze CTE before ROW_NUMBER/JOIN
+    # 1. Pure SELECT (and {{ partition_scope }} placement when partitioned)
     assert re.search(r'\bCREATE\s+TABLE\b|\bINSERT\s+INTO\b', sql_body, re.I) is None
     assert '_silver_created_at' not in sql_body
     bronze_refs = re.findall(r'FROM\s+iceberg\.bronze\.([a-z0-9_]+)', raw_template, re.I)
     assert set(bronze_refs) == set(spec['sources'])
-    for src in spec['sources']:
-        # Each Bronze FROM block must have {{ partition_scope }} before the next CTE/ROW_NUMBER/JOIN
-        pattern = re.compile(
-            rf'FROM\s+iceberg\.bronze\.{re.escape(src)}\b(.*?)(?=\bROW_NUMBER\s*\(|\bJOIN\b|\)\s*,|\)\s*SELECT\b)',
-            re.IGNORECASE | re.DOTALL,
-        )
-        matches = pattern.findall(raw_template)
-        assert matches, f'{table}: missing Bronze FROM block for {src}'
-        for block in matches:
-            assert '{{ partition_scope }}' in block, (
-                f'{table}: {{{{ partition_scope }}}} missing in {src} CTE before ROW_NUMBER/JOIN'
+    if is_partitioned(table):
+        for src in spec['sources']:
+            # Each Bronze FROM block must have {{ partition_scope }} before the next CTE/ROW_NUMBER/JOIN
+            pattern = re.compile(
+                rf'FROM\s+iceberg\.bronze\.{re.escape(src)}\b(.*?)(?=\bROW_NUMBER\s*\(|\bJOIN\b|\)\s*,|\)\s*SELECT\b)',
+                re.IGNORECASE | re.DOTALL,
             )
+            matches = pattern.findall(raw_template)
+            assert matches, f'{table}: missing Bronze FROM block for {src}'
+            for block in matches:
+                assert '{{ partition_scope }}' in block, (
+                    f'{table}: {{{{ partition_scope }}}} missing in {src} CTE before ROW_NUMBER/JOIN'
+                )
+    else:
+        assert '{{' not in raw_template and '}}' not in raw_template
 
     # 2. Layer A Charter audit (no ERROR or WARN)
     findings_a = AUDIT.audit_file(sql_path(table), {'sofascore': SCHEMA})
     assert findings_a == [], f'{table} failed Layer A audit: {findings_a}'
 
-    # 3. Empty DuckDB execution with partition_scope='FALSE' -> 0 rows and exact columns/types
+    # 3. Empty DuckDB execution -> 0 rows and exact columns/types
     rows_false, actual_cols, _ = run_sofascore_sql(table, {}, partition_scope='FALSE')
     assert rows_false == []
     assert actual_cols == expected_output_schema(table)
