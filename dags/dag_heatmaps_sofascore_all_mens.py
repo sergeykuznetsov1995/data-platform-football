@@ -37,17 +37,20 @@ DEFAULT_RUN_ROOT = "/opt/airflow/runtime/sofascore/all-men/heatmaps-runs"
 
 HEATMAP_SCOPES = ("fresh", "top20", "all")
 DEFAULT_SCOPE = "fresh"
-DEFAULT_WORKERS = 3
-DEFAULT_RATE_LIMIT_PER_MINUTE = 360
-DEFAULT_BUDGET_CAP_MB = 55
-DEFAULT_FLUSH_MATCHES = 50
+DEFAULT_WORKERS = 4
+DEFAULT_RATE_LIMIT_PER_MINUTE = 480
+DEFAULT_BUDGET_CAP_MB = 35
+DEFAULT_FLUSH_MATCHES = 100
 DEFAULT_MIN_MATCH_AGE_HOURS = 18
 DEFAULT_MAX_MATCHES = 0
 DEFAULT_MAX_RUNTIME_SECONDS = 5700
 
-# Six runs/day UTC clear of 01:20-03:15 Trino/compaction, Sunday 05:00-06:00
-# manifest maintenance, and 20:10-21:30 backup/restore (16:30 + 2.5h timeout <= 19:00 UTC).
-HEATMAPS_SCHEDULE = os.environ.get("SOFASCORE_HEATMAPS_SCHEDULE", "30 8,10,12,14,16,22 * * *")
+# Eight runs/day UTC (00:30, 03:30, 08:30, 10:30, 12:30, 14:30, 16:30, 22:30):
+# - 8 * 35 MB = 280 MB/day <= 400 MB gateway cap (leaves >=120 MB for dag_players).
+# - Avoids 06:30 where dag_players (06:05, 07:05) could exhaust 150m dagrun_timeout.
+# - Clear of 01:20-03:15 Trino/compaction (00:30 plans before 01:20; collect uses zero Trino),
+#   Sunday 05:00-06:00 manifest maintenance, and 20:10-21:30 backup/restore.
+HEATMAPS_SCHEDULE = os.environ.get("SOFASCORE_HEATMAPS_SCHEDULE", "30 0,3,8,10,12,14,16,22 * * *")
 HEATMAPS_POOL = (
     os.environ.get("SOFASCORE_HEATMAPS_POOL", "").strip()
     or os.environ.get("SOFASCORE_PLAYERS_POOL", "").strip()

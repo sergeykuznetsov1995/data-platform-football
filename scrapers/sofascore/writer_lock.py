@@ -59,6 +59,13 @@ WRITER_LOCK_KEY = int.from_bytes(
     "big",
     signed=True,
 )
+HEATMAPS_WRITER_LOCK_KEY = int.from_bytes(
+    hashlib.blake2b(
+        b"sofascore-bronze-writer:sofascore_player_heatmaps", digest_size=8
+    ).digest(),
+    "big",
+    signed=True,
+)
 _SQLALCHEMY_PREFIX = "postgresql+psycopg2://"
 
 
@@ -103,6 +110,7 @@ def bronze_writer_lock(
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
     _lock_key: int = WRITER_LOCK_KEY,
+    _bounded_hold: Optional[bool] = None,
     _abort: Callable[[str], None] = _abort_stuck_holder,
     _timer: Optional[Callable[..., threading.Timer]] = None,
 ) -> Iterator[bool]:
@@ -134,10 +142,11 @@ def bronze_writer_lock(
         )
         timeout = min(timeout, max(0, int(remaining)))
 
-    # Only the global key is bounded: a season key legitimately spans capture.
+    # Global and explicit table-scoped writer keys are bounded: a season key legitimately spans capture.
+    is_bounded = (_lock_key == WRITER_LOCK_KEY) if _bounded_hold is None else _bounded_hold
     max_hold = (
         float(env.get(WRITER_LOCK_MAX_HOLD_ENV, DEFAULT_WRITER_LOCK_MAX_HOLD_SECONDS))
-        if _lock_key == WRITER_LOCK_KEY else None
+        if is_bounded else None
     )
 
     import psycopg2
@@ -225,4 +234,32 @@ def season_capture_lock(
         json.dumps(identity, separators=(",", ":")).encode(), digest_size=8,
     ).digest(), "big", signed=True)
     with bronze_writer_lock(environ, sleep=sleep, clock=clock, _lock_key=key) as acquired:
+        yield acquired
+
+
+@contextmanager
+def heatmaps_writer_lock(
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time,
+    _abort: Callable[[str], None] = _abort_stuck_holder,
+    _timer: Optional[Callable[..., threading.Timer]] = None,
+) -> Iterator[bool]:
+    """Table-scoped Bronze writer lock for ``iceberg.bronze.sofascore_player_heatmaps``.
+
+    Serializes concurrent heatmap writers/replays with bounded-hold watchdog
+    protection without blocking on unrelated SofaScore Bronze commits.
+    """
+    with bronze_writer_lock(
+        environ,
+        sleep=sleep,
+        clock=clock,
+        wall_clock=wall_clock,
+        _lock_key=HEATMAPS_WRITER_LOCK_KEY,
+        _bounded_hold=True,
+        _abort=_abort,
+        _timer=_timer,
+    ) as acquired:
         yield acquired

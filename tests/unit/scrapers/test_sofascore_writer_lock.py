@@ -412,3 +412,31 @@ def test_lock_passes_bounded_connect_timeout_when_supported(monkeypatch):
         assert acquired is True
 
     assert seen_kwargs == [(NORMALIZED_DSN, {"connect_timeout": 4})]
+
+
+@pytest.mark.unit
+def test_heatmaps_writer_lock_uses_dedicated_bounded_key_and_releases(monkeypatch):
+    connections = _fake_psycopg2(monkeypatch, answers=[True])
+    timers, aborts = [], []
+    environ = {writer_lock.WRITER_LOCK_DSN_ENV: DSN}
+
+    assert writer_lock.HEATMAPS_WRITER_LOCK_KEY != writer_lock.WRITER_LOCK_KEY
+    with writer_lock.heatmaps_writer_lock(
+        environ, _abort=aborts.append, _timer=_timer_factory(timers),
+    ) as acquired:
+        assert acquired is True
+        (timer,) = timers
+        assert timer.started and timer.daemon
+        assert timer.interval == writer_lock.DEFAULT_WRITER_LOCK_MAX_HOLD_SECONDS
+        timer.fire()
+
+    ((dsn, connection),) = connections
+    assert dsn == NORMALIZED_DSN
+    assert connection.executed == [
+        ("SELECT pg_try_advisory_lock(%s)", (writer_lock.HEATMAPS_WRITER_LOCK_KEY,))
+    ]
+    assert connection.closed is True
+    assert timer.cancelled is True
+    (message,) = aborts
+    assert str(writer_lock.HEATMAPS_WRITER_LOCK_KEY) in message
+    assert "hold limit exceeded" in message
