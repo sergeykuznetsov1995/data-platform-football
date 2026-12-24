@@ -12,7 +12,7 @@ staged AS (
         NULLIF(TRIM(league), '') AS raw_league,
         COALESCE(
             NULLIF(TRIM(source_tournament_id), ''),
-            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+            NULLIF(regexp_extract(COALESCE(TRIM(league), ''), '^SS-([0-9]+)$', 1), '')
         ) AS resolved_source_tournament_id,
         NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
         COALESCE(
@@ -83,7 +83,14 @@ capture_status_dedup AS (
             cs.*,
             ROW_NUMBER() OVER (
                 PARTITION BY cs.bronze_season, cs.match_id
-                ORDER BY cs._ingested_at DESC NULLS LAST, cs._batch_id DESC NULLS LAST
+                ORDER BY
+                    cs._ingested_at DESC NULLS LAST,
+                    cs._batch_id DESC NULLS LAST,
+                    cs.event_status DESC NULLS LAST,
+                    cs.lineups_status DESC NULLS LAST,
+                    cs.statistics_status DESC NULLS LAST,
+                    cs.shotmap_status DESC NULLS LAST,
+                    cs.incidents_status DESC NULLS LAST
             ) AS rn
         FROM capture_status_staged cs
         WHERE cs.bronze_season IS NOT NULL

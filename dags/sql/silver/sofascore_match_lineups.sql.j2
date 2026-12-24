@@ -13,7 +13,7 @@ staged AS (
         NULLIF(TRIM(league), '') AS raw_league,
         COALESCE(
             NULLIF(TRIM(source_tournament_id), ''),
-            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), '')
+            NULLIF(regexp_extract(COALESCE(TRIM(league), ''), '^SS-([0-9]+)$', 1), '')
         ) AS resolved_source_tournament_id,
         NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,
         COALESCE(
@@ -71,7 +71,7 @@ SELECT
 
     -- Pre-match
     d.team_id,
-    d.team_side,
+    NULLIF(TRIM(d.team_side), '') AS team_side,
     d.player_name,
     d.position,
     d.formation,

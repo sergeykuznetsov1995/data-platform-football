@@ -16,7 +16,7 @@ staged AS (
                 WHEN tournament_unique_tournament_id > 0 AND tournament_unique_tournament_id = FLOOR(tournament_unique_tournament_id)
                     THEN CAST(TRY_CAST(tournament_unique_tournament_id AS BIGINT) AS VARCHAR)
             END,
-            NULLIF(regexp_extract(COALESCE(league, ''), '^SS-([0-9]+)$', 1), ''),
+            NULLIF(regexp_extract(COALESCE(TRIM(league), ''), '^SS-([0-9]+)$', 1), ''),
             CASE NULLIF(TRIM(league), '')
                 WHEN 'BEL-Pro League' THEN '38'
                 WHEN 'ENG-Premier League' THEN '17'

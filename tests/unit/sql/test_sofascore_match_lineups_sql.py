@@ -50,11 +50,12 @@ def test_contract_charter_and_no_duplicated_meta_json():
 
 def test_dedup_and_null_player_filter():
     base = _lineup_rows('2526')
-    dup = dict(base[0], _ingested_at=h.T1, _batch_id='b-new', shirt_number=99)
+    dup = dict(base[0], _ingested_at=h.T1, _batch_id='b-new', shirt_number=99, team_side='home ')
     bad_pid = dict(base[0], player_id='not-a-number')
 
     rows, _, _ = h.run_sofascore_sql(TABLE, {'sofascore_lineups': [*base, dup, bad_pid]})
     assert len(rows) == 4
     winner = next(r for r in rows if str(r['player_id']) == str(base[0]['player_id']))
     assert winner['shirt_number'] == 99
+    assert winner['team_side'] == 'home'
     assert winner['_bronze_batch_id'] == 'b-new'

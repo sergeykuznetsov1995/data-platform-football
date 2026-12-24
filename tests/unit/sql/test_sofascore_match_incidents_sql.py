@@ -60,7 +60,7 @@ def test_all_eight_types_quoted_from_and_coalesce():
             incident_type=itype,
             time=10 + idx,
             **{'from': 'penalty' if itype == 'goal' else None},
-            player_in_name=None if itype == 'substitution' else None,
+            player_in_name=None,
             player_name_in='Sub In Legacy' if itype == 'substitution' else None,
             player_out_name='',
             player_name_out='Sub Out Legacy' if itype == 'substitution' else None,
