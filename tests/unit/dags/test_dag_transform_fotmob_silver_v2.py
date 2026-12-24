@@ -53,7 +53,8 @@ def test_trigger_only_dag_runs_six_tasks_in_order():
     tasks = _tasks()
     kwargs = module.dag._dag_kwargs
 
-    assert module.dag.schedule is None
+    assert module.FOTMOB_SILVER_V2_SCHEDULE == "35 21 * * *"
+    assert module.dag.schedule == "35 21 * * *"
     assert kwargs["catchup"] is False
     assert kwargs["max_active_runs"] == 1
     assert kwargs["max_active_tasks"] == 1
