@@ -886,3 +886,198 @@ def test_replay_finalize_rejects_not_available_only(backfill, tmp_path):
         "wsna2-v3-" + "e" * 64, "wsna2-v3-" + "f" * 64]
     with pytest.raises(AirflowException, match="did not commit both matches"):
         backfill.finalize_replay(**_replay_context(tmp_path, report))
+
+
+def _write_backfill_report(tmp_path, monkeypatch, ts_nodash, report):
+    report_path = tmp_path / f"whoscored_backfill_{ts_nodash}.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    monkeypatch.setattr(
+        "dag_backfill_whoscored.Path",
+        lambda raw: report_path if str(raw) == f"/tmp/whoscored_backfill_{ts_nodash}.json" else __import__("pathlib").Path(raw),
+    )
+    return report_path
+
+
+def test_backfill_tasks_attach_noise_filtering_callbacks(backfill):
+    chunk = _bash("run_backfill_chunk")
+    finalize = _python("finalize_chunk")
+    assert chunk.on_failure_callback is backfill._backfill_chunk_on_failure
+    assert finalize.on_failure_callback is backfill._finalize_chunk_on_failure
+
+
+def test_backfill_chunk_on_failure_suppresses_routine_retryable_only(
+    backfill, monkeypatch, tmp_path
+):
+    sent = []
+    monkeypatch.setattr(backfill, "telegram_on_failure", lambda ctx: sent.append(ctx))
+    ts = "20261224T075301"
+    _write_backfill_report(
+        tmp_path,
+        monkeypatch,
+        ts,
+        {
+            "schema_version": 3,
+            "command": "history",
+            "status": "failed",
+            "errors": [
+                "matches [FRA-Ligue 1=1617]: matches retryable ids: 1076259, 1076253",
+                "history: matches retryable ids: 1076259, 1076253",
+            ],
+            "error_details": [
+                {
+                    "scope": "FRA-Ligue 1=1617",
+                    "entity": "matches",
+                    "type": "RetryableWork",
+                    "message": "matches retryable ids: 1076259, 1076253",
+                    "retryable": True,
+                },
+                {
+                    "scope": None,
+                    "entity": "history",
+                    "type": "RuntimeError",
+                    "message": "matches retryable ids: 1076259, 1076253",
+                    "retryable": False,
+                },
+            ],
+            "history": {
+                "workers": [
+                    {"worker": 0, "attempted": 25, "did_work": True},
+                    {"worker": 1, "reason": "failed", "attempted": 0},
+                ],
+                "attempted": 25,
+                "did_work": True,
+                "pace": {"alert": False, "closed_day": 6000, "remaining": 40000},
+            },
+        },
+    )
+
+    backfill._backfill_chunk_on_failure({"ts_nodash": ts})
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "case,report",
+    [
+        ("missing", None),
+        (
+            "non_retryable_error",
+            {
+                "schema_version": 3,
+                "command": "history",
+                "status": "failed",
+                "errors": ["matches [FRA-Ligue 1=1617]: ProxyUnavailable"],
+                "error_details": [
+                    {
+                        "scope": "FRA-Ligue 1=1617",
+                        "entity": "matches",
+                        "type": "ProxyUnavailable",
+                        "message": "ProxyUnavailable",
+                        "retryable": False,
+                    }
+                ],
+                "history": None,
+            },
+        ),
+        (
+            "mixed_retryable_and_real_error",
+            {
+                "schema_version": 3,
+                "command": "history",
+                "status": "failed",
+                "errors": [
+                    "matches [FRA-Ligue 1=1617]: matches retryable ids: 1076259",
+                    "matches [GER-Bundesliga=1617]: content validator failed",
+                ],
+                "error_details": [
+                    {
+                        "scope": "FRA-Ligue 1=1617",
+                        "entity": "matches",
+                        "type": "RetryableWork",
+                        "message": "matches retryable ids: 1076259",
+                        "retryable": True,
+                    },
+                    {
+                        "scope": "GER-Bundesliga=1617",
+                        "entity": "matches",
+                        "type": "RuntimeError",
+                        "message": "content validator failed",
+                        "retryable": False,
+                    },
+                ],
+                "history": None,
+            },
+        ),
+        (
+            "pace_alert",
+            {
+                "schema_version": 3,
+                "command": "history",
+                "status": "failed",
+                "errors": ["matches [FRA-Ligue 1=1617]: matches retryable ids: 1076259"],
+                "error_details": [
+                    {
+                        "scope": "FRA-Ligue 1=1617",
+                        "entity": "matches",
+                        "type": "RetryableWork",
+                        "message": "matches retryable ids: 1076259",
+                        "retryable": True,
+                    }
+                ],
+                "history": {"pace": {"alert": True}},
+            },
+        ),
+        (
+            "worker_timeout",
+            {
+                "schema_version": 3,
+                "command": "history",
+                "status": "failed",
+                "errors": ["matches [FRA-Ligue 1=1617]: matches retryable ids: 1076259"],
+                "error_details": [
+                    {
+                        "scope": "FRA-Ligue 1=1617",
+                        "entity": "matches",
+                        "type": "RetryableWork",
+                        "message": "matches retryable ids: 1076259",
+                        "retryable": True,
+                    }
+                ],
+                "history": {"workers": [{"worker": 0, "reason": "timeout", "attempted": 0}]},
+            },
+        ),
+    ],
+)
+def test_backfill_chunk_on_failure_alerts_on_real_or_unknown_failures(
+    backfill, monkeypatch, tmp_path, case, report
+):
+    sent = []
+    monkeypatch.setattr(backfill, "telegram_on_failure", lambda ctx: sent.append(ctx))
+    ts = f"20261224T000000_{case}"
+    if report is not None:
+        _write_backfill_report(tmp_path, monkeypatch, ts, report)
+    ctx = {"ts_nodash": ts}
+    backfill._backfill_chunk_on_failure(ctx)
+    assert sent == [ctx]
+
+
+def test_finalize_chunk_on_failure_suppresses_duplicate_when_producer_failed(
+    backfill, monkeypatch
+):
+    sent = []
+    monkeypatch.setattr(backfill, "telegram_on_failure", lambda ctx: sent.append(ctx))
+
+    class _Run:
+        def __init__(self, state):
+            self._state = state
+
+        def get_task_instance(self, task_id):
+            assert task_id == "run_backfill_chunk"
+            return Mock(state=self._state)
+
+    ctx_failed = {"dag_run": _Run("failed")}
+    backfill._finalize_chunk_on_failure(ctx_failed)
+    assert sent == []
+
+    ctx_success = {"dag_run": _Run("success")}
+    backfill._finalize_chunk_on_failure(ctx_success)
+    assert sent == [ctx_success]
