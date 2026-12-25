@@ -186,6 +186,11 @@ SYSTEM_CLICK_PAUSE_S = 0.3
 # A clicked warm-up waits longer than the production one: the widget appears
 # about 12 s after the navigation and answers about 15 s after the click.
 NATIVE_SOLVE_TIMEOUT_S = 90.0
+# After the site answers a click with another challenge, the browser may close
+# only over an idle page: a download cut short leaves the paid lease's byte
+# accounting uncertain. The interstitial starts its next challenge at once, so
+# the requests already admitted are few and short.
+PAGE_DRAIN_TIMEOUT_S = 12.0
 
 # Opt-in warm-up launch profiles (#2823), named by FBREF_CAMOUFOX_WARMUP_PROFILE
 # (comma-separated; every browser start takes the next one). Unset or empty is
@@ -1061,6 +1066,9 @@ class CamoufoxFbrefTransport:
         self._native_screen: Optional[NativeInputScreen] = None
         self._native_widget_seen_at: Optional[float] = None
         self._native_widget_geometry: Optional[tuple] = None
+        # True while the page is refused every new request and the admitted
+        # ones are left to finish, before the browser is closed.
+        self._page_draining = False
         self._browser_watchdog_kills = 0
         self._navigation_attempts = 0
         self._budget_blocked_count = 0
@@ -1288,6 +1296,7 @@ class CamoufoxFbrefTransport:
         # Headers are fingerprint facts from one exact browser/proxy session.
         # Never let a restart hand an old session's headers to a fresh cookie.
         self._browser_navigation_headers = {}
+        self._page_draining = False
         # A restart is a new lease: no exit of the previous attempt carries
         # over into the next verdict line.
         self._exit_hash = None
@@ -1631,6 +1640,7 @@ class CamoufoxFbrefTransport:
         self._clear_inflight_tracking(charge_unobserved=True)
         self._cm = self._browser = self._context = self._page = None
         self._stop_native_screen()
+        self._page_draining = False
         self._cleanup_browser_environment()
         self._clear_request_callback_tracking()
         # A retry may finish the physical cleanup, but the original failed
@@ -2842,6 +2852,13 @@ class CamoufoxFbrefTransport:
         try:
             req = route.request
             self._capture_browser_navigation_headers(req)
+            if self._page_draining:
+                # Nothing new may start: each new tunnel would be cut short by
+                # the close that follows (#2842).
+                self._blocked_count += 1
+                self._remember_intentional_abort(req)
+                route.abort()
+                return
             if (
                 self._block_resources
                 and should_block_request(
@@ -3676,6 +3693,7 @@ class CamoufoxFbrefTransport:
                 # navigation with another challenge page. Clicking again only
                 # downloads the challenge script once more; fetch() rotates.
                 looped = True
+                self._drain_page()
                 break
             if polls >= self.CLICK_AFTER_POLLS and clicks < self.CLICK_ATTEMPTS:
                 if self._click_turnstile():
@@ -3707,6 +3725,24 @@ class CamoufoxFbrefTransport:
             page_alive=True,
         )
         return None
+
+    def _drain_page(self) -> None:
+        """Refuse every new request and let the admitted ones finish.
+
+        The proxy filter cannot prove what the provider still held for a
+        tunnel that the browser closed mid-download, and revokes such a lease
+        as uncertain. Events that mark a request finished arrive only while a
+        Playwright call waits, so the wait is a cheap call per round.
+        """
+
+        self._page_draining = True
+        deadline = time.monotonic() + PAGE_DRAIN_TIMEOUT_S
+        while self._inflight_byte_reservations and time.monotonic() < deadline:
+            try:
+                self._page.evaluate("() => true")
+            except Exception:  # noqa: BLE001 — the page may be navigating
+                pass
+            time.sleep(0.1)
 
     def _page_cf_markers(self) -> list:
         """Names of the Cloudflare markers in the current DOM (diagnostics)."""

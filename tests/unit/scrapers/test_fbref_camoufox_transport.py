@@ -5524,6 +5524,7 @@ def test_the_production_solve_keeps_its_playwright_click_and_waits_out_a_loop(ca
     assert verdict["challenge_looped"] is False
     assert verdict["clicks"] >= 1
     assert transport._attempt_main_challenges == 2
+    assert transport._page_draining is False  # only the native solve drains
 
 
 @pytest.mark.unit
@@ -5539,3 +5540,92 @@ def test_a_stuck_production_challenge_names_the_playwright_click_input(caplog):
     (verdict,) = _warmup_verdicts(caplog)
     assert verdict["click_input"] == "playwright"
     assert verdict["challenge_looped"] is False
+
+
+@pytest.mark.unit
+def test_a_detected_loop_refuses_new_requests_and_waits_for_the_admitted_ones(monkeypatch):
+    """Between the loop and the close nothing new may start, and what was
+    admitted is left to finish: a download cut short leaves the paid lease's
+    byte accounting uncertain."""
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch, timeout=6.0)
+    scripted = _NativeChallengePage(x=fake_input)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+    _main_frame_challenge(transport, scripted.page)
+    scripted.on_answer = lambda: _main_frame_challenge(transport, scripted.page)
+
+    # Two admitted requests; Playwright reports them finished while the solve
+    # waits on its cheap page call.
+    transport._inflight_byte_reservations = {1: 4096, 2: 8192}
+    probes = []
+
+    def finish_admitted(script, *args, **kwargs):
+        if script == "() => true":
+            probes.append(len(transport._inflight_byte_reservations))
+            transport._inflight_byte_reservations.popitem()
+            return True
+        return scripted.evaluate(script, *args, **kwargs)
+
+    scripted.page.evaluate.side_effect = finish_admitted
+    began = time.monotonic()
+    assert transport._solve_current_page() is None
+
+    assert time.monotonic() - began < 4.0
+    assert probes == [2, 1]
+    assert transport._inflight_byte_reservations == {}
+    assert transport._page_draining is True
+
+    route = MagicMock()
+    route.request.resource_type = "document"
+    route.request.url = "https://fbref.com/en/"
+    transport._maybe_block(route)
+    route.abort.assert_called_once_with()
+    route.continue_.assert_not_called()
+
+
+@pytest.mark.unit
+def test_a_drain_gives_up_after_its_deadline(monkeypatch):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    monkeypatch.setattr(camoufox_runtime, "PAGE_DRAIN_TIMEOUT_S", 0.2)
+    transport._page = MagicMock()
+    transport._inflight_byte_reservations = {1: 1}
+
+    began = time.monotonic()
+    transport._drain_page()
+
+    assert time.monotonic() - began < 2.0
+    assert transport._page_draining is True
+    assert transport._page.evaluate.called
+
+
+@pytest.mark.unit
+def test_the_page_may_load_again_on_the_next_browser(monkeypatch):
+    transport, _ = _native_transport(monkeypatch)
+    transport._page_draining = True
+
+    transport._start()
+    assert transport._page_draining is False
+    transport._page_draining = True
+    transport._stop()
+    assert transport._page_draining is False
+
+
+@pytest.mark.unit
+def test_a_native_solve_without_a_loop_never_drains_the_page(monkeypatch):
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch)
+    scripted = _NativeChallengePage(x=fake_input)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+    _main_frame_challenge(transport, scripted.page)
+    scripted.on_answer = lambda: _main_frame_challenge(transport, scripted.page)
+    # The widget never appears: no click, no loop, so nothing to drain.
+    scripted.spinner_looks = 10_000
+
+    assert transport._solve_current_page() is None
+    assert transport._page_draining is False
