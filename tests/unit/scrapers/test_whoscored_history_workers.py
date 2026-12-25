@@ -130,6 +130,8 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
             "WHOSCORED_HISTORY_STATE_PATH",
             "WHOSCORED_BROWSER_TIMEOUT_MS",
             "WHOSCORED_DIRECT_BROWSER_ATTEMPTS",
+            "WHOSCORED_DIRECT_CF_ROTATIONS",
+            "WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES",
         ):
             seen_env[key] = runner.os.environ.get(key)
         return orig_service_cls(season, **skwargs)
@@ -137,6 +139,8 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
     owner = state.share(s.scope.spec, 3)
     report = runner._new_report("history", [])
     monkeypatch.delenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", raising=False)
+    monkeypatch.delenv("WHOSCORED_DIRECT_CF_ROTATIONS", raising=False)
+    monkeypatch.delenv("WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES", raising=False)
     runner._run_history_chunk(args, _capturing_service_cls, report, repo,
                               kwargs["checkpoint"], (owner, 3))
     assert report["history"]["scope"] == s.scope.spec
@@ -148,6 +152,8 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
     assert seen_env["WHOSCORED_HISTORY_STATE_PATH"] == str(kwargs["checkpoint"].path)
     assert seen_env["WHOSCORED_BROWSER_TIMEOUT_MS"] == "45000"
     assert seen_env["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "1"
+    assert seen_env["WHOSCORED_DIRECT_CF_ROTATIONS"] == "5"
+    assert seen_env["WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES"] == "1"
     assert kwargs["checkpoint"].degraded(now=__import__("time").time()) is False
 
     # Explicit override is respected on a fresh chunk.
@@ -159,12 +165,17 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
     seen_env2: dict[str, str | None] = {}
 
     def _capturing_service_cls2(season, **skwargs):
-        seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] = runner.os.environ.get(
-            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
-        )
+        for key in (
+            "WHOSCORED_DIRECT_BROWSER_ATTEMPTS",
+            "WHOSCORED_DIRECT_CF_ROTATIONS",
+            "WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES",
+        ):
+            seen_env2[key] = runner.os.environ.get(key)
         return kwargs2["service_cls"](season, **skwargs)
 
     monkeypatch.setenv("WHOSCORED_DIRECT_BROWSER_ATTEMPTS", "2")
+    monkeypatch.setenv("WHOSCORED_DIRECT_CF_ROTATIONS", "2")
+    monkeypatch.setenv("WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES", "0")
     runner._run_history_chunk(
         args2,
         _capturing_service_cls2,
@@ -174,6 +185,8 @@ def test_worker_owns_its_share_stays_multiworker_on_solved_direct_cf(tmp_path, m
         (state.share(s2.scope.spec, 3), 3),
     )
     assert seen_env2["WHOSCORED_DIRECT_BROWSER_ATTEMPTS"] == "2"
+    assert seen_env2["WHOSCORED_DIRECT_CF_ROTATIONS"] == "2"
+    assert seen_env2["WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES"] == "0"
 
 
 def test_unsolved_browser_cf_trips_degraded_for_15_minutes(tmp_path, monkeypatch):
