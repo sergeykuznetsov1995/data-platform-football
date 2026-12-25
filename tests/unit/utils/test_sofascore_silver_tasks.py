@@ -499,14 +499,41 @@ class TestReconciliationAndParity:
         )
         assert "_ingested_at <= TIMESTAMP '2026-12-25 08:46:42.913000'" in gb_sql
 
+        as_of_a = mod.build_bronze_reconciliation_sql(
+            "sofascore_match_venues",
+            bronze_seasons=["2526"],
+            as_of_utc="2026-12-25T10:45:59.841000",
+        )
+        assert (
+            "FROM iceberg.bronze.sofascore_venue FOR TIMESTAMP AS OF TIMESTAMP '2026-12-25 10:45:59.841000 UTC'"
+            in as_of_a
+        )
+        assert "_ingested_at <=" not in as_of_a
+
+        as_of_b = mod.build_bronze_reconciliation_sql(
+            "sofascore_season_teams",
+            as_of_utc="2026-12-25 10:45:48.658000",
+        )
+        assert (
+            "FROM iceberg.bronze.sofascore_participants FOR TIMESTAMP AS OF TIMESTAMP '2026-12-25 10:45:48.658000 UTC'"
+            in as_of_b
+        )
+
+        with pytest.raises(ValueError, match="Cannot specify both"):
+            mod.build_bronze_reconciliation_sql(
+                "sofascore_rounds",
+                max_ingested_at_utc="2026-12-25 08:46:42.913000",
+                as_of_utc="2026-12-25 08:46:42.913000",
+            )
+
         with pytest.raises(ValueError, match="Invalid UTC timestamp"):
             mod.build_bronze_reconciliation_sql(
                 "sofascore_rounds",
-                max_ingested_at_utc="2026-12-25'; DROP TABLE x; --",
+                as_of_utc="2026-12-25'; DROP TABLE x; --",
             )
 
-    def test_reconcile_allows_verified_concurrent_bronze_appends_only(self, monkeypatch):
-        def _hook(wm_match: bool, extra_rows: bool = False):
+    def test_reconcile_uses_time_travel_and_falls_back_when_snapshot_expired(self, monkeypatch):
+        def _hook(wm_match: bool, extra_rows: bool = False, snapshot_expired: bool = False):
             def _fn(sql: str, executed: list[str]):
                 if sql.startswith("SELECT COUNT_IF(bronze_season IS NULL OR bronze_season = '')"):
                     return [(0,)]
@@ -517,6 +544,10 @@ class TestReconciliationAndParity:
                 if "AT_TIMEZONE(MIN(_silver_created_at)" in sql:
                     return [("2026-12-25 08:46:42.913000+00:00",)]
                 if "FROM iceberg.bronze.sofascore_rounds" in sql and "AS expected_rows" in sql:
+                    if "FOR TIMESTAMP AS OF" in sql:
+                        if snapshot_expired:
+                            raise RuntimeError("No valid snapshot found older than timestamp")
+                        return [(8 if wm_match else 9,)]
                     if "_ingested_at <=" in sql:
                         return [(8 if wm_match else 9,)]
                     return [(10,)]
@@ -533,14 +564,38 @@ class TestReconciliationAndParity:
                 return []
             return _fn
 
-        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(True))))
+        # Primary path: Iceberg time travel reconciles concurrent DELETE+INSERT overwrites & appends
+        cur_ok = _FakeCursor(hook=_hook(True))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_ok))
         res = mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
         assert res["tables"]["sofascore_rounds"]["concurrent_bronze_delta"] == 2
+        assert any("FOR TIMESTAMP AS OF TIMESTAMP '2026-12-25 08:46:42.913000 UTC'" in q for q in cur_ok.executed)
+        assert not any("_ingested_at <=" in q for q in cur_ok.executed)
 
+        # Fallback path: expired Iceberg snapshot falls back cleanly to _ingested_at <= watermark
+        cur_fb = _FakeCursor(hook=_hook(True, snapshot_expired=True))
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(cur_fb))
+        res_fb = mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
+        assert res_fb["tables"]["sofascore_rounds"]["concurrent_bronze_delta"] == 2
+        assert any("FOR TIMESTAMP AS OF" in q for q in cur_fb.executed)
+        assert any("_ingested_at <= TIMESTAMP '2026-12-25 08:46:42.913000'" in q for q in cur_fb.executed)
+
+        # Mismatch at watermark still fails hard
         monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(False))))
         with pytest.raises(Exception, match="sofascore_rounds: silver_rows=8 != expected_bronze_rows=10"):
             mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
 
+        # Unrelated SQL/network errors propagate immediately without fallback
+        cur_err = _FakeCursor(hook=_hook(True))
+        def _boom(sql: str, executed: list[str]):
+            if "FOR TIMESTAMP AS OF" in sql:
+                raise RuntimeError("Trino connection reset by peer")
+            return _hook(True)(sql, executed)
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_boom)))
+        with pytest.raises(RuntimeError, match="Trino connection reset by peer"):
+            mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
+
+        # silver_rows > expected_bronze_rows fails hard
         monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(True, extra_rows=True))))
         with pytest.raises(Exception, match="sofascore_rounds: silver_rows=12 != expected_bronze_rows=10"):
             mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
