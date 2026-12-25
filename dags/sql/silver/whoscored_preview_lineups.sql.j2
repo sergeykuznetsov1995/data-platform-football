@@ -1,0 +1,61 @@
+-- silver.whoscored_preview_lineups — ожидаемые предматчевые составы из превью (только wsp2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_preview_lineups).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_preview_lineups_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _preview_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, side, player_id
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _preview_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND side IS NOT NULL AND side <> ''
+          AND player_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.league,
+    d.season,
+    d.game_id,
+    d.side,
+    d.player_id,
+
+    -- Pre-match
+    d.game,
+    d.team AS team_name,
+    d.player AS player_name,
+    d."position" AS player_position,
+    d.formation,
+    d.rating AS expected_rating,
+
+    -- Metadata
+    d.source_path,
+
+    -- Raw JSON
+    d.source_raw_json,
+
+    -- Lineage
+    COALESCE(d._preview_batch_id, d._batch_id) AS _bronze_batch_id,
+    CAST(d._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    d._payload_sha256 AS _bronze_payload_sha256,
+    d._parser_version AS _bronze_parser_version
+FROM dedup d

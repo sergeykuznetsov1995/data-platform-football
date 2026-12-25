@@ -1,0 +1,97 @@
+-- silver.whoscored_match_lineups — составы и рейтинги игроков матча (только ws2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_match_lineups).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_lineups_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _game_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, player_id
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _game_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND player_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.league,
+    d.season,
+    d.game_id,
+    d.player_id,
+
+    -- Pre-match
+    d.game,
+    d.team_id,
+    d.team AS team_name,
+    d.side,
+    d.player AS player_name,
+    d."position" AS player_position,
+    CASE
+        WHEN d.shirt_no >= -9223372036854775808.0e0
+         AND d.shirt_no < 9223372036854775808.0e0
+         AND d.shirt_no = FLOOR(d.shirt_no)
+            THEN TRY_CAST(d.shirt_no AS BIGINT)
+    END AS shirt_no,
+    d.shirt_no AS shirt_no_raw,
+    d.is_starter,
+
+    -- Post-match
+    d.is_man_of_the_match,
+    CASE
+        WHEN d.subbed_in_expanded_minute >= -9223372036854775808.0e0
+         AND d.subbed_in_expanded_minute < 9223372036854775808.0e0
+         AND d.subbed_in_expanded_minute = FLOOR(d.subbed_in_expanded_minute)
+            THEN TRY_CAST(d.subbed_in_expanded_minute AS BIGINT)
+    END AS subbed_in_expanded_minute,
+    d.subbed_in_expanded_minute AS subbed_in_expanded_minute_raw,
+    CASE
+        WHEN d.subbed_out_expanded_minute >= -9223372036854775808.0e0
+         AND d.subbed_out_expanded_minute < 9223372036854775808.0e0
+         AND d.subbed_out_expanded_minute = FLOOR(d.subbed_out_expanded_minute)
+            THEN TRY_CAST(d.subbed_out_expanded_minute AS BIGINT)
+    END AS subbed_out_expanded_minute,
+    d.subbed_out_expanded_minute AS subbed_out_expanded_minute_raw,
+    CASE
+        WHEN d.minutes_played >= -9223372036854775808.0e0
+         AND d.minutes_played < 9223372036854775808.0e0
+         AND d.minutes_played = FLOOR(d.minutes_played)
+            THEN TRY_CAST(d.minutes_played AS BIGINT)
+    END AS minutes_played,
+    d.minutes_played AS minutes_played_raw,
+    d.rating,
+
+    -- Pre-match
+    d.height AS height_cm,
+    d.weight AS weight_kg,
+    CASE
+        WHEN d.age >= -9223372036854775808.0e0
+         AND d.age < 9223372036854775808.0e0
+         AND d.age = FLOOR(d.age)
+            THEN TRY_CAST(d.age AS BIGINT)
+    END AS age,
+    d.age AS age_raw,
+
+    -- Lineage
+    COALESCE(d._game_batch_id, d._batch_id) AS _bronze_batch_id,
+    CAST(d._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    d._payload_sha256 AS _bronze_payload_sha256,
+    d._parser_version AS _bronze_parser_version
+FROM dedup d

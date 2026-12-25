@@ -1,0 +1,67 @@
+-- silver.whoscored_player_match_stats — поминутная статистика игроков матча (только ws2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_player_match_stats).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_player_match_stats_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _game_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, player_id, category, "minute"
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _game_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST,
+                    source_path DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND player_id IS NOT NULL
+          AND category IS NOT NULL AND category <> ''
+          AND "minute" IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.league,
+    d.season,
+    d.game_id,
+    d.player_id,
+    d.category AS metric,
+    d."minute",
+
+    -- Pre-match
+    d.game,
+    d.side,
+    d.team_id,
+    d.team AS team_name,
+    d.player AS player_name,
+
+    -- Post-match
+    d.subcategory,
+    d."filter" AS stat_filter,
+    d.numeric_value,
+    d.text_value,
+    d.boolean_value,
+
+    -- Metadata
+    d.source_path,
+
+    -- Lineage
+    COALESCE(d._game_batch_id, d._batch_id) AS _bronze_batch_id,
+    CAST(d._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    d._payload_sha256 AS _bronze_payload_sha256,
+    d._parser_version AS _bronze_parser_version
+FROM dedup d
