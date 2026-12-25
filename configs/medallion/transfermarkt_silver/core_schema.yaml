@@ -1,0 +1,2153 @@
+# Transfermarkt Silver — аналитическое ядро из 16 таблиц (#2848, эпик #2847).
+# Правила и инварианты — README.md рядом и docs/operations/transfermarkt-silver-2026-12-25.md.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и тест структуры
+# tests/unit/configs/test_transfermarkt_silver_core_schema.py.
+# Все 16 таблиц Волны 1: scope: global, partitioning: [], единый слотлесс-раннер silver_core_runner.py.
+# 13 таблиц transfermarkt_archive_* полностью исключены из Transfermarkt Silver.
+version: 1
+source: transfermarkt
+context_columns: []
+lineage_columns:
+- name: _bronze_batch_id
+  type: VARCHAR
+  from: _batch_id
+- name: _bronze_ingested_at
+  type: TIMESTAMP(6)
+  from: _ingested_at
+- name: _bronze_source_body_hash
+  type: VARCHAR
+  from: source_body_hash
+- name: _bronze_raw_capture_id
+  type: VARCHAR
+  from: raw_capture_id
+  rule: NULL для реестровых таблиц competitions/competition_editions без raw_capture_id
+- name: _bronze_source_capture_id
+  type: VARCHAR
+  from: source_capture_id
+  rule: NULL для competitions/competition_editions; выносит технический source_capture_id из natural_key achievements и player_representation
+enums:
+  pit_quality:
+  - revisioned
+  - last_write
+  timing:
+  - identity
+  - point_in_time
+  - forecast
+  - post_period
+  - metadata
+  fee_kind:
+  - paid
+  - free
+  - loan
+  - loan_end
+  - undisclosed
+  - unknown
+  - draft
+  observation_status:
+  - observed_present
+  - explicit_none
+  - observed_absent
+  - not_rendered
+  - unknown
+xref_contract:
+  context_bridge:
+    competition_key: competition_id
+    season_key: season_slug
+    edition_key: edition_id
+    partition_columns: []
+    notes: Контракт стыковки для будущего переключения xref_* и замороженного Gold (#2676); competition_id нормализован к UPPER(TRIM(competition_id));
+      Gold SQL в C1 не изменяется
+  entity_sources:
+    xref_competition:
+      tables:
+      - transfermarkt_competitions
+      columns:
+      - competition_id
+      - slug
+      - name
+      - country
+      - canonical_competition_id
+    xref_team:
+      tables:
+      - transfermarkt_clubs
+      - transfermarkt_squad_memberships
+      columns:
+      - club_id
+      - club_id_raw
+      by_table:
+        transfermarkt_clubs:
+        - club_id
+        - club_id_raw
+        - name
+        - short_name
+        - country_id
+        transfermarkt_squad_memberships:
+        - competition_id
+        - season_slug
+        - club_id
+        - club_name
+    xref_player:
+      tables:
+      - transfermarkt_players
+      - transfermarkt_squad_memberships
+      columns:
+      - player_id
+      - player_id_raw
+      - player_name
+      - player_slug
+      by_table:
+        transfermarkt_players:
+        - player_id
+        - player_id_raw
+        - player_name
+        - player_slug
+        - dob
+        - nationality
+        transfermarkt_squad_memberships:
+        - competition_id
+        - season_slug
+        - club_id
+        - player_id
+        - player_name
+        - player_slug
+    xref_manager:
+      tables:
+      - transfermarkt_coach_stints
+      columns:
+      - coach_id
+      - coach_id_raw
+      - coach_name
+      - coach_slug
+      - club_id
+      - appointed_date
+      - left_date
+    xref_referee:
+      tables:
+      - transfermarkt_referee_aggregates
+      columns:
+      - referee_id
+      - referee_id_raw
+      - competition_id
+      - edition_id
+  gold_consumers_deferred:
+    dim_player:
+      table: transfermarkt_players
+      columns:
+      - player_id
+      - player_name
+      - dob
+      - height_cm
+      - foot
+      - nationality
+      - position
+      - market_value_eur
+      - contract_until
+    fct_player_market_value:
+      table: transfermarkt_market_value_points
+      columns:
+      - player_id
+      - mv_date
+      - value_eur
+      - is_value_removed
+      - club_id
+      - age
+    fct_transfer:
+      table: transfermarkt_transfer_events
+      columns:
+      - transfer_id
+      - player_id
+      - transfer_date
+      - event_season
+      - from_club_id
+      - to_club_id
+      - fee_kind
+      - fee_eur
+      - market_value_eur
+      - is_loan_end
+      - is_upcoming
+    dim_manager:
+      table: transfermarkt_coach_stints
+      columns:
+      - stint_id
+      - coach_id
+      - club_id
+      - coach_name
+      - role
+      - appointed_date
+      - left_date
+    transfermarkt_team_season_market_value:
+      table: transfermarkt_player_observations
+      columns:
+      - competition_id
+      - edition_id
+      - club_id
+      - player_id
+      - market_value_eur
+      - first_observed_at
+      - last_observed_at
+tables:
+  transfermarkt_competitions:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: один турнир в актуальном снимке реестра Transfermarkt
+    natural_key:
+    - competition_id
+    partitioning: []
+    sources:
+    - transfermarkt_competitions
+    dedup_order:
+    - discovered_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: последний снимок iceberg.bronze.transfermarkt_competitions с нормализацией UPPER(TRIM(competition_id)) (0 коллизий на 1 827 турнирах);
+      classification_status сохраняется без фильтрации
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: UPPER(TRIM(transfermarkt_competitions.competition_id))'
+      timing: identity
+      rule: 0 коллизий на 1 827 турнирах; устраняет ofb/OFB
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.competition_id
+      timing: metadata
+    - name: slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.slug
+      timing: metadata
+    - name: name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.name
+      timing: metadata
+    - name: country
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.country
+      timing: metadata
+    - name: confederation
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.confederation
+      timing: metadata
+    - name: competition_type
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.competition_type
+      timing: metadata
+    - name: gender
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.gender
+      timing: metadata
+    - name: team_type
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.team_type
+      timing: metadata
+    - name: age_category
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.age_category
+      timing: metadata
+    - name: season_format
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.season_format
+      timing: metadata
+    - name: active
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_competitions.active
+      timing: point_in_time
+    - name: canonical_competition_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.canonical_competition_id
+      timing: metadata
+    - name: classification_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.classification_status
+      timing: metadata
+    - name: classification_evidence
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.classification_evidence
+      timing: metadata
+    - name: registry_snapshot_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.registry_snapshot_id
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competitions.source_url
+      timing: metadata
+    - name: discovered_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_competitions.discovered_at
+      timing: metadata
+    - name: fetched_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_competitions.fetched_at
+      timing: metadata
+    raw_json: []
+  transfermarkt_competition_editions:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: одно издание (сезон) турнира в реестре Transfermarkt
+    natural_key:
+    - competition_id
+    - edition_id
+    partitioning: []
+    sources:
+    - transfermarkt_competition_editions
+    dedup_order:
+    - discovered_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: последний снимок iceberg.bronze.transfermarkt_competition_editions; UPPER(TRIM(competition_id)); зарезервированное слово "current"
+      переименовано в is_current; edition_end_date вычисляется т.к. end_date NULL на всех 25 797 строках Бронзы
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: UPPER(TRIM(transfermarkt_competition_editions.competition_id))'
+      timing: identity
+    - name: edition_id
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_competition_editions.edition_id
+      timing: identity
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.competition_id
+      timing: metadata
+    - name: edition_label
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.edition_label
+      timing: metadata
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_competition_editions.canonical_season
+      timing: metadata
+      rule: 'единый строковый слаг: 2526 для split_year, 2026 для single_year'
+    - name: season_format
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.season_format
+      timing: metadata
+    - name: start_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(transfermarkt_competition_editions.start_date AS DATE)'
+      timing: metadata
+    - name: end_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(transfermarkt_competition_editions.end_date AS DATE)'
+      timing: metadata
+      rule: исходное поле Бронзы; на 25.12.2026 все 25 797 строк NULL
+    - name: edition_end_date
+      type: DATE
+      nullable: false
+      from: 'derived: COALESCE(CAST(transfermarkt_competition_editions.end_date AS DATE), CASE WHEN season_format = ''single_year'' THEN CAST(CONCAT(edition_id,
+        ''-12-31'') AS DATE) ELSE CAST(CONCAT(CAST(TRY_CAST(edition_id AS INTEGER) + 1 AS VARCHAR), ''-06-30'') AS DATE) END)'
+      timing: metadata
+      rule: обязательная хронологическая дата окончания сезона для выбора актуального профиля игрока
+    - name: active
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_competition_editions.active
+      timing: point_in_time
+    - name: is_current
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_competition_editions.current
+      timing: point_in_time
+      rule: переименование зарезервированного слова Trino "current"
+    - name: participant_count
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_competition_editions.participant_count
+      timing: metadata
+    - name: participant_hash
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.participant_hash
+      timing: metadata
+    - name: registry_snapshot_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.registry_snapshot_id
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_competition_editions.source_url
+      timing: metadata
+    - name: discovered_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_competition_editions.discovered_at
+      timing: metadata
+    - name: fetched_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_competition_editions.fetched_at
+      timing: metadata
+    raw_json: []
+  transfermarkt_clubs:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: 'один клуб Transfermarkt (сводный справочник: профили + вселенная клубов из составов, трансферов и стинтов)'
+    natural_key:
+    - club_id
+    partitioning: []
+    sources:
+    - transfermarkt_club_profile_observations
+    - transfermarkt_squad_memberships
+    - transfermarkt_transfer_events
+    - transfermarkt_coach_stints
+    dedup_order:
+    - has_club_profile DESC
+    - observed_at DESC NULLS LAST
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: профили iceberg.bronze.transfermarkt_club_profile_observations (824) обогащаются вселенной клубов из squad_memberships.club_id,
+      transfer_events.{from,to}_club_id и coach_stints.club_id; фильтр TRY_CAST(club_id AS BIGINT) IS NOT NULL (0 нечисловых значений проверено
+      в Trino)
+    columns:
+    - name: club_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(club_id AS BIGINT) из club_profile_observations + squad_memberships + transfer_events + coach_stints'
+      timing: identity
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.club_id
+      timing: metadata
+    - name: name
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(profile.name, squad.club_name, transfer.club_name)'
+      timing: point_in_time
+    - name: short_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.short_name
+      timing: point_in_time
+    - name: abbreviation
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.abbreviation
+      timing: point_in_time
+    - name: club_code
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.club_code
+      timing: point_in_time
+    - name: official_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.official_name
+      timing: point_in_time
+    - name: url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.url
+      timing: metadata
+    - name: image
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.image
+      timing: metadata
+    - name: address_line_1
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.address_line_1
+      timing: point_in_time
+    - name: address_line_2
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.address_line_2
+      timing: point_in_time
+    - name: address_line_3
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.address_line_3
+      timing: point_in_time
+    - name: country_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_club_profile_observations.country_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: country_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.country_id
+      timing: metadata
+    - name: colors
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.colors
+      timing: point_in_time
+    - name: is_national_team
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_club_profile_observations.is_national_team
+      timing: point_in_time
+    - name: has_club_profile
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: EXISTS строка в transfermarkt_club_profile_observations для club_id'
+      timing: metadata
+    - name: club_origin
+      type: VARCHAR
+      nullable: false
+      from: 'derived: club_profile | squad_memberships | transfer_events | coach_stints'
+      timing: metadata
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_club_profile_observations.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_profile_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_squad_memberships:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: один игрок в заявке клуба в издании турнира (последняя запись; не для строгого as-of ML)
+    natural_key:
+    - competition_id
+    - edition_id
+    - club_id
+    - player_id
+    partitioning: []
+    sources:
+    - transfermarkt_squad_memberships
+    - transfermarkt_competition_editions
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_squad_memberships с UPPER(TRIM(league)) -> competition_id и JOIN на transfermarkt_competition_editions
+      для edition_id (525/525 совпадений проверено в Trino); фильтр TRY_CAST(club_id/player_id AS BIGINT) IS NOT NULL
+    notes: injury_text и injury_return_date со страницы состава не смешивать с эпизодами player_injury_history и current_injury Волны 2
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: UPPER(TRIM(transfermarkt_squad_memberships.league))'
+      timing: identity
+    - name: edition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: edition_id из transfermarkt_competition_editions по (UPPER(league), season)'
+      timing: identity
+    - name: club_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_squad_memberships.club_id AS BIGINT)'
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_squad_memberships.player_id AS BIGINT)'
+      timing: identity
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.league
+      timing: metadata
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_squad_memberships.season
+      timing: metadata
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.club_id
+      timing: metadata
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.player_id
+      timing: metadata
+    - name: club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.club_name
+      timing: point_in_time
+    - name: player_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.player_slug
+      timing: metadata
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.player_name
+      timing: point_in_time
+    - name: shirt_number
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_squad_memberships.shirt_number
+      timing: point_in_time
+    - name: joined_at
+      type: DATE
+      nullable: true
+      from: transfermarkt_squad_memberships.joined_at
+      timing: point_in_time
+    - name: signed_from_club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_squad_memberships.signed_from_club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: signed_from_club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.signed_from_club_id
+      timing: metadata
+    - name: signed_from_club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.signed_from_club_name
+      timing: point_in_time
+    - name: signed_from_fee_text
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.signed_from_fee_text
+      timing: point_in_time
+    - name: signed_from_fee_eur
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_squad_memberships.signed_from_fee_eur
+      timing: point_in_time
+    - name: is_on_loan
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_squad_memberships.is_on_loan
+      timing: point_in_time
+    - name: loan_from_club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_squad_memberships.loan_from_club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: loan_from_club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.loan_from_club_id
+      timing: metadata
+    - name: loan_from_club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.loan_from_club_name
+      timing: point_in_time
+    - name: loan_until
+      type: DATE
+      nullable: true
+      from: transfermarkt_squad_memberships.loan_until
+      timing: forecast
+    - name: is_captain
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_squad_memberships.is_captain
+      timing: point_in_time
+    - name: injury_text
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.injury_text
+      timing: point_in_time
+    - name: injury_return_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_squad_memberships.injury_return_date
+      timing: forecast
+    - name: nationality_secondary
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.nationality_secondary
+      timing: point_in_time
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_squad_memberships.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_squad_memberships.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_player_observations:
+    scope: global
+    task: 2849
+    pit_quality: revisioned
+    grain: один интервал неизменного состояния атрибутов и контракта игрока в (competition_id, edition_id, club_id) после LAG()-сжатия (сохраняет
+      возвраты A->B->A)
+    natural_key:
+    - competition_id
+    - edition_id
+    - club_id
+    - player_id
+    - first_observed_at
+    partitioning: []
+    sources:
+    - transfermarkt_player_attribute_observations
+    - transfermarkt_player_contract_observations
+    - transfermarkt_competition_editions
+    dedup_order:
+    - observed_at ASC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: слияние 1:1 iceberg.bronze.transfermarkt_player_attribute_observations и transfermarkt_player_contract_observations (356 693 =
+      356 693 строк) + JOIN competition_editions для edition_id; оконное LAG() по вектору состояния с сохранением возвратов A->B->A, first_observed_at,
+      last_observed_at и observation_count; фильтр TRY_CAST(club_id/player_id AS BIGINT) IS NOT NULL
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: UPPER(TRIM(transfermarkt_player_attribute_observations.league))'
+      timing: identity
+    - name: edition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: edition_id из transfermarkt_competition_editions по (UPPER(league), season)'
+      timing: identity
+    - name: club_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_attribute_observations.club_id AS BIGINT)'
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_attribute_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: first_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MIN(observed_at) внутри непрерывного состояния LAG()'
+      timing: identity
+    - name: last_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MAX(observed_at) внутри непрерывного состояния LAG()'
+      timing: metadata
+    - name: observation_count
+      type: BIGINT
+      nullable: false
+      from: 'derived: COUNT(*) внутри непрерывного состояния LAG()'
+      timing: metadata
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.league
+      timing: metadata
+    - name: season_slug
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_player_attribute_observations.season
+      timing: metadata
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.club_id
+      timing: metadata
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_id
+      timing: metadata
+    - name: club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.club_name
+      timing: point_in_time
+    - name: player_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_slug
+      timing: metadata
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_name
+      timing: point_in_time
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.position
+      timing: point_in_time
+    - name: dob
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_attribute_observations.dob
+      timing: point_in_time
+    - name: age
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.age
+      timing: point_in_time
+    - name: height_cm
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.height_cm
+      timing: point_in_time
+    - name: foot
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.foot
+      timing: point_in_time
+    - name: nationality
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.nationality
+      timing: point_in_time
+    - name: market_value_eur
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.market_value_eur
+      timing: point_in_time
+    - name: contract_until
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_contract_observations.contract_until
+      timing: forecast
+    - name: contract_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_contract_observations.contract_status
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.status_reason
+      timing: metadata
+    - name: contract_observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_contract_observations.observation_status
+      timing: metadata
+    - name: contract_status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_contract_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_players:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: один игрок Transfermarkt (актуальная строка по edition_end_date; запрещено для исторического ML)
+    natural_key:
+    - player_id
+    partitioning: []
+    sources:
+    - transfermarkt_player_attribute_observations
+    - transfermarkt_player_contract_observations
+    - transfermarkt_competition_editions
+    dedup_order:
+    - edition_end_date DESC
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: выбор последнего издания игрока строго по edition_end_date DESC (не лексикографический MAX(season)) из слияния attribute + contract
+      + competition_editions; фильтр TRY_CAST(player_id AS BIGINT) IS NOT NULL
+    notes: ЗАПРЕЩЕНО использовать для исторического ML (использовать transfermarkt_player_observations по first_observed_at)
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_attribute_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_id
+      timing: metadata
+    - name: player_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_slug
+      timing: metadata
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.player_name
+      timing: point_in_time
+    - name: position
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.position
+      timing: point_in_time
+    - name: dob
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_attribute_observations.dob
+      timing: point_in_time
+    - name: age
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.age
+      timing: point_in_time
+    - name: height_cm
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.height_cm
+      timing: point_in_time
+    - name: foot
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.foot
+      timing: point_in_time
+    - name: nationality
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.nationality
+      timing: point_in_time
+    - name: market_value_eur
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_attribute_observations.market_value_eur
+      timing: point_in_time
+    - name: contract_until
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_contract_observations.contract_until
+      timing: forecast
+    - name: contract_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_contract_observations.contract_status
+      timing: metadata
+    - name: latest_competition_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: UPPER(TRIM(transfermarkt_player_attribute_observations.league))'
+      timing: metadata
+    - name: latest_edition_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: edition_id из transfermarkt_competition_editions'
+      timing: metadata
+    - name: latest_season_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.season
+      timing: metadata
+    - name: latest_edition_end_date
+      type: DATE
+      nullable: true
+      from: 'derived: edition_end_date из transfermarkt_competition_editions'
+      timing: metadata
+    - name: latest_club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_player_attribute_observations.club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: latest_club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.club_id
+      timing: metadata
+    - name: latest_club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.club_name
+      timing: point_in_time
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_player_attribute_observations.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_attribute_observations.status_reason
+      timing: metadata
+    raw_json: []
+  transfermarkt_market_value_points:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: одна точка истории рыночной стоимости игрока на дату mv_date (включая снятые оценки is_value_removed=true)
+    natural_key:
+    - player_id
+    - mv_date
+    partitioning: []
+    sources:
+    - transfermarkt_market_value_points
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: 'iceberg.bronze.transfermarkt_market_value_points; сохраняет все 1 567 строк is_value_removed=true с value_eur IS NULL (инвариант:
+      removed => value_eur IS NULL, not removed => value_eur IS NOT NULL); фильтр TRY_CAST(player_id AS BIGINT) IS NOT NULL'
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_market_value_points.player_id AS BIGINT)'
+      timing: identity
+    - name: mv_date
+      type: DATE
+      nullable: false
+      from: transfermarkt_market_value_points.mv_date
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.player_id
+      timing: metadata
+    - name: value_eur
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_market_value_points.value_eur
+      timing: point_in_time
+      rule: NULL при is_value_removed=true; 0 строк со значением 0 в Бронзе
+    - name: is_value_removed
+      type: BOOLEAN
+      nullable: false
+      from: transfermarkt_market_value_points.is_value_removed
+      timing: point_in_time
+    - name: mv_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.mv_raw
+      timing: metadata
+    - name: club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_market_value_points.club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.club_id
+      timing: metadata
+    - name: club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.club_name
+      timing: point_in_time
+    - name: mv_last_change
+      type: DATE
+      nullable: true
+      from: transfermarkt_market_value_points.mv_last_change
+      timing: metadata
+    - name: age
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_market_value_points.age
+      timing: point_in_time
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_market_value_points.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_market_value_points.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_transfer_events:
+    scope: global
+    task: 2849
+    pit_quality: last_write
+    grain: один трансферный переход игрока по SHA-256 hex ключу transfer_id
+    natural_key:
+    - transfer_id
+    partitioning: []
+    sources:
+    - transfermarkt_transfer_events
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_transfer_events; transfer_id строго VARCHAR (83 431/83 431 = 64-символьный SHA-256 hex); fee_eur=0
+      только для явного free transfer, для "-"/"?"/undisclosed — NULL; сохраняются is_loan_end и is_upcoming; фильтр TRY_CAST(player_id AS BIGINT)
+      IS NOT NULL
+    columns:
+    - name: transfer_id
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_transfer_events.transfer_id
+      timing: identity
+      rule: строго VARCHAR (64-символьный SHA-256 hex), никогда не BIGINT
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_transfer_events.player_id AS BIGINT)'
+      timing: point_in_time
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.player_id
+      timing: metadata
+    - name: transfer_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_transfer_events.transfer_date
+      timing: point_in_time
+    - name: event_season
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.event_season
+      timing: point_in_time
+    - name: from_club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_transfer_events.from_club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: from_club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.from_club_id
+      timing: metadata
+    - name: from_club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.from_club_name
+      timing: point_in_time
+    - name: from_is_special
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_transfer_events.from_is_special
+      timing: point_in_time
+    - name: from_country_flag
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.from_country_flag
+      timing: metadata
+    - name: from_country_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_transfer_events.from_country_id
+      timing: point_in_time
+    - name: to_club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_transfer_events.to_club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: to_club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.to_club_id
+      timing: metadata
+    - name: to_club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.to_club_name
+      timing: point_in_time
+    - name: to_is_special
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_transfer_events.to_is_special
+      timing: point_in_time
+    - name: to_country_flag
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.to_country_flag
+      timing: metadata
+    - name: to_country_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_transfer_events.to_country_id
+      timing: point_in_time
+    - name: is_loan_end
+      type: BOOLEAN
+      nullable: false
+      from: transfermarkt_transfer_events.is_loan_end
+      timing: point_in_time
+    - name: is_upcoming
+      type: BOOLEAN
+      nullable: false
+      from: transfermarkt_transfer_events.is_upcoming
+      timing: forecast
+    - name: fee_kind
+      type: VARCHAR
+      nullable: false
+      from: 'derived: классификация fee_text/is_loan_end/fee_eur в enum {paid, free, loan, loan_end, undisclosed, unknown, draft}'
+      timing: point_in_time
+    - name: fee_eur
+      type: BIGINT
+      nullable: true
+      from: 'derived: CASE WHEN fee_kind = ''free'' THEN 0 WHEN fee_kind IN (''undisclosed'', ''unknown'') THEN NULL ELSE fee_eur END'
+      timing: point_in_time
+      rule: 0 только для явного free transfer; для "-"/"?"/undisclosed — NULL
+    - name: fee_text
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.fee_text
+      timing: metadata
+    - name: market_value_eur
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_transfer_events.market_value_eur
+      timing: point_in_time
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_transfer_events.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_transfer_events.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_coach_stints:
+    scope: global
+    task: 2850
+    pit_quality: last_write
+    grain: один тренерский стинт главного тренера (роль Manager; отдельно от club_staff)
+    natural_key:
+    - stint_id
+    partitioning: []
+    sources:
+    - transfermarkt_coach_stints
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_coach_stints; 1 роль Manager; без xref-join; фильтр TRY_CAST(coach_id AS BIGINT) IS NOT NULL
+    columns:
+    - name: stint_id
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_coach_stints.stint_id
+      timing: identity
+    - name: coach_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_coach_stints.coach_id AS BIGINT)'
+      timing: point_in_time
+    - name: coach_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.coach_id
+      timing: metadata
+    - name: club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_coach_stints.club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.club_id
+      timing: metadata
+    - name: coach_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.coach_slug
+      timing: metadata
+    - name: coach_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.name
+      timing: point_in_time
+    - name: role
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.role
+      timing: point_in_time
+    - name: appointed_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_coach_stints.appointed_date
+      timing: point_in_time
+    - name: left_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_coach_stints.left_date
+      timing: point_in_time
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_coach_stints.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_coach_stints.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_player_injury_history:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: один исторический эпизод травмы игрока (актуальная ревизия бизнес-эпизода)
+    natural_key:
+    - player_id
+    - episode_key
+    partitioning: []
+    sources:
+    - transfermarkt_player_injury_history_observations
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_player_injury_history_observations; 0 дублей на (player_id, episode_key) проверено в Trino; сохраняется
+      first_observed_at = MIN(observed_at); не смешивать с squad_memberships.injury_text и current_injury Волны 2
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_injury_history_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: episode_key
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_player_injury_history_observations.episode_key
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.player_id
+      timing: metadata
+    - name: injury
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.injury
+      timing: point_in_time
+    - name: injury_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.injury_id
+      timing: point_in_time
+    - name: category
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.category
+      timing: point_in_time
+    - name: season_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.season_id
+      timing: point_in_time
+    - name: season_label
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.season_label
+      timing: metadata
+    - name: from_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.from_date
+      timing: point_in_time
+    - name: until_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.until_date
+      timing: point_in_time
+    - name: days
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.days
+      timing: post_period
+    - name: duration_days
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.duration_days
+      timing: post_period
+    - name: games_missed
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.games_missed
+      timing: post_period
+    - name: first_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MIN(transfermarkt_player_injury_history_observations.observed_at) по (player_id, episode_key)'
+      timing: metadata
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.source_url
+      timing: metadata
+    - name: page_number
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.page_number
+      timing: metadata
+    raw_json:
+    - name: affected_clubs_json
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_injury_history_observations.affected_clubs_json
+      holds: JSON-массив клубов, затронутых эпизодом травмы
+      timing: point_in_time
+  transfermarkt_player_absence_history:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: один исторический эпизод отсутствия игрока (other, national_callup, suspension)
+    natural_key:
+    - player_id
+    - absence_identity
+    partitioning: []
+    sources:
+    - transfermarkt_player_absence_history_observations
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_player_absence_history_observations; 0 дублей на (player_id, absence_identity) проверено в Trino;
+      сохраняется first_observed_at = MIN(observed_at)
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_absence_history_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: absence_identity
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_player_absence_history_observations.absence_identity
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.player_id
+      timing: metadata
+    - name: club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_player_absence_history_observations.club_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.club_id
+      timing: metadata
+    - name: competition_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: UPPER(TRIM(transfermarkt_player_absence_history_observations.competition_id))'
+      timing: point_in_time
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.competition_id
+      timing: metadata
+    - name: absence_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.absence_id
+      timing: point_in_time
+    - name: absence_kind
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.absence_kind
+      timing: point_in_time
+    - name: reason_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.reason_raw
+      timing: point_in_time
+    - name: season_id
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.season_id
+      timing: point_in_time
+    - name: season_label
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.season_label
+      timing: metadata
+    - name: since
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.since
+      timing: point_in_time
+    - name: until_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.until_date
+      timing: point_in_time
+    - name: days
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.days
+      timing: post_period
+    - name: duration_days
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.duration_days
+      timing: post_period
+    - name: games_missed
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.games_missed
+      timing: post_period
+    - name: possible_missing_games
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.possible_missing_games
+      timing: post_period
+    - name: first_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MIN(transfermarkt_player_absence_history_observations.observed_at) по (player_id, absence_identity)'
+      timing: metadata
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_absence_history_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_achievements:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: одно достижение/трофей получателя (актуальная ревизия без технического source_capture_id в ключе)
+    natural_key:
+    - recipient_type
+    - recipient_id
+    - achievement_key
+    partitioning: []
+    sources:
+    - transfermarkt_achievement_observations
+    dedup_order:
+    - observed_at DESC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_achievement_observations; achievement_key = SHA-256 hex от (award_id, trophy_id, season_id, title,
+      result, club_id, UPPER(competition_id)); source_capture_id вынесен в _bronze_source_capture_id; схлопывает повторные захваты и дубли строк
+      на странице TM; фильтр TRY_CAST(recipient_id AS BIGINT) IS NOT NULL
+    columns:
+    - name: recipient_type
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_achievement_observations.recipient_type
+      timing: identity
+    - name: recipient_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_achievement_observations.recipient_id AS BIGINT)'
+      timing: identity
+    - name: achievement_key
+      type: VARCHAR
+      nullable: false
+      from: 'derived: lower(to_hex(sha256(to_utf8(concat_ws(''|'', coalesce(award_id,''''), coalesce(trophy_id,''''), coalesce(season_id,''''),
+        coalesce(title,''''), coalesce(result,''''), coalesce(club_id,''''), coalesce(upper(trim(competition_id)),''''))))))'
+      timing: identity
+    - name: recipient_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.recipient_id
+      timing: metadata
+    - name: title
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.title
+      timing: post_period
+    - name: award_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.award_id
+      timing: post_period
+    - name: trophy_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.trophy_id
+      timing: post_period
+    - name: season_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.season_id
+      timing: post_period
+    - name: season_label
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.season
+      timing: post_period
+    - name: result
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.result
+      timing: post_period
+    - name: club_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_achievement_observations.club_id AS BIGINT)'
+      timing: post_period
+      conform: try
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.club_id
+      timing: metadata
+    - name: club_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.club_name
+      timing: post_period
+    - name: competition_id
+      type: VARCHAR
+      nullable: true
+      from: 'derived: UPPER(TRIM(transfermarkt_achievement_observations.competition_id))'
+      timing: post_period
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.competition_id
+      timing: metadata
+    - name: source_row_id
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.source_row_id
+      timing: metadata
+    - name: first_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MIN(transfermarkt_achievement_observations.observed_at) по (recipient_type, recipient_id, achievement_key)'
+      timing: metadata
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: true
+      from: transfermarkt_achievement_observations.observed_at
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_achievement_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_national_career:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: широкая строка карьеры игрока в сборной (appearances, goals) на (player_id, national_team_id, period, observed_at)
+    natural_key:
+    - player_id
+    - national_team_id
+    - period
+    - observed_at
+    partitioning: []
+    sources:
+    - transfermarkt_national_career_aggregate_observations
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: 'широкий pivot iceberg.bronze.transfermarkt_national_career_aggregate_observations по metric IN (appearances, goals): 51 770 ->
+      ~25 885 строк; фильтр TRY_CAST(player_id/national_team_id AS BIGINT) IS NOT NULL'
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_national_career_aggregate_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: national_team_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_national_career_aggregate_observations.national_team_id AS BIGINT)'
+      timing: identity
+    - name: period
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_national_career_aggregate_observations.period
+      timing: identity
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: transfermarkt_national_career_aggregate_observations.observed_at
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.player_id
+      timing: metadata
+    - name: national_team_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.national_team_id
+      timing: metadata
+    - name: appearances
+      type: BIGINT
+      nullable: true
+      from: 'derived: MAX(CASE WHEN metric = ''appearances'' THEN metric_value END)'
+      timing: post_period
+    - name: goals
+      type: BIGINT
+      nullable: true
+      from: 'derived: MAX(CASE WHEN metric = ''goals'' THEN metric_value END)'
+      timing: post_period
+    - name: shirt_number
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.shirt_number
+      timing: point_in_time
+    - name: is_captain
+      type: BOOLEAN
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.is_captain
+      timing: point_in_time
+    - name: national_debut
+      type: DATE
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.national_debut
+      timing: point_in_time
+    - name: national_last_game
+      type: DATE
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.national_last_game
+      timing: post_period
+    - name: national_career_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.national_career_status
+      timing: point_in_time
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_national_career_aggregate_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_player_representation:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: одна связь игрока с агентом/агентством на момент observed_at
+    natural_key:
+    - player_id
+    - relation_type
+    - representative_key
+    - observed_at
+    partitioning: []
+    sources:
+    - transfermarkt_player_representation_observations
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_player_representation_observations; source_capture_id вынесен в _bronze_source_capture_id; фильтр
+      TRY_CAST(player_id AS BIGINT) IS NOT NULL
+    notes: 'УСЛОВИЕ ПИЛОТА C4: предварительная компакция 12 120 мелких parquet-файлов Бронзы (102,8 МБ) до пилота; иначе временно переносится
+      в Волну 2'
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_player_representation_observations.player_id AS BIGINT)'
+      timing: identity
+    - name: relation_type
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_player_representation_observations.relation_type
+      timing: identity
+    - name: representative_key
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_player_representation_observations.representative_key
+      timing: identity
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: transfermarkt_player_representation_observations.observed_at
+      timing: identity
+    - name: player_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.player_id
+      timing: metadata
+    - name: representative_id
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_player_representation_observations.representative_id AS BIGINT)'
+      timing: point_in_time
+      conform: try
+    - name: representative_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.representative_id
+      timing: metadata
+    - name: evidence_type
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.evidence_type
+      timing: metadata
+    - name: evidence_locator
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.evidence_locator
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_player_representation_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_club_staff:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: один интервал неизменного состояния сотрудника клуба (8 отделов) после LAG()-сжатия (сохраняет возвраты A->B->A)
+    natural_key:
+    - club_id
+    - person_id
+    - section
+    - role
+    - first_observed_at
+    partitioning: []
+    sources:
+    - transfermarkt_club_staff_observations
+    dedup_order:
+    - observed_at ASC
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_club_staff_observations; оконное LAG() сжатие смены состояний (включая appointed_date/person_slug/person_name/observation_status)
+      с сохранением возвратов A->B->A; appointed_date не входит в natural_key (480 NULL в Бронзе, 0 дублей без неё); фильтр TRY_CAST(club_id/person_id
+      AS BIGINT) IS NOT NULL
+    columns:
+    - name: club_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_club_staff_observations.club_id AS BIGINT)'
+      timing: identity
+    - name: person_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_club_staff_observations.person_id AS BIGINT)'
+      timing: identity
+    - name: section
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_club_staff_observations.section
+      timing: identity
+    - name: role
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_club_staff_observations.role
+      timing: identity
+    - name: first_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MIN(observed_at) внутри непрерывного состояния LAG()'
+      timing: identity
+    - name: last_observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: MAX(observed_at) внутри непрерывного состояния LAG()'
+      timing: metadata
+    - name: observation_count
+      type: BIGINT
+      nullable: false
+      from: 'derived: COUNT(*) внутри непрерывного состояния LAG()'
+      timing: metadata
+    - name: club_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.club_id
+      timing: metadata
+    - name: person_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.person_id
+      timing: metadata
+    - name: person_slug
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.person_slug
+      timing: metadata
+    - name: person_name
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.name
+      timing: point_in_time
+    - name: appointed_date
+      type: DATE
+      nullable: true
+      from: transfermarkt_club_staff_observations.appointed_date
+      timing: point_in_time
+      rule: nullable (480 NULL в Бронзе); атрибут вектора состояния LAG(), не часть natural_key
+    - name: observed_day
+      type: DATE
+      nullable: true
+      from: transfermarkt_club_staff_observations.observed_day
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_club_staff_observations.source_url
+      timing: metadata
+    raw_json: []
+  transfermarkt_referee_aggregates:
+    scope: global
+    task: 2850
+    pit_quality: revisioned
+    grain: длинная EAV-метрика работы судьи за издание турнира (9 симметричных метрик; строго post_period)
+    natural_key:
+    - referee_id
+    - competition_id
+    - edition_id
+    - metric
+    - observed_at
+    partitioning: []
+    sources:
+    - transfermarkt_referee_aggregate_observations
+    dedup_order:
+    - _ingested_at DESC
+    - _batch_id DESC
+    - source_body_hash DESC
+    row_source: iceberg.bronze.transfermarkt_referee_aggregate_observations; длинный EAV (9 метрик), UPPER(TRIM(competition_id)); сохраняет explicit_none
+      (referees:dash, 2 372 строки) с metric_value IS NULL; фильтр TRY_CAST(referee_id AS BIGINT) IS NOT NULL
+    notes: post_period — запрещено использовать для матчей того же издания (data leakage)
+    columns:
+    - name: referee_id
+      type: BIGINT
+      nullable: false
+      from: 'derived: TRY_CAST(transfermarkt_referee_aggregate_observations.referee_id AS BIGINT)'
+      timing: identity
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: 'derived: UPPER(TRIM(transfermarkt_referee_aggregate_observations.competition_id))'
+      timing: identity
+    - name: edition_id
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_referee_aggregate_observations.edition_id
+      timing: identity
+    - name: metric
+      type: VARCHAR
+      nullable: false
+      from: transfermarkt_referee_aggregate_observations.metric
+      timing: identity
+    - name: observed_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: transfermarkt_referee_aggregate_observations.observed_at
+      timing: identity
+    - name: referee_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.referee_id
+      timing: metadata
+    - name: competition_id_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.competition_id
+      timing: metadata
+    - name: metric_value
+      type: DOUBLE
+      nullable: true
+      from: 'derived: TRY_CAST(transfermarkt_referee_aggregate_observations.value AS DOUBLE)'
+      timing: post_period
+      conform: try
+    - name: metric_value_raw
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.value
+      timing: post_period
+    - name: raw_value
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.raw_value
+      timing: post_period
+    - name: source_row
+      type: BIGINT
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.source_row
+      timing: metadata
+    - name: source_column
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.source_column
+      timing: metadata
+    - name: observation_status
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.observation_status
+      timing: metadata
+    - name: status_reason
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.status_reason
+      timing: metadata
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: transfermarkt_referee_aggregate_observations.source_url
+      timing: metadata
+    raw_json: []

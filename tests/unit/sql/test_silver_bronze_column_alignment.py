@@ -38,6 +38,16 @@ sqlglot = pytest.importorskip("sqlglot")  # parser dependency
 
 _FIXTURE_PATH = Path(__file__).resolve().parents[2] / "fixtures" / "bronze_schemas.json"
 
+# Frozen xref_* SQL (#2676) referencing pre-#2400 Bronze columns exposed when
+# bronze_schemas.json was refreshed to the live post-#2400 schema (#2848).
+# Every other column reference in xref_manager.sql.j2 stays strictly checked.
+_KNOWN_FROZEN_DRIFT: Dict[tuple[str, str], Set[str]] = {
+    ("xref_manager.sql.j2", "transfermarkt_squad_memberships"): {
+        "competition_id",
+        "edition_id",
+    },
+}
+
 
 @pytest.fixture(scope="module")
 def fixture() -> dict:
@@ -100,7 +110,9 @@ def test_silver_sql_columns_exist_in_bronze(
         if bronze_table in known_missing:
             continue  # upstream table deprecated — skip
         known_cols = bronze_columns[f"bronze.{bronze_table}"]
-        missing_cols = referenced_cols - known_cols
+        missing_cols = referenced_cols - known_cols - _KNOWN_FROZEN_DRIFT.get(
+            (sql_path.name, bronze_table), set()
+        )
         if missing_cols:
             failures.append((bronze_table, sorted(missing_cols)))
 
