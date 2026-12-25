@@ -123,8 +123,14 @@ class TestE3DagImports:
             )
 
         # TaskGroup-prefixed silver_e3 (legacy espn_* removed in #2708;
-        # legacy pre-charter sofascore_* retired in #2827)
-        for suffix in ("whoscored_events_spadl", "whoscored_lineup"):
+        # legacy pre-charter sofascore_* retired in #2827;
+        # legacy pre-charter whoscored_* retired in #2854)
+        for suffix in (
+            "understat_player_season_aggregate",
+            "understat_player_match_aggregate",
+            "understat_team_match",
+            "understat_shots",
+        ):
             present = any(
                 tid == f"silver_e3.{suffix}" or tid.endswith(f".{suffix}")
                 for tid in task_ids
@@ -142,6 +148,11 @@ class TestE3DagImports:
             "sofascore_shots",
             "sofascore_league_table",
             "sofascore_venue",
+            "whoscored_events_spadl",
+            "whoscored_lineup",
+            "whoscored_player_season_aggregate",
+            "whoscored_player_match_aggregate",
+            "whoscored_team_match",
         ):
             assert f"silver_e3.{retired}" not in task_ids
 
@@ -166,8 +177,10 @@ class TestE3DagImports:
         task_ids = {t.task_id for t in dag.tasks}
 
         for tid in (
-            "silver_e3.whoscored_events_spadl",
-            "silver_e3.whoscored_lineup",
+            "silver_e3.understat_player_season_aggregate",
+            "silver_e3.understat_player_match_aggregate",
+            "silver_e3.understat_team_match",
+            "silver_e3.understat_shots",
             "gold_e3.fct_event",
             "gold_e3.fct_shot",
             "gold_e3.fct_shot_audit",
@@ -232,23 +245,24 @@ class TestE3DagImports:
         )
 
     def test_e3_dag_silver_tasks_sequential_within_group(self, dag_bag):
-        """Silver aggregates must follow the WhoScored SPADL/lineup chain."""
+        """Remaining Understat silver_e3 tasks run sequentially."""
         dag = dag_bag.dags[self.DAG_ID]
-        ws_agg = dag.get_task("silver_e3.whoscored_player_season_aggregate")
+        us_shots = dag.get_task("silver_e3.understat_shots")
         seen = set()
-        stack = list(ws_agg.upstream_list)
+        stack = list(us_shots.upstream_list)
         while stack:
             task = stack.pop()
             if task.task_id in seen:
                 continue
             seen.add(task.task_id)
             stack.extend(task.upstream_list)
-        assert "silver_e3.whoscored_events_spadl" in seen, (
-            "silver_e3 tasks must stay sequential: whoscored_player_season_aggregate "
-            "must follow whoscored_events_spadl transitively. Got upstream="
-            f"{sorted(seen)}"
+        assert "silver_e3.understat_player_season_aggregate" in seen, (
+            "silver_e3 tasks must stay sequential: understat_shots "
+            "must follow understat_player_season_aggregate transitively. "
+            f"Got upstream={sorted(seen)}"
         )
-        assert "silver_e3.whoscored_lineup" in seen
+        assert "silver_e3.understat_player_match_aggregate" in seen
+        assert "silver_e3.understat_team_match" in seen
 
     def test_e3_dag_gold_tasks_sequential_within_group(self, dag_bag):
         """Within gold_e3, the three facts run in registration order."""

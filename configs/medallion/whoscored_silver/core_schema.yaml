@@ -1,0 +1,2818 @@
+# WhoScored Silver — аналитическое ядро из 22 таблиц (#2854, эпик #2853). Правила — README.md рядом.
+# Читают: аудит Charter §8 (scripts/audit_silver_charter.py) и тест структуры
+# tests/unit/configs/test_whoscored_silver_core_schema.py.
+# Группа A: 12 партиционированных матчевых, календарных и прематч-таблиц (task: C2, [league, season], полный timing).
+# Группа B: 10 непартиционированных таблиц (task: C3: 4 справочника, 2 профиля с as_of_capture, 4 снимка лиг со snapshot_captured_at).
+version: 1
+source: whoscored
+context_columns:
+- league
+- season
+lineage_columns:
+- name: _bronze_batch_id
+  type: VARCHAR
+  from: _batch_id
+  rule: предпочитает ID поколения v2 (_game_batch_id / _preview_batch_id / _scope_batch_id / _catalog_batch_id / _profile_batch_id),
+    fallback _batch_id
+- name: _bronze_ingested_at
+  type: TIMESTAMP(6)
+  from: _ingested_at
+  rule: naive UTC timestamp по конвенции платформы
+- name: _bronze_payload_sha256
+  type: VARCHAR
+  from: _payload_sha256
+  rule: COALESCE из _payload_sha256 / payload_sha256 / dictionary_sha256; NULL fallback на 3 таблицах каталога (competitions,
+    seasons, stages)
+- name: _bronze_parser_version
+  type: VARCHAR
+  from: _parser_version
+  rule: COALESCE из _parser_version / parser_version; NULL fallback на 3 таблицах каталога (competitions, seasons, stages)
+xref_contract:
+  context_bridge:
+    competition_key: league
+    season_key: season
+    partition_columns:
+    - league
+    - season
+    notes: 'Будущий мост для xref_* и Gold после разморозки #2676; в Silver §8 остаются исходные ID WhoScored, Gold SQL в
+      C1 не меняется.'
+  entity_sources:
+    xref_match:
+      tables:
+      - whoscored_matches
+      - whoscored_schedule
+      columns:
+      - league
+      - season
+      - game_id
+      - region_id
+      - tournament_id
+      - source_season_id
+      - stage_id
+      - home_team_id
+      - home_team_name
+      - away_team_id
+      - away_team_name
+    xref_team:
+      tables:
+      - whoscored_schedule
+      - whoscored_matches
+      columns:
+      - league
+      - season
+      - home_team_id
+      - home_team_name
+      - away_team_id
+      - away_team_name
+    xref_player:
+      tables:
+      - whoscored_match_lineups
+      - whoscored_player_profiles
+      columns:
+      - player_id
+      - player_name
+    xref_manager:
+      tables:
+      - whoscored_matches
+      columns:
+      - league
+      - season
+      - game_id
+      - home_manager
+      - away_manager
+    xref_referee:
+      tables:
+      - whoscored_matches
+      columns:
+      - league
+      - season
+      - game_id
+      - referee_id
+      - referee_name
+  gold_consumers_deferred:
+    fct_event:
+      table: whoscored_match_events
+      columns:
+      - league
+      - season
+      - game_id
+      - source_event_id
+      - event_type
+      - outcome_type
+      - team_id
+      - player_id
+      - x
+      - y
+      - end_x
+      - end_y
+      - is_shot
+      - is_goal
+    fct_lineup:
+      table: whoscored_match_lineups
+      columns:
+      - league
+      - season
+      - game_id
+      - player_id
+      - team_id
+      - side
+      - player_position
+      - shirt_no
+      - is_starter
+      - minutes_played
+      - rating
+    fct_player_match:
+      table: whoscored_player_match_stats
+      columns:
+      - league
+      - season
+      - game_id
+      - player_id
+      - team_id
+      - metric
+      - minute
+      - numeric_value
+    fct_team_match:
+      table: whoscored_team_match_stats
+      columns:
+      - league
+      - season
+      - game_id
+      - side
+      - team_id
+      - metric
+      - minute
+      - numeric_value
+    fct_player_unavailable:
+      table: whoscored_missing_players
+      columns:
+      - league
+      - season
+      - game_id
+      - player_id
+      - team_name
+      - player_name
+      - reason
+      - availability_status
+    fct_match_timeline:
+      table: whoscored_match_incidents
+      columns:
+      - league
+      - season
+      - game_id
+      - source_ordinal
+      - incident_type
+      - incident_subtype
+      - incident_minute
+      - team_id
+      - player_id
+      - participating_player_id
+    dim_player_attributes:
+      table: whoscored_player_profiles
+      columns:
+      - player_id
+      - player_name
+      - date_of_birth
+      - height_cm
+      - nationality
+      - country_code
+      - positions
+      - profile_captured_at
+tables:
+  whoscored_schedule:
+    scope: context
+    task: C2
+    grain: один матч календаря WhoScored во всех 270 лигах (включая будущие status=1)
+    natural_key:
+    - league
+    - season
+    - game_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_schedule_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: все строки поколения wss2 (iceberg.bronze.whoscored_schedule_current WHERE _scope_batch_id IS NOT NULL); сохраняются
+      сыгранные (status=6) и будущие (status=1) матчи
+    notes: Носитель числовых region_id / tournament_id / source_season_id / stage_id для всех 270 лиг.
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_schedule_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_schedule_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_schedule_current.game_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.game
+      timing: pre_match
+    - name: region_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.region_id
+      timing: pre_match
+    - name: region_code
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.region_code
+      timing: pre_match
+    - name: region_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.region_name
+      timing: pre_match
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.tournament_id
+      timing: pre_match
+    - name: tournament_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.tournament_name
+      timing: pre_match
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.source_season_id
+      timing: pre_match
+    - name: source_season_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.source_season_name
+      timing: pre_match
+    - name: source_sex
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.source_sex
+      timing: pre_match
+    - name: stage_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.stage_id
+      timing: pre_match
+    - name: stage_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.stage
+      timing: pre_match
+    - name: kickoff_at_utc
+      type: TIMESTAMP(6)
+      nullable: true
+      from: whoscored_schedule_current.date
+      timing: pre_match
+    - name: match_date
+      type: DATE
+      nullable: true
+      from: 'derived: CAST(whoscored_schedule_current.date AS DATE)'
+      timing: pre_match
+    - name: start_time
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.start_time
+      timing: pre_match
+    - name: home_team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_team_id
+      timing: pre_match
+    - name: home_team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.home_team
+      timing: pre_match
+    - name: away_team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_team_id
+      timing: pre_match
+    - name: away_team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.away_team
+      timing: pre_match
+    - name: home_team_country_code
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.home_team_country_code
+      timing: pre_match
+    - name: away_team_country_code
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.away_team_country_code
+      timing: pre_match
+    - name: home_team_country_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.home_team_country_name
+      timing: pre_match
+    - name: away_team_country_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.away_team_country_name
+      timing: pre_match
+    - name: is_detailed_league
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(whoscored_schedule_current.match_is_opta, false)'
+      timing: pre_match
+      rule: флаг принадлежности к детальным Opta-лигам класса A
+    - name: match_is_opta
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.match_is_opta
+      timing: pre_match
+    - name: is_top_match
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.is_top_match
+      timing: pre_match
+    - name: has_preview
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.has_preview
+      timing: metadata
+    - name: has_incidents_summary
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.has_incidents_summary
+      timing: metadata
+    - name: is_lineup_confirmed
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.is_lineup_confirmed
+      timing: pre_match
+    - name: is_stream_available
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_schedule_current.is_stream_available
+      timing: metadata
+    - name: match_status_code
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.status
+      timing: post_match
+      rule: переименовано из зарезервированного слова status (1=будущий, 6=сыгран)
+    - name: period_code
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.period
+      timing: post_match
+      rule: переименовано из зарезервированного слова period
+    - name: home_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_score
+      timing: post_match
+    - name: away_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_score
+      timing: post_match
+    - name: home_extratime_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_extratime_score
+      timing: post_match
+      conform: try
+    - name: home_extratime_score_raw
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.home_extratime_score
+      timing: post_match
+    - name: away_extratime_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_extratime_score
+      timing: post_match
+      conform: try
+    - name: away_extratime_score_raw
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.away_extratime_score
+      timing: post_match
+    - name: home_penalty_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_penalty_score
+      timing: post_match
+      conform: try
+    - name: home_penalty_score_raw
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.home_penalty_score
+      timing: post_match
+    - name: away_penalty_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_penalty_score
+      timing: post_match
+      conform: try
+    - name: away_penalty_score_raw
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.away_penalty_score
+      timing: post_match
+    - name: home_yellow_cards
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_yellow_cards
+      timing: post_match
+    - name: home_red_cards
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.home_red_cards
+      timing: post_match
+    - name: away_yellow_cards
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_yellow_cards
+      timing: post_match
+    - name: away_red_cards
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.away_red_cards
+      timing: post_match
+    - name: winner_field
+      type: DOUBLE
+      nullable: true
+      from: whoscored_schedule_current.winner_field
+      timing: post_match
+    - name: aggregate_winner_field
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.aggregate_winner_field
+      timing: post_match
+    - name: extra_result_field
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.extra_result_field
+      timing: post_match
+    - name: last_scorer
+      type: DOUBLE
+      nullable: true
+      from: whoscored_schedule_current.last_scorer
+      timing: post_match
+    - name: elapsed
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.elapsed
+      timing: post_match
+    - name: comment_count
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.comment_count
+      timing: post_match
+    - name: score_changed_at
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.score_changed_at
+      timing: post_match
+    - name: started_at_utc
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.started_at_utc
+      timing: post_match
+    - name: first_half_ended_at_utc
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.first_half_ended_at_utc
+      timing: post_match
+    - name: second_half_started_at_utc
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.second_half_started_at_utc
+      timing: post_match
+    raw_json:
+    - name: incidents_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.incidents
+      holds: вложенный массив кратких инцидентов календаря
+      timing: post_match
+    - name: bets_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_schedule_current.bets
+      holds: вложенный JSON котировок календаря (не разворачивается в Волне 1)
+      timing: pre_match
+  whoscored_matches:
+    scope: context
+    task: C2
+    grain: одна карточка сыгранного матча WhoScored поколения ws2
+    natural_key:
+    - league
+    - season
+    - game_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_matches_current
+    - whoscored_schedule_current
+    - whoscored_match_ingest_manifest
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_matches_current WHERE _game_batch_id IS NOT NULL), обогащённые
+      region_id/tournament_id/source_season_id/stage_id из whoscored_schedule_current и флагами секций из последнего успешного
+      ws2-батча манифеста. Оставшиеся 28 ws2-матчей версии v8 (match_status IS NULL, status_code=6) сохраняются без фильтрации.
+    notes: whoscored_matches.source_raw_json на 100% NULL и не переносится.
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_matches_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_matches_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_matches_current.game_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.game
+      timing: pre_match
+    - name: region_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.region_id
+      timing: pre_match
+      rule: LEFT JOIN из whoscored_schedule_current по (league, season, game_id)
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.tournament_id
+      timing: pre_match
+      rule: LEFT JOIN из whoscored_schedule_current по (league, season, game_id)
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.source_season_id
+      timing: pre_match
+      rule: LEFT JOIN из whoscored_schedule_current по (league, season, game_id)
+    - name: stage_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_schedule_current.stage_id
+      timing: pre_match
+      rule: LEFT JOIN из whoscored_schedule_current по (league, season, game_id)
+    - name: start_time
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.start_time
+      timing: pre_match
+    - name: home_team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.home_team_id
+      timing: pre_match
+    - name: home_team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.home_team
+      timing: pre_match
+    - name: away_team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.away_team_id
+      timing: pre_match
+    - name: away_team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.away_team
+      timing: pre_match
+    - name: home_manager
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.home_manager
+      timing: pre_match
+    - name: away_manager
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.away_manager
+      timing: pre_match
+    - name: venue_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.venue_name
+      timing: pre_match
+    - name: referee_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.referee_id
+      timing: pre_match
+    - name: referee_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.referee_name
+      timing: pre_match
+    - name: weather
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.weather
+      timing: pre_match
+    - name: attendance
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.attendance
+      timing: post_match
+    - name: home_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.home_score
+      timing: post_match
+    - name: away_score
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.away_score
+      timing: post_match
+    - name: match_status
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.status
+      timing: post_match
+      rule: переименовано из зарезервированного status; nullable для 28 ws2-матчей v8
+    - name: status_code
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.status_code
+      timing: post_match
+    - name: period_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_matches_current.period
+      timing: post_match
+      rule: переименовано из зарезервированного period
+    - name: period_code
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.period_code
+      timing: post_match
+    - name: expanded_max_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_matches_current.expanded_max_minute
+      timing: post_match
+    - name: is_opta
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(manifest.is_opta, false)'
+      timing: metadata
+      rule: флаг из whoscored_match_ingest_manifest (ws2-батч)
+    - name: is_final
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(manifest.is_final, false)'
+      timing: metadata
+      rule: флаг из whoscored_match_ingest_manifest (ws2-батч)
+    - name: has_events
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.events'') = ''available'', false)'
+      timing: metadata
+    - name: has_lineups
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.lineups'') = ''available'', false)'
+      timing: metadata
+    - name: has_formations
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.formations'') = ''available'', false)'
+      timing: metadata
+    - name: has_substitutions
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.substitutions'') = ''available'', false)'
+      timing: metadata
+    - name: has_player_match_stats
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.player_match_stats'') = ''available'',
+        false)'
+      timing: metadata
+    - name: has_team_match_stats
+      type: BOOLEAN
+      nullable: false
+      from: 'derived: COALESCE(json_extract_scalar(manifest.dataset_statuses_json, ''$.team_match_stats'') = ''available'',
+        false)'
+      timing: metadata
+    raw_json: []
+  whoscored_match_formations:
+    scope: context
+    task: C2
+    grain: один тактический отрезок расстановки команды в матче
+    natural_key:
+    - league
+    - season
+    - game_id
+    - team_id
+    - formation_index
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_formations_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_formations_current WHERE _game_batch_id IS NOT NULL)
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_formations_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_formations_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_formations_current.game_id
+      timing: identity
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_formations_current.team_id
+      timing: identity
+    - name: formation_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_formations_current.formation_index
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.game
+      timing: pre_match
+    - name: side
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.side
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.team
+      timing: pre_match
+    - name: formation_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_formations_current.formation_id
+      timing: post_match
+    - name: formation_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.formation_name
+      timing: post_match
+    - name: start_expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_formations_current.start_expanded_minute
+      timing: post_match
+    - name: end_expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_formations_current.end_expanded_minute
+      timing: post_match
+    - name: captain_player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_formations_current.captain_player_id
+      timing: post_match
+    raw_json:
+    - name: player_ids_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.player_ids
+      holds: JSON-массив player_id в слотах расстановки
+      timing: post_match
+    - name: formation_slots_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.formation_slots
+      holds: JSON-массив номеров слотов расстановки
+      timing: post_match
+    - name: formation_positions_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.formation_positions
+      holds: JSON-массив координат позиций расстановки
+      timing: post_match
+    - name: jersey_numbers_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_formations_current.jersey_numbers
+      holds: JSON-массив игровых номеров в расстановке
+      timing: post_match
+  whoscored_match_lineups:
+    scope: context
+    task: C2
+    grain: один игрок в заявке на матч (основа и запас) поколения ws2
+    natural_key:
+    - league
+    - season
+    - game_id
+    - player_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_lineups_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_lineups_current WHERE _game_batch_id IS NOT NULL); legacy-строки
+      с _game_batch_id IS NULL исключены
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_lineups_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_lineups_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_lineups_current.game_id
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_lineups_current.player_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_lineups_current.game
+      timing: pre_match
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.team_id
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_lineups_current.team
+      timing: pre_match
+    - name: side
+      type: VARCHAR
+      nullable: true
+      from: whoscored_lineups_current.side
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_lineups_current.player
+      timing: pre_match
+    - name: player_position
+      type: VARCHAR
+      nullable: true
+      from: whoscored_lineups_current.position
+      timing: pre_match
+      rule: переименовано из зарезервированного слова position
+    - name: shirt_no
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.shirt_no
+      timing: pre_match
+      conform: try
+    - name: shirt_no_raw
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.shirt_no
+      timing: pre_match
+    - name: is_starter
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_lineups_current.is_starter
+      timing: pre_match
+    - name: is_man_of_the_match
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_lineups_current.is_man_of_the_match
+      timing: post_match
+    - name: subbed_in_expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.subbed_in_expanded_minute
+      timing: post_match
+      conform: try
+    - name: subbed_in_expanded_minute_raw
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.subbed_in_expanded_minute
+      timing: post_match
+    - name: subbed_out_expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.subbed_out_expanded_minute
+      timing: post_match
+      conform: try
+    - name: subbed_out_expanded_minute_raw
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.subbed_out_expanded_minute
+      timing: post_match
+    - name: minutes_played
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.minutes_played
+      timing: post_match
+      conform: try
+    - name: minutes_played_raw
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.minutes_played
+      timing: post_match
+    - name: rating
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.rating
+      timing: post_match
+    - name: height_cm
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.height
+      timing: pre_match
+    - name: weight_kg
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.weight
+      timing: pre_match
+    - name: age
+      type: BIGINT
+      nullable: true
+      from: whoscored_lineups_current.age
+      timing: pre_match
+      conform: try
+    - name: age_raw
+      type: DOUBLE
+      nullable: true
+      from: whoscored_lineups_current.age
+      timing: pre_match
+    raw_json: []
+  whoscored_match_substitutions:
+    scope: context
+    task: C2
+    grain: одно событие замены (выход/уход игрока) в матче
+    natural_key:
+    - league
+    - season
+    - game_id
+    - team_id
+    - player_id
+    - expanded_minute
+    - action
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_substitutions_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_substitutions_current WHERE _game_batch_id IS NOT NULL)
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_substitutions_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_substitutions_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_substitutions_current.game_id
+      timing: identity
+    - name: team_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_substitutions_current.team_id
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_substitutions_current.player_id
+      timing: identity
+    - name: expanded_minute
+      type: BIGINT
+      nullable: false
+      from: whoscored_substitutions_current.expanded_minute
+      timing: identity
+    - name: action
+      type: VARCHAR
+      nullable: false
+      from: whoscored_substitutions_current.action
+      timing: identity
+      rule: в SQL экранируется как "action" (зарезервированное слово)
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_substitutions_current.game
+      timing: pre_match
+    - name: side
+      type: VARCHAR
+      nullable: true
+      from: whoscored_substitutions_current.side
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_substitutions_current.team
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_substitutions_current.player
+      timing: pre_match
+    - name: related_player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_substitutions_current.related_player_id
+      timing: post_match
+    raw_json: []
+  whoscored_match_events:
+    scope: context
+    task: C2
+    grain: одно сырое событие Opta в матче поколения ws2 (без свёртки SPADL)
+    natural_key:
+    - league
+    - season
+    - game_id
+    - source_event_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_events_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_events_current WHERE _game_batch_id IS NOT NULL); сохраняются
+      все типы событий без SPADL-свёртки
+    notes: 'Сверхтяжёлая таблица (~85M → ~160M строк): в C4 собирается волной max_partitions_per_batch=1. team_event_id допускает
+      NULL для исторических синтетических OffsideGiven (PR #2814). source_raw_json исключён для экономии памяти и диска; сохраняются
+      qualifiers_json и satisfied_events_types_json.'
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_events_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_events_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_events_current.game_id
+      timing: identity
+    - name: source_event_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_events_current.source_event_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.game
+      timing: pre_match
+    - name: opta_event_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.opta_event_id
+      timing: post_match
+    - name: team_event_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.team_event_id
+      timing: post_match
+      rule: 'nullable для исторических OffsideGiven по PR #2814'
+    - name: period_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.period
+      timing: post_match
+      rule: переименовано из зарезервированного слова period
+    - name: event_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.minute
+      timing: post_match
+      rule: переименовано из зарезервированного слова minute
+    - name: event_second
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.second
+      timing: post_match
+      rule: переименовано из зарезервированного слова second
+    - name: expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.expanded_minute
+      timing: post_match
+    - name: event_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.type
+      timing: post_match
+      rule: переименовано из зарезервированного слова type
+    - name: outcome_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.outcome_type
+      timing: post_match
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.team_id
+      timing: post_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.team
+      timing: post_match
+    - name: player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.player_id
+      timing: post_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.player
+      timing: post_match
+    - name: x
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.x
+      timing: post_match
+    - name: y
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.y
+      timing: post_match
+    - name: end_x
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.end_x
+      timing: post_match
+    - name: end_y
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.end_y
+      timing: post_match
+    - name: goal_mouth_y
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.goal_mouth_y
+      timing: post_match
+    - name: goal_mouth_z
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.goal_mouth_z
+      timing: post_match
+    - name: blocked_x
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.blocked_x
+      timing: post_match
+    - name: blocked_y
+      type: DOUBLE
+      nullable: true
+      from: whoscored_events_current.blocked_y
+      timing: post_match
+    - name: is_touch
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_events_current.is_touch
+      timing: post_match
+    - name: is_shot
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_events_current.is_shot
+      timing: post_match
+    - name: is_goal
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_events_current.is_goal
+      timing: post_match
+    - name: card_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.card_type
+      timing: post_match
+    - name: related_team_event_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.related_team_event_id
+      timing: post_match
+    - name: related_player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_events_current.related_player_id
+      timing: post_match
+    raw_json:
+    - name: qualifiers_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.qualifiers
+      holds: JSON-массив Opta qualifiers события
+      timing: post_match
+    - name: satisfied_events_types_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_events_current.satisfied_events_types
+      holds: JSON-массив числовых кодов satisfiedEventsTypes
+      timing: post_match
+  whoscored_player_match_stats:
+    scope: context
+    task: C2
+    grain: одна поминутная метрика игрока в матче в исходном длинном формате
+    natural_key:
+    - league
+    - season
+    - game_id
+    - player_id
+    - metric
+    - minute
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_player_match_stats_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_player_match_stats_current WHERE _game_batch_id IS NOT
+      NULL); итоги матча вычисляются в Gold
+    notes: 'Сверхтяжёлая таблица (~231M → ~450M строк, ~4 800 строк/матч): в C4 собирается волной max_partitions_per_batch=1
+      (план Б при OOM: корзины MOD(game_id, 4)). Дублирующая колонка stat и value_json исключены.'
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_player_match_stats_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_player_match_stats_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_match_stats_current.game_id
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_match_stats_current.player_id
+      timing: identity
+    - name: metric
+      type: VARCHAR
+      nullable: false
+      from: whoscored_player_match_stats_current.category
+      timing: identity
+      rule: metric = category
+    - name: minute
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_match_stats_current.minute
+      timing: identity
+      rule: в SQL экранируется как "minute"
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.game
+      timing: pre_match
+    - name: side
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.side
+      timing: pre_match
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_player_match_stats_current.team_id
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.team
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.player
+      timing: pre_match
+    - name: subcategory
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.subcategory
+      timing: post_match
+    - name: stat_filter
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.filter
+      timing: post_match
+      rule: переименовано из зарезервированного слова filter
+    - name: numeric_value
+      type: DOUBLE
+      nullable: true
+      from: whoscored_player_match_stats_current.numeric_value
+      timing: post_match
+    - name: text_value
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.text_value
+      timing: post_match
+    - name: boolean_value
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_player_match_stats_current.boolean_value
+      timing: post_match
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_match_stats_current.source_path
+      timing: metadata
+    raw_json: []
+  whoscored_team_match_stats:
+    scope: context
+    task: C2
+    grain: одна поминутная метрика команды (или зона удара shotZones) в матче в длинном формате
+    natural_key:
+    - league
+    - season
+    - game_id
+    - side
+    - metric
+    - minute
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_team_match_stats_current
+    dedup_order:
+    - _ingested_at DESC
+    - _game_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения ws2 (iceberg.bronze.whoscored_team_match_stats_current WHERE _game_batch_id IS NOT
+      NULL)
+    notes: 'Сверхтяжёлая таблица (~88M → ~170M строк): в C4 собирается волной max_partitions_per_batch=1. Подтверждено в живом
+      Trino: у minutesWithStats minute IS NULL (минута в stat=''0''..''99''), а у shotZones несколько subcategory и stat ∈
+      {''count'',''goalCount''} делят одну минуту; поэтому metric включает subcategory и stat при наличии subcategory, а minute
+      = COALESCE(minute, TRY_CAST(stat AS BIGINT), -1).'
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_team_match_stats_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_team_match_stats_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_team_match_stats_current.game_id
+      timing: identity
+    - name: side
+      type: VARCHAR
+      nullable: false
+      from: whoscored_team_match_stats_current.side
+      timing: identity
+    - name: metric
+      type: VARCHAR
+      nullable: false
+      from: 'derived: CASE WHEN subcategory IS NOT NULL THEN category || ''.'' || subcategory || ''.'' || COALESCE(stat, '''')
+        ELSE category END'
+      timing: identity
+      rule: уникально различает обычные метрики и вложенные shotZones (count/goalCount)
+    - name: minute
+      type: BIGINT
+      nullable: false
+      from: 'derived: COALESCE(minute, TRY_CAST(stat AS BIGINT), -1)'
+      timing: identity
+      rule: восстанавливает минуту из stat для minutesWithStats (в Bronze minute IS NULL)
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.game
+      timing: pre_match
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_team_match_stats_current.team_id
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.team
+      timing: pre_match
+    - name: category
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.category
+      timing: post_match
+    - name: subcategory
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.subcategory
+      timing: post_match
+    - name: stat_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.stat
+      timing: post_match
+      rule: исходное значение stat (минута или count/goalCount)
+    - name: stat_filter
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.filter
+      timing: post_match
+      rule: переименовано из зарезервированного слова filter
+    - name: numeric_value
+      type: DOUBLE
+      nullable: true
+      from: whoscored_team_match_stats_current.numeric_value
+      timing: post_match
+    - name: text_value
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.text_value
+      timing: post_match
+    - name: boolean_value
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_team_match_stats_current.boolean_value
+      timing: post_match
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_team_match_stats_current.source_path
+      timing: metadata
+    raw_json: []
+  whoscored_match_incidents:
+    scope: context
+    task: C2
+    grain: один сводный инцидент матча (гол, карточка, замена и др.) из календаря/скоупа
+    natural_key:
+    - league
+    - season
+    - game_id
+    - source_ordinal
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_match_incidents_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wss2 (iceberg.bronze.whoscored_match_incidents_current WHERE _scope_batch_id IS NOT
+      NULL)
+    notes: В Bronze колонки incident_type, incident_subtype, period, field на 100% NULL; значения извлекаются через TRY(json_parse(source_raw_json))
+      с сохранением source_raw_json.
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_match_incidents_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_match_incidents_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_match_incidents_current.game_id
+      timing: identity
+    - name: source_ordinal
+      type: BIGINT
+      nullable: false
+      from: whoscored_match_incidents_current.source_ordinal
+      timing: identity
+    - name: entity_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.entity_key
+      timing: metadata
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.game
+      timing: pre_match
+    - name: stage_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.stage_id
+      timing: pre_match
+    - name: stage_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.stage
+      timing: pre_match
+    - name: match_is_opta
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_match_incidents_current.match_is_opta
+      timing: pre_match
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.source_path
+      timing: metadata
+    - name: source_incident_id
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.source_incident_id
+      timing: post_match
+    - name: incident_type
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(incident_type), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)), ''$.type''))'
+      timing: post_match
+    - name: incident_type_code
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(COALESCE(NULLIF(TRIM(incident_type), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)),
+        ''$.type'')) AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: incident_subtype
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(incident_subtype), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)),
+        ''$.subType''))'
+      timing: post_match
+    - name: incident_subtype_code
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(COALESCE(NULLIF(TRIM(incident_subtype), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)),
+        ''$.subType'')) AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: incident_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.minute
+      timing: post_match
+    - name: expanded_minute
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.expanded_minute
+      timing: post_match
+    - name: incident_period
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(period), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)), ''$.period''))'
+      timing: post_match
+      rule: переименовано из зарезервированного слова period
+    - name: period_code
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(COALESCE(NULLIF(TRIM(period), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)),
+        ''$.period'')) AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: incident_field
+      type: VARCHAR
+      nullable: true
+      from: 'derived: COALESCE(NULLIF(TRIM(field), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)), ''$.field''))'
+      timing: post_match
+      rule: переименовано из зарезервированного слова field
+    - name: field_code
+      type: BIGINT
+      nullable: true
+      from: 'derived: TRY_CAST(COALESCE(NULLIF(TRIM(field), ''''), json_extract_scalar(TRY(json_parse(source_raw_json)), ''$.field''))
+        AS BIGINT)'
+      timing: post_match
+      conform: try
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.team_id
+      timing: post_match
+      rule: остаётся nullable (в JSON инцидентов часто отсутствует)
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.team
+      timing: post_match
+    - name: player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.player_id
+      timing: post_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.player
+      timing: post_match
+    - name: participating_player_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_match_incidents_current.participating_player_id
+      timing: post_match
+    - name: participating_player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.participating_player
+      timing: post_match
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_match_incidents_current.source_raw_json
+      holds: полный сырой JSON инцидента (источник type/subType/period/field)
+      timing: post_match
+  whoscored_missing_players:
+    scope: context
+    task: C2
+    grain: одна запись травмированного или дисквалифицированного игрока из превью матча (только wsp2)
+    natural_key:
+    - league
+    - season
+    - game_id
+    - player_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_missing_players_current
+    dedup_order:
+    - _ingested_at DESC
+    - _preview_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wsp2 (iceberg.bronze.whoscored_missing_players_current WHERE _preview_batch_id IS
+      NOT NULL); legacy-строки исключены. Бизнес-фильтры по status='Out' и reason!='International duty' не применяются.
+    notes: team_id в Bronze отсутствует; партиционируется независимо от whoscored_matches (сохраняет будущие матчи).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_missing_players_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_missing_players_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_missing_players_current.game_id
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_missing_players_current.player_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.game
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.team
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.player
+      timing: pre_match
+    - name: reason
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.reason
+      timing: pre_match
+    - name: availability_status
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.status
+      timing: pre_match
+      rule: переименовано из зарезервированного слова status; сохраняются все значения (без фильтра Out)
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_missing_players_current.source_raw_json
+      holds: полный сырой JSON записи отсутствующего игрока
+      timing: pre_match
+  whoscored_preview_lineups:
+    scope: context
+    task: C2
+    grain: один игрок в предматчевом ожидаемом составе из превью (только wsp2)
+    natural_key:
+    - league
+    - season
+    - game_id
+    - side
+    - player_id
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_preview_lineups_current
+    dedup_order:
+    - _ingested_at DESC
+    - _preview_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wsp2 (iceberg.bronze.whoscored_preview_lineups_current WHERE _preview_batch_id IS
+      NOT NULL)
+    notes: Партиционируется независимо от whoscored_matches (сохраняет будущие матчи).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_lineups_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_lineups_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_preview_lineups_current.game_id
+      timing: identity
+    - name: side
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_lineups_current.side
+      timing: identity
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_preview_lineups_current.player_id
+      timing: identity
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.game
+      timing: pre_match
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.team
+      timing: pre_match
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.player
+      timing: pre_match
+    - name: player_position
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.position
+      timing: pre_match
+      rule: переименовано из зарезервированного слова position
+    - name: formation
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.formation
+      timing: pre_match
+    - name: expected_rating
+      type: DOUBLE
+      nullable: true
+      from: whoscored_preview_lineups_current.rating
+      timing: pre_match
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.source_path
+      timing: metadata
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_lineups_current.source_raw_json
+      holds: полный сырой JSON позиции ожидаемого состава
+      timing: pre_match
+  whoscored_preview_sections:
+    scope: context
+    task: C2
+    grain: одна текстовая секция предматчевого превью (только wsp2)
+    natural_key:
+    - league
+    - season
+    - game_id
+    - section_type
+    - source
+    - heading
+    partitioning:
+    - league
+    - season
+    sources:
+    - whoscored_preview_sections_current
+    dedup_order:
+    - _ingested_at DESC
+    - _preview_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wsp2 (iceberg.bronze.whoscored_preview_sections_current WHERE _preview_batch_id IS
+      NOT NULL)
+    notes: 'Подтверждено в живом Trino: 18 983 / 44 175 строк имеют heading IS NULL; source и heading нормализуются через
+      COALESCE(NULLIF(TRIM(...), ''''), '''') для 0 NULL в ключе. Партиционируется независимо от whoscored_matches (сохраняет
+      будущие матчи).'
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_sections_current.league
+      timing: identity
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_sections_current.season
+      timing: identity
+    - name: game_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_preview_sections_current.game_id
+      timing: identity
+    - name: section_type
+      type: VARCHAR
+      nullable: false
+      from: whoscored_preview_sections_current.section_type
+      timing: identity
+    - name: source
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(whoscored_preview_sections_current.source), ''''), '''')'
+      timing: identity
+      rule: нормализация пустых/NULL значений; в SQL экранируется как "source"
+    - name: heading
+      type: VARCHAR
+      nullable: false
+      from: 'derived: COALESCE(NULLIF(TRIM(whoscored_preview_sections_current.heading), ''''), '''')'
+      timing: identity
+      rule: нормализация NULL heading (18 983 / 44 175 строк в живом Trino)
+    - name: game
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_sections_current.game
+      timing: pre_match
+    - name: section_text
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_sections_current.text
+      timing: pre_match
+      rule: переименовано из зарезервированного слова text
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_preview_sections_current.source_raw_json
+      holds: полный сырой JSON текстовой секции превью
+      timing: pre_match
+  whoscored_competitions:
+    scope: global
+    task: C3
+    grain: одно соревнование/турнир каталога WhoScored
+    natural_key:
+    - competition_id
+    partitioning: []
+    sources:
+    - whoscored_competitions_current
+    dedup_order:
+    - _ingested_at DESC
+    - _catalog_batch_id DESC
+    - _batch_id DESC
+    row_source: все строки поколения wsc2 (iceberg.bronze.whoscored_competitions_current WHERE _catalog_batch_id IS NOT NULL)
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: whoscored_competitions_current.competition_id
+    - name: region_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_competitions_current.region_id
+    - name: region_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.region_name
+    - name: region_code
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.region_code
+    - name: region_flag
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.region_flag
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_competitions_current.tournament_id
+    - name: tournament_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.tournament_name
+    - name: tournament_url
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.tournament_url
+    - name: sort_order
+      type: BIGINT
+      nullable: true
+      from: whoscored_competitions_current.sort_order
+    - name: source_sex
+      type: BIGINT
+      nullable: true
+      from: whoscored_competitions_current.source_sex
+    - name: eligibility
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.eligibility
+    - name: classification_reason
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.classification_reason
+    - name: classifier_version
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.classifier_version
+    - name: override_version
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.override_version
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_competitions_current.source_raw_json
+      holds: полный сырой JSON турнира каталога WhoScored
+  whoscored_seasons:
+    scope: global
+    task: C3
+    grain: один сезон соревнования в каталоге WhoScored
+    natural_key:
+    - competition_id
+    - source_season_id
+    partitioning: []
+    sources:
+    - whoscored_seasons_current
+    dedup_order:
+    - _ingested_at DESC
+    - _catalog_batch_id DESC
+    - _batch_id DESC
+    row_source: все строки поколения wsc2 (iceberg.bronze.whoscored_seasons_current WHERE _catalog_batch_id IS NOT NULL)
+    columns:
+    - name: competition_id
+      type: VARCHAR
+      nullable: false
+      from: whoscored_seasons_current.competition_id
+    - name: source_season_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_seasons_current.source_season_id
+    - name: season_id
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.season_id
+    - name: region_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_seasons_current.region_id
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_seasons_current.tournament_id
+    - name: source_label
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.source_label
+    - name: season_format
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.season_format
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.source_url
+    - name: season_start_date
+      type: DATE
+      nullable: true
+      from: whoscored_seasons_current.start
+      rule: переименовано из зарезервированного слова start
+    - name: season_end_date
+      type: DATE
+      nullable: true
+      from: whoscored_seasons_current.end
+      rule: переименовано из зарезервированного слова end
+    - name: source_selected
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_seasons_current.source_selected
+    - name: is_active
+      type: BOOLEAN
+      nullable: true
+      from: whoscored_seasons_current.is_active
+    - name: eligibility
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.eligibility
+    - name: classification_reason
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.classification_reason
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_seasons_current.source_raw_json
+      holds: полный сырой JSON сезона каталога WhoScored
+  whoscored_stages:
+    scope: global
+    task: C3
+    grain: одна стадия/группа сезона в каталоге WhoScored
+    natural_key:
+    - stage_id
+    partitioning: []
+    sources:
+    - whoscored_stages_current
+    dedup_order:
+    - _ingested_at DESC
+    - _catalog_batch_id DESC
+    - _batch_id DESC
+    row_source: все строки поколения wsc2 (iceberg.bronze.whoscored_stages_current WHERE _catalog_batch_id IS NOT NULL)
+    columns:
+    - name: stage_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_stages_current.stage_id
+    - name: competition_id
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.competition_id
+    - name: league
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.league
+    - name: season
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.season
+    - name: region_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stages_current.region_id
+    - name: tournament_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stages_current.tournament_id
+    - name: league_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stages_current.league_id
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stages_current.source_season_id
+    - name: season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stages_current.season_id
+    - name: stage_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.stage
+    - name: source_url
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.source_url
+    - name: eligibility
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.eligibility
+    - name: classification_reason
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.classification_reason
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stages_current.source_raw_json
+      holds: полный сырой JSON стадии каталога WhoScored
+  whoscored_event_type_dictionary:
+    scope: global
+    task: C3
+    grain: один код типа события Opta/WhoScored из словаря
+    natural_key:
+    - event_type_code
+    partitioning: []
+    sources:
+    - whoscored_event_type_dictionary_current
+    dedup_order:
+    - _dictionary_rank ASC
+    - _ingested_at DESC
+    - _batch_id DESC
+    row_source: актуальный срез словаря типов событий iceberg.bronze.whoscored_event_type_dictionary_current
+    columns:
+    - name: event_type_code
+      type: BIGINT
+      nullable: false
+      from: whoscored_event_type_dictionary_current.event_type_code
+    - name: event_type_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_event_type_dictionary_current.event_type_name
+    - name: first_seen_game_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_event_type_dictionary_current.first_seen_game_id
+    - name: dictionary_rank
+      type: BIGINT
+      nullable: true
+      from: whoscored_event_type_dictionary_current._dictionary_rank
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_event_type_dictionary_current.source_raw_json
+      holds: полный сырой JSON записи словаря типов событий
+  whoscored_player_profiles:
+    scope: global
+    task: C3
+    grain: одна актуальная карточка профиля игрока (последняя версия wspr2)
+    natural_key:
+    - player_id
+    partitioning: []
+    sources:
+    - whoscored_player_profile_versions
+    dedup_order:
+    - fetched_at DESC
+    - _ingested_at DESC
+    - _profile_batch_id DESC
+    - _batch_id DESC
+    row_source: последняя версия профиля каждого игрока из iceberg.bronze.whoscored_player_profile_versions (WHERE _profile_batch_id
+      IS NOT NULL)
+    notes: 'Поля current_team_id, current_team_name, shirt_number и age отражают состояние на момент сбора (as_of_capture:
+      true, profile_captured_at) — запрещено склеивать их к прошлым матчам в ML. Существующий живой VIEW iceberg.silver.whoscored_player_profile_current
+      (для xref_player_resolver.py и DQ) НЕ изменяется и НЕ удаляется.'
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_profile_versions.player_id
+    - name: player_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.name
+      rule: переименовано из зарезервированного слова name
+    - name: current_team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_player_profile_versions.current_team_id
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: current_team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.current_team_name
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: shirt_number
+      type: INTEGER
+      nullable: true
+      from: whoscored_player_profile_versions.shirt_number
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: age
+      type: INTEGER
+      nullable: true
+      from: whoscored_player_profile_versions.age
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: date_of_birth
+      type: DATE
+      nullable: true
+      from: whoscored_player_profile_versions.date_of_birth
+    - name: height_cm
+      type: INTEGER
+      nullable: true
+      from: whoscored_player_profile_versions.height_cm
+    - name: nationality
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.nationality
+    - name: country_code
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.country_code
+    - name: positions
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.positions
+    - name: raw_uri
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.raw_uri
+    - name: profile_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: COALESCE(whoscored_player_profile_versions.fetched_at, whoscored_player_profile_versions._ingested_at)'
+      rule: обязательная метка времени снятия профиля
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_profile_versions.source_raw_json
+      holds: полный сырой JSON профиля игрока
+  whoscored_player_characteristics:
+    scope: global
+    task: C3
+    grain: одна характеристика игрока (strength / weakness / style) в актуальном профиле
+    natural_key:
+    - player_id
+    - kind
+    - name
+    - position
+    partitioning: []
+    sources:
+    - whoscored_player_characteristics_current
+    dedup_order:
+    - _ingested_at DESC
+    - _profile_batch_id DESC
+    - _batch_id DESC
+    row_source: все строки поколения wspr2 (iceberg.bronze.whoscored_player_characteristics_current WHERE _profile_batch_id
+      IS NOT NULL)
+    notes: Характеристики игрока (strength / weakness / style) отражают состояние профиля на момент сбора (as_of_capture,
+      profile_captured_at) — запрещено склеивать их напрямую к прошлым матчам в ML без as-of витрины в Gold.
+    columns:
+    - name: player_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_characteristics_current.player_id
+    - name: kind
+      type: VARCHAR
+      nullable: false
+      from: whoscored_player_characteristics_current.kind
+    - name: name
+      type: VARCHAR
+      nullable: false
+      from: whoscored_player_characteristics_current.name
+      rule: в SQL экранируется как "name"
+    - name: position
+      type: BIGINT
+      nullable: false
+      from: whoscored_player_characteristics_current.position
+      rule: в SQL экранируется как "position"
+    - name: category
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_characteristics_current.category
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: characteristic_level
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_characteristics_current.level
+      as_of_capture: true
+      rule: переименовано из зарезервированного слова level; актуально на profile_captured_at
+    - name: level_class
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_characteristics_current.level_class
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: profile_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_player_characteristics_current._ingested_at AS TIMESTAMP(6))'
+      rule: обязательная метка времени снятия характеристик профиля (as-of capture)
+    raw_json:
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_player_characteristics_current.source_raw_json
+      holds: полный сырой JSON характеристики игрока
+  whoscored_stage_standings:
+    scope: context
+    task: C3
+    grain: одна строка турнирной таблицы стадии (снимок на дату сбора)
+    natural_key:
+    - league
+    - season
+    - stage_id
+    - table_index
+    - block_index
+    - row_index
+    partitioning: []
+    sources:
+    - whoscored_stage_standings_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wss2 (iceberg.bronze.whoscored_stage_standings_current WHERE _scope_batch_id IS NOT
+      NULL), снимок на дату сбора
+    notes: Снимок на дату сбора (запрет для прематч-ML без as-of витрины в Gold). Только новое поколение Бронзы (_scope_batch_id
+      IS NOT NULL).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_standings_current.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_standings_current.season
+    - name: stage_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_standings_current.stage_id
+    - name: table_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_standings_current.table_index
+    - name: block_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_standings_current.block_index
+    - name: row_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_standings_current.row_index
+    - name: entity_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.entity_key
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_standings_current.source_season_id
+    - name: table_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.table_type
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.source_path
+    - name: start_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.start_date
+      rule: сырая строка даты начала периода (формат DD-MM-YYYY)
+    - name: end_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.end_date
+      rule: сырая строка даты окончания периода (формат DD-MM-YYYY)
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_standings_current.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.team
+    - name: stage_rank
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_standings_current.rank
+      rule: переименовано из зарезервированного слова rank
+    - name: played
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_standings_current.played
+    - name: points
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_standings_current.points
+    - name: group_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.group_name
+    - name: snapshot_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_stage_standings_current._ingested_at AS TIMESTAMP(6))'
+      rule: метка времени снимка на дату сбора (запрет для прематч-ML без as-of витрины в Gold)
+    raw_json:
+    - name: source_values_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.source_values_json
+      holds: позиционный массив значений строки таблицы лиги WhoScored
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.source_raw_json
+      holds: полный сырой JSON строки таблицы лиги
+    - name: table_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_standings_current.table_raw_json
+      holds: полный сырой JSON метаданных блока таблицы
+  whoscored_stage_forms:
+    scope: context
+    task: C3
+    grain: одна строка таблицы формы стадии (снимок на дату сбора)
+    natural_key:
+    - league
+    - season
+    - stage_id
+    - table_index
+    - block_index
+    - row_index
+    partitioning: []
+    sources:
+    - whoscored_stage_forms_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wss2 (iceberg.bronze.whoscored_stage_forms_current WHERE _scope_batch_id IS NOT NULL),
+      снимок на дату сбора
+    notes: Снимок на дату сбора (запрет для прематч-ML без as-of витрины в Gold). Только новое поколение Бронзы (_scope_batch_id
+      IS NOT NULL).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_forms_current.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_forms_current.season
+    - name: stage_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_forms_current.stage_id
+    - name: table_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_forms_current.table_index
+    - name: block_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_forms_current.block_index
+    - name: row_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_forms_current.row_index
+    - name: entity_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.entity_key
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_forms_current.source_season_id
+    - name: table_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.table_type
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.source_path
+    - name: start_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.start_date
+      rule: сырая строка даты начала периода (формат DD-MM-YYYY)
+    - name: end_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.end_date
+      rule: сырая строка даты окончания периода (формат DD-MM-YYYY)
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_forms_current.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.team
+    - name: stage_rank
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_forms_current.rank
+      rule: переименовано из зарезервированного слова rank
+    - name: played
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_forms_current.played
+    - name: points
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_forms_current.points
+    - name: group_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.group_name
+    - name: snapshot_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_stage_forms_current._ingested_at AS TIMESTAMP(6))'
+      rule: метка времени снимка на дату сбора (запрет для прематч-ML без as-of витрины в Gold)
+    raw_json:
+    - name: source_values_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.source_values_json
+      holds: позиционный массив значений строки таблицы лиги WhoScored
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.source_raw_json
+      holds: полный сырой JSON строки таблицы лиги
+    - name: table_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_forms_current.table_raw_json
+      holds: полный сырой JSON метаданных блока таблицы
+  whoscored_stage_streaks:
+    scope: context
+    task: C3
+    grain: одна строка таблицы серий стадии (снимок на дату сбора)
+    natural_key:
+    - league
+    - season
+    - stage_id
+    - table_index
+    - block_index
+    - row_index
+    partitioning: []
+    sources:
+    - whoscored_stage_streaks_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wss2 (iceberg.bronze.whoscored_stage_streaks_current WHERE _scope_batch_id IS NOT
+      NULL), снимок на дату сбора
+    notes: Снимок на дату сбора (запрет для прематч-ML без as-of витрины в Gold). Только новое поколение Бронзы (_scope_batch_id
+      IS NOT NULL).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_streaks_current.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_streaks_current.season
+    - name: stage_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_streaks_current.stage_id
+    - name: table_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_streaks_current.table_index
+    - name: block_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_streaks_current.block_index
+    - name: row_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_streaks_current.row_index
+    - name: entity_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.entity_key
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_streaks_current.source_season_id
+    - name: table_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.table_type
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.source_path
+    - name: start_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.start_date
+      rule: сырая строка даты начала периода (формат DD-MM-YYYY)
+    - name: end_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.end_date
+      rule: сырая строка даты окончания периода (формат DD-MM-YYYY)
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_streaks_current.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.team
+    - name: stage_rank
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_streaks_current.rank
+      rule: переименовано из зарезервированного слова rank
+    - name: played
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_streaks_current.played
+    - name: points
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_streaks_current.points
+    - name: group_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.group_name
+    - name: snapshot_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_stage_streaks_current._ingested_at AS TIMESTAMP(6))'
+      rule: метка времени снимка на дату сбора (запрет для прематч-ML без as-of витрины в Gold)
+    raw_json:
+    - name: source_values_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.source_values_json
+      holds: позиционный массив значений строки таблицы лиги WhoScored
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.source_raw_json
+      holds: полный сырой JSON строки таблицы лиги
+    - name: table_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_streaks_current.table_raw_json
+      holds: полный сырой JSON метаданных блока таблицы
+  whoscored_stage_performance:
+    scope: context
+    task: C3
+    grain: одна строка таблицы результативности стадии (снимок на дату сбора)
+    natural_key:
+    - league
+    - season
+    - stage_id
+    - table_index
+    - block_index
+    - row_index
+    partitioning: []
+    sources:
+    - whoscored_stage_performance_current
+    dedup_order:
+    - _ingested_at DESC
+    - _scope_batch_id DESC
+    - _batch_id DESC
+    row_source: только строки поколения wss2 (iceberg.bronze.whoscored_stage_performance_current WHERE _scope_batch_id IS
+      NOT NULL), снимок на дату сбора
+    notes: Снимок на дату сбора (запрет для прематч-ML без as-of витрины в Gold). Только новое поколение Бронзы (_scope_batch_id
+      IS NOT NULL).
+    columns:
+    - name: league
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_performance_current.league
+    - name: season
+      type: VARCHAR
+      nullable: false
+      from: whoscored_stage_performance_current.season
+    - name: stage_id
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_performance_current.stage_id
+    - name: table_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_performance_current.table_index
+    - name: block_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_performance_current.block_index
+    - name: row_index
+      type: BIGINT
+      nullable: false
+      from: whoscored_stage_performance_current.row_index
+    - name: entity_key
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.entity_key
+    - name: source_season_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_performance_current.source_season_id
+    - name: table_type
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.table_type
+    - name: source_path
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.source_path
+    - name: start_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.start_date
+      rule: сырая строка даты начала периода (формат DD-MM-YYYY)
+    - name: end_date
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.end_date
+      rule: сырая строка даты окончания периода (формат DD-MM-YYYY)
+    - name: team_id
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_performance_current.team_id
+    - name: team_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.team
+    - name: stage_rank
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_performance_current.rank
+      rule: переименовано из зарезервированного слова rank
+    - name: played
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_performance_current.played
+    - name: points
+      type: BIGINT
+      nullable: true
+      from: whoscored_stage_performance_current.points
+    - name: group_name
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.group_name
+    - name: snapshot_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_stage_performance_current._ingested_at AS TIMESTAMP(6))'
+      rule: метка времени снимка на дату сбора (запрет для прематч-ML без as-of витрины в Gold)
+    raw_json:
+    - name: source_values_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.source_values_json
+      holds: позиционный массив значений строки таблицы лиги WhoScored
+    - name: source_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.source_raw_json
+      holds: полный сырой JSON строки таблицы лиги
+    - name: table_raw_json
+      type: VARCHAR
+      nullable: true
+      from: whoscored_stage_performance_current.table_raw_json
+      holds: полный сырой JSON метаданных блока таблицы

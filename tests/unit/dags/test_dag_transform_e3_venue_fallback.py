@@ -67,34 +67,24 @@ class TestVenueFallbackConfig:
         task_ids = {op.task_id for op in PythonOperator._instances}
         assert not any(tid.startswith("silver_e3.sofascore_") for tid in task_ids)
 
-    def test_spadl_uses_partition_staged_runner(self, e3):
-        version_sql = e3.WHOSCORED_EVENTS_SOURCE_VERSION_SQL
-        config = e3.SILVER_E3_PARTITION_STAGED["whoscored_events_spadl"]
-        assert config == {
-            "partition_source_table":
-                "iceberg.bronze.whoscored_events_current",
-            "source_version_sql": version_sql,
-        }
-        assert version_sql == (
-            "SELECT league, season, game_id, batch_id\n"
-            "FROM iceberg.bronze.whoscored_match_ingest_latest_success\n"
-            "ORDER BY league, season, game_id, batch_id"
-        )
-
+    def test_legacy_whoscored_silver_transforms_and_staging_removed(self, e3):
         from airflow.operators.python import PythonOperator
 
-        task = next(
-            op for op in PythonOperator._instances
-            if op.task_id == "silver_e3.whoscored_events_spadl"
-        )
-        assert task.op_kwargs["partition_source_table"] == (
-            "iceberg.bronze.whoscored_events_current"
-        )
-        assert task.op_kwargs["source_version_sql"] == version_sql
-        timeout = e3.SILVER_E3_TASK_OVERRIDES["whoscored_events_spadl"][
-            "execution_timeout"
-        ]
-        assert timeout.total_seconds() == 8 * 60 * 60
+        assert e3.SILVER_E3_PARTITION_STAGED == {}
+        assert e3.SILVER_E3_TASK_OVERRIDES == {}
+        assert not hasattr(e3, "WHOSCORED_EVENTS_SOURCE_VERSION_SQL")
+
+        silver_tables = [t for _tid, _sql, t in e3.SILVER_E3_TRANSFORMS]
+        for retired in (
+            "whoscored_events_spadl",
+            "whoscored_lineup",
+            "whoscored_player_season_aggregate",
+            "whoscored_player_match_aggregate",
+            "whoscored_team_match",
+        ):
+            assert retired not in silver_tables
+        task_ids = {op.task_id for op in PythonOperator._instances}
+        assert not any(tid.startswith("silver_e3.whoscored_") for tid in task_ids)
 
     def test_legacy_espn_silver_transforms_removed(self, e3):
         from airflow.operators.python import PythonOperator
@@ -107,11 +97,14 @@ class TestVenueFallbackConfig:
         assert "silver_e3.espn_lineup" not in task_ids
         assert "silver_e3.espn_matchsheet" not in task_ids
 
-        next_after_ws_lineup = next(
+        next_after_us_season = next(
             op for op in PythonOperator._instances
-            if op.task_id == "silver_e3.whoscored_player_season_aggregate"
+            if op.task_id == "silver_e3.understat_player_match_aggregate"
         )
-        assert "silver_e3.whoscored_lineup" in next_after_ws_lineup.upstream_task_ids
+        assert (
+            "silver_e3.understat_player_season_aggregate"
+            in next_after_us_season.upstream_task_ids
+        )
 
 
 class TestRunSilverE3GracefulDegrade:
@@ -183,20 +176,18 @@ class TestRunSilverE3GracefulDegrade:
         monkeypatch.setitem(sys.modules, "utils.silver_tasks", fake)
 
         result = e3._run_silver_e3(
-            sql_file="dags/sql/silver/whoscored_events_spadl.sql",
-            table_name="whoscored_events_spadl",
-            partition_source_table=(
-                "iceberg.bronze.whoscored_events_current"
-            ),
-            source_version_sql=e3.WHOSCORED_EVENTS_SOURCE_VERSION_SQL,
+            sql_file="dags/sql/silver/synthetic_large.sql",
+            table_name="synthetic_large",
+            partition_source_table="iceberg.bronze.synthetic_large_current",
+            source_version_sql="SELECT 1",
         )
 
         assert regular_calls == []
         assert staged_calls == [(
-            "dags/sql/silver/whoscored_events_spadl.sql",
-            "whoscored_events_spadl",
-            "iceberg.bronze.whoscored_events_current",
-            e3.WHOSCORED_EVENTS_SOURCE_VERSION_SQL,
+            "dags/sql/silver/synthetic_large.sql",
+            "synthetic_large",
+            "iceberg.bronze.synthetic_large_current",
+            "SELECT 1",
             "silver",
         )]
         assert result["rows"] == 28
@@ -208,9 +199,7 @@ class TestRunSilverE3GracefulDegrade:
 
         with pytest.raises(ValueError, match="requires source_version_sql"):
             e3._run_silver_e3(
-                sql_file="dags/sql/silver/whoscored_events_spadl.sql",
-                table_name="whoscored_events_spadl",
-                partition_source_table=(
-                    "iceberg.bronze.whoscored_events_current"
-                ),
+                sql_file="dags/sql/silver/synthetic_large.sql",
+                table_name="synthetic_large",
+                partition_source_table="iceberg.bronze.synthetic_large_current",
             )

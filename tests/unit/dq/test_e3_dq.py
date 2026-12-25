@@ -45,16 +45,16 @@ class TestCheckCounts:
     """Per-table check counts must match the contract documented in e3_dq.py."""
 
     def test_silver_e3_total_check_count(self):
-        """Silver builders compose 3 sub-builders = 17 standard checks.
+        """Silver builders compose 1 sub-builder = 5 standard checks.
 
-        whoscored_events_spadl (8 standard + one custom ratio check in DAG) +
-        whoscored_team_match (4, T6.3) + understat_team_match (5, T6.2).
+        understat_team_match (5, T6.2).
         Legacy espn_lineup (4) was removed in #2708; legacy pre-charter
-        sofascore Silver checks (18) were retired in #2827.
+        sofascore Silver checks (18) were retired in #2827; legacy pre-charter
+        whoscored Silver checks (12) were retired in #2854.
         """
         checks = e3_dq.build_silver_e3_checks()
-        assert len(checks) == 17, (
-            f"Silver E3 expected 17 checks, got {len(checks)}: "
+        assert len(checks) == 5, (
+            f"Silver E3 expected 5 checks, got {len(checks)}: "
             f"{[c.name for c in checks]}"
         )
 
@@ -67,16 +67,19 @@ class TestCheckCounts:
         ]
         assert sofascore_tables == []
 
-    def test_silver_whoscored_events_spadl_count(self):
-        """whoscored_events_spadl has 8 registry checks; its scale-aware
-        unknown coverage is a custom CheckResult appended by the DAG.
-        """
+    def test_legacy_whoscored_silver_checks_removed(self):
         checks = e3_dq.build_silver_e3_checks()
-        spadl = [
-            c for c in checks
-            if c.params.get("table") == "iceberg.silver.whoscored_events_spadl"
+        whoscored_tables = [
+            c.params.get("table")
+            for c in checks
+            if str(c.params.get("table", "")).startswith("iceberg.silver.whoscored_")
         ]
-        assert len(spadl) == 8
+        assert whoscored_tables == []
+        per_season = e3_dq.build_per_season_e3_checks("2526", "ENG-Premier League")
+        assert not any(
+            str(c.params.get("table", "")).startswith("iceberg.silver.whoscored_")
+            for c in per_season
+        )
 
     def test_silver_espn_lineup_removed(self):
         """#2708: legacy silver.espn_lineup and espn_coverage_present are retired."""
@@ -151,9 +154,9 @@ class TestCheckCounts:
         assert len(fct_lineup) == 12
 
     def test_build_all_e3_checks_total(self):
-        """17 silver + 34 gold = 51 total E3 standard DQ checks."""
+        """5 silver + 34 gold = 39 total E3 standard DQ checks."""
         all_checks = e3_dq.build_all_e3_checks()
-        assert len(all_checks) == 51
+        assert len(all_checks) == 39
 
 
 # ===========================================================================
@@ -225,39 +228,6 @@ class TestSchemaVersionLiterals:
 
 class TestErrorSeverityChecks:
     """Critical invariants must be ERROR severity (raise AirflowException)."""
-
-    def test_silver_pk_uniqueness_is_error(self):
-        checks = e3_dq.build_silver_e3_checks()
-        pk = next(
-            c for c in checks
-            if c.kind == "no_duplicates"
-            and c.params.get("table") == "iceberg.silver.whoscored_events_spadl"
-        )
-        assert pk.severity == "ERROR"
-
-    def test_silver_no_nulls_is_error(self):
-        checks = e3_dq.build_silver_e3_checks()
-        nn = next(
-            c for c in checks
-            if c.kind == "no_nulls"
-            and c.params.get("table") == "iceberg.silver.whoscored_events_spadl"
-        )
-        assert nn.severity == "ERROR"
-
-    def test_spadl_enum_violation_is_error(self):
-        """Enum-violation guard must be ERROR — it's the contract gate."""
-        checks = e3_dq.build_silver_e3_checks()
-        enum_violations = [
-            c for c in checks if c.name == "spadl_action_enum_violation"
-        ]
-        assert len(enum_violations) == 1
-        assert enum_violations[0].severity == "ERROR"
-
-    def test_silver_schema_version_drift_is_error(self):
-        checks = e3_dq.build_silver_e3_checks()
-        drift = [c for c in checks if c.name == "schema_version_literal_drift"]
-        assert len(drift) == 1
-        assert drift[0].severity == "ERROR"
 
     def test_gold_fct_event_schema_drift_is_error(self):
         checks = e3_dq.build_gold_e3_checks()
@@ -360,17 +330,6 @@ class TestErrorSeverityChecks:
 class TestWarningSeverityChecks:
     """Coverage / boundary checks intentionally degrade to WARNING."""
 
-    def test_pitch_coords_are_warning(self):
-        """Opta x/y boundary quirks (100.1, -0.1) are WARNING only."""
-        checks = e3_dq.build_silver_e3_checks()
-        x_range = next(
-            c for c in checks
-            if c.kind == "value_range"
-            and c.params.get("table") == "iceberg.silver.whoscored_events_spadl"
-            and c.params.get("column") == "x"
-        )
-        assert x_range.severity == "WARNING"
-
     # Understat team match-aggregate intentionally runs freshness at ERROR:
     # Understat is the xG-primary source (RX2, ~99% coverage), so a stale
     # understat feed poisons every downstream xG feature/prediction — worth
@@ -417,18 +376,6 @@ class TestWarningSeverityChecks:
 
 class TestCheckKindDistribution:
     """Each table touches expected check kinds — defence-in-depth."""
-
-    def test_silver_spadl_has_all_required_kinds(self):
-        checks = [
-            c for c in e3_dq.build_silver_e3_checks()
-            if c.params.get("table") == "iceberg.silver.whoscored_events_spadl"
-        ]
-        kinds = {c.kind for c in checks}
-        assert "no_duplicates" in kinds
-        assert "no_nulls" in kinds
-        assert "row_count" in kinds
-        assert "value_range" in kinds
-        assert "freshness" in kinds
 
     def test_fct_shot_has_ref_integrity(self):
         checks = [
@@ -484,12 +431,9 @@ class TestCheckNameUniqueness:
 class TestEnumViolationPredicate:
     """The NOT-IN predicate must contain every enum value, single-quoted."""
 
-    def test_predicate_contains_all_24_values(self):
-        checks = e3_dq.build_silver_e3_checks()
-        enum_check = next(
-            c for c in checks if c.name == "spadl_action_enum_violation"
-        )
-        where = enum_check.params["where"]
+    def test_predicate_contains_all_25_values(self):
+        """Every enum value is properly accepted and formatted by the helper."""
+        where = e3_dq._enum_violation_where("action_canonical", e3_dq.SPADL_ACTION_ENUM)
         for v in e3_dq.SPADL_ACTION_ENUM:
             assert f"'{v}'" in where, (
                 f"enum value {v!r} missing from NOT IN predicate"
@@ -559,15 +503,9 @@ class TestOrphanAndCoverageGuards:
         assert "lineup_source = 'fbref'" in ln.params["where"]
         assert ln.params["max_rows"] == int(0.03 * 145_000)
 
-    def test_spadl_unknown_coverage_is_custom_not_absolute_registry_check(self):
-        checks = e3_dq.build_silver_e3_checks()
-        assert not any(c.name == "spadl_coverage_unknown_rate" for c in checks)
-        assert e3_dq.SPADL_UNKNOWN_ABSOLUTE_CAP == 480_000
-        assert e3_dq.SPADL_UNKNOWN_RATIO_CAP == 0.05
-
 
 # ===========================================================================
-# #602 — sofascore_shots (silver) + fct_shot_audit (gold)
+# #602 — fct_shot_audit (gold)
 # ===========================================================================
 
 
@@ -609,99 +547,27 @@ class TestSofaScoreShotsAndAudit:
 # ===========================================================================
 
 
-def _conn_returning_spadl_counts(eligible_rows, unknown_rows):
-    from unittest.mock import MagicMock
-
-    cursor = MagicMock()
-    cursor.fetchone.return_value = (eligible_rows, unknown_rows)
-    conn = MagicMock()
-    conn.cursor.return_value = cursor
-    conn.close.return_value = None
-    return conn
-
-
-class TestSpadlUnknownCoverageCheck:
-    def test_live_scale_passes_on_healthy_ratio_above_legacy_absolute_cap(self):
-        from unittest.mock import patch
-
-        conn = _conn_returning_spadl_counts(28_074_491, 1_091_127)
-        with patch.object(e3_dq, '_get_conn', return_value=conn):
-            result = e3_dq.spadl_unknown_coverage_check()
-
-        assert result.passed is True
-        assert result.severity == 'ERROR'
-        assert result.value['unknown_rows'] == 1_091_127
-        assert result.value['eligible_rows'] == 28_074_491
-        assert result.value['unknown_ratio'] == pytest.approx(0.038865, abs=1e-6)
-        assert result.value['effective_cap'] == pytest.approx(1_403_724.55)
-        assert 'unknown_rows=1091127' in result.details
-        assert 'unknown_ratio=3.8865%' in result.details
-
-    def test_fails_when_unknown_exceeds_both_absolute_and_ratio_caps(self):
-        from unittest.mock import patch
-
-        conn = _conn_returning_spadl_counts(20_000_000, 1_000_001)
-        with patch.object(e3_dq, '_get_conn', return_value=conn):
-            result = e3_dq.spadl_unknown_coverage_check()
-
-        assert result.passed is False
-        assert result.value['effective_cap'] == 1_000_000
-        assert result.value['unknown_ratio'] > e3_dq.SPADL_UNKNOWN_RATIO_CAP
-
-    def test_legacy_absolute_cap_remains_the_small_corpus_floor(self):
-        from unittest.mock import patch
-
-        conn = _conn_returning_spadl_counts(1_000_000, 480_000)
-        with patch.object(e3_dq, '_get_conn', return_value=conn):
-            result = e3_dq.spadl_unknown_coverage_check()
-
-        assert result.passed is True
-        assert result.value['effective_cap'] == 480_000
-
-    def test_zero_denominator_fails_closed(self):
-        from unittest.mock import patch
-
-        conn = _conn_returning_spadl_counts(0, 0)
-        with patch.object(e3_dq, '_get_conn', return_value=conn):
-            result = e3_dq.spadl_unknown_coverage_check()
-
-        assert result.passed is False
-        assert result.severity == 'ERROR'
-        assert result.value['unknown_ratio'] is None
-        assert 'denominator must be positive' in result.details
-
-    def test_query_error_fails_closed(self):
-        from unittest.mock import patch
-
-        with patch.object(
-            e3_dq, '_get_conn', side_effect=RuntimeError('trino unavailable')
-        ):
-            result = e3_dq.spadl_unknown_coverage_check()
-
-        assert result.passed is False
-        assert result.severity == 'ERROR'
-        assert result.error == 'trino unavailable'
-
-
-class TestParityCheckExportedAndShape:
-    """The parity check is the sole 'CheckResult' (not Check) export."""
-
-    def test_parity_function_exported(self):
-        assert callable(e3_dq.parity_check_event_counts)
-
-    def test_append_helper_exported(self):
-        assert callable(e3_dq.append_parity_check_to_report)
+class TestPublicApiSurface:
+    """__all__ pins the public surface after legacy Silver cleanup (#2854)."""
 
     def test_module_exposes_public_api(self):
-        """__all__ pins the public surface."""
         assert "build_silver_e3_checks" in e3_dq.__all__
         assert "build_gold_e3_checks" in e3_dq.__all__
         assert "build_all_e3_checks" in e3_dq.__all__
-        assert "parity_check_event_counts" in e3_dq.__all__
-        assert "spadl_unknown_coverage_check" in e3_dq.__all__
+        assert "build_per_season_e3_checks" in e3_dq.__all__
         assert "SPADL_ACTION_ENUM" in e3_dq.__all__
         assert "SPADL_ACTION_SOURCE" in e3_dq.__all__
         assert "SPADL_ACTION_VERSION" in e3_dq.__all__
+        for retired in (
+            "spadl_unknown_coverage_check",
+            "parity_check_event_counts",
+            "parity_check_event_counts_per_season",
+            "taxonomy_diff_check",
+            "append_parity_check_to_report",
+            "WHOSCORED_KNOWN_TYPES_39",
+        ):
+            assert retired not in e3_dq.__all__
+            assert not hasattr(e3_dq, retired)
 
 
 # ===========================================================================

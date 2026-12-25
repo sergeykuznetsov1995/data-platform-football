@@ -4,8 +4,9 @@ DQ check builders for E3 — Core Match Facts
 
 Universal builder helpers for Iteration **E3** Silver / Gold tables:
 
-* ``iceberg.silver.whoscored_events_spadl`` — SPADL-canonical event stream
-  (R3 verdict: 89.97% high+medium coverage on 2425+2526 APL corpus).
+* ``iceberg.silver.understat_team_match``   — Understat team match-aggregate
+  (legacy pre-charter WhoScored Silver checks retired in #2854, epic #2853;
+  legacy SofaScore Silver checks retired in #2827).
 * ``iceberg.gold.fct_event``                — match_id passthrough +
   team_id 2-hop bridge + player_id LEFT JOIN xref (E3.3).
 * ``iceberg.gold.fct_shot``                 — shots fact, INNER JOIN bridge
@@ -49,10 +50,8 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # SPADL action vocabulary (R3 D2: 25 enum values; own_goal added in #572)
 # ---------------------------------------------------------------------------
-# Source of truth: dags/sql/silver/whoscored_events_spadl.sql (header).
-# Keep this list in sync with the SQL CASE expression. Adding a new tier
-# without updating the enum check would silently let unknown actions slip
-# through.
+# Retained for frozen Gold ``gold.fct_event`` checks (_build_fct_event_checks).
+# Legacy Silver ``whoscored_events_spadl`` was retired in #2854 (epic #2853).
 
 SPADL_ACTION_ENUM: List[str] = [
     "pass",
@@ -82,77 +81,9 @@ SPADL_ACTION_ENUM: List[str] = [
     "unknown",
 ]
 
-# Schema-version literals (R0.4 schema-versioning contract).
+# Schema-version literals (R0.4 schema-versioning contract, used by Gold fct_event).
 SPADL_ACTION_SOURCE = "whoscored_spadl_proprietary_v1"
 SPADL_ACTION_VERSION = "v1"
-
-# Whole-table unknown coverage uses both a legacy absolute safety floor and a
-# scale-aware ratio. Historical backfill grows the denominator, so a fixed
-# count alone eventually rejects a healthy 3.8-4.1% taxonomy floor.
-SPADL_UNKNOWN_ABSOLUTE_CAP = 480_000
-SPADL_UNKNOWN_RATIO_CAP = 0.05
-
-
-# ---------------------------------------------------------------------------
-# WhoScored 39-type taxonomy — frozen at E3 wave-1, verified 2425+2526
-# ---------------------------------------------------------------------------
-# Source: docs/research/E3.5_inventory.md §3 (Bronze taxonomy audit, 2026-05-08).
-# Used by E3.5 backfill DAG: before processing a historical season we run
-# ``SELECT DISTINCT type FROM bronze.whoscored_events_current WHERE season=...`` and
-# assert the result is a subset of this list. A drift (new type seen in a
-# historical season but not mapped in `whoscored_events_spadl.sql`) raises
-# ERROR — the SPADL CASE tree must be extended before backfill can proceed.
-#
-# Keep this list ALPHA-sorted for diffability. Adding a value here without
-# also adding the corresponding CASE branch in
-# `dags/sql/silver/whoscored_events_spadl.sql` would let an unknown type
-# slip through to `action_canonical='unknown'` undetected.
-WHOSCORED_KNOWN_TYPES_39: List[str] = [
-    "Aerial",
-    "BallRecovery",
-    "BallTouch",
-    "BlockedPass",
-    "Card",
-    "Challenge",
-    "ChanceMissed",
-    "Claim",
-    "Clearance",
-    "CornerAwarded",
-    "CrossNotClaimed",
-    "Dispossessed",
-    "End",
-    "Error",
-    "FormationChange",
-    "FormationSet",
-    "Foul",
-    "Goal",
-    "GoodSkill",
-    "Interception",
-    "KeeperPickup",
-    "KeeperSweeper",
-    "MissedShots",
-    "OffsideGiven",
-    "OffsidePass",
-    "OffsideProvoked",
-    "Pass",
-    "PenaltyFaced",
-    "Punch",
-    "Save",
-    "SavedShot",
-    "ShieldBallOpp",
-    "ShotOnPost",
-    "Smother",
-    "Start",
-    "SubstitutionOff",
-    "SubstitutionOn",
-    "TakeOn",
-    "Tackle",
-]
-
-assert len(WHOSCORED_KNOWN_TYPES_39) == 39, (
-    "WHOSCORED_KNOWN_TYPES_39 must have exactly 39 entries — "
-    f"got {len(WHOSCORED_KNOWN_TYPES_39)}"
-)
 
 
 # ---------------------------------------------------------------------------
@@ -260,209 +191,14 @@ def _safe_predicate_value(value: str) -> str:
     return value.replace("'", "''")
 
 
-def taxonomy_diff_check(
-    season: str,
-    league: str = "ENG-Premier League",
-) -> CheckResult:
-    """Verify ``bronze.whoscored_events_current`` types ⊆ 39-mapping for one season.
-
-    Used by E3.5 backfill DAG before Silver materialisation. If a new
-    WhoScored type appears (e.g. 2122 has a deprecated marker not seen in
-    2425+), the SPADL CASE tree must be extended in
-    `dags/sql/silver/whoscored_events_spadl.sql` AND
-    :data:`WHOSCORED_KNOWN_TYPES_39` here, otherwise the new type silently
-    maps to `'unknown'`.
-
-    Returns a single ERROR-severity :class:`CheckResult` ready to be
-    appended to a ``RunReport`` from :mod:`utils.data_quality`.
-    """
-    name = f"taxonomy_diff[bronze.whoscored_events_current season={season}]"
-    safe_season = _safe_predicate_value(season)
-    safe_league = _safe_predicate_value(league)
-    sql = (
-        "SELECT DISTINCT type FROM iceberg.bronze.whoscored_events_current "
-        f"WHERE season = '{safe_season}' AND league = '{safe_league}' "
-        "AND type IS NOT NULL"
-    )
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            rows = cur.fetchall()
-        finally:
-            cur.close()
-
-        observed = {r[0] for r in rows if r and r[0]}
-        known = set(WHOSCORED_KNOWN_TYPES_39)
-        unknown_types = sorted(observed - known)
-        if not observed:
-            return CheckResult(
-                name=name,
-                kind="taxonomy_diff",
-                severity="ERROR",
-                passed=False,
-                details=(
-                    f"bronze.whoscored_events_current has 0 rows for "
-                    f"season={season!r}, league={league!r} — cannot run "
-                    f"taxonomy diff (Bronze likely not yet scraped)"
-                ),
-                value=0,
-            )
-        if unknown_types:
-            return CheckResult(
-                name=name,
-                kind="taxonomy_diff",
-                severity="ERROR",
-                passed=False,
-                details=(
-                    f"{len(unknown_types)} unmapped WhoScored type(s): "
-                    + ", ".join(repr(t) for t in unknown_types)
-                    + ". Add to dags/sql/silver/whoscored_events_spadl.sql "
-                    + "CASE tree AND utils.e3_dq.WHOSCORED_KNOWN_TYPES_39 "
-                    + "before resuming backfill."
-                ),
-                value=unknown_types,
-            )
-        return CheckResult(
-            name=name,
-            kind="taxonomy_diff",
-            severity="ERROR",
-            passed=True,
-            details=(f"{len(observed)} distinct types observed; all in 39-mapping"),
-            value=sorted(observed),
-        )
-    except Exception as e:
-        logger.exception("taxonomy_diff_check raised")
-        return CheckResult(
-            name=name,
-            kind="taxonomy_diff",
-            severity="ERROR",
-            passed=False,
-            error=str(e),
-        )
-    finally:
-        conn.close()
-
-
-def parity_check_event_counts_per_season(
-    season: str,
-    league: str = "ENG-Premier League",
-) -> CheckResult:
-    """Per-season Bronze→Silver→Gold parity for ``whoscored_events``.
-
-    Variant of :func:`parity_check_event_counts` scoped to a single
-    (season, league) tuple. Used by the E3.5 backfill DAG's
-    ``validate_backfill`` task to prove that the partition just inserted
-    preserved bronze→silver→gold row counts.
-
-    Same severity model as the global parity check (ERROR).
-    """
-    name = (
-        f"parity[bronze→silver→gold whoscored_events season={season} league={league}]"
-    )
-    safe_season = _safe_predicate_value(season)
-    safe_league = _safe_predicate_value(league)
-    where = f"WHERE season = '{safe_season}' AND league = '{safe_league}'"
-    sql = (
-        "SELECT "
-        "  (SELECT COUNT(*) FROM (SELECT DISTINCT game_id, source_event_id, team_event_id, period, minute, second, expanded_minute, type, outcome_type, team_id, player_id, x, y, end_x, end_y, qualifiers, related_team_event_id, related_player_id, team "
-        f"   FROM iceberg.bronze.whoscored_events_current {where})) AS bronze_cnt, "
-        f"  (SELECT COUNT(*) FROM iceberg.silver.whoscored_events_spadl {where}) AS silver_cnt, "
-        f"  (SELECT COUNT(*) FROM iceberg.gold.fct_event {where}) AS gold_cnt"
-    )
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            row = cur.fetchone()
-        finally:
-            cur.close()
-
-        bronze_cnt = int(row[0]) if row and row[0] is not None else 0
-        silver_cnt = int(row[1]) if row and row[1] is not None else 0
-        gold_cnt = int(row[2]) if row and row[2] is not None else 0
-
-        if bronze_cnt == 0:
-            return CheckResult(
-                name=name,
-                kind="parity",
-                severity="ERROR",
-                passed=False,
-                details=(
-                    f"bronze empty for season={season!r}, league={league!r} "
-                    f"(cannot compute parity)"
-                ),
-                value=0.0,
-            )
-        sb_ratio = silver_cnt / bronze_cnt
-        gs_ratio = (gold_cnt / silver_cnt) if silver_cnt else 0.0
-        sb_ok = sb_ratio >= _PARITY_SILVER_BRONZE_MIN
-        gs_ok = gs_ratio >= _PARITY_GOLD_SILVER_MIN
-        passed = sb_ok and gs_ok
-
-        details = (
-            f"bronze={bronze_cnt}, silver={silver_cnt} "
-            f"(silver/bronze={sb_ratio:.4f}, min={_PARITY_SILVER_BRONZE_MIN}); "
-            f"gold={gold_cnt} (gold/silver={gs_ratio:.4f}, "
-            f"min={_PARITY_GOLD_SILVER_MIN})"
-        )
-        if not passed:
-            offenders = []
-            if not sb_ok:
-                offenders.append(
-                    f"silver/bronze={sb_ratio:.4f} < {_PARITY_SILVER_BRONZE_MIN}"
-                )
-            if not gs_ok:
-                offenders.append(
-                    f"gold/silver={gs_ratio:.4f} < {_PARITY_GOLD_SILVER_MIN}"
-                )
-            details += " — VIOLATIONS: " + "; ".join(offenders)
-
-        return CheckResult(
-            name=name,
-            kind="parity",
-            severity="ERROR",
-            passed=passed,
-            details=details,
-            value={
-                "season": season,
-                "league": league,
-                "bronze": bronze_cnt,
-                "silver": silver_cnt,
-                "gold": gold_cnt,
-                "silver_over_bronze": round(sb_ratio, 4),
-                "gold_over_silver": round(gs_ratio, 4),
-            },
-        )
-    except Exception as e:
-        logger.exception("parity_check_event_counts_per_season raised")
-        return CheckResult(
-            name=name,
-            kind="parity",
-            severity="ERROR",
-            passed=False,
-            error=str(e),
-        )
-    finally:
-        conn.close()
-
-
 def build_per_season_e3_checks(
     season: str,
     league: str = "ENG-Premier League",
 ) -> List[Check]:
-    """E3.5 backfill DQ — checks scoped to one (season, league) tuple.
+    """E3.5 backfill DQ — Gold checks scoped to one (season, league) tuple.
 
-    Composition:
-      * PK uniqueness scoped to season for silver/gold E3 tables.
-      * SPADL ``unknown_rate`` < 5% per-season (R3 spec; widened from the
-        global 5.75% gate because per-season variance is smaller).
-      * Schema-version drift guard (literal pin) per-season.
-
-    Returns a list of :class:`Check` instances suitable for
-    :func:`utils.data_quality.run_checks`.
+    Legacy ``silver.whoscored_events_spadl`` checks were retired in #2854
+    (epic #2853).
     """
     safe_season = _safe_predicate_value(season)
     safe_league = _safe_predicate_value(league)
@@ -470,12 +206,6 @@ def build_per_season_e3_checks(
 
     return [
         # ===== PK uniqueness scoped to season =====
-        CHECK.no_duplicates(
-            "iceberg.silver.whoscored_events_spadl",
-            pk=["match_id", "event_id"],
-            where=season_filter,
-            name=(f"no_duplicates[silver.whoscored_events_spadl season={season}]"),
-        ),
         CHECK.no_duplicates(
             "iceberg.gold.fct_event",
             pk=["match_id", "event_id"],
@@ -488,34 +218,7 @@ def build_per_season_e3_checks(
             where=season_filter,
             name=f"no_duplicates[gold.fct_shot season={season}]",
         ),
-        # ===== SPADL unknown_rate per-season — must stay below 5% =====
-        # APL 2425/2526 baseline: 4.22-4.44%. Threshold 5% (R3 spec) catches
-        # historical seasons where the taxonomy might shift slightly.
-        # Implemented as ratio between two row counts via a single COUNT_IF
-        # — the universal CHECK registry has no `ratio` primitive, so we
-        # bound the absolute count and let the value-range serve as a
-        # secondary signal (size depends on season — empirical 700K x 5% ≈ 35K).
-        CHECK.row_count(
-            table="iceberg.silver.whoscored_events_spadl",
-            min_rows=0,
-            max_rows=40_000,
-            where=(f"{season_filter} AND action_canonical = 'unknown'"),
-            severity="ERROR",
-            name=f"spadl_unknown_rate[season={season}]",
-        ),
         # ===== Schema-version drift per-season =====
-        CHECK.row_count(
-            table="iceberg.silver.whoscored_events_spadl",
-            min_rows=0,
-            max_rows=0,
-            where=(
-                f"{season_filter} "
-                f"AND (action_source != '{SPADL_ACTION_SOURCE}' "
-                f"OR action_version != '{SPADL_ACTION_VERSION}')"
-            ),
-            severity="ERROR",
-            name=f"schema_version_drift[silver season={season}]",
-        ),
         CHECK.row_count(
             table="iceberg.gold.fct_event",
             min_rows=0,
@@ -540,131 +243,6 @@ def _enum_violation_where(column: str, allowed: List[str]) -> str:
             raise ValueError(f"Unsafe enum value: {v!r}")
         safe.append(f"'{v}'")
     return f"{column} NOT IN ({', '.join(safe)})"
-
-
-# ---------------------------------------------------------------------------
-# Silver — whoscored_events_spadl
-# ---------------------------------------------------------------------------
-
-
-def _build_whoscored_events_spadl_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.whoscored_events_spadl`` (E3.1).
-
-    Key invariants:
-      * (match_id, event_id) PK — synthetic event_id verified unique in E3.1.
-      * action_canonical ∈ 25-value SPADL enum (own_goal added #572).
-      * action_source / action_version literals pinned to v1 (R0.4 contract).
-      * SPADL ``unknown`` rate ≤ ~2.88% (R3 verdict 89.97% mapped — slack on
-        17,550 unmappable baseline).
-      * Pitch coords x/y in [0, 100] (Opta normalised) — WARNING only because
-        WhoScored occasionally emits 100.1 / -0.1 from rounding.
-    """
-    table = "iceberg.silver.whoscored_events_spadl"
-    return [
-        # PK + NULL guards (ERROR)
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "event_id"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=[
-                "match_id",
-                "event_id",
-                "action_canonical",
-                "action_source",
-                "action_version",
-            ],
-        ),
-        # Volume guard — APL multi-season post-backfill (~700K rows/season,
-        # E3.1 smoke-test verified ~1.4M for 2425+2526). Lower bound 600K
-        # gives slack for partial backfill scenarios.
-        CHECK.row_count(table, min_rows=600_000),
-        # Enum compliance — every action_canonical must be one of the 25
-        # values. Implemented as row_count with NOT IN predicate. Zero
-        # tolerance because adding a value requires SQL + this list update.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where=_enum_violation_where("action_canonical", SPADL_ACTION_ENUM),
-            severity="ERROR",
-            name="spadl_action_enum_violation",
-        ),
-        # Schema-version literal pin (R0.4). Catch SQL drift where someone
-        # bumps the literal in the file without updating downstream consumers.
-        CHECK.row_count(
-            table=table,
-            min_rows=0,
-            max_rows=0,
-            where=(
-                f"action_source != '{SPADL_ACTION_SOURCE}' "
-                f"OR action_version != '{SPADL_ACTION_VERSION}'"
-            ),
-            severity="ERROR",
-            name="schema_version_literal_drift",
-        ),
-        # Pitch-coordinate bounds — Opta normalises to [0, 100]. WARNING-
-        # severity because boundary values (100.1 etc.) are a known minor
-        # WhoScored quirk that doesn't break downstream features.
-        CHECK.value_range(
-            table=table,
-            column="x",
-            min_val=0,
-            max_val=100,
-            severity="WARNING",
-        ),
-        CHECK.value_range(
-            table=table,
-            column="y",
-            min_val=0,
-            max_val=100,
-            severity="WARNING",
-        ),
-        # Freshness — Silver is rebuilt by master_pipeline daily; 48h tolerates
-        # a single missed run before alerting.
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# Silver — whoscored_team_match (T6.3, #92). Season rollup migrated to Gold (#370).
-# ---------------------------------------------------------------------------
-
-
-def _build_whoscored_team_match_checks() -> List[Check]:
-    """DQ for ``iceberg.silver.whoscored_team_match`` (T6.3 / #92).
-
-    Match-grain aggregate of ``silver.whoscored_events_spadl`` GROUP BY
-    (match_id, team_id, league, season). Feeds the WhoScored block of
-    Gold ``fct_team_match`` v2 (#95).
-
-    Volume floor: 380 APL matches × 2 teams = 760 rows/season; multi-season
-    backfill ~3K-5K. Min 600 (WARNING) covers partial-backfill scenarios.
-    """
-    table = "iceberg.silver.whoscored_team_match"
-    return [
-        CHECK.no_duplicates(
-            table,
-            pk=["match_id", "team_id", "league", "season"],
-        ),
-        CHECK.no_nulls(
-            table,
-            cols=["match_id", "team_id", "league", "season"],
-        ),
-        CHECK.row_count(table, min_rows=600, severity="WARNING"),
-        CHECK.freshness(
-            table=table,
-            ts_col="_silver_created_at",
-            max_age_hours=48,
-            severity="WARNING",
-        ),
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -717,8 +295,7 @@ def _build_fct_event_checks() -> List[Check]:
             severity="ERROR",
         ),
         # Volume — Bronze→Silver→Gold passthrough, expect ~Silver count.
-        # WARNING severity: a deeper parity check is implemented as a
-        # custom CheckResult by ``parity_check_event_counts`` (see below).
+        # WARNING severity (legacy SPADL parity helper retired in #2854).
         CHECK.row_count(table, min_rows=500_000, severity="WARNING"),
         # team_id orphan guard. Non-zero count is normal during alias-YAML
         # rollout; high count signals drift. Threshold 10K ≈ 1.4% of 700K.
@@ -1121,15 +698,11 @@ def _build_fct_shot_audit_checks() -> List[Check]:
 def build_silver_e3_checks() -> List[Check]:
     """Return DQ checks for Silver E3 tables.
 
-    Composition: ``whoscored_events_spadl`` + WhoScored team match-aggregate (T6.3) +
-    Understat team match-aggregate (T6.2).
-    Legacy pre-charter SofaScore Silver checks were retired in #2827.
+    Composition: Understat team match-aggregate (T6.2).
+    Legacy pre-charter SofaScore Silver checks were retired in #2827;
+    legacy pre-charter WhoScored Silver checks were retired in #2854.
     """
-    return (
-        _build_whoscored_events_spadl_checks()
-        + _build_whoscored_team_match_checks()
-        + _build_understat_team_match_checks()
-    )
+    return _build_understat_team_match_checks()
 
 
 def build_gold_e3_checks() -> List[Check]:
@@ -1151,233 +724,6 @@ def build_all_e3_checks() -> List[Check]:
     The DAG ``dag_transform_e3`` calls this in its ``validate_e3`` task.
     """
     return build_silver_e3_checks() + build_gold_e3_checks()
-
-
-# ---------------------------------------------------------------------------
-# Custom WhoScored coverage/parity checks (CheckResult side tasks)
-# ---------------------------------------------------------------------------
-
-
-def spadl_unknown_coverage_check() -> CheckResult:
-    """Fail closed when whole-table SPADL ``unknown`` coverage drifts.
-
-    The effective count ceiling is exactly::
-
-        max(SPADL_UNKNOWN_ABSOLUTE_CAP,
-            eligible_rows * SPADL_UNKNOWN_RATIO_CAP)
-
-    ``eligible_rows`` must be positive. Both numerator and denominator are
-    returned in the result so a growing historical corpus cannot hide behind
-    an opaque absolute count.
-    """
-    name = "spadl_coverage_unknown_rate"
-    sql = (
-        "SELECT COUNT(*) AS eligible_rows, "
-        "COUNT_IF(action_canonical = 'unknown') AS unknown_rows "
-        "FROM iceberg.silver.whoscored_events_spadl"
-    )
-    conn = None
-    try:
-        conn = _get_conn()
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            row = cur.fetchone()
-        finally:
-            cur.close()
-
-        eligible_rows = int(row[0]) if row and row[0] is not None else 0
-        unknown_rows = int(row[1]) if row and row[1] is not None else 0
-        if eligible_rows <= 0:
-            return CheckResult(
-                name=name,
-                kind="coverage_ratio",
-                severity="ERROR",
-                passed=False,
-                details=(
-                    "eligible_rows=0; SPADL unknown coverage denominator must "
-                    "be positive"
-                ),
-                value={
-                    "eligible_rows": eligible_rows,
-                    "unknown_rows": unknown_rows,
-                    "unknown_ratio": None,
-                    "effective_cap": SPADL_UNKNOWN_ABSOLUTE_CAP,
-                },
-            )
-
-        unknown_ratio = unknown_rows / eligible_rows
-        effective_cap = max(
-            float(SPADL_UNKNOWN_ABSOLUTE_CAP),
-            eligible_rows * SPADL_UNKNOWN_RATIO_CAP,
-        )
-        passed = unknown_rows <= effective_cap
-        details = (
-            f"unknown_rows={unknown_rows}, eligible_rows={eligible_rows}, "
-            f"unknown_ratio={unknown_ratio:.4%}, "
-            f"ratio_cap={SPADL_UNKNOWN_RATIO_CAP:.2%}, "
-            f"absolute_cap={SPADL_UNKNOWN_ABSOLUTE_CAP}, "
-            f"effective_cap={effective_cap:.0f}"
-        )
-        return CheckResult(
-            name=name,
-            kind="coverage_ratio",
-            severity="ERROR",
-            passed=passed,
-            details=details,
-            value={
-                "eligible_rows": eligible_rows,
-                "unknown_rows": unknown_rows,
-                "unknown_ratio": unknown_ratio,
-                "ratio_cap": SPADL_UNKNOWN_RATIO_CAP,
-                "absolute_cap": SPADL_UNKNOWN_ABSOLUTE_CAP,
-                "effective_cap": effective_cap,
-            },
-        )
-    except Exception as exc:
-        logger.exception("spadl_unknown_coverage_check raised")
-        return CheckResult(
-            name=name,
-            kind="coverage_ratio",
-            severity="ERROR",
-            passed=False,
-            error=str(exc),
-        )
-    finally:
-        if conn is not None:
-            conn.close()
-
-
-# Acceptable ratios for the parity gate. Values intentionally close to 1.0
-# because R3 D5 contract: NO row drops in Silver/Gold, including action_canonical='unknown'.
-_PARITY_SILVER_BRONZE_MIN = 0.99  # 1% slack for Silver de-dup edge cases.
-_PARITY_GOLD_SILVER_MIN = 0.95  # 5% slack for orphan-match filter
-# (E3 v1 passthrough: should be 100%).
-
-
-def parity_check_event_counts() -> CheckResult:
-    """Cross-table row-count parity: bronze → silver → gold.
-
-    Returns a single :class:`CheckResult` (ERROR severity) suitable for
-    appending to a ``RunReport`` from :mod:`utils.data_quality`. Pattern
-    mirrors :func:`gold_tasks._append_train_test_disjointness_check`.
-
-    Verdict logic
-    -------------
-      * silver/bronze  ≥ 0.99  AND  gold/silver ≥ 0.95   → passed=True
-      * silver/bronze  < 0.99                              → passed=False (silver dropped rows)
-      * gold/silver    < 0.95                              → passed=False (gold filtered too many)
-
-    The check returns ERROR-severity because:
-      1. R3 D5 explicitly mandates no row drops.
-      2. A regression here would silently shrink the SPADL corpus and
-         poison every downstream feature.
-    """
-    name = "parity[bronze→silver→gold event counts]"
-    sql = (
-        "SELECT "
-        "  (SELECT COUNT(*) FROM (SELECT DISTINCT game_id, source_event_id, team_event_id, period, minute, second, expanded_minute, type, outcome_type, team_id, player_id, x, y, end_x, end_y, qualifiers, related_team_event_id, related_player_id, team "
-        "   FROM iceberg.bronze.whoscored_events_current)) AS bronze_cnt, "
-        "  (SELECT COUNT(*) FROM iceberg.silver.whoscored_events_spadl) AS silver_cnt, "
-        "  (SELECT COUNT(*) FROM iceberg.gold.fct_event) AS gold_cnt"
-    )
-
-    conn = _get_conn()
-    try:
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            row = cur.fetchone()
-        finally:
-            cur.close()
-
-        bronze_cnt = int(row[0]) if row and row[0] is not None else 0
-        silver_cnt = int(row[1]) if row and row[1] is not None else 0
-        gold_cnt = int(row[2]) if row and row[2] is not None else 0
-
-        # Defensive: zero bronze ⇒ either pre-ingest or empty table; we
-        # treat that as a soft-fail so the DAG flags but doesn't crash.
-        if bronze_cnt == 0:
-            return CheckResult(
-                name=name,
-                kind="parity",
-                severity="ERROR",
-                passed=False,
-                details=(
-                    "bronze.whoscored_events_current is empty — cannot compute parity "
-                    "(bronze_cnt=0, silver_cnt={}, gold_cnt={})".format(
-                        silver_cnt, gold_cnt
-                    )
-                ),
-                value=0.0,
-            )
-
-        sb_ratio = silver_cnt / bronze_cnt
-        gs_ratio = (gold_cnt / silver_cnt) if silver_cnt else 0.0
-
-        sb_ok = sb_ratio >= _PARITY_SILVER_BRONZE_MIN
-        gs_ok = gs_ratio >= _PARITY_GOLD_SILVER_MIN
-        passed = sb_ok and gs_ok
-
-        details = (
-            f"bronze={bronze_cnt}, silver={silver_cnt} "
-            f"(silver/bronze={sb_ratio:.4f}, "
-            f"min={_PARITY_SILVER_BRONZE_MIN}); "
-            f"gold={gold_cnt} (gold/silver={gs_ratio:.4f}, "
-            f"min={_PARITY_GOLD_SILVER_MIN})"
-        )
-        if not passed:
-            offenders = []
-            if not sb_ok:
-                offenders.append(
-                    f"silver/bronze={sb_ratio:.4f} < {_PARITY_SILVER_BRONZE_MIN}"
-                )
-            if not gs_ok:
-                offenders.append(
-                    f"gold/silver={gs_ratio:.4f} < {_PARITY_GOLD_SILVER_MIN}"
-                )
-            details += " — VIOLATIONS: " + "; ".join(offenders)
-
-        return CheckResult(
-            name=name,
-            kind="parity",
-            severity="ERROR",
-            passed=passed,
-            details=details,
-            value={
-                "bronze": bronze_cnt,
-                "silver": silver_cnt,
-                "gold": gold_cnt,
-                "silver_over_bronze": round(sb_ratio, 4),
-                "gold_over_silver": round(gs_ratio, 4),
-            },
-        )
-    except Exception as e:
-        logger.exception("parity_check_event_counts raised")
-        return CheckResult(
-            name=name,
-            kind="parity",
-            severity="ERROR",
-            passed=False,
-            error=str(e),
-        )
-    finally:
-        conn.close()
-
-
-def append_parity_check_to_report(report: Any) -> None:
-    """Append :func:`parity_check_event_counts` result to a ``RunReport``.
-
-    Convenience wrapper for the DAG callable — keeps the parity check on
-    the same report surface as the standard checks so Telegram /
-    on_failure_callback formatters see it uniformly.
-    """
-    result = parity_check_event_counts()
-    report.results.append(result)
-    if result.passed:
-        logger.info(f"  OK   {result.name} — {result.details}")
-    else:
-        logger.error(f"  FAIL {result.name} — {result.details or result.error}")
 
 
 # ---------------------------------------------------------------------------
@@ -1458,8 +804,7 @@ def completeness_check_events() -> CheckResult:
     matchCentreData) are excluded, so the gate fails only on NEW gaps.
 
     ERROR severity: an unsanctioned missing fixture means an ingest/backfill
-    silently dropped a match before Silver/Gold. Mirrors
-    :func:`parity_check_event_counts` (custom CheckResult, not a CHECK.*).
+    silently dropped a match before Silver/Gold (custom CheckResult, not CHECK.*).
     """
     name = "completeness[bronze.whoscored_schedule→events]"
     sql = (
@@ -1490,8 +835,7 @@ def completeness_check_events_per_season(
     """Per-season variant of :func:`completeness_check_events`.
 
     Scoped to one ``(season, league)`` tuple; used by the E3.5 backfill DAG's
-    ``validate_backfill`` task alongside
-    :func:`parity_check_event_counts_per_season`.
+    ``validate_backfill`` task.
     """
     name = (
         "completeness[bronze.whoscored_schedule→events "
@@ -1524,7 +868,8 @@ def completeness_check_events_per_season(
 def append_completeness_check_to_report(report: Any) -> None:
     """Append :func:`completeness_check_events` result to a ``RunReport``.
 
-    Convenience wrapper mirroring :func:`append_parity_check_to_report`.
+    Convenience wrapper keeping the check on the same report surface as the
+    standard checks for Telegram / on_failure_callback formatters.
     """
     result = completeness_check_events()
     report.results.append(result)
@@ -1538,20 +883,12 @@ __all__ = [
     "SPADL_ACTION_ENUM",
     "SPADL_ACTION_SOURCE",
     "SPADL_ACTION_VERSION",
-    "SPADL_UNKNOWN_ABSOLUTE_CAP",
-    "SPADL_UNKNOWN_RATIO_CAP",
-    "WHOSCORED_KNOWN_TYPES_39",
     "WHOSCORED_KNOWN_MISSING_GAME_IDS",
     "build_silver_e3_checks",
     "build_gold_e3_checks",
     "build_all_e3_checks",
     "build_per_season_e3_checks",
-    "spadl_unknown_coverage_check",
-    "parity_check_event_counts",
-    "parity_check_event_counts_per_season",
-    "taxonomy_diff_check",
     "completeness_check_events",
     "completeness_check_events_per_season",
-    "append_parity_check_to_report",
     "append_completeness_check_to_report",
 ]

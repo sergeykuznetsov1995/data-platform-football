@@ -239,6 +239,9 @@ STAGE_3_FACTS = [
 STAGE_3_FALLBACKS = {
     'fct_player_unavailable': {
         'fallback_sql_file': 'dags/sql/gold/fct_player_unavailable_empty.sql',
+        # Legacy silver.whoscored_player_unavailable retired in #2854 (replaced by
+        # Charter §8 silver.whoscored_missing_players); keep guard so frozen Gold
+        # (#2676) continues using the empty fallback instead of failing TABLE_NOT_FOUND.
         'require_silver':    ['whoscored_player_unavailable'],
     },
     # issue #430: market_value Silver may be absent in an MVP env without

@@ -123,8 +123,8 @@ class TestE3BackfillDagImports:
         )
 
     def test_dag_has_expected_tasks(self, dag_bag):
-        """All documented tasks are present (markers + 2 pre-checks + gate
-        + 1 silver + 3 gold + validate)."""
+        """All documented tasks are present (markers + 1 pre-check + gate
+        + 3 gold + validate = 8 tasks; legacy silver_backfill retired in #2854)."""
         dag = dag_bag.dags[self.DAG_ID]
         task_ids = {t.task_id for t in dag.tasks}
 
@@ -133,7 +133,6 @@ class TestE3BackfillDagImports:
             "start_marker",
             "end_marker",
             "pre_check_bronze",
-            "taxonomy_diff_check",
             "dry_run_gate",
             "validate_backfill",
         ):
@@ -141,19 +140,9 @@ class TestE3BackfillDagImports:
                 f"Top-level task {tid!r} missing. Tasks: {sorted(task_ids)}"
             )
 
-        # silver_backfill TaskGroup tasks (legacy espn_lineup removed in #2708)
-        for suffix in (
-            "silver_whoscored_events_spadl_partition",
-        ):
-            present = any(
-                tid == f"silver_backfill.{suffix}" or tid.endswith(f".{suffix}")
-                for tid in task_ids
-            )
-            assert present, (
-                f"silver_backfill task {suffix!r} missing. "
-                f"Tasks: {sorted(task_ids)}"
-            )
+        assert "taxonomy_diff_check" not in task_ids
         assert "silver_backfill.silver_espn_lineup_partition" not in task_ids
+        assert "silver_backfill.silver_whoscored_events_spadl_partition" not in task_ids
 
         # gold_backfill TaskGroup tasks
         for suffix in (
@@ -170,25 +159,13 @@ class TestE3BackfillDagImports:
                 f"Tasks: {sorted(task_ids)}"
             )
 
-        # Total ≥ 10 tasks (2 markers + 2 pre-checks + 1 gate +
-        # 1 silver + 3 gold + 1 validate = 10)
-        assert len(dag.tasks) >= 10, (
-            f"Backfill DAG expected >=10 tasks, got {len(dag.tasks)}: "
+        assert len(dag.tasks) == 8, (
+            f"Backfill DAG expected 8 tasks, got {len(dag.tasks)}: "
             f"{sorted(task_ids)}"
         )
 
-    def test_taxonomy_check_after_pre_check(self, dag_bag):
-        """taxonomy_diff_check must depend on pre_check_bronze."""
-        dag = dag_bag.dags[self.DAG_ID]
-        tax = dag.get_task("taxonomy_diff_check")
-        upstream = {t.task_id for t in tax.upstream_list}
-        assert "pre_check_bronze" in upstream, (
-            "taxonomy_diff_check must depend on pre_check_bronze. "
-            f"Got upstream={sorted(upstream)}"
-        )
-
-    def test_dry_run_gate_after_pre_checks(self, dag_bag):
-        """dry_run_gate is the short-circuit point — must run AFTER both pre-checks."""
+    def test_dry_run_gate_after_pre_check(self, dag_bag):
+        """dry_run_gate is the short-circuit point — must run AFTER pre_check_bronze."""
         dag = dag_bag.dags[self.DAG_ID]
         gate = dag.get_task("dry_run_gate")
         seen = set()
@@ -199,41 +176,21 @@ class TestE3BackfillDagImports:
                 continue
             seen.add(t.task_id)
             stack.extend(t.upstream_list)
-        for required in ("pre_check_bronze", "taxonomy_diff_check"):
-            assert required in seen, (
-                f"dry_run_gate must run after {required}. "
-                f"Got upstream chain: {sorted(seen)}"
-            )
-
-    def test_silver_runs_after_dry_run_gate(self, dag_bag):
-        """First Silver task must depend (transitively) on dry_run_gate."""
-        dag = dag_bag.dags[self.DAG_ID]
-        silver_first = dag.get_task("silver_backfill.silver_whoscored_events_spadl_partition")
-        seen = set()
-        stack = list(silver_first.upstream_list)
-        while stack:
-            t = stack.pop()
-            if t.task_id in seen:
-                continue
-            seen.add(t.task_id)
-            stack.extend(t.upstream_list)
-        assert "dry_run_gate" in seen, (
-            "silver tasks must run after dry_run_gate (so dry_run=True skips them). "
-            f"Got upstream: {sorted(seen)}"
+        assert "pre_check_bronze" in seen, (
+            "dry_run_gate must run after pre_check_bronze. "
+            f"Got upstream chain: {sorted(seen)}"
         )
 
-    def test_silver_sequential_within_group(self, dag_bag):
-        """#2708: silver_backfill retains only silver_whoscored_events_spadl_partition."""
+    def test_no_legacy_silver_backfill_tasks(self, dag_bag):
+        """#2854: legacy silver_backfill TaskGroup removed atomically."""
         dag = dag_bag.dags[self.DAG_ID]
         silver_tasks = [
             t.task_id for t in dag.tasks if t.task_id.startswith("silver_backfill.")
         ]
-        assert silver_tasks == [
-            "silver_backfill.silver_whoscored_events_spadl_partition"
-        ]
+        assert silver_tasks == []
 
-    def test_gold_runs_after_silver(self, dag_bag):
-        """First Gold task depends transitively on silver_backfill."""
+    def test_gold_runs_after_dry_run_gate(self, dag_bag):
+        """First Gold task depends directly on dry_run_gate (no empty TaskGroup)."""
         dag = dag_bag.dags[self.DAG_ID]
         gold_first = dag.get_task("gold_backfill.gold_fct_event_partition")
         seen = set()
@@ -244,10 +201,9 @@ class TestE3BackfillDagImports:
                 continue
             seen.add(t.task_id)
             stack.extend(t.upstream_list)
-        silver_seen = {tid for tid in seen if tid.startswith("silver_backfill.")}
-        assert silver_seen, (
-            "gold_backfill.gold_fct_event_partition has no silver_backfill.* "
-            f"upstream — gold can fire before silver. Upstream: {sorted(seen)}"
+        assert "dry_run_gate" in seen, (
+            "gold_backfill.gold_fct_event_partition must depend on dry_run_gate. "
+            f"Upstream: {sorted(seen)}"
         )
 
     def test_gold_sequential_within_group(self, dag_bag):
@@ -323,27 +279,21 @@ class TestE3BackfillHelpers:
 
     def test_e3_dq_per_season_helpers_exist(self):
         from utils import e3_dq
-        assert hasattr(e3_dq, "WHOSCORED_KNOWN_TYPES_39"), (
-            "utils.e3_dq must expose WHOSCORED_KNOWN_TYPES_39"
-        )
-        assert len(e3_dq.WHOSCORED_KNOWN_TYPES_39) == 39, (
-            f"WHOSCORED_KNOWN_TYPES_39 must have 39 entries, "
-            f"got {len(e3_dq.WHOSCORED_KNOWN_TYPES_39)}"
-        )
-        assert hasattr(e3_dq, "taxonomy_diff_check")
-        assert hasattr(e3_dq, "parity_check_event_counts_per_season")
         assert hasattr(e3_dq, "build_per_season_e3_checks")
+        assert hasattr(e3_dq, "completeness_check_events_per_season")
+        assert not hasattr(e3_dq, "WHOSCORED_KNOWN_TYPES_39")
+        assert not hasattr(e3_dq, "taxonomy_diff_check")
+        assert not hasattr(e3_dq, "parity_check_event_counts_per_season")
 
     def test_per_season_check_builder_returns_check_list(self):
-        """build_per_season_e3_checks returns a list of Check instances
-        (no Trino calls — pure builder)."""
+        """build_per_season_e3_checks returns the 3 Gold per-season Check instances."""
         from utils.e3_dq import build_per_season_e3_checks
         from utils.data_quality import Check
 
         checks = build_per_season_e3_checks(season='2324', league='ENG-Premier League')
         assert isinstance(checks, list)
-        assert len(checks) >= 5, (
-            f"Expected ≥5 per-season checks, got {len(checks)}"
+        assert len(checks) == 3, (
+            f"Expected 3 Gold per-season checks, got {len(checks)}"
         )
         for c in checks:
             assert isinstance(c, Check), (

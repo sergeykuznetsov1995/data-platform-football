@@ -62,7 +62,7 @@ def test_xref_docs_forbid_unfenced_direct_trigger():
 @pytest.mark.parametrize(
     ("module_name", "first_writer"),
     [
-        ("dag_transform_e3", "silver_e3.whoscored_events_spadl"),
+        ("dag_transform_e3", "silver_e3.understat_player_season_aggregate"),
         ("dag_transform_e4", "silver_e4.matchhistory_match_odds"),
     ],
 )

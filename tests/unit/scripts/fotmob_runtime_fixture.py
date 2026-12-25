@@ -154,7 +154,7 @@ def shared_handoff_proof(
         "serialized_downstream": {
             "dag_transform_e3": _downstream_proof(
                 "dag_transform_e3",
-                "silver_e3.whoscored_events_spadl",
+                "silver_e3.understat_player_season_aggregate",
                 has_start=True,
             ),
             "dag_transform_e4": _downstream_proof(

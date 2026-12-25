@@ -3,10 +3,10 @@ E3.5 — Historical Backfill DAG (Medallion E3.5 / parametrised per-(season, lea
 ====================================================================================
 
 Backfills the three Gold E3 core fact tables (`gold.fct_event` /
-`gold.fct_shot` / `gold.fct_lineup`) plus their Silver
-prerequisite (`silver.whoscored_events_spadl`)
-for ONE historical (season, league) tuple at a time, leaving every
-other partition untouched.
+`gold.fct_shot` / `gold.fct_lineup`) for ONE historical (season, league)
+tuple at a time, leaving every other partition untouched. Legacy pre-charter
+`silver.whoscored_events_spadl` and its SPADL taxonomy check were retired in
+#2854 (epic #2853).
 
 This DAG is the runtime sibling of `dag_transform_e3.py` (production E3
 DAG, full-table DROP+CTAS). The two are deliberately kept separate:
@@ -39,11 +39,7 @@ Tasks
                               understat_shots} non-empty for the partition)
         |
         v
-    taxonomy_diff_check      (assert WhoScored types ⊆ 39-mapping)
-        |
-        v
-    TaskGroup: silver_backfill
-        |-- silver_whoscored_events_spadl_partition
+    dry_run_gate
         |
         v
     TaskGroup: gold_backfill
@@ -52,12 +48,12 @@ Tasks
         |-- gold_fct_lineup_partition
         |
         v
-    validate_backfill        (per-season DQ — parity, PK, unknown_rate, schema_version)
+    validate_backfill        (per-season DQ — PK, Bronze completeness)
         |
         v
     end_marker
 
-Total: 10 tasks (markers + 2 pre-checks + 1 gate + 1 silver + 3 gold + 1 validate).
+Total: 8 tasks (markers + 1 pre-check + 1 gate + 3 gold + 1 validate).
 
 ``max_active_tasks=1`` enforces strict sequential execution — each transform
 processes a single partition, but the Silver/Trino memory budget is shared
@@ -66,13 +62,10 @@ the OOM-safe default (mirroring `dag_transform_e3` and `dag_transform_xref`).
 
 dry_run mode
 ------------
-``params['dry_run'] = True`` causes the DAG to run **only the pre-checks**
-(`pre_check_bronze` + `taxonomy_diff_check`).  Downstream Silver/Gold/
-Validate tasks short-circuit via ``ShortCircuitOperator`` — they appear as
-``skipped`` in the UI.  Useful for verifying:
-
-  * Bronze inventory is present for the requested (season, league).
-  * The WhoScored taxonomy is fully covered by the SPADL CASE tree.
+``params['dry_run'] = True`` causes the DAG to run **only the pre-check**
+(`pre_check_bronze`). Downstream Gold/Validate tasks short-circuit via
+``ShortCircuitOperator`` — they appear as ``skipped`` in the UI. Useful for
+verifying that Bronze inventory is present for the requested (season, league).
 
 Idempotency
 -----------
@@ -118,13 +111,9 @@ logger = logging.getLogger(__name__)
 # between the two DAGs stay obvious. The wrapper-style runners do NOT
 # require sentinels in the SQL files (see helper docstrings).
 # ---------------------------------------------------------------------------
-SILVER_E35_TRANSFORMS = [
-    (
-        'silver_whoscored_events_spadl_partition',
-        'dags/sql/silver/whoscored_events_spadl.sql',
-        'whoscored_events_spadl',
-    ),
-]
+# Legacy pre-charter Silver transforms (espn_lineup #2708,
+# whoscored_events_spadl #2854) were retired; keep registry empty.
+SILVER_E35_TRANSFORMS: list[tuple[str, str, str]] = []
 
 GOLD_E35_TRANSFORMS = [
     (
@@ -316,84 +305,26 @@ def _pre_check_bronze(**context) -> Dict[str, Any]:
     return {'summary': summary, 'season': season, 'league': league}
 
 
-def _taxonomy_diff_check(**context) -> Dict[str, Any]:
-    """Assert ``DISTINCT type FROM bronze.whoscored_events_current`` ⊆ 39-mapping.
-
-    Wraps :func:`utils.e3_dq.taxonomy_diff_check` and lifts its CheckResult
-    into an AirflowException on failure (so the DAG visibly fails before
-    the SPADL CASE tree silently maps a new type to ``'unknown'``).
-    """
-    from utils.e3_dq import taxonomy_diff_check
-
-    params = _read_params(context)
-    season, league = params['season'], params['league']
-    logger.info(
-        "taxonomy_diff_check: season=%s league=%s — verifying 39-type taxonomy",
-        season, league,
-    )
-    result = taxonomy_diff_check(season=season, league=league)
-    logger.info("taxonomy_diff: %s — %s", result.passed, result.details)
-
-    if not result.passed:
-        raise AirflowException(
-            f"taxonomy_diff FAILED: {result.details or result.error}. "
-            "Update dags/sql/silver/whoscored_events_spadl.sql "
-            "AND utils.e3_dq.WHOSCORED_KNOWN_TYPES_39 before retrying."
-        )
-    return {
-        'observed_types': result.value,
-        'season': season,
-        'league': league,
-    }
-
-
 def _gate_dry_run(**context) -> bool:
     """ShortCircuitOperator hook — TRUE means "continue to downstream".
 
-    When ``params.dry_run`` is True we want to STOP after pre-checks (return
+    When ``params.dry_run`` is True we want to STOP after pre-check (return
     False so downstream tasks short-circuit to skipped). When False we
-    return True to let Silver/Gold/Validate run.
+    return True to let Gold/Validate run.
     """
     params = _read_params(context)
     if params['dry_run']:
         logger.info(
-            "dry_run=True — skipping Silver/Gold/Validate. "
-            "Pre-checks only (pre_check_bronze + taxonomy_diff_check)."
+            "dry_run=True — skipping Gold/Validate. "
+            "Pre-check only (pre_check_bronze)."
         )
         return False
     return True
 
 
 # ---------------------------------------------------------------------------
-# Silver / Gold callables — read params, dispatch to the partition runners.
+# Gold callable — reads params, dispatches to the partition runner.
 # ---------------------------------------------------------------------------
-
-def _run_silver_partition(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
-    """Run a Silver partition INSERT for the requested (season, league).
-
-    Imports are inside the body — DAG parser must NOT pull
-    ``scrapers/__init__.py`` (~1.5 GB RAM).
-    """
-    from utils.silver_tasks import run_silver_partition_insert
-
-    params = _read_params(context)
-    partition_values = {'league': params['league'], 'season': params['season']}
-    logger.info(
-        "silver_backfill.%s: partition=%s",
-        table_name, partition_values,
-    )
-    result = run_silver_partition_insert(
-        sql_file=sql_file,
-        table_name=table_name,
-        schema='silver',
-        partition_values=partition_values,
-    )
-    logger.info(
-        "silver_backfill.%s: %d rows in %s",
-        table_name, result.get('rows_inserted', 0), result.get('table'),
-    )
-    return result
-
 
 def _run_gold_partition(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
     """Run a Gold partition INSERT for the requested (season, league).
@@ -434,10 +365,9 @@ def _validate_backfill(**context) -> Dict[str, Any]:
     """Run E3.5 per-season DQ and post a Telegram summary.
 
     Composition:
-      * ``build_per_season_e3_checks(season, league)`` — PK uniqueness +
-        SPADL unknown_rate + schema-version drift, all scoped to season.
-      * ``parity_check_event_counts_per_season`` — Bronze→Silver→Gold
-        row-count parity gate (ERROR severity).
+      * ``build_per_season_e3_checks(season, league)`` — PK uniqueness and
+        schema-version drift for Gold tables, scoped to season.
+      * ``completeness_check_events_per_season`` — Bronze schedule→events gate.
 
     ERROR-severity failures raise ``AirflowException`` after Telegram fires.
     """
@@ -446,7 +376,6 @@ def _validate_backfill(**context) -> Dict[str, Any]:
     from utils.e3_dq import (
         build_per_season_e3_checks,
         completeness_check_events_per_season,
-        parity_check_event_counts_per_season,
     )
 
     params = _read_params(context)
@@ -459,25 +388,6 @@ def _validate_backfill(**context) -> Dict[str, Any]:
         len(checks), season, league,
     )
     report = run_checks(checks, raise_on_error=False)
-
-    # ---- Per-season parity gate (custom CheckResult) ----
-    try:
-        parity_result = parity_check_event_counts_per_season(
-            season=season, league=league
-        )
-        report.results.append(parity_result)
-    except Exception as e:
-        logger.exception("parity_check_event_counts_per_season crashed; recording WARNING")
-        report.results.append(CheckResult(
-            name=(
-                "parity_check_event_counts_per_season "
-                f"season={season} league={league}"
-            ),
-            kind='custom',
-            severity='WARNING',
-            passed=False,
-            error=str(e),
-        ))
 
     # ---- Per-season schedule->events completeness gate (custom — #895) ----
     try:
@@ -562,8 +472,8 @@ with DAG(
             type='boolean',
             title='Dry run (pre-checks only)',
             description=(
-                'When True, run only pre_check_bronze + taxonomy_diff_check. '
-                'Silver/Gold/Validate skip via short-circuit.'
+                'When True, run only pre_check_bronze. '
+                'Gold/Validate skip via short-circuit.'
             ),
         ),
     },
@@ -580,38 +490,13 @@ with DAG(
         python_callable=_pre_check_bronze,
     )
 
-    taxonomy_check = PythonOperator(
-        task_id='taxonomy_diff_check',
-        python_callable=_taxonomy_diff_check,
-    )
-
     # =========================================================================
-    # dry_run gate — short-circuits Silver/Gold/Validate when dry_run=True
+    # dry_run gate — short-circuits Gold/Validate when dry_run=True
     # =========================================================================
     dry_run_gate = ShortCircuitOperator(
         task_id='dry_run_gate',
         python_callable=_gate_dry_run,
-        # The pre-flight tasks run BEFORE this gate; the gate decides whether
-        # to fan out to Silver/Gold below.
     )
-
-    # =========================================================================
-    # Silver backfill (sequential, max_active_tasks=1)
-    # =========================================================================
-    with TaskGroup(group_id='silver_backfill') as silver_group:
-        prev = None
-        for task_id, sql_file, table_name in SILVER_E35_TRANSFORMS:
-            t = PythonOperator(
-                task_id=task_id,
-                python_callable=_run_silver_partition,
-                op_kwargs={
-                    'sql_file': sql_file,
-                    'table_name': table_name,
-                },
-            )
-            if prev is not None:
-                prev >> t
-            prev = t
 
     # =========================================================================
     # Gold backfill (sequential, max_active_tasks=1)
@@ -645,7 +530,6 @@ with DAG(
     # =========================================================================
     # Dependencies
     # =========================================================================
-    # Pre-flight runs unconditionally; dry_run_gate decides whether to
-    # continue. Silver -> Gold -> Validate -> end.
-    start >> pre_check >> taxonomy_check >> dry_run_gate
-    dry_run_gate >> silver_group >> gold_group >> validate_task >> end
+    # Legacy silver_backfill TaskGroup removed atomically with #2854 so no
+    # empty TaskGroup drops edges between dry_run_gate and gold_backfill.
+    start >> pre_check >> dry_run_gate >> gold_group >> validate_task >> end
