@@ -4817,3 +4817,725 @@ def test_max_proxy_rotations_bounds_attempts_without_inflating_class_ceiling():
     for bad in (-1, True, False):
         with pytest.raises(ValueError, match="max_proxy_rotations"):
             CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=bad)
+
+
+# --------------------------------------------------------------------------- #
+#  Profile ``native``: the session's own screen and a system click (#2842)   #
+# --------------------------------------------------------------------------- #
+
+_WIDGET_BOX = {"x": 192, "y": 304, "width": 896, "height": 68}
+
+
+class _FakeXvfb:
+    """An Xvfb started by the transport: fixed argv, reports ``:77``."""
+
+    reports = True
+    started: list = []
+
+    def __init__(self, argv, **kwargs):
+        self.argv = argv
+        self.returncode = None
+        type(self).started.append(self)
+        if type(self).reports:
+            os.write(kwargs["pass_fds"][0], b"77\n")
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+class _SilentXvfb(_FakeXvfb):
+    reports = False
+
+
+def _native_transport(monkeypatch, *, xvfb=_FakeXvfb, camoufox=None):
+    """A transport whose profile is ``native``, with Xvfb and Camoufox faked."""
+
+    if camoufox is None:
+        page = MagicMock()
+        page.evaluate.return_value = True
+        context = MagicMock()
+        context.new_page.return_value = page
+        browser = MagicMock()
+        browser.new_context.return_value = context
+        camoufox = MagicMock()
+        camoufox.return_value.__enter__.return_value = browser
+        _install_camoufox_mocks(monkeypatch, camoufox)
+    xvfb.started = []
+    monkeypatch.setattr(camoufox_runtime.shutil, "which", lambda name: "/usr/bin/Xvfb")
+    monkeypatch.setattr(camoufox_runtime.subprocess, "Popen", xvfb)
+    monkeypatch.setenv("FBREF_CAMOUFOX_WARMUP_PROFILE", "native")
+    return CamoufoxFbrefTransport(
+        proxy={
+            "server": "http://fbref_proxy_filter:8900",
+            "username": "lease",
+            "password": "lease-token",
+        },
+        max_network_requests=10,
+        geoip_resolver=lambda _proxy: "203.0.113.9",
+        geoip_database_check=lambda: None,
+        preemptive_proxy_auth=True,
+    ), camoufox
+
+
+def _install_x_mocks(monkeypatch, *, display_error=None):
+    """python-xlib as the transport uses it: one display, recorded input."""
+
+    display = MagicMock()
+    display.close = MagicMock()
+    factory = (
+        MagicMock(side_effect=display_error)
+        if display_error is not None else MagicMock(return_value=display)
+    )
+    fake_input = MagicMock()
+    xtest = SimpleNamespace(fake_input=fake_input)
+    modules = sys.modules
+    constants = SimpleNamespace(MotionNotify=6, ButtonPress=4, ButtonRelease=5)
+    display_module = SimpleNamespace(__name__="Xlib.display", Display=factory)
+    ext_module = SimpleNamespace(__name__="Xlib.ext", xtest=xtest)
+    # A stand-in for a package needs its name: ``from Xlib import display``
+    # reads ``__name__`` when the attribute is missing.
+    monkeypatch.setitem(modules, "Xlib", SimpleNamespace(
+        __name__="Xlib", X=constants, display=display_module, ext=ext_module,
+    ))
+    monkeypatch.setitem(modules, "Xlib.display", display_module)
+    monkeypatch.setitem(modules, "Xlib.ext", ext_module)
+    monkeypatch.setitem(modules, "Xlib.ext.xtest", xtest)
+    return factory, fake_input
+
+
+def _fast_native_solve(monkeypatch, *, timeout=1.2):
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_WIDGET_SETTLE_S", 0.2)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", timeout)
+    for name in (
+        "SYSTEM_CLICK_STEP_SLEEP_S", "SYSTEM_CLICK_APPROACH_SLEEP_S",
+        "SYSTEM_CLICK_PRESS_SLEEP_S", "SYSTEM_CLICK_PAUSE_S",
+    ):
+        monkeypatch.setattr(camoufox_runtime, name, 0.0)
+
+
+_TABLE_HTML = (
+    "<html><head><title>FBref</title></head><body>"
+    "<table><tr><td>x</td></tr></table></body></html>"
+)
+_SHELL_HTML = (
+    "<html><head><title>Just a moment...</title></head>"
+    "<script>window._cf_chl_opt = {};</script></body></html>"
+)
+
+
+class _NativeChallengePage:
+    """The interstitial as the native solve reads it, scripted from Python.
+
+    ``x`` is the recorded screen input, with the time of each event. Once it
+    holds a button press the widget is gone. ``on_answer`` is what the site did
+    with the click; it runs after ``answer_delay`` further reads of the table
+    flag, so the solve waits for it. ``table`` then decides what the page
+    shows. ``looks`` counts widget-box reads: the first ``spinner_looks`` see
+    no widget; ``seen_at`` is when the widget's box was first returned.
+    """
+
+    def __init__(self, *, x=None, box=_WIDGET_BOX, origin=None, spinner_looks=2):
+        self.x = x
+        self.box = box
+        self.origin = origin or {"x": 0, "y": 51, "scale": 1}
+        self.spinner_looks = spinner_looks
+        self.looks = 0
+        self.seen_at = None
+        self.table = False
+        self.on_answer = None
+        self.answer_delay = 0
+        self.page = MagicMock()
+        self.page.frames = [SimpleNamespace(url="https://fbref.com/en/")]
+        self.page.title.return_value = "Just a moment..."
+        self.page.url = "https://fbref.com/en/"
+        self.page.content.side_effect = lambda: _TABLE_HTML if self.table else _SHELL_HTML
+        self.page.evaluate.side_effect = self.evaluate
+
+    def pressed(self):
+        x = self.x
+        return x is not None and any(call.args[1] == 4 for call in x.call_args_list)
+
+    def evaluate(self, script, *args, **kwargs):
+        if script == camoufox_runtime._TURNSTILE_WIDGET_BOX_JS:
+            self.looks += 1
+            if self.looks <= self.spinner_looks or self.pressed():
+                return None
+            if self.seen_at is None:
+                self.seen_at = time.monotonic()
+            return self.box
+        if script == camoufox_runtime._VIEWPORT_SCREEN_ORIGIN_JS:
+            return self.origin
+        if script == "!!document.querySelector('table')":
+            if self.pressed() and self.on_answer is not None:
+                if self.answer_delay > 0:
+                    self.answer_delay -= 1
+                else:
+                    self.on_answer, on_answer = None, self.on_answer
+                    on_answer()
+            return self.table
+        return True
+
+
+def _timed(fake_input):
+    """The time of every screen event, next to the event itself."""
+
+    times = []
+
+    def record(*args, **kwargs):
+        times.append((time.monotonic(), args[1]))
+
+    fake_input.side_effect = record
+    return times
+
+
+def _main_frame_challenge(transport, page):
+    """One answer of the main frame: 403, a challenge page again."""
+
+    request = SimpleNamespace(
+        resource_type="document",
+        url="https://fbref.com/en/",
+        redirected_from=None,
+        is_navigation_request=lambda: True,
+        frame=page.main_frame,
+    )
+    transport._note_document_status(
+        request, _Response(request, {"cf-mitigated": "challenge"}, status=403),
+    )
+    return request
+
+
+@pytest.mark.unit
+def test_native_profile_adds_no_launch_option_and_no_preference():
+    """``native`` changes where the browser is shown and how the checkbox is
+    clicked, not the Firefox preferences nor Camoufox's options."""
+
+    prefs, options = warmup_launch_preferences(True, "native")
+    assert prefs == FIREFOX_METERED_NETWORK_PREFS
+    assert prefs is not FIREFOX_METERED_NETWORK_PREFS
+    assert options == {}
+    assert camoufox_runtime.WARMUP_LAUNCH_PROFILES["native"]["screen"] == (
+        camoufox_runtime.NATIVE_INPUT_SCREEN
+    )
+
+
+@pytest.mark.unit
+def test_native_profile_starts_a_private_screen_and_hands_it_to_camoufox(monkeypatch):
+    transport, camoufox = _native_transport(monkeypatch)
+
+    transport._start()
+    assert transport._launch_profile_name == "native"
+    assert transport._native_screen.display == ":77"
+    assert _FakeXvfb.started[0].returncode is None
+    transport._stop()
+    assert transport._native_screen is None
+    assert _FakeXvfb.started[0].returncode == 0
+
+    (call,) = camoufox.call_args_list
+    assert call.kwargs["headless"] is False
+    assert call.kwargs["virtual_display"] == ":77"
+    assert call.kwargs["firefox_user_prefs"] == FIREFOX_METERED_NETWORK_PREFS
+    assert "block_webrtc" not in call.kwargs
+    (argv,) = [proc.argv for proc in _FakeXvfb.started]
+    assert argv[0:2] == ["/usr/bin/Xvfb", "-displayfd"]
+    assert "1920x1080x24" in argv
+    assert "-shmem" not in argv
+    assert "-nolisten" in argv and "tcp" in argv
+
+
+@pytest.mark.unit
+def test_each_browser_start_of_the_native_profile_gets_a_new_screen(monkeypatch):
+    transport, _ = _native_transport(monkeypatch)
+
+    transport._start()
+    transport._stop()
+    transport._start()
+    transport._stop()
+
+    assert len(_FakeXvfb.started) == 2
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0]
+
+
+@pytest.mark.unit
+def test_a_browser_that_fails_to_launch_stops_its_screen(monkeypatch):
+    page = MagicMock()
+    context = MagicMock()
+    context.new_page.side_effect = RuntimeError("no page")
+    browser = MagicMock()
+    browser.new_context.return_value = context
+    camoufox = MagicMock()
+    camoufox.return_value.__enter__.return_value = browser
+    _install_camoufox_mocks(monkeypatch, camoufox)
+    transport, _ = _native_transport(monkeypatch, camoufox=camoufox)
+
+    with pytest.raises(RuntimeError, match="no page"):
+        transport._start()
+
+    assert transport._native_screen is None
+    assert _FakeXvfb.started[0].returncode == 0
+
+
+@pytest.mark.unit
+def test_native_profile_fails_before_any_lease_without_xvfb(monkeypatch):
+    transport, camoufox = _native_transport(monkeypatch)
+    monkeypatch.setattr(camoufox_runtime.shutil, "which", lambda name: None)
+    leases = MagicMock(return_value=None)
+    transport._proxy_provider = leases
+
+    with pytest.raises(RuntimeError, match="Xvfb is not installed"):
+        transport._start()
+
+    leases.assert_not_called()
+    camoufox.assert_not_called()
+    assert transport._native_screen is None
+
+
+@pytest.mark.unit
+def test_a_start_that_fails_after_the_screen_is_up_stops_the_screen(monkeypatch):
+    """Whatever fails after the screen started — a lease, the geo-IP lookup —
+    the screen goes with it, whether the start was a plain call or the
+    context manager's ``__enter__``."""
+    transport, camoufox = _native_transport(monkeypatch)
+    transport._proxy_provider = MagicMock(side_effect=RuntimeError("lease refused"))
+
+    with pytest.raises(RuntimeError, match="lease refused"):
+        transport._start()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0]
+
+    transport._proxy_provider = MagicMock(return_value=None)
+    with pytest.raises(RuntimeError, match="credential is invalid"):
+        transport.__enter__()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0]
+
+    # An interrupt is not an Exception: the screen goes all the same.
+    transport._proxy_provider = MagicMock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        transport._start()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0, 0]
+    camoufox.assert_not_called()
+
+
+class _OsWhoseReadFails:
+    """The os module, except that reading the pipe is interrupted."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def read(_fd, _size):
+        raise OSError("interrupted")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing", ["select", "read"])
+def test_a_xvfb_whose_display_number_cannot_be_read_is_stopped(monkeypatch, failing):
+    transport, camoufox = _native_transport(monkeypatch)
+    if failing == "select":
+        monkeypatch.setattr(
+            camoufox_runtime, "select",
+            SimpleNamespace(select=MagicMock(side_effect=OSError("interrupted"))),
+        )
+    else:
+        monkeypatch.setattr(camoufox_runtime, "os", _OsWhoseReadFails())
+    transport._proxy_provider = MagicMock(return_value=None)
+
+    with pytest.raises(OSError, match="interrupted"):
+        transport._start()
+
+    transport._proxy_provider.assert_not_called()
+    camoufox.assert_not_called()
+    assert _FakeXvfb.started[0].returncode == 0
+    assert transport._native_screen is None
+
+
+@pytest.mark.unit
+def test_a_silent_xvfb_is_stopped_and_fails_the_start(monkeypatch):
+    transport, camoufox = _native_transport(monkeypatch, xvfb=_SilentXvfb)
+    monkeypatch.setattr(camoufox_runtime, "XVFB_START_TIMEOUT_S", 0.2)
+    transport._proxy_provider = MagicMock(return_value=None)
+
+    with pytest.raises(RuntimeError, match="did not report a display"):
+        transport._start()
+
+    transport._proxy_provider.assert_not_called()
+    camoufox.assert_not_called()
+    assert _SilentXvfb.started[0].returncode == 0
+    assert transport._native_screen is None
+
+
+@pytest.mark.unit
+def test_the_widget_box_is_read_by_layout_and_only_once_it_is_there():
+    """A spinner, a missing root or a navigating page is no widget; a box is
+    four integers; anything unreadable is no widget."""
+
+    def page_with(value):
+        page = MagicMock()
+        if isinstance(value, Exception):
+            page.evaluate.side_effect = value
+        else:
+            page.evaluate.return_value = value
+        return page
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    for value in (None, "x", 7, {"x": None}, {"width": "wide"}, RuntimeError("navigating")):
+        transport._page = page_with(value)
+        assert transport._turnstile_widget_geometry() is None
+    transport._page = page_with({"x": "192.4", "y": 304, "width": 896, "height": 68.0})
+    assert transport._turnstile_widget_geometry() == (192, 304, 896, 68)
+    transport._page.evaluate.assert_called_once_with(camoufox_runtime._TURNSTILE_WIDGET_BOX_JS)
+
+
+@pytest.mark.unit
+def test_native_solve_waits_for_the_widget_to_settle_then_clicks_from_the_system(
+    monkeypatch, caplog,
+):
+    """No click while the spinner is up or the box just appeared; then one
+    pointer approach, a press and a release at the checkbox, in screen
+    coordinates; Playwright's own mouse is never used."""
+
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch)
+    # The site takes three more looks to answer the click, then the page is
+    # the content.
+    scripted = _NativeChallengePage(x=fake_input)
+    scripted.on_answer = lambda: setattr(scripted, "table", True)
+    scripted.answer_delay = 3
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+    times = _timed(fake_input)
+
+    with caplog.at_level("INFO"):
+        html = transport._solve_current_page()
+
+    assert "<table>" in html
+    # The click came a full settle after the box first showed, and only once
+    # the spinner was gone.
+    (press,) = [at for at, event in times if event == 4]
+    assert press - scripted.seen_at >= camoufox_runtime.NATIVE_WIDGET_SETTLE_S
+    assert scripted.looks > scripted.spinner_looks + 1
+    events = fake_input.call_args_list
+    # Eleven pointer moves, then the press and the release of button 1.
+    assert [call.args[1] for call in events] == [6] * 11 + [4, 5]
+    assert [call.args[2] for call in events[11:]] == [1, 1]
+    # The approach starts up and to the right of the checkbox, the last move
+    # lands on it: the viewport point plus the 51 px of browser chrome.
+    assert (events[0].kwargs["x"], events[0].kwargs["y"]) == (284, 439)
+    assert (events[10].kwargs["x"], events[10].kwargs["y"]) == (214, 389)
+    factory.assert_called_once_with(":77")
+    factory.return_value.close.assert_called_once_with()
+    scripted.page.mouse.click.assert_not_called()
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "passed"
+    assert verdict["clicks"] == 1
+    assert verdict["click_input"] == "system"
+    assert verdict["challenge_looped"] is False
+    assert transport.cf_challenges_passed == 1
+
+
+@pytest.mark.unit
+def test_system_click_scales_the_viewport_through_the_inner_screen_origin(monkeypatch):
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch)
+    scripted = _NativeChallengePage(
+        x=fake_input, origin={"x": 10, "y": 20.5, "scale": 2},
+    )
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    transport._system_click(214, 338)
+
+    factory.assert_called_once_with(":77")
+    last_motion = fake_input.call_args_list[10].kwargs
+    # (10 + 214) * 2 and (20.5 + 338) * 2, rounded.
+    assert (last_motion["x"], last_motion["y"]) == (448, 717)
+    scripted.page.mouse.click.assert_not_called()
+
+
+@pytest.mark.unit
+def test_a_system_click_that_cannot_reach_the_display_is_no_click(monkeypatch, caplog):
+    factory, fake_input = _install_x_mocks(
+        monkeypatch, display_error=OSError("cannot open display"),
+    )
+    _fast_native_solve(monkeypatch)
+    scripted = _NativeChallengePage(x=fake_input)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["clicks"] == 0
+    assert verdict["click_input"] == "system"
+    assert "Camoufox system click failed: OSError" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failing_sync", [12, 13])
+def test_a_click_that_fails_after_the_press_releases_the_button_once(
+    monkeypatch, failing_sync,
+):
+    """The twelfth sync follows the press and the thirteenth the release. Whichever
+    fails, the button ends released exactly once, the display is closed, and
+    no click is counted."""
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    display = factory.return_value
+    syncs = [
+        OSError("connection lost") if number == failing_sync else None
+        for number in range(1, 14)
+    ]
+
+    def sync():
+        value = syncs.pop(0)
+        if isinstance(value, Exception):
+            raise value
+
+    display.sync.side_effect = sync
+    _fast_native_solve(monkeypatch)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_WIDGET_SETTLE_S", 0.0)
+    scripted = _NativeChallengePage(x=fake_input, spinner_looks=0)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    assert transport._click_turnstile_on_screen() is False  # first sighting
+    assert transport._click_turnstile_on_screen() is False  # the failed click
+    assert syncs == []
+
+    # Every button event of the click: its code and its button.
+    events = [
+        (call.args[1], call.args[2])
+        for call in fake_input.call_args_list if call.args[1] in (4, 5)
+    ]
+    assert events == [(4, 1), (5, 1)]
+    display.close.assert_called_once_with()
+    assert transport._native_widget_seen_at is None
+
+
+@pytest.mark.unit
+def test_a_widget_seen_on_an_earlier_page_does_not_count_as_settled(monkeypatch):
+    """A solve that ends while the box is only being waited at leaves nothing
+    to the next one: the box has to settle again on the new page."""
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_WIDGET_SETTLE_S", 0.5)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 0.3)
+    for name in (
+        "SYSTEM_CLICK_STEP_SLEEP_S", "SYSTEM_CLICK_APPROACH_SLEEP_S",
+        "SYSTEM_CLICK_PRESS_SLEEP_S", "SYSTEM_CLICK_PAUSE_S",
+    ):
+        monkeypatch.setattr(camoufox_runtime, name, 0.0)
+    scripted = _NativeChallengePage(x=fake_input, spinner_looks=0)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    assert transport._solve_current_page() is None
+    assert scripted.seen_at is not None
+    # Longer than the settle, so a remembered sighting would be clicked at once.
+    time.sleep(0.55)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 0.2)
+    assert transport._solve_current_page() is None
+
+    fake_input.assert_not_called()
+    factory.assert_not_called()
+
+    # The wait restarts, it does not jam: with time enough the box is clicked.
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 1.5)
+    assert transport._solve_current_page() is None
+    presses = [call for call in fake_input.call_args_list if call.args[1] == 4]
+    assert len(presses) == 1
+    assert len(fake_input.call_args_list) == 13
+
+
+@pytest.mark.unit
+def test_the_loop_count_starts_over_with_every_fetch_attempt():
+    transport = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=1)
+    transport._page = MagicMock()
+    transport._navigate_with_one_manual_redirect = MagicMock()
+    transport._restart = MagicMock()
+    transport._attempt_main_challenges = 5
+    counts_at_solve = []
+
+    def solve():
+        counts_at_solve.append(transport._attempt_main_challenges)
+        transport._attempt_main_challenges += 1
+        if len(counts_at_solve) == 1:
+            transport._last_solve_failure = "cloudflare"
+            return None
+        return "<html><body><table><tr><td>x</td></tr></table></body></html>"
+
+    transport._solve_current_page = solve
+
+    assert transport.fetch("https://fbref.com/en/") is not None
+    assert counts_at_solve == [0, 0]
+
+
+@pytest.mark.unit
+def test_native_solve_leaves_a_spinner_that_never_becomes_a_widget_alone(monkeypatch, caplog):
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch)
+    scripted = _NativeChallengePage(x=fake_input, spinner_looks=10_000)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    fake_input.assert_not_called()
+    factory.assert_not_called()
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["clicks"] == 0
+    assert verdict["challenge_looped"] is False
+
+
+@pytest.mark.unit
+def test_native_solve_stops_when_the_site_answers_the_click_with_another_challenge(
+    monkeypatch, caplog,
+):
+    """The widget took the click and the main frame was answered 403 with a
+    challenge page again: the attempt ends at once as a refused one, with one
+    click, long before the native solve deadline."""
+
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    _fast_native_solve(monkeypatch, timeout=6.0)
+    scripted = _NativeChallengePage(x=fake_input)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+    # The page the warm-up opened is the first challenge.
+    _main_frame_challenge(transport, scripted.page)
+    # The site takes the click; two looks later the main frame is answered
+    # with a challenge page again. Until then nothing is a loop.
+    scripted.on_answer = lambda: _main_frame_challenge(transport, scripted.page)
+    scripted.answer_delay = 2
+
+    began = time.monotonic()
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+    assert time.monotonic() - began < 4.0
+    assert len(fake_input.call_args_list) == 13  # one click, no second one
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["clicks"] == 1
+    assert verdict["click_input"] == "system"
+    assert verdict["challenge_looped"] is True
+    assert verdict["document_statuses"] == [403, 403]
+    assert transport._last_solve_failure == "cloudflare"
+    assert transport.cf_challenges_failed == 1
+    assert transport._attempt_main_challenges == 2
+
+
+@pytest.mark.unit
+def test_only_the_main_frames_challenge_answers_are_counted():
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = MagicMock()
+    child = SimpleNamespace(
+        resource_type="document",
+        url="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/x",
+        redirected_from=None,
+        is_navigation_request=lambda: True,
+        frame=SimpleNamespace(url=""),
+    )
+    transport._note_document_status(
+        child, _Response(child, {"cf-mitigated": "challenge"}, status=403),
+    )
+    assert transport._attempt_main_challenges == 0
+    assert transport._attempt_document_statuses == [403]
+
+    def main_frame(status, mitigated, navigation=True):
+        request = SimpleNamespace(
+            resource_type="document", url="https://fbref.com/en/", redirected_from=None,
+            is_navigation_request=lambda: navigation, frame=transport._page.main_frame,
+        )
+        headers = {} if mitigated is None else {"cf-mitigated": mitigated}
+        transport._note_document_status(request, _Response(request, headers, status=status))
+
+    main_frame(403, "challenge", navigation=False)  # not the page itself
+    main_frame(403, None)
+    main_frame(503, "challenge")
+    main_frame(200, "challenge")
+    request = SimpleNamespace(  # the flow's own POST, refused
+        resource_type="xhr", url="https://fbref.com/cdn-cgi/challenge-platform/x",
+        redirected_from=None, is_navigation_request=lambda: True,
+        frame=transport._page.main_frame,
+    )
+    transport._note_document_status(
+        request, _Response(request, {"cf-mitigated": "challenge"}, status=403),
+    )
+    request = SimpleNamespace(  # a frame Playwright cannot name
+        resource_type="document", url="https://fbref.com/en/", redirected_from=None,
+        is_navigation_request=lambda: True, frame=None,
+    )
+    transport._note_document_status(
+        request, _Response(request, {"cf-mitigated": "challenge"}, status=403),
+    )
+    assert transport._attempt_main_challenges == 0
+    main_frame(403, "challenge")
+    main_frame(403, "Challenge")
+    assert transport._attempt_main_challenges == 2
+
+
+@pytest.mark.unit
+def test_the_production_solve_keeps_its_playwright_click_and_waits_out_a_loop(caplog):
+    """Without the native profile nothing changes: the click is Playwright's,
+    and a second challenge page after it does not end the attempt early."""
+
+    transport = CamoufoxFbrefTransport(geoip=False)
+    page = _interactive_challenge_page()
+    transport._page = page
+    transport.CF_SOLVE_TIMEOUT_S = 0.6
+    transport.POLL_INTERVAL_S = 0.05
+    transport._attempt_main_challenges = 1
+
+    def answer_again(*_args, **_kwargs):
+        if transport._attempt_main_challenges == 1:
+            _main_frame_challenge(transport, page)
+
+    page.mouse.click.side_effect = answer_again
+
+    began = time.monotonic()
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+    assert time.monotonic() - began >= 0.6
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["verdict"] == "cloudflare"
+    assert verdict["click_input"] == "playwright"
+    assert verdict["challenge_looped"] is False
+    assert verdict["clicks"] >= 1
+    assert transport._attempt_main_challenges == 2
+
+
+@pytest.mark.unit
+def test_a_stuck_production_challenge_names_the_playwright_click_input(caplog):
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._page = _stuck_challenge_page()
+    transport.CF_SOLVE_TIMEOUT_S = 0.2
+    transport.POLL_INTERVAL_S = 0.05
+
+    with caplog.at_level("INFO"):
+        assert transport._solve_current_page() is None
+
+    (verdict,) = _warmup_verdicts(caplog)
+    assert verdict["click_input"] == "playwright"
+    assert verdict["challenge_looped"] is False
