@@ -1617,10 +1617,10 @@ def _build_whoscored_partition_wave(
                         min_ratio=cfg.min_completeness_ratio,
                         label=f"{spec.table_name}[{k}]",
                     )
-                elif k in state and target_signals[k][1] > 0 and staged_cnt == 0:
+                elif target_signals[k][1] > 0 and staged_cnt == 0:
                     raise RuntimeError(
                         f"{spec.table_name}[{k}]: completeness guard refused empty stage "
-                        "for previously populated partition"
+                        "for partition with non-zero Bronze signal"
                     )
 
         def _apply_from_stage(apply_keys: List[Tuple[str, str]]) -> int:
@@ -2332,6 +2332,21 @@ def _eval_partition_group_with_oom_fallback(
                 totals[2] += int(s_rows[0][1] or 0)
                 totals[3] += int(s_rows[0][2] or 0)
                 totals[4] += int(s_rows[0][3] or 0)
+            pwhere = runner.partitions_where(
+                ("league", "season"),
+                keys,
+                column_types={"league": "varchar", "season": "varchar"},
+            )
+            null_gid = _run(
+                cur,
+                "SELECT COUNT(*), COUNT_IF(_silver_created_at IS NULL) "
+                f"FROM {SILVER_SCHEMA_FQN}.{table_meta.table_name} "
+                f"WHERE {pwhere} AND game_id IS NULL",
+            ) or [(0, 0)]
+            null_cnt = int(null_gid[0][0] or 0)
+            totals[1] += null_cnt
+            totals[3] += null_cnt
+            totals[4] += int(null_gid[0][1] or 0)
             return [(keys[0], (totals[0], totals[1], totals[2], totals[3], totals[4]))]
         raise
 
@@ -2738,6 +2753,7 @@ def reconcile_whoscored_silver_with_bronze(**context: Any) -> Dict[str, Any]:
                         null_created += null_ts_cnt
                         if s_cnt != b_cnt:
                             # ws2 tables read from frozen slice -> mismatch is always a defect.
+                            matched_wm = False
                             if table_meta.generation != "ws2" and s_cnt < b_cnt:
                                 wm = _query_silver_min_created_at_utc(
                                     cur, table_name, partition_key=pkey
@@ -2749,11 +2765,12 @@ def reconcile_whoscored_silver_with_bronze(**context: Any) -> Dict[str, Any]:
                                     watermark_utc=wm,
                                 ):
                                     concurrent_delta += b_cnt - s_cnt
-                                    continue
-                            problems.append(
-                                f"{table_name}[{pkey[0]}/{pkey[1]}]: "
-                                f"silver_rows={s_cnt} != expected_bronze_rows={b_cnt}"
-                            )
+                                    matched_wm = True
+                            if not matched_wm:
+                                problems.append(
+                                    f"{table_name}[{pkey[0]}/{pkey[1]}]: "
+                                    f"silver_rows={s_cnt} != expected_bronze_rows={b_cnt}"
+                                )
                         if d_cnt != s_cnt:
                             problems.append(
                                 f"{table_name}[{pkey[0]}/{pkey[1]}]: duplicate natural keys "

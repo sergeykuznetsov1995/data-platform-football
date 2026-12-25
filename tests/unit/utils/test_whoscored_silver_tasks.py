@@ -1177,6 +1177,8 @@ class TestReconciliationAndRevisionLog:
             if "MOD(MOD(game_id, 4)" not in sql and "COUNT(DISTINCT ROW(" in sql and not oom_once[0]:
                 oom_once[0] = True
                 raise RuntimeError("EXCEEDED_LOCAL_MEMORY_LIMIT")
+            if "AND game_id IS NULL" in sql:
+                return [(0, 0)]
             if "FROM iceberg.silver.whoscored_player_match_stats" in sql:
                 return [(250, 250, 0, 0)]
             return [(250,)]
@@ -1187,6 +1189,26 @@ class TestReconciliationAndRevisionLog:
         )
         assert res == [(p1, (1000, 1000, 1000, 0, 0))]
         assert any("MOD(MOD(game_id, 4) + 4, 4) = 3" in s for s in cur_oom.executed)
+        assert any("AND game_id IS NULL" in s for s in cur_oom.executed)
+
+        # Corrupted Silver row with NULL game_id MUST still be caught in Plan B fallback
+        oom_once_null = [False]
+
+        def oom_null_hook(sql: str, _):
+            if "MOD(MOD(game_id, 4)" not in sql and "COUNT(DISTINCT ROW(" in sql and not oom_once_null[0]:
+                oom_once_null[0] = True
+                raise RuntimeError("EXCEEDED_LOCAL_MEMORY_LIMIT")
+            if "AND game_id IS NULL" in sql:
+                return [(2, 1)]
+            if "FROM iceberg.silver.whoscored_player_match_stats" in sql:
+                return [(250, 250, 0, 0)]
+            return [(250,)]
+
+        cur_oom_null = _FakeCursor(hook=oom_null_hook)
+        res_null = mod._eval_partition_group_with_oom_fallback(
+            cur_oom_null, heavy, [p1], ws2_slice_table=mod.WS2_LATEST_SLICE_TABLE
+        )
+        assert res_null == [(p1, (1000, 1002, 1000, 2, 1))]
 
         # Missing live VIEW whoscored_player_profile_current must FAIL audit counters
         cur_view = _FakeCursor(
@@ -1403,3 +1425,81 @@ class TestReconciliationAndRevisionLog:
         ]
         assert len(leak_queries) == 12
         assert all("COUNT(*)" in q and "COUNT_IF(" not in q for q in leak_queries)
+
+    def test_empty_stage_blocked_after_crash_invalidated_state_and_wm_still_checks_dupes(
+        self, monkeypatch
+    ):
+        # 1) Retry after crash between DELETE and INSERT (k not in state, live_cnt=0):
+        # empty stage with non-zero target signal MUST fail completeness guard.
+        spec = mod.WHOSCORED_SILVER_TABLES_BY_NAME["whoscored_match_lineups"].spec
+        cfg = mod._build_source_config(max_batch=20)
+        pkey = ("ENG-Premier League", "2526")
+        cur_empty = _FakeCursor(
+            hook=lambda sql, _: (
+                [("whoscored_match_lineups",)]
+                if "information_schema.tables" in sql
+                else [("league", "varchar"), ("season", "varchar")]
+                if "information_schema.columns" in sql
+                else []
+            )
+        )
+        with pytest.raises(RuntimeError, match="refused empty stage"):
+            mod.build_whoscored_partitioned_table(
+                cur_empty,
+                cfg,
+                spec,
+                render_sql=lambda s, **kw: "SELECT 'ENG-Premier League' AS league, '2526' AS season",
+                signal_bundle=mod.PartitionedSignalBundle(
+                    signals={pkey: ("sig-new", 50)}, manifest_complete=True
+                ),
+                run_id="run__retry_empty",
+            )
+        assert not any("DELETE FROM iceberg.silver.whoscored_match_lineups" in s for s in cur_empty.executed)
+
+        # 2) Concurrent Bronze watermark match on non-ws2 partitioned table MUST still fail on dupes.
+        monkeypatch.setattr(
+            mod,
+            "whoscored_trino_cursor",
+            lambda **kw: _FakeCtx(
+                _FakeCursor(
+                    hook=lambda sql, _: (
+                        [(1,)]
+                        if "slice_run_id =" in sql
+                        else [(0,)]
+                        if "WHERE league IS NULL OR league = '' OR season IS NULL OR season = ''" in sql
+                        else [("2026-12-25 07:45:00",)]
+                        if "MIN(_silver_created_at)" in sql
+                        else [(10,)]
+                        if "_ingested_at <=" in sql
+                        else [(0, 0)]
+                        if "offside_nulls" in sql
+                        else [(0, 0, 0)]
+                        if "v8_parser_rows" in sql
+                        else [("VIEW",)]
+                        if "information_schema.tables" in sql
+                        else [(10, 10, 0, 0)]
+                        if "FROM iceberg.silver." in sql
+                        else [(10,)]
+                    )
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            mod,
+            "_collect_table_partitions",
+            lambda cur, meta, **kw: [pkey],
+        )
+        orig_eval = mod._eval_partition_group_with_oom_fallback
+
+        def fake_eval(cur, table_meta, keys, **kw):
+            if table_meta.table_name == "whoscored_schedule":
+                # bronze=12 (2 appended concurrently), silver=10, distinct=9 (1 DUPLICATE!)
+                return [(pkey, (12, 10, 9, 0, 0))]
+            return orig_eval(cur, table_meta, keys, **kw)
+
+        monkeypatch.setattr(mod, "_eval_partition_group_with_oom_fallback", fake_eval)
+        with pytest.raises(Exception, match="whoscored_schedule.*duplicate natural keys"):
+            mod.reconcile_whoscored_silver_with_bronze(
+                params={"leagues": ["ENG-Premier League"], "seasons": ["2526"]},
+                dag_run=SimpleNamespace(run_id="r_wm_dupe"),
+            )
