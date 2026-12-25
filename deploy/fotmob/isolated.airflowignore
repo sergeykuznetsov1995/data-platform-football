@@ -76,3 +76,7 @@
 # v2.14 (24.12.2026, #2830): новый чужой для изолята FotMob даг — dag_transform_sofascore_silver
 # (Silver SofaScore Charter §8, живёт на общем scheduler, не в изоляте). Дописано append-ом.
 ^dag_transform_sofascore_silver\.py$
+
+# v2.15 (25.12.2026, #2867): новый чужой для изолята FotMob даг — dag_transform_whoscored_silver
+# (Silver WhoScored Charter §8, живёт на общем scheduler, не в изоляте). Дописано append-ом.
+^dag_transform_whoscored_silver\.py$
