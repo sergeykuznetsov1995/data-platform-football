@@ -1267,6 +1267,51 @@ def _extract_source_observed_at_us(cap_val: Any) -> int:
         return _TS_MISSING
 
 
+_DEFAULT_PARQUET_BYTE_THRESHOLD = 4 * 1024 * 1024
+_DEFAULT_SMALL_BUF_MAX_BYTES = 16 * 1024 * 1024
+_DEFAULT_TARGET_BATCH_BYTES = 4 * 1024 * 1024
+_STORED_BATCH_PROBE_BYTE_THRESHOLD = 4 * 1024 * 1024
+_STORED_BATCH_PROBE_GROUP_MAX_BYTES = 16 * 1024 * 1024
+_STORED_BATCH_PROBE_GROUP_MAX_FILES = 64
+
+
+def _group_probe_tasks(
+    tasks: Sequence[Any],
+    *,
+    byte_threshold: int,
+    max_group_bytes: int,
+    max_group_files: int,
+) -> list[list[Any]]:
+    """Group small Iceberg tasks together while isolating large files for probe scans."""
+    groups: list[list[Any]] = []
+    current_group: list[Any] = []
+    current_bytes = 0
+    for task in tasks:
+        file_bytes = int(getattr(getattr(task, "file", None), "file_size_in_bytes", 0) or 0)
+        if byte_threshold > 0 and file_bytes >= byte_threshold:
+            if current_group:
+                groups.append(current_group)
+                current_group = []
+                current_bytes = 0
+            groups.append([task])
+            continue
+        if (
+            current_group
+            and (
+                len(current_group) >= max_group_files
+                or (max_group_bytes > 0 and current_bytes + file_bytes > max_group_bytes)
+            )
+        ):
+            groups.append(current_group)
+            current_group = []
+            current_bytes = 0
+        current_group.append(task)
+        current_bytes += file_bytes
+    if current_group:
+        groups.append(current_group)
+    return groups
+
+
 def stream_pyiceberg_tasks(
     target: Any,
     tasks: Sequence[Any],
@@ -1276,8 +1321,11 @@ def stream_pyiceberg_tasks(
     check_fn: Optional[Callable[[], Any]] = None,
     batch_size: int = 32_768,
     parquet_row_threshold: int = 50_000,
+    parquet_byte_threshold: int = _DEFAULT_PARQUET_BYTE_THRESHOLD,
+    small_buf_max_bytes: int = _DEFAULT_SMALL_BUF_MAX_BYTES,
+    target_batch_bytes: int = _DEFAULT_TARGET_BATCH_BYTES,
 ) -> Iterator[pa.RecordBatch]:
-    """Stream Iceberg FileScanTasks with ParquetFile row-batch bounding on large files."""
+    """Stream Iceberg FileScanTasks with ParquetFile row/byte-bounded batching."""
     if not tasks or not present:
         return
 
@@ -1332,18 +1380,24 @@ def stream_pyiceberg_tasks(
     projected_field_ids = arrow_scan._projected_field_ids
 
     small_buf: list[Any] = []
+    small_buf_bytes = 0
 
     def _flush_small_buf() -> Iterator[pa.RecordBatch]:
+        nonlocal small_buf_bytes
         if not small_buf:
             return
         batch_tasks = list(small_buf)
         small_buf.clear()
+        small_buf_bytes = 0
         if check_fn is not None:
             check_fn()
-        for batch in arrow_scan.to_record_batches(batch_tasks):
-            if check_fn is not None:
-                check_fn()
-            yield batch
+        try:
+            for batch in arrow_scan.to_record_batches(batch_tasks):
+                if check_fn is not None:
+                    check_fn()
+                yield batch
+        finally:
+            pa.default_memory_pool().release_unused()
 
     try:
         for task in tasks:
@@ -1364,16 +1418,27 @@ def stream_pyiceberg_tasks(
                 if can_stream_parquet
                 else False
             )
+            record_count = int(getattr(dfile, "record_count", 0) or 0)
+            file_bytes = int(getattr(dfile, "file_size_in_bytes", 0) or 0)
             use_parquet_stream = (
                 can_stream_parquet
                 and (not has_deletes or only_pos_deletes)
                 and is_parquet
                 and (
                     parquet_row_threshold <= 0
-                    or int(getattr(dfile, "record_count", 0) or 0) >= parquet_row_threshold
+                    or record_count >= parquet_row_threshold
+                    or (parquet_byte_threshold > 0 and file_bytes >= parquet_byte_threshold)
                 )
             )
             if use_parquet_stream:
+                effective_batch_size = batch_size
+                if target_batch_bytes > 0 and record_count > 0 and file_bytes > 0:
+                    avg_row_bytes = file_bytes / record_count
+                    if avg_row_bytes > 0:
+                        effective_batch_size = min(
+                            batch_size,
+                            max(16, int(target_batch_bytes / avg_row_bytes)),
+                        )
                 yield from _flush_small_buf()
                 if check_fn is not None:
                     check_fn()
@@ -1434,7 +1499,7 @@ def stream_pyiceberg_tasks(
                     )
                     next_index = 0
                     for current_batch in pf.iter_batches(
-                        batch_size=batch_size,
+                        batch_size=effective_batch_size,
                         columns=file_cols,
                         use_threads=False,
                     ):
@@ -1475,8 +1540,17 @@ def stream_pyiceberg_tasks(
                     yield batch
                 pa.default_memory_pool().release_unused()
             else:
+                if (
+                    small_buf
+                    and small_buf_max_bytes > 0
+                    and small_buf_bytes + file_bytes > small_buf_max_bytes
+                ):
+                    yield from _flush_small_buf()
                 small_buf.append(task)
-                if len(small_buf) >= 64:
+                small_buf_bytes += file_bytes
+                if len(small_buf) >= 64 or (
+                    small_buf_max_bytes > 0 and small_buf_bytes >= small_buf_max_bytes
+                ):
                     yield from _flush_small_buf()
         yield from _flush_small_buf()
     finally:
@@ -3597,16 +3671,73 @@ class FotMobRepository:
             if "_target_batch_id" not in types:
                 raise RuntimeError(f"{table}: cannot reconcile without _target_batch_id")
             projection = ("_target_batch_id", *columns)
+            available = {field.name for field in target.schema().fields}
+            present = tuple(dict.fromkeys(col for col in projection if col in available))
+            probe_cols = ("_target_batch_id",)
+            need_two_phase = len(present) > 1
             for offset in range(0, len(batches), 500):
                 chunk = list(batches[offset : offset + 500])
-                for row in self._pyiceberg_scan_filtered(
-                    table,
-                    projection,
-                    row_filter=In("_target_batch_id", chunk),
+                chunk_filter = In("_target_batch_id", chunk)
+                self._check_writer_read_authority()
+                tasks = list(
+                    target.scan(
+                        row_filter=chunk_filter,
+                        selected_fields=probe_cols if need_two_phase else present,
+                    ).plan_files()
+                )
+                if not tasks:
+                    continue
+                if need_two_phase:
+                    chunk_set = set(chunk)
+                    probe_groups = _group_probe_tasks(
+                        tasks,
+                        byte_threshold=_STORED_BATCH_PROBE_BYTE_THRESHOLD,
+                        max_group_bytes=_STORED_BATCH_PROBE_GROUP_MAX_BYTES,
+                        max_group_files=_STORED_BATCH_PROBE_GROUP_MAX_FILES,
+                    )
+                    hit_tasks: list[Any] = []
+                    hit_batches: set[str] = set()
+                    for group in probe_groups:
+                        group_matched = False
+                        for batch in stream_pyiceberg_tasks(
+                            target,
+                            group,
+                            probe_cols,
+                            row_filter=chunk_filter,
+                            check_fn=self._check_writer_read_authority,
+                        ):
+                            if batch.num_rows == 0:
+                                continue
+                            for raw_bid in batch.column("_target_batch_id").to_pylist():
+                                if raw_bid is None:
+                                    continue
+                                bid_str = str(raw_bid)
+                                if bid_str in chunk_set:
+                                    group_matched = True
+                                    hit_batches.add(bid_str)
+                        if group_matched:
+                            hit_tasks.extend(group)
+                    if not hit_tasks:
+                        continue
+                    read_tasks = hit_tasks
+                    read_filter = In("_target_batch_id", sorted(hit_batches))
+                else:
+                    read_tasks = tasks
+                    read_filter = chunk_filter
+                for batch in stream_pyiceberg_tasks(
+                    target,
+                    read_tasks,
+                    present,
+                    row_filter=read_filter,
+                    check_fn=self._check_writer_read_authority,
                 ):
-                    batch = str(row.pop("_target_batch_id"))
-                    if batch in stored:
-                        stored[batch].append({col: row.get(col) for col in columns})
+                    if batch.num_rows == 0:
+                        continue
+                    for row in batch.to_pylist():
+                        batch = str(row.pop("_target_batch_id"))
+                        if batch in stored:
+                            stored[batch].append({col: row.get(col) for col in columns})
+                self._check_writer_read_authority()
             return stored, types
 
         manager_getter = getattr(self.writer, "_get_trino_manager", None)
