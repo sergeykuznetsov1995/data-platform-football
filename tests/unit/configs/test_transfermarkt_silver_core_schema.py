@@ -99,7 +99,6 @@ RETIRED_SILVER_SQL = (
     'transfermarkt_player_attribute_observations_v2.sql',
     'transfermarkt_player_attributes_v2.sql',
     'transfermarkt_player_contract_observations_v2.sql',
-    'transfermarkt_players.sql',
     'transfermarkt_player_team_season_assignment_v2.sql',
     'transfermarkt_player_xref_global_v2.sql',
     'transfermarkt_squad_memberships_v2.sql',
@@ -414,6 +413,10 @@ def test_every_yaml_field_covered_by_tsv(assignment_rows, tables):
 def test_retired_legacy_sql_and_silver_openmetadata_deleted():
     present_sql = [name for name in RETIRED_SILVER_SQL if (SILVER_SQL_DIR / name).exists()]
     assert present_sql == [], f'Retired Transfermarkt Silver SQL still present: {present_sql}'
+    # Charter §8 transfermarkt_players.sql (re-created in C2 #2849) must not read legacy bronze.transfermarkt_players
+    players_sql = SILVER_SQL_DIR / 'transfermarkt_players.sql'
+    if players_sql.exists():
+        assert 'iceberg.bronze.transfermarkt_players' not in players_sql.read_text(encoding='utf-8').lower()
     present_om = sorted(p.name for p in OPENMETADATA_DIR.glob('silver_transfermarkt_*.yaml'))
     assert present_om == [], f'Retired Transfermarkt Silver OpenMetadata YAMLs still present: {present_om}'
     # Gold OpenMetadata YAML must stay intact (#2676)
