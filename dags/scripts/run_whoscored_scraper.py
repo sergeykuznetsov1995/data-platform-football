@@ -1916,11 +1916,9 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
     from scrapers.whoscored.transport import (
         BROWSER_TIMEOUT_MS_ENV,
         DIRECT_BROWSER_ATTEMPTS_ENV,
-        DIRECT_CF_ROTATIONS_ENV,
         HISTORY_STATE_PATH_ENV,
         POOL_CHALLENGE_ROTATION_ENV,
         PROXY_START_OFFSET_ENV,
-        SKIP_BROWSER_FOR_ROTATION_CANDIDATES_ENV,
     )
 
     index, count = worker
@@ -1938,10 +1936,6 @@ def _run_history_chunk(args, service_cls, report, repository, checkpoint, worker
         env_updates[BROWSER_TIMEOUT_MS_ENV] = "45000"
     if not os.environ.get(DIRECT_BROWSER_ATTEMPTS_ENV):
         env_updates[DIRECT_BROWSER_ATTEMPTS_ENV] = "1"
-    if not os.environ.get(DIRECT_CF_ROTATIONS_ENV):
-        env_updates[DIRECT_CF_ROTATIONS_ENV] = "5"
-    if not os.environ.get(SKIP_BROWSER_FOR_ROTATION_CANDIDATES_ENV):
-        env_updates[SKIP_BROWSER_FOR_ROTATION_CANDIDATES_ENV] = "1"
     if count > 1:
         # Pool lines j with j % count == index belong to this worker only,
         # rotation included; the start line moves between runs without pinning.
