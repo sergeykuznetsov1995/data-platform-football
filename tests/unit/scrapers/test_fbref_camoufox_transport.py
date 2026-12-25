@@ -4932,11 +4932,12 @@ _SHELL_HTML = (
 class _NativeChallengePage:
     """The interstitial as the native solve reads it, scripted from Python.
 
-    ``x`` is the recorded screen input. Once it holds a button press the
-    widget is gone. ``on_answer`` runs once, the first time the table flag is
-    read after that press: it is what the site did with the click. ``table``
-    then decides what the page shows. ``looks`` counts widget-box reads; the
-    first ``spinner_looks`` of them see no widget.
+    ``x`` is the recorded screen input, with the time of each event. Once it
+    holds a button press the widget is gone. ``on_answer`` is what the site did
+    with the click; it runs after ``answer_delay`` further reads of the table
+    flag, so the solve waits for it. ``table`` then decides what the page
+    shows. ``looks`` counts widget-box reads: the first ``spinner_looks`` see
+    no widget; ``seen_at`` is when the widget's box was first returned.
     """
 
     def __init__(self, *, x=None, box=_WIDGET_BOX, origin=None, spinner_looks=2):
@@ -4945,8 +4946,10 @@ class _NativeChallengePage:
         self.origin = origin or {"x": 0, "y": 51, "scale": 1}
         self.spinner_looks = spinner_looks
         self.looks = 0
+        self.seen_at = None
         self.table = False
         self.on_answer = None
+        self.answer_delay = 0
         self.page = MagicMock()
         self.page.frames = [SimpleNamespace(url="https://fbref.com/en/")]
         self.page.title.return_value = "Just a moment..."
@@ -4963,15 +4966,32 @@ class _NativeChallengePage:
             self.looks += 1
             if self.looks <= self.spinner_looks or self.pressed():
                 return None
+            if self.seen_at is None:
+                self.seen_at = time.monotonic()
             return self.box
         if script == camoufox_runtime._VIEWPORT_SCREEN_ORIGIN_JS:
             return self.origin
         if script == "!!document.querySelector('table')":
             if self.pressed() and self.on_answer is not None:
-                self.on_answer, on_answer = None, self.on_answer
-                on_answer()
+                if self.answer_delay > 0:
+                    self.answer_delay -= 1
+                else:
+                    self.on_answer, on_answer = None, self.on_answer
+                    on_answer()
             return self.table
         return True
+
+
+def _timed(fake_input):
+    """The time of every screen event, next to the event itself."""
+
+    times = []
+
+    def record(*args, **kwargs):
+        times.append((time.monotonic(), args[1]))
+
+    fake_input.side_effect = record
+    return times
 
 
 def _main_frame_challenge(transport, page):
@@ -5076,6 +5096,45 @@ def test_native_profile_fails_before_any_lease_without_xvfb(monkeypatch):
 
 
 @pytest.mark.unit
+def test_a_start_that_fails_after_the_screen_is_up_stops_the_screen(monkeypatch):
+    """Whatever fails after the screen started — a lease, the geo-IP lookup —
+    the screen goes with it, whether the start was a plain call or the
+    context manager's ``__enter__``."""
+    transport, camoufox = _native_transport(monkeypatch)
+    transport._proxy_provider = MagicMock(side_effect=RuntimeError("lease refused"))
+
+    with pytest.raises(RuntimeError, match="lease refused"):
+        transport._start()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0]
+
+    transport._proxy_provider = MagicMock(return_value=None)
+    with pytest.raises(RuntimeError, match="credential is invalid"):
+        transport.__enter__()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0]
+    camoufox.assert_not_called()
+
+
+@pytest.mark.unit
+def test_a_xvfb_whose_display_number_cannot_be_read_is_stopped(monkeypatch):
+    transport, camoufox = _native_transport(monkeypatch)
+    monkeypatch.setattr(
+        camoufox_runtime, "select",
+        SimpleNamespace(select=MagicMock(side_effect=OSError("interrupted"))),
+    )
+    transport._proxy_provider = MagicMock(return_value=None)
+
+    with pytest.raises(OSError, match="interrupted"):
+        transport._start()
+
+    transport._proxy_provider.assert_not_called()
+    camoufox.assert_not_called()
+    assert _FakeXvfb.started[0].returncode == 0
+    assert transport._native_screen is None
+
+
+@pytest.mark.unit
 def test_a_silent_xvfb_is_stopped_and_fails_the_start(monkeypatch):
     transport, camoufox = _native_transport(monkeypatch, xvfb=_SilentXvfb)
     monkeypatch.setattr(camoufox_runtime, "XVFB_START_TIMEOUT_S", 0.2)
@@ -5122,18 +5181,26 @@ def test_native_solve_waits_for_the_widget_to_settle_then_clicks_from_the_system
 
     factory, fake_input = _install_x_mocks(monkeypatch)
     _fast_native_solve(monkeypatch)
-    # The site accepts the click: the widget goes and the page is the content.
+    # The site takes three more looks to answer the click, then the page is
+    # the content.
     scripted = _NativeChallengePage(x=fake_input)
     scripted.on_answer = lambda: setattr(scripted, "table", True)
+    scripted.answer_delay = 3
     transport = CamoufoxFbrefTransport(geoip=False)
     transport.POLL_INTERVAL_S = 0.05
     transport._native_screen = SimpleNamespace(display=":77")
     transport._page = scripted.page
+    times = _timed(fake_input)
 
     with caplog.at_level("INFO"):
         html = transport._solve_current_page()
 
     assert "<table>" in html
+    # The click came a full settle after the box first showed, and only once
+    # the spinner was gone.
+    (press,) = [at for at, event in times if event == 4]
+    assert press - scripted.seen_at >= camoufox_runtime.NATIVE_WIDGET_SETTLE_S
+    assert scripted.looks > scripted.spinner_looks + 1
     events = fake_input.call_args_list
     # Eleven pointer moves, then the press and the release of button 1.
     assert [call.args[1] for call in events] == [6] * 11 + [4, 5]
@@ -5149,6 +5216,7 @@ def test_native_solve_waits_for_the_widget_to_settle_then_clicks_from_the_system
     assert verdict["verdict"] == "passed"
     assert verdict["clicks"] == 1
     assert verdict["click_input"] == "system"
+    assert verdict["challenge_looped"] is False
     assert transport.cf_challenges_passed == 1
 
 
@@ -5195,6 +5263,89 @@ def test_a_system_click_that_cannot_reach_the_display_is_no_click(monkeypatch, c
 
 
 @pytest.mark.unit
+def test_a_click_that_fails_after_the_press_still_releases_the_button(monkeypatch):
+    """The twelfth sync is the one after the press: it fails, the button is
+    released anyway, the display is closed, and no click is counted."""
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    display = factory.return_value
+    syncs = [None] * 11 + [OSError("connection lost"), OSError("connection lost")]
+
+    def sync():
+        value = syncs.pop(0)
+        if isinstance(value, Exception):
+            raise value
+
+    display.sync.side_effect = sync
+    _fast_native_solve(monkeypatch)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_WIDGET_SETTLE_S", 0.0)
+    scripted = _NativeChallengePage(x=fake_input, spinner_looks=0)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    assert transport._click_turnstile_on_screen() is False  # first sighting
+    assert transport._click_turnstile_on_screen() is False  # the failed click
+    assert syncs == []
+
+    events = [call.args[1] for call in fake_input.call_args_list]
+    assert events[-2:] == [4, 5] and events.count(4) == 1
+    display.close.assert_called_once_with()
+    assert transport._native_widget_seen_at is None
+
+
+@pytest.mark.unit
+def test_a_widget_seen_on_an_earlier_page_does_not_count_as_settled(monkeypatch):
+    """A solve that ends while the box is only being waited at leaves nothing
+    to the next one: the box has to settle again on the new page."""
+    factory, fake_input = _install_x_mocks(monkeypatch)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_WIDGET_SETTLE_S", 0.5)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 0.3)
+    for name in (
+        "SYSTEM_CLICK_STEP_SLEEP_S", "SYSTEM_CLICK_APPROACH_SLEEP_S",
+        "SYSTEM_CLICK_PRESS_SLEEP_S", "SYSTEM_CLICK_PAUSE_S",
+    ):
+        monkeypatch.setattr(camoufox_runtime, name, 0.0)
+    scripted = _NativeChallengePage(x=fake_input, spinner_looks=0)
+    transport = CamoufoxFbrefTransport(geoip=False)
+    transport.POLL_INTERVAL_S = 0.05
+    transport._native_screen = SimpleNamespace(display=":77")
+    transport._page = scripted.page
+
+    assert transport._solve_current_page() is None
+    assert scripted.seen_at is not None
+    # Longer than the settle, so a remembered sighting would be clicked at once.
+    time.sleep(0.55)
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 0.2)
+    assert transport._solve_current_page() is None
+
+    fake_input.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.unit
+def test_the_loop_count_starts_over_with_every_fetch_attempt():
+    transport = CamoufoxFbrefTransport(geoip=False, max_proxy_rotations=1)
+    transport._page = MagicMock()
+    transport._navigate_with_one_manual_redirect = MagicMock()
+    transport._restart = MagicMock()
+    transport._attempt_main_challenges = 5
+    counts_at_solve = []
+
+    def solve():
+        counts_at_solve.append(transport._attempt_main_challenges)
+        transport._attempt_main_challenges += 1
+        if len(counts_at_solve) == 1:
+            transport._last_solve_failure = "cloudflare"
+            return None
+        return "<html><body><table><tr><td>x</td></tr></table></body></html>"
+
+    transport._solve_current_page = solve
+
+    assert transport.fetch("https://fbref.com/en/") is not None
+    assert counts_at_solve == [0, 0]
+
+
+@pytest.mark.unit
 def test_native_solve_leaves_a_spinner_that_never_becomes_a_widget_alone(monkeypatch, caplog):
     factory, fake_input = _install_x_mocks(monkeypatch)
     _fast_native_solve(monkeypatch)
@@ -5232,13 +5383,16 @@ def test_native_solve_stops_when_the_site_answers_the_click_with_another_challen
     transport._page = scripted.page
     # The page the warm-up opened is the first challenge.
     _main_frame_challenge(transport, scripted.page)
-    # The site takes the click and answers the new navigation with a challenge.
+    # The site takes the click; two looks later the main frame is answered
+    # with a challenge page again. Until then nothing is a loop.
     scripted.on_answer = lambda: _main_frame_challenge(transport, scripted.page)
+    scripted.answer_delay = 2
 
     began = time.monotonic()
     with caplog.at_level("INFO"):
         assert transport._solve_current_page() is None
     assert time.monotonic() - began < 4.0
+    assert len(fake_input.call_args_list) == 13  # one click, no second one
 
     (verdict,) = _warmup_verdicts(caplog)
     assert verdict["verdict"] == "cloudflare"
@@ -5267,14 +5421,23 @@ def test_only_the_main_frames_challenge_answers_are_counted():
     )
     assert transport._attempt_main_challenges == 0
     assert transport._attempt_document_statuses == [403]
-    _main_frame_challenge(transport, transport._page)
-    assert transport._attempt_main_challenges == 1
-    request = SimpleNamespace(
-        resource_type="document", url="https://fbref.com/en/", redirected_from=None,
-        is_navigation_request=lambda: True, frame=transport._page.main_frame,
-    )
-    transport._note_document_status(request, _Response(request, {}, status=200))
-    assert transport._attempt_main_challenges == 1
+
+    def main_frame(status, mitigated, navigation=True):
+        request = SimpleNamespace(
+            resource_type="document", url="https://fbref.com/en/", redirected_from=None,
+            is_navigation_request=lambda: navigation, frame=transport._page.main_frame,
+        )
+        headers = {} if mitigated is None else {"cf-mitigated": mitigated}
+        transport._note_document_status(request, _Response(request, headers, status=status))
+
+    main_frame(403, "challenge", navigation=False)  # not the page itself
+    main_frame(403, None)
+    main_frame(503, "challenge")
+    main_frame(200, "challenge")
+    assert transport._attempt_main_challenges == 0
+    main_frame(403, "challenge")
+    main_frame(403, "Challenge")
+    assert transport._attempt_main_challenges == 2
 
 
 @pytest.mark.unit

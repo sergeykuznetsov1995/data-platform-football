@@ -286,18 +286,22 @@ class NativeInputScreen:
         os.close(write_fd)
         chunks: list[bytes] = []
         try:
-            deadline = time.monotonic() + XVFB_START_TIMEOUT_S
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                ready, _, _ = select.select([read_fd], [], [], remaining)
-                if not ready:
-                    break
-                chunk = os.read(read_fd, 16)
-                chunks.append(chunk)
-                if not chunk or b"\n" in chunk:
-                    break
+            try:
+                deadline = time.monotonic() + XVFB_START_TIMEOUT_S
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    ready, _, _ = select.select([read_fd], [], [], remaining)
+                    if not ready:
+                        break
+                    chunk = os.read(read_fd, 16)
+                    chunks.append(chunk)
+                    if not chunk or b"\n" in chunk:
+                        break
+            except BaseException:
+                self.stop()
+                raise
         finally:
             os.close(read_fd)
         number = b"".join(chunks).decode("ascii", "replace").strip()
@@ -336,11 +340,14 @@ _TURNSTILE_WIDGET_BOX_JS = """() => {
   for (const el of root.querySelectorAll('div')) {
     const r = el.getBoundingClientRect();
     if (r.width < 200 || r.height < 55 || r.height > 80) continue;
+    // The widget's words sit in a frame the page cannot read: a box with
+    // text of its own is something else.
+    if ((el.innerText || '').trim()) continue;
     const spinner = Array.from(el.querySelectorAll('div')).some((child) => {
       const c = child.getBoundingClientRect();
       return c.width > 0 && c.width <= 32 && c.height > 0 && c.height <= 32;
     });
-    if (spinner) return null;
+    if (spinner) continue;
     return {x: r.x, y: r.y, width: r.width, height: r.height};
   }
   return null;
@@ -1268,6 +1275,15 @@ class CamoufoxFbrefTransport:
         return self._launch_profile_name
 
     def _start(self) -> None:
+        """Start a browser. The native profile's own screen never outlives a
+        start that failed, whoever called it."""
+        try:
+            self._start_browser()
+        except BaseException:
+            self._stop_native_screen()
+            raise
+
+    def _start_browser(self) -> None:
         # Headers are fingerprint facts from one exact browser/proxy session.
         # Never let a restart hand an old session's headers to a fresh cookie.
         self._browser_navigation_headers = {}
@@ -1561,6 +1577,7 @@ class CamoufoxFbrefTransport:
     def _start_native_screen(self, size) -> None:
         """The session's own X screen for profile ``native`` (#2842)."""
 
+        self._stop_native_screen()
         screen = NativeInputScreen(size=size)
         try:
             screen.start()
@@ -1603,8 +1620,8 @@ class CamoufoxFbrefTransport:
                     logger.exception("Camoufox emergency teardown kill failed")
                 self._clear_inflight_tracking(charge_unobserved=True)
                 self._browser = self._context = self._page = None
-                self._cleanup_browser_environment()
                 self._stop_native_screen()
+                self._cleanup_browser_environment()
                 self._clear_request_callback_tracking()
                 raise self._browser_finalize_error
         # Any request that produced no finished/failed callback may have
@@ -1612,8 +1629,8 @@ class CamoufoxFbrefTransport:
         # remainder before allowing a restart to reuse capacity.
         self._clear_inflight_tracking(charge_unobserved=True)
         self._cm = self._browser = self._context = self._page = None
-        self._cleanup_browser_environment()
         self._stop_native_screen()
+        self._cleanup_browser_environment()
         self._clear_request_callback_tracking()
         # A retry may finish the physical cleanup, but the original failed
         # boundary must still reach FBrefFetcher. It is what prevents lease
@@ -3499,6 +3516,10 @@ class CamoufoxFbrefTransport:
             or now - self._native_widget_seen_at < NATIVE_WIDGET_SETTLE_S
         ):
             return False
+        # Clicked or not, the next click waits for the box again: a widget
+        # that is still there must not be hammered poll after poll.
+        self._native_widget_seen_at = None
+        self._native_widget_geometry = None
         try:
             self._system_click(
                 geometry[0] + TURNSTILE_CHECKBOX_OFFSET_PX,
@@ -3507,9 +3528,6 @@ class CamoufoxFbrefTransport:
         except Exception as e:  # noqa: BLE001 — the X connection can fail
             logger.warning("Camoufox system click failed: %s", type(e).__name__)
             return False
-        # Should the widget stay, the next click waits for its box again.
-        self._native_widget_seen_at = None
-        self._native_widget_geometry = None
         return True
 
     def _system_click(self, x: float, y: float) -> None:
@@ -3545,10 +3563,19 @@ class CamoufoxFbrefTransport:
                 time.sleep(SYSTEM_CLICK_STEP_SLEEP_S)
             time.sleep(SYSTEM_CLICK_PAUSE_S)
             xtest.fake_input(display, X.ButtonPress, 1)
-            display.sync()
-            time.sleep(SYSTEM_CLICK_PRESS_SLEEP_S)
-            xtest.fake_input(display, X.ButtonRelease, 1)
-            display.sync()
+            try:
+                display.sync()
+                time.sleep(SYSTEM_CLICK_PRESS_SLEEP_S)
+                xtest.fake_input(display, X.ButtonRelease, 1)
+                display.sync()
+            except BaseException:
+                # A button left pressed turns the next approach into a drag.
+                try:
+                    xtest.fake_input(display, X.ButtonRelease, 1)
+                    display.sync()
+                except Exception:  # noqa: BLE001 — the first failure stands
+                    pass
+                raise
         finally:
             display.close()
 
@@ -3565,6 +3592,9 @@ class CamoufoxFbrefTransport:
         """
         self._last_solve_failure = None
         self._last_solve_diagnostics = None
+        # A widget seen on an earlier page does not count as settled here.
+        self._native_widget_seen_at = None
+        self._native_widget_geometry = None
         started = time.monotonic()
         # A solve on the session's own screen waits for the widget and for the
         # site's answer to the click (#2842).
@@ -3625,6 +3655,7 @@ class CamoufoxFbrefTransport:
                         "has_table": True,
                         "solve_seconds": round(time.monotonic() - started, 1),
                         "click_input": self._click_input(),
+                        "challenge_looped": False,
                     }
                     self._log_warmup_verdict("passed", page_alive=True)
                     return html
