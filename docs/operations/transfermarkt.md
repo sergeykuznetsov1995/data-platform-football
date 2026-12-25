@@ -40,7 +40,7 @@
 | [dag_ingest_transfermarkt_referees](../../dags/dag_ingest_transfermarkt_referees.py) | `0 6 * * 0` |
 | [dag_backfill_transfermarkt_referees](../../dags/dag_backfill_transfermarkt_referees.py) | история судей |
 | [dag_dq_transfermarkt_referees](../../dags/dag_dq_transfermarkt_referees.py) | `0 1 * * *`, только чтение |
-| [dag_transform_transfermarkt_silver](../../dags/dag_transform_transfermarkt_silver.py) | Silver заморожен (#2676) |
+| [dag_transform_transfermarkt_silver](../../dags/dag_transform_transfermarkt_silver.py) | Charter §8 (16 таблиц Волны 1, `45 6 * * *` UTC, на паузе до пилота #2851) |
 
 - Основной цикл: `wait_for_cycle_inputs` до часа ждёт `captures.json`, затем `run_bronze_cycle`
   сверяет цели с реестром, проверяет квитанции и пишет в Bronze. Пропуск страницы, отказ сайта или

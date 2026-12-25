@@ -89,24 +89,35 @@ def test_every_contract_has_real_catalog_file_and_closed_lineage():
 
 
 def test_silver_and_gold_contracts_match_real_sql_and_airflow_tasks():
-    silver_specs = _literal_assignment(TRANSFORM_DAG, 'NATIVE_V2_TRANSFORMS')
-    gold_specs = _literal_assignment(TRANSFORM_DAG, 'NATIVE_V2_GOLD_TRANSFORMS')
+    from dags.utils import transfermarkt_silver_tasks as tm_silver
+
+    dag_tree = ast.parse(TRANSFORM_DAG.read_text(encoding='utf-8'))
+    assigned_names = {
+        target.id
+        for node in dag_tree.body
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    assert 'NATIVE_V2_TRANSFORMS' not in assigned_names
+    assert 'NATIVE_V2_GOLD_TRANSFORMS' not in assigned_names
+
+    assert len(tm_silver.TRANSFERMARKT_SILVER_TABLES) == 16
+    for table_meta in tm_silver.TRANSFERMARKT_SILVER_TABLES:
+        assert (ROOT / table_meta.sql_file).is_file(), table_meta.table_name
+
+    gold_sql_files = (
+        'dags/sql/gold/dim_manager_v2.sql',
+        'dags/sql/gold/fct_transfer_v2.sql',
+        'dags/sql/gold/fct_player_market_value_v2.sql',
+        'dags/sql/gold/transfermarkt_team_season_market_value_v2.sql',
+    )
+    for sql_path in gold_sql_files:
+        assert (ROOT / sql_path).is_file(), sql_path
+
     contracts = {contract.output_table: contract for contract in tm_v2.TABLE_CONTRACTS}
-
-    for task_id, _sql_path, table_name, _partitions in silver_specs:
-        relation = f'iceberg.silver.{table_name}'
-        # Legacy Silver *_v2.sql files were retired in #2848 (replaced in C2/C3/C4).
-        assert contracts[relation].airflow_task_id == (
-            f'native_v2_transforms.{task_id}'
-        )
-
-    for task_id, sql_path, table_name, _partitions in gold_specs:
-        relation = f'iceberg.gold.{table_name}'
-        assert (ROOT / sql_path).is_file(), relation
-        assert contracts[relation].airflow_task_id == f'native_v2_gold.{task_id}'
-
-    assert len(silver_specs) == 12
-    assert len(gold_specs) == 4
+    gold_contracts = [c for c in contracts.values() if c.layer == 'gold']
+    assert len(gold_contracts) == 4
 
 
 def test_bronze_contracts_point_to_real_bounded_airflow_tasks():

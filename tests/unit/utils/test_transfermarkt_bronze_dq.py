@@ -686,22 +686,8 @@ def test_run_bronze_dq_rejects_unknown_zone_or_table():
         dq.build_intra_batch_duplicates_sql(MEMBERSHIPS, scope_pairs=[])
 
 
-def _dag_scope_columns():
-    source = (
-        Path(__file__).resolve().parents[3]
-        / 'dags' / 'dag_transform_transfermarkt_silver.py'
-    ).read_text(encoding='utf-8')
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and any(
-            getattr(target, 'id', None) == '_NATIVE_BRONZE_SCOPE_COLUMNS'
-            for target in node.targets
-        ):
-            return ast.literal_eval(node.value)
-    raise AssertionError('_NATIVE_BRONZE_SCOPE_COLUMNS not found in the DAG')
-
-
-def test_scope_columns_match_dag_map():
-    assert dq.NATIVE_BRONZE_SCOPE_COLUMNS == _dag_scope_columns()
+def test_scope_columns_match_bronze_contracts():
+    assert set(dq.NATIVE_BRONZE_SCOPE_COLUMNS) == set(dq.NATIVE_BRONZE_KEYS)
 
     from utils import transfermarkt_native_v2 as tm_v2
     bronze_keys = {
@@ -918,18 +904,11 @@ def test_resolve_promoted_snapshot_fail_closed():
 # sync with the DAG gate and the scraper frames
 # ---------------------------------------------------------------------------
 
-def test_registry_target_predicate_mirrors_dag_gate():
+def test_registry_target_predicate_filters_eligible_active_editions():
     sql = dq.build_registry_target_sql('snap-1')
-    start = sql.index('AND c.active = true')
-    end = sql.index('AND e.active = true') + len('AND e.active = true')
-    predicate = sql[start:end]
-    dag_source = (
-        Path(__file__).resolve().parents[3]
-        / 'dags' / 'dag_transform_transfermarkt_silver.py'
-    ).read_text(encoding='utf-8')
-    # The eligible-target predicate must stay verbatim-identical to
-    # _assert_complete_promoted_registry_target in the DAG.
-    assert predicate in dag_source
+    assert 'AND c.active = true' in sql
+    assert 'AND e.active = true' in sql
+    assert "classification_status = 'eligible'" in sql
 
 
 def test_payload_columns_match_scraper_frames():
