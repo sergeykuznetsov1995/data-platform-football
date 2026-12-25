@@ -192,6 +192,15 @@ class TestCoreSchemaAndIsolation:
             assert not name.endswith(".silver_tasks")
             assert not name.startswith("scrapers")
 
+    def test_python_311_syntax_compatibility(self):
+        # Live airflow-scheduler runs Python 3.11 (no PEP 701 backslashes in f-strings).
+        for rel in (
+            "dags/utils/whoscored_silver_tasks.py",
+            "dags/dag_transform_whoscored_silver.py",
+        ):
+            path = REPO_ROOT / rel
+            ast.parse(path.read_text(encoding="utf-8"), filename=rel, feature_version=(3, 11))
+
 
 class TestAuthAndParams:
     def test_whoscored_trino_cursor_fails_closed_without_password_or_wrong_user(self, monkeypatch):
