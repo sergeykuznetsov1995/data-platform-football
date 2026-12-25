@@ -96,11 +96,17 @@ class TestUnsanctionedErrorGate:
         findings = [{'rule': 'R6', 'sev': 'ERROR', 'detail': 'file contains DDL'}]
         assert mod.has_unsanctioned_error('some_new_table', findings) is True
 
-    def test_error_on_sanctioned_table_does_not_trip_gate(self):
-        # whoscored_player_season_aggregate is a registry EXCEPTION — sanctioned,
-        # must not block (the 4 *_team_season rollups were migrated out in #370).
+    def test_error_on_sanctioned_table_does_not_trip_gate(self, monkeypatch):
+        # whoscored_player_season_aggregate was retired in #2854; verify the
+        # gate still respects any active SANCTIONED registry entry.
+        assert 'whoscored_player_season_aggregate' not in mod.SANCTIONED
+        monkeypatch.setitem(
+            mod.SANCTIONED,
+            'hypothetical_sanctioned_table',
+            ('EXCEPTION', 'test registry entry'),
+        )
         findings = [{'rule': 'R1', 'sev': 'ERROR', 'detail': 'season-grain rollup'}]
-        assert mod.has_unsanctioned_error('whoscored_player_season_aggregate', findings) is False
+        assert mod.has_unsanctioned_error('hypothetical_sanctioned_table', findings) is False
 
     def test_migrated_team_season_no_longer_sanctioned(self):
         # #370 team-wave: the 4 *_team_season rollups moved to Gold; their silver
@@ -244,10 +250,12 @@ class TestFotmobCoreLayerA:
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref, #2827 SofaScore.
-        assert set(mod.CORE_SCHEMAS) == {'fotmob', 'clubelo', 'espn', 'fbref', 'sofascore'}
+        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref, #2827 SofaScore, #2854 WhoScored.
+        assert set(mod.CORE_SCHEMAS) == {
+            'fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'whoscored',
+        }
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo', 'espn', 'fbref', 'sofascore'):
+        for src in ('fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'whoscored'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -460,6 +468,87 @@ class TestEspnCoreLayerA:
             assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
             assert mod.has_unsanctioned_error(bad, found), bad
 
+
+# ---- Charter §8: WhoScored core schema (#2854) ------------------------------
+
+_WHOSCORED_CORE = mod.load_core_schemas()['whoscored']
+
+
+def _whoscored_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared WhoScored Silver table."""
+    spec = _WHOSCORED_CORE['tables'][table]
+    cols = [(c['name'], c['type'].lower()) for c in spec['columns']]
+    cols += [(r['name'], r.get('type', 'VARCHAR').lower()) for r in spec.get('raw_json', [])]
+    cols += [(c['name'], c['type'].lower()) for c in _WHOSCORED_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestWhoscoredCoreSchema:
+    """Layer B against the real 22-table WhoScored schema (#2854)."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'whoscored': _WHOSCORED_CORE})
+
+    def test_all_22_declared_tables_clean(self):
+        assert len(_WHOSCORED_CORE['tables']) == 22
+        for table in _WHOSCORED_CORE['tables']:
+            assert self._schema(table, _whoscored_cols(table)) == [], table
+
+    def test_global_tables_need_no_league_season(self):
+        assert self._schema('whoscored_competitions', _whoscored_cols('whoscored_competitions')) == []
+        assert self._schema('whoscored_player_profiles', _whoscored_cols('whoscored_player_profiles')) == []
+
+    def test_missing_context_or_silver_created_at_is_error(self):
+        cols = _whoscored_cols('whoscored_matches', drop=('season',))
+        rules = {(f['rule'], f['sev']) for f in self._schema('whoscored_matches', cols)}
+        assert ('S1', 'ERROR') in rules and ('S4', 'ERROR') in rules
+
+        cols_ts = _whoscored_cols('whoscored_stage_standings', drop=('_silver_created_at',))
+        assert [(f['rule'], f['sev']) for f in self._schema('whoscored_stage_standings', cols_ts)] == [
+            ('S1', 'ERROR')
+        ]
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'varchar' if n == 'game_id' else t) for n, t in _whoscored_cols('whoscored_matches')]
+        found = self._schema('whoscored_matches', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _whoscored_cols('whoscored_stages', extra=[('extra_col', 'varchar')])
+        found = self._schema('whoscored_stages', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_whoscored_table_falls_back_to_standard_rules(self):
+        cols = [('game_id', 'bigint'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('whoscored_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestWhoscoredCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql.j2'
+        f.write_text('SELECT game_id FROM iceberg.bronze.whoscored_events_current\n')
+        return mod.audit_file(f, {'whoscored': _WHOSCORED_CORE})
+
+    def test_all_22_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _WHOSCORED_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_retired_and_undeclared_whoscored_files_fail_r7(self, tmp_path):
+        for bad in (
+            'whoscored_events_spadl',
+            'whoscored_lineup',
+            'whoscored_player_match_aggregate',
+            'whoscored_player_season_aggregate',
+            'whoscored_player_unavailable',
+            'whoscored_team_match',
+            'whoscored_extra',
+        ):
+            found = self._audit(tmp_path, bad)
+            assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
+            assert mod.has_unsanctioned_error(bad, found), bad
+
     def test_filter_sql_files_by_source(self, tmp_path):
         files = [
             tmp_path / 'espn_matches.sql',
@@ -549,6 +638,87 @@ class TestSofascoreCoreLayerA:
             'sofascore_team_match',
             'sofascore_venue',
             'sofascore_extra',
+        ):
+            found = self._audit(tmp_path, bad)
+            assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
+            assert mod.has_unsanctioned_error(bad, found), bad
+
+
+# ---- Charter §8: WhoScored core schema (#2854) ------------------------------
+
+_WHOSCORED_CORE = mod.load_core_schemas()['whoscored']
+
+
+def _whoscored_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared WhoScored Silver table."""
+    spec = _WHOSCORED_CORE['tables'][table]
+    cols = [(c['name'], c['type'].lower()) for c in spec['columns']]
+    cols += [(r['name'], r.get('type', 'VARCHAR').lower()) for r in spec.get('raw_json', [])]
+    cols += [(c['name'], c['type'].lower()) for c in _WHOSCORED_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestWhoscoredCoreSchema:
+    """Layer B against the real 22-table WhoScored schema (#2854)."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'whoscored': _WHOSCORED_CORE})
+
+    def test_all_22_declared_tables_clean(self):
+        assert len(_WHOSCORED_CORE['tables']) == 22
+        for table in _WHOSCORED_CORE['tables']:
+            assert self._schema(table, _whoscored_cols(table)) == [], table
+
+    def test_global_tables_need_no_league_season(self):
+        assert self._schema('whoscored_competitions', _whoscored_cols('whoscored_competitions')) == []
+        assert self._schema('whoscored_player_profiles', _whoscored_cols('whoscored_player_profiles')) == []
+
+    def test_missing_context_or_silver_created_at_is_error(self):
+        cols = _whoscored_cols('whoscored_matches', drop=('season',))
+        rules = {(f['rule'], f['sev']) for f in self._schema('whoscored_matches', cols)}
+        assert ('S1', 'ERROR') in rules and ('S4', 'ERROR') in rules
+
+        cols_ts = _whoscored_cols('whoscored_stage_standings', drop=('_silver_created_at',))
+        assert [(f['rule'], f['sev']) for f in self._schema('whoscored_stage_standings', cols_ts)] == [
+            ('S1', 'ERROR')
+        ]
+
+    def test_type_drift_is_error(self):
+        cols = [(n, 'varchar' if n == 'game_id' else t) for n, t in _whoscored_cols('whoscored_matches')]
+        found = self._schema('whoscored_matches', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _whoscored_cols('whoscored_stages', extra=[('extra_col', 'varchar')])
+        found = self._schema('whoscored_stages', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_whoscored_table_falls_back_to_standard_rules(self):
+        cols = [('game_id', 'bigint'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('whoscored_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestWhoscoredCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql.j2'
+        f.write_text('SELECT game_id FROM iceberg.bronze.whoscored_events_current\n')
+        return mod.audit_file(f, {'whoscored': _WHOSCORED_CORE})
+
+    def test_all_22_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _WHOSCORED_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_retired_and_undeclared_whoscored_files_fail_r7(self, tmp_path):
+        for bad in (
+            'whoscored_events_spadl',
+            'whoscored_lineup',
+            'whoscored_player_match_aggregate',
+            'whoscored_player_season_aggregate',
+            'whoscored_player_unavailable',
+            'whoscored_team_match',
+            'whoscored_extra',
         ):
             found = self._audit(tmp_path, bad)
             assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad

@@ -89,7 +89,6 @@ def test_deprecated_season_stages_metadata_is_removed():
 
 def test_whoscored_consumers_document_manifest_backed_schedule_view():
     for filename in (
-        "silver_whoscored_player_unavailable.yaml",
         "fct_team_match_audit.yaml",
         "fct_team_season_stats.yaml",
     ):

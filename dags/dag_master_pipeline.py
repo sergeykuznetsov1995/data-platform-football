@@ -629,9 +629,9 @@ with DAG(
 
     After the sensed FBref Bronze run and master-owned xref finish,
     `dag_transform_e3` runs the E3
-    medallion-redesign chain: Silver `whoscored_events_spadl`
+    medallion-redesign chain: Understat `silver_e3`
     → Gold `fct_event` / `fct_shot` / `fct_lineup` →
-    `validate_e3`. It depends on `silver.xref_match`, `silver.xref_team`,
+    `validate_e3` (legacy `silver.whoscored_events_spadl` retired in #2854). It depends on `silver.xref_match`, `silver.xref_team`,
     `silver.xref_player` (produced by E1) and runs sequentially
     (`max_active_tasks=1`) for OOM safety. E3 facts feed the Gold star
     schema (fct_team_season_stats CTE inline и далее) — materialising them
@@ -904,7 +904,7 @@ with DAG(
     # =========================================================================
     # E3 medallion-redesign: Core event facts (Silver + Gold)
     # =========================================================================
-    # Runs AFTER `dag_transform_xref` (E1) so Silver `whoscored_events_spadl`
+    # Runs AFTER `dag_transform_xref` (E1) so Understat `silver_e3`
     # and the downstream Gold `fct_event` / `fct_shot` /
     # `fct_lineup` builders can resolve identities through fresh
     # `silver.xref_match` / `silver.xref_team` / `silver.xref_player` rows.

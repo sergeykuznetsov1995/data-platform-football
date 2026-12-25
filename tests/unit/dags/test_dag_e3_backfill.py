@@ -72,7 +72,7 @@ def test_non_understat_precheck_keeps_plain_physical_scope_count():
     assert "understat_ingest_manifest" not in sql
 
 
-def test_e3_backfill_excludes_legacy_espn_lineup():
+def test_e3_backfill_excludes_legacy_silver_transforms():
     module = _load_module()
 
     bronze_tables = [table for table, _severity in module._BRONZE_TABLES]
@@ -80,6 +80,4 @@ def test_e3_backfill_excludes_legacy_espn_lineup():
         "iceberg.bronze.whoscored_events_current",
         "iceberg.bronze.understat_shots",
     ]
-    assert [table for _tid, _sql, table in module.SILVER_E35_TRANSFORMS] == [
-        "whoscored_events_spadl",
-    ]
+    assert module.SILVER_E35_TRANSFORMS == []

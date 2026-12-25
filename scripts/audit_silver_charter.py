@@ -53,6 +53,7 @@ CORE_SCHEMAS = {
     'espn': REPO_ROOT / 'configs' / 'medallion' / 'espn_silver' / 'core_schema.yaml',  # #2703
     'fbref': REPO_ROOT / 'configs' / 'medallion' / 'fbref_silver' / 'core_schema.yaml',  # #2713
     'sofascore': REPO_ROOT / 'configs' / 'medallion' / 'sofascore_silver' / 'core_schema.yaml',  # #2827
+    'whoscored': REPO_ROOT / 'configs' / 'medallion' / 'whoscored_silver' / 'core_schema.yaml',  # #2854
 }
 
 # Fallback files (`*_empty.sql`) materialize an *existing* Silver table with a
@@ -90,7 +91,8 @@ SANCTIONED: dict[str, tuple[str, str]] = {
     # they no longer exist to scan. fbref_team_season_profile stays in Silver but
     # is now COMPLIANT (season-from-season conform, not a match→season rollup —
     # R1 detector refined to require a match/event source).
-    'whoscored_player_season_aggregate': ('EXCEPTION', 'player season-rollup feeding Gold; migration #370 PR2'),
+    # whoscored_player_season_aggregate: retired in #2854 atomically with
+    # WhoScored Charter §8 registration (22-table core schema).
     # sofascore_team_match: resolved #367 — cross-entity minutes/assists rollup
     # moved out; now a clean single-source conform (PIVOT match_stats + schedule). COMPLIANT.
     # #382 DONE: the 2 cross-source E3/E4 facts (match_cards, match_substitutions)

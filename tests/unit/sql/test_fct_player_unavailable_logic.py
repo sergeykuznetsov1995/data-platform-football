@@ -13,8 +13,8 @@ keeps the tests:
 
 Files under test:
 
-* ``dags/sql/silver/whoscored_player_unavailable.sql``
 * ``dags/sql/gold/fct_player_unavailable.sql``
+  (legacy ``dags/sql/silver/whoscored_player_unavailable.sql`` retired in #2854)
 
 Caveats / known transpile mismatches
 ------------------------------------
@@ -27,7 +27,7 @@ the offending test should be marked ``@pytest.mark.skip`` with a note here.
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -36,7 +36,6 @@ import pytest
 import sqlglot
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SILVER_SQL = REPO_ROOT / "dags" / "sql" / "silver" / "whoscored_player_unavailable.sql"
 GOLD_SQL = REPO_ROOT / "dags" / "sql" / "gold" / "fct_player_unavailable.sql"
 
 
@@ -87,52 +86,6 @@ def _exec_select(con: duckdb.DuckDBPyConnection, select_sql: str) -> List[Dict[s
 # ---------------------------------------------------------------------------
 # Fixture builders
 # ---------------------------------------------------------------------------
-
-def _create_bronze_tables(con: duckdb.DuckDBPyConnection) -> None:
-    """Mirror columns referenced by silver SQL."""
-    con.execute(
-        """
-        CREATE TABLE iceberg.bronze.whoscored_missing_players (
-            league VARCHAR,
-            season VARCHAR,
-            game VARCHAR,
-            team VARCHAR,
-            player_id VARCHAR,
-            player VARCHAR,
-            reason VARCHAR,
-            status VARCHAR,
-            _ingested_at TIMESTAMP
-        )
-        """
-    )
-    # Production exposes only the batch referenced by the latest successful
-    # preview manifest. These logic tests seed one already-current batch, so a
-    # passthrough view keeps the fixture focused on Silver filtering semantics.
-    con.execute(
-        """
-        CREATE VIEW iceberg.bronze.whoscored_missing_players_current AS
-        SELECT * FROM iceberg.bronze.whoscored_missing_players
-        """
-    )
-    con.execute(
-        """
-        CREATE TABLE iceberg.bronze.whoscored_schedule (
-            league VARCHAR,
-            season VARCHAR,
-            game VARCHAR,
-            date DATE,
-            home_team VARCHAR,
-            away_team VARCHAR,
-            _ingested_at TIMESTAMP
-        )
-        """
-    )
-    con.execute(
-        """
-        CREATE VIEW iceberg.bronze.whoscored_schedule_current AS
-        SELECT * FROM iceberg.bronze.whoscored_schedule
-        """
-    )
 
 
 def _create_silver_table(con: duckdb.DuckDBPyConnection) -> None:
@@ -187,138 +140,6 @@ def _create_gold_dims(con: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
-
-
-# ---------------------------------------------------------------------------
-# T6.1 — Silver SQL tests
-# ---------------------------------------------------------------------------
-
-@pytest.mark.unit
-class TestSilverWhoscoredPlayerUnavailable:
-    """Pure-SQL tests for ``dags/sql/silver/whoscored_player_unavailable.sql``."""
-
-    def _run_silver(self, con: duckdb.DuckDBPyConnection) -> List[Dict[str, Any]]:
-        select_sql = _transpile(SILVER_SQL)
-        return _exec_select(con, select_sql)
-
-    def test_silver_dedup_keeps_latest_snapshot(self):
-        """Two snapshots of the same (game, team, player_id) -> only latest survives."""
-        con = _make_con()
-        _create_bronze_tables(con)
-
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_missing_players VALUES
-            ('ENG-Premier League','2024','g1','Arsenal','p1','Saka',
-                'injured','Out', TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-Premier League','2024','g1','Arsenal','p1','Saka',
-                'injured','Out', TIMESTAMP '2025-01-02 10:00:00')
-            """
-        )
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_schedule VALUES
-            ('ENG-Premier League','2024','g1', DATE '2025-01-03',
-                'Arsenal','Liverpool', TIMESTAMP '2024-12-30 00:00:00')
-            """
-        )
-
-        rows = self._run_silver(con)
-        assert len(rows) == 1, f"expected 1 deduped row, got {len(rows)}"
-        # latest snapshot timestamp must win
-        assert rows[0]["_bronze_ingested_at"] == datetime(2025, 1, 2, 10, 0, 0)
-
-    def test_silver_filters_intl_duty(self):
-        """``reason='International duty'`` rows are dropped (D3)."""
-        con = _make_con()
-        _create_bronze_tables(con)
-
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_missing_players VALUES
-            ('ENG-PL','2024','g1','Arsenal','p1','A','Injury','Out',
-                TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-PL','2024','g1','Arsenal','p2','B','International duty','Out',
-                TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-PL','2024','g1','Arsenal','p3','C','Suspension','Out',
-                TIMESTAMP '2025-01-01 10:00:00')
-            """
-        )
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_schedule VALUES
-            ('ENG-PL','2024','g1', DATE '2025-01-02','Arsenal','X',
-                TIMESTAMP '2025-01-01 00:00:00')
-            """
-        )
-
-        rows = self._run_silver(con)
-        reasons = sorted(r["reason"] for r in rows)
-        assert reasons == ["Injury", "Suspension"]
-        assert "International duty" not in reasons
-
-    def test_silver_filters_non_out(self):
-        """Only ``LOWER(status)='out'`` rows survive (D5, #393).
-
-        Bronze "missing players" uses 'Out' (confirmed absence) and 'Doubtful'
-        (uncertain). Keep only 'Out', case-insensitively; drop 'Doubtful' and
-        any other tier.
-        """
-        con = _make_con()
-        _create_bronze_tables(con)
-
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_missing_players VALUES
-            ('ENG-PL','2024','g1','Arsenal','p1','A','injured','Out',
-                TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-PL','2024','g1','Arsenal','p2','B','injured','out',
-                TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-PL','2024','g1','Arsenal','p3','C','injured','Doubtful',
-                TIMESTAMP '2025-01-01 10:00:00'),
-            ('ENG-PL','2024','g1','Arsenal','p4','D','injured','rumor',
-                TIMESTAMP '2025-01-01 10:00:00')
-            """
-        )
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_schedule VALUES
-            ('ENG-PL','2024','g1', DATE '2025-01-02','Arsenal','X',
-                TIMESTAMP '2025-01-01 00:00:00')
-            """
-        )
-
-        rows = self._run_silver(con)
-        # case-insensitive: 'Out' + 'out' both pass; 'Doubtful' / 'rumor' rejected
-        names = sorted(r["player_name"] for r in rows)
-        assert names == ["A", "B"], f"expected only status=out (case-insensitive); got {names}"
-
-    def test_silver_match_date_enrichment(self):
-        """Silver row carries ``match_date`` from bronze schedule join."""
-        con = _make_con()
-        _create_bronze_tables(con)
-
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_missing_players VALUES
-            ('ENG-PL','2024','g42','Chelsea','p9','Palmer','injured','Out',
-                TIMESTAMP '2025-03-01 10:00:00')
-            """
-        )
-        con.execute(
-            """
-            INSERT INTO iceberg.bronze.whoscored_schedule VALUES
-            ('ENG-PL','2024','g42', DATE '2025-03-15','Chelsea','Arsenal',
-                TIMESTAMP '2025-02-15 00:00:00')
-            """
-        )
-
-        rows = self._run_silver(con)
-        assert len(rows) == 1
-        assert rows[0]["match_date"] == date(2025, 3, 15)
-        assert rows[0]["match_id"] == "g42"
-        # season passes through as varchar slug (#388), no longer integer-cast
-        assert rows[0]["season"] == "2024"
 
 
 # ---------------------------------------------------------------------------

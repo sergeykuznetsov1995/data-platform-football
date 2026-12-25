@@ -1003,7 +1003,7 @@ def _validate_shared_handoff_report(
         downstream["dag_transform_e3"],
         dag_id="dag_transform_e3",
         fileloc="/opt/airflow/dags/dag_transform_e3.py",
-        first_tasks={"silver_e3.whoscored_events_spadl"},
+        first_tasks={"silver_e3.understat_player_season_aggregate"},
         has_start=True,
     )
     _validate_fenced_downstream_proof(

@@ -1,0 +1,610 @@
+bronze_table	bronze_column	bronze_type	assignment	silver_table	silver_column	secondary_targets	reason
+whoscored_competitions_current	_batch_id	VARCHAR	lineage	whoscored_competitions	_bronze_batch_id		—
+whoscored_competitions_current	_catalog_batch_id	VARCHAR	lineage	whoscored_competitions	_bronze_batch_id		—
+whoscored_competitions_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_competitions_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_competitions	_bronze_ingested_at		—
+whoscored_competitions_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_competitions_current	classification_reason	VARCHAR	column	whoscored_competitions	classification_reason		—
+whoscored_competitions_current	classifier_version	VARCHAR	column	whoscored_competitions	classifier_version		—
+whoscored_competitions_current	competition_id	VARCHAR	column	whoscored_competitions	competition_id		—
+whoscored_competitions_current	eligibility	VARCHAR	column	whoscored_competitions	eligibility		—
+whoscored_competitions_current	override_version	VARCHAR	column	whoscored_competitions	override_version		—
+whoscored_competitions_current	payload_json	VARCHAR	excluded				дублирующая обёртка сырого payload каталога Bronze; в Silver сохраняется source_raw_json
+whoscored_competitions_current	record_key	VARCHAR	excluded				внутренний строковый ключ записи каталога Bronze; заменяется явным natural_key Silver
+whoscored_competitions_current	region_code	VARCHAR	column	whoscored_competitions	region_code		—
+whoscored_competitions_current	region_flag	VARCHAR	column	whoscored_competitions	region_flag		—
+whoscored_competitions_current	region_id	BIGINT	column	whoscored_competitions	region_id		—
+whoscored_competitions_current	region_name	VARCHAR	column	whoscored_competitions	region_name		—
+whoscored_competitions_current	sort_order	BIGINT	column	whoscored_competitions	sort_order		—
+whoscored_competitions_current	source_raw_json	VARCHAR	raw_json	whoscored_competitions	source_raw_json		—
+whoscored_competitions_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_competitions_current	source_sex	BIGINT	column	whoscored_competitions	source_sex		—
+whoscored_competitions_current	tournament_id	BIGINT	column	whoscored_competitions	tournament_id		—
+whoscored_competitions_current	tournament_name	VARCHAR	column	whoscored_competitions	tournament_name		—
+whoscored_competitions_current	tournament_url	VARCHAR	column	whoscored_competitions	tournament_url		—
+whoscored_event_type_dictionary_current	_batch_id	VARCHAR	lineage	whoscored_event_type_dictionary	_bronze_batch_id		—
+whoscored_event_type_dictionary_current	_dictionary_rank	BIGINT	column	whoscored_event_type_dictionary	dictionary_rank		—
+whoscored_event_type_dictionary_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_event_type_dictionary_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_event_type_dictionary	_bronze_ingested_at		—
+whoscored_event_type_dictionary_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_event_type_dictionary_current	dictionary_sha256	VARCHAR	lineage	whoscored_event_type_dictionary	_bronze_payload_sha256		хеш версии словаря типов событий
+whoscored_event_type_dictionary_current	event_type_code	BIGINT	column	whoscored_event_type_dictionary	event_type_code		—
+whoscored_event_type_dictionary_current	event_type_name	VARCHAR	column	whoscored_event_type_dictionary	event_type_name		—
+whoscored_event_type_dictionary_current	first_seen_game_id	BIGINT	column	whoscored_event_type_dictionary	first_seen_game_id		—
+whoscored_event_type_dictionary_current	parser_version	VARCHAR	lineage	whoscored_event_type_dictionary	_bronze_parser_version		—
+whoscored_event_type_dictionary_current	source_raw_json	VARCHAR	raw_json	whoscored_event_type_dictionary	source_raw_json		—
+whoscored_event_type_dictionary_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_events_current	_batch_id	VARCHAR	lineage	whoscored_match_events	_bronze_batch_id		—
+whoscored_events_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_events_current	_game_batch_id	VARCHAR	lineage	whoscored_match_events	_bronze_batch_id		—
+whoscored_events_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_match_events	_bronze_ingested_at		—
+whoscored_events_current	_parser_version	VARCHAR	lineage	whoscored_match_events	_bronze_parser_version		—
+whoscored_events_current	_payload_sha256	VARCHAR	lineage	whoscored_match_events	_bronze_payload_sha256		—
+whoscored_events_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_events_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_events_current	blocked_x	DOUBLE	column	whoscored_match_events	blocked_x		—
+whoscored_events_current	blocked_y	DOUBLE	column	whoscored_match_events	blocked_y		—
+whoscored_events_current	card_type	VARCHAR	column	whoscored_match_events	card_type		—
+whoscored_events_current	end_x	DOUBLE	column	whoscored_match_events	end_x		—
+whoscored_events_current	end_y	DOUBLE	column	whoscored_match_events	end_y		—
+whoscored_events_current	expanded_minute	BIGINT	column	whoscored_match_events	expanded_minute		—
+whoscored_events_current	game	VARCHAR	column	whoscored_match_events	game		—
+whoscored_events_current	game_id	BIGINT	column	whoscored_match_events	game_id		—
+whoscored_events_current	goal_mouth_y	DOUBLE	column	whoscored_match_events	goal_mouth_y		—
+whoscored_events_current	goal_mouth_z	DOUBLE	column	whoscored_match_events	goal_mouth_z		—
+whoscored_events_current	is_goal	BOOLEAN	column	whoscored_match_events	is_goal		—
+whoscored_events_current	is_shot	BOOLEAN	column	whoscored_match_events	is_shot		—
+whoscored_events_current	is_touch	BOOLEAN	column	whoscored_match_events	is_touch		—
+whoscored_events_current	league	VARCHAR	column	whoscored_match_events	league		—
+whoscored_events_current	minute	BIGINT	column	whoscored_match_events	event_minute		переименовано из зарезервированного minute
+whoscored_events_current	opta_event_id	BIGINT	column	whoscored_match_events	opta_event_id		—
+whoscored_events_current	outcome_type	VARCHAR	column	whoscored_match_events	outcome_type		—
+whoscored_events_current	period	VARCHAR	column	whoscored_match_events	period_name		переименовано из зарезервированного period
+whoscored_events_current	player	VARCHAR	column	whoscored_match_events	player_name		—
+whoscored_events_current	player_id	BIGINT	column	whoscored_match_events	player_id		—
+whoscored_events_current	qualifiers	VARCHAR	raw_json	whoscored_match_events	qualifiers_json		—
+whoscored_events_current	related_player_id	BIGINT	column	whoscored_match_events	related_player_id		—
+whoscored_events_current	related_team_event_id	BIGINT	column	whoscored_match_events	related_team_event_id		—
+whoscored_events_current	satisfied_events_types	VARCHAR	raw_json	whoscored_match_events	satisfied_events_types_json		—
+whoscored_events_current	season	VARCHAR	column	whoscored_match_events	season		—
+whoscored_events_current	second	DOUBLE	column	whoscored_match_events	event_second		переименовано из зарезервированного second
+whoscored_events_current	source_event_id	BIGINT	column	whoscored_match_events	source_event_id		—
+whoscored_events_current	source_raw_json	VARCHAR	excluded				исключён на ~160M строк для экономии памяти и диска; qualifiers_json и satisfied_events_types_json сохранены
+whoscored_events_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_events_current	team	VARCHAR	column	whoscored_match_events	team_name		—
+whoscored_events_current	team_event_id	BIGINT	column	whoscored_match_events	team_event_id		—
+whoscored_events_current	team_id	BIGINT	column	whoscored_match_events	team_id		—
+whoscored_events_current	type	VARCHAR	column	whoscored_match_events	event_type		переименовано из зарезервированного type
+whoscored_events_current	x	DOUBLE	column	whoscored_match_events	x		—
+whoscored_events_current	y	DOUBLE	column	whoscored_match_events	y		—
+whoscored_formations_current	_batch_id	VARCHAR	lineage	whoscored_match_formations	_bronze_batch_id		—
+whoscored_formations_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_formations_current	_game_batch_id	VARCHAR	lineage	whoscored_match_formations	_bronze_batch_id		—
+whoscored_formations_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_match_formations	_bronze_ingested_at		—
+whoscored_formations_current	_parser_version	VARCHAR	lineage	whoscored_match_formations	_bronze_parser_version		—
+whoscored_formations_current	_payload_sha256	VARCHAR	lineage	whoscored_match_formations	_bronze_payload_sha256		—
+whoscored_formations_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_formations_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_formations_current	captain_player_id	BIGINT	column	whoscored_match_formations	captain_player_id		—
+whoscored_formations_current	end_expanded_minute	BIGINT	column	whoscored_match_formations	end_expanded_minute		—
+whoscored_formations_current	formation_id	BIGINT	column	whoscored_match_formations	formation_id		—
+whoscored_formations_current	formation_index	BIGINT	column	whoscored_match_formations	formation_index		—
+whoscored_formations_current	formation_name	VARCHAR	column	whoscored_match_formations	formation_name		—
+whoscored_formations_current	formation_positions	VARCHAR	raw_json	whoscored_match_formations	formation_positions_json		—
+whoscored_formations_current	formation_slots	VARCHAR	raw_json	whoscored_match_formations	formation_slots_json		—
+whoscored_formations_current	game	VARCHAR	column	whoscored_match_formations	game		—
+whoscored_formations_current	game_id	BIGINT	column	whoscored_match_formations	game_id		—
+whoscored_formations_current	jersey_numbers	VARCHAR	raw_json	whoscored_match_formations	jersey_numbers_json		—
+whoscored_formations_current	league	VARCHAR	column	whoscored_match_formations	league		—
+whoscored_formations_current	player_ids	VARCHAR	raw_json	whoscored_match_formations	player_ids_json		—
+whoscored_formations_current	season	VARCHAR	column	whoscored_match_formations	season		—
+whoscored_formations_current	side	VARCHAR	column	whoscored_match_formations	side		—
+whoscored_formations_current	source_raw_json	VARCHAR	excluded				все поля и 4 массива расстановки уже сохранены в Silver; сырьё остаётся в Bronze
+whoscored_formations_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_formations_current	start_expanded_minute	BIGINT	column	whoscored_match_formations	start_expanded_minute		—
+whoscored_formations_current	team	VARCHAR	column	whoscored_match_formations	team_name		—
+whoscored_formations_current	team_id	BIGINT	column	whoscored_match_formations	team_id		—
+whoscored_lineups_current	_batch_id	VARCHAR	lineage	whoscored_match_lineups	_bronze_batch_id		—
+whoscored_lineups_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_lineups_current	_game_batch_id	VARCHAR	lineage	whoscored_match_lineups	_bronze_batch_id		—
+whoscored_lineups_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_match_lineups	_bronze_ingested_at		—
+whoscored_lineups_current	_parser_version	VARCHAR	lineage	whoscored_match_lineups	_bronze_parser_version		—
+whoscored_lineups_current	_payload_sha256	VARCHAR	lineage	whoscored_match_lineups	_bronze_payload_sha256		—
+whoscored_lineups_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_lineups_current	age	DOUBLE	raw	whoscored_match_lineups	age_raw	whoscored_match_lineups.age	TRY_CAST в BIGINT с сохранением сырого DOUBLE
+whoscored_lineups_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_lineups_current	game	VARCHAR	column	whoscored_match_lineups	game		—
+whoscored_lineups_current	game_id	BIGINT	column	whoscored_match_lineups	game_id		—
+whoscored_lineups_current	height	DOUBLE	column	whoscored_match_lineups	height_cm		—
+whoscored_lineups_current	is_man_of_the_match	BOOLEAN	column	whoscored_match_lineups	is_man_of_the_match		—
+whoscored_lineups_current	is_starter	BOOLEAN	column	whoscored_match_lineups	is_starter		—
+whoscored_lineups_current	league	VARCHAR	column	whoscored_match_lineups	league		—
+whoscored_lineups_current	minutes_played	DOUBLE	raw	whoscored_match_lineups	minutes_played_raw	whoscored_match_lineups.minutes_played	TRY_CAST в BIGINT с сохранением сырого DOUBLE
+whoscored_lineups_current	player	VARCHAR	column	whoscored_match_lineups	player_name		—
+whoscored_lineups_current	player_id	BIGINT	column	whoscored_match_lineups	player_id		—
+whoscored_lineups_current	position	VARCHAR	column	whoscored_match_lineups	player_position		переименовано из зарезервированного position
+whoscored_lineups_current	rating	DOUBLE	column	whoscored_match_lineups	rating		—
+whoscored_lineups_current	season	VARCHAR	column	whoscored_match_lineups	season		—
+whoscored_lineups_current	shirt_no	DOUBLE	raw	whoscored_match_lineups	shirt_no_raw	whoscored_match_lineups.shirt_no	TRY_CAST в BIGINT с сохранением сырого DOUBLE
+whoscored_lineups_current	side	VARCHAR	column	whoscored_match_lineups	side		—
+whoscored_lineups_current	source_raw_json	VARCHAR	excluded				все поля заявки разобраны в колонки; сырой JSON исключён ради объёма (1,54M строк)
+whoscored_lineups_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_lineups_current	subbed_in_expanded_minute	DOUBLE	raw	whoscored_match_lineups	subbed_in_expanded_minute_raw	whoscored_match_lineups.subbed_in_expanded_minute	TRY_CAST в BIGINT с сохранением сырого DOUBLE
+whoscored_lineups_current	subbed_out_expanded_minute	DOUBLE	raw	whoscored_match_lineups	subbed_out_expanded_minute_raw	whoscored_match_lineups.subbed_out_expanded_minute	TRY_CAST в BIGINT с сохранением сырого DOUBLE
+whoscored_lineups_current	team	VARCHAR	column	whoscored_match_lineups	team_name		—
+whoscored_lineups_current	team_id	BIGINT	column	whoscored_match_lineups	team_id		—
+whoscored_lineups_current	weight	DOUBLE	column	whoscored_match_lineups	weight_kg		—
+whoscored_match_incidents_current	_batch_id	VARCHAR	lineage	whoscored_match_incidents	_bronze_batch_id		—
+whoscored_match_incidents_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_match_incidents_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_match_incidents	_bronze_ingested_at		—
+whoscored_match_incidents_current	_parser_version	VARCHAR	lineage	whoscored_match_incidents	_bronze_parser_version		—
+whoscored_match_incidents_current	_payload_sha256	VARCHAR	lineage	whoscored_match_incidents	_bronze_payload_sha256		—
+whoscored_match_incidents_current	_scope_batch_id	VARCHAR	lineage	whoscored_match_incidents	_bronze_batch_id		—
+whoscored_match_incidents_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_match_incidents_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_match_incidents_current	entity_key	VARCHAR	column	whoscored_match_incidents	entity_key		—
+whoscored_match_incidents_current	expanded_minute	BIGINT	column	whoscored_match_incidents	expanded_minute		—
+whoscored_match_incidents_current	field	VARCHAR	column	whoscored_match_incidents	incident_field	whoscored_match_incidents.field_code	в Bronze NULL; заполняется из source_raw_json
+whoscored_match_incidents_current	game	VARCHAR	column	whoscored_match_incidents	game		—
+whoscored_match_incidents_current	game_id	BIGINT	column	whoscored_match_incidents	game_id		—
+whoscored_match_incidents_current	incident_subtype	VARCHAR	column	whoscored_match_incidents	incident_subtype	whoscored_match_incidents.incident_subtype_code	в Bronze NULL; заполняется из source_raw_json
+whoscored_match_incidents_current	incident_type	VARCHAR	column	whoscored_match_incidents	incident_type	whoscored_match_incidents.incident_type_code	в Bronze NULL; заполняется из source_raw_json
+whoscored_match_incidents_current	league	VARCHAR	column	whoscored_match_incidents	league		—
+whoscored_match_incidents_current	match_is_opta	BOOLEAN	column	whoscored_match_incidents	match_is_opta		—
+whoscored_match_incidents_current	minute	BIGINT	column	whoscored_match_incidents	incident_minute		переименовано из зарезервированного minute
+whoscored_match_incidents_current	participating_player	VARCHAR	column	whoscored_match_incidents	participating_player_name		—
+whoscored_match_incidents_current	participating_player_id	BIGINT	column	whoscored_match_incidents	participating_player_id		—
+whoscored_match_incidents_current	period	VARCHAR	column	whoscored_match_incidents	incident_period	whoscored_match_incidents.period_code	в Bronze NULL; заполняется из source_raw_json
+whoscored_match_incidents_current	player	VARCHAR	column	whoscored_match_incidents	player_name		—
+whoscored_match_incidents_current	player_id	BIGINT	column	whoscored_match_incidents	player_id		—
+whoscored_match_incidents_current	season	VARCHAR	column	whoscored_match_incidents	season		—
+whoscored_match_incidents_current	source_incident_id	VARCHAR	column	whoscored_match_incidents	source_incident_id		—
+whoscored_match_incidents_current	source_ordinal	BIGINT	column	whoscored_match_incidents	source_ordinal		—
+whoscored_match_incidents_current	source_path	VARCHAR	column	whoscored_match_incidents	source_path		—
+whoscored_match_incidents_current	source_raw_json	VARCHAR	raw_json	whoscored_match_incidents	source_raw_json		—
+whoscored_match_incidents_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_match_incidents_current	stage	VARCHAR	column	whoscored_match_incidents	stage_name		—
+whoscored_match_incidents_current	stage_id	BIGINT	column	whoscored_match_incidents	stage_id		—
+whoscored_match_incidents_current	team	VARCHAR	column	whoscored_match_incidents	team_name		—
+whoscored_match_incidents_current	team_id	BIGINT	column	whoscored_match_incidents	team_id		—
+whoscored_matches_current	_batch_id	VARCHAR	lineage	whoscored_matches	_bronze_batch_id		—
+whoscored_matches_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_matches_current	_game_batch_id	VARCHAR	lineage	whoscored_matches	_bronze_batch_id	whoscored_matches.is_opta,whoscored_matches.is_final,whoscored_matches.has_events,whoscored_matches.has_lineups,whoscored_matches.has_formations,whoscored_matches.has_substitutions,whoscored_matches.has_player_match_stats,whoscored_matches.has_team_match_stats	джойн на whoscored_match_ingest_manifest для флагов доступности секций матча
+whoscored_matches_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_matches	_bronze_ingested_at		—
+whoscored_matches_current	_parser_version	VARCHAR	lineage	whoscored_matches	_bronze_parser_version		—
+whoscored_matches_current	_payload_sha256	VARCHAR	lineage	whoscored_matches	_bronze_payload_sha256		—
+whoscored_matches_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_matches_current	attendance	BIGINT	column	whoscored_matches	attendance		—
+whoscored_matches_current	away_manager	VARCHAR	column	whoscored_matches	away_manager		—
+whoscored_matches_current	away_score	BIGINT	column	whoscored_matches	away_score		—
+whoscored_matches_current	away_team	VARCHAR	column	whoscored_matches	away_team_name		—
+whoscored_matches_current	away_team_id	BIGINT	column	whoscored_matches	away_team_id		—
+whoscored_matches_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_matches_current	expanded_max_minute	BIGINT	column	whoscored_matches	expanded_max_minute		—
+whoscored_matches_current	game	VARCHAR	column	whoscored_matches	game		—
+whoscored_matches_current	game_id	BIGINT	column	whoscored_matches	game_id		—
+whoscored_matches_current	home_manager	VARCHAR	column	whoscored_matches	home_manager		—
+whoscored_matches_current	home_score	BIGINT	column	whoscored_matches	home_score		—
+whoscored_matches_current	home_team	VARCHAR	column	whoscored_matches	home_team_name		—
+whoscored_matches_current	home_team_id	BIGINT	column	whoscored_matches	home_team_id		—
+whoscored_matches_current	league	VARCHAR	column	whoscored_matches	league		—
+whoscored_matches_current	period	VARCHAR	column	whoscored_matches	period_name		переименовано из зарезервированного period
+whoscored_matches_current	period_code	BIGINT	column	whoscored_matches	period_code		—
+whoscored_matches_current	referee_id	BIGINT	column	whoscored_matches	referee_id		—
+whoscored_matches_current	referee_name	VARCHAR	column	whoscored_matches	referee_name		—
+whoscored_matches_current	season	VARCHAR	column	whoscored_matches	season		—
+whoscored_matches_current	source_raw_json	VARCHAR	excluded				колонка whoscored_matches.source_raw_json на 100 процентов NULL в живом Trino
+whoscored_matches_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_matches_current	start_time	VARCHAR	column	whoscored_matches	start_time		—
+whoscored_matches_current	status	VARCHAR	column	whoscored_matches	match_status		переименовано из зарезервированного status; nullable для 28 ws2-матчей v8
+whoscored_matches_current	status_code	BIGINT	column	whoscored_matches	status_code		—
+whoscored_matches_current	venue_name	VARCHAR	column	whoscored_matches	venue_name		—
+whoscored_matches_current	weather	VARCHAR	column	whoscored_matches	weather		—
+whoscored_missing_players_current	_batch_id	VARCHAR	lineage	whoscored_missing_players	_bronze_batch_id		—
+whoscored_missing_players_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_missing_players_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_missing_players	_bronze_ingested_at		—
+whoscored_missing_players_current	_parser_version	VARCHAR	lineage	whoscored_missing_players	_bronze_parser_version		—
+whoscored_missing_players_current	_payload_sha256	VARCHAR	lineage	whoscored_missing_players	_bronze_payload_sha256		—
+whoscored_missing_players_current	_preview_batch_id	VARCHAR	lineage	whoscored_missing_players	_bronze_batch_id		—
+whoscored_missing_players_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_missing_players_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_missing_players_current	game	VARCHAR	column	whoscored_missing_players	game		—
+whoscored_missing_players_current	game_id	BIGINT	column	whoscored_missing_players	game_id		—
+whoscored_missing_players_current	league	VARCHAR	column	whoscored_missing_players	league		—
+whoscored_missing_players_current	player	VARCHAR	column	whoscored_missing_players	player_name		—
+whoscored_missing_players_current	player_id	BIGINT	column	whoscored_missing_players	player_id		—
+whoscored_missing_players_current	reason	VARCHAR	column	whoscored_missing_players	reason		—
+whoscored_missing_players_current	season	VARCHAR	column	whoscored_missing_players	season		—
+whoscored_missing_players_current	source_raw_json	VARCHAR	raw_json	whoscored_missing_players	source_raw_json		—
+whoscored_missing_players_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_missing_players_current	status	VARCHAR	column	whoscored_missing_players	availability_status		переименовано из зарезервированного status
+whoscored_missing_players_current	team	VARCHAR	column	whoscored_missing_players	team_name		—
+whoscored_player_characteristics_current	_batch_id	VARCHAR	lineage	whoscored_player_characteristics	_bronze_batch_id		—
+whoscored_player_characteristics_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_characteristics_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_player_characteristics	_bronze_ingested_at		—
+whoscored_player_characteristics_current	_parser_version	VARCHAR	lineage	whoscored_player_characteristics	_bronze_parser_version		—
+whoscored_player_characteristics_current	_payload_sha256	VARCHAR	lineage	whoscored_player_characteristics	_bronze_payload_sha256		—
+whoscored_player_characteristics_current	_profile_batch_id	VARCHAR	lineage	whoscored_player_characteristics	_bronze_batch_id		—
+whoscored_player_characteristics_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_characteristics_current	category	VARCHAR	column	whoscored_player_characteristics	category		—
+whoscored_player_characteristics_current	kind	VARCHAR	column	whoscored_player_characteristics	kind		—
+whoscored_player_characteristics_current	level	VARCHAR	column	whoscored_player_characteristics	characteristic_level		переименовано из зарезервированного level
+whoscored_player_characteristics_current	level_class	VARCHAR	column	whoscored_player_characteristics	level_class		—
+whoscored_player_characteristics_current	name	VARCHAR	column	whoscored_player_characteristics	name		—
+whoscored_player_characteristics_current	player_id	BIGINT	column	whoscored_player_characteristics	player_id		—
+whoscored_player_characteristics_current	position	BIGINT	column	whoscored_player_characteristics	position		—
+whoscored_player_characteristics_current	source_raw_json	VARCHAR	raw_json	whoscored_player_characteristics	source_raw_json		—
+whoscored_player_characteristics_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_player_match_stats_current	_batch_id	VARCHAR	lineage	whoscored_player_match_stats	_bronze_batch_id		—
+whoscored_player_match_stats_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_match_stats_current	_game_batch_id	VARCHAR	lineage	whoscored_player_match_stats	_bronze_batch_id		—
+whoscored_player_match_stats_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_player_match_stats	_bronze_ingested_at		—
+whoscored_player_match_stats_current	_parser_version	VARCHAR	lineage	whoscored_player_match_stats	_bronze_parser_version		—
+whoscored_player_match_stats_current	_payload_sha256	VARCHAR	lineage	whoscored_player_match_stats	_bronze_payload_sha256		—
+whoscored_player_match_stats_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_match_stats_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_player_match_stats_current	boolean_value	BOOLEAN	column	whoscored_player_match_stats	boolean_value		—
+whoscored_player_match_stats_current	category	VARCHAR	column	whoscored_player_match_stats	metric		metric = category
+whoscored_player_match_stats_current	filter	VARCHAR	column	whoscored_player_match_stats	stat_filter		переименовано из зарезервированного filter
+whoscored_player_match_stats_current	game	VARCHAR	column	whoscored_player_match_stats	game		—
+whoscored_player_match_stats_current	game_id	BIGINT	column	whoscored_player_match_stats	game_id		—
+whoscored_player_match_stats_current	league	VARCHAR	column	whoscored_player_match_stats	league		—
+whoscored_player_match_stats_current	minute	BIGINT	column	whoscored_player_match_stats	minute		—
+whoscored_player_match_stats_current	numeric_value	DOUBLE	column	whoscored_player_match_stats	numeric_value		—
+whoscored_player_match_stats_current	player	VARCHAR	column	whoscored_player_match_stats	player_name		—
+whoscored_player_match_stats_current	player_id	BIGINT	column	whoscored_player_match_stats	player_id		—
+whoscored_player_match_stats_current	season	VARCHAR	column	whoscored_player_match_stats	season		—
+whoscored_player_match_stats_current	side	VARCHAR	column	whoscored_player_match_stats	side		—
+whoscored_player_match_stats_current	source_path	VARCHAR	column	whoscored_player_match_stats	source_path		—
+whoscored_player_match_stats_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_player_match_stats_current	stat	VARCHAR	excluded				полностью дублирует minute в поминутной статистике игроков
+whoscored_player_match_stats_current	subcategory	VARCHAR	column	whoscored_player_match_stats	subcategory		—
+whoscored_player_match_stats_current	team	VARCHAR	column	whoscored_player_match_stats	team_name		—
+whoscored_player_match_stats_current	team_id	BIGINT	column	whoscored_player_match_stats	team_id		—
+whoscored_player_match_stats_current	text_value	VARCHAR	column	whoscored_player_match_stats	text_value		—
+whoscored_player_match_stats_current	value_json	VARCHAR	excluded				дублирует типизированные numeric_value / text_value / boolean_value на ~450M строк
+whoscored_player_profile_versions	_batch_id	VARCHAR	lineage	whoscored_player_profiles	_bronze_batch_id		—
+whoscored_player_profile_versions	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_profile_versions	_ingested_at	TIMESTAMP(6)	lineage	whoscored_player_profiles	_bronze_ingested_at		—
+whoscored_player_profile_versions	_profile_batch_id	VARCHAR	lineage	whoscored_player_profiles	_bronze_batch_id		—
+whoscored_player_profile_versions	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_player_profile_versions	age	INTEGER	column	whoscored_player_profiles	age		—
+whoscored_player_profile_versions	country_code	VARCHAR	column	whoscored_player_profiles	country_code		—
+whoscored_player_profile_versions	current_team_id	BIGINT	column	whoscored_player_profiles	current_team_id		—
+whoscored_player_profile_versions	current_team_name	VARCHAR	column	whoscored_player_profiles	current_team_name		—
+whoscored_player_profile_versions	date_of_birth	DATE	column	whoscored_player_profiles	date_of_birth		—
+whoscored_player_profile_versions	fetched_at	TIMESTAMP(6)	column	whoscored_player_profiles	profile_captured_at		основной источник метки времени снятия профиля
+whoscored_player_profile_versions	height_cm	INTEGER	column	whoscored_player_profiles	height_cm		—
+whoscored_player_profile_versions	name	VARCHAR	column	whoscored_player_profiles	player_name		переименовано из зарезервированного name
+whoscored_player_profile_versions	nationality	VARCHAR	column	whoscored_player_profiles	nationality		—
+whoscored_player_profile_versions	parser_version	VARCHAR	lineage	whoscored_player_profiles	_bronze_parser_version		—
+whoscored_player_profile_versions	payload_sha256	VARCHAR	lineage	whoscored_player_profiles	_bronze_payload_sha256		—
+whoscored_player_profile_versions	player_id	BIGINT	column	whoscored_player_profiles	player_id		—
+whoscored_player_profile_versions	positions	VARCHAR	column	whoscored_player_profiles	positions		—
+whoscored_player_profile_versions	raw_uri	VARCHAR	column	whoscored_player_profiles	raw_uri		—
+whoscored_player_profile_versions	shirt_number	INTEGER	column	whoscored_player_profiles	shirt_number		—
+whoscored_player_profile_versions	source_raw_json	VARCHAR	raw_json	whoscored_player_profiles	source_raw_json		—
+whoscored_player_profile_versions	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_preview_lineups_current	_batch_id	VARCHAR	lineage	whoscored_preview_lineups	_bronze_batch_id		—
+whoscored_preview_lineups_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_preview_lineups_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_preview_lineups	_bronze_ingested_at		—
+whoscored_preview_lineups_current	_parser_version	VARCHAR	lineage	whoscored_preview_lineups	_bronze_parser_version		—
+whoscored_preview_lineups_current	_payload_sha256	VARCHAR	lineage	whoscored_preview_lineups	_bronze_payload_sha256		—
+whoscored_preview_lineups_current	_preview_batch_id	VARCHAR	lineage	whoscored_preview_lineups	_bronze_batch_id		—
+whoscored_preview_lineups_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_preview_lineups_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_preview_lineups_current	formation	VARCHAR	column	whoscored_preview_lineups	formation		—
+whoscored_preview_lineups_current	game	VARCHAR	column	whoscored_preview_lineups	game		—
+whoscored_preview_lineups_current	game_id	BIGINT	column	whoscored_preview_lineups	game_id		—
+whoscored_preview_lineups_current	league	VARCHAR	column	whoscored_preview_lineups	league		—
+whoscored_preview_lineups_current	player	VARCHAR	column	whoscored_preview_lineups	player_name		—
+whoscored_preview_lineups_current	player_id	BIGINT	column	whoscored_preview_lineups	player_id		—
+whoscored_preview_lineups_current	position	VARCHAR	column	whoscored_preview_lineups	player_position		переименовано из зарезервированного position
+whoscored_preview_lineups_current	rating	DOUBLE	column	whoscored_preview_lineups	expected_rating		—
+whoscored_preview_lineups_current	season	VARCHAR	column	whoscored_preview_lineups	season		—
+whoscored_preview_lineups_current	side	VARCHAR	column	whoscored_preview_lineups	side		—
+whoscored_preview_lineups_current	source_path	VARCHAR	column	whoscored_preview_lineups	source_path		—
+whoscored_preview_lineups_current	source_raw_json	VARCHAR	raw_json	whoscored_preview_lineups	source_raw_json		—
+whoscored_preview_lineups_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_preview_lineups_current	team	VARCHAR	column	whoscored_preview_lineups	team_name		—
+whoscored_preview_sections_current	_batch_id	VARCHAR	lineage	whoscored_preview_sections	_bronze_batch_id		—
+whoscored_preview_sections_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_preview_sections_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_preview_sections	_bronze_ingested_at		—
+whoscored_preview_sections_current	_parser_version	VARCHAR	lineage	whoscored_preview_sections	_bronze_parser_version		—
+whoscored_preview_sections_current	_payload_sha256	VARCHAR	lineage	whoscored_preview_sections	_bronze_payload_sha256		—
+whoscored_preview_sections_current	_preview_batch_id	VARCHAR	lineage	whoscored_preview_sections	_bronze_batch_id		—
+whoscored_preview_sections_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_preview_sections_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_preview_sections_current	game	VARCHAR	column	whoscored_preview_sections	game		—
+whoscored_preview_sections_current	game_id	BIGINT	column	whoscored_preview_sections	game_id		—
+whoscored_preview_sections_current	heading	VARCHAR	column	whoscored_preview_sections	heading		—
+whoscored_preview_sections_current	league	VARCHAR	column	whoscored_preview_sections	league		—
+whoscored_preview_sections_current	season	VARCHAR	column	whoscored_preview_sections	season		—
+whoscored_preview_sections_current	section_type	VARCHAR	column	whoscored_preview_sections	section_type		—
+whoscored_preview_sections_current	source	VARCHAR	column	whoscored_preview_sections	source		—
+whoscored_preview_sections_current	source_raw_json	VARCHAR	raw_json	whoscored_preview_sections	source_raw_json		—
+whoscored_preview_sections_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_preview_sections_current	text	VARCHAR	column	whoscored_preview_sections	section_text		переименовано из зарезервированного text
+whoscored_schedule_current	_batch_id	VARCHAR	lineage	whoscored_schedule	_bronze_batch_id		—
+whoscored_schedule_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_schedule_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_schedule	_bronze_ingested_at		—
+whoscored_schedule_current	_parser_version	VARCHAR	lineage	whoscored_schedule	_bronze_parser_version		—
+whoscored_schedule_current	_payload_sha256	VARCHAR	lineage	whoscored_schedule	_bronze_payload_sha256		—
+whoscored_schedule_current	_scope_batch_id	VARCHAR	lineage	whoscored_schedule	_bronze_batch_id		—
+whoscored_schedule_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_schedule_current	aggregate_winner_field	VARCHAR	column	whoscored_schedule	aggregate_winner_field		—
+whoscored_schedule_current	away_extratime_score	VARCHAR	raw	whoscored_schedule	away_extratime_score_raw	whoscored_schedule.away_extratime_score	TRY_CAST в BIGINT с сохранением сырого VARCHAR
+whoscored_schedule_current	away_penalty_score	VARCHAR	raw	whoscored_schedule	away_penalty_score_raw	whoscored_schedule.away_penalty_score	TRY_CAST в BIGINT с сохранением сырого VARCHAR
+whoscored_schedule_current	away_red_cards	BIGINT	column	whoscored_schedule	away_red_cards		—
+whoscored_schedule_current	away_score	BIGINT	column	whoscored_schedule	away_score		—
+whoscored_schedule_current	away_team	VARCHAR	column	whoscored_schedule	away_team_name		—
+whoscored_schedule_current	away_team_country_code	VARCHAR	column	whoscored_schedule	away_team_country_code		—
+whoscored_schedule_current	away_team_country_name	VARCHAR	column	whoscored_schedule	away_team_country_name		—
+whoscored_schedule_current	away_team_id	BIGINT	column	whoscored_schedule	away_team_id		—
+whoscored_schedule_current	away_yellow_cards	BIGINT	column	whoscored_schedule	away_yellow_cards		—
+whoscored_schedule_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_schedule_current	bets	VARCHAR	raw_json	whoscored_schedule	bets_json		—
+whoscored_schedule_current	comment_count	BIGINT	column	whoscored_schedule	comment_count		—
+whoscored_schedule_current	date	TIMESTAMP(6)	column	whoscored_schedule	kickoff_at_utc	whoscored_schedule.match_date	—
+whoscored_schedule_current	elapsed	VARCHAR	column	whoscored_schedule	elapsed		—
+whoscored_schedule_current	extra_result_field	VARCHAR	column	whoscored_schedule	extra_result_field		—
+whoscored_schedule_current	first_half_ended_at_utc	VARCHAR	column	whoscored_schedule	first_half_ended_at_utc		—
+whoscored_schedule_current	game	VARCHAR	column	whoscored_schedule	game		—
+whoscored_schedule_current	game_id	BIGINT	column	whoscored_schedule	game_id		—
+whoscored_schedule_current	has_incidents_summary	BOOLEAN	column	whoscored_schedule	has_incidents_summary		—
+whoscored_schedule_current	has_preview	BOOLEAN	column	whoscored_schedule	has_preview		—
+whoscored_schedule_current	home_extratime_score	VARCHAR	raw	whoscored_schedule	home_extratime_score_raw	whoscored_schedule.home_extratime_score	TRY_CAST в BIGINT с сохранением сырого VARCHAR
+whoscored_schedule_current	home_penalty_score	VARCHAR	raw	whoscored_schedule	home_penalty_score_raw	whoscored_schedule.home_penalty_score	TRY_CAST в BIGINT с сохранением сырого VARCHAR
+whoscored_schedule_current	home_red_cards	BIGINT	column	whoscored_schedule	home_red_cards		—
+whoscored_schedule_current	home_score	BIGINT	column	whoscored_schedule	home_score		—
+whoscored_schedule_current	home_team	VARCHAR	column	whoscored_schedule	home_team_name		—
+whoscored_schedule_current	home_team_country_code	VARCHAR	column	whoscored_schedule	home_team_country_code		—
+whoscored_schedule_current	home_team_country_name	VARCHAR	column	whoscored_schedule	home_team_country_name		—
+whoscored_schedule_current	home_team_id	BIGINT	column	whoscored_schedule	home_team_id		—
+whoscored_schedule_current	home_yellow_cards	BIGINT	column	whoscored_schedule	home_yellow_cards		—
+whoscored_schedule_current	incidents	VARCHAR	raw_json	whoscored_schedule	incidents_json		—
+whoscored_schedule_current	is_lineup_confirmed	BOOLEAN	column	whoscored_schedule	is_lineup_confirmed		—
+whoscored_schedule_current	is_stream_available	BOOLEAN	column	whoscored_schedule	is_stream_available		—
+whoscored_schedule_current	is_top_match	BOOLEAN	column	whoscored_schedule	is_top_match		—
+whoscored_schedule_current	last_scorer	DOUBLE	column	whoscored_schedule	last_scorer		—
+whoscored_schedule_current	league	VARCHAR	column	whoscored_schedule	league		—
+whoscored_schedule_current	match_is_opta	BOOLEAN	column	whoscored_schedule	match_is_opta	whoscored_schedule.is_detailed_league	—
+whoscored_schedule_current	period	BIGINT	column	whoscored_schedule	period_code		переименовано из зарезервированного period
+whoscored_schedule_current	region_code	VARCHAR	column	whoscored_schedule	region_code		—
+whoscored_schedule_current	region_id	BIGINT	column	whoscored_schedule	region_id	whoscored_matches.region_id	также подтягивается в whoscored_matches
+whoscored_schedule_current	region_name	VARCHAR	column	whoscored_schedule	region_name		—
+whoscored_schedule_current	score_changed_at	VARCHAR	column	whoscored_schedule	score_changed_at		—
+whoscored_schedule_current	season	VARCHAR	column	whoscored_schedule	season		—
+whoscored_schedule_current	second_half_started_at_utc	VARCHAR	column	whoscored_schedule	second_half_started_at_utc		—
+whoscored_schedule_current	source_raw_json	VARCHAR	excluded				полный JSON календаря избыточен; все поля уже разобраны, исходник в Bronze
+whoscored_schedule_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_schedule_current	source_season_id	BIGINT	column	whoscored_schedule	source_season_id	whoscored_matches.source_season_id	также подтягивается в whoscored_matches
+whoscored_schedule_current	source_season_name	VARCHAR	column	whoscored_schedule	source_season_name		—
+whoscored_schedule_current	source_sex	BIGINT	column	whoscored_schedule	source_sex		—
+whoscored_schedule_current	stage	VARCHAR	column	whoscored_schedule	stage_name		—
+whoscored_schedule_current	stage_id	BIGINT	column	whoscored_schedule	stage_id	whoscored_matches.stage_id	также подтягивается в whoscored_matches
+whoscored_schedule_current	start_time	VARCHAR	column	whoscored_schedule	start_time		—
+whoscored_schedule_current	started_at_utc	VARCHAR	column	whoscored_schedule	started_at_utc		—
+whoscored_schedule_current	status	BIGINT	column	whoscored_schedule	match_status_code		переименовано из зарезервированного status
+whoscored_schedule_current	tournament_id	BIGINT	column	whoscored_schedule	tournament_id	whoscored_matches.tournament_id	также подтягивается в whoscored_matches
+whoscored_schedule_current	tournament_name	VARCHAR	column	whoscored_schedule	tournament_name		—
+whoscored_schedule_current	winner_field	DOUBLE	column	whoscored_schedule	winner_field		—
+whoscored_seasons_current	_batch_id	VARCHAR	lineage	whoscored_seasons	_bronze_batch_id		—
+whoscored_seasons_current	_catalog_batch_id	VARCHAR	lineage	whoscored_seasons	_bronze_batch_id		—
+whoscored_seasons_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_seasons_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_seasons	_bronze_ingested_at		—
+whoscored_seasons_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_seasons_current	classification_reason	VARCHAR	column	whoscored_seasons	classification_reason		—
+whoscored_seasons_current	competition_id	VARCHAR	column	whoscored_seasons	competition_id		—
+whoscored_seasons_current	eligibility	VARCHAR	column	whoscored_seasons	eligibility		—
+whoscored_seasons_current	end	DATE	column	whoscored_seasons	season_end_date		переименовано из зарезервированного end
+whoscored_seasons_current	is_active	BOOLEAN	column	whoscored_seasons	is_active		—
+whoscored_seasons_current	payload_json	VARCHAR	excluded				дублирующая обёртка сырого payload каталога Bronze; в Silver сохраняется source_raw_json
+whoscored_seasons_current	record_key	VARCHAR	excluded				внутренний строковый ключ записи каталога Bronze; заменяется явным natural_key Silver
+whoscored_seasons_current	region_id	BIGINT	column	whoscored_seasons	region_id		—
+whoscored_seasons_current	season_format	VARCHAR	column	whoscored_seasons	season_format		—
+whoscored_seasons_current	season_id	VARCHAR	column	whoscored_seasons	season_id		—
+whoscored_seasons_current	source_label	VARCHAR	column	whoscored_seasons	source_label		—
+whoscored_seasons_current	source_raw_json	VARCHAR	raw_json	whoscored_seasons	source_raw_json		—
+whoscored_seasons_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_seasons_current	source_season_id	BIGINT	column	whoscored_seasons	source_season_id		—
+whoscored_seasons_current	source_selected	BOOLEAN	column	whoscored_seasons	source_selected		—
+whoscored_seasons_current	source_url	VARCHAR	column	whoscored_seasons	source_url		—
+whoscored_seasons_current	start	DATE	column	whoscored_seasons	season_start_date		переименовано из зарезервированного start
+whoscored_seasons_current	tournament_id	BIGINT	column	whoscored_seasons	tournament_id		—
+whoscored_stage_forms_current	_batch_id	VARCHAR	lineage	whoscored_stage_forms	_bronze_batch_id		—
+whoscored_stage_forms_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_forms_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_stage_forms	_bronze_ingested_at	whoscored_stage_forms.snapshot_captured_at	метка времени снимка на дату сбора
+whoscored_stage_forms_current	_parser_version	VARCHAR	lineage	whoscored_stage_forms	_bronze_parser_version		—
+whoscored_stage_forms_current	_payload_sha256	VARCHAR	lineage	whoscored_stage_forms	_bronze_payload_sha256		—
+whoscored_stage_forms_current	_scope_batch_id	VARCHAR	lineage	whoscored_stage_forms	_bronze_batch_id		—
+whoscored_stage_forms_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_forms_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_stage_forms_current	block_index	BIGINT	column	whoscored_stage_forms	block_index		—
+whoscored_stage_forms_current	end_date	VARCHAR	column	whoscored_stage_forms	end_date		—
+whoscored_stage_forms_current	entity_key	VARCHAR	column	whoscored_stage_forms	entity_key		—
+whoscored_stage_forms_current	group_name	VARCHAR	column	whoscored_stage_forms	group_name		—
+whoscored_stage_forms_current	league	VARCHAR	column	whoscored_stage_forms	league		—
+whoscored_stage_forms_current	played	BIGINT	column	whoscored_stage_forms	played		—
+whoscored_stage_forms_current	points	BIGINT	column	whoscored_stage_forms	points		—
+whoscored_stage_forms_current	rank	BIGINT	column	whoscored_stage_forms	stage_rank		переименовано из зарезервированного rank
+whoscored_stage_forms_current	row_index	BIGINT	column	whoscored_stage_forms	row_index		—
+whoscored_stage_forms_current	season	VARCHAR	column	whoscored_stage_forms	season		—
+whoscored_stage_forms_current	source_path	VARCHAR	column	whoscored_stage_forms	source_path		—
+whoscored_stage_forms_current	source_raw_json	VARCHAR	raw_json	whoscored_stage_forms	source_raw_json		—
+whoscored_stage_forms_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_stage_forms_current	source_season_id	BIGINT	column	whoscored_stage_forms	source_season_id		—
+whoscored_stage_forms_current	source_values_json	VARCHAR	raw_json	whoscored_stage_forms	source_values_json		—
+whoscored_stage_forms_current	stage_id	BIGINT	column	whoscored_stage_forms	stage_id		—
+whoscored_stage_forms_current	start_date	VARCHAR	column	whoscored_stage_forms	start_date		—
+whoscored_stage_forms_current	table_index	BIGINT	column	whoscored_stage_forms	table_index		—
+whoscored_stage_forms_current	table_raw_json	VARCHAR	raw_json	whoscored_stage_forms	table_raw_json		—
+whoscored_stage_forms_current	table_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы таблицы Bronze; не нужен в Silver
+whoscored_stage_forms_current	table_type	VARCHAR	column	whoscored_stage_forms	table_type		—
+whoscored_stage_forms_current	team	VARCHAR	column	whoscored_stage_forms	team_name		—
+whoscored_stage_forms_current	team_id	BIGINT	column	whoscored_stage_forms	team_id		—
+whoscored_stage_performance_current	_batch_id	VARCHAR	lineage	whoscored_stage_performance	_bronze_batch_id		—
+whoscored_stage_performance_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_performance_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_stage_performance	_bronze_ingested_at	whoscored_stage_performance.snapshot_captured_at	метка времени снимка на дату сбора
+whoscored_stage_performance_current	_parser_version	VARCHAR	lineage	whoscored_stage_performance	_bronze_parser_version		—
+whoscored_stage_performance_current	_payload_sha256	VARCHAR	lineage	whoscored_stage_performance	_bronze_payload_sha256		—
+whoscored_stage_performance_current	_scope_batch_id	VARCHAR	lineage	whoscored_stage_performance	_bronze_batch_id		—
+whoscored_stage_performance_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_performance_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_stage_performance_current	block_index	BIGINT	column	whoscored_stage_performance	block_index		—
+whoscored_stage_performance_current	end_date	VARCHAR	column	whoscored_stage_performance	end_date		—
+whoscored_stage_performance_current	entity_key	VARCHAR	column	whoscored_stage_performance	entity_key		—
+whoscored_stage_performance_current	group_name	VARCHAR	column	whoscored_stage_performance	group_name		—
+whoscored_stage_performance_current	league	VARCHAR	column	whoscored_stage_performance	league		—
+whoscored_stage_performance_current	played	BIGINT	column	whoscored_stage_performance	played		—
+whoscored_stage_performance_current	points	BIGINT	column	whoscored_stage_performance	points		—
+whoscored_stage_performance_current	rank	BIGINT	column	whoscored_stage_performance	stage_rank		переименовано из зарезервированного rank
+whoscored_stage_performance_current	row_index	BIGINT	column	whoscored_stage_performance	row_index		—
+whoscored_stage_performance_current	season	VARCHAR	column	whoscored_stage_performance	season		—
+whoscored_stage_performance_current	source_path	VARCHAR	column	whoscored_stage_performance	source_path		—
+whoscored_stage_performance_current	source_raw_json	VARCHAR	raw_json	whoscored_stage_performance	source_raw_json		—
+whoscored_stage_performance_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_stage_performance_current	source_season_id	BIGINT	column	whoscored_stage_performance	source_season_id		—
+whoscored_stage_performance_current	source_values_json	VARCHAR	raw_json	whoscored_stage_performance	source_values_json		—
+whoscored_stage_performance_current	stage_id	BIGINT	column	whoscored_stage_performance	stage_id		—
+whoscored_stage_performance_current	start_date	VARCHAR	column	whoscored_stage_performance	start_date		—
+whoscored_stage_performance_current	table_index	BIGINT	column	whoscored_stage_performance	table_index		—
+whoscored_stage_performance_current	table_raw_json	VARCHAR	raw_json	whoscored_stage_performance	table_raw_json		—
+whoscored_stage_performance_current	table_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы таблицы Bronze; не нужен в Silver
+whoscored_stage_performance_current	table_type	VARCHAR	column	whoscored_stage_performance	table_type		—
+whoscored_stage_performance_current	team	VARCHAR	column	whoscored_stage_performance	team_name		—
+whoscored_stage_performance_current	team_id	BIGINT	column	whoscored_stage_performance	team_id		—
+whoscored_stage_standings_current	_batch_id	VARCHAR	lineage	whoscored_stage_standings	_bronze_batch_id		—
+whoscored_stage_standings_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_standings_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_stage_standings	_bronze_ingested_at	whoscored_stage_standings.snapshot_captured_at	метка времени снимка на дату сбора
+whoscored_stage_standings_current	_parser_version	VARCHAR	lineage	whoscored_stage_standings	_bronze_parser_version		—
+whoscored_stage_standings_current	_payload_sha256	VARCHAR	lineage	whoscored_stage_standings	_bronze_payload_sha256		—
+whoscored_stage_standings_current	_scope_batch_id	VARCHAR	lineage	whoscored_stage_standings	_bronze_batch_id		—
+whoscored_stage_standings_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_standings_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_stage_standings_current	block_index	BIGINT	column	whoscored_stage_standings	block_index		—
+whoscored_stage_standings_current	end_date	VARCHAR	column	whoscored_stage_standings	end_date		—
+whoscored_stage_standings_current	entity_key	VARCHAR	column	whoscored_stage_standings	entity_key		—
+whoscored_stage_standings_current	group_name	VARCHAR	column	whoscored_stage_standings	group_name		—
+whoscored_stage_standings_current	league	VARCHAR	column	whoscored_stage_standings	league		—
+whoscored_stage_standings_current	played	BIGINT	column	whoscored_stage_standings	played		—
+whoscored_stage_standings_current	points	BIGINT	column	whoscored_stage_standings	points		—
+whoscored_stage_standings_current	rank	BIGINT	column	whoscored_stage_standings	stage_rank		переименовано из зарезервированного rank
+whoscored_stage_standings_current	row_index	BIGINT	column	whoscored_stage_standings	row_index		—
+whoscored_stage_standings_current	season	VARCHAR	column	whoscored_stage_standings	season		—
+whoscored_stage_standings_current	source_path	VARCHAR	column	whoscored_stage_standings	source_path		—
+whoscored_stage_standings_current	source_raw_json	VARCHAR	raw_json	whoscored_stage_standings	source_raw_json		—
+whoscored_stage_standings_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_stage_standings_current	source_season_id	BIGINT	column	whoscored_stage_standings	source_season_id		—
+whoscored_stage_standings_current	source_values_json	VARCHAR	raw_json	whoscored_stage_standings	source_values_json		—
+whoscored_stage_standings_current	stage_id	BIGINT	column	whoscored_stage_standings	stage_id		—
+whoscored_stage_standings_current	start_date	VARCHAR	column	whoscored_stage_standings	start_date		—
+whoscored_stage_standings_current	table_index	BIGINT	column	whoscored_stage_standings	table_index		—
+whoscored_stage_standings_current	table_raw_json	VARCHAR	raw_json	whoscored_stage_standings	table_raw_json		—
+whoscored_stage_standings_current	table_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы таблицы Bronze; не нужен в Silver
+whoscored_stage_standings_current	table_type	VARCHAR	column	whoscored_stage_standings	table_type		—
+whoscored_stage_standings_current	team	VARCHAR	column	whoscored_stage_standings	team_name		—
+whoscored_stage_standings_current	team_id	BIGINT	column	whoscored_stage_standings	team_id		—
+whoscored_stage_streaks_current	_batch_id	VARCHAR	lineage	whoscored_stage_streaks	_bronze_batch_id		—
+whoscored_stage_streaks_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_streaks_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_stage_streaks	_bronze_ingested_at	whoscored_stage_streaks.snapshot_captured_at	метка времени снимка на дату сбора
+whoscored_stage_streaks_current	_parser_version	VARCHAR	lineage	whoscored_stage_streaks	_bronze_parser_version		—
+whoscored_stage_streaks_current	_payload_sha256	VARCHAR	lineage	whoscored_stage_streaks	_bronze_payload_sha256		—
+whoscored_stage_streaks_current	_scope_batch_id	VARCHAR	lineage	whoscored_stage_streaks	_bronze_batch_id		—
+whoscored_stage_streaks_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_stage_streaks_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_stage_streaks_current	block_index	BIGINT	column	whoscored_stage_streaks	block_index		—
+whoscored_stage_streaks_current	end_date	VARCHAR	column	whoscored_stage_streaks	end_date		—
+whoscored_stage_streaks_current	entity_key	VARCHAR	column	whoscored_stage_streaks	entity_key		—
+whoscored_stage_streaks_current	group_name	VARCHAR	column	whoscored_stage_streaks	group_name		—
+whoscored_stage_streaks_current	league	VARCHAR	column	whoscored_stage_streaks	league		—
+whoscored_stage_streaks_current	played	BIGINT	column	whoscored_stage_streaks	played		—
+whoscored_stage_streaks_current	points	BIGINT	column	whoscored_stage_streaks	points		—
+whoscored_stage_streaks_current	rank	BIGINT	column	whoscored_stage_streaks	stage_rank		переименовано из зарезервированного rank
+whoscored_stage_streaks_current	row_index	BIGINT	column	whoscored_stage_streaks	row_index		—
+whoscored_stage_streaks_current	season	VARCHAR	column	whoscored_stage_streaks	season		—
+whoscored_stage_streaks_current	source_path	VARCHAR	column	whoscored_stage_streaks	source_path		—
+whoscored_stage_streaks_current	source_raw_json	VARCHAR	raw_json	whoscored_stage_streaks	source_raw_json		—
+whoscored_stage_streaks_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_stage_streaks_current	source_season_id	BIGINT	column	whoscored_stage_streaks	source_season_id		—
+whoscored_stage_streaks_current	source_values_json	VARCHAR	raw_json	whoscored_stage_streaks	source_values_json		—
+whoscored_stage_streaks_current	stage_id	BIGINT	column	whoscored_stage_streaks	stage_id		—
+whoscored_stage_streaks_current	start_date	VARCHAR	column	whoscored_stage_streaks	start_date		—
+whoscored_stage_streaks_current	table_index	BIGINT	column	whoscored_stage_streaks	table_index		—
+whoscored_stage_streaks_current	table_raw_json	VARCHAR	raw_json	whoscored_stage_streaks	table_raw_json		—
+whoscored_stage_streaks_current	table_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы таблицы Bronze; не нужен в Silver
+whoscored_stage_streaks_current	table_type	VARCHAR	column	whoscored_stage_streaks	table_type		—
+whoscored_stage_streaks_current	team	VARCHAR	column	whoscored_stage_streaks	team_name		—
+whoscored_stage_streaks_current	team_id	BIGINT	column	whoscored_stage_streaks	team_id		—
+whoscored_stages_current	_batch_id	VARCHAR	lineage	whoscored_stages	_bronze_batch_id		—
+whoscored_stages_current	_catalog_batch_id	VARCHAR	lineage	whoscored_stages	_bronze_batch_id		—
+whoscored_stages_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_stages_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_stages	_bronze_ingested_at		—
+whoscored_stages_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_stages_current	classification_reason	VARCHAR	column	whoscored_stages	classification_reason		—
+whoscored_stages_current	competition_id	VARCHAR	column	whoscored_stages	competition_id		—
+whoscored_stages_current	eligibility	VARCHAR	column	whoscored_stages	eligibility		—
+whoscored_stages_current	league	VARCHAR	column	whoscored_stages	league		—
+whoscored_stages_current	league_id	BIGINT	column	whoscored_stages	league_id		—
+whoscored_stages_current	payload_json	VARCHAR	excluded				дублирующая обёртка сырого payload каталога Bronze; в Silver сохраняется source_raw_json
+whoscored_stages_current	record_key	VARCHAR	excluded				внутренний строковый ключ записи каталога Bronze; заменяется явным natural_key Silver
+whoscored_stages_current	region_id	BIGINT	column	whoscored_stages	region_id		—
+whoscored_stages_current	season	VARCHAR	column	whoscored_stages	season		—
+whoscored_stages_current	season_id	BIGINT	column	whoscored_stages	season_id		—
+whoscored_stages_current	source_raw_json	VARCHAR	raw_json	whoscored_stages	source_raw_json		—
+whoscored_stages_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_stages_current	source_season_id	BIGINT	column	whoscored_stages	source_season_id		—
+whoscored_stages_current	source_url	VARCHAR	column	whoscored_stages	source_url		—
+whoscored_stages_current	stage	VARCHAR	column	whoscored_stages	stage_name		—
+whoscored_stages_current	stage_id	BIGINT	column	whoscored_stages	stage_id		—
+whoscored_stages_current	tournament_id	BIGINT	column	whoscored_stages	tournament_id		—
+whoscored_substitutions_current	_batch_id	VARCHAR	lineage	whoscored_match_substitutions	_bronze_batch_id		—
+whoscored_substitutions_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_substitutions_current	_game_batch_id	VARCHAR	lineage	whoscored_match_substitutions	_bronze_batch_id		—
+whoscored_substitutions_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_match_substitutions	_bronze_ingested_at		—
+whoscored_substitutions_current	_parser_version	VARCHAR	lineage	whoscored_match_substitutions	_bronze_parser_version		—
+whoscored_substitutions_current	_payload_sha256	VARCHAR	lineage	whoscored_match_substitutions	_bronze_payload_sha256		—
+whoscored_substitutions_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_substitutions_current	action	VARCHAR	column	whoscored_match_substitutions	action		—
+whoscored_substitutions_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_substitutions_current	expanded_minute	BIGINT	column	whoscored_match_substitutions	expanded_minute		—
+whoscored_substitutions_current	game	VARCHAR	column	whoscored_match_substitutions	game		—
+whoscored_substitutions_current	game_id	BIGINT	column	whoscored_match_substitutions	game_id		—
+whoscored_substitutions_current	league	VARCHAR	column	whoscored_match_substitutions	league		—
+whoscored_substitutions_current	player	VARCHAR	column	whoscored_match_substitutions	player_name		—
+whoscored_substitutions_current	player_id	BIGINT	column	whoscored_match_substitutions	player_id		—
+whoscored_substitutions_current	related_player_id	BIGINT	column	whoscored_match_substitutions	related_player_id		—
+whoscored_substitutions_current	season	VARCHAR	column	whoscored_match_substitutions	season		—
+whoscored_substitutions_current	side	VARCHAR	column	whoscored_match_substitutions	side		—
+whoscored_substitutions_current	source_raw_json	VARCHAR	excluded				все поля замены уже разобраны в колонки; сырьё остаётся в Bronze
+whoscored_substitutions_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_substitutions_current	team	VARCHAR	column	whoscored_match_substitutions	team_name		—
+whoscored_substitutions_current	team_id	BIGINT	column	whoscored_match_substitutions	team_id		—
+whoscored_team_match_stats_current	_batch_id	VARCHAR	lineage	whoscored_team_match_stats	_bronze_batch_id		—
+whoscored_team_match_stats_current	_entity_type	VARCHAR	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+whoscored_team_match_stats_current	_game_batch_id	VARCHAR	lineage	whoscored_team_match_stats	_bronze_batch_id		—
+whoscored_team_match_stats_current	_ingested_at	TIMESTAMP(6)	lineage	whoscored_team_match_stats	_bronze_ingested_at		—
+whoscored_team_match_stats_current	_parser_version	VARCHAR	lineage	whoscored_team_match_stats	_bronze_parser_version		—
+whoscored_team_match_stats_current	_payload_sha256	VARCHAR	lineage	whoscored_team_match_stats	_bronze_payload_sha256		—
+whoscored_team_match_stats_current	_source	VARCHAR	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+whoscored_team_match_stats_current	batch_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы пачки Bronze; не нужен в Silver
+whoscored_team_match_stats_current	boolean_value	BOOLEAN	column	whoscored_team_match_stats	boolean_value		—
+whoscored_team_match_stats_current	category	VARCHAR	column	whoscored_team_match_stats	category	whoscored_team_match_stats.metric	используется также в составном ключе metric
+whoscored_team_match_stats_current	filter	VARCHAR	column	whoscored_team_match_stats	stat_filter		переименовано из зарезервированного filter
+whoscored_team_match_stats_current	game	VARCHAR	column	whoscored_team_match_stats	game		—
+whoscored_team_match_stats_current	game_id	BIGINT	column	whoscored_team_match_stats	game_id		—
+whoscored_team_match_stats_current	league	VARCHAR	column	whoscored_team_match_stats	league		—
+whoscored_team_match_stats_current	minute	BIGINT	column	whoscored_team_match_stats	minute		—
+whoscored_team_match_stats_current	numeric_value	DOUBLE	column	whoscored_team_match_stats	numeric_value		—
+whoscored_team_match_stats_current	player	VARCHAR	excluded				колонка player на 100 процентов NULL в командной статистике матча
+whoscored_team_match_stats_current	player_id	BIGINT	excluded				колонка player_id на 100 процентов NULL в командной статистике матча
+whoscored_team_match_stats_current	season	VARCHAR	column	whoscored_team_match_stats	season		—
+whoscored_team_match_stats_current	side	VARCHAR	column	whoscored_team_match_stats	side		—
+whoscored_team_match_stats_current	source_path	VARCHAR	column	whoscored_team_match_stats	source_path		—
+whoscored_team_match_stats_current	source_schema_fingerprint	VARCHAR	excluded				технический отпечаток схемы Bronze для контроля дрейфа сборщика; не нужен в Silver
+whoscored_team_match_stats_current	stat	VARCHAR	column	whoscored_team_match_stats	stat_key	whoscored_team_match_stats.minute,whoscored_team_match_stats.metric	резервный источник minute (minutesWithStats) и count/goalCount (shotZones)
+whoscored_team_match_stats_current	subcategory	VARCHAR	column	whoscored_team_match_stats	subcategory	whoscored_team_match_stats.metric	различает зоны shotZones в ключе metric
+whoscored_team_match_stats_current	team	VARCHAR	column	whoscored_team_match_stats	team_name		—
+whoscored_team_match_stats_current	team_id	BIGINT	column	whoscored_team_match_stats	team_id		—
+whoscored_team_match_stats_current	text_value	VARCHAR	column	whoscored_team_match_stats	text_value		—
+whoscored_team_match_stats_current	value_json	VARCHAR	excluded				дублирует типизированные numeric_value / text_value / boolean_value на ~170M строк

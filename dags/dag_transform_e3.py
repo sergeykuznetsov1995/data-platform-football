@@ -2,11 +2,10 @@
 E3 Core-Facts Transformation DAG  (Medallion E3 / Wave 1+2)
 ============================================================
 
-Materialises the three Gold-layer **core fact tables** that complete the
-E3 wave of the medallion redesign, plus the Silver-layer prerequisite
-tables they depend on:
-
-    iceberg.silver.whoscored_events_spadl   -- 39 WS types -> 24 SPADL actions
+Materialises the Gold-layer **core fact tables** that complete the
+E3 wave of the medallion redesign, plus the remaining Understat Silver-layer
+prerequisite tables they depend on (legacy pre-charter WhoScored Silver
+transforms were retired in #2854, epic #2853; legacy SofaScore Silver in #2827):
 
     iceberg.gold.fct_event                  -- xref-resolved SPADL event spine
     iceberg.gold.fct_shot                   -- shot-level facts (xG / xA capable)
@@ -23,8 +22,7 @@ Topology
         |
         v
     TaskGroup: silver_e3
-        |-- whoscored_events_spadl   (partition-staged Silver transform)
-        |-- whoscored_lineup / ...   (run_silver_transform)
+        |-- understat_*              (run_silver_transform)
         |
         v
     TaskGroup: gold_e3
@@ -54,19 +52,16 @@ Trigger model
 Silver xref spine. Direct/manual runs have no exact active FotMob consumer
 binding and fail before the first transform.
 
-Normal transforms use atomic ``CREATE OR REPLACE``. The 28M-row SPADL
-transform first materialises bounded
-league/season scopes in a retry-cleaned staging table, proves the ordered
-manifest commit set and exact Bronze parity stayed unchanged, then atomically
-replaces the live table with a window-free stage scan.
+Normal transforms use atomic ``CREATE OR REPLACE``. The partition-staged
+helper remains available in ``_run_silver_e3`` for future large Silver tables.
 
 Upstream dependencies
 ---------------------
 * Silver: ``silver.xref_match``, ``silver.xref_team``, ``silver.xref_player``
   (built by ``dag_transform_xref``).
-* Bronze: ``bronze.whoscored_events_current``, ``bronze.whoscored_lineups_current``,
-  ``bronze.understat_shot_events``,
-  ``bronze.fbref_match_lineups`` (ingested by the per-source ingest DAGs).
+* Bronze: ``bronze.understat_shot_events``, ``bronze.understat_players``,
+  ``bronze.understat_player_match_stats``, ``bronze.understat_team_match_stats``,
+  ``bronze.understat_shots``, ``bronze.fbref_match_lineups``.
 
 Known limitations (carried over from the SQL-level ADRs)
 --------------------------------------------------------
@@ -88,8 +83,8 @@ competition-season. SQL/planning failures and threshold violations fail the
 DAG before the cross-source E3 summary can publish a false success.
 
 DQ builders live in ``utils.e3_dq`` (E3.8). The validator imports
-``build_all_e3_checks`` (69 standard checks) and the standalone
-``parity_check_event_counts`` (Bronze->Silver->Gold row-count parity gate)
+``build_all_e3_checks`` (39 standard checks) and the standalone
+``completeness_check_events`` (Bronze schedule->events gate)
 from that module. ERROR-severity failures raise ``AirflowException`` after
 the Telegram summary is posted.
 
@@ -106,7 +101,7 @@ Notes for maintainers
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict
 
 from airflow import DAG
@@ -125,49 +120,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # (task_id, sql_file (relative to /opt/airflow/), target table name)
 SILVER_E3_TRANSFORMS = [
-    (
-        'whoscored_events_spadl',
-        'dags/sql/silver/whoscored_events_spadl.sql',
-        'whoscored_events_spadl',
-    ),
-    (
-        # Real per-(match, player) lineup from the latest successful WhoScored
-        # match batch; includes unused substitutes, position and jersey number.
-        'whoscored_lineup',
-        'dags/sql/silver/whoscored_lineup.sql',
-        'whoscored_lineup',
-    ),
-    (
-        # B1 extension: per-(canonical_id, league, season) aggregate of
-        # WhoScored event-level metrics. Reads silver.whoscored_events_spadl
-        # so MUST run after the spadl task (sequential silver_e3 group
-        # guarantees this).
-        'whoscored_player_season_aggregate',
-        'dags/sql/silver/whoscored_player_season_aggregate.sql',
-        'whoscored_player_season_aggregate',
-    ),
-    (
-        # issue #46: per-(canonical_id, match_id, league, season) WhoScored
-        # match-level aggregate. Aggregates bronze.whoscored_events_current by
-        # (game_id, player_id) — shots/passes/tackles/interceptions/fouls/
-        # duels/dribbles via COUNT FILTER. Feeds the WhoScored block of
-        # gold.fct_player_match. MUST run after dag_transform_xref (joins
-        # silver.xref_player / xref_match) and after the spadl task.
-        'whoscored_player_match_aggregate',
-        'dags/sql/silver/whoscored_player_match_aggregate.sql',
-        'whoscored_player_match_aggregate',
-    ),
-    (
-        # T6.3 (#92): per-(match_id, team_id) WhoScored team match-aggregate.
-        # GROUP BY on silver.whoscored_events_spadl — pass/take-on/tackle/
-        # interception/shot/foul/spatial counters via COUNT_IF. Feeds the
-        # WhoScored block of gold.fct_team_match v2 (#95). MUST run after
-        # whoscored_events_spadl. Season rollup инлайнен CTE в
-        # gold.fct_team_season_stats (#478).
-        'whoscored_team_match',
-        'dags/sql/silver/whoscored_team_match.sql',
-        'whoscored_team_match',
-    ),
     (
         # Per-(canonical_id, league, season) aggregate of Understat player
         # season metrics. Reads bronze.understat_players directly and joins
@@ -218,34 +170,11 @@ SILVER_E3_TRANSFORMS = [
 # keep the mechanism intact for optional future E3 Silver transforms.
 SILVER_E3_FALLBACKS: Dict[str, Dict[str, Any]] = {}
 
-# Full-corpus SPADL has one necessary per-game ROW_NUMBER window (legacy event
-# id compatibility).  At 28M rows, evaluating it as one CTAS can exhaust the
-# Trino heap even though each match partition is small.  Route only this table
-# through a staging runner that evaluates league/season scopes sequentially,
-# verifies the complete manifest commit set and exact source parity, then
-# atomically replaces the live table from a window-free staging scan. Other E3
-# Silver transforms keep the normal CTAS.
-WHOSCORED_EVENTS_SOURCE_VERSION_SQL = """
-SELECT league, season, game_id, batch_id
-FROM iceberg.bronze.whoscored_match_ingest_latest_success
-ORDER BY league, season, game_id, batch_id
-""".strip()
+# Legacy whoscored_events_spadl partition-staged config retired in #2854
+# (WhoScored Silver C1, epic #2853). Keep empty maps for future large tables.
+SILVER_E3_PARTITION_STAGED: Dict[str, Dict[str, Any]] = {}
 
-SILVER_E3_PARTITION_STAGED = {
-    'whoscored_events_spadl': {
-        'partition_source_table': 'iceberg.bronze.whoscored_events_current',
-        'source_version_sql': WHOSCORED_EVENTS_SOURCE_VERSION_SQL,
-    },
-}
-
-SILVER_E3_TASK_OVERRIDES = {
-    # Historical partition builds have taken up to 7h41m. The bounded runner
-    # trades peak heap for sequential work, so it needs an explicit long-task
-    # limit instead of the normal 30-minute single-CTAS timeout.
-    'whoscored_events_spadl': {
-        'execution_timeout': timedelta(hours=8),
-    },
-}
+SILVER_E3_TASK_OVERRIDES: Dict[str, Dict[str, Any]] = {}
 
 GOLD_E3_TRANSFORMS = [
     (
@@ -422,8 +351,9 @@ def _validate_e3(**context) -> Dict[str, Any]:
     """Run E3-scoped DQ checks and post a Telegram summary.
 
     DQ list comes from :func:`utils.e3_dq.build_all_e3_checks` (E3.8). Custom
-    fail-closed checks add scale-aware WhoScored SPADL unknown coverage,
-    Bronze->Silver->Gold parity and schedule->events completeness.
+    fail-closed checks add Bronze schedule->events completeness.
+    Legacy WhoScored Silver SPADL unknown-coverage and parity checks were
+    retired in #2854 (epic #2853).
 
     Severity model — ERROR-severity failures raise ``AirflowException``
     after the Telegram summary is posted. WARNING-severity failures are
@@ -436,8 +366,6 @@ def _validate_e3(**context) -> Dict[str, Any]:
     from utils.e3_dq import (
         build_all_e3_checks,
         completeness_check_events,
-        parity_check_event_counts,
-        spadl_unknown_coverage_check,
     )
 
     all_checks = build_all_e3_checks()
@@ -446,28 +374,6 @@ def _validate_e3(**context) -> Dict[str, Any]:
     # Standard CHECK.* primitives. raise_on_error=False so Telegram fires
     # before we re-raise on ERROR-severity failures.
     report = run_checks(all_checks, raise_on_error=False)
-
-    # Whole-table SPADL unknown coverage needs a combined absolute+ratio cap,
-    # which is not expressible via the standard CHECK registry. Any execution
-    # error is returned as an ERROR CheckResult by the helper itself.
-    unknown_coverage_result = spadl_unknown_coverage_check()
-    report.results.append(unknown_coverage_result)
-
-    # Bronze->Silver->Gold parity gate (custom — not expressible via
-    # standard CHECK.* registry). Append result to the same report so the
-    # Telegram summary covers it too.
-    try:
-        parity_result = parity_check_event_counts()
-        report.results.append(parity_result)
-    except Exception as e:
-        logger.exception("parity_check_event_counts crashed; recording WARNING")
-        report.results.append(CheckResult(
-            name='parity_check_event_counts',
-            kind='custom',
-            severity='WARNING',
-            passed=False,
-            error=str(e),
-        ))
 
     # Schedule->events completeness gate (custom — #895). ERROR on any
     # scheduled fixture missing events that is NOT in the sanctioned floor.
@@ -513,7 +419,7 @@ with DAG(
     dag_id='dag_transform_e3',
     default_args=SILVER_ARGS,
     description=(
-        'Materialise E3 core facts: silver.whoscored_events_spadl -> '
+        'Materialise E3 core facts: Understat silver_e3 -> '
         'gold.fct_event / fct_shot / fct_lineup. '
         'Triggered after dag_transform_xref by master pipeline.'
     ),
