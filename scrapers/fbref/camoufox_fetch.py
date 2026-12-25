@@ -34,7 +34,10 @@ import json
 import logging
 import os
 import re
+import select
+import shutil
 import stat
+import subprocess
 import threading
 import time
 from collections import Counter
@@ -165,6 +168,25 @@ _CHALLENGE_STAGE_FACTS_JS = """() => {
   return {stage: el ? (el.innerText || el.textContent || '') : null, cType};
 }"""
 
+# Profile ``native`` (#2842). Camoufox's own virtual screen is one pixel wide,
+# so a pointer driven by the operating system never reaches the page. This
+# screen holds the 1280x720 window with its browser chrome.
+NATIVE_INPUT_SCREEN = (1920, 1080)
+XVFB_START_TIMEOUT_S = 10.0
+# The interstitial draws a spinner first and the checkbox widget a few seconds
+# later; the widget took a system click 12.8 s after its box appeared (direct
+# probes 24-25.12.2026) and was not tried sooner.
+NATIVE_WIDGET_SETTLE_S = 10.0
+# The checkbox centre, in pixels from the left edge of the widget's box.
+TURNSTILE_CHECKBOX_OFFSET_PX = 22
+SYSTEM_CLICK_STEP_SLEEP_S = 0.018
+SYSTEM_CLICK_APPROACH_SLEEP_S = 0.15
+SYSTEM_CLICK_PRESS_SLEEP_S = 0.09
+SYSTEM_CLICK_PAUSE_S = 0.3
+# A clicked warm-up waits longer than the production one: the widget appears
+# about 12 s after the navigation and answers about 15 s after the click.
+NATIVE_SOLVE_TIMEOUT_S = 90.0
+
 # Opt-in warm-up launch profiles (#2823), named by FBREF_CAMOUFOX_WARMUP_PROFILE
 # (comma-separated; every browser start takes the next one). Unset or empty is
 # the production launch, unchanged.
@@ -190,7 +212,146 @@ WARMUP_LAUNCH_PROFILES = {
             "media.peerconnection.ice.link_local": False,
         },
     },
+    # A full-size screen of the browser's own and a click from the operating
+    # system. Playwright's pointer events reach the page tagged "no input
+    # device" (mozInputSource 0, empty pointerType) and the interstitial's
+    # checkbox ignores them; an X server event arrives as a mouse and the
+    # checkbox takes it. The widget's frame is also missing from Playwright's
+    # frame list on this interstitial, so the checkbox is looked up by the
+    # layout of the page. Nothing changes in the launch options themselves.
+    "native": {
+        "launch": {},
+        "prefs": {},
+        "screen": NATIVE_INPUT_SCREEN,
+    },
 }
+
+# Xvfb arguments of Camoufox's own virtual display, without the screen size and
+# without shared memory (the container's segment limit is easily exhausted).
+XVFB_SCREEN_ARGS = (
+    "-ac",
+    "-nolisten", "tcp",
+    "-extension", "RENDER",
+    "+extension", "GLX",
+    "-extension", "COMPOSITE",
+    "-extension", "XVideo",
+    "-extension", "XVideo-MotionCompensation",
+    "-extension", "XINERAMA",
+    "-fp", "built-ins",
+    "-nocursor",
+    "-br",
+)
+
+
+class NativeInputScreen:
+    """A private X screen of ``NATIVE_INPUT_SCREEN`` for one browser session.
+
+    Xvfb reports the display it picked through ``-displayfd``. Nothing else is
+    told that name, so input injected into the screen reaches only the window
+    of this session's browser.
+    """
+
+    def __init__(self, *, size: tuple, xvfb_path: Optional[str] = None) -> None:
+        self.size = (int(size[0]), int(size[1]))
+        self._xvfb_path = xvfb_path
+        self._proc: Optional[subprocess.Popen] = None
+        self.display: Optional[str] = None
+
+    def start(self) -> str:
+        if self._proc is not None:
+            raise RuntimeError("native input screen is already started")
+        executable = self._xvfb_path or shutil.which("Xvfb")
+        if not executable:
+            raise RuntimeError(
+                "Xvfb is not installed: the native warm-up profile needs it"
+            )
+        read_fd, write_fd = os.pipe()
+        try:
+            self._proc = subprocess.Popen(  # nosec — fixed argv, no shell
+                [
+                    executable, "-displayfd", str(write_fd),
+                    "-screen", "0",
+                    f"{self.size[0]}x{self.size[1]}x24",
+                    *XVFB_SCREEN_ARGS,
+                ],
+                pass_fds=(write_fd,),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except BaseException:
+            os.close(read_fd)
+            os.close(write_fd)
+            self._proc = None
+            raise
+        os.close(write_fd)
+        chunks: list[bytes] = []
+        try:
+            deadline = time.monotonic() + XVFB_START_TIMEOUT_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([read_fd], [], [], remaining)
+                if not ready:
+                    break
+                chunk = os.read(read_fd, 16)
+                chunks.append(chunk)
+                if not chunk or b"\n" in chunk:
+                    break
+        finally:
+            os.close(read_fd)
+        number = b"".join(chunks).decode("ascii", "replace").strip()
+        if not number.isdigit() or self._proc.poll() is not None:
+            code = self._proc.returncode
+            self.stop()
+            raise RuntimeError(
+                f"Xvfb did not report a display (exit={code}, reported={number[:8]!r})"
+            )
+        self.display = ":" + number
+        return self.display
+
+    def stop(self) -> None:
+        proc, self._proc, self.display = self._proc, None, None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5.0)
+            except Exception:  # noqa: BLE001 — best-effort cleanup
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+# The checkbox widget of the Cloudflare interstitial, by layout. While the
+# challenge is still preparing, its box holds a small spinner; once the widget
+# is in, the box is 55-80 px high with no such square inside.
+_TURNSTILE_WIDGET_BOX_JS = """() => {
+  const root = document.querySelector('.main-content')
+    || document.querySelector('#challenge-stage');
+  if (!root) return null;
+  for (const el of root.querySelectorAll('div')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 200 || r.height < 55 || r.height > 80) continue;
+    const spinner = Array.from(el.querySelectorAll('div')).some((child) => {
+      const c = child.getBoundingClientRect();
+      return c.width > 0 && c.width <= 32 && c.height > 0 && c.height <= 32;
+    });
+    if (spinner) return null;
+    return {x: r.x, y: r.y, width: r.width, height: r.height};
+  }
+  return null;
+}"""
+
+# Where Firefox puts the top-left corner of the viewport on the screen, in CSS
+# pixels, and the ratio between CSS and screen pixels.
+_VIEWPORT_SCREEN_ORIGIN_JS = """() => ({
+  x: window.mozInnerScreenX, y: window.mozInnerScreenY,
+  scale: window.devicePixelRatio || 1,
+})"""
 
 _HTTP_HANDOFF_HEADER_NAMES = (
     "accept",
@@ -887,6 +1048,11 @@ class CamoufoxFbrefTransport:
             os.environ.get(WARMUP_LAUNCH_PROFILE_ENV)
         )
         self._launch_profile_name: Optional[str] = None
+        # Profile ``native``: the session's own screen, and when its checkbox
+        # widget was last seen with which geometry.
+        self._native_screen: Optional[NativeInputScreen] = None
+        self._native_widget_seen_at: Optional[float] = None
+        self._native_widget_geometry: Optional[tuple] = None
         self._browser_watchdog_kills = 0
         self._navigation_attempts = 0
         self._budget_blocked_count = 0
@@ -985,6 +1151,9 @@ class CamoufoxFbrefTransport:
         self._cloudflare_challenge_websockets = 0
         self._attempt_document_statuses: list = []
         self._attempt_document_facts: list = []
+        # Main-frame challenge answers of the attempt (#2842): the first is the
+        # page the warm-up opened, one more after a click is a loop.
+        self._attempt_main_challenges = 0
         self._attempt_challenge_http: Dict[str, int] = {}
         self._attempt_challenge_timeline: list = []
         self._attempt_challenge_replies: list = []
@@ -1115,6 +1284,15 @@ class CamoufoxFbrefTransport:
                 "Camoufox geo-IP lookup already failed; automatic retry disabled"
             )
         self._browser_start_attempts += 1
+        launch_profile = self._next_launch_profile()
+        screen = (
+            WARMUP_LAUNCH_PROFILES[launch_profile].get("screen")
+            if launch_profile is not None else None
+        )
+        if screen:
+            # Before the paid lease: a host without Xvfb fails here with no
+            # lease taken and no browser to roll back.
+            self._start_native_screen(screen)
 
         # Recover from a poisoned thread. camoufox's ``Camoufox.__exit__`` calls
         # an UNGUARDED ``browser.close()`` before playwright's event-loop
@@ -1235,7 +1413,7 @@ class CamoufoxFbrefTransport:
         launch_prefs, launch_options = warmup_launch_preferences(
             self._max_network_requests is not None
             or self._max_network_bytes is not None,
-            self._next_launch_profile(),
+            launch_profile,
         )
         if launch_prefs:
             # Firefox otherwise follows an HTTP 3xx without re-entering the
@@ -1243,6 +1421,11 @@ class CamoufoxFbrefTransport:
             # navigations are new requests and are admitted by _maybe_block.
             kwargs["firefox_user_prefs"] = launch_prefs
         kwargs.update(launch_options)
+        if self._native_screen is not None:
+            # Camoufox's own virtual display is one pixel wide; the screen
+            # started above is handed to the browser by name instead.
+            kwargs["headless"] = False
+            kwargs["virtual_display"] = self._native_screen.display
         # The launch itself is unbounded (see BROWSER_START_TIMEOUT_S), so kill
         # the browser it spawned if it overruns: Playwright then raises out of
         # the launch and the caller rotates onto a fresh exit IP.
@@ -1375,6 +1558,28 @@ class CamoufoxFbrefTransport:
                 killed,
             )
 
+    def _start_native_screen(self, size) -> None:
+        """The session's own X screen for profile ``native`` (#2842)."""
+
+        screen = NativeInputScreen(size=size)
+        try:
+            screen.start()
+        except Exception as exc:
+            logger.warning("Camoufox native input screen failed: %s", exc)
+            raise
+        self._native_screen = screen
+        logger.info(
+            "Camoufox native input screen started (%dx%d)",
+            screen.size[0], screen.size[1],
+        )
+
+    def _stop_native_screen(self) -> None:
+        screen, self._native_screen = self._native_screen, None
+        self._native_widget_seen_at = None
+        self._native_widget_geometry = None
+        if screen is not None:
+            screen.stop()
+
     def _stop(self) -> None:
         cm = self._cm
         prior_finalize_error = self._browser_finalize_error
@@ -1399,6 +1604,7 @@ class CamoufoxFbrefTransport:
                 self._clear_inflight_tracking(charge_unobserved=True)
                 self._browser = self._context = self._page = None
                 self._cleanup_browser_environment()
+                self._stop_native_screen()
                 self._clear_request_callback_tracking()
                 raise self._browser_finalize_error
         # Any request that produced no finished/failed callback may have
@@ -1407,6 +1613,7 @@ class CamoufoxFbrefTransport:
         self._clear_inflight_tracking(charge_unobserved=True)
         self._cm = self._browser = self._context = self._page = None
         self._cleanup_browser_environment()
+        self._stop_native_screen()
         self._clear_request_callback_tracking()
         # A retry may finish the physical cleanup, but the original failed
         # boundary must still reach FBrefFetcher. It is what prevents lease
@@ -2419,9 +2626,33 @@ class CamoufoxFbrefTransport:
                     and len(self._attempt_document_statuses) < 6
                 ):
                     self._attempt_document_statuses.append(status)
+                self._note_main_frame_challenge(req, response)
         except Exception:  # noqa: BLE001 — diagnostics never touch accounting
             pass
         self._note_challenge_response(req, response)
+
+    def _note_main_frame_challenge(self, req, response) -> None:
+        """Count the main frame answering a challenge page (#2842).
+
+        The first count is the page the warm-up opened. One more after the
+        checkbox was clicked is the site refusing clearance: the widget took
+        the click and the answer was another challenge. The widget's own
+        document is a navigation of a child frame and is not counted.
+        """
+
+        page = self._page
+        frame = getattr(req, "frame", None)
+        if (
+            page is None
+            or frame is None
+            or frame is not page.main_frame
+            or not self._is_navigation_request(req)
+            or self._response_status(response) != 403
+        ):
+            return
+        mitigated = self._response_headers(response).get("cf-mitigated")
+        if str(mitigated or "").casefold() == "challenge":
+            self._attempt_main_challenges += 1
 
     def _note_challenge_response(self, req, response) -> None:
         """Per-document response facts and challenge-platform status counts.
@@ -2501,6 +2732,8 @@ class CamoufoxFbrefTransport:
                 ),
                 "challenge_timeline": list(self._attempt_challenge_timeline),
                 "launch_profile": self._launch_profile_name,
+                "click_input": solve.get("click_input"),
+                "challenge_looped": solve.get("challenge_looped"),
                 "websocket_hosts": sorted(self._attempt_websocket_hosts)[:4],
                 "network_policy_failure": self._network_policy_failure,
                 # This attempt's own traffic, then the transport totals.
@@ -3205,9 +3438,16 @@ class CamoufoxFbrefTransport:
         except Exception:  # noqa: BLE001 — page may be navigating
             return False
 
+    def _click_input(self) -> str:
+        """How this session's solve clicks the checkbox (diagnostics)."""
+
+        return "system" if self._native_screen is not None else "playwright"
+
     def _click_turnstile(self) -> bool:
-        """Click the Turnstile checkbox inside the CF iframe. Returns True if a
-        click was dispatched."""
+        """Click the Turnstile checkbox. Returns True if a click was
+        dispatched."""
+        if self._native_screen is not None:
+            return self._click_turnstile_on_screen()
         try:
             for frame in self._page.frames:
                 if "challenges.cloudflare.com" in (frame.url or ""):
@@ -3224,6 +3464,94 @@ class CamoufoxFbrefTransport:
             logger.debug("Turnstile click skipped: %s", e)
         return False
 
+    def _turnstile_widget_geometry(self) -> Optional[tuple]:
+        """``(x, y, width, height)`` of the interstitial's checkbox widget.
+
+        None while the challenge still shows its spinner, once the widget is
+        gone, or while the page is not answering.
+        """
+
+        try:
+            box = self._page.evaluate(_TURNSTILE_WIDGET_BOX_JS)
+            if not isinstance(box, dict):
+                return None
+            return tuple(  # type: ignore[return-value]
+                int(round(float(box[key])))
+                for key in ("x", "y", "width", "height")
+            )
+        except Exception as e:  # noqa: BLE001 — page may be navigating
+            logger.debug("Turnstile widget box skipped: %s", e)
+            return None
+
+    def _click_turnstile_on_screen(self) -> bool:
+        """Click the interstitial's checkbox from the operating system
+        (#2842), once its box has stayed in place for NATIVE_WIDGET_SETTLE_S."""
+
+        geometry = self._turnstile_widget_geometry()
+        now = time.monotonic()
+        if geometry is None or geometry != self._native_widget_geometry:
+            # A first sighting or another box starts the wait over.
+            self._native_widget_geometry = geometry
+            self._native_widget_seen_at = now if geometry is not None else None
+            return False
+        if (
+            self._native_widget_seen_at is None
+            or now - self._native_widget_seen_at < NATIVE_WIDGET_SETTLE_S
+        ):
+            return False
+        try:
+            self._system_click(
+                geometry[0] + TURNSTILE_CHECKBOX_OFFSET_PX,
+                geometry[1] + geometry[3] / 2,
+            )
+        except Exception as e:  # noqa: BLE001 — the X connection can fail
+            logger.warning("Camoufox system click failed: %s", type(e).__name__)
+            return False
+        # Should the widget stay, the next click waits for its box again.
+        self._native_widget_seen_at = None
+        self._native_widget_geometry = None
+        return True
+
+    def _system_click(self, x: float, y: float) -> None:
+        """One left click at viewport point ``(x, y)`` from the X server.
+
+        The pointer approaches the point in small steps, presses and releases.
+        The page sees a mouse; Playwright's own pointer events arrive tagged
+        as no input device, and the challenge widget ignores those.
+        """
+
+        from Xlib import X  # lazy: only the native profile's host needs it
+        from Xlib import display as xdisplay
+        from Xlib.ext import xtest
+
+        origin = self._page.evaluate(_VIEWPORT_SCREEN_ORIGIN_JS)
+        scale = float(origin["scale"]) or 1.0
+        target_x = int(round((float(origin["x"]) + x) * scale))
+        target_y = int(round((float(origin["y"]) + y) * scale))
+        display = xdisplay.Display(self._native_screen.display)
+        try:
+            xtest.fake_input(
+                display, X.MotionNotify, x=target_x + 70, y=target_y + 50
+            )
+            display.sync()
+            time.sleep(SYSTEM_CLICK_APPROACH_SLEEP_S)
+            for step in range(1, 11):
+                xtest.fake_input(
+                    display, X.MotionNotify,
+                    x=target_x + 70 - 7 * step,
+                    y=target_y + 50 - 5 * step,
+                )
+                display.sync()
+                time.sleep(SYSTEM_CLICK_STEP_SLEEP_S)
+            time.sleep(SYSTEM_CLICK_PAUSE_S)
+            xtest.fake_input(display, X.ButtonPress, 1)
+            display.sync()
+            time.sleep(SYSTEM_CLICK_PRESS_SLEEP_S)
+            xtest.fake_input(display, X.ButtonRelease, 1)
+            display.sync()
+        finally:
+            display.close()
+
     def _solve_current_page(self) -> Optional[str]:
         """Poll the current page until the real content appears, clicking the
         Turnstile checkbox as needed. Returns HTML or None.
@@ -3238,7 +3566,12 @@ class CamoufoxFbrefTransport:
         self._last_solve_failure = None
         self._last_solve_diagnostics = None
         started = time.monotonic()
-        deadline = time.time() + self.CF_SOLVE_TIMEOUT_S
+        # A solve on the session's own screen waits for the widget and for the
+        # site's answer to the click (#2842).
+        on_screen = self._native_screen is not None
+        deadline = time.time() + (
+            NATIVE_SOLVE_TIMEOUT_S if on_screen else self.CF_SOLVE_TIMEOUT_S
+        )
         clicks = 0
         polls = 0
         has_table = False
@@ -3246,6 +3579,10 @@ class CamoufoxFbrefTransport:
         # observed (iframe or interstitial markers) — a plain warm-page nav
         # is NOT an attempt, so passed/attempts stays a real solve rate.
         challenge_seen = False
+        # Main-frame challenge answers when the checkbox was last clicked, and
+        # whether the site then answered with another challenge.
+        challenges_at_click: Optional[int] = None
+        looped = False
         while time.time() < deadline:
             time.sleep(self.POLL_INTERVAL_S)
             polls += 1
@@ -3287,6 +3624,7 @@ class CamoufoxFbrefTransport:
                         "clicks": clicks,
                         "has_table": True,
                         "solve_seconds": round(time.monotonic() - started, 1),
+                        "click_input": self._click_input(),
                     }
                     self._log_warmup_verdict("passed", page_alive=True)
                     return html
@@ -3294,9 +3632,20 @@ class CamoufoxFbrefTransport:
                     # Shell markers without the iframe still mean a challenge.
                     challenge_seen = True
                     self.cf_challenge_attempts += 1
+            if (
+                on_screen
+                and challenges_at_click is not None
+                and self._attempt_main_challenges > challenges_at_click
+            ):
+                # The widget took the click and the site answered the new
+                # navigation with another challenge page. Clicking again only
+                # downloads the challenge script once more; fetch() rotates.
+                looped = True
+                break
             if polls >= self.CLICK_AFTER_POLLS and clicks < self.CLICK_ATTEMPTS:
                 if self._click_turnstile():
                     clicks += 1
+                    challenges_at_click = self._attempt_main_challenges
         if self._hard_network_failure_latched():
             # The latch already names the failure. A session killed by policy
             # or budget is not a Cloudflare verdict and is not counted as one.
@@ -3313,6 +3662,8 @@ class CamoufoxFbrefTransport:
             "has_table": has_table,
             "solve_seconds": round(time.monotonic() - started, 1),
             "cf_markers": self._page_cf_markers(),
+            "click_input": self._click_input(),
+            "challenge_looped": looped,
         }
         self._log_warmup_verdict(
             "network_policy"
@@ -3422,6 +3773,7 @@ class CamoufoxFbrefTransport:
             self._attempt_cloudflare_websockets = 0
             self._attempt_document_statuses = []
             self._attempt_document_facts = []
+            self._attempt_main_challenges = 0
             self._attempt_challenge_http = {}
             self._attempt_challenge_timeline = []
             self._attempt_challenge_replies = []
