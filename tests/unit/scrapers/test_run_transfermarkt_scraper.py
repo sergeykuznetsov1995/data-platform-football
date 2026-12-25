@@ -2944,22 +2944,6 @@ class TestObservedAtCarryForward:
             'attribute_observations': {'carried': 2, 'fresh': 0},
         }
 
-    def test_silver_ranks_a_players_clubs_by_observed_at_first(self):
-        # The carry-forward recency guard exists ONLY because observed_at
-        # outranks _bronze_ingested_at here. If that ORDER BY ever changes, this
-        # pin fails and the guard must be re-derived — a silent drift would
-        # resurrect the stale-club bug.
-        silver = (
-            Path(__file__).resolve().parents[3]
-            / 'dags/sql/silver/transfermarkt_player_attributes_v2.sql'
-        ).read_text()
-        ranked = silver.split('ranked AS (')[1].split('latest AS (')[0]
-
-        assert 'PARTITION BY player_id' in ranked
-        assert ranked.index('observed_at DESC') < ranked.index(
-            '_bronze_ingested_at DESC',
-        )
-
     def test_changed_attribute_mints_fresh_observed_at_only_for_that_row(self):
         mod = _import_runner()
         frame = _observations_df(
@@ -3240,12 +3224,6 @@ class TestObservedAtCarryForward:
         )
 
         assert dq.NATIVE_BRONZE_KEYS[table] == key
-        silver = (
-            Path(__file__).resolve().parents[3]
-            / 'dags/sql/silver'
-            / 'transfermarkt_player_attribute_observations_v2.sql'
-        ).read_text()
-        assert f"PARTITION BY {', '.join(key)}" in silver
 
 
 def test_players_stream_pause_is_classified_and_receives_deadline(tmp_path, monkeypatch):

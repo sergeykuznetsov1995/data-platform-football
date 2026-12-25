@@ -53,6 +53,7 @@ CORE_SCHEMAS = {
     'espn': REPO_ROOT / 'configs' / 'medallion' / 'espn_silver' / 'core_schema.yaml',  # #2703
     'fbref': REPO_ROOT / 'configs' / 'medallion' / 'fbref_silver' / 'core_schema.yaml',  # #2713
     'sofascore': REPO_ROOT / 'configs' / 'medallion' / 'sofascore_silver' / 'core_schema.yaml',  # #2827
+    'transfermarkt': REPO_ROOT / 'configs' / 'medallion' / 'transfermarkt_silver' / 'core_schema.yaml',  # #2848
 }
 
 # Fallback files (`*_empty.sql`) materialize an *existing* Silver table with a

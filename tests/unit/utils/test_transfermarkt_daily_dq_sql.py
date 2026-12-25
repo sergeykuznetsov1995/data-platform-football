@@ -291,8 +291,7 @@ def test_missing_first_seen_schema_executes_and_stays_unknown(warehouse):
 ])
 def test_real_silver_projection_proves_bronze_clock_name(warehouse, entity, output_columns):
     _insert(warehouse, entity, _row(entity))
-    path = Path(__file__).resolve().parents[3] / 'dags/sql/silver' / f'transfermarkt_{entity}_v2.sql'
-    sql = path.read_text()
+    sql = publication._load_transform_sql(entity)
     cur = SqlCursor(warehouse)
     cur.execute(sql)
     values = dict(zip([item[0] for item in cur.result.description], cur.fetchall()[0]))

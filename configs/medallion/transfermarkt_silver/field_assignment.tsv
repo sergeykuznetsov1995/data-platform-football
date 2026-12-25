@@ -1,0 +1,848 @@
+bronze_table	bronze_column	bronze_type	wave	assignment	silver_table	silver_column	secondary_targets	reason
+transfermarkt_achievement_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_achievements	_bronze_batch_id		—
+transfermarkt_achievement_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_achievement_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_achievements	_bronze_ingested_at		—
+transfermarkt_achievement_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_achievement_observations	award_id	VARCHAR	wave1	column	transfermarkt_achievements	award_id	transfermarkt_achievements.achievement_key	входит в хеш achievement_key
+transfermarkt_achievement_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_achievement_observations	club_id	VARCHAR	wave1	column	transfermarkt_achievements	club_id	transfermarkt_achievements.club_id_raw,transfermarkt_achievements.achievement_key	TRY_CAST в BIGINT + _raw; входит в хеш achievement_key
+transfermarkt_achievement_observations	club_name	VARCHAR	wave1	column	transfermarkt_achievements	club_name		—
+transfermarkt_achievement_observations	competition_id	VARCHAR	wave1	column	transfermarkt_achievements	competition_id	transfermarkt_achievements.competition_id_raw,transfermarkt_achievements.achievement_key	UPPER(TRIM(competition_id)) + _raw; входит в хеш achievement_key
+transfermarkt_achievement_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_achievement_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_achievement_observations	observation_status	VARCHAR	wave1	column	transfermarkt_achievements	observation_status		—
+transfermarkt_achievement_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_achievements	observed_at	transfermarkt_achievements.first_observed_at	также MIN(observed_at) -> first_observed_at
+transfermarkt_achievement_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_achievement_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_achievements	_bronze_raw_capture_id		—
+transfermarkt_achievement_observations	recipient_id	VARCHAR	wave1	column	transfermarkt_achievements	recipient_id	transfermarkt_achievements.recipient_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_achievement_observations	recipient_type	VARCHAR	wave1	column	transfermarkt_achievements	recipient_type		—
+transfermarkt_achievement_observations	result	VARCHAR	wave1	column	transfermarkt_achievements	result	transfermarkt_achievements.achievement_key	входит в хеш achievement_key
+transfermarkt_achievement_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_achievement_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_achievement_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_achievement_observations	season	VARCHAR	wave1	column	transfermarkt_achievements	season_label		переименовано в season_label
+transfermarkt_achievement_observations	season_id	VARCHAR	wave1	column	transfermarkt_achievements	season_id	transfermarkt_achievements.achievement_key	входит в хеш achievement_key
+transfermarkt_achievement_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_achievements	_bronze_source_body_hash		—
+transfermarkt_achievement_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_achievements	_bronze_source_capture_id		—
+transfermarkt_achievement_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_achievement_observations	source_row_id	VARCHAR	wave1	column	transfermarkt_achievements	source_row_id		сохраняется как metadata, вне natural_key
+transfermarkt_achievement_observations	source_url	VARCHAR	wave1	column	transfermarkt_achievements	source_url		—
+transfermarkt_achievement_observations	status_reason	VARCHAR	wave1	column	transfermarkt_achievements	status_reason		—
+transfermarkt_achievement_observations	title	VARCHAR	wave1	column	transfermarkt_achievements	title	transfermarkt_achievements.achievement_key	входит в хеш achievement_key
+transfermarkt_achievement_observations	trophy_id	VARCHAR	wave1	column	transfermarkt_achievements	trophy_id	transfermarkt_achievements.achievement_key	входит в хеш achievement_key
+transfermarkt_achievement_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_agency_statistics_page_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	agency_country	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	agency_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	agency_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	agency_profile_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	directory_completeness	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	next_page_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	page_number	BIGINT	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	published_land_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	published_player_count	BIGINT	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	statistics_page	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_agency_statistics_page_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 7/10): пилотный срез каталога агентств (50 строк на 25.12.2026)
+transfermarkt_attendance_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	capacity	BIGINT	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	capacity_filled_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	capacity_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	club_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	edition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	final_season	BOOLEAN	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	final_season_proof	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	matches	BIGINT	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	matches_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	sold_out	BIGINT	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	sold_out_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	spectators_average	BIGINT	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	spectators_average_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	spectators_total	BIGINT	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	spectators_total_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	stadium_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	stadium_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_attendance_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 4/10): пилотный срез посещаемости (810 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_absence_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	absence_identity	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	absence_kind	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	competition_logo_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	competition_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	end_condition	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	games_missed	BIGINT	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	player_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	reason_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	since	DATE	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	source_group	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_absence_observations	until_date	DATE	wave2	deferred_wave2				Волна 2 (секция 8/10): пилотный срез текущих отсутствий клуба (21 строка на 25.12.2026)
+transfermarkt_club_profile_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_clubs	_bronze_batch_id		—
+transfermarkt_club_profile_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_club_profile_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_clubs	_bronze_ingested_at		—
+transfermarkt_club_profile_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_club_profile_observations	abbreviation	VARCHAR	wave1	column	transfermarkt_clubs	abbreviation		—
+transfermarkt_club_profile_observations	address_line_1	VARCHAR	wave1	column	transfermarkt_clubs	address_line_1		—
+transfermarkt_club_profile_observations	address_line_2	VARCHAR	wave1	column	transfermarkt_clubs	address_line_2		—
+transfermarkt_club_profile_observations	address_line_3	VARCHAR	wave1	column	transfermarkt_clubs	address_line_3		—
+transfermarkt_club_profile_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_club_profile_observations	club_code	VARCHAR	wave1	column	transfermarkt_clubs	club_code		—
+transfermarkt_club_profile_observations	club_id	VARCHAR	wave1	column	transfermarkt_clubs	club_id	transfermarkt_clubs.club_id_raw,transfermarkt_clubs.has_club_profile,transfermarkt_clubs.club_origin	TRY_CAST в BIGINT + строковый двойник club_id_raw; основа has_club_profile/club_origin
+transfermarkt_club_profile_observations	colors	VARCHAR	wave1	column	transfermarkt_clubs	colors		—
+transfermarkt_club_profile_observations	country_id	VARCHAR	wave1	column	transfermarkt_clubs	country_id	transfermarkt_clubs.country_id_raw	TRY_CAST в BIGINT + строковый двойник country_id_raw
+transfermarkt_club_profile_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_club_profile_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_club_profile_observations	image	VARCHAR	wave1	column	transfermarkt_clubs	image		—
+transfermarkt_club_profile_observations	is_national_team	BOOLEAN	wave1	column	transfermarkt_clubs	is_national_team		—
+transfermarkt_club_profile_observations	name	VARCHAR	wave1	column	transfermarkt_clubs	name		—
+transfermarkt_club_profile_observations	observation_status	VARCHAR	wave1	column	transfermarkt_clubs	observation_status		—
+transfermarkt_club_profile_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_clubs	observed_at		—
+transfermarkt_club_profile_observations	official_name	VARCHAR	wave1	column	transfermarkt_clubs	official_name		—
+transfermarkt_club_profile_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_club_profile_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_clubs	_bronze_raw_capture_id		—
+transfermarkt_club_profile_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_club_profile_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_club_profile_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_club_profile_observations	short_name	VARCHAR	wave1	column	transfermarkt_clubs	short_name		—
+transfermarkt_club_profile_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_clubs	_bronze_source_body_hash		—
+transfermarkt_club_profile_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_clubs	_bronze_source_capture_id		—
+transfermarkt_club_profile_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_club_profile_observations	source_url	VARCHAR	wave1	column	transfermarkt_clubs	source_url		—
+transfermarkt_club_profile_observations	status_reason	VARCHAR	wave1	column	transfermarkt_clubs	status_reason		—
+transfermarkt_club_profile_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_club_profile_observations	url	VARCHAR	wave1	column	transfermarkt_clubs	url		—
+transfermarkt_club_stadium_relations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	stadium_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	stadium_observation_key	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	valid_from	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_stadium_relations	valid_to	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотные связи клуб-стадион в паре с stadium_observations (318 строк на 25.12.2026)
+transfermarkt_club_staff_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_club_staff	_bronze_batch_id		—
+transfermarkt_club_staff_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_club_staff_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_club_staff	_bronze_ingested_at		—
+transfermarkt_club_staff_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_club_staff_observations	appointed_date	DATE	wave1	column	transfermarkt_club_staff	appointed_date		nullable (480 NULL в Бронзе); атрибут вектора состояния LAG()
+transfermarkt_club_staff_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_club_staff_observations	club_id	VARCHAR	wave1	column	transfermarkt_club_staff	club_id	transfermarkt_club_staff.club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_club_staff_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_club_staff_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_club_staff_observations	name	VARCHAR	wave1	column	transfermarkt_club_staff	person_name		переименовано в person_name
+transfermarkt_club_staff_observations	observation_status	VARCHAR	wave1	column	transfermarkt_club_staff	observation_status		—
+transfermarkt_club_staff_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_club_staff	first_observed_at	transfermarkt_club_staff.last_observed_at,transfermarkt_club_staff.observation_count	границы интервала LAG()-сжатия A->B->A и счётчик наблюдений
+transfermarkt_club_staff_observations	observed_day	DATE	wave1	column	transfermarkt_club_staff	observed_day		—
+transfermarkt_club_staff_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_club_staff_observations	person_id	VARCHAR	wave1	column	transfermarkt_club_staff	person_id	transfermarkt_club_staff.person_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_club_staff_observations	person_slug	VARCHAR	wave1	column	transfermarkt_club_staff	person_slug		—
+transfermarkt_club_staff_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_club_staff	_bronze_raw_capture_id		—
+transfermarkt_club_staff_observations	role	VARCHAR	wave1	column	transfermarkt_club_staff	role		—
+transfermarkt_club_staff_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_club_staff_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_club_staff_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_club_staff_observations	section	VARCHAR	wave1	column	transfermarkt_club_staff	section		—
+transfermarkt_club_staff_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_club_staff	_bronze_source_body_hash		—
+transfermarkt_club_staff_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_club_staff	_bronze_source_capture_id		—
+transfermarkt_club_staff_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_club_staff_observations	source_url	VARCHAR	wave1	column	transfermarkt_club_staff	source_url		—
+transfermarkt_club_staff_observations	status_reason	VARCHAR	wave1	column	transfermarkt_club_staff	status_reason		—
+transfermarkt_club_staff_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_club_suspension_risk_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	appearances	BIGINT	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	cards_per_match_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	competition_key	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	competition_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	player_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_suspension_risk_observations	yellow_cards	BIGINT	wave2	deferred_wave2				Волна 2 (секция 3/10): пилотный срез рисков дисквалификаций (1 315 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	club_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	club_slug	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	currency	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	reconciliation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_point_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_point_kind	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	source_value_raw	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	value_amount	BIGINT	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_club_value_observations	value_date	DATE	wave2	deferred_wave2				Волна 2 (секция 1/10): пилотный срез стоимости клубов (1 567 строк на 25.12.2026); отложен до наполнения Бронзы
+transfermarkt_coach_profiles	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	coach_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	dob	DATE	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	nationality	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_profiles	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 10/10): пилотный срез профилей тренеров (1 строка на 25.12.2026)
+transfermarkt_coach_stints	_batch_id	VARCHAR	wave1	lineage	transfermarkt_coach_stints	_bronze_batch_id		—
+transfermarkt_coach_stints	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_coach_stints	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_coach_stints	_bronze_ingested_at		—
+transfermarkt_coach_stints	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_coach_stints	appointed_date	DATE	wave1	column	transfermarkt_coach_stints	appointed_date		—
+transfermarkt_coach_stints	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_coach_stints	club_id	VARCHAR	wave1	column	transfermarkt_coach_stints	club_id	transfermarkt_coach_stints.club_id_raw,transfermarkt_clubs.club_id	TRY_CAST в BIGINT + _raw; пополняет вселенную клубов
+transfermarkt_coach_stints	coach_id	VARCHAR	wave1	column	transfermarkt_coach_stints	coach_id	transfermarkt_coach_stints.coach_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_coach_stints	coach_slug	VARCHAR	wave1	column	transfermarkt_coach_stints	coach_slug		—
+transfermarkt_coach_stints	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_coach_stints	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_coach_stints	left_date	DATE	wave1	column	transfermarkt_coach_stints	left_date		—
+transfermarkt_coach_stints	name	VARCHAR	wave1	column	transfermarkt_coach_stints	coach_name		переименовано в coach_name
+transfermarkt_coach_stints	observation_status	VARCHAR	wave1	column	transfermarkt_coach_stints	observation_status		—
+transfermarkt_coach_stints	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_coach_stints	observed_at		—
+transfermarkt_coach_stints	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_coach_stints	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_coach_stints	_bronze_raw_capture_id		—
+transfermarkt_coach_stints	role	VARCHAR	wave1	column	transfermarkt_coach_stints	role		—
+transfermarkt_coach_stints	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_coach_stints	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_coach_stints	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_coach_stints	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_coach_stints	_bronze_source_body_hash		—
+transfermarkt_coach_stints	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_coach_stints	_bronze_source_capture_id		—
+transfermarkt_coach_stints	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_coach_stints	source_url	VARCHAR	wave1	column	transfermarkt_coach_stints	source_url		—
+transfermarkt_coach_stints	status_reason	VARCHAR	wave1	column	transfermarkt_coach_stints	status_reason		—
+transfermarkt_coach_stints	stint_id	VARCHAR	wave1	column	transfermarkt_coach_stints	stint_id		—
+transfermarkt_coach_stints	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_competition_editions	_batch_id	VARCHAR	wave1	lineage	transfermarkt_competition_editions	_bronze_batch_id		—
+transfermarkt_competition_editions	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_competition_editions	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_competition_editions	_bronze_ingested_at		—
+transfermarkt_competition_editions	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_competition_editions	active	BOOLEAN	wave1	column	transfermarkt_competition_editions	active		—
+transfermarkt_competition_editions	canonical_season	VARCHAR	wave1	column	transfermarkt_competition_editions	season_slug		переименовано в season_slug по стандарту Charter §8
+transfermarkt_competition_editions	competition_id	VARCHAR	wave1	column	transfermarkt_competition_editions	competition_id	transfermarkt_competition_editions.competition_id_raw	нормализовано UPPER(TRIM(competition_id)); оригинал в competition_id_raw
+transfermarkt_competition_editions	current	BOOLEAN	wave1	column	transfermarkt_competition_editions	is_current		переименовано из зарезервированного слова Trino current
+transfermarkt_competition_editions	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_competition_editions	discovered_at	TIMESTAMP(6)	wave1	column	transfermarkt_competition_editions	discovered_at		—
+transfermarkt_competition_editions	edition_id	VARCHAR	wave1	column	transfermarkt_competition_editions	edition_id	transfermarkt_squad_memberships.edition_id,transfermarkt_player_observations.edition_id,transfermarkt_players.latest_edition_id	также используется для резолва edition_id в составах и игроках
+transfermarkt_competition_editions	edition_label	VARCHAR	wave1	column	transfermarkt_competition_editions	edition_label		—
+transfermarkt_competition_editions	end_date	TIMESTAMP(6)	wave1	column	transfermarkt_competition_editions	end_date	transfermarkt_competition_editions.edition_end_date,transfermarkt_players.latest_edition_end_date	основа вычисления edition_end_date (fallback при NULL)
+transfermarkt_competition_editions	fetched_at	TIMESTAMP(6)	wave1	column	transfermarkt_competition_editions	fetched_at		—
+transfermarkt_competition_editions	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_competition_editions	participant_count	BIGINT	wave1	column	transfermarkt_competition_editions	participant_count		—
+transfermarkt_competition_editions	participant_hash	VARCHAR	wave1	column	transfermarkt_competition_editions	participant_hash		—
+transfermarkt_competition_editions	registry_snapshot_id	VARCHAR	wave1	column	transfermarkt_competition_editions	registry_snapshot_id		—
+transfermarkt_competition_editions	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_competition_editions	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_competition_editions	season_format	VARCHAR	wave1	column	transfermarkt_competition_editions	season_format		—
+transfermarkt_competition_editions	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_competition_editions	_bronze_source_body_hash		—
+transfermarkt_competition_editions	source_url	VARCHAR	wave1	column	transfermarkt_competition_editions	source_url		—
+transfermarkt_competition_editions	start_date	TIMESTAMP(6)	wave1	column	transfermarkt_competition_editions	start_date		приведено TIMESTAMP(6) -> DATE
+transfermarkt_competitions	_batch_id	VARCHAR	wave1	lineage	transfermarkt_competitions	_bronze_batch_id		—
+transfermarkt_competitions	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_competitions	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_competitions	_bronze_ingested_at		—
+transfermarkt_competitions	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_competitions	active	BOOLEAN	wave1	column	transfermarkt_competitions	active		—
+transfermarkt_competitions	age_category	VARCHAR	wave1	column	transfermarkt_competitions	age_category		—
+transfermarkt_competitions	canonical_competition_id	VARCHAR	wave1	column	transfermarkt_competitions	canonical_competition_id		—
+transfermarkt_competitions	classification_evidence	VARCHAR	wave1	column	transfermarkt_competitions	classification_evidence		—
+transfermarkt_competitions	classification_status	VARCHAR	wave1	column	transfermarkt_competitions	classification_status		—
+transfermarkt_competitions	competition_id	VARCHAR	wave1	column	transfermarkt_competitions	competition_id	transfermarkt_competitions.competition_id_raw	нормализовано UPPER(TRIM(competition_id)); сырой оригинал в competition_id_raw
+transfermarkt_competitions	competition_type	VARCHAR	wave1	column	transfermarkt_competitions	competition_type		—
+transfermarkt_competitions	confederation	VARCHAR	wave1	column	transfermarkt_competitions	confederation		—
+transfermarkt_competitions	country	VARCHAR	wave1	column	transfermarkt_competitions	country		—
+transfermarkt_competitions	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_competitions	discovered_at	TIMESTAMP(6)	wave1	column	transfermarkt_competitions	discovered_at		—
+transfermarkt_competitions	fetched_at	TIMESTAMP(6)	wave1	column	transfermarkt_competitions	fetched_at		—
+transfermarkt_competitions	gender	VARCHAR	wave1	column	transfermarkt_competitions	gender		—
+transfermarkt_competitions	name	VARCHAR	wave1	column	transfermarkt_competitions	name		—
+transfermarkt_competitions	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_competitions	registry_snapshot_id	VARCHAR	wave1	column	transfermarkt_competitions	registry_snapshot_id		—
+transfermarkt_competitions	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_competitions	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_competitions	season_format	VARCHAR	wave1	column	transfermarkt_competitions	season_format		—
+transfermarkt_competitions	slug	VARCHAR	wave1	column	transfermarkt_competitions	slug		—
+transfermarkt_competitions	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_competitions	_bronze_source_body_hash		—
+transfermarkt_competitions	source_url	VARCHAR	wave1	column	transfermarkt_competitions	source_url		—
+transfermarkt_competitions	team_type	VARCHAR	wave1	column	transfermarkt_competitions	team_type		—
+transfermarkt_current_injury_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	edition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	expected_return	DATE	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	injury	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	player_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	since	DATE	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_current_injury_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 2/10): пилотный срез текущих травм (1 506 строк на 25.12.2026); не смешивается с историей травм Волны 1
+transfermarkt_market_value_points	_batch_id	VARCHAR	wave1	lineage	transfermarkt_market_value_points	_bronze_batch_id		—
+transfermarkt_market_value_points	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_market_value_points	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_market_value_points	_bronze_ingested_at		—
+transfermarkt_market_value_points	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_market_value_points	age	BIGINT	wave1	column	transfermarkt_market_value_points	age		—
+transfermarkt_market_value_points	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_market_value_points	club_id	VARCHAR	wave1	column	transfermarkt_market_value_points	club_id	transfermarkt_market_value_points.club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_market_value_points	club_name	VARCHAR	wave1	column	transfermarkt_market_value_points	club_name		—
+transfermarkt_market_value_points	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_market_value_points	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_market_value_points	is_value_removed	BOOLEAN	wave1	column	transfermarkt_market_value_points	is_value_removed		—
+transfermarkt_market_value_points	mv_date	DATE	wave1	column	transfermarkt_market_value_points	mv_date		—
+transfermarkt_market_value_points	mv_last_change	DATE	wave1	column	transfermarkt_market_value_points	mv_last_change		—
+transfermarkt_market_value_points	mv_raw	VARCHAR	wave1	raw	transfermarkt_market_value_points	mv_raw		сырая строка стоимости для контроля снятых оценок
+transfermarkt_market_value_points	observation_status	VARCHAR	wave1	column	transfermarkt_market_value_points	observation_status		—
+transfermarkt_market_value_points	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_market_value_points	observed_at		—
+transfermarkt_market_value_points	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_market_value_points	player_id	VARCHAR	wave1	column	transfermarkt_market_value_points	player_id	transfermarkt_market_value_points.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_market_value_points	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_market_value_points	_bronze_raw_capture_id		—
+transfermarkt_market_value_points	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_market_value_points	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_market_value_points	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_market_value_points	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_market_value_points	_bronze_source_body_hash		—
+transfermarkt_market_value_points	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_market_value_points	_bronze_source_capture_id		—
+transfermarkt_market_value_points	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_market_value_points	source_url	VARCHAR	wave1	column	transfermarkt_market_value_points	source_url		—
+transfermarkt_market_value_points	status_reason	VARCHAR	wave1	column	transfermarkt_market_value_points	status_reason		—
+transfermarkt_market_value_points	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_market_value_points	value_eur	BIGINT	wave1	column	transfermarkt_market_value_points	value_eur		NULL при is_value_removed=true
+transfermarkt_national_career_aggregate_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_national_career	_bronze_batch_id		—
+transfermarkt_national_career_aggregate_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_national_career_aggregate_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_national_career	_bronze_ingested_at		—
+transfermarkt_national_career_aggregate_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_national_career_aggregate_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_national_career_aggregate_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_national_career_aggregate_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_national_career_aggregate_observations	is_captain	BOOLEAN	wave1	column	transfermarkt_national_career	is_captain		—
+transfermarkt_national_career_aggregate_observations	metric	VARCHAR	wave1	column	transfermarkt_national_career	appearances	transfermarkt_national_career.goals	ключ широкого pivot metric IN (appearances, goals)
+transfermarkt_national_career_aggregate_observations	metric_value	BIGINT	wave1	column	transfermarkt_national_career	appearances	transfermarkt_national_career.goals	значение широкого pivot (BIGINT)
+transfermarkt_national_career_aggregate_observations	national_career_status	VARCHAR	wave1	column	transfermarkt_national_career	national_career_status		—
+transfermarkt_national_career_aggregate_observations	national_debut	DATE	wave1	column	transfermarkt_national_career	national_debut		—
+transfermarkt_national_career_aggregate_observations	national_last_game	DATE	wave1	column	transfermarkt_national_career	national_last_game		—
+transfermarkt_national_career_aggregate_observations	national_team_id	VARCHAR	wave1	column	transfermarkt_national_career	national_team_id	transfermarkt_national_career.national_team_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_national_career_aggregate_observations	observation_status	VARCHAR	wave1	column	transfermarkt_national_career	observation_status		—
+transfermarkt_national_career_aggregate_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_national_career	observed_at		—
+transfermarkt_national_career_aggregate_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_national_career_aggregate_observations	period	VARCHAR	wave1	column	transfermarkt_national_career	period		—
+transfermarkt_national_career_aggregate_observations	player_id	VARCHAR	wave1	column	transfermarkt_national_career	player_id	transfermarkt_national_career.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_national_career_aggregate_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_national_career	_bronze_raw_capture_id		—
+transfermarkt_national_career_aggregate_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_national_career_aggregate_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_national_career_aggregate_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_national_career_aggregate_observations	shirt_number	BIGINT	wave1	column	transfermarkt_national_career	shirt_number		—
+transfermarkt_national_career_aggregate_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_national_career	_bronze_source_body_hash		—
+transfermarkt_national_career_aggregate_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_national_career	_bronze_source_capture_id		—
+transfermarkt_national_career_aggregate_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_national_career_aggregate_observations	source_url	VARCHAR	wave1	column	transfermarkt_national_career	source_url		—
+transfermarkt_national_career_aggregate_observations	status_reason	VARCHAR	wave1	column	transfermarkt_national_career	status_reason		—
+transfermarkt_national_career_aggregate_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_national_tournament_participant_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	edition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	national_team_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	national_team_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	participation_section	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	published_squad_size	BIGINT	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_national_tournament_participant_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 6/10): пилотный срез участников турниров сборных (96 строк на 25.12.2026)
+transfermarkt_player_absence_history_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_player_absence_history	_bronze_batch_id		—
+transfermarkt_player_absence_history_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_absence_history_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_player_absence_history	_bronze_ingested_at		—
+transfermarkt_player_absence_history_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_absence_history_observations	absence_id	BIGINT	wave1	column	transfermarkt_player_absence_history	absence_id		—
+transfermarkt_player_absence_history_observations	absence_identity	VARCHAR	wave1	column	transfermarkt_player_absence_history	absence_identity		—
+transfermarkt_player_absence_history_observations	absence_kind	VARCHAR	wave1	column	transfermarkt_player_absence_history	absence_kind		—
+transfermarkt_player_absence_history_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_absence_history_observations	club_id	VARCHAR	wave1	column	transfermarkt_player_absence_history	club_id	transfermarkt_player_absence_history.club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_absence_history_observations	competition_id	VARCHAR	wave1	column	transfermarkt_player_absence_history	competition_id	transfermarkt_player_absence_history.competition_id_raw	UPPER(TRIM(competition_id)) + _raw
+transfermarkt_player_absence_history_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_absence_history_observations	days	BIGINT	wave1	column	transfermarkt_player_absence_history	days		—
+transfermarkt_player_absence_history_observations	duration_days	BIGINT	wave1	column	transfermarkt_player_absence_history	duration_days		—
+transfermarkt_player_absence_history_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_absence_history_observations	games_missed	BIGINT	wave1	column	transfermarkt_player_absence_history	games_missed		—
+transfermarkt_player_absence_history_observations	observation_status	VARCHAR	wave1	column	transfermarkt_player_absence_history	observation_status		—
+transfermarkt_player_absence_history_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_player_absence_history	observed_at	transfermarkt_player_absence_history.first_observed_at	также MIN(observed_at) -> first_observed_at
+transfermarkt_player_absence_history_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_absence_history_observations	player_id	VARCHAR	wave1	column	transfermarkt_player_absence_history	player_id	transfermarkt_player_absence_history.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_absence_history_observations	possible_missing_games	BIGINT	wave1	column	transfermarkt_player_absence_history	possible_missing_games		—
+transfermarkt_player_absence_history_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_absence_history	_bronze_raw_capture_id		—
+transfermarkt_player_absence_history_observations	reason_raw	VARCHAR	wave1	raw	transfermarkt_player_absence_history	reason_raw		сырая причина отсутствия
+transfermarkt_player_absence_history_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_absence_history_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_absence_history_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_player_absence_history_observations	season_id	BIGINT	wave1	column	transfermarkt_player_absence_history	season_id		—
+transfermarkt_player_absence_history_observations	season_label	VARCHAR	wave1	column	transfermarkt_player_absence_history	season_label		—
+transfermarkt_player_absence_history_observations	since	DATE	wave1	column	transfermarkt_player_absence_history	since		—
+transfermarkt_player_absence_history_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_player_absence_history	_bronze_source_body_hash		—
+transfermarkt_player_absence_history_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_absence_history	_bronze_source_capture_id		—
+transfermarkt_player_absence_history_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_player_absence_history_observations	source_url	VARCHAR	wave1	column	transfermarkt_player_absence_history	source_url		—
+transfermarkt_player_absence_history_observations	status_reason	VARCHAR	wave1	column	transfermarkt_player_absence_history	status_reason		—
+transfermarkt_player_absence_history_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_player_absence_history_observations	until_date	DATE	wave1	column	transfermarkt_player_absence_history	until_date		—
+transfermarkt_player_attribute_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_batch_id		—
+transfermarkt_player_attribute_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_attribute_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_player_observations	_bronze_ingested_at		—
+transfermarkt_player_attribute_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_attribute_observations	age	BIGINT	wave1	column	transfermarkt_player_observations	age	transfermarkt_players.age	—
+transfermarkt_player_attribute_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_attribute_observations	club_id	VARCHAR	wave1	column	transfermarkt_player_observations	club_id	transfermarkt_player_observations.club_id_raw,transfermarkt_players.latest_club_id,transfermarkt_players.latest_club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_attribute_observations	club_name	VARCHAR	wave1	column	transfermarkt_player_observations	club_name	transfermarkt_players.latest_club_name	—
+transfermarkt_player_attribute_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_attribute_observations	dob	DATE	wave1	column	transfermarkt_player_observations	dob	transfermarkt_players.dob	—
+transfermarkt_player_attribute_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_attribute_observations	foot	VARCHAR	wave1	column	transfermarkt_player_observations	foot	transfermarkt_players.foot	—
+transfermarkt_player_attribute_observations	height_cm	BIGINT	wave1	column	transfermarkt_player_observations	height_cm	transfermarkt_players.height_cm	—
+transfermarkt_player_attribute_observations	league	VARCHAR	wave1	column	transfermarkt_player_observations	competition_id	transfermarkt_player_observations.competition_id_raw,transfermarkt_players.latest_competition_id	UPPER(TRIM(league)) -> competition_id
+transfermarkt_player_attribute_observations	market_value_eur	BIGINT	wave1	column	transfermarkt_player_observations	market_value_eur	transfermarkt_players.market_value_eur	—
+transfermarkt_player_attribute_observations	nationality	VARCHAR	wave1	column	transfermarkt_player_observations	nationality	transfermarkt_players.nationality	—
+transfermarkt_player_attribute_observations	observation_status	VARCHAR	wave1	column	transfermarkt_player_observations	observation_status	transfermarkt_players.observation_status	—
+transfermarkt_player_attribute_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_player_observations	first_observed_at	transfermarkt_player_observations.last_observed_at,transfermarkt_player_observations.observation_count,transfermarkt_players.observed_at	границы интервала LAG()-сжатия A->B->A и счётчик наблюдений
+transfermarkt_player_attribute_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_attribute_observations	player_id	VARCHAR	wave1	column	transfermarkt_player_observations	player_id	transfermarkt_player_observations.player_id_raw,transfermarkt_players.player_id,transfermarkt_players.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_attribute_observations	player_name	VARCHAR	wave1	column	transfermarkt_player_observations	player_name	transfermarkt_players.player_name	—
+transfermarkt_player_attribute_observations	player_slug	VARCHAR	wave1	column	transfermarkt_player_observations	player_slug	transfermarkt_players.player_slug	—
+transfermarkt_player_attribute_observations	position	VARCHAR	wave1	column	transfermarkt_player_observations	position	transfermarkt_players.position	—
+transfermarkt_player_attribute_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_raw_capture_id		—
+transfermarkt_player_attribute_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_attribute_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_attribute_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_player_attribute_observations	season	VARCHAR	wave1	column	transfermarkt_player_observations	season_slug	transfermarkt_players.latest_season_slug	единый строковый слаг сезона
+transfermarkt_player_attribute_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_source_body_hash		—
+transfermarkt_player_attribute_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_source_capture_id		—
+transfermarkt_player_attribute_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_player_attribute_observations	source_url	VARCHAR	wave1	column	transfermarkt_player_observations	source_url		—
+transfermarkt_player_attribute_observations	status_reason	VARCHAR	wave1	column	transfermarkt_player_observations	status_reason	transfermarkt_players.status_reason	—
+transfermarkt_player_attribute_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_player_contract_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_batch_id		—
+transfermarkt_player_contract_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_contract_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_player_observations	_bronze_ingested_at		—
+transfermarkt_player_contract_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_contract_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_contract_observations	club_id	VARCHAR	wave1	column	transfermarkt_player_observations	club_id		ключ слияния 1:1 с player_attribute_observations
+transfermarkt_player_contract_observations	contract_status	VARCHAR	wave1	column	transfermarkt_player_observations	contract_status	transfermarkt_players.contract_status	—
+transfermarkt_player_contract_observations	contract_until	DATE	wave1	column	transfermarkt_player_observations	contract_until	transfermarkt_players.contract_until	—
+transfermarkt_player_contract_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_contract_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_contract_observations	league	VARCHAR	wave1	column	transfermarkt_player_observations	competition_id		ключ слияния 1:1 с player_attribute_observations
+transfermarkt_player_contract_observations	observation_status	VARCHAR	wave1	column	transfermarkt_player_observations	contract_observation_status		отдельный статус строки контракта
+transfermarkt_player_contract_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_player_observations	first_observed_at		ключ слияния 1:1 с player_attribute_observations
+transfermarkt_player_contract_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_contract_observations	player_id	VARCHAR	wave1	column	transfermarkt_player_observations	player_id		ключ слияния 1:1 с player_attribute_observations
+transfermarkt_player_contract_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_raw_capture_id		—
+transfermarkt_player_contract_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_contract_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_contract_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_player_contract_observations	season	VARCHAR	wave1	column	transfermarkt_player_observations	season_slug		ключ слияния 1:1 с player_attribute_observations
+transfermarkt_player_contract_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_source_body_hash		—
+transfermarkt_player_contract_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_observations	_bronze_source_capture_id		—
+transfermarkt_player_contract_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_player_contract_observations	source_url	VARCHAR	wave1	column	transfermarkt_player_observations	source_url		резервный источник source_url при слиянии 1:1
+transfermarkt_player_contract_observations	status_reason	VARCHAR	wave1	column	transfermarkt_player_observations	contract_status_reason		отдельная причина статуса строки контракта
+transfermarkt_player_contract_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_player_injury_history_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_player_injury_history	_bronze_batch_id		—
+transfermarkt_player_injury_history_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_injury_history_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_player_injury_history	_bronze_ingested_at		—
+transfermarkt_player_injury_history_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_injury_history_observations	affected_clubs_json	VARCHAR	wave1	raw_json	transfermarkt_player_injury_history	affected_clubs_json		сырой JSON-массив клубов эпизода травмы
+transfermarkt_player_injury_history_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_injury_history_observations	category	VARCHAR	wave1	column	transfermarkt_player_injury_history	category		—
+transfermarkt_player_injury_history_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_injury_history_observations	days	BIGINT	wave1	column	transfermarkt_player_injury_history	days		—
+transfermarkt_player_injury_history_observations	duration_days	BIGINT	wave1	column	transfermarkt_player_injury_history	duration_days		—
+transfermarkt_player_injury_history_observations	episode_key	VARCHAR	wave1	column	transfermarkt_player_injury_history	episode_key		—
+transfermarkt_player_injury_history_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_injury_history_observations	from_date	DATE	wave1	column	transfermarkt_player_injury_history	from_date		—
+transfermarkt_player_injury_history_observations	games_missed	BIGINT	wave1	column	transfermarkt_player_injury_history	games_missed		—
+transfermarkt_player_injury_history_observations	injury	VARCHAR	wave1	column	transfermarkt_player_injury_history	injury		—
+transfermarkt_player_injury_history_observations	injury_id	BIGINT	wave1	column	transfermarkt_player_injury_history	injury_id		—
+transfermarkt_player_injury_history_observations	observation_status	VARCHAR	wave1	column	transfermarkt_player_injury_history	observation_status		—
+transfermarkt_player_injury_history_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_player_injury_history	observed_at	transfermarkt_player_injury_history.first_observed_at	также MIN(observed_at) -> first_observed_at
+transfermarkt_player_injury_history_observations	page_number	BIGINT	wave1	column	transfermarkt_player_injury_history	page_number		—
+transfermarkt_player_injury_history_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_injury_history_observations	player_id	VARCHAR	wave1	column	transfermarkt_player_injury_history	player_id	transfermarkt_player_injury_history.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_injury_history_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_injury_history	_bronze_raw_capture_id		—
+transfermarkt_player_injury_history_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_injury_history_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_injury_history_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_player_injury_history_observations	season_id	BIGINT	wave1	column	transfermarkt_player_injury_history	season_id		—
+transfermarkt_player_injury_history_observations	season_label	VARCHAR	wave1	column	transfermarkt_player_injury_history	season_label		—
+transfermarkt_player_injury_history_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_player_injury_history	_bronze_source_body_hash		—
+transfermarkt_player_injury_history_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_injury_history	_bronze_source_capture_id		—
+transfermarkt_player_injury_history_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_player_injury_history_observations	source_next_url	VARCHAR	wave1	excluded				внутренний курсор пагинации парсера истории травм Bronze; не нужен в ядре Silver
+transfermarkt_player_injury_history_observations	source_url	VARCHAR	wave1	column	transfermarkt_player_injury_history	source_url		—
+transfermarkt_player_injury_history_observations	status_reason	VARCHAR	wave1	column	transfermarkt_player_injury_history	status_reason		—
+transfermarkt_player_injury_history_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_player_injury_history_observations	until_date	DATE	wave1	column	transfermarkt_player_injury_history	until_date		—
+transfermarkt_player_representation_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_player_representation	_bronze_batch_id		—
+transfermarkt_player_representation_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_representation_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_player_representation	_bronze_ingested_at		—
+transfermarkt_player_representation_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_player_representation_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_representation_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_representation_observations	evidence_locator	VARCHAR	wave1	column	transfermarkt_player_representation	evidence_locator		—
+transfermarkt_player_representation_observations	evidence_type	VARCHAR	wave1	column	transfermarkt_player_representation	evidence_type		—
+transfermarkt_player_representation_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_player_representation_observations	observation_status	VARCHAR	wave1	column	transfermarkt_player_representation	observation_status		—
+transfermarkt_player_representation_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_player_representation	observed_at		—
+transfermarkt_player_representation_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_representation_observations	player_id	VARCHAR	wave1	column	transfermarkt_player_representation	player_id	transfermarkt_player_representation.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_representation_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_representation	_bronze_raw_capture_id		—
+transfermarkt_player_representation_observations	relation_type	VARCHAR	wave1	column	transfermarkt_player_representation	relation_type		—
+transfermarkt_player_representation_observations	representative_id	VARCHAR	wave1	column	transfermarkt_player_representation	representative_id	transfermarkt_player_representation.representative_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_player_representation_observations	representative_key	VARCHAR	wave1	column	transfermarkt_player_representation	representative_key		—
+transfermarkt_player_representation_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_player_representation_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_player_representation_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_player_representation_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_player_representation	_bronze_source_body_hash		—
+transfermarkt_player_representation_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_player_representation	_bronze_source_capture_id		—
+transfermarkt_player_representation_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_player_representation_observations	source_url	VARCHAR	wave1	column	transfermarkt_player_representation	source_url		—
+transfermarkt_player_representation_observations	status_reason	VARCHAR	wave1	column	transfermarkt_player_representation	status_reason		—
+transfermarkt_player_representation_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_referee_aggregate_observations	_batch_id	VARCHAR	wave1	lineage	transfermarkt_referee_aggregates	_bronze_batch_id		—
+transfermarkt_referee_aggregate_observations	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_referee_aggregate_observations	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_referee_aggregates	_bronze_ingested_at		—
+transfermarkt_referee_aggregate_observations	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_referee_aggregate_observations	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_referee_aggregate_observations	competition_id	VARCHAR	wave1	column	transfermarkt_referee_aggregates	competition_id	transfermarkt_referee_aggregates.competition_id_raw	UPPER(TRIM(competition_id)) + _raw
+transfermarkt_referee_aggregate_observations	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_referee_aggregate_observations	edition_id	VARCHAR	wave1	column	transfermarkt_referee_aggregates	edition_id		—
+transfermarkt_referee_aggregate_observations	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_referee_aggregate_observations	metric	VARCHAR	wave1	column	transfermarkt_referee_aggregates	metric		—
+transfermarkt_referee_aggregate_observations	observation_status	VARCHAR	wave1	column	transfermarkt_referee_aggregates	observation_status		—
+transfermarkt_referee_aggregate_observations	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_referee_aggregates	observed_at		—
+transfermarkt_referee_aggregate_observations	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_referee_aggregate_observations	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_referee_aggregates	_bronze_raw_capture_id		—
+transfermarkt_referee_aggregate_observations	raw_value	VARCHAR	wave1	raw	transfermarkt_referee_aggregates	raw_value		исходное строковое значение ячейки отчёта судьи
+transfermarkt_referee_aggregate_observations	referee_id	VARCHAR	wave1	column	transfermarkt_referee_aggregates	referee_id	transfermarkt_referee_aggregates.referee_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_referee_aggregate_observations	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_referee_aggregate_observations	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_referee_aggregate_observations	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_referee_aggregate_observations	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_referee_aggregates	_bronze_source_body_hash		—
+transfermarkt_referee_aggregate_observations	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_referee_aggregates	_bronze_source_capture_id		—
+transfermarkt_referee_aggregate_observations	source_column	VARCHAR	wave1	column	transfermarkt_referee_aggregates	source_column		—
+transfermarkt_referee_aggregate_observations	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_referee_aggregate_observations	source_row	BIGINT	wave1	column	transfermarkt_referee_aggregates	source_row		—
+transfermarkt_referee_aggregate_observations	source_url	VARCHAR	wave1	column	transfermarkt_referee_aggregates	source_url		—
+transfermarkt_referee_aggregate_observations	status_reason	VARCHAR	wave1	column	transfermarkt_referee_aggregates	status_reason		—
+transfermarkt_referee_aggregate_observations	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_referee_aggregate_observations	value	VARCHAR	wave1	column	transfermarkt_referee_aggregates	metric_value	transfermarkt_referee_aggregates.metric_value_raw	TRY_CAST в DOUBLE + строковый двойник metric_value_raw
+transfermarkt_rumour_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	age	BIGINT	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	assertion_json	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	content_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	correction_identity	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	current_club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	current_club_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	current_club_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_competition_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_competition_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_competition_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	interested_club_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	last_reply_date	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	last_source_date	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	nationalities_json	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	observation_key	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	page_number	BIGINT	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	player_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	player_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	player_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	position	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	probability_percent	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	rumour_identity	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	source_page_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	subject_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	thread_link	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_rumour_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 9/10): пилотный срез слухов о трансферах (19 строк на 25.12.2026)
+transfermarkt_squad_memberships	_batch_id	VARCHAR	wave1	lineage	transfermarkt_squad_memberships	_bronze_batch_id		—
+transfermarkt_squad_memberships	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_squad_memberships	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_squad_memberships	_bronze_ingested_at		—
+transfermarkt_squad_memberships	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_squad_memberships	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_squad_memberships	club_id	VARCHAR	wave1	column	transfermarkt_squad_memberships	club_id	transfermarkt_squad_memberships.club_id_raw,transfermarkt_clubs.club_id	TRY_CAST в BIGINT + _raw; пополняет вселенную transfermarkt_clubs
+transfermarkt_squad_memberships	club_name	VARCHAR	wave1	column	transfermarkt_squad_memberships	club_name		—
+transfermarkt_squad_memberships	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_squad_memberships	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_squad_memberships	injury_return_date	DATE	wave1	column	transfermarkt_squad_memberships	injury_return_date		—
+transfermarkt_squad_memberships	injury_text	VARCHAR	wave1	column	transfermarkt_squad_memberships	injury_text		—
+transfermarkt_squad_memberships	is_captain	BOOLEAN	wave1	column	transfermarkt_squad_memberships	is_captain		—
+transfermarkt_squad_memberships	is_on_loan	BOOLEAN	wave1	column	transfermarkt_squad_memberships	is_on_loan		—
+transfermarkt_squad_memberships	joined_at	DATE	wave1	column	transfermarkt_squad_memberships	joined_at		—
+transfermarkt_squad_memberships	league	VARCHAR	wave1	column	transfermarkt_squad_memberships	competition_id	transfermarkt_squad_memberships.competition_id_raw	нормализовано UPPER(TRIM(league)) -> competition_id; оригинал в competition_id_raw
+transfermarkt_squad_memberships	loan_from_club_id	VARCHAR	wave1	column	transfermarkt_squad_memberships	loan_from_club_id	transfermarkt_squad_memberships.loan_from_club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_squad_memberships	loan_from_club_name	VARCHAR	wave1	column	transfermarkt_squad_memberships	loan_from_club_name		—
+transfermarkt_squad_memberships	loan_until	DATE	wave1	column	transfermarkt_squad_memberships	loan_until		—
+transfermarkt_squad_memberships	nationality_secondary	VARCHAR	wave1	column	transfermarkt_squad_memberships	nationality_secondary		—
+transfermarkt_squad_memberships	observation_status	VARCHAR	wave1	column	transfermarkt_squad_memberships	observation_status		—
+transfermarkt_squad_memberships	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_squad_memberships	observed_at		—
+transfermarkt_squad_memberships	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_squad_memberships	player_id	VARCHAR	wave1	column	transfermarkt_squad_memberships	player_id	transfermarkt_squad_memberships.player_id_raw	TRY_CAST в BIGINT + player_id_raw
+transfermarkt_squad_memberships	player_name	VARCHAR	wave1	column	transfermarkt_squad_memberships	player_name		—
+transfermarkt_squad_memberships	player_slug	VARCHAR	wave1	column	transfermarkt_squad_memberships	player_slug		—
+transfermarkt_squad_memberships	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_squad_memberships	_bronze_raw_capture_id		—
+transfermarkt_squad_memberships	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_squad_memberships	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_squad_memberships	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_squad_memberships	season	VARCHAR	wave1	column	transfermarkt_squad_memberships	season_slug		переименовано в season_slug
+transfermarkt_squad_memberships	shirt_number	BIGINT	wave1	column	transfermarkt_squad_memberships	shirt_number		—
+transfermarkt_squad_memberships	signed_from_club_id	VARCHAR	wave1	column	transfermarkt_squad_memberships	signed_from_club_id	transfermarkt_squad_memberships.signed_from_club_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_squad_memberships	signed_from_club_name	VARCHAR	wave1	column	transfermarkt_squad_memberships	signed_from_club_name		—
+transfermarkt_squad_memberships	signed_from_fee_eur	BIGINT	wave1	column	transfermarkt_squad_memberships	signed_from_fee_eur		—
+transfermarkt_squad_memberships	signed_from_fee_text	VARCHAR	wave1	column	transfermarkt_squad_memberships	signed_from_fee_text		—
+transfermarkt_squad_memberships	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_squad_memberships	_bronze_source_body_hash		—
+transfermarkt_squad_memberships	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_squad_memberships	_bronze_source_capture_id		—
+transfermarkt_squad_memberships	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_squad_memberships	source_url	VARCHAR	wave1	column	transfermarkt_squad_memberships	source_url		—
+transfermarkt_squad_memberships	status_reason	VARCHAR	wave1	column	transfermarkt_squad_memberships	status_reason		—
+transfermarkt_squad_memberships	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver
+transfermarkt_stadium_observations	_batch_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	_entity_type	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	_ingested_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	_source	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	address_line_1	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	address_line_2	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	build_year	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	capacity	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	captured_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	club_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	country_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	country_name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	cycle_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	extracted_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	field_length	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	field_surface	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	field_width	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	images	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	international_capacity	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	latitude	DOUBLE	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	longitude	DOUBLE	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	name	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	observation_status	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	observed_at	TIMESTAMP(6)	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	parser_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	raw_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	renovation_year	BIGINT	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	run_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	schema_revision	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	scope_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	source_body_hash	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	source_capture_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	source_endpoint	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	source_is_historical	BOOLEAN	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	source_url	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	stadium_id	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	stadium_observation_key	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	status_reason	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	universe_version	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_stadium_observations	website	VARCHAR	wave2	deferred_wave2				Волна 2 (секция 5/10): пилотный срез стадионов в паре с club_stadium_relations (318 строк на 25.12.2026)
+transfermarkt_transfer_events	_batch_id	VARCHAR	wave1	lineage	transfermarkt_transfer_events	_bronze_batch_id		—
+transfermarkt_transfer_events	_entity_type	VARCHAR	wave1	excluded				служебный тег сущности Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_transfer_events	_ingested_at	TIMESTAMP(6)	wave1	lineage	transfermarkt_transfer_events	_bronze_ingested_at		—
+transfermarkt_transfer_events	_source	VARCHAR	wave1	excluded				служебный тег источника Bronze writer; дублируется именем Silver-таблицы
+transfermarkt_transfer_events	captured_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка захвата HTTP-ответа Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_transfer_events	cycle_id	VARCHAR	wave1	excluded				внутренний идентификатор цикла оркестратора Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_transfer_events	event_season	VARCHAR	wave1	column	transfermarkt_transfer_events	event_season		—
+transfermarkt_transfer_events	extracted_at	TIMESTAMP(6)	wave1	excluded				внутренняя метка разбора парсера Bronze; в Silver сохраняются observed_at и _bronze_ingested_at
+transfermarkt_transfer_events	fee_eur	BIGINT	wave1	column	transfermarkt_transfer_events	fee_eur		0 только для явного free transfer, иначе NULL для дефиса, вопроса и undisclosed
+transfermarkt_transfer_events	fee_text	VARCHAR	wave1	raw	transfermarkt_transfer_events	fee_text	transfermarkt_transfer_events.fee_kind	основа классификации fee_kind; хранится сырой
+transfermarkt_transfer_events	from_club_id	VARCHAR	wave1	column	transfermarkt_transfer_events	from_club_id	transfermarkt_transfer_events.from_club_id_raw,transfermarkt_clubs.club_id	TRY_CAST в BIGINT + _raw; пополняет вселенную клубов
+transfermarkt_transfer_events	from_club_name	VARCHAR	wave1	column	transfermarkt_transfer_events	from_club_name		—
+transfermarkt_transfer_events	from_country_flag	VARCHAR	wave1	column	transfermarkt_transfer_events	from_country_flag		—
+transfermarkt_transfer_events	from_country_id	BIGINT	wave1	column	transfermarkt_transfer_events	from_country_id		—
+transfermarkt_transfer_events	from_is_special	BOOLEAN	wave1	column	transfermarkt_transfer_events	from_is_special		—
+transfermarkt_transfer_events	is_loan_end	BOOLEAN	wave1	column	transfermarkt_transfer_events	is_loan_end	transfermarkt_transfer_events.fee_kind	участвует в классификации fee_kind
+transfermarkt_transfer_events	is_upcoming	BOOLEAN	wave1	column	transfermarkt_transfer_events	is_upcoming		—
+transfermarkt_transfer_events	market_value_eur	BIGINT	wave1	column	transfermarkt_transfer_events	market_value_eur		—
+transfermarkt_transfer_events	observation_status	VARCHAR	wave1	column	transfermarkt_transfer_events	observation_status		—
+transfermarkt_transfer_events	observed_at	TIMESTAMP(6)	wave1	column	transfermarkt_transfer_events	observed_at		—
+transfermarkt_transfer_events	parser_revision	VARCHAR	wave1	excluded				версия парсера Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_transfer_events	player_id	VARCHAR	wave1	column	transfermarkt_transfer_events	player_id	transfermarkt_transfer_events.player_id_raw	TRY_CAST в BIGINT + _raw
+transfermarkt_transfer_events	raw_capture_id	VARCHAR	wave1	lineage	transfermarkt_transfer_events	_bronze_raw_capture_id		—
+transfermarkt_transfer_events	run_id	VARCHAR	wave1	excluded				внутренний идентификатор запуска Bronze; прослеживаемость через _bronze_batch_id
+transfermarkt_transfer_events	schema_revision	VARCHAR	wave1	excluded				версия схемы Bronze; остаётся в Bronze для replay-аудита
+transfermarkt_transfer_events	scope_id	VARCHAR	wave1	excluded				внутренний идентификатор задачи сбора Bronze; аналитически заменён competition_id/edition_id
+transfermarkt_transfer_events	source_body_hash	VARCHAR	wave1	lineage	transfermarkt_transfer_events	_bronze_source_body_hash		—
+transfermarkt_transfer_events	source_capture_id	VARCHAR	wave1	lineage	transfermarkt_transfer_events	_bronze_source_capture_id		—
+transfermarkt_transfer_events	source_endpoint	VARCHAR	wave1	excluded				внутренний тег HTTP-эндпоинта Bronze-сбора; исходник сохраняется в Bronze
+transfermarkt_transfer_events	source_url	VARCHAR	wave1	column	transfermarkt_transfer_events	source_url		—
+transfermarkt_transfer_events	status_reason	VARCHAR	wave1	column	transfermarkt_transfer_events	status_reason		—
+transfermarkt_transfer_events	to_club_id	VARCHAR	wave1	column	transfermarkt_transfer_events	to_club_id	transfermarkt_transfer_events.to_club_id_raw,transfermarkt_clubs.club_id	TRY_CAST в BIGINT + _raw; пополняет вселенную клубов
+transfermarkt_transfer_events	to_club_name	VARCHAR	wave1	column	transfermarkt_transfer_events	to_club_name		—
+transfermarkt_transfer_events	to_country_flag	VARCHAR	wave1	column	transfermarkt_transfer_events	to_country_flag		—
+transfermarkt_transfer_events	to_country_id	BIGINT	wave1	column	transfermarkt_transfer_events	to_country_id		—
+transfermarkt_transfer_events	to_is_special	BOOLEAN	wave1	column	transfermarkt_transfer_events	to_is_special		—
+transfermarkt_transfer_events	transfer_date	DATE	wave1	column	transfermarkt_transfer_events	transfer_date		—
+transfermarkt_transfer_events	transfer_id	VARCHAR	wave1	column	transfermarkt_transfer_events	transfer_id		строго VARCHAR (SHA-256 hex)
+transfermarkt_transfer_events	universe_version	VARCHAR	wave1	excluded				внутренняя версия списка обхода Bronze; не является атрибутом сущности Silver

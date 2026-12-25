@@ -79,7 +79,7 @@ many rows is a derivation (forbidden). `100*acc/total` on a match-row = OK;
 
 Every Silver table MUST have:
 
-> Sources with a declared core schema (§8; registered: FotMob, ClubElo, ESPN, FBref, SofaScore) replace the partition/
+> Sources with a declared core schema (§8; registered: FotMob, ClubElo, ESPN, FBref, SofaScore, Transfermarkt) replace the partition/
 > season/key-naming rules below with §8. Everything else in this section applies to them unchanged.
 
 - **Partition keys** (last in SELECT): `league` (varchar), `season` (varchar slug `'2425'`).
@@ -212,7 +212,8 @@ source keeps §4 unchanged. Registered: **FotMob** (#2016, owner decisions 2026-
 decisions 2026-10-31, `docs/legacy-root/CLUBELO-SILVER-GRILL-2026-10-31.md`, epic #2040),
 **ESPN** (#2703, owner decisions 2026-12-18, `configs/medallion/espn_silver/README.md`, epic #2702),
 **FBref** (#2713, owner decisions 2026-12-18, `configs/medallion/fbref_silver/README.md`, epic #2712),
-and **SofaScore** (#2827, owner decisions 2026-12-24, `configs/medallion/sofascore_silver/README.md`, epic #2826).
+**SofaScore** (#2827, owner decisions 2026-12-24, `configs/medallion/sofascore_silver/README.md`, epic #2826),
+and **Transfermarkt** (#2848, owner decisions 2026-12-25, `configs/medallion/transfermarkt_silver/README.md`, epic #2847).
 
 1. **Source context instead of the `(league, season)` slug.** Context-scoped tables are keyed and
    partitioned by the schema's `context_columns` — the source's own competition and season keys.
@@ -279,6 +280,18 @@ and **SofaScore** (#2827, owner decisions 2026-12-24, `configs/medallion/sofasco
    `sofascore_player_profiles` and `sofascore_referee_profiles` slices per decision `2А`). Fields use
    `TRY_CAST` + `*_raw` twins without `_conform_issues_json`, and all 9 legacy pre-charter
    `sofascore_*.sql` tables were retired atomically with registration.
+10. **Native entity/history core (Transfermarkt, #2848 / epic #2847).** Transfermarkt registers a
+    16-table Wave 1 core schema with `context_columns: []` (all tables `scope: global`,
+    `partitioning: []`, `CREATE OR REPLACE` via `silver_core_runner.py`). All 27 native post-`#2400`
+    Bronze tables (847 columns) are mapped 100% in `field_assignment.tsv` (`13 transfermarkt_archive_*`
+    tables excluded; 11 pilot tables / 10 logical sections deferred to Wave 2). Every table declares
+    `pit_quality ∈ {revisioned, last_write}` and every column / `raw_json` declares
+    `timing ∈ {identity, point_in_time, forecast, post_period, metadata}`. Keys normalize
+    `UPPER(TRIM(competition_id))`, numeric IDs use `BIGINT` + `*_raw` (no `_conform_issues_json`),
+    `transfer_id` stays `VARCHAR` (SHA-256 hex), "missing ≠ zero ≠ absent" is enforced (`fee_kind`,
+    `fee_eur = 0` only for explicit `free transfer`, `is_value_removed`, `observation_status` +
+    `status_reason`), changing states compress via windowed `LAG()` preserving `A→B→A` returns, and
+    16 legacy/`*_v2` SQL files were retired atomically with registration.
 
 Unchanged: pure SELECT (R6), dedup canon (§4; FotMob orders by `_observed_at` then
 `_ingested_at`; ESPN orders by `_ingested_at`, `_source_fetched_at`, `_batch_id`), the Silver/Gold
@@ -306,3 +319,4 @@ columns for context-scoped tables instead of `league`/`season`.
 | 2026-12-18 | §8: registered ESPN (#2703, epic #2702) — 7 `context` tables partitioned by `(competition_slug, season_year)`, parent/deep fencing, unified `0..100` percentage scale, `has_xg` mask, per-column `timing` legend, 0 legacy exceptions (after #2708). | #2703 |
 | 2026-12-18 | §8: registered FBref (#2713, epic #2712) — 19-table hybrid core schema: `context_columns: [source_competition_id, source_season_id]`, `season` slug alongside, 7 match+schedule tables partitioned by `[season]` + `timing` legend, 12 unpartitioned (`competition_seasons`, `standings`, `squad_rosters`, 9 season stats), `TRY_CAST` + `*_raw` twins. | #2713 |
 | 2026-12-24 | §8: registered SofaScore (#2827, epic #2826) — 18-table core schema (`context_columns: [source_tournament_id, source_season_id]`, 11 match/schedule/heatmap tables partitioned by `[bronze_season]` + `timing` legend, 7 unpartitioned season/structure/profile tables incl. seasonal profiles per `2А`, `TRY_CAST` + `*_raw`, 9 legacy pre-charter SQL retired atomically). | #2827 |
+| 2026-12-25 | §8: registered Transfermarkt (#2848, epic #2847) — 16-table Wave 1 native core schema (`context_columns: []`, `scope: global`, `partitioning: []`, 100% disposition of 27 native Bronze tables / 847 cols, 13 `transfermarkt_archive_*` excluded, 11 pilot tables deferred to Wave 2, `pit_quality` + `timing` on all columns, `UPPER(competition_id)`, `BIGINT` + `*_raw`, `transfer_id VARCHAR` SHA-256, `fee_kind`/`is_value_removed`/`observation_status`, `LAG()` `A→B→A`, 16 legacy/`*_v2` SQL retired atomically). | #2848 |
