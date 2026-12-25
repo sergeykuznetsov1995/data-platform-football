@@ -354,6 +354,7 @@ class TestWs2SliceAndSignals:
         assert "ws2_batches_hash" in sig_sql
         assert "payload_sha256" in sig_sql
         assert "parser_version" in sig_sql
+        assert "'<NULL>'" in sig_sql
 
         cur1 = _FakeCursor(
             [
@@ -1308,10 +1309,97 @@ class TestReconciliationAndRevisionLog:
             dag_run=SimpleNamespace(run_id="run_2"),
         )
         assert any(
-            "WHERE NOT (league IN ('ENG-Premier League') AND season IN ('2526'))" in s
+            "WHERE COALESCE(NOT (league IN ('ENG-Premier League') AND season IN ('2526')), TRUE)" in s
             for s in cur_scoped.executed
         )
         assert any(
             "DROP TABLE IF EXISTS iceberg.ops.whoscored_match_snapshot__stage" in s
             for s in cur_scoped.executed
         )
+
+    def test_v2_only_partition_discovery_and_watermark_view_guard(self):
+        # wss2 and wsp2 partition discovery filter out legacy NULL batch_id rows
+        cur_part = _FakeCursor([[("ENG-Premier League", "2526")], []])
+        mod._collect_table_partitions(
+            cur_part,
+            mod.WHOSCORED_SILVER_TABLES_BY_NAME["whoscored_schedule"],
+            leagues=(),
+            seasons=(),
+        )
+        assert "_scope_batch_id IS NOT NULL" in cur_part.executed[0]
+
+        cur_prev = _FakeCursor([[("ENG-Premier League", "2526")], []])
+        mod._collect_table_partitions(
+            cur_prev,
+            mod.WHOSCORED_SILVER_TABLES_BY_NAME["whoscored_missing_players"],
+            leagues=(),
+            seasons=(),
+        )
+        assert "_preview_batch_id IS NOT NULL" in cur_prev.executed[0]
+
+        # *_current views skip FOR TIMESTAMP AS OF and query _ingested_at <= watermark directly
+        cur_view_wm = _FakeCursor([[(42,)]])
+        assert (
+            mod._query_bronze_expected_at_watermark(
+                cur_view_wm,
+                "whoscored_schedule",
+                partition_keys=[("ENG-Premier League", "2526")],
+                watermark_utc="2026-12-25 07:45:00",
+            )
+            == 42
+        )
+        assert "FOR TIMESTAMP AS OF" not in cur_view_wm.executed[0]
+        assert "_ingested_at <= TIMESTAMP '2026-12-25 07:45:00'" in cur_view_wm.executed[0]
+
+        # Physical table uses FOR TIMESTAMP AS OF and falls back if view/not supported
+        calls = []
+
+        def wm_hook(sql: str, _):
+            calls.append(sql)
+            if "FOR TIMESTAMP AS OF" in sql:
+                raise RuntimeError("Time travel is not supported on view")
+            return [(17,)]
+
+        cur_phys_wm = _FakeCursor(hook=wm_hook)
+        assert (
+            mod._query_bronze_expected_at_watermark(
+                cur_phys_wm,
+                "whoscored_player_profiles",
+                watermark_utc="2026-12-25 07:45:00",
+            )
+            == 17
+        )
+        assert any("FOR TIMESTAMP AS OF" in s for s in calls)
+        assert any("_ingested_at <= TIMESTAMP '2026-12-25 07:45:00'" in s for s in calls)
+
+    def test_reconcile_leak_check_uses_partition_pruned_where_clause(self, monkeypatch):
+        fake_cur = _FakeCursor(
+            hook=lambda sql, _: (
+                [(1,)]
+                if "slice_run_id =" in sql
+                else [(0,)]
+                if "WHERE league IS NULL OR league = '' OR season IS NULL OR season = ''" in sql
+                else [(0, 0)]
+                if "offside_nulls" in sql
+                else [(0, 0, 0)]
+                if "v8_parser_rows" in sql
+                else [("VIEW",)]
+                if "information_schema.tables" in sql
+                else [(1, 1, 0, 0)]
+                if "FROM iceberg.silver." in sql
+                else [(1,)]
+            )
+        )
+        monkeypatch.setattr(mod, "whoscored_trino_cursor", lambda **kw: _FakeCtx(fake_cur))
+        monkeypatch.setattr(mod, "_collect_table_partitions", lambda cur, meta, **kw: [("ENG-Premier League", "2526")])
+        res = mod.reconcile_whoscored_silver_with_bronze(
+            params={"leagues": ["ENG-Premier League"], "seasons": ["2526"]},
+            dag_run=SimpleNamespace(run_id="r_leak"),
+        )
+        assert res["status"] == "success"
+        leak_queries = [
+            s for s in fake_cur.executed
+            if "WHERE league IS NULL OR league = '' OR season IS NULL OR season = ''" in s
+        ]
+        assert len(leak_queries) == 12
+        assert all("COUNT(*)" in q and "COUNT_IF(" not in q for q in leak_queries)

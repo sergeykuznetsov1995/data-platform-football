@@ -1166,13 +1166,13 @@ def build_ws2_slice_signal_sql(
         "    CAST(MAX(batch_id) AS VARCHAR) AS max_batch_id,\n"
         "    COALESCE(LOWER(TO_HEX(CHECKSUM(CONCAT_WS(\n"
         "        CHR(31),\n"
-        "        CAST(game_id AS VARCHAR),\n"
-        "        COALESCE(batch_id, ''),\n"
-        "        COALESCE(payload_sha256, ''),\n"
-        "        COALESCE(parser_version, ''),\n"
-        "        COALESCE(CAST(is_opta AS VARCHAR), ''),\n"
-        "        COALESCE(CAST(is_final AS VARCHAR), ''),\n"
-        "        COALESCE(dataset_statuses_json, '')\n"
+        "        COALESCE(CAST(game_id AS VARCHAR), '<NULL>'),\n"
+        "        COALESCE(batch_id, '<NULL>'),\n"
+        "        COALESCE(payload_sha256, '<NULL>'),\n"
+        "        COALESCE(parser_version, '<NULL>'),\n"
+        "        COALESCE(CAST(is_opta AS VARCHAR), '<NULL>'),\n"
+        "        COALESCE(CAST(is_final AS VARCHAR), '<NULL>'),\n"
+        "        COALESCE(dataset_statuses_json, '<NULL>')\n"
         "    )))), '') AS ws2_batches_hash,\n"
         "    MIN(CASE WHEN is_full_slice THEN 1 ELSE 0 END) AS all_full_slice\n"
         f"FROM {ws2_slice_table}\n"
@@ -1198,11 +1198,11 @@ def build_wss2_scope_signal_sql(bronze_table: str) -> str:
         "    CAST(MAX(batch_id) AS VARCHAR) AS max_batch_id,\n"
         "    COALESCE(LOWER(TO_HEX(CHECKSUM(CONCAT_WS(\n"
         "        CHR(31),\n"
-        "        COALESCE(entity_group, ''),\n"
-        "        COALESCE(batch_id, ''),\n"
-        "        COALESCE(payload_sha256, ''),\n"
-        "        COALESCE(parser_version, ''),\n"
-        "        COALESCE(entity_counts_json, '')\n"
+        "        COALESCE(entity_group, '<NULL>'),\n"
+        "        COALESCE(batch_id, '<NULL>'),\n"
+        "        COALESCE(payload_sha256, '<NULL>'),\n"
+        "        COALESCE(parser_version, '<NULL>'),\n"
+        "        COALESCE(entity_counts_json, '<NULL>')\n"
         "    )))), '') AS scope_batches_hash\n"
         f"FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.whoscored_scope_ingest_latest_success\n"
         "WHERE state = 'success'\n"
@@ -1229,11 +1229,11 @@ def build_wsp2_preview_signal_sql(table_meta: WhoScoredSilverTable) -> str:
         "    CAST(MAX(batch_id) AS VARCHAR) AS max_batch_id,\n"
         "    COALESCE(LOWER(TO_HEX(CHECKSUM(CONCAT_WS(\n"
         "        CHR(31),\n"
-        "        CAST(game_id AS VARCHAR),\n"
-        "        COALESCE(batch_id, ''),\n"
-        "        COALESCE(payload_sha256, ''),\n"
-        "        COALESCE(parser_version, ''),\n"
-        "        COALESCE(dataset_statuses_json, '')\n"
+        "        COALESCE(CAST(game_id AS VARCHAR), '<NULL>'),\n"
+        "        COALESCE(batch_id, '<NULL>'),\n"
+        "        COALESCE(payload_sha256, '<NULL>'),\n"
+        "        COALESCE(parser_version, '<NULL>'),\n"
+        "        COALESCE(dataset_statuses_json, '<NULL>')\n"
         "    )))), '') AS wsp2_batches_hash\n"
         f"FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.whoscored_preview_ingest_latest_success\n"
         "WHERE state = 'success'\n"
@@ -2471,6 +2471,18 @@ def _collect_table_partitions(
             f"SELECT DISTINCT league, season FROM {WS2_LATEST_SLICE_TABLE} "
             f"WHERE league IS NOT NULL AND league <> '' AND season IS NOT NULL AND season <> ''{extra}"
         )
+    elif table_meta.generation == "wss2":
+        b_sql = (
+            f"SELECT DISTINCT league, season FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.{table_meta.bronze_sources[0]} "
+            "WHERE _scope_batch_id IS NOT NULL "
+            f"AND league IS NOT NULL AND league <> '' AND season IS NOT NULL AND season <> ''{extra}"
+        )
+    elif table_meta.generation == "wsp2":
+        b_sql = (
+            f"SELECT DISTINCT league, season FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.{table_meta.bronze_sources[0]} "
+            "WHERE _preview_batch_id IS NOT NULL "
+            f"AND league IS NOT NULL AND league <> '' AND season IS NOT NULL AND season <> ''{extra}"
+        )
     else:
         b_sql = (
             f"SELECT DISTINCT league, season FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.{table_meta.bronze_sources[0]} "
@@ -2527,6 +2539,8 @@ def _is_iceberg_time_travel_unavailable(exc: Exception) -> bool:
     msg = str(exc).lower()
     if "time travel" in msg or "version history" in msg or "no valid snapshot" in msg:
         return True
+    if "not supported" in msg or "view" in msg:
+        return True
     return "snapshot" in msg and any(
         k in msg
         for k in (
@@ -2549,6 +2563,20 @@ def _query_bronze_expected_at_watermark(
     partition_keys: Sequence[Tuple[str, str]] = (),
     watermark_utc: str,
 ) -> int:
+    meta = WHOSCORED_SILVER_TABLES_BY_NAME[table_name]
+    primary_bronze = meta.bronze_sources[0]
+    if primary_bronze.endswith("_current"):
+        rows = _run(
+            cur,
+            build_bronze_reconciliation_sql(
+                table_name,
+                partition_keys=partition_keys,
+                ws2_slice_table=None,
+                max_ingested_at_utc=watermark_utc,
+            ),
+        )
+        rows = rows or [(0,)]
+        return int(rows[0][0] or 0)
     try:
         rows = _run(
             cur,
@@ -2675,8 +2703,9 @@ def reconcile_whoscored_silver_with_bronze(**context: Any) -> Dict[str, Any]:
             if table_meta.partition_columns:
                 leaked_rows = _run(
                     cur,
-                    "SELECT COUNT_IF(league IS NULL OR league = '' OR season IS NULL OR season = '') "
-                    f"FROM {SILVER_SCHEMA_FQN}.{table_name}",
+                    "SELECT COUNT(*) "
+                    f"FROM {SILVER_SCHEMA_FQN}.{table_name} "
+                    "WHERE league IS NULL OR league = '' OR season IS NULL OR season = ''",
                 ) or [(0,)]
                 leaked_empty_part = int(leaked_rows[0][0] or 0)
                 partitions = _collect_table_partitions(
@@ -3021,7 +3050,7 @@ def record_whoscored_revision_log(**context: Any) -> Dict[str, Any]:
                         "period_name, period_code, is_final, "
                         "bronze_parser_version, snapshot_dag_run_id, snapshotted_at\n"
                         f"FROM {MATCH_SNAPSHOT_TABLE}\n"
-                        f"WHERE NOT ({scope_cond})\n"
+                        f"WHERE COALESCE(NOT ({scope_cond}), TRUE)\n"
                         "UNION ALL\n"
                         f"{snap_select}\n"
                         f"WHERE {scope_cond}",
