@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -631,3 +632,13 @@ class TestRevisionLog:
             ]
         finally:
             con.close()
+
+    def test_sql_templates_avoid_trino_invalid_bigint_literal_overflow(self) -> None:
+        bare_overflow = re.compile(r"(?<![.\d])9223372036854775808(?![.\d])")
+        sql_dir = REPO_ROOT / "dags" / "sql" / "silver"
+        offenders: list[str] = []
+        for path in sorted(sql_dir.glob("sofascore_*.sql*")):
+            text = path.read_text(encoding="utf-8")
+            if bare_overflow.search(text):
+                offenders.append(path.name)
+        assert offenders == []

@@ -103,8 +103,8 @@ SELECT
     TRY_CAST(d.red_cards AS INTEGER) AS red_cards,
     TRY_CAST(d.yellow_red_cards AS INTEGER) AS yellow_red_cards,
     CASE
-        WHEN d.date_of_birth_timestamp >= -9223372036854775808
-         AND d.date_of_birth_timestamp < 9223372036854775808
+        WHEN d.date_of_birth_timestamp >= -9223372036854775808.0e0
+         AND d.date_of_birth_timestamp < 9223372036854775808.0e0
          AND d.date_of_birth_timestamp = FLOOR(d.date_of_birth_timestamp)
             THEN TRY_CAST(d.date_of_birth_timestamp AS BIGINT)
     END AS date_of_birth_timestamp,
@@ -113,8 +113,8 @@ SELECT
             THEN CAST(FROM_UNIXTIME(d.date_of_birth_timestamp) AT TIME ZONE 'UTC' AS DATE)
     END AS date_of_birth,
     CASE
-        WHEN d.first_league_debut_timestamp >= -9223372036854775808
-         AND d.first_league_debut_timestamp < 9223372036854775808
+        WHEN d.first_league_debut_timestamp >= -9223372036854775808.0e0
+         AND d.first_league_debut_timestamp < 9223372036854775808.0e0
          AND d.first_league_debut_timestamp = FLOOR(d.first_league_debut_timestamp)
             THEN TRY_CAST(d.first_league_debut_timestamp AS BIGINT)
     END AS first_league_debut_timestamp,

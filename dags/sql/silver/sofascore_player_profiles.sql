@@ -122,8 +122,8 @@ SELECT
     d.date_of_birth AS date_of_birth_raw,
     d.date_of_birth_timestamp,
     CASE
-        WHEN d.date_of_death_timestamp >= -9223372036854775808
-         AND d.date_of_death_timestamp < 9223372036854775808
+        WHEN d.date_of_death_timestamp >= -9223372036854775808.0e0
+         AND d.date_of_death_timestamp < 9223372036854775808.0e0
          AND d.date_of_death_timestamp = FLOOR(d.date_of_death_timestamp)
             THEN TRY_CAST(d.date_of_death_timestamp AS BIGINT)
     END AS date_of_death_timestamp,
@@ -150,22 +150,22 @@ SELECT
     d.team_country_alpha2 AS current_team_country_alpha2,
     d.team_country_name AS current_team_country_name,
     CASE
-        WHEN d.team_tournament_id >= -9223372036854775808
-         AND d.team_tournament_id < 9223372036854775808
+        WHEN d.team_tournament_id >= -9223372036854775808.0e0
+         AND d.team_tournament_id < 9223372036854775808.0e0
          AND d.team_tournament_id = FLOOR(d.team_tournament_id)
             THEN TRY_CAST(d.team_tournament_id AS BIGINT)
     END AS current_team_tournament_id,
     d.team_tournament_name AS current_team_tournament_name,
     CASE
-        WHEN d.team_primary_unique_tournament_id >= -9223372036854775808
-         AND d.team_primary_unique_tournament_id < 9223372036854775808
+        WHEN d.team_primary_unique_tournament_id >= -9223372036854775808.0e0
+         AND d.team_primary_unique_tournament_id < 9223372036854775808.0e0
          AND d.team_primary_unique_tournament_id = FLOOR(d.team_primary_unique_tournament_id)
             THEN TRY_CAST(d.team_primary_unique_tournament_id AS BIGINT)
     END AS current_team_primary_unique_tournament_id,
     d.team_primary_unique_tournament_name AS current_team_primary_unique_tournament_name,
     CASE
-        WHEN d.team_parent_team_id >= -9223372036854775808
-         AND d.team_parent_team_id < 9223372036854775808
+        WHEN d.team_parent_team_id >= -9223372036854775808.0e0
+         AND d.team_parent_team_id < 9223372036854775808.0e0
          AND d.team_parent_team_id = FLOOR(d.team_parent_team_id)
             THEN TRY_CAST(d.team_parent_team_id AS BIGINT)
     END AS current_team_parent_team_id,
@@ -173,8 +173,8 @@ SELECT
     d.proposed_market_value,
     d.proposed_market_value_raw,
     CASE
-        WHEN d.contract_until_timestamp >= -9223372036854775808
-         AND d.contract_until_timestamp < 9223372036854775808
+        WHEN d.contract_until_timestamp >= -9223372036854775808.0e0
+         AND d.contract_until_timestamp < 9223372036854775808.0e0
          AND d.contract_until_timestamp = FLOOR(d.contract_until_timestamp)
             THEN TRY_CAST(d.contract_until_timestamp AS BIGINT)
     END AS contract_until_timestamp,
@@ -185,28 +185,28 @@ SELECT
 
     -- Injury & Manager
     CASE
-        WHEN d.injury_id >= -9223372036854775808
-         AND d.injury_id < 9223372036854775808
+        WHEN d.injury_id >= -9223372036854775808.0e0
+         AND d.injury_id < 9223372036854775808.0e0
          AND d.injury_id = FLOOR(d.injury_id)
             THEN TRY_CAST(d.injury_id AS BIGINT)
     END AS injury_id,
     d.injury_status,
     d.injury_reason,
     CASE
-        WHEN d.injury_start_date_timestamp >= -9223372036854775808
-         AND d.injury_start_date_timestamp < 9223372036854775808
+        WHEN d.injury_start_date_timestamp >= -9223372036854775808.0e0
+         AND d.injury_start_date_timestamp < 9223372036854775808.0e0
          AND d.injury_start_date_timestamp = FLOOR(d.injury_start_date_timestamp)
             THEN TRY_CAST(d.injury_start_date_timestamp AS BIGINT)
     END AS injury_start_date_timestamp,
     CASE
-        WHEN d.injury_update_date_timestamp >= -9223372036854775808
-         AND d.injury_update_date_timestamp < 9223372036854775808
+        WHEN d.injury_update_date_timestamp >= -9223372036854775808.0e0
+         AND d.injury_update_date_timestamp < 9223372036854775808.0e0
          AND d.injury_update_date_timestamp = FLOOR(d.injury_update_date_timestamp)
             THEN TRY_CAST(d.injury_update_date_timestamp AS BIGINT)
     END AS injury_update_date_timestamp,
     CASE
-        WHEN d.injury_end_date_timestamp >= -9223372036854775808
-         AND d.injury_end_date_timestamp < 9223372036854775808
+        WHEN d.injury_end_date_timestamp >= -9223372036854775808.0e0
+         AND d.injury_end_date_timestamp < 9223372036854775808.0e0
          AND d.injury_end_date_timestamp = FLOOR(d.injury_end_date_timestamp)
             THEN TRY_CAST(d.injury_end_date_timestamp AS BIGINT)
     END AS injury_end_date_timestamp,
@@ -224,8 +224,8 @@ SELECT
             THEN TRY_CAST(d.injury_expected_return_date_data_month AS INTEGER)
     END AS injury_expected_return_month,
     CASE
-        WHEN d.manager_id >= -9223372036854775808
-         AND d.manager_id < 9223372036854775808
+        WHEN d.manager_id >= -9223372036854775808.0e0
+         AND d.manager_id < 9223372036854775808.0e0
          AND d.manager_id = FLOOR(d.manager_id)
             THEN TRY_CAST(d.manager_id AS BIGINT)
     END AS manager_id,

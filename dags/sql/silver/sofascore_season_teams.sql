@@ -111,7 +111,7 @@ SELECT
     d.team_colors_secondary,
     d.team_colors_text,
     CASE
-        WHEN d.parent_team_id >= -9223372036854775808 AND d.parent_team_id < 9223372036854775808 AND d.parent_team_id = FLOOR(d.parent_team_id)
+        WHEN d.parent_team_id >= -9223372036854775808.0e0 AND d.parent_team_id < 9223372036854775808.0e0 AND d.parent_team_id = FLOOR(d.parent_team_id)
             THEN TRY_CAST(d.parent_team_id AS BIGINT)
     END AS parent_team_id,
     d.parent_team_name,
