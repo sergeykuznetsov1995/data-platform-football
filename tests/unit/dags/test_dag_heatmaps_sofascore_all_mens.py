@@ -128,20 +128,20 @@ def test_prepare_and_validate_heatmaps_run(tmp_path: Path, monkeypatch):
         run_id="scheduled__2026-12-24T00:30:00+00:00",
         params={},
     )
-    assert default_envs[0]["HEATMAP_WORKERS"] == "4"
-    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "480"
+    assert default_envs[0]["HEATMAP_WORKERS"] == "3"
+    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "380"
     assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "35"
     assert default_envs[0]["HEATMAP_FLUSH_MATCHES"] == "100"
 
     envs = module.prepare_heatmaps_run(
         run_id="scheduled__2026-12-22T18:30:00+00:00",
-        params={"scope": "fresh", "workers": 3, "rate_limit_per_minute": 360, "budget_cap_mb": 55},
+        params={"scope": "fresh", "workers": 2, "rate_limit_per_minute": 360, "budget_cap_mb": 55},
     )
     assert len(envs) == 1
     env = envs[0]
     assert all(isinstance(v, str) for v in env.values())
     assert env["HEATMAP_SCOPE"] == "fresh"
-    assert env["HEATMAP_WORKERS"] == "3"
+    assert env["HEATMAP_WORKERS"] == "2"
     assert env["HEATMAP_BUDGET_CAP_MB"] == "55"
     assert env["SOFASCORE_PLAYERS_PROXY_CONTROL_URL"] == "http://sofascore_gw_players:8899"
 
