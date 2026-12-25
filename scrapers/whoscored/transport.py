@@ -137,6 +137,9 @@ BROWSER_TIMEOUT_MS_ENV = "WHOSCORED_BROWSER_TIMEOUT_MS"
 DIRECT_BROWSER_ATTEMPTS_ENV = "WHOSCORED_DIRECT_BROWSER_ATTEMPTS"
 CF_ROTATIONS_PER_FETCH_ENV = "WHOSCORED_CF_ROTATIONS_PER_FETCH"
 DIRECT_CF_ROTATIONS_ENV = "WHOSCORED_DIRECT_CF_ROTATIONS"
+SKIP_BROWSER_FOR_ROTATION_CANDIDATES_ENV = (
+    "WHOSCORED_SKIP_BROWSER_FOR_ROTATION_CANDIDATES"
+)
 DEFAULT_BROWSER_TIMEOUT_MS = 60_000
 DEFAULT_DIRECT_HTTP_RETRY_BACKOFF_SECONDS = 2.0
 DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS = 2.0
@@ -1293,6 +1296,7 @@ class WhoScoredTransport:
         direct_browser_attempts: Optional[int] = None,
         cf_rotations_per_fetch: Optional[int] = None,
         direct_cf_rotations: Optional[int] = None,
+        skip_browser_for_rotation_candidates: Optional[bool] = None,
         browser_retry_backoff_seconds: float = (DEFAULT_BROWSER_RETRY_BACKOFF_SECONDS),
         browser_retry_jitter_seconds: float = DEFAULT_BROWSER_RETRY_JITTER_SECONDS,
         impersonate: str = "chrome142",
@@ -1430,6 +1434,15 @@ class WhoScoredTransport:
         self.direct_browser_attempts = direct_browser_attempts
         self.cf_rotations_per_fetch = cf_rotations_per_fetch
         self.direct_cf_rotations = direct_cf_rotations
+        if skip_browser_for_rotation_candidates is None:
+            self.skip_browser_for_rotation_candidates = (
+                os.environ.get(SKIP_BROWSER_FOR_ROTATION_CANDIDATES_ENV, "").strip()
+                == "1"
+            )
+        else:
+            self.skip_browser_for_rotation_candidates = bool(
+                skip_browser_for_rotation_candidates
+            )
         self._pool_challenge_rotation = (
             os.environ.get(POOL_CHALLENGE_ROTATION_ENV, "").strip() == "1"
         )
@@ -2546,6 +2559,8 @@ class WhoScoredTransport:
                 raise
             return direct
 
+        last_direct_cf: Optional[CloudflareChallenge] = None
+
         def _fresh_member_direct_phase() -> Optional[TransportResponse]:
             """Direct route for a member reached by a rotation.
 
@@ -2553,9 +2568,11 @@ class WhoScoredTransport:
             documents): over 99% of match pages succeed via direct HTTP on a
             clean residential IP without browser clearance cookies.
             """
+            nonlocal last_direct_cf
             try:
                 return _direct_phase()
-            except CloudflareChallenge:
+            except CloudflareChallenge as exc:
+                last_direct_cf = exc
                 return None
             # Any other direct failure answers for the new member exactly as
             # it would have on the first one: it propagates and is not retried
@@ -2563,6 +2580,7 @@ class WhoScoredTransport:
 
         def _try_direct_cf_rotations() -> Optional[TransportResponse]:
             """Try up to ``direct_cf_rotations`` clean pool members via direct HTTP."""
+            nonlocal last_direct_cf
             if (
                 not rotation_candidate
                 or not self._cf_rotation_allowed()
@@ -2576,7 +2594,8 @@ class WhoScoredTransport:
                     before_network()
                 try:
                     return _store_direct(_direct_phase())
-                except CloudflareChallenge:
+                except CloudflareChallenge as exc:
+                    last_direct_cf = exc
                     continue
             return None
 
@@ -2679,7 +2698,8 @@ class WhoScoredTransport:
         if not skip_direct and not fresh_member:
             try:
                 direct = _direct_phase()
-            except CloudflareChallenge:
+            except CloudflareChallenge as exc:
+                last_direct_cf = exc
                 if (
                     self.direct_cf_rotations > 0
                     and rotation_candidate
@@ -2699,6 +2719,19 @@ class WhoScoredTransport:
                     )
             else:
                 return _store_direct(direct)
+
+        if (
+            rotation_candidate
+            and self.skip_browser_for_rotation_candidates
+            and last_direct_cf is not None
+        ):
+            if (
+                self._cf_rotation_allowed()
+                and self._pool_manager is not None
+                and self._pool_manager.total_count > 1
+            ):
+                self._remember_unsolved_member(error="direct_http_403")
+            raise last_direct_cf
 
         last_cf: Optional[CloudflareChallenge] = None
         last_transient: Optional[WhoScoredTransportError] = None
