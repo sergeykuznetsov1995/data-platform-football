@@ -478,6 +478,73 @@ class TestReconciliationAndParity:
             "orphan_matches": 3,
         }
 
+    def test_build_bronze_reconciliation_sql_watermark_and_validation(self):
+        reg_sql = mod.build_bronze_reconciliation_sql(
+            "sofascore_matches",
+            bronze_seasons=["2526"],
+            max_ingested_at_utc="2026-12-25T08:47:06.251000",
+        )
+        assert "_ingested_at <= TIMESTAMP '2026-12-25 08:47:06.251000'" in reg_sql
+
+        hm_sql = mod.build_bronze_reconciliation_sql(
+            "sofascore_match_player_heatmaps",
+            bronze_seasons=["2526"],
+            max_ingested_at_utc="2026-12-25 08:47:06.251000",
+        )
+        assert "CAST(AT_TIMEZONE(_ingested_at, 'UTC') AS TIMESTAMP(6)) <= TIMESTAMP '2026-12-25 08:47:06.251000'" in hm_sql
+
+        gb_sql = mod.build_bronze_reconciliation_sql(
+            "sofascore_rounds",
+            max_ingested_at_utc="2026-12-25 08:46:42.913000",
+        )
+        assert "_ingested_at <= TIMESTAMP '2026-12-25 08:46:42.913000'" in gb_sql
+
+        with pytest.raises(ValueError, match="Invalid UTC timestamp"):
+            mod.build_bronze_reconciliation_sql(
+                "sofascore_rounds",
+                max_ingested_at_utc="2026-12-25'; DROP TABLE x; --",
+            )
+
+    def test_reconcile_allows_verified_concurrent_bronze_appends_only(self, monkeypatch):
+        def _hook(wm_match: bool, extra_rows: bool = False):
+            def _fn(sql: str, executed: list[str]):
+                if sql.startswith("SELECT COUNT_IF(bronze_season IS NULL OR bronze_season = '')"):
+                    return [(0,)]
+                if "FROM iceberg.silver.sofascore_rounds" in sql and "AS silver_rows" in sql:
+                    return [(12, 12, 0, 0) if extra_rows else (8, 8, 0, 0)]
+                if "AS silver_rows" in sql:
+                    return [(10, 10, 0, 0)]
+                if "AT_TIMEZONE(MIN(_silver_created_at)" in sql:
+                    return [("2026-12-25 08:46:42.913000+00:00",)]
+                if "FROM iceberg.bronze.sofascore_rounds" in sql and "AS expected_rows" in sql:
+                    if "_ingested_at <=" in sql:
+                        return [(8 if wm_match else 9,)]
+                    return [(10,)]
+                if "AS expected_rows" in sql:
+                    return [(10,)]
+                if "AS orphan_rows" in sql:
+                    return [(0, 0)]
+                if "AS player_ratings_rows" in sql:
+                    return [(10, 0, 0)]
+                if "AS implausible_rows" in sql:
+                    return [(0,)]
+                if "AS ok_rows" in sql:
+                    return [(0, 0, 0, 0)]
+                return []
+            return _fn
+
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(True))))
+        res = mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
+        assert res["tables"]["sofascore_rounds"]["concurrent_bronze_delta"] == 2
+
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(False))))
+        with pytest.raises(Exception, match="sofascore_rounds: silver_rows=8 != expected_bronze_rows=10"):
+            mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
+
+        monkeypatch.setattr(mod, "sofascore_trino_cursor", lambda **kw: _FakeCtx(_FakeCursor(hook=_hook(True, extra_rows=True))))
+        with pytest.raises(Exception, match="sofascore_rounds: silver_rows=12 != expected_bronze_rows=10"):
+            mod.reconcile_sofascore_silver_with_bronze(params={"bronze_seasons": ["2526"]})
+
 
 class TestRevisionLog:
     def test_revision_log_idempotency_and_scoped_canary(self, monkeypatch):
