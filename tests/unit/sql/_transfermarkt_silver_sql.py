@@ -1,4 +1,4 @@
-"""Shared offline DuckDB/sqlglot test harness for Transfermarkt Silver C2 SQL (#2849, epic #2847)."""
+"""Shared offline DuckDB/sqlglot test harness for Transfermarkt Silver C2/C3 SQL (#2849, #2850, epic #2847)."""
 
 from __future__ import annotations
 
@@ -108,6 +108,16 @@ def expected_output_schema(table: str) -> list[tuple[str, str]]:
     return cols
 
 
+def _adapt_trino_ast_for_duckdb(node: sqlglot.exp.Expression) -> sqlglot.exp.Expression:
+    # Trino SHA256(TO_UTF8(x)) returns VARBINARY and needs TO_HEX();
+    # DuckDB SHA256(ENCODE(x)) already returns 64-char lowercase hex VARCHAR.
+    if isinstance(node, sqlglot.exp.LowerHex) and isinstance(node.this, sqlglot.exp.SHA2):
+        return sqlglot.exp.Lower(this=node.this)
+    if isinstance(node, sqlglot.exp.Hex) and isinstance(node.this, sqlglot.exp.SHA2):
+        return sqlglot.exp.Upper(this=node.this)
+    return node
+
+
 def run_transfermarkt_sql(
     table: str,
     table_rows: Mapping[str, list[dict[str, Any]]] | None = None,
@@ -118,7 +128,8 @@ def run_transfermarkt_sql(
     raw_sql = read_transfermarkt_sql(table)
     needed_bronze = sorted({*spec['sources'], *collect_bronze_refs(raw_sql).keys()})
 
-    duck_sql = sqlglot.transpile(raw_sql, read='trino', write='duckdb')[0]
+    ast = sqlglot.parse_one(raw_sql, read='trino').transform(_adapt_trino_ast_for_duckdb)
+    duck_sql = ast.sql(dialect='duckdb')
     duck_sql = duck_sql.replace('iceberg.bronze.', 'bronze.')
 
     con = duckdb.connect(':memory:')
