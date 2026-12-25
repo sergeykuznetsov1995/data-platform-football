@@ -1749,3 +1749,167 @@ def test_scoped_preload_and_inventory_manifest_mappings_without_manifest_rescan(
     assert ("transfers", "47", None, "$.transfers[].name", "mapped") in cold_seen
     assert ("transfers", "47", None, "$.orphan.path", "mapped") not in cold_seen
     assert ("league_season", "47", "2026/2027", "$.allAvailableSeasons[]", "mapped") in cold_seen
+
+
+def test_stream_pyiceberg_tasks_streams_wide_small_row_files_and_caps_small_buf_bytes(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    import hashlib
+    import pyarrow.parquet as pq
+    from pyiceberg.io.pyarrow import ArrowScan
+    from scrapers.fotmob.repository import stream_pyiceberg_tasks
+
+    ts = datetime(2026, 12, 25, 18, 0, 0)
+
+    def _wide_text(seed: int) -> str:
+        # Repeat unique SHA256 hex blocks so Parquet Snappy cannot collapse file size.
+        return "".join(hashlib.sha256(f"{seed}-{k}".encode()).hexdigest() for k in range(16))
+
+    # 2 wide low-row commits (>= 16 KiB each, << 50_000 rows) + 4 smaller commits.
+    for batch_idx, (comp_id, n_rows) in enumerate(
+        [(10, 60), (11, 60), (12, 2), (13, 2), (14, 2), (15, 2)]
+    ):
+        fotmob_writer.write_dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "competition_id": comp_id,
+                        "source_season_key": "2026/2027",
+                        "match_id": batch_idx * 1000 + row_idx,
+                        "payload_json": _wide_text(batch_idx * 1000 + row_idx),
+                        "_target_batch_id": f"b-{batch_idx}",
+                        "_observed_at": ts,
+                        "_ingested_at": ts,
+                    }
+                    for row_idx in range(n_rows)
+                ]
+            ),
+            "bronze",
+            "fotmob_match_payloads",
+            partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+            add_metadata=False,
+        )
+
+    tbl = pywriter.load_table("bronze", "fotmob_match_payloads")
+    tasks = sorted(
+        tbl.scan(selected_fields=("match_id", "payload_json")).plan_files(),
+        key=lambda t: int(getattr(t.file, "file_size_in_bytes", 0)),
+        reverse=True,
+    )
+    sizes = [int(t.file.file_size_in_bytes) for t in tasks]
+    wide_threshold = (sizes[1] + sizes[2]) // 2
+    assert sizes[0] >= wide_threshold and sizes[1] >= wide_threshold
+    assert sizes[2] < wide_threshold
+    small_buf_cap = sizes[2] + sizes[3] - 1
+
+    arrow_calls: list[list[int]] = []
+    iter_batch_sizes: list[int] = []
+    orig_to_record_batches = ArrowScan.to_record_batches
+    orig_iter_batches = pq.ParquetFile.iter_batches
+
+    def spy_to_record_batches(self, scan_tasks, *args, **kwargs):
+        arrow_calls.append([int(t.file.file_size_in_bytes) for t in scan_tasks])
+        return orig_to_record_batches(self, scan_tasks, *args, **kwargs)
+
+    def spy_iter_batches(self, *args, **kwargs):
+        iter_batch_sizes.append(int(kwargs.get("batch_size", 0)))
+        return orig_iter_batches(self, *args, **kwargs)
+
+    monkeypatch.setattr(ArrowScan, "to_record_batches", spy_to_record_batches)
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", spy_iter_batches)
+
+    seen_ids: set[int] = set()
+    for batch in stream_pyiceberg_tasks(
+        tbl,
+        tasks,
+        ("match_id", "payload_json"),
+        parquet_row_threshold=50_000,
+        parquet_byte_threshold=wide_threshold,
+        small_buf_max_bytes=small_buf_cap,
+        target_batch_bytes=4096,
+    ):
+        seen_ids.update(int(r["match_id"]) for r in batch.to_pylist())
+
+    assert len(seen_ids) == 128
+    # Both wide files (< 50_000 rows) must stream via pq.ParquetFile.iter_batches with bounded batch_size.
+    assert len(iter_batch_sizes) == 2
+    assert all(0 < bs < 32_768 for bs in iter_batch_sizes)
+    # Small files flushed through ArrowScan must stay disjoint from wide files and respect byte cap.
+    assert len(arrow_calls) >= 2
+    for chunk_sizes in arrow_calls:
+        assert all(sz < wide_threshold for sz in chunk_sizes)
+        if len(chunk_sizes) > 1:
+            assert sum(chunk_sizes) <= small_buf_cap
+
+
+def test_stored_batch_rows_two_phase_probe_skips_wide_columns_on_non_matching_files(
+    pywriter: PyIcebergBronzeWriter,
+    fotmob_writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    import scrapers.fotmob.repository as repo_mod
+
+    ts = datetime(2026, 12, 25, 18, 30, 0)
+    # Give every file min/max _target_batch_id bounds spanning [b-000..b-999] so
+    # Iceberg file-level stats cannot prune "b-555" or "b-500" at plan_files() time.
+    file_batches = [
+        (47, [("b-000", 9000), ("b-999", 9001)]),
+        (55, [("b-001", 9010), ("b-500", 9011), ("b-998", 9012)]),
+        (87, [("b-002", 9020), ("b-997", 9021)]),
+    ]
+    for comp_id, entries in file_batches:
+        fotmob_writer.write_dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "competition_id": comp_id,
+                        "source_season_key": "2026/2027",
+                        "match_id": match_id,
+                        "payload_json": f'{{"matchId": {match_id}, "blob": "' + ("x" * 256) + '"}',
+                        "_target_batch_id": batch_id,
+                        "_observed_at": ts,
+                        "_ingested_at": ts,
+                    }
+                    for batch_id, match_id in entries
+                ]
+            ),
+            "bronze",
+            "fotmob_match_payloads",
+            partition_spec=[("competition_id", "identity"), ("source_season_key", "identity")],
+            add_metadata=False,
+        )
+
+    stream_calls: list[tuple[int, tuple[str, ...]]] = []
+    orig_stream = repo_mod.stream_pyiceberg_tasks
+
+    def spy_stream(target, tasks, present, *args, **kwargs):
+        stream_calls.append((len(tasks), tuple(present)))
+        return orig_stream(target, tasks, present, *args, **kwargs)
+
+    monkeypatch.setattr(repo_mod, "stream_pyiceberg_tasks", spy_stream)
+    repo = FotMobRepository(writer=fotmob_writer, batch_size=50)
+
+    # Case A: fresh pending batch has 0 stored matches despite 3 planned files -> ZERO wide reads!
+    stored_miss, _ = repo._stored_batch_rows(
+        "fotmob_match_payloads",
+        ["b-555"],
+        ("match_id", "payload_json"),
+    )
+    assert stored_miss == {"b-555": []}
+    assert stream_calls
+    assert all(present == ("_target_batch_id",) for _, present in stream_calls)
+
+    # Case B: batch exists in 1 of 3 planned files -> wide scan touches ONLY that 1 matching file!
+    monkeypatch.setattr(repo_mod, "_STORED_BATCH_PROBE_BYTE_THRESHOLD", 1)
+    stream_calls.clear()
+    stored_hit, _ = repo._stored_batch_rows(
+        "fotmob_match_payloads",
+        ["b-500"],
+        ("match_id", "payload_json"),
+    )
+    assert len(stored_hit["b-500"]) == 1
+    assert stored_hit["b-500"][0]["match_id"] == 9011
+    wide_calls = [(n_tasks, pres) for n_tasks, pres in stream_calls if "payload_json" in pres]
+    assert wide_calls == [(1, ("_target_batch_id", "match_id", "payload_json"))]
