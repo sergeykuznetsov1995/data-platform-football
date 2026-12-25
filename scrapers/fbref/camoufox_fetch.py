@@ -286,48 +286,48 @@ class NativeInputScreen:
         os.close(write_fd)
         chunks: list[bytes] = []
         try:
-            try:
-                deadline = time.monotonic() + XVFB_START_TIMEOUT_S
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    ready, _, _ = select.select([read_fd], [], [], remaining)
-                    if not ready:
-                        break
-                    chunk = os.read(read_fd, 16)
-                    chunks.append(chunk)
-                    if not chunk or b"\n" in chunk:
-                        break
-            except BaseException:
-                self.stop()
-                raise
+            deadline = time.monotonic() + XVFB_START_TIMEOUT_S
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                ready, _, _ = select.select([read_fd], [], [], remaining)
+                if not ready:
+                    break
+                chunk = os.read(read_fd, 16)
+                chunks.append(chunk)
+                if not chunk or b"\n" in chunk:
+                    break
+            number = b"".join(chunks).decode("ascii", "replace").strip()
+            if not number.isdigit() or self._proc.poll() is not None:
+                raise RuntimeError(
+                    "Xvfb did not report a display "
+                    f"(exit={self._proc.returncode}, reported={number[:8]!r})"
+                )
+        except BaseException:
+            self.stop()
+            raise
         finally:
             os.close(read_fd)
-        number = b"".join(chunks).decode("ascii", "replace").strip()
-        if not number.isdigit() or self._proc.poll() is not None:
-            code = self._proc.returncode
-            self.stop()
-            raise RuntimeError(
-                f"Xvfb did not report a display (exit={code}, reported={number[:8]!r})"
-            )
         self.display = ":" + number
         return self.display
 
     def stop(self) -> None:
+        """Never raises: a cleanup must not hide the failure that led to it."""
+
         proc, self._proc, self.display = self._proc, None, None
         if proc is None:
             return
-        if proc.poll() is None:
-            try:
+        try:
+            if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5.0)
-            except Exception:  # noqa: BLE001 — best-effort cleanup
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except Exception:  # noqa: BLE001
-                    pass
+        except Exception:  # noqa: BLE001 — best-effort cleanup
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # The checkbox widget of the Cloudflare interstitial, by layout. While the
@@ -347,7 +347,8 @@ _TURNSTILE_WIDGET_BOX_JS = """() => {
       const c = child.getBoundingClientRect();
       return c.width > 0 && c.width <= 32 && c.height > 0 && c.height <= 32;
     });
-    if (spinner) continue;
+    // A widget still loading. Nothing further down is the widget either.
+    if (spinner) return null;
     return {x: r.x, y: r.y, width: r.width, height: r.height};
   }
   return null;
@@ -3563,18 +3564,21 @@ class CamoufoxFbrefTransport:
                 time.sleep(SYSTEM_CLICK_STEP_SLEEP_S)
             time.sleep(SYSTEM_CLICK_PAUSE_S)
             xtest.fake_input(display, X.ButtonPress, 1)
+            released = False
             try:
                 display.sync()
                 time.sleep(SYSTEM_CLICK_PRESS_SLEEP_S)
                 xtest.fake_input(display, X.ButtonRelease, 1)
+                released = True
                 display.sync()
             except BaseException:
                 # A button left pressed turns the next approach into a drag.
-                try:
-                    xtest.fake_input(display, X.ButtonRelease, 1)
-                    display.sync()
-                except Exception:  # noqa: BLE001 — the first failure stands
-                    pass
+                if not released:
+                    try:
+                        xtest.fake_input(display, X.ButtonRelease, 1)
+                        display.sync()
+                    except Exception:  # noqa: BLE001 — the first failure stands
+                        pass
                 raise
         finally:
             display.close()

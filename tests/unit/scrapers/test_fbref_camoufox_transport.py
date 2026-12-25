@@ -5113,16 +5113,38 @@ def test_a_start_that_fails_after_the_screen_is_up_stops_the_screen(monkeypatch)
         transport.__enter__()
     assert transport._native_screen is None
     assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0]
+
+    # An interrupt is not an Exception: the screen goes all the same.
+    transport._proxy_provider = MagicMock(side_effect=KeyboardInterrupt)
+    with pytest.raises(KeyboardInterrupt):
+        transport._start()
+    assert transport._native_screen is None
+    assert [proc.returncode for proc in _FakeXvfb.started] == [0, 0, 0]
     camoufox.assert_not_called()
 
 
+class _OsWhoseReadFails:
+    """The os module, except that reading the pipe is interrupted."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    @staticmethod
+    def read(_fd, _size):
+        raise OSError("interrupted")
+
+
 @pytest.mark.unit
-def test_a_xvfb_whose_display_number_cannot_be_read_is_stopped(monkeypatch):
+@pytest.mark.parametrize("failing", ["select", "read"])
+def test_a_xvfb_whose_display_number_cannot_be_read_is_stopped(monkeypatch, failing):
     transport, camoufox = _native_transport(monkeypatch)
-    monkeypatch.setattr(
-        camoufox_runtime, "select",
-        SimpleNamespace(select=MagicMock(side_effect=OSError("interrupted"))),
-    )
+    if failing == "select":
+        monkeypatch.setattr(
+            camoufox_runtime, "select",
+            SimpleNamespace(select=MagicMock(side_effect=OSError("interrupted"))),
+        )
+    else:
+        monkeypatch.setattr(camoufox_runtime, "os", _OsWhoseReadFails())
     transport._proxy_provider = MagicMock(return_value=None)
 
     with pytest.raises(OSError, match="interrupted"):
@@ -5263,12 +5285,19 @@ def test_a_system_click_that_cannot_reach_the_display_is_no_click(monkeypatch, c
 
 
 @pytest.mark.unit
-def test_a_click_that_fails_after_the_press_still_releases_the_button(monkeypatch):
-    """The twelfth sync is the one after the press: it fails, the button is
-    released anyway, the display is closed, and no click is counted."""
+@pytest.mark.parametrize("failing_sync", [12, 13])
+def test_a_click_that_fails_after_the_press_releases_the_button_once(
+    monkeypatch, failing_sync,
+):
+    """The twelfth sync follows the press and the thirteenth the release. Whichever
+    fails, the button ends released exactly once, the display is closed, and
+    no click is counted."""
     factory, fake_input = _install_x_mocks(monkeypatch)
     display = factory.return_value
-    syncs = [None] * 11 + [OSError("connection lost"), OSError("connection lost")]
+    syncs = [
+        OSError("connection lost") if number == failing_sync else None
+        for number in range(1, 14)
+    ]
 
     def sync():
         value = syncs.pop(0)
@@ -5287,8 +5316,12 @@ def test_a_click_that_fails_after_the_press_still_releases_the_button(monkeypatc
     assert transport._click_turnstile_on_screen() is False  # the failed click
     assert syncs == []
 
-    events = [call.args[1] for call in fake_input.call_args_list]
-    assert events[-2:] == [4, 5] and events.count(4) == 1
+    # Every button event of the click: its code and its button.
+    events = [
+        (call.args[1], call.args[2])
+        for call in fake_input.call_args_list if call.args[1] in (4, 5)
+    ]
+    assert events == [(4, 1), (5, 1)]
     display.close.assert_called_once_with()
     assert transport._native_widget_seen_at is None
 
@@ -5320,6 +5353,13 @@ def test_a_widget_seen_on_an_earlier_page_does_not_count_as_settled(monkeypatch)
 
     fake_input.assert_not_called()
     factory.assert_not_called()
+
+    # The wait restarts, it does not jam: with time enough the box is clicked.
+    monkeypatch.setattr(camoufox_runtime, "NATIVE_SOLVE_TIMEOUT_S", 1.5)
+    assert transport._solve_current_page() is None
+    presses = [call for call in fake_input.call_args_list if call.args[1] == 4]
+    assert len(presses) == 1
+    assert len(fake_input.call_args_list) == 13
 
 
 @pytest.mark.unit
@@ -5434,6 +5474,21 @@ def test_only_the_main_frames_challenge_answers_are_counted():
     main_frame(403, None)
     main_frame(503, "challenge")
     main_frame(200, "challenge")
+    request = SimpleNamespace(  # the flow's own POST, refused
+        resource_type="xhr", url="https://fbref.com/cdn-cgi/challenge-platform/x",
+        redirected_from=None, is_navigation_request=lambda: True,
+        frame=transport._page.main_frame,
+    )
+    transport._note_document_status(
+        request, _Response(request, {"cf-mitigated": "challenge"}, status=403),
+    )
+    request = SimpleNamespace(  # a frame Playwright cannot name
+        resource_type="document", url="https://fbref.com/en/", redirected_from=None,
+        is_navigation_request=lambda: True, frame=None,
+    )
+    transport._note_document_status(
+        request, _Response(request, {"cf-mitigated": "challenge"}, status=403),
+    )
     assert transport._attempt_main_challenges == 0
     main_frame(403, "challenge")
     main_frame(403, "Challenge")
