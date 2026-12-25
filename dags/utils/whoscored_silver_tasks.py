@@ -2032,10 +2032,21 @@ def build_bronze_reconciliation_sql(
             f"WHERE {_p_where(('_game_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'player_id IS NOT NULL'))}"
         )
     if table_name == "whoscored_match_substitutions":
+        where_sql = _p_where(
+            (
+                "_game_batch_id IS NOT NULL",
+                "game_id IS NOT NULL",
+                "team_id IS NOT NULL",
+                "player_id IS NOT NULL",
+                "expanded_minute IS NOT NULL",
+                '"action" IS NOT NULL',
+                '"action" <> \'\'',
+            )
+        )
         return (
             "SELECT COUNT(DISTINCT ROW(league, season, game_id, team_id, player_id, expanded_minute, \"action\")) AS expected_rows\n"
             f"FROM {_bfrom('whoscored_substitutions_current')}\n"
-            f"WHERE {_p_where(('_game_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'team_id IS NOT NULL', 'player_id IS NOT NULL', 'expanded_minute IS NOT NULL', '\"action\" IS NOT NULL', '\"action\" <> \'\''))}"
+            f"WHERE {where_sql}"
         )
     if table_name == "whoscored_match_events":
         return (
@@ -2044,12 +2055,30 @@ def build_bronze_reconciliation_sql(
             f"WHERE {_p_where(('_game_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'source_event_id IS NOT NULL'))}"
         )
     if table_name == "whoscored_player_match_stats":
+        where_sql = _p_where(
+            (
+                "_game_batch_id IS NOT NULL",
+                "game_id IS NOT NULL",
+                "player_id IS NOT NULL",
+                "category IS NOT NULL",
+                "category <> ''",
+                '"minute" IS NOT NULL',
+            )
+        )
         return (
             "SELECT COUNT(DISTINCT ROW(league, season, game_id, player_id, category, \"minute\")) AS expected_rows\n"
             f"FROM {_bfrom('whoscored_player_match_stats_current')}\n"
-            f"WHERE {_p_where(('_game_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'player_id IS NOT NULL', 'category IS NOT NULL', 'category <> \'\'', '\"minute\" IS NOT NULL'))}"
+            f"WHERE {where_sql}"
         )
     if table_name == "whoscored_team_match_stats":
+        where_sql = _p_where(
+            (
+                "_game_batch_id IS NOT NULL",
+                "game_id IS NOT NULL",
+                "side IS NOT NULL",
+                "side <> ''",
+            )
+        )
         return (
             "SELECT COUNT(DISTINCT ROW(league, season, game_id, side, resolved_metric, resolved_minute)) AS expected_rows\n"
             "FROM (\n"
@@ -2065,7 +2094,7 @@ def build_bronze_reconciliation_sql(
             "        END AS resolved_metric,\n"
             "        COALESCE(\"minute\", TRY_CAST(NULLIF(TRIM(stat), '') AS BIGINT), -1) AS resolved_minute\n"
             f"    FROM {_bfrom('whoscored_team_match_stats_current')}\n"
-            f"    WHERE {_p_where(('_game_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'side IS NOT NULL', 'side <> \'\''))}\n"
+            f"    WHERE {where_sql}\n"
             ") s\n"
             "WHERE resolved_metric IS NOT NULL\n"
             "  AND resolved_metric <> ''\n"
@@ -2084,12 +2113,29 @@ def build_bronze_reconciliation_sql(
             f"WHERE {_p_where(('_preview_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'player_id IS NOT NULL'))}"
         )
     if table_name == "whoscored_preview_lineups":
+        where_sql = _p_where(
+            (
+                "_preview_batch_id IS NOT NULL",
+                "game_id IS NOT NULL",
+                "side IS NOT NULL",
+                "side <> ''",
+                "player_id IS NOT NULL",
+            )
+        )
         return (
             "SELECT COUNT(DISTINCT ROW(league, season, game_id, side, player_id)) AS expected_rows\n"
             f"FROM {_bfrom('whoscored_preview_lineups_current')}\n"
-            f"WHERE {_p_where(('_preview_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'side IS NOT NULL', 'side <> \'\'', 'player_id IS NOT NULL'))}"
+            f"WHERE {where_sql}"
         )
     if table_name == "whoscored_preview_sections":
+        where_sql = _p_where(
+            (
+                "_preview_batch_id IS NOT NULL",
+                "game_id IS NOT NULL",
+                "section_type IS NOT NULL",
+                "section_type <> ''",
+            )
+        )
         return (
             "SELECT COUNT(DISTINCT ROW(league, season, game_id, section_type, resolved_source, resolved_heading)) AS expected_rows\n"
             "FROM (\n"
@@ -2101,7 +2147,7 @@ def build_bronze_reconciliation_sql(
             "        COALESCE(NULLIF(TRIM(\"source\"), ''), '') AS resolved_source,\n"
             "        COALESCE(NULLIF(TRIM(heading), ''), '') AS resolved_heading\n"
             f"    FROM {_bfrom('whoscored_preview_sections_current')}\n"
-            f"    WHERE {_p_where(('_preview_batch_id IS NOT NULL', 'game_id IS NOT NULL', 'section_type IS NOT NULL', 'section_type <> \'\''))}\n"
+            f"    WHERE {where_sql}\n"
             ") s"
         )
 
