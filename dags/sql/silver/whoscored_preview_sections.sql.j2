@@ -1,0 +1,59 @@
+-- silver.whoscored_preview_sections — текстовые секции предматчевого превью (только wsp2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_preview_sections).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT
+        *,
+        COALESCE(NULLIF(TRIM("source"), ''), '') AS resolved_source,
+        COALESCE(NULLIF(TRIM(heading), ''), '') AS resolved_heading
+    FROM iceberg.bronze.whoscored_preview_sections_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _preview_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, section_type, resolved_source, resolved_heading
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _preview_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND section_type IS NOT NULL AND section_type <> ''
+          AND resolved_source IS NOT NULL
+          AND resolved_heading IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.league,
+    d.season,
+    d.game_id,
+    d.section_type,
+    d.resolved_source AS "source",
+    d.resolved_heading AS heading,
+
+    -- Pre-match
+    d.game,
+    d."text" AS section_text,
+
+    -- Raw JSON
+    d.source_raw_json,
+
+    -- Lineage
+    COALESCE(d._preview_batch_id, d._batch_id) AS _bronze_batch_id,
+    CAST(d._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    d._payload_sha256 AS _bronze_payload_sha256,
+    d._parser_version AS _bronze_parser_version
+FROM dedup d

@@ -1,0 +1,106 @@
+-- silver.whoscored_match_incidents — сводные инциденты матча из календаря/скоупа (только wss2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_match_incidents).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_match_incidents_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _scope_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, source_ordinal
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _scope_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND source_ordinal IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+),
+parsed AS (
+    SELECT
+        d.*,
+        TRY(json_parse(d.source_raw_json)) AS raw_json_obj
+    FROM dedup d
+),
+resolved AS (
+    SELECT
+        p.*,
+        COALESCE(
+            NULLIF(TRIM(p.incident_type), ''),
+            NULLIF(TRIM(json_extract_scalar(p.raw_json_obj, '$.type')), '')
+        ) AS resolved_incident_type,
+        COALESCE(
+            NULLIF(TRIM(p.incident_subtype), ''),
+            NULLIF(TRIM(json_extract_scalar(p.raw_json_obj, '$.subType')), '')
+        ) AS resolved_incident_subtype,
+        COALESCE(
+            NULLIF(TRIM(p."period"), ''),
+            NULLIF(TRIM(json_extract_scalar(p.raw_json_obj, '$.period')), '')
+        ) AS resolved_incident_period,
+        COALESCE(
+            NULLIF(TRIM(p."field"), ''),
+            NULLIF(TRIM(json_extract_scalar(p.raw_json_obj, '$.field')), '')
+        ) AS resolved_incident_field
+    FROM parsed p
+)
+SELECT
+    -- Identity
+    r.league,
+    r.season,
+    r.game_id,
+    r.source_ordinal,
+
+    -- Metadata
+    r.entity_key,
+
+    -- Pre-match
+    r.game,
+    r.stage_id,
+    r.stage AS stage_name,
+    r.match_is_opta,
+
+    -- Metadata
+    r.source_path,
+
+    -- Post-match
+    r.source_incident_id,
+    r.resolved_incident_type AS incident_type,
+    TRY_CAST(r.resolved_incident_type AS BIGINT) AS incident_type_code,
+    r.resolved_incident_subtype AS incident_subtype,
+    TRY_CAST(r.resolved_incident_subtype AS BIGINT) AS incident_subtype_code,
+    r."minute" AS incident_minute,
+    r.expanded_minute,
+    r.resolved_incident_period AS incident_period,
+    TRY_CAST(r.resolved_incident_period AS BIGINT) AS period_code,
+    r.resolved_incident_field AS incident_field,
+    TRY_CAST(r.resolved_incident_field AS BIGINT) AS field_code,
+    r.team_id,
+    r.team AS team_name,
+    r.player_id,
+    r.player AS player_name,
+    r.participating_player_id,
+    r.participating_player AS participating_player_name,
+
+    -- Raw JSON
+    r.source_raw_json,
+
+    -- Lineage
+    COALESCE(r._scope_batch_id, r._batch_id) AS _bronze_batch_id,
+    CAST(r._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    r._payload_sha256 AS _bronze_payload_sha256,
+    r._parser_version AS _bronze_parser_version
+FROM resolved r

@@ -1,0 +1,231 @@
+-- silver.whoscored_matches — карточка сыгранного матча WhoScored поколения ws2 (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_matches).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_matches_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _game_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _game_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+),
+schedule_scoped AS (
+    SELECT
+        league,
+        season,
+        game_id,
+        region_id,
+        tournament_id,
+        source_season_id,
+        stage_id,
+        _ingested_at,
+        _scope_batch_id,
+        _batch_id
+    FROM iceberg.bronze.whoscored_schedule_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _scope_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+schedule_dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            sc.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _scope_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM schedule_scoped sc
+        WHERE game_id IS NOT NULL
+    ) ranked_sc
+    WHERE rn = 1
+),
+manifest_scoped AS (
+    SELECT
+        league,
+        season,
+        game_id,
+        batch_id,
+        is_opta,
+        is_final,
+        dataset_statuses_json,
+        completed_at,
+        fetched_at,
+        _ingested_at,
+        _batch_id
+    FROM iceberg.bronze.whoscored_match_ingest_manifest
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND state = 'success'
+      AND batch_id LIKE 'ws2-%'
+      AND raw_uri IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+manifest_by_batch AS (
+    SELECT *
+    FROM (
+        SELECT
+            m.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, batch_id
+                ORDER BY
+                    COALESCE(completed_at, fetched_at, _ingested_at) DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM manifest_scoped m
+        WHERE game_id IS NOT NULL
+          AND batch_id IS NOT NULL
+    ) ranked_mb
+    WHERE rn = 1
+),
+manifest_latest AS (
+    SELECT *
+    FROM (
+        SELECT
+            m.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id
+                ORDER BY
+                    COALESCE(completed_at, fetched_at, _ingested_at) DESC NULLS LAST,
+                    batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM manifest_scoped m
+        WHERE game_id IS NOT NULL
+    ) ranked_ml
+    WHERE rn = 1
+),
+enriched AS (
+    SELECT
+        d.league,
+        d.season,
+        d.game_id,
+        d.game,
+        sc.region_id,
+        sc.tournament_id,
+        sc.source_season_id,
+        sc.stage_id,
+        d.start_time,
+        d.home_team_id,
+        d.home_team,
+        d.away_team_id,
+        d.away_team,
+        d.home_manager,
+        d.away_manager,
+        d.venue_name,
+        d.referee_id,
+        d.referee_name,
+        d.weather,
+        d.attendance,
+        d.home_score,
+        d.away_score,
+        d."status",
+        d.status_code,
+        d."period",
+        d.period_code,
+        d.expanded_max_minute,
+        CASE WHEN mb.batch_id IS NOT NULL THEN mb.is_opta ELSE ml.is_opta END AS resolved_is_opta,
+        CASE WHEN mb.batch_id IS NOT NULL THEN mb.is_final ELSE ml.is_final END AS resolved_is_final,
+        TRY(
+            json_parse(
+                CASE WHEN mb.batch_id IS NOT NULL THEN mb.dataset_statuses_json ELSE ml.dataset_statuses_json END
+            )
+        ) AS dataset_statuses_obj,
+        d._game_batch_id,
+        d._batch_id,
+        d._ingested_at,
+        d._payload_sha256,
+        d._parser_version
+    FROM dedup d
+    LEFT JOIN schedule_dedup sc
+      ON sc.league = d.league
+     AND sc.season = d.season
+     AND sc.game_id = d.game_id
+    LEFT JOIN manifest_by_batch mb
+      ON mb.league = d.league
+     AND mb.season = d.season
+     AND mb.game_id = d.game_id
+     AND mb.batch_id = d._game_batch_id
+    LEFT JOIN manifest_latest ml
+      ON ml.league = d.league
+     AND ml.season = d.season
+     AND ml.game_id = d.game_id
+)
+SELECT
+    -- Identity
+    e.league,
+    e.season,
+    e.game_id,
+
+    -- Pre-match
+    e.game,
+    e.region_id,
+    e.tournament_id,
+    e.source_season_id,
+    e.stage_id,
+    e.start_time,
+    e.home_team_id,
+    e.home_team AS home_team_name,
+    e.away_team_id,
+    e.away_team AS away_team_name,
+    e.home_manager,
+    e.away_manager,
+    e.venue_name,
+    e.referee_id,
+    e.referee_name,
+    e.weather,
+
+    -- Post-match
+    e.attendance,
+    e.home_score,
+    e.away_score,
+    e."status" AS match_status,
+    e.status_code,
+    e."period" AS period_name,
+    e.period_code,
+    e.expanded_max_minute,
+
+    -- Metadata
+    COALESCE(e.resolved_is_opta, FALSE) AS is_opta,
+    COALESCE(e.resolved_is_final, FALSE) AS is_final,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.events') = 'available', FALSE) AS has_events,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.lineups') = 'available', FALSE) AS has_lineups,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.formations') = 'available', FALSE) AS has_formations,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.substitutions') = 'available', FALSE) AS has_substitutions,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.player_match_stats') = 'available', FALSE) AS has_player_match_stats,
+    COALESCE(json_extract_scalar(e.dataset_statuses_obj, '$.team_match_stats') = 'available', FALSE) AS has_team_match_stats,
+
+    -- Lineage
+    COALESCE(e._game_batch_id, e._batch_id) AS _bronze_batch_id,
+    CAST(e._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    e._payload_sha256 AS _bronze_payload_sha256,
+    e._parser_version AS _bronze_parser_version
+FROM enriched e

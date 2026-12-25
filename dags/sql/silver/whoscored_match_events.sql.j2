@@ -1,0 +1,80 @@
+-- silver.whoscored_match_events — сырые события Opta матча без свёртки SPADL (только ws2) (#2862, эпик #2853).
+-- Схема-истина: configs/medallion/whoscored_silver/core_schema.yaml (tables.whoscored_match_events).
+-- Pure SELECT: DDL, партиционирование по [league, season] и _silver_created_at добавляет раннер.
+WITH
+staged AS (
+    SELECT *
+    FROM iceberg.bronze.whoscored_events_current
+    WHERE (
+        {{ partition_scope }}
+    )
+      AND _game_batch_id IS NOT NULL
+      AND league IS NOT NULL AND league <> ''
+      AND season IS NOT NULL AND season <> ''
+),
+dedup AS (
+    SELECT *
+    FROM (
+        SELECT
+            s.*,
+            ROW_NUMBER() OVER (
+                PARTITION BY league, season, game_id, source_event_id
+                ORDER BY
+                    _ingested_at DESC NULLS LAST,
+                    _game_batch_id DESC NULLS LAST,
+                    _batch_id DESC NULLS LAST
+            ) AS rn
+        FROM staged s
+        WHERE game_id IS NOT NULL
+          AND source_event_id IS NOT NULL
+    ) ranked
+    WHERE rn = 1
+)
+SELECT
+    -- Identity
+    d.league,
+    d.season,
+    d.game_id,
+    d.source_event_id,
+
+    -- Pre-match
+    d.game,
+
+    -- Post-match
+    d.opta_event_id,
+    d.team_event_id,
+    d."period" AS period_name,
+    d."minute" AS event_minute,
+    d."second" AS event_second,
+    d.expanded_minute,
+    d."type" AS event_type,
+    d.outcome_type,
+    d.team_id,
+    d.team AS team_name,
+    d.player_id,
+    d.player AS player_name,
+    d.x,
+    d.y,
+    d.end_x,
+    d.end_y,
+    d.goal_mouth_y,
+    d.goal_mouth_z,
+    d.blocked_x,
+    d.blocked_y,
+    d.is_touch,
+    d.is_shot,
+    d.is_goal,
+    d.card_type,
+    d.related_team_event_id,
+    d.related_player_id,
+
+    -- Raw JSON
+    d.qualifiers AS qualifiers_json,
+    d.satisfied_events_types AS satisfied_events_types_json,
+
+    -- Lineage
+    COALESCE(d._game_batch_id, d._batch_id) AS _bronze_batch_id,
+    CAST(d._ingested_at AS TIMESTAMP(6)) AS _bronze_ingested_at,
+    d._payload_sha256 AS _bronze_payload_sha256,
+    d._parser_version AS _bronze_parser_version
+FROM dedup d
