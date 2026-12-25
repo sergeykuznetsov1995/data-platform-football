@@ -504,3 +504,153 @@ def test_reconciliation_sql_parses_in_trino_dialect(tmp_path):
     )
     assert 'COUNT(DISTINCT ROW(match_id, event_seq))' in sql
     sqlglot.parse_one(sql, read='trino')
+
+
+# 7. staged waves, completeness guard, bronze mapping, scoped canary -----------
+
+def test_staged_wave_completeness_guard_oom_split_and_scoped_canary(tmp_path):
+    sql_dir = tmp_path / 'sql'
+    sql_dir.mkdir()
+    (sql_dir / 'matches.sql.j2').write_text('SELECT * FROM b WHERE {{ partition_scope }}')
+    (sql_dir / 'ref.sql').write_text('SELECT id FROM b WHERE {{ entity_scope }}')
+
+    seen_scopes: list[str] = []
+
+    def render(spec, **kw):
+        if 'partition_scope' in kw:
+            seen_scopes.append(kw['partition_scope'])
+            return (sql_dir / spec.sql_file).read_text().replace('{{ partition_scope }}', kw['partition_scope'])
+        return (sql_dir / spec.sql_file).read_text().replace('{{ entity_scope }}', kw['entity_scope'])
+
+    cfg = runner.SilverSourceConfig(
+        source='sofascore', sql_dir=sql_dir, max_partitions_per_batch=2, stage_before_delete=True,
+    )
+    spec = runner.SilverTableSpec(
+        table_name='sofascore_matches',
+        sql_file='matches.sql.j2',
+        partition_columns=('bronze_season',),
+        bronze_partition_columns=('season',),
+        natural_key=('bronze_season', 'match_id'),
+    )
+
+    stage_counts: list[tuple[str, int]] = []
+    live_counts: list[tuple[str, int]] = []
+
+    class StagedCursor(FakeCursor):
+        def _answer(self, sql: str):
+            if 'FROM iceberg.silver.sofascore_matches_stage' in sql and 'GROUP BY' in sql:
+                return list(stage_counts)
+            if 'FROM iceberg.silver.sofascore_matches\nWHERE' in sql and 'GROUP BY' in sql:
+                return list(live_counts)
+            return super()._answer(sql)
+
+    cur = StagedCursor()
+    targets = {('2425',): ('h1', 100), ('2526',): ('h1', 120)}
+    stage_counts[:] = [('2425', 100), ('2526', 120)]
+    live_counts[:] = []
+
+    assert runner.build_partitioned_table(
+        cur, cfg, spec, render_sql=render, target_signals=targets, run_id='r1',
+    ) == 2
+    assert "season IN ('2425', '2526')" in seen_scopes
+    stage_idx = next(i for i, s in enumerate(cur.sql) if s.startswith('CREATE TABLE iceberg.silver.sofascore_matches_stage'))
+    del_idx = next(i for i, s in enumerate(cur.sql) if s.startswith('DELETE FROM iceberg.silver.sofascore_matches\nWHERE'))
+    ins_idx = next(i for i, s in enumerate(cur.sql) if s.startswith('INSERT INTO iceberg.silver.sofascore_matches\nSELECT * FROM iceberg.silver.sofascore_matches_stage'))
+    assert stage_idx < del_idx < ins_idx
+    assert 'sofascore_matches_stage' not in cur.tables
+
+    # OOM during stage CTAS splits wave in half WITHOUT deleting live rows first.
+    oom_fired = []
+
+    def stage_oom_hook(_cur, sql):
+        if sql.startswith('CREATE TABLE iceberg.silver.sofascore_matches_stage') and not oom_fired:
+            oom_fired.append(sql)
+            raise RuntimeError('EXCEEDED_LOCAL_MEMORY_LIMIT')
+        if "FROM iceberg.silver.sofascore_matches_stage" in sql and "GROUP BY" in sql:
+            prev_ctas = next(s for s in reversed(_cur.sql[:-1]) if s.startswith('CREATE TABLE iceberg.silver.sofascore_matches_stage'))
+            if "'2425'" in prev_ctas:
+                stage_counts[:] = [('2425', 105)]
+            else:
+                stage_counts[:] = [('2526', 125)]
+
+    cur.hook = stage_oom_hook
+    cur.sql.clear()
+    targets2 = {('2425',): ('h2', 105), ('2526',): ('h2', 125)}
+    live_counts[:] = [('2425', 100), ('2526', 120)]
+    assert runner.build_partitioned_table(
+        cur, cfg, spec, render_sql=render, target_signals=targets2, run_id='r2',
+    ) == 2
+    first_del_idx = next(i for i, s in enumerate(cur.sql) if s.startswith('DELETE FROM iceberg.silver.sofascore_matches\nWHERE'))
+    assert first_del_idx > cur.sql.index(oom_fired[0])
+
+    # Completeness guard (<95% of live count) refuses update BEFORE any DELETE on live table.
+    cur.hook = None
+    cur.sql.clear()
+    stage_counts[:] = [('2526', 50)]
+    live_counts[:] = [('2526', 125)]
+    with pytest.raises(RuntimeError, match='completeness guard'):
+        runner.build_partitioned_table(
+            cur, cfg, spec, render_sql=render,
+            target_signals={('2425',): ('h2', 105), ('2526',): ('h3', 50)},
+            run_id='r3',
+        )
+    assert not any(s.startswith('DELETE FROM iceberg.silver.sofascore_matches') for s in cur.sql)
+    assert cur.state and {r['partition_key'] for r in cur.state} == {'["2425"]', '["2526"]'}
+
+    # allow_shrink=True permits intentional shrinkage on staged wave.
+    cur.sql.clear()
+    assert runner.build_partitioned_table(
+        cur, cfg, spec, render_sql=render,
+        target_signals={('2425',): ('h2', 105), ('2526',): ('h3', 50)},
+        run_id='r4', allow_shrink=True,
+    ) == 1
+
+    # Scoped canary (scope_keys=[('2526',)]) with force_rebuild=True leaves ('2425',) untouched.
+    cur.sql.clear()
+    stage_counts[:] = [('2526', 50)]
+    live_counts[:] = [('2526', 50)]
+    assert runner.build_partitioned_table(
+        cur, cfg, spec, render_sql=render,
+        target_signals={('2425',): ('h2', 105), ('2526',): ('h3', 50)},
+        run_id='r5', scope_keys=[('2526',)], force_rebuild=True,
+    ) == 1
+    assert not any("'2425'" in s for s in cur.sql if s.startswith('DELETE FROM iceberg.silver.sofascore_matches'))
+    assert {r['partition_key'] for r in cur.state} == {'["2425"]', '["2526"]'}
+
+    # force_rebuild=True on unpartitioned table bypasses skip short-circuit.
+    ref_spec = runner.SilverTableSpec(table_name='sofascore_ref', sql_file='ref.sql', natural_key=('id',))
+    assert runner.build_unpartitioned_table(
+        cur, cfg, ref_spec, render_sql=render, current_signal=('s1', 10), run_id='u1',
+    ) == 1
+    assert runner.build_unpartitioned_table(
+        cur, cfg, ref_spec, render_sql=render, current_signal=('s1', 10), run_id='u2',
+    ) == 0
+    assert runner.build_unpartitioned_table(
+        cur, cfg, ref_spec, render_sql=render, current_signal=('s1', 10), run_id='u3',
+        force_rebuild=True,
+    ) == 1
+
+    # Scoped canary refuses schema drift without wiping out-of-scope partitions.
+    class DriftCursor(StagedCursor):
+        def _answer(self, sql: str):
+            if 'information_schema.columns' in sql:
+                if "table_name = 'sofascore_matches_schema_probe'" in sql:
+                    return [('bronze_season', 'varchar'), ('match_id', 'bigint'), ('new_col', 'varchar')]
+                return [('bronze_season', 'varchar'), ('match_id', 'bigint')]
+            return super()._answer(sql)
+
+    drift_cur = DriftCursor()
+    drift_cur.tables.add('sofascore_matches')
+    drift_cur.state = [
+        {'table_name': 'sofascore_matches', 'partition_key': '["2425"]', 'signal_hash': 'h2', 'signal_rows': 105, 'sql_sha': 'old'},
+        {'table_name': 'sofascore_matches', 'partition_key': '["2526"]', 'signal_hash': 'h3', 'signal_rows': 50, 'sql_sha': 'old'},
+    ]
+    with pytest.raises(RuntimeError, match='schema drift detected during scoped build'):
+        runner.build_partitioned_table(
+            drift_cur, cfg, spec, render_sql=render,
+            target_signals={('2425',): ('h2', 105), ('2526',): ('h3', 50)},
+            run_id='r6', scope_keys=[('2526',)],
+        )
+    assert 'sofascore_matches_schema_probe' not in drift_cur.tables
+    assert not any(s.startswith('CREATE OR REPLACE TABLE iceberg.silver.sofascore_matches') for s in drift_cur.sql)
+    assert not any(s.startswith('DELETE FROM iceberg.silver.sofascore_matches') for s in drift_cur.sql)
