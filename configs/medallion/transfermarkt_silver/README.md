@@ -43,7 +43,7 @@
 - **Контракт «пусто ≠ ноль ≠ отсутствует»:**
   - `market_value_points`: строки `is_value_removed=true` остаются в основной таблице с `value_eur IS NULL`.
   - `transfer_events`: `fee_kind ∈ {paid, free, loan, loan_end, undisclosed, unknown, draft}`; `fee_eur = 0` только для явного `free transfer`, для `'-'` / `'?'` / undisclosed — `NULL`.
-  - `observation_status` и `status_reason` сохраняются во всех таблицах наблюдений (enum `{observed_present, explicit_none, observed_absent, not_rendered, unknown}`).
+  - `observation_status` и `status_reason` сохраняются во всех таблицах наблюдений (закрытый non-error enum `{observed_present, observed_empty, explicit_none, not_applicable, unknown}` из `scrapers/transfermarkt/core.py`; `unavailable` и `error` вызывают алерт).
 - **Сжатие состояний `LAG()`:** для `transfermarkt_player_observations` и `transfermarkt_club_staff` используется оконное `LAG()` (не `DISTINCT`), чтобы сохранять возвраты `A→B→A`, с колонками `first_observed_at`, `last_observed_at`, `observation_count`.
 - **ML anti-leakage:** каждая таблица размечена `pit_quality ∈ {revisioned, last_write}`, каждая колонка и `raw_json` размечены `timing ∈ {identity, point_in_time, forecast, post_period, metadata}`.
 - **Lineage (5 общих колонок):** `_bronze_batch_id`, `_bronze_ingested_at`, `_bronze_source_body_hash`, `_bronze_raw_capture_id`, `_bronze_source_capture_id`.

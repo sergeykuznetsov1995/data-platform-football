@@ -45,9 +45,9 @@ enums:
   - draft
   observation_status:
   - observed_present
+  - observed_empty
   - explicit_none
-  - observed_absent
-  - not_rendered
+  - not_applicable
   - unknown
 xref_contract:
   context_bridge:

@@ -112,7 +112,7 @@ def _rich_bronze_fixtures() -> dict[str, list[dict]]:
         "transfermarkt_player_contract_observations": [
             tm_sql.stamp_obs({"league": "GB1", "season": "2425", "club_id": "11", "player_id": "100", "contract_until": date(2027, 6, 30), "contract_status": "ok"}, observed_at=t0, observation_status="observed_present"),
             tm_sql.stamp_obs({"league": "GB1", "season": "2425", "club_id": "11", "player_id": "100", "contract_until": date(2027, 6, 30), "contract_status": "ok"}, observed_at=t1, observation_status="observed_present"),
-            tm_sql.stamp_obs({"league": "GB1", "season": "2425", "club_id": "11", "player_id": "100", "contract_until": date(2028, 6, 30), "contract_status": "ok"}, observed_at=t2, observation_status="not_rendered"),
+            tm_sql.stamp_obs({"league": "GB1", "season": "2425", "club_id": "11", "player_id": "100", "contract_until": date(2028, 6, 30), "contract_status": "ok"}, observed_at=t2, observation_status="not_applicable"),
             tm_sql.stamp_obs({"league": "GB1", "season": "2425", "club_id": "11", "player_id": "100", "contract_until": date(2027, 6, 30), "contract_status": "ok"}, observed_at=t3, observation_status="observed_present"),
             tm_sql.stamp_obs({"league": "GB1", "season": "2526", "club_id": "11", "player_id": "100", "contract_until": date(2029, 6, 30), "contract_status": "ok"}, observed_at=t2, observation_status="observed_present"),
         ],
@@ -202,6 +202,7 @@ class TestCoreSchemaAndIsolation:
 
         assert [t.table_name for t in mod.TRANSFERMARKT_SILVER_TABLES] == list(declared.keys())
         assert len(mod.TRANSFERMARKT_SILVER_TABLES) == 16
+        assert list(mod.ALLOWED_OBSERVATION_STATUSES) == schema["enums"]["observation_status"]
 
         for t in mod.TRANSFERMARKT_SILVER_TABLES:
             cfg = declared[t.table_name]
@@ -576,6 +577,10 @@ class TestReconciliationNegativeCases:
             (
                 "UPDATE silver.transfermarkt_coach_stints SET observation_status = 'unexpected_banner'",
                 "unknown observation_status 'unexpected_banner'",
+            ),
+            (
+                "UPDATE silver.transfermarkt_coach_stints SET observation_status = 'error'",
+                "unknown observation_status 'error'",
             ),
             (
                 "UPDATE silver.transfermarkt_player_observations SET contract_observation_status = 'weird_state'",
