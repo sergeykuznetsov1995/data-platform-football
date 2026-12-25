@@ -109,7 +109,7 @@ SELECT
 
     -- Venue attributes
     CASE
-        WHEN d.venue_id >= -9223372036854775808 AND d.venue_id < 9223372036854775808 AND d.venue_id = FLOOR(d.venue_id)
+        WHEN d.venue_id >= -9223372036854775808.0e0 AND d.venue_id < 9223372036854775808.0e0 AND d.venue_id = FLOOR(d.venue_id)
             THEN TRY_CAST(d.venue_id AS BIGINT)
     END AS venue_id,
     d.venue_name,
@@ -119,11 +119,11 @@ SELECT
     d.venue_city_state,
     COALESCE(
         CASE
-            WHEN d.venue_stadium_capacity >= -9223372036854775808 AND d.venue_stadium_capacity < 9223372036854775808 AND d.venue_stadium_capacity = FLOOR(d.venue_stadium_capacity)
+            WHEN d.venue_stadium_capacity >= -9223372036854775808.0e0 AND d.venue_stadium_capacity < 9223372036854775808.0e0 AND d.venue_stadium_capacity = FLOOR(d.venue_stadium_capacity)
                 THEN TRY_CAST(d.venue_stadium_capacity AS BIGINT)
         END,
         CASE
-            WHEN d.venue_capacity >= -9223372036854775808 AND d.venue_capacity < 9223372036854775808 AND d.venue_capacity = FLOOR(d.venue_capacity)
+            WHEN d.venue_capacity >= -9223372036854775808.0e0 AND d.venue_capacity < 9223372036854775808.0e0 AND d.venue_capacity = FLOOR(d.venue_capacity)
                 THEN TRY_CAST(d.venue_capacity AS BIGINT)
         END
     ) AS venue_capacity,
