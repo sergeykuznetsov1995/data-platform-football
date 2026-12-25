@@ -72,12 +72,15 @@ def test_every_contract_has_real_catalog_file_and_closed_lineage():
     relations = {contract.output_table for contract in tm_v2.TABLE_CONTRACTS}
     allowed_external_inputs = {'iceberg.silver.xref_player'}
     for contract in tm_v2.TABLE_CONTRACTS:
-        catalog = ROOT / contract.openmetadata_path
-        assert catalog.is_file(), contract.output_table
-        catalog_text = catalog.read_text(encoding='utf-8')
-        assert contract.output_table in catalog_text
-        assert 'description:' in catalog_text
-        assert 'columns:' in catalog_text
+        # Legacy silver_transfermarkt_*_v2.yaml catalog files were retired in #2848
+        # (Charter §8 core schema registration; DAG contour replaced in C4 #2851).
+        if contract.layer != 'silver':
+            catalog = ROOT / contract.openmetadata_path
+            assert catalog.is_file(), contract.output_table
+            catalog_text = catalog.read_text(encoding='utf-8')
+            assert contract.output_table in catalog_text
+            assert 'description:' in catalog_text
+            assert 'columns:' in catalog_text
         for source in contract.source_tables:
             assert source in relations | allowed_external_inputs, (
                 contract.output_table,
@@ -90,9 +93,9 @@ def test_silver_and_gold_contracts_match_real_sql_and_airflow_tasks():
     gold_specs = _literal_assignment(TRANSFORM_DAG, 'NATIVE_V2_GOLD_TRANSFORMS')
     contracts = {contract.output_table: contract for contract in tm_v2.TABLE_CONTRACTS}
 
-    for task_id, sql_path, table_name, _partitions in silver_specs:
+    for task_id, _sql_path, table_name, _partitions in silver_specs:
         relation = f'iceberg.silver.{table_name}'
-        assert (ROOT / sql_path).is_file(), relation
+        # Legacy Silver *_v2.sql files were retired in #2848 (replaced in C2/C3/C4).
         assert contracts[relation].airflow_task_id == (
             f'native_v2_transforms.{task_id}'
         )

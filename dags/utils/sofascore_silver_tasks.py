@@ -331,11 +331,12 @@ UNPARTITIONED_SILVER_TABLES: Tuple[SofaScoreSilverTable, ...] = tuple(
 _UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$")
 
 
-def _format_utc_timestamp_literal(ts: str) -> str:
+def _format_utc_timestamp_literal(ts: str, *, with_timezone: bool = False) -> str:
     raw = str(ts).strip()
     if not _UTC_TS_RE.fullmatch(raw):
         raise ValueError(f"Invalid UTC timestamp for Bronze watermark: {ts!r}")
-    return f"TIMESTAMP '{raw.replace('T', ' ')}'"
+    body = raw.replace("T", " ")
+    return f"TIMESTAMP '{body} UTC'" if with_timezone else f"TIMESTAMP '{body}'"
 
 
 def _sql_str(value: Any) -> str:
@@ -739,11 +740,23 @@ def build_bronze_reconciliation_sql(
     *,
     bronze_seasons: Sequence[str] = (),
     max_ingested_at_utc: Optional[str] = None,
+    as_of_utc: Optional[str] = None,
 ) -> str:
     """Build Bronze expected distinct-PK count SQL matching C2/C3 templates 1:1."""
     if table_name not in SOFASCORE_SILVER_TABLES_BY_NAME:
         raise ValueError(f"Unknown SofaScore Silver table: {table_name!r}")
+    if as_of_utc is not None and max_ingested_at_utc is not None:
+        raise ValueError("Cannot specify both as_of_utc and max_ingested_at_utc")
     seasons = normalize_bronze_seasons(list(bronze_seasons)) if bronze_seasons else ()
+    as_of_clause = (
+        f" FOR TIMESTAMP AS OF {_format_utc_timestamp_literal(as_of_utc, with_timezone=True)}"
+        if as_of_utc is not None
+        else ""
+    )
+
+    def _bronze_from(tbl: str) -> str:
+        return f"{SILVER_CATALOG}.{BRONZE_SCHEMA}.{tbl}{as_of_clause}"
+
     wm_cond = ""
     if max_ingested_at_utc is not None:
         ts_lit = _format_utc_timestamp_literal(max_ingested_at_utc)
@@ -760,7 +773,7 @@ def build_bronze_reconciliation_sql(
     if table_name == "sofascore_schedule":
         return (
             "SELECT COUNT(DISTINCT ROW(season, game_id)) AS expected_rows\n"
-            f"FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_schedule\n"
+            f"FROM {_bronze_from('sofascore_schedule')}\n"
             f"WHERE {c2_where}\n"
             "  AND game_id IS NOT NULL"
         )
@@ -771,7 +784,7 @@ def build_bronze_reconciliation_sql(
             "    SELECT\n"
             "        season AS bronze_season,\n"
             "        COALESCE(TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT), id) AS resolved_match_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_events\n"
+            f"    FROM {_bronze_from('sofascore_events')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -785,7 +798,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        NULLIF(TRIM(team_side), '') AS resolved_team_side\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_event_participants\n"
+            f"    FROM {_bronze_from('sofascore_event_participants')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -800,7 +813,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS resolved_player_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_lineups\n"
+            f"    FROM {_bronze_from('sofascore_lineups')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -815,7 +828,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        NULLIF(TRIM(team_side), '') AS resolved_team_side\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_lineups\n"
+            f"    FROM {_bronze_from('sofascore_lineups')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -830,7 +843,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS resolved_player_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_event_player_stats\n"
+            f"    FROM {_bronze_from('sofascore_event_player_stats')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -854,7 +867,7 @@ def build_bronze_reconciliation_sql(
             "            NULLIF(TRIM(stat_name), ''),\n"
             "            NULLIF(TRIM(name), '')\n"
             "        ) AS resolved_stat_key\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_match_stats\n"
+            f"    FROM {_bronze_from('sofascore_match_stats')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -871,7 +884,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        NULLIF(TRIM(incident_id), '') AS resolved_incident_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_incidents\n"
+            f"    FROM {_bronze_from('sofascore_incidents')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -886,7 +899,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        NULLIF(TRIM(shot_id), '') AS resolved_shot_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_event_shotmap\n"
+            f"    FROM {_bronze_from('sofascore_event_shotmap')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -896,7 +909,7 @@ def build_bronze_reconciliation_sql(
     if table_name == "sofascore_match_venues":
         return (
             "SELECT COUNT(DISTINCT ROW(season, game_id)) AS expected_rows\n"
-            f"FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_venue\n"
+            f"FROM {_bronze_from('sofascore_venue')}\n"
             f"WHERE {c2_where}\n"
             "  AND game_id IS NOT NULL"
         )
@@ -908,7 +921,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        TRY_CAST(NULLIF(TRIM(match_id), '') AS BIGINT) AS resolved_match_id,\n"
             "        TRY_CAST(NULLIF(TRIM(player_id), '') AS BIGINT) AS resolved_player_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_player_heatmaps\n"
+            f"    FROM {_bronze_from('sofascore_player_heatmaps')}\n"
             f"    WHERE {c2_where}\n"
             ") s\n"
             "WHERE bronze_season IS NOT NULL\n"
@@ -927,7 +940,7 @@ def build_bronze_reconciliation_sql(
             "        season AS bronze_season,\n"
             "        COALESCE(NULLIF(TRIM(\"group\"), ''), '__total__') AS resolved_standing_group,\n"
             "        COALESCE(NULLIF(TRIM(team_id), ''), NULLIF(TRIM(team), '')) AS resolved_team_key\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_league_table\n"
+            f"    FROM {_bronze_from('sofascore_league_table')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_league IS NOT NULL\n"
@@ -943,7 +956,7 @@ def build_bronze_reconciliation_sql(
             f"        {tid_expr} AS resolved_source_tournament_id,\n"
             "        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,\n"
             "        NULLIF(TRIM(round_id), '') AS resolved_round_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_rounds\n"
+            f"    FROM {_bronze_from('sofascore_rounds')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_source_tournament_id IS NOT NULL\n"
@@ -959,7 +972,7 @@ def build_bronze_reconciliation_sql(
             "        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,\n"
             "        NULLIF(TRIM(cup_tree_id), '') AS resolved_cup_tree_id,\n"
             "        NULLIF(TRIM(node_id), '') AS resolved_node_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_cup_trees\n"
+            f"    FROM {_bronze_from('sofascore_cup_trees')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_source_tournament_id IS NOT NULL\n"
@@ -978,7 +991,7 @@ def build_bronze_reconciliation_sql(
             "            CASE WHEN REGEXP_LIKE(TRIM(team_id), '^-?[0-9]+$') THEN TRY_CAST(TRIM(team_id) AS BIGINT) END,\n"
             "            id\n"
             "        ) AS resolved_team_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_participants\n"
+            f"    FROM {_bronze_from('sofascore_participants')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_source_tournament_id IS NOT NULL\n"
@@ -997,7 +1010,7 @@ def build_bronze_reconciliation_sql(
             "            CASE WHEN sofascore_season_id > 0 THEN CAST(sofascore_season_id AS VARCHAR) END\n"
             "        ) AS resolved_source_season_id,\n"
             "        CASE WHEN REGEXP_LIKE(TRIM(player_id), '^-?[0-9]+$') THEN TRY_CAST(TRIM(player_id) AS BIGINT) END AS resolved_player_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_player_season_stats\n"
+            f"    FROM {_bronze_from('sofascore_player_season_stats')}\n"
             f"{gb_where}\n"
             "      AND COALESCE(NULLIF(LOWER(TRIM(\"type\")), ''), 'overall') = 'overall'\n"
             ") s\n"
@@ -1013,7 +1026,7 @@ def build_bronze_reconciliation_sql(
             f"        COALESCE(NULLIF(TRIM(league), ''), 'SS-' || {tid_expr}, 'UNKNOWN') AS resolved_league,\n"
             "        season AS bronze_season,\n"
             "        CASE WHEN REGEXP_LIKE(TRIM(player_id), '^-?[0-9]+$') THEN TRY_CAST(TRIM(player_id) AS BIGINT) END AS resolved_player_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_player_profile\n"
+            f"    FROM {_bronze_from('sofascore_player_profile')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_league IS NOT NULL\n"
@@ -1028,7 +1041,7 @@ def build_bronze_reconciliation_sql(
             f"        {tid_expr} AS resolved_source_tournament_id,\n"
             "        NULLIF(TRIM(source_season_id), '') AS resolved_source_season_id,\n"
             "        CASE WHEN REGEXP_LIKE(TRIM(requested_referee_id), '^-?[0-9]+$') THEN TRY_CAST(TRIM(requested_referee_id) AS BIGINT) END AS resolved_requested_referee_id\n"
-            f"    FROM {SILVER_CATALOG}.{BRONZE_SCHEMA}.sofascore_referee_profile\n"
+            f"    FROM {_bronze_from('sofascore_referee_profile')}\n"
             f"{gb_where}\n"
             ") s\n"
             "WHERE resolved_source_tournament_id IS NOT NULL\n"
@@ -1267,6 +1280,63 @@ def _query_silver_min_created_at_utc(
     return val
 
 
+def _is_iceberg_time_travel_unavailable(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    if "time travel" in msg or "version history" in msg or "no valid snapshot" in msg:
+        return True
+    return "snapshot" in msg and any(
+        k in msg
+        for k in (
+            "not found",
+            "no snapshot",
+            "cannot find",
+            "does not have",
+            "expired",
+            "missing",
+            "older",
+            "before",
+        )
+    )
+
+
+def _query_bronze_expected_at_watermark(
+    cur: Any,
+    table_name: str,
+    *,
+    bronze_seasons: Sequence[str] = (),
+    watermark_utc: str,
+) -> int:
+    try:
+        rows = _run(
+            cur,
+            build_bronze_reconciliation_sql(
+                table_name,
+                bronze_seasons=bronze_seasons,
+                as_of_utc=watermark_utc,
+            ),
+        )
+    except Exception as exc:
+        if not _is_iceberg_time_travel_unavailable(exc):
+            raise
+        logger.warning(
+            "Iceberg time-travel snapshot unavailable for %s at %s UTC (%s); "
+            "falling back to _ingested_at <= watermark",
+            table_name,
+            watermark_utc,
+            exc,
+        )
+        rows = _run(
+            cur,
+            build_bronze_reconciliation_sql(
+                table_name,
+                bronze_seasons=bronze_seasons,
+                max_ingested_at_utc=watermark_utc,
+            ),
+        )
+    rows = rows or [(0,)]
+    return int(rows[0][0] or 0)
+
+
 def _verify_concurrent_bronze_delta(
     cur: Any,
     table_meta: SofaScoreSilverTable,
@@ -1275,16 +1345,14 @@ def _verify_concurrent_bronze_delta(
     silver_count: int,
     expected_bronze: int,
 ) -> Optional[int]:
-    """Verify ``silver_count < expected_bronze`` came only from appends after CTAS started."""
+    """Verify ``silver_count < expected_bronze`` came only from appends/rewrites after CTAS started."""
     if not table_meta.partition_columns:
         wm = _query_silver_min_created_at_utc(cur, table_meta.table_name)
         if not wm:
             return None
-        b_wm_rows = _run(
-            cur,
-            build_bronze_reconciliation_sql(table_meta.table_name, max_ingested_at_utc=wm),
-        ) or [(0,)]
-        if silver_count == int(b_wm_rows[0][0] or 0):
+        if silver_count == _query_bronze_expected_at_watermark(
+            cur, table_meta.table_name, watermark_utc=wm
+        ):
             return expected_bronze - silver_count
         return None
 
@@ -1306,15 +1374,12 @@ def _verify_concurrent_bronze_delta(
         wm = _query_silver_min_created_at_utc(cur, table_meta.table_name, season=season)
         if not wm:
             return None
-        b_wm_rows = _run(
+        if s_s != _query_bronze_expected_at_watermark(
             cur,
-            build_bronze_reconciliation_sql(
-                table_meta.table_name,
-                bronze_seasons=[season],
-                max_ingested_at_utc=wm,
-            ),
-        ) or [(0,)]
-        if s_s != int(b_wm_rows[0][0] or 0):
+            table_meta.table_name,
+            bronze_seasons=[season],
+            watermark_utc=wm,
+        ):
             return None
     return expected_bronze - silver_count
 

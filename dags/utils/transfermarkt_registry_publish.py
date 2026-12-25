@@ -34,6 +34,99 @@ _TRANSFORM_FILES = {
     'competitions': 'transfermarkt_competitions_v2.sql',
     'competition_editions': 'transfermarkt_competition_editions_v2.sql',
 }
+# Legacy registry Silver SQL retired from dags/sql/silver/ in #2848 (Charter §8).
+# Embedded here so discovery publication continues working until C4 (#2851)
+# replaces the old v2 contour.
+_DEFAULT_TRANSFORM_SQL = {
+    'competitions': """-- Transfermarkt competition registry, typed and deduplicated.
+-- Grain / natural key: (competition_id).
+-- Unknown or conflicting classifications are retained for audit; the Airflow
+-- scope planner is responsible for blocking them from paid crawling.
+
+SELECT
+    CAST(competition_id AS varchar)                       AS competition_id,
+    slug,
+    name,
+    country,
+    confederation,
+    competition_type,
+    gender,
+    team_type,
+    age_category,
+    season_format,
+    TRY_CAST(active AS boolean)                           AS active,
+    source_url,
+    TRY_CAST(discovered_at AS timestamp(6))               AS discovered_at,
+    canonical_competition_id,
+    classification_status,
+    classification_evidence,
+    registry_snapshot_id,
+    source_body_hash,
+    parser_revision,
+    schema_revision,
+    CAST(fetched_at AS timestamp(6))                      AS fetched_at,
+    cycle_id,
+    scope_id,
+    CAST(_ingested_at AS timestamp(6))                    AS _bronze_ingested_at,
+    _batch_id
+FROM (
+    SELECT
+        b.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY competition_id
+            ORDER BY TRY_CAST(discovered_at AS timestamp(6)) DESC,
+                     _ingested_at DESC,
+                     _batch_id DESC,
+                     source_body_hash DESC
+        ) AS rn
+    FROM iceberg.bronze.transfermarkt_competitions b
+    WHERE competition_id IS NOT NULL
+)
+WHERE rn = 1""",
+    'competition_editions': """-- Transfermarkt editions with source-year semantics preserved.
+-- Grain / natural key: (competition_id, edition_id).
+-- canonical_season is derived only after season_format is classified; the
+-- original edition_id and label remain available for round-trip validation.
+
+SELECT
+    CAST(competition_id AS varchar)                       AS competition_id,
+    CAST(edition_id AS varchar)                           AS edition_id,
+    edition_label,
+    canonical_season,
+    season_format,
+    TRY_CAST(start_date AS date)                          AS start_date,
+    TRY_CAST(end_date AS date)                            AS end_date,
+    TRY_CAST(active AS boolean)                           AS active,
+    TRY_CAST("current" AS boolean)                        AS is_current,
+    TRY_CAST(participant_count AS integer)                AS participant_count,
+    participant_hash,
+    source_url,
+    TRY_CAST(discovered_at AS timestamp(6))               AS discovered_at,
+    registry_snapshot_id,
+    source_body_hash,
+    parser_revision,
+    schema_revision,
+    CAST(fetched_at AS timestamp(6))                      AS fetched_at,
+    cycle_id,
+    scope_id,
+    CAST(_ingested_at AS timestamp(6))                    AS _bronze_ingested_at,
+    _batch_id
+FROM (
+    SELECT
+        b.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY competition_id, edition_id
+            ORDER BY TRY_CAST(discovered_at AS timestamp(6)) DESC,
+                     _ingested_at DESC,
+                     _batch_id DESC,
+                     source_body_hash DESC
+        ) AS rn
+    FROM iceberg.bronze.transfermarkt_competition_editions b
+    WHERE competition_id IS NOT NULL
+      AND edition_id IS NOT NULL
+)
+WHERE rn = 1""",
+}
 _HEX_64 = re.compile(r'^[a-f0-9]{64}$')
 # More carried-over competitions than this is a source outage (#1391).
 MAX_CARRIED_SHARE = 0.10
@@ -360,19 +453,22 @@ def _validate_manifest(
     return expected_snapshot, snapshot_hash, competitions, editions
 
 
-def _load_transform_sql(entity: str, *, sql_root: Path) -> str:
-    try:
-        path = sql_root / _TRANSFORM_FILES[entity]
-    except KeyError as exc:
-        raise RegistryPublicationError(f'unknown registry transform: {entity}') from exc
-    try:
-        value = path.read_text(encoding='utf-8').strip().rstrip(';')
-    except OSError as exc:
-        raise RegistryPublicationError(f'registry transform is unreadable: {path}') from exc
+def _load_transform_sql(entity: str, *, sql_root: Path | None = None) -> str:
+    if entity not in _TRANSFORM_FILES:
+        raise RegistryPublicationError(f'unknown registry transform: {entity}')
+    filename = _TRANSFORM_FILES[entity]
+    if sql_root is None:
+        value = _DEFAULT_TRANSFORM_SQL[entity].strip().rstrip(';')
+    else:
+        path = sql_root / filename
+        try:
+            value = path.read_text(encoding='utf-8').strip().rstrip(';')
+        except OSError as exc:
+            raise RegistryPublicationError(f'registry transform is unreadable: {path}') from exc
     marker = '\n)\nWHERE rn = 1'
     if value.count(marker) != 1:
         raise RegistryPublicationError(
-            f'{path.name}: expected dedup transform shape was not found'
+            f'{filename}: expected dedup transform shape was not found'
         )
     return value
 
@@ -618,7 +714,7 @@ def _build_plan(
     competition_count: int,
     edition_count: int,
     expected_revision: int,
-    sql_root: Path,
+    sql_root: Path | None,
 ) -> RegistryPublicationPlan:
     snapshot, snapshot_hash, competitions, editions = _validate_manifest(
         manifest,
@@ -1033,7 +1129,7 @@ def publish_registry(
     readback is mandatory; a zero-row CAS is therefore never a silent success.
     """
 
-    root = Path(sql_root) if sql_root is not None else _SQL_ROOT
+    root = Path(sql_root) if sql_root is not None else None
     plan = _build_plan(
         discovery_manifest,
         manifest_hash=manifest_hash,

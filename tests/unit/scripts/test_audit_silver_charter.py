@@ -250,12 +250,13 @@ class TestFotmobCoreLayerA:
         assert [f_['rule'] for f_ in mod.audit_file(f, _CORES)] == ['R5']
 
     def test_registered_core_schema_sources(self):
-        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref, #2827 SofaScore, #2854 WhoScored.
+        # #2016 FotMob, #2041 ClubElo, #2703 ESPN, #2713 FBref, #2827 SofaScore,
+        # #2848 Transfermarkt, #2854 WhoScored.
         assert set(mod.CORE_SCHEMAS) == {
-            'fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'whoscored',
+            'fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'transfermarkt', 'whoscored',
         }
         loaded = mod.load_core_schemas()
-        for src in ('fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'whoscored'):
+        for src in ('fotmob', 'clubelo', 'espn', 'fbref', 'sofascore', 'transfermarkt', 'whoscored'):
             assert loaded[src] and loaded[src]['tables'], src
 
     def test_missing_schema_file_loads_empty(self, tmp_path):
@@ -638,6 +639,95 @@ class TestSofascoreCoreLayerA:
             'sofascore_team_match',
             'sofascore_venue',
             'sofascore_extra',
+        ):
+            found = self._audit(tmp_path, bad)
+            assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
+            assert mod.has_unsanctioned_error(bad, found), bad
+
+
+# ---- Charter §8: Transfermarkt core schema (#2848) --------------------------
+
+_TRANSFERMARKT_CORE = mod.load_core_schemas()['transfermarkt']
+
+
+def _transfermarkt_cols(table, drop=(), extra=()):
+    """A clean DESCRIBE of a declared Transfermarkt Silver table."""
+    spec = _TRANSFERMARKT_CORE['tables'][table]
+    cols = [(c['name'], c['type'].lower()) for c in spec['columns']]
+    cols += [(r['name'], r.get('type', 'VARCHAR').lower()) for r in spec.get('raw_json', [])]
+    cols += [(c['name'], c['type'].lower()) for c in _TRANSFERMARKT_CORE['lineage_columns']]
+    cols.append(('_silver_created_at', 'timestamp(6)'))
+    return [c for c in cols if c[0] not in drop] + list(extra)
+
+
+class TestTransfermarktCoreSchema:
+    """Layer B against the real 16-table Transfermarkt schema (#2848)."""
+
+    def _schema(self, table, cols):
+        return mod.audit_schema(_FakeCursor(cols), table, {'transfermarkt': _TRANSFERMARKT_CORE})
+
+    def test_all_16_declared_tables_clean(self):
+        assert len(_TRANSFERMARKT_CORE['tables']) == 16
+        for table in _TRANSFERMARKT_CORE['tables']:
+            assert self._schema(table, _transfermarkt_cols(table)) == [], table
+
+    def test_source_ids_do_not_trip_s3(self):
+        assert self._schema('transfermarkt_players', _transfermarkt_cols('transfermarkt_players')) == []
+        assert self._schema('transfermarkt_clubs', _transfermarkt_cols('transfermarkt_clubs')) == []
+
+    def test_missing_silver_created_at_is_error(self):
+        cols = _transfermarkt_cols('transfermarkt_competitions', drop=('_silver_created_at',))
+        assert [(f['rule'], f['sev']) for f in self._schema('transfermarkt_competitions', cols)] == [
+            ('S1', 'ERROR')
+        ]
+
+    def test_transfer_id_type_drift_is_error(self):
+        cols = [
+            (n, 'bigint' if n == 'transfer_id' else t)
+            for n, t in _transfermarkt_cols('transfermarkt_transfer_events')
+        ]
+        found = self._schema('transfermarkt_transfer_events', cols)
+        assert [(f['rule'], f['sev']) for f in found if f['rule'] == 'S4'] == [('S4', 'ERROR')]
+
+    def test_undeclared_column_is_warn(self):
+        cols = _transfermarkt_cols('transfermarkt_coach_stints', extra=[('extra_col', 'varchar')])
+        found = self._schema('transfermarkt_coach_stints', cols)
+        assert [(f['rule'], f['sev']) for f in found] == [('S4', 'WARN')]
+
+    def test_undeclared_transfermarkt_table_falls_back_to_standard_rules(self):
+        cols = [('player_id', 'bigint'), ('_silver_created_at', 'timestamp(6)')]
+        rules = {(f['rule'], f['sev']) for f in self._schema('transfermarkt_extra', cols)}
+        assert ('S1', 'ERROR') in rules and ('S3', 'WARN') in rules
+
+
+class TestTransfermarktCoreLayerA:
+    def _audit(self, tmp_path, stem):
+        f = tmp_path / f'{stem}.sql'
+        f.write_text('SELECT player_id FROM iceberg.bronze.transfermarkt_squad_memberships\n')
+        return mod.audit_file(f, {'transfermarkt': _TRANSFERMARKT_CORE})
+
+    def test_all_16_declared_stems_pass_cleanly(self, tmp_path):
+        for stem in _TRANSFERMARKT_CORE['tables']:
+            assert self._audit(tmp_path, stem) == [], stem
+
+    def test_retired_and_undeclared_transfermarkt_files_fail_r7(self, tmp_path):
+        for bad in (
+            'transfermarkt_coaches',
+            'transfermarkt_coach_profiles_v2',
+            'transfermarkt_coach_stints_v2',
+            'transfermarkt_competition_editions_v2',
+            'transfermarkt_competitions_v2',
+            'transfermarkt_market_value_history',
+            'transfermarkt_market_value_points_v2',
+            'transfermarkt_player_attribute_observations_v2',
+            'transfermarkt_player_attributes_v2',
+            'transfermarkt_player_contract_observations_v2',
+            'transfermarkt_player_team_season_assignment_v2',
+            'transfermarkt_player_xref_global_v2',
+            'transfermarkt_squad_memberships_v2',
+            'transfermarkt_transfer_events_v2',
+            'transfermarkt_transfers',
+            'transfermarkt_extra',
         ):
             found = self._audit(tmp_path, bad)
             assert [f['rule'] for f in found if f['sev'] == 'ERROR'] == ['R7'], bad
