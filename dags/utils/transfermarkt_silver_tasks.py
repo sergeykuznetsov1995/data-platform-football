@@ -53,9 +53,9 @@ ALLOWED_FEE_KINDS: Tuple[str, ...] = (
 )
 ALLOWED_OBSERVATION_STATUSES: Tuple[str, ...] = (
     "observed_present",
+    "observed_empty",
     "explicit_none",
-    "observed_absent",
-    "not_rendered",
+    "not_applicable",
     "unknown",
 )
 
