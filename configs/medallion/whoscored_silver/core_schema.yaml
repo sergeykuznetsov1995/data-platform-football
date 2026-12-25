@@ -2290,6 +2290,8 @@ tables:
     - _batch_id DESC
     row_source: все строки поколения wspr2 (iceberg.bronze.whoscored_player_characteristics_current WHERE _profile_batch_id
       IS NOT NULL)
+    notes: Характеристики игрока (strength / weakness / style) отражают состояние профиля на момент сбора (as_of_capture,
+      profile_captured_at) — запрещено склеивать их напрямую к прошлым матчам в ML без as-of витрины в Gold.
     columns:
     - name: player_id
       type: BIGINT
@@ -2313,15 +2315,25 @@ tables:
       type: VARCHAR
       nullable: true
       from: whoscored_player_characteristics_current.category
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
     - name: characteristic_level
       type: VARCHAR
       nullable: true
       from: whoscored_player_characteristics_current.level
-      rule: переименовано из зарезервированного слова level
+      as_of_capture: true
+      rule: переименовано из зарезервированного слова level; актуально на profile_captured_at
     - name: level_class
       type: VARCHAR
       nullable: true
       from: whoscored_player_characteristics_current.level_class
+      as_of_capture: true
+      rule: актуально на profile_captured_at; запрет для прематч-ML на прошлых матчах
+    - name: profile_captured_at
+      type: TIMESTAMP(6)
+      nullable: false
+      from: 'derived: CAST(whoscored_player_characteristics_current._ingested_at AS TIMESTAMP(6))'
+      rule: обязательная метка времени снятия характеристик профиля (as-of capture)
     raw_json:
     - name: source_raw_json
       type: VARCHAR

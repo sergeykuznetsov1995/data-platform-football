@@ -329,6 +329,12 @@ def test_design_invariants_across_tables(tables):
         assert prof_cols[as_of_col].get('as_of_capture') is True, as_of_col
     assert 'whoscored_player_profile_current' in tables['whoscored_player_profiles']['notes']
 
+    char_cols = _columns(tables['whoscored_player_characteristics'])
+    assert char_cols['profile_captured_at']['nullable'] is False
+    for as_of_col in ('category', 'characteristic_level', 'level_class'):
+        assert char_cols[as_of_col].get('as_of_capture') is True, as_of_col
+    assert 'as-of' in tables['whoscored_player_characteristics']['notes']
+
     # All 4 compact stage tables carry snapshot_captured_at NOT NULL and anti-leakage note
     for stage_tbl in sorted(GROUP_B_CONTEXT_STAGE_TABLES):
         scols = _columns(tables[stage_tbl])

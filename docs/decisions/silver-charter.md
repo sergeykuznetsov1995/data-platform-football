@@ -288,9 +288,10 @@ and **WhoScored** (#2854, owner decisions 2026-12-25, `configs/medallion/whoscor
     `whoscored_match_events` carries raw Opta events without SPADL and drops `source_raw_json`;
     `whoscored_team_match_stats` encodes `subcategory`/`stat` into `metric` for `shotZones` and recovers
     `minute` for `minutesWithStats`; `whoscored_preview_sections` normalizes NULL `heading` to `''`).
-    Ten unpartitioned tables cover 4 global reference dicts, 2 global profiles (`current_team_*`,
-    `shirt_number`, `age` marked `as_of_capture: true` with mandatory `profile_captured_at`; live
-    `VIEW iceberg.silver.whoscored_player_profile_current` stays untouched), and 4 context stage snapshots
+    Ten unpartitioned tables cover 4 global reference dicts, 2 global profiles (`whoscored_player_profiles`:
+    `current_team_*`, `shirt_number`, `age`; `whoscored_player_characteristics`: `category`,
+    `characteristic_level`, `level_class` — all marked `as_of_capture: true` with mandatory
+    `profile_captured_at`; live `VIEW iceberg.silver.whoscored_player_profile_current` stays untouched), and 4 context stage snapshots
     with mandatory `snapshot_captured_at` (no pre-match ML use without a Gold as-of mart). Fields use
     `TRY_CAST` + `*_raw` twins without `_conform_issues_json`, and all 6 legacy pre-charter
     `whoscored_*.sql` tables were retired atomically with registration.

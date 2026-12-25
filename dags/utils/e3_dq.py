@@ -295,8 +295,7 @@ def _build_fct_event_checks() -> List[Check]:
             severity="ERROR",
         ),
         # Volume — Bronze→Silver→Gold passthrough, expect ~Silver count.
-        # WARNING severity: a deeper parity check is implemented as a
-        # custom CheckResult by ``parity_check_event_counts`` (see below).
+        # WARNING severity (legacy SPADL parity helper retired in #2854).
         CHECK.row_count(table, min_rows=500_000, severity="WARNING"),
         # team_id orphan guard. Non-zero count is normal during alias-YAML
         # rollout; high count signals drift. Threshold 10K ≈ 1.4% of 700K.
@@ -805,8 +804,7 @@ def completeness_check_events() -> CheckResult:
     matchCentreData) are excluded, so the gate fails only on NEW gaps.
 
     ERROR severity: an unsanctioned missing fixture means an ingest/backfill
-    silently dropped a match before Silver/Gold. Mirrors
-    :func:`parity_check_event_counts` (custom CheckResult, not a CHECK.*).
+    silently dropped a match before Silver/Gold (custom CheckResult, not CHECK.*).
     """
     name = "completeness[bronze.whoscored_schedule→events]"
     sql = (
@@ -837,8 +835,7 @@ def completeness_check_events_per_season(
     """Per-season variant of :func:`completeness_check_events`.
 
     Scoped to one ``(season, league)`` tuple; used by the E3.5 backfill DAG's
-    ``validate_backfill`` task alongside
-    :func:`parity_check_event_counts_per_season`.
+    ``validate_backfill`` task.
     """
     name = (
         "completeness[bronze.whoscored_schedule→events "
@@ -871,7 +868,8 @@ def completeness_check_events_per_season(
 def append_completeness_check_to_report(report: Any) -> None:
     """Append :func:`completeness_check_events` result to a ``RunReport``.
 
-    Convenience wrapper mirroring :func:`append_parity_check_to_report`.
+    Convenience wrapper keeping the check on the same report surface as the
+    standard checks for Telegram / on_failure_callback formatters.
     """
     result = completeness_check_events()
     report.results.append(result)

@@ -323,35 +323,8 @@ def _gate_dry_run(**context) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Silver / Gold callables — read params, dispatch to the partition runners.
+# Gold callable — reads params, dispatches to the partition runner.
 # ---------------------------------------------------------------------------
-
-def _run_silver_partition(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
-    """Run a Silver partition INSERT for the requested (season, league).
-
-    Imports are inside the body — DAG parser must NOT pull
-    ``scrapers/__init__.py`` (~1.5 GB RAM).
-    """
-    from utils.silver_tasks import run_silver_partition_insert
-
-    params = _read_params(context)
-    partition_values = {'league': params['league'], 'season': params['season']}
-    logger.info(
-        "silver_backfill.%s: partition=%s",
-        table_name, partition_values,
-    )
-    result = run_silver_partition_insert(
-        sql_file=sql_file,
-        table_name=table_name,
-        schema='silver',
-        partition_values=partition_values,
-    )
-    logger.info(
-        "silver_backfill.%s: %d rows in %s",
-        table_name, result.get('rows_inserted', 0), result.get('table'),
-    )
-    return result
-
 
 def _run_gold_partition(sql_file: str, table_name: str, **context) -> Dict[str, Any]:
     """Run a Gold partition INSERT for the requested (season, league).
