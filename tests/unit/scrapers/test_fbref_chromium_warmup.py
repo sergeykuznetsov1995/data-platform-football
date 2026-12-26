@@ -247,7 +247,35 @@ def test_fetcher_builds_the_chromium_transport_from_the_profile(monkeypatch):
     assert not isinstance(fetcher._create_transport(), cw.ChromiumWarmupTransport)
 
 
-def test_fast_path_session_carries_chromium_fingerprint_and_hints():
+class _FakeSession:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.headers = {}
+        self.cookies = _FakeCookies()
+
+    def close(self):
+        pass
+
+
+class _FakeCookies(dict):
+    def set(self, name, value, **_kwargs):
+        self[name] = value
+
+
+@pytest.fixture
+def fake_curl(monkeypatch):
+    import sys
+    import types
+
+    requests_module = types.ModuleType("curl_cffi.requests")
+    requests_module.Session = _FakeSession
+    package = types.ModuleType("curl_cffi")
+    package.requests = requests_module
+    monkeypatch.setitem(sys.modules, "curl_cffi", package)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", requests_module)
+
+
+def test_fast_path_session_carries_chromium_fingerprint_and_hints(fake_curl):
     session = FBrefFetcher._create_http_session({
         "cookies": {"cf_clearance": "c"},
         "user_agent": SIGNATURES["user-agent"],
@@ -259,12 +287,12 @@ def test_fast_path_session_carries_chromium_fingerprint_and_hints():
         assert headers["user-agent"] == SIGNATURES["user-agent"]
         for name in cw.CLIENT_HINT_HEADERS:
             assert headers[name] == SIGNATURES[name]
-        assert getattr(session, "impersonate", cw.CHROMIUM_IMPERSONATE) == cw.CHROMIUM_IMPERSONATE
+        assert session.kwargs["impersonate"] == cw.CHROMIUM_IMPERSONATE
     finally:
         session.close()
 
 
-def test_firefox_fast_path_session_has_no_client_hints():
+def test_firefox_fast_path_session_has_no_client_hints(fake_curl):
     session = FBrefFetcher._create_http_session({
         "cookies": {"cf_clearance": "c"},
         "user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:152.0) Gecko/20100101 Firefox/152.0",
@@ -273,6 +301,7 @@ def test_firefox_fast_path_session_has_no_client_hints():
     try:
         headers = {name.lower() for name in session.headers}
         assert not headers & set(cw.CLIENT_HINT_HEADERS)
+        assert session.kwargs["impersonate"] != cw.CHROMIUM_IMPERSONATE
     finally:
         session.close()
 
