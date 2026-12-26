@@ -77,8 +77,8 @@ class TestFBrefCurrentTopology:
         assert params["max_batches"].default is None
         assert params["max_batches"]._kw["minimum"] == 1
         assert params["max_batches"]._kw["maximum"] == 80
-        # Empty is the production browser launch (#2823).
-        assert params["camoufox_profile"].default == ""
+        # The plain-Chromium warm-up is the production launch (#2877).
+        assert params["camoufox_profile"].default == "chromium"
 
         initialize = tasks["initialize_run"]
         assert initialize.python_callable.__name__ == "initialize_fbref_run"
@@ -343,9 +343,9 @@ def test_native_params_override_and_null_auto(loaded_dag):
 
 
 @pytest.mark.unit
-def test_camoufox_profile_renders_from_conf_and_defaults_to_nothing(loaded_dag):
+def test_camoufox_profile_renders_from_conf_and_defaults_to_chromium(loaded_dag):
     """A manual run selects the warm-up launch profile with its conf; every
-    other run renders the empty default, which is the production launch."""
+    other run renders the default ``chromium``, the production launch."""
 
     from types import SimpleNamespace
     from jinja2 import StrictUndefined
@@ -367,7 +367,8 @@ def test_camoufox_profile_renders_from_conf_and_defaults_to_nothing(loaded_dag):
             dag_run=SimpleNamespace(conf=conf), params=defaults
         )
 
-    assert render({}) == ""
+    assert render({}) == "chromium"
+    assert render({"camoufox_profile": ""}) == ""
     assert render({"camoufox_profile": "webrtc"}) == "webrtc"
     # The other tasks never see the profile.
     assert all(
