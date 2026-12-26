@@ -133,7 +133,7 @@ class _StubClient:
             attempt=self.traffic_ledger.requests,
         )
         return FetchOutcome(
-            status=FetchStatus.OK if status_code == 200 else FetchStatus.HTTP_ERROR,
+            status=FetchStatus.OK if status_code == 200 else FetchStatus.RETRY_EXHAUSTED,
             value=payload if isinstance(payload, dict) else None,
             raw_capture_id=cap.capture_id,
             raw_body_hash=cap.content_hash,
@@ -531,3 +531,179 @@ def test_load_player_universe_and_cli_plan_status(tmp_path):
 
     assert cli.main(["plan", "--state-dir", str(tmp_path)], writer=writer) == 0
     assert cli.main(["status", "--state-dir", str(tmp_path), "--skip-iceberg"]) == 0
+
+
+def test_scan_player_signals_drops_stale_changed_queue_item_when_omitted(tmp_path):
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    kept_pid = next(iter(rows_by_id))
+    missing_pid = "1595869"
+    universe = [
+        PlayerUniverseEntry(kept_pid, "URU1", "2627", "2026", "84744"),
+        PlayerUniverseEntry(missing_pid, "FR5F", "2627", "2026", "14171"),
+    ]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {kept_pid: {"signature": "old"}},
+                "changed_queue": {
+                    missing_pid: {
+                        "player_id": missing_pid,
+                        "league": "FR5F",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["club_changed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _StubClient(raw_store, lambda _u, _l: {"success": True, "message": "OK", "data": [rows_by_id[kept_pid]]})
+    summary = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        cycle_id="scan-drop-stale-queue",
+        now=datetime(2026, 12, 26, 7, 0, tzinfo=timezone.utc),
+    )
+
+    assert summary.packet_errors == 0
+    assert summary.players_missing == 1
+    persisted = load_daily_state(state_path)
+    assert missing_pid not in persisted["changed_queue"]
+    assert persisted["players"][missing_pid]["missing_in_tmapi"] is True
+
+
+def test_refresh_changed_players_skips_tombstoned_player_without_network(tmp_path):
+    writer = _make_writer(tmp_path, "skip_tombstone")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {
+                    "1595869": {
+                        "signature": "old",
+                        "missing_in_tmapi": True,
+                        "scanned_at": "2026-12-26T06:40:00+00:00",
+                    }
+                },
+                "changed_queue": {
+                    "1595869": {
+                        "player_id": "1595869",
+                        "league": "FR5F",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["club_changed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _StubClient(raw_store, lambda _u, _l: AssertionError("network must not be called"))
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-skip-tombstone",
+    )
+
+    assert summary.players_missing_skipped == 1
+    assert summary.players_failed == 0
+    assert summary.players_refreshed == 0
+    assert len(client.calls) == 0
+    assert load_daily_state(state_path)["changed_queue"] == {}
+
+
+def test_refresh_changed_players_marks_and_skips_when_all_endpoints_return_404(tmp_path):
+    writer = _make_writer(tmp_path, "skip_all_404")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {},
+                "changed_queue": {
+                    "1595869": {
+                        "player_id": "1595869",
+                        "league": "FR5F",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["club_changed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    client = _StubClient(raw_store, lambda _u, _l: (404, {"message": "Not Found"}, "HTTP 404"))
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-all-404",
+    )
+
+    assert summary.players_missing_skipped == 1
+    assert summary.players_failed == 0
+    assert len(client.calls) == 2
+    persisted = load_daily_state(state_path)
+    assert persisted["changed_queue"] == {}
+    assert persisted["players"]["1595869"]["missing_in_tmapi"] is True
+
+
+def test_refresh_changed_players_still_fails_closed_on_partial_404_and_500(tmp_path):
+    writer = _make_writer(tmp_path, "partial_404")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {},
+                "changed_queue": {
+                    "1595869": {
+                        "player_id": "1595869",
+                        "league": "FR5F",
+                        "season": "2627",
+                        "edition_id": "2026",
+                        "reasons": ["club_changed"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def serve_mixed(_url: str, label: str):
+        if label == "market_value_points":
+            return (404, {"message": "Not Found"}, "HTTP 404")
+        return (500, {"message": "Upstream Error"}, "HTTP 500")
+
+    client = _StubClient(raw_store, serve_mixed)
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=client,
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-partial-404",
+    )
+
+    assert summary.players_missing_skipped == 0
+    assert summary.players_failed == 1
+    persisted = load_daily_state(state_path)
+    assert "1595869" in persisted["changed_queue"]
+    assert "1595869" not in persisted["players"]

@@ -140,6 +140,29 @@ class RefreshSummary:
     stopped_reason: str | None
     requests: int
     provider_metered_bytes: int
+    players_missing_skipped: int = 0
+
+
+def _record_missing_player_tombstone(
+    state: dict[str, Any],
+    pid: str,
+    *,
+    observed_at: str,
+    raw_capture_id: str | None,
+) -> None:
+    """Persist a missing-player tombstone and drop stale refresh queue items."""
+    players_map = state["players"]
+    prev = players_map.get(pid)
+    tombstone = dict(prev) if isinstance(prev, Mapping) else {"signature": None}
+    tombstone.update(
+        {
+            "scanned_at": observed_at,
+            "raw_capture_id": raw_capture_id,
+            "missing_in_tmapi": True,
+        }
+    )
+    players_map[pid] = tombstone
+    state["changed_queue"].pop(pid, None)
 
 
 def _utc_now() -> datetime:
@@ -543,16 +566,12 @@ def scan_player_signals(
 
             for pid in packet.player_ids:
                 if pid not in signals:
-                    prev = players_map.get(pid)
-                    tombstone = dict(prev) if isinstance(prev, Mapping) else {"signature": None}
-                    tombstone.update(
-                        {
-                            "scanned_at": scanned_at,
-                            "raw_capture_id": getattr(outcome, "raw_capture_id", None),
-                            "missing_in_tmapi": True,
-                        }
+                    _record_missing_player_tombstone(
+                        state,
+                        pid,
+                        observed_at=scanned_at,
+                        raw_capture_id=getattr(outcome, "raw_capture_id", None),
                     )
-                    players_map[pid] = tombstone
                     players_missing += 1
                     continue
                 signal = signals[pid]
@@ -823,6 +842,7 @@ def refresh_changed_players(
         raise ValueError("limit_players must be >= 0")
 
     state = load_daily_state(state_path)
+    players_map: dict[str, Any] = state["players"]
     queue_map: dict[str, dict[str, Any]] = state["changed_queue"]
     queued_total = len(queue_map)
     ordered_pids = sorted(queue_map, key=lambda item: int(item))
@@ -831,6 +851,7 @@ def refresh_changed_players(
 
     players_refreshed = 0
     players_signal_only = 0
+    players_missing_skipped = 0
     players_failed = 0
     commits_executed = 0
     receipts_written = 0
@@ -871,6 +892,18 @@ def refresh_changed_players(
                 break
 
             entry = queue_map[pid]
+            tracked = players_map.get(pid)
+            if isinstance(tracked, Mapping) and tracked.get("missing_in_tmapi") is True:
+                logger.warning(
+                    "Skipping targeted refresh for tombstoned player %s (missing_in_tmapi)",
+                    pid,
+                )
+                queue_map.pop(pid, None)
+                players_missing_skipped += 1
+                state["last_refresh_at"] = _utc_iso()
+                save_daily_state(state_path, state)
+                continue
+
             try:
                 scope_plan = build_targeted_refresh_plan(
                     entry, cycle_id=cycle_id, full_careers=full_careers
@@ -898,6 +931,22 @@ def refresh_changed_players(
                 if stop_sig is not None:
                     stopped_reason = stop_sig
                     break
+                if records and all(rec.status_code in (404, 410) for rec in records):
+                    logger.warning(
+                        "Skipping targeted refresh for deleted player %s: all %d endpoints returned 404/410",
+                        pid,
+                        len(records),
+                    )
+                    _record_missing_player_tombstone(
+                        state,
+                        pid,
+                        observed_at=_utc_iso(),
+                        raw_capture_id=records[-1].capture_id,
+                    )
+                    players_missing_skipped += 1
+                    state["last_refresh_at"] = _utc_iso()
+                    save_daily_state(state_path, state)
+                    continue
                 extracted_at = max(rec.fetched_at for rec in records)
                 _, native_plans, receipt_rows = parse_scope_plan_to_batches(
                     scope_plan,
@@ -936,6 +985,7 @@ def refresh_changed_players(
         stopped_reason=stopped_reason,
         requests=int(snap.get("requests", 0)),
         provider_metered_bytes=int(snap.get("provider_metered_bytes", 0)),
+        players_missing_skipped=players_missing_skipped,
     )
 
 
