@@ -1,0 +1,37 @@
+{
+  "data": [
+    {
+      "id": 14,
+      "value": "England",
+      "childs": [
+        {"id": 13, "value": "Premier League", "nationName": "England", "nationId": 14, "type": "domestic"},
+        {"id": 14, "value": "Championship", "nationName": "England", "nationId": 14, "type": "domestic"},
+        {"id": 2216, "value": "Barclays WSL", "nationName": "England", "nationId": 14, "type": "domestic"}
+      ]
+    },
+    {
+      "id": 53,
+      "value": "Spain",
+      "childs": [
+        {"id": 53, "value": "LaLiga EA Sports", "nationName": "Spain", "nationId": 45, "type": "domestic"},
+        {"id": 2222, "value": "Liga F", "nationName": "Spain", "nationId": 45, "type": "domestic"}
+      ]
+    },
+    {
+      "id": 999,
+      "value": "International",
+      "childs": [
+        {"id": 78, "value": "Men's National Teams", "nationName": "International", "type": "national", "gender": "male"},
+        {"id": 2230, "value": "Women's National Teams", "nationName": "International", "type": "national", "gender": "female"}
+      ]
+    },
+    {
+      "id": 39,
+      "value": "United States",
+      "childs": [
+        {"id": 39, "value": "MLS", "nationName": "United States", "nationId": 95, "type": "domestic"},
+        {"id": 2221, "value": "NWSL", "nationName": "United States", "nationId": 95, "type": "domestic"}
+      ]
+    }
+  ]
+}

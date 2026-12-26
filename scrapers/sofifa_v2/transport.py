@@ -1,0 +1,218 @@
+"""Isolated, fail-closed HTTP transport for SoFIFA v2 (no anti-bot bypass)."""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from datetime import datetime, timezone
+from typing import Callable, Mapping
+from urllib.parse import urljoin
+
+import requests
+from lxml import html as lxml_html
+
+from scrapers.base.raw_pipeline import FetchedResponse, PlanItem
+from scrapers.base.safe_raw import safe_gzip_decompress
+from scrapers.sofifa_v2.planner import force_english_mens_url
+from scrapers.sofifa_v2.raw_store import detect_error_payload
+
+_PAGINATED_ENDPOINTS = frozenset({"players_list", "teams_list"})
+_PLAYER_HREF_RE = re.compile(r"/player/(\d+)/")
+_TEAM_HREF_RE = re.compile(r"/team/(\d+)/")
+
+
+class SoFIFATransportError(RuntimeError):
+    """Raised when a SoFIFA HTTP fetch or pagination walk fails."""
+
+
+class SoFIFATransportBlockedError(SoFIFATransportError):
+    """Raised fail-closed when SoFIFA returns a block, challenge, or error page."""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def detect_block_or_error_page(
+    status_code: int,
+    body: bytes,
+    headers: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return a non-None reason string when response is blocked or invalid."""
+    return detect_error_payload(status_code, body, headers)
+
+
+def _extract_row_ids(body: bytes, endpoint: str) -> tuple[str, ...]:
+    text = body.decode("utf-8", "replace")
+    tree = lxml_html.fromstring(text)
+    rows = tree.xpath("//table/tbody/tr")
+    pattern = _PLAYER_HREF_RE if endpoint == "players_list" else _TEAM_HREF_RE
+    ids: list[str] = []
+    for tr in rows:
+        found = None
+        for href in tr.xpath(".//a/@href"):
+            m = pattern.search(href)
+            if m:
+                found = m.group(1)
+                break
+        if found is not None:
+            ids.append(found)
+    return tuple(ids)
+
+
+def _extract_next_url(body: bytes, current_url: str) -> str | None:
+    text = body.decode("utf-8", "replace")
+    tree = lxml_html.fromstring(text)
+    links = tree.xpath(
+        "//div[contains(@class,'pagination')]//a[contains(translate(normalize-space(.),'NEXT','next'),'next')]/@href"
+    )
+    if not links:
+        return None
+    href = str(links[0]).strip()
+    if not href:
+        return None
+    return urljoin(current_url, href)
+
+
+class SoFIFATransport:
+    """Clean HTTP transport implementing TransportProtocol with polite pacing."""
+
+    def __init__(
+        self,
+        *,
+        http_get: Callable[[str, float], tuple[int, bytes, Mapping[str, str]]] | None = None,
+        session: requests.Session | None = None,
+        timeout_s: float = 30.0,
+        min_interval_s: float = 6.0,
+        jitter_s: float = 2.0,
+        max_pages: int = 400,
+        page_step: int = 75,
+        stop_at_max_pages: bool = False,
+        max_gzip_bytes: int = 64 * 1024 * 1024,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._http_get = http_get
+        self._owns_session = False
+        if session is not None:
+            self._session: requests.Session | None = session
+        elif http_get is None:
+            self._session = requests.Session()
+            self._owns_session = True
+        else:
+            self._session = None
+        self.timeout_s = float(timeout_s)
+        self.min_interval_s = float(min_interval_s)
+        self.jitter_s = float(jitter_s)
+        self.max_pages = int(max_pages)
+        self.page_step = int(page_step)
+        self.stop_at_max_pages = bool(stop_at_max_pages)
+        self.max_gzip_bytes = int(max_gzip_bytes)
+        self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
+        self._rng = rng or random.Random()
+        self._last_request_at: float | None = None
+
+    def close(self) -> None:
+        if self._owns_session and self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def __enter__(self) -> "SoFIFATransport":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self.close()
+        return False
+
+    def _pace(self) -> None:
+        if self._last_request_at is None or self.min_interval_s <= 0:
+            return
+        elapsed = self._clock_fn() - self._last_request_at
+        extra = self._rng.random() * self.jitter_s if self.jitter_s > 0 else 0.0
+        wait = (self.min_interval_s + extra) - elapsed
+        if wait > 0:
+            self._sleep_fn(wait)
+
+    def _get_one(self, url: str) -> FetchedResponse:
+        self._pace()
+        final_url = url
+        if self._http_get is not None:
+            status_code, raw_body, headers = self._http_get(url, self.timeout_s)
+        else:
+            if self._session is None:
+                raise SoFIFATransportError("SoFIFATransport session is closed")
+            resp = self._session.get(url, timeout=self.timeout_s)
+            status_code = int(resp.status_code)
+            raw_body = bytes(resp.content or b"")
+            headers = {str(k): str(v) for k, v in resp.headers.items()}
+            if getattr(resp, "url", None):
+                final_url = str(resp.url)
+        self._last_request_at = self._clock_fn()
+
+        body = raw_body
+        if body[:2] == b"\x1f\x8b":
+            body = safe_gzip_decompress(body, max_bytes=self.max_gzip_bytes)
+
+        reason = detect_block_or_error_page(int(status_code), body, headers)
+        if reason is not None:
+            raise SoFIFATransportBlockedError(
+                f"SoFIFA fetch blocked/invalid for {final_url}: {reason}"
+            )
+        content_type = None
+        for k, v in headers.items():
+            if str(k).lower() == "content-type":
+                content_type = str(v)
+                break
+        return FetchedResponse(
+            url=final_url,
+            status_code=int(status_code),
+            body=body,
+            headers={str(k): str(v) for k, v in headers.items()},
+            fetched_at=_utc_now_iso(),
+            content_type=content_type,
+        )
+
+    def fetch(self, item: PlanItem) -> tuple[FetchedResponse, ...]:
+        include_gender = item.endpoint in {"rosters", "players_list", "teams_list"}
+        current_url: str | None = force_english_mens_url(
+            item.url,
+            include_gender_men=include_gender,
+        )
+        if item.endpoint not in _PAGINATED_ENDPOINTS:
+            return (self._get_one(current_url),)
+
+        responses: list[FetchedResponse] = []
+        visited_urls: set[str] = set()
+        previous_ids: tuple[str, ...] | None = None
+
+        while current_url is not None:
+            if current_url in visited_urls:
+                raise SoFIFATransportError(f"Pagination cycle detected at {current_url}")
+            visited_urls.add(current_url)
+
+            response = self._get_one(current_url)
+            row_ids = _extract_row_ids(response.body, item.endpoint)
+            if previous_ids is not None and row_ids and row_ids == previous_ids:
+                # SoFIFA repeats the final page beyond its offset cap; stop cleanly without saving dupe.
+                break
+            responses.append(response)
+            previous_ids = row_ids
+
+            if item.endpoint == "players_list" and len(row_ids) < self.page_step:
+                break
+
+            next_url = _extract_next_url(response.body, current_url)
+            if next_url is None:
+                break
+            if len(responses) >= self.max_pages:
+                if self.stop_at_max_pages:
+                    break
+                raise SoFIFATransportError(
+                    f"Pagination exceeded max_pages={self.max_pages} for {item.item_id}"
+                )
+            current_url = force_english_mens_url(next_url, include_gender_men=True)
+
+        return tuple(responses)
