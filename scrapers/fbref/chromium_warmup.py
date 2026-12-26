@@ -269,11 +269,17 @@ class ConnectRelay:
             if self.failure is not None:
                 await self._refuse(writer, b"502 Bad Gateway")
                 return
+            # Reserved before the dial: parallel CONNECTs cannot all pass the cap.
+            self.tunnels += 1
             upstream = await self._dial(authority)
             if upstream is None:
+                # Nothing was carried: the reservation is returned.
+                self.tunnels -= 1
                 await self._refuse(writer, b"502 Bad Gateway")
                 return
-            self.tunnels += 1
+            if self.failure is not None:
+                await self._refuse(writer, b"502 Bad Gateway")
+                return
             writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
             await writer.drain()
             await self._pipe(reader, writer, upstream[0], upstream[1])
@@ -288,6 +294,7 @@ class ConnectRelay:
     async def _dial(self, authority: str):
         """The upstream pair, through the lease proxy when there is one."""
 
+        up_writer = None
         try:
             server = str(self._proxy.get("server") or "")
             if server:
@@ -308,6 +315,8 @@ class ConnectRelay:
                 up_reader, up_writer = await asyncio.open_connection(host, port)
             return up_reader, up_writer
         except Exception:  # noqa: BLE001 — counted, the caller refuses the tunnel
+            if up_writer is not None:
+                self._shut(up_writer)
             self.upstream_failures += 1
             return None
 
@@ -812,10 +821,11 @@ class ChromiumWarmupTransport:
                 self._chromium, home=self._home.name, display=display, zone=zone,
                 echo_factory=self._echo_factory, timeout=self._signature_timeout,
             )
+            remaining_bytes, remaining_tunnels = self._remaining_budget()
             self._relay = self._relay_factory(
                 proxy=self._proxy,
-                max_bytes=self._max_network_bytes,
-                max_tunnels=self._max_network_requests,
+                max_bytes=remaining_bytes,
+                max_tunnels=remaining_tunnels,
             )
             relay_port = self._relay.start()
             profile = os.path.join(self._home.name, "profile")
@@ -843,6 +853,24 @@ class ChromiumWarmupTransport:
         except BaseException:
             self._stop()
             raise
+
+    def _remaining_budget(self) -> tuple:
+        """What this attempt's relay may still spend: the caps cover all attempts."""
+
+        remaining_bytes = remaining_tunnels = None
+        if self._max_network_bytes is not None:
+            remaining_bytes = (
+                self._max_network_bytes - self._bytes_total - self._unobserved_reserved_bytes)
+            if remaining_bytes <= 0:
+                self._byte_budget_exhausted = True
+                self._byte_budget_failure = "byte_budget_exhausted"
+                raise RuntimeError("warm-up byte budget is spent")
+        if self._max_network_requests is not None:
+            remaining_tunnels = self._max_network_requests - self._network_requests_started
+            if remaining_tunnels <= 0:
+                self._request_budget_exhausted = True
+                raise RuntimeError("warm-up request budget is spent")
+        return remaining_bytes, remaining_tunnels
 
     def _resolve_exit(self) -> Optional[str]:
         """One bounded lookup of the exit through the lease, as before.
@@ -973,11 +1001,16 @@ class ChromiumWarmupTransport:
                 solved = self._solve()
             finally:
                 self._stop()
-            if solved:
+            if solved and PASS_COOKIE in self._cookies:
                 self.cf_challenges_passed += 1
                 self._record_proxy_result(True)
                 self._log_warmup_verdict("passed")
                 return "chromium-warmup-ok"
+            if solved:
+                # Let through, but nothing to hand over: another exit would
+                # not change that, so no paid rotation.
+                self._log_warmup_verdict("cookie_missing")
+                break
             self._log_warmup_verdict(self._last_solve_failure or "page_contract")
             if self._fatal():
                 break
@@ -1093,6 +1126,10 @@ class ChromiumWarmupTransport:
             if cookie_present(self._cookie_file, PASS_COOKIE):
                 return True
             time.sleep(1.0)
+        found = cookie_present(self._cookie_file, PASS_COOKIE)
+        if not found:
+            # The browser's exit may still write it; fetch decides after stop.
+            logger.info("Chromium warm-up: pass cookie not in the file before stop")
         return True
 
     # -- the hand-off ------------------------------------------------------- #

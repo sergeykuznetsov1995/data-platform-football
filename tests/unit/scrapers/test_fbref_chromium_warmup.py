@@ -142,6 +142,47 @@ def test_solve_stops_when_the_browser_exits(fast):
     assert transport._last_solve_failure == "browser_exited"
 
 
+def test_relay_caps_are_what_the_earlier_attempts_left():
+    transport = cw.ChromiumWarmupTransport(
+        geoip=False, max_network_bytes=1000, max_network_requests=10)
+    transport._bytes_total = 600
+    transport._unobserved_reserved_bytes = 300
+    transport._network_requests_started = 7
+    assert transport._remaining_budget() == (100, 3)
+
+    transport._bytes_total = 700
+    with pytest.raises(RuntimeError):
+        transport._remaining_budget()
+    assert transport._byte_budget_exhausted is True
+
+    spent = cw.ChromiumWarmupTransport(geoip=False, max_network_requests=2)
+    spent._network_requests_started = 2
+    with pytest.raises(RuntimeError):
+        spent._remaining_budget()
+    assert spent._request_budget_exhausted is True
+
+    assert cw.ChromiumWarmupTransport(geoip=False)._remaining_budget() == (None, None)
+
+
+def test_fetch_without_the_pass_cookie_fails_without_a_paid_rotation(monkeypatch):
+    transport = cw.ChromiumWarmupTransport(geoip=False, max_proxy_rotations=3)
+    starts = []
+    monkeypatch.setattr(transport, "_start", lambda: starts.append(1))
+    monkeypatch.setattr(transport, "_solve", lambda: True)
+    monkeypatch.setattr(transport, "_stop", lambda: None)
+
+    assert transport.fetch("https://fbref.com/en/") is None
+    assert starts == [1]
+    assert transport.cf_challenges_passed == 0
+
+    def stop_with_cookie():
+        transport._cookies = {"cf_clearance": "c"}
+
+    monkeypatch.setattr(transport, "_stop", stop_with_cookie)
+    assert transport.fetch("https://fbref.com/en/") == "chromium-warmup-ok"
+    assert transport.cf_challenges_passed == 1
+
+
 # -- the hand-off ----------------------------------------------------------- #
 SIGNATURES = {
     "user-agent": "Mozilla/5.0 (X11; Linux x86_64) Chrome/143.0.0.0 Safari/537.36",
@@ -350,6 +391,17 @@ def test_relay_byte_cap_cuts_the_tunnel(proxy):
         reply = _tunnel(port, b"CONNECT fbref.com:443 HTTP/1.1\r\n\r\n", b"y" * 2000)
         assert not reply.endswith(b"y" * 2000)
         assert relay.failure == "byte_budget_exhausted"
+    finally:
+        relay.stop()
+
+
+def test_relay_failed_dial_returns_its_tunnel_reservation():
+    relay = cw.ConnectRelay(proxy={"server": "http://127.0.0.1:1", "username": "lease", "password": "s"})
+    port = relay.start()
+    try:
+        assert _tunnel(port, b"CONNECT fbref.com:443 HTTP/1.1\r\n\r\n").startswith(b"HTTP/1.1 502")
+        assert relay.tunnels == 0
+        assert relay.upstream_failures == 1
     finally:
         relay.stop()
 
