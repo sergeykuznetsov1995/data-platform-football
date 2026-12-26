@@ -1,4 +1,8 @@
-"""Isolated, fail-closed HTTP transport for SoFIFA v2 (no anti-bot bypass)."""
+"""SoFIFA v2 transport: one plain browser door, then fail-closed HTTP.
+
+There is no proxy. The first live request opens a normal browser once. If that
+door does not open, collection stops. Injected ``http_get`` never opens it.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +18,12 @@ from lxml import html as lxml_html
 
 from scrapers.base.raw_pipeline import FetchedResponse, PlanItem
 from scrapers.base.safe_raw import safe_gzip_decompress
+from scrapers.sofifa_v2.browser_door import (
+    IMPERSONATE,
+    BrowserClearance,
+    BrowserDoorError,
+    open_browser_door,
+)
 from scrapers.sofifa_v2.planner import force_english_mens_url
 from scrapers.sofifa_v2.raw_store import detect_error_payload
 
@@ -95,8 +105,17 @@ class SoFIFATransport:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
+        door: Callable[[str], BrowserClearance] | None = None,
+        session_factory: Callable[[], Any] | None = None,
+        use_browser_door: bool | None = None,
     ) -> None:
         self._http_get = http_get
+        self._door = door
+        self._session_factory = session_factory
+        if use_browser_door is None:
+            use_browser_door = http_get is None and session is None
+        self._use_browser_door = bool(use_browser_door)
+        self._door_ready = False
         self._owns_session = False
         if session is not None:
             self._session: requests.Session | None = session
@@ -142,12 +161,46 @@ class SoFIFATransport:
         if wait > 0:
             self._sleep_fn(wait)
 
+    def _curl_session(self) -> Any:
+        from curl_cffi.requests import Session
+
+        return Session(impersonate=IMPERSONATE, trust_env=False, retry=0)
+
+    def _install_clearance(self, clearance: BrowserClearance) -> None:
+        try:
+            factory = self._session_factory or self._curl_session
+            session = factory()
+            session.trust_env = False
+            session.cookies.update(dict(clearance.cookies))
+            session.headers.update(dict(clearance.headers))
+            previous = self._session
+            self._session = session
+            self._owns_session = True
+            if previous is not None and previous is not session:
+                previous.close()
+        finally:
+            clearance.cookies.clear()
+
+    def _ensure_browser_door(self, url: str) -> None:
+        if self._http_get is not None or self._door_ready or not self._use_browser_door:
+            return
+        opener = self._door or open_browser_door
+        try:
+            clearance = opener(url)
+        except BrowserDoorError as exc:
+            raise SoFIFATransportBlockedError(
+                f"SoFIFA browser door did not open: {exc.reason}"
+            ) from None
+        self._install_clearance(clearance)
+        self._door_ready = True
+
     def _get_one(self, url: str) -> FetchedResponse:
         self._pace()
         final_url = url
         if self._http_get is not None:
             status_code, raw_body, headers = self._http_get(url, self.timeout_s)
         else:
+            self._ensure_browser_door(url)
             if self._session is None:
                 raise SoFIFATransportError("SoFIFATransport session is closed")
             resp = self._session.get(url, timeout=self.timeout_s)
