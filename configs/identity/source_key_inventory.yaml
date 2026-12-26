@@ -4114,10 +4114,33 @@ silver_column_contract:
       shirt_number: INTEGER
       jersey_number: INTEGER
       is_starter: BOOLEAN
+      is_bench: BOOLEAN
       is_unused_substitute: BOOLEAN
       is_substitute: BOOLEAN
       participation_status: VARCHAR
       is_captain: BOOLEAN
+    sofascore_match_player_stats:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      player_id: BIGINT
+      team_id: BIGINT
+      is_home: BOOLEAN
+      is_substitute: BOOLEAN
+      minutes_played: DOUBLE
+      goals: DOUBLE
+      goal_assist: DOUBLE
+      own_goals: DOUBLE
+    sofascore_match_incidents:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      incident_type: VARCHAR
+      minute: INTEGER
+      added_time: INTEGER
+      player_id: BIGINT
+      player_in_id: BIGINT
+      player_out_id: BIGINT
+      assist1_id: BIGINT
+      is_home: BOOLEAN
     sofascore_player_profiles:
       league: VARCHAR
       bronze_season: VARCHAR
@@ -4289,16 +4312,31 @@ silver_column_contract:
       local_player_key: VARCHAR
       side: VARCHAR
       team_id: BIGINT
+      lineup_role: VARCHAR
       player_id: BIGINT
       opta_id: VARCHAR
       player_name: VARCHAR
       shirt_number: INTEGER
       position_id: INTEGER
+      usual_playing_position_id: INTEGER
       is_captain: BOOLEAN
       age: INTEGER
       country_code: VARCHAR
       sub_in_minute: INTEGER
       sub_out_minute: INTEGER
+    fotmob_match_events:
+      competition_id: BIGINT
+      source_season_key: VARCHAR
+      match_id: BIGINT
+      event_type: VARCHAR
+      minute: INTEGER
+      minute_added: INTEGER
+      team_id: BIGINT
+      player_id: BIGINT
+      assist_player_id: BIGINT
+      card: VARCHAR
+      is_own_goal: BOOLEAN
+      is_penalty: BOOLEAN
     fotmob_players:
       player_id: BIGINT
       player_name: VARCHAR
@@ -4397,6 +4435,25 @@ silver_column_contract:
       subbed_out_expanded_minute: BIGINT
       minutes_played: BIGINT
       age: BIGINT
+    whoscored_match_incidents:
+      league: VARCHAR
+      season: VARCHAR
+      game_id: BIGINT
+      incident_type: VARCHAR
+      incident_minute: BIGINT
+      expanded_minute: BIGINT
+      team_id: BIGINT
+      player_id: BIGINT
+      participating_player_id: BIGINT
+    whoscored_match_substitutions:
+      league: VARCHAR
+      season: VARCHAR
+      game_id: BIGINT
+      team_id: BIGINT
+      player_id: BIGINT
+      expanded_minute: BIGINT
+      action: VARCHAR
+      related_player_id: BIGINT
     whoscored_player_profiles:
       player_id: BIGINT
       player_name: VARCHAR
@@ -4448,13 +4505,35 @@ silver_column_contract:
       athlete_id: BIGINT
       team_name: VARCHAR
       side: VARCHAR
+      is_home: BOOLEAN
       player_name: VARCHAR
       jersey_number: INTEGER
       position: VARCHAR
       starter: BOOLEAN
+      subbed_in: BOOLEAN
+      subbed_out: BOOLEAN
       sub_in_minute: INTEGER
       sub_out_minute: INTEGER
       replaced_athlete_id: BIGINT
+      total_goals: INTEGER
+      goal_assists: INTEGER
+      own_goals: INTEGER
+      yellow_cards: INTEGER
+      red_cards: INTEGER
+    espn_match_events:
+      competition_slug: VARCHAR
+      season_year: INTEGER
+      event_id: BIGINT
+      minute: INTEGER
+      added_minute: INTEGER
+      team_id: BIGINT
+      primary_athlete_id: BIGINT
+      secondary_athlete_id: BIGINT
+      type_text: VARCHAR
+      scoring_play: BOOLEAN
+      red_card: BOOLEAN
+      yellow_card: BOOLEAN
+      own_goal: BOOLEAN
   fbref:
     fbref_competition_seasons:
       source_competition_id: VARCHAR
@@ -4506,6 +4585,37 @@ silver_column_contract:
       is_starter: BOOLEAN
       position: VARCHAR
       shirt_number: INTEGER
+    fbref_match_player_stats:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      match_id: VARCHAR
+      team_side: VARCHAR
+      player_key: VARCHAR
+      team: VARCHAR
+      player_id: VARCHAR
+      player_name: VARCHAR
+      shirt_number: INTEGER
+      nation_code: VARCHAR
+      position: VARCHAR
+      age_years: INTEGER
+      age_days: INTEGER
+      minutes: INTEGER
+      goals: INTEGER
+      assists: INTEGER
+      yellow_cards: INTEGER
+      red_cards: INTEGER
+      own_goals: INTEGER
+    fbref_match_events:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      match_id: VARCHAR
+      minute: INTEGER
+      added_minute: INTEGER
+      event_type: VARCHAR
+      team: VARCHAR
+      team_side: VARCHAR
+      player_id: VARCHAR
+      secondary_player_id: VARCHAR
     fbref_player_season_stats:
       source_competition_id: VARCHAR
       source_season_id: VARCHAR
