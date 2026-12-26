@@ -78,11 +78,6 @@ def _fixture_http_get(calls: list[str] | None = None):
     teams_list_bytes = (FIXTURES / "teams_list_13_270012.html").read_bytes()
     team_card_bytes = (FIXTURES / "team_card_9_270012.html").read_bytes()
     player_card_bytes = (FIXTURES / "player_card_outfield_270012.html").read_bytes()
-    empty_changelog_bytes = (
-        b'<html><head><title>Test Player FC27 | SoFIFA</title>'
-        b'<link rel="canonical" href="https://sofifa.com/player/299001/test-player/270012/">'
-        b'</head><body><div class="profile"><h1>Test Player</h1></div></body></html>'
-    )
 
     def http_get(url: str, _timeout: float):
         if calls is not None:
@@ -100,7 +95,13 @@ def _fixture_http_get(calls: list[str] | None = None):
         if path.endswith("/changeLog"):
             if "/player/252371/" in path:
                 return 200, changelog_bytes, {"Content-Type": "text/html"}
-            return 200, empty_changelog_bytes, {"Content-Type": "text/html"}
+            pid = path.split("/")[2]
+            stub = (
+                f'<html><head><title>Player {pid} FC27 | SoFIFA</title>'
+                f'<link rel="canonical" href="https://sofifa.com/player/{pid}/player-{pid}/270012/">'
+                f'</head><body><div class="profile"><h1>Player {pid}</h1></div></body></html>'
+            ).encode("utf-8")
+            return 200, stub, {"Content-Type": "text/html"}
         if path.startswith("/team/"):
             return 200, team_card_bytes, {"Content-Type": "text/html"}
         if path.startswith("/player/"):
@@ -430,14 +431,18 @@ def test_bootstrap_rosters_refetch_discovers_new_roster_across_runs(tmp_path: Pa
     raw_store = SoFIFARawStore(tmp_path / "raw")
     writer = _sql_writer(tmp_path, "boot_fresh")
     home_v1 = (
-        b'<html><body><div class="dropdown"><a href="/?r=270012&set=true">FC 27 Dec 16, 2026</a></div>'
+        b'<html><body><select id="select-version">'
+        b'<option value="/?hl=en-US&r=270012&set=true" selected>FC27</option>'
+        b'</select><div class="dropdown"><a href="/?r=270012&set=true">Dec 16, 2026</a></div>'
         b'<table><tbody><tr><td><a href="/player/1/p/270012/">P1</a></td>'
         b'<td data-col="oa"><em>80</em></td></tr></tbody></table></body></html>'
     )
     home_v2 = (
-        b'<html><body><div class="dropdown">'
-        b'<a href="/?r=270013&set=true">FC 27 Dec 23, 2026</a>'
-        b'<a href="/?r=270012&set=true">FC 27 Dec 16, 2026</a></div>'
+        b'<html><body><select id="select-version">'
+        b'<option value="/?hl=en-US&r=270013&set=true" selected>FC27</option>'
+        b'</select><div class="dropdown">'
+        b'<a href="/?r=270013&set=true">Dec 23, 2026</a>'
+        b'<a href="/?r=270012&set=true">Dec 16, 2026</a></div>'
         b'<table><tbody><tr><td><a href="/player/1/p/270013/">P1</a></td>'
         b'<td data-col="oa"><em>81</em></td></tr></tbody></table></body></html>'
     )
