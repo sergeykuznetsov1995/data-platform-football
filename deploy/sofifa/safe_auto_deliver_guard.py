@@ -32,7 +32,7 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "proxy_or_trino_leak",
         re.compile(
-            r"\b(?:TRINO_[A-Z0-9_]*|FLARESOLVERR[A-Z0-9_]*|PROXY_FILTER[A-Z0-9_]*|PROXY_POOL_JSON|(?:HTTP|HTTPS|ALL|SOCKS|SOCKS5|SOFIFA)_PROXY(?:_[A-Z0-9_]*)?)\b",
+            r"\b(?:TRINO_[A-Z0-9_]*|FLARESOLVERR[A-Z0-9_]*|(?!(?:NO_PROXY)\b)(?:[A-Z0-9_]+_)?PROXY(?:_[A-Z0-9_]*)?)\b",
             re.IGNORECASE,
         ),
     ),

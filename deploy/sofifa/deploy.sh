@@ -54,7 +54,7 @@ on_exit() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
   set +e
-  if [ "$REPINNED" = "1" ] && [ "$rc" -eq 6 ] && [ -n "$OLD_RELEASE_ROOT" ]; then
+  if [ "$REPINNED" = "1" ] && [ "$rc" -ne 7 ] && [ -n "$OLD_RELEASE_ROOT" ]; then
     if sofifa_set_env_var "$ENV_FILE" SOFIFA_RELEASE_ROOT "$OLD_RELEASE_ROOT"; then
       log "reverted SOFIFA_RELEASE_ROOT to $OLD_RELEASE_ROOT after failure at step '$STEP' (rollback container manually if started)"
     else

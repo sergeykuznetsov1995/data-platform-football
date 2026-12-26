@@ -260,6 +260,42 @@ def test_env_sh_strict_loader_and_clean_env_check(tmp_path: Path) -> None:
     assert f"SOFIFA_RELEASE_ROOT={special_val}" in special_env.read_text(encoding="utf-8")
     assert oct(special_env.stat().st_mode & 0o777) == "0o600"
 
+    # Missing key fails with rc=2 and leaves no orphan temp file.
+    missing_key_env = tmp_path / "nokey.env"
+    missing_key_env.write_text("SOFIFA_NOTE=keep\n", encoding="utf-8")
+    mk_res = subprocess.run(
+        ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_set_env_var "$1" SOFIFA_RELEASE_ROOT /new', "x", str(missing_key_env)],
+        capture_output=True,
+        text=True,
+    )
+    assert mk_res.returncode == 2
+    assert missing_key_env.read_text(encoding="utf-8") == "SOFIFA_NOTE=keep\n"
+    assert not list(tmp_path.glob("nokey.env.tmp.*"))
+
+    # Missing parent path fails with rc=2 and leaves no temp file.
+    unwritable_dir = tmp_path / "missing_dir"
+    miss_res = subprocess.run(
+        ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_set_env_var "$1" SOFIFA_RELEASE_ROOT /new', "x", str(unwritable_dir / "sofifa.env")],
+        capture_output=True,
+        text=True,
+    )
+    assert miss_res.returncode == 2
+    assert not list(tmp_path.glob("*.tmp.*"))
+
+    # Non-writable target (when not root) fails with rc=2 and leaves no orphan temp file.
+    if os.geteuid() != 0:
+        ro_env = tmp_path / "ro.env"
+        ro_env.write_text("SOFIFA_RELEASE_ROOT=/old\n", encoding="utf-8")
+        ro_env.chmod(0o444)
+        ro_res = subprocess.run(
+            ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_set_env_var "$1" SOFIFA_RELEASE_ROOT /new', "x", str(ro_env)],
+            capture_output=True,
+            text=True,
+        )
+        assert ro_res.returncode == 2
+        assert ro_env.read_text(encoding="utf-8") == "SOFIFA_RELEASE_ROOT=/old\n"
+        assert not list(tmp_path.glob("ro.env.tmp.*"))
+
     fake_clean = _install_fake_docker(tmp_path / "bin_ok", log_file)
     res_ok = subprocess.run(
         ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_clean_env_ok sofifa-airflow-scheduler'],
@@ -491,6 +527,10 @@ def test_safe_auto_deliver_guard_classifications() -> None:
         (
             "scrapers/sofifa_v2/transport.py",
             "diff --git a/scrapers/sofifa_v2/transport.py b/scrapers/sofifa_v2/transport.py\n+SOCKS_PROXY = 'socks5://p:1080'\n",
+        ),
+        (
+            "scrapers/sofifa_v2/transport.py",
+            "diff --git a/scrapers/sofifa_v2/transport.py b/scrapers/sofifa_v2/transport.py\n+SCRAPER_PROXY_URL = 'http://p:8080'\n",
         ),
         ("scrapers/base/pyiceberg_writer.py", ""),
     ):

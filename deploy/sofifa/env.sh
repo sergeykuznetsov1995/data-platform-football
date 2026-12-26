@@ -64,14 +64,20 @@ sofifa_take_deploy_lock() {
 
 sofifa_set_env_var() {  # sofifa_set_env_var <file> <key> <value>
   local file="$1" key="$2" value="$3" tmp found=0 line
-  [ -f "$file" ] && [ -r "$file" ] || { echo "файл не читается: $file" >&2; return 2; }
+  [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || { echo "файл не читается/не пишется: $file" >&2; return 2; }
   tmp=$(mktemp "${file}.tmp.XXXXXX") || return 2
   while IFS= read -r line || [ -n "$line" ]; do
     if [[ "$line" == "${key}="* ]]; then
-      printf '%s=%s\n' "$key" "$value" >> "$tmp"
+      if ! printf '%s=%s\n' "$key" "$value" >> "$tmp"; then
+        rm -f "$tmp"
+        return 2
+      fi
       found=1
     else
-      printf '%s\n' "$line" >> "$tmp"
+      if ! printf '%s\n' "$line" >> "$tmp"; then
+        rm -f "$tmp"
+        return 2
+      fi
     fi
   done < "$file"
   if [ "$found" != "1" ]; then
@@ -80,7 +86,10 @@ sofifa_set_env_var() {  # sofifa_set_env_var <file> <key> <value>
     return 2
   fi
   # Rewrite in place to preserve file mode (e.g. 0600) and ownership.
-  cat "$tmp" > "$file"
+  if ! cat "$tmp" > "$file"; then
+    rm -f "$tmp"
+    return 2
+  fi
   rm -f "$tmp"
 }
 
