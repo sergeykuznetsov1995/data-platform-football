@@ -11,7 +11,15 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping, Optional, Sequence
 
 from scrapers.fbref.browser_runtime import HTTP_IMPERSONATE_TARGET
-from scrapers.fbref.camoufox_fetch import CamoufoxFbrefTransport
+from scrapers.fbref.camoufox_fetch import (
+    WARMUP_LAUNCH_PROFILE_ENV,
+    CamoufoxFbrefTransport,
+)
+from scrapers.fbref.chromium_warmup import (
+    CLIENT_HINT_HEADERS,
+    ChromiumWarmupTransport,
+    chromium_warmup_requested,
+)
 from scrapers.fbref.proxy_lease import (
     DEFAULT_LEASE_TTL_SECONDS,
     FBrefLeaseStats,
@@ -459,7 +467,7 @@ class FBrefFetcher:
         self._http_session = None
         self._bootstrap_stats: Optional[dict] = None
 
-    def _create_transport(self) -> CamoufoxFbrefTransport:
+    def _create_transport(self):
         # Match internal browser rotations to the solve attempts this session's
         # request and byte caps can actually fund (e.g. a 1-solve / 4 MiB canary
         # must return cleanly after attempt 1 instead of blowing its byte cap on
@@ -468,6 +476,19 @@ class FBrefFetcher:
             max(1, self._max_browser_requests // DEFAULT_BROWSER_REQUESTS_PER_SOLVE),
             max(1, self._max_browser_bytes // DEFAULT_BROWSER_BYTE_LIMIT_BYTES),
         )
+        # The warm-up profile "chromium" asks for the browser without an
+        # automation protocol (#2877); anything else is the Camoufox transport.
+        if chromium_warmup_requested(
+            os.environ.get(WARMUP_LAUNCH_PROFILE_ENV)
+        ):
+            return ChromiumWarmupTransport(
+                proxy_provider=self._next_proxy,
+                geoip=True,
+                max_network_requests=self._max_browser_requests,
+                max_network_bytes=self._max_browser_bytes,
+                preemptive_proxy_auth=self._lease_client is not None,
+                max_proxy_rotations=budgeted_attempts - 1,
+            )
         return CamoufoxFbrefTransport(
             proxy_provider=self._next_proxy,
             geoip=True,
@@ -1091,7 +1112,8 @@ class FBrefFetcher:
             # Firefox 147 is curl_cffi's nearest supported TLS fingerprint for
             # the isolated Firefox 152 browser. The exported 152 User-Agent is
             # retained below, as recommended for skipped browser versions.
-            impersonate=HTTP_IMPERSONATE_TARGET,
+            # A Chromium warm-up names its own nearest fingerprint (#2877).
+            impersonate=str(clearance.get("impersonate") or HTTP_IMPERSONATE_TARGET),
             proxy=proxy_url,
             proxy_auth=proxy_auth,
             # Never allow container HTTP(S)_PROXY variables to break the
@@ -1127,6 +1149,13 @@ class FBrefFetcher:
                 "Sec-Fetch-Site": str(
                     browser_headers.get("sec-fetch-site") or "none"
                 ),
+                # Chromium's request carries its client hints; the TLS
+                # fingerprint below names a close Chrome, so they must agree
+                # with the User-Agent above.
+                **{
+                    name: str(browser_headers[name])
+                    for name in CLIENT_HINT_HEADERS if browser_headers.get(name)
+                },
             })
         except BaseException:
             close = getattr(session, "close", None)
