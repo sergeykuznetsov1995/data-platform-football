@@ -1,0 +1,1278 @@
+"""Normalized domain models, composite keys, and pure parsers for P1 backbone (#2885)."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any
+
+import duckdb
+
+from identity.contracts import (
+    classify_stratum,
+    load_competition_tiers,
+    normalize_country,
+    normalize_name,
+    normalize_season,
+)
+from identity.ids import SourceRefKey
+
+# ---------------------------------------------------------------------------
+# Constants: known source quirks verified against live Silver (26.12.2026)
+# ---------------------------------------------------------------------------
+
+MATCH_SOURCES: tuple[str, ...] = ("sofascore", "fotmob", "whoscored", "espn", "fbref")
+BACKBONE_SOURCES: tuple[str, ...] = (*MATCH_SOURCES, "transfermarkt")
+
+# Explicit canonical competition hints keyed by (source_system, source_comp_id).
+# Handles malformed source names (e.g., TM ES1="41.7 %", FAC="31.3 %") and
+# missing FotMob competition flags.
+KNOWN_COMPETITION_MAP: dict[tuple[str, str], dict[str, Any]] = {
+    # Transfermarkt (handles malformed names + continental bogus host country)
+    ("transfermarkt", "GB1"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("transfermarkt", "ES1"): {"canonical_key": "ESP-La Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("transfermarkt", "L1"): {"canonical_key": "GER-Bundesliga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("transfermarkt", "IT1"): {"canonical_key": "ITA-Serie A", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("transfermarkt", "FR1"): {"canonical_key": "FRA-Ligue 1", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("transfermarkt", "NL1"): {"canonical_key": "NED-Eredivisie", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("transfermarkt", "PO1"): {"canonical_key": "POR-Primeira Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "POR"},
+    ("transfermarkt", "GB2"): {"canonical_key": "ENG-Championship", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("transfermarkt", "GB3"): {"canonical_key": "ENG-League One", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("transfermarkt", "GB4"): {"canonical_key": "ENG-League Two", "tier": 4, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("transfermarkt", "L2"): {"canonical_key": "GER-2. Bundesliga", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("transfermarkt", "L3"): {"canonical_key": "GER-3. Liga", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("transfermarkt", "IT2"): {"canonical_key": "ITA-Serie B", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("transfermarkt", "ES2"): {"canonical_key": "ESP-Segunda Division", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("transfermarkt", "FR2"): {"canonical_key": "FRA-Ligue 2", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("transfermarkt", "NL2"): {"canonical_key": "NED-Eerste Divisie", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("transfermarkt", "CL"): {"canonical_key": "UEFA-Champions League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("transfermarkt", "EL"): {"canonical_key": "UEFA-Europa League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("transfermarkt", "UCOL"): {"canonical_key": "UEFA-Conference League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("transfermarkt", "FAC"): {"canonical_key": "ENG-FA Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("transfermarkt", "CGB"): {"canonical_key": "ENG-EFL Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("transfermarkt", "GB21"): {"canonical_key": "ENG-Premier League 2", "tier": 1, "gender": "male", "age_group": "u21", "competition_type": "league", "country_code": "ENG"},
+    ("transfermarkt", "WM26"): {"canonical_key": "INT-World Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    # SofaScore (source_tournament_id)
+    ("sofascore", "17"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("sofascore", "8"): {"canonical_key": "ESP-La Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("sofascore", "35"): {"canonical_key": "GER-Bundesliga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("sofascore", "23"): {"canonical_key": "ITA-Serie A", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("sofascore", "34"): {"canonical_key": "FRA-Ligue 1", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("sofascore", "37"): {"canonical_key": "NED-Eredivisie", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("sofascore", "238"): {"canonical_key": "POR-Primeira Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "POR"},
+    ("sofascore", "18"): {"canonical_key": "ENG-Championship", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("sofascore", "24"): {"canonical_key": "ENG-League One", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("sofascore", "25"): {"canonical_key": "ENG-League Two", "tier": 4, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("sofascore", "44"): {"canonical_key": "GER-2. Bundesliga", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("sofascore", "491"): {"canonical_key": "GER-3. Liga", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("sofascore", "53"): {"canonical_key": "ITA-Serie B", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("sofascore", "54"): {"canonical_key": "ESP-Segunda Division", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("sofascore", "182"): {"canonical_key": "FRA-Ligue 2", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("sofascore", "131"): {"canonical_key": "NED-Eerste Divisie", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("sofascore", "7"): {"canonical_key": "UEFA-Champions League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("sofascore", "679"): {"canonical_key": "UEFA-Europa League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("sofascore", "17015"): {"canonical_key": "UEFA-Conference League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("sofascore", "19"): {"canonical_key": "ENG-FA Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("sofascore", "21"): {"canonical_key": "ENG-EFL Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("sofascore", "16"): {"canonical_key": "INT-World Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    # FotMob
+    ("fotmob", "47"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "87"): {"canonical_key": "ESP-La Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("fotmob", "54"): {"canonical_key": "GER-Bundesliga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("fotmob", "55"): {"canonical_key": "ITA-Serie A", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("fotmob", "53"): {"canonical_key": "FRA-Ligue 1", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("fotmob", "57"): {"canonical_key": "NED-Eredivisie", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("fotmob", "61"): {"canonical_key": "POR-Primeira Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "POR"},
+    ("fotmob", "48"): {"canonical_key": "ENG-Championship", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "108"): {"canonical_key": "ENG-League One", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "109"): {"canonical_key": "ENG-League Two", "tier": 4, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "146"): {"canonical_key": "GER-2. Bundesliga", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("fotmob", "208"): {"canonical_key": "GER-3. Liga", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("fotmob", "86"): {"canonical_key": "ITA-Serie B", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("fotmob", "140"): {"canonical_key": "ESP-Segunda Division", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("fotmob", "110"): {"canonical_key": "FRA-Ligue 2", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("fotmob", "111"): {"canonical_key": "NED-Eerste Divisie", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("fotmob", "42"): {"canonical_key": "UEFA-Champions League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fotmob", "73"): {"canonical_key": "UEFA-Europa League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fotmob", "10216"): {"canonical_key": "UEFA-Conference League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fotmob", "132"): {"canonical_key": "ENG-FA Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("fotmob", "133"): {"canonical_key": "ENG-EFL Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("fotmob", "9227"): {"canonical_key": "ENG-WSL", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "9294"): {"canonical_key": "ENG-WSL 2", "tier": 2, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fotmob", "9907"): {"canonical_key": "ESP-Liga F", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("fotmob", "9134"): {"canonical_key": "USA-NWSL", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "USA"},
+    ("fotmob", "10178"): {"canonical_key": "ITA-Serie A Femminile", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("fotmob", "9906"): {"canonical_key": "MEX-Liga MX Femenil", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "MEX"},
+    ("fotmob", "489"): {"canonical_key": "INT-Club Friendlies", "tier": 1, "gender": "male", "age_group": "unknown", "competition_type": "friendly", "country_code": "INT"},
+    ("fotmob", "114"): {"canonical_key": "INT-International Friendlies", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "friendly", "country_code": "INT"},
+    ("fotmob", "288"): {"canonical_key": "UEFA-EURO U21", "tier": 1, "gender": "male", "age_group": "u21", "competition_type": "national_team", "country_code": "INT"},
+    ("fotmob", "112"): {"canonical_key": "ARG-Liga Profesional", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ARG"},
+    ("fotmob", "10282"): {"canonical_key": "USA-MLS Next Pro", "tier": 1, "gender": "male", "age_group": "reserve", "competition_type": "league", "country_code": "USA"},
+    # ESPN
+    ("espn", "eng.1"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "esp.1"): {"canonical_key": "ESP-La Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("espn", "ger.1"): {"canonical_key": "GER-Bundesliga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("espn", "ita.1"): {"canonical_key": "ITA-Serie A", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("espn", "fra.1"): {"canonical_key": "FRA-Ligue 1", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("espn", "ned.1"): {"canonical_key": "NED-Eredivisie", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("espn", "por.1"): {"canonical_key": "POR-Primeira Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "POR"},
+    ("espn", "eng.2"): {"canonical_key": "ENG-Championship", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "eng.3"): {"canonical_key": "ENG-League One", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "eng.4"): {"canonical_key": "ENG-League Two", "tier": 4, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "eng.5"): {"canonical_key": "ENG-National League", "tier": 5, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "ger.2"): {"canonical_key": "GER-2. Bundesliga", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("espn", "ita.2"): {"canonical_key": "ITA-Serie B", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("espn", "esp.2"): {"canonical_key": "ESP-Segunda Division", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("espn", "fra.2"): {"canonical_key": "FRA-Ligue 2", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("espn", "uefa.champions"): {"canonical_key": "UEFA-Champions League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("espn", "uefa.europa"): {"canonical_key": "UEFA-Europa League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("espn", "uefa.europa.conf"): {"canonical_key": "UEFA-Conference League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("espn", "eng.fa"): {"canonical_key": "ENG-FA Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("espn", "eng.league_cup"): {"canonical_key": "ENG-EFL Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("espn", "esp.copa_del_rey"): {"canonical_key": "ESP-Copa del Rey", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ESP"},
+    ("espn", "ger.dfb_pokal"): {"canonical_key": "GER-DFB Pokal", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "GER"},
+    ("espn", "ita.coppa_italia"): {"canonical_key": "ITA-Coppa Italia", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ITA"},
+    ("espn", "fra.coupe_de_france"): {"canonical_key": "FRA-Coupe de France", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "FRA"},
+    ("espn", "eng.w.1"): {"canonical_key": "ENG-WSL", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("espn", "usa.nwsl"): {"canonical_key": "USA-NWSL", "tier": 1, "gender": "female", "age_group": "senior", "competition_type": "league", "country_code": "USA"},
+    ("espn", "fifa.world"): {"canonical_key": "INT-World Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    ("espn", "uefa.nations"): {"canonical_key": "UEFA-Nations League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    ("espn", "fifa.worldq.uefa"): {"canonical_key": "FIFA-WCQ UEFA", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    ("espn", "club.friendly"): {"canonical_key": "INT-Club Friendlies", "tier": 1, "gender": "male", "age_group": "unknown", "competition_type": "friendly", "country_code": "INT"},
+    # FBref
+    ("fbref", "9"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fbref", "12"): {"canonical_key": "ESP-La Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("fbref", "20"): {"canonical_key": "GER-Bundesliga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("fbref", "11"): {"canonical_key": "ITA-Serie A", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("fbref", "13"): {"canonical_key": "FRA-Ligue 1", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("fbref", "23"): {"canonical_key": "NED-Eredivisie", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("fbref", "32"): {"canonical_key": "POR-Primeira Liga", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "POR"},
+    ("fbref", "10"): {"canonical_key": "ENG-Championship", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fbref", "15"): {"canonical_key": "ENG-League One", "tier": 3, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fbref", "16"): {"canonical_key": "ENG-League Two", "tier": 4, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+    ("fbref", "33"): {"canonical_key": "GER-2. Bundesliga", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "GER"},
+    ("fbref", "18"): {"canonical_key": "ITA-Serie B", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ITA"},
+    ("fbref", "17"): {"canonical_key": "ESP-Segunda Division", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ESP"},
+    ("fbref", "60"): {"canonical_key": "FRA-Ligue 2", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "FRA"},
+    ("fbref", "51"): {"canonical_key": "NED-Eerste Divisie", "tier": 2, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "NED"},
+    ("fbref", "8"): {"canonical_key": "UEFA-Champions League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fbref", "19"): {"canonical_key": "UEFA-Europa League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fbref", "882"): {"canonical_key": "UEFA-Conference League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "international_club", "country_code": "INT"},
+    ("fbref", "514"): {"canonical_key": "ENG-FA Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "cup", "country_code": "ENG"},
+    ("fbref", "852"): {"canonical_key": "ENG-Premier League 2", "tier": 1, "gender": "male", "age_group": "u21", "competition_type": "league", "country_code": "ENG"},
+    ("fbref", "850"): {"canonical_key": "GER-U19 DFB Youth League", "tier": 1, "gender": "male", "age_group": "u19", "competition_type": "league", "country_code": "GER"},
+    ("fbref", "851"): {"canonical_key": "GER-U17 DFB Youth League", "tier": 1, "gender": "male", "age_group": "u17", "competition_type": "league", "country_code": "GER"},
+    ("fbref", "1"): {"canonical_key": "INT-World Cup", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    ("fbref", "6"): {"canonical_key": "FIFA-WCQ UEFA", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "national_team", "country_code": "INT"},
+    ("fbref", "Big5"): {"canonical_key": "AGG-Big5", "is_aggregate": True, "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "INT"},
+    # WhoScored
+    ("whoscored", "ENG-Premier League"): {"canonical_key": "ENG-Premier League", "tier": 1, "gender": "male", "age_group": "senior", "competition_type": "league", "country_code": "ENG"},
+}
+
+COMPETITION_SPONSOR_PREFIXES: tuple[str, ...] = (
+    "trendyol ",
+    "sky bet ",
+    "ea sports ",
+    "mcdonalds ",
+    "mcdonald's ",
+    "barclays ",
+    "fussball ",
+    "fußball ",
+    "bkt ",
+    "hypermotion ",
+    "betclic ",
+    "jupiler ",
+    "eredivisie ",
+)
+
+TEAM_ALIAS_EXPANSIONS: dict[str, str] = {
+    "man utd": "manchester united",
+    "man united": "manchester united",
+    "man city": "manchester city",
+    "sheff utd": "sheffield united",
+    "sheffield utd": "sheffield united",
+    "sheff wed": "sheffield wednesday",
+    "sheffield wed": "sheffield wednesday",
+    "nottm forest": "nottingham forest",
+    "nott forest": "nottingham forest",
+    "nottingham": "nottingham forest",
+    "wolves": "wolverhampton wanderers",
+    "wolverhampton": "wolverhampton wanderers",
+    "spurs": "tottenham hotspur",
+    "tottenham": "tottenham hotspur",
+    "psg": "paris saint germain",
+    "paris sg": "paris saint germain",
+    "st etienne": "saint etienne",
+    "as st etienne": "saint etienne",
+    "bvb": "borussia dortmund",
+    "dortmund": "borussia dortmund",
+    "gladbach": "borussia monchengladbach",
+    "m gladbach": "borussia monchengladbach",
+    "b monchengladbach": "borussia monchengladbach",
+    "monchengladbach": "borussia monchengladbach",
+    "inter": "internazionale",
+    "inter milan": "internazionale",
+    "west brom": "west bromwich albion",
+    "west bromwich": "west bromwich albion",
+    "qpr": "queens park rangers",
+    "brighton": "brighton hove albion",
+    "brighton and hove albion": "brighton hove albion",
+    "west ham": "west ham united",
+    "newcastle": "newcastle united",
+    "leeds": "leeds united",
+    "leicester": "leicester city",
+    "norwich": "norwich city",
+    "coventry": "coventry city",
+    "bristol": "bristol city",
+    "stoke": "stoke city",
+    "swansea": "swansea city",
+    "cardiff": "cardiff city",
+    "hull": "hull city",
+    "birmingham": "birmingham city",
+    "derby": "derby county",
+    "ipswich": "ipswich town",
+    "luton": "luton town",
+    "oxford": "oxford united",
+    "plymouth": "plymouth argyle",
+    "blackburn": "blackburn rovers",
+    "preston": "preston north end",
+    "charlton": "charlton athletic",
+    "peterborough": "peterborough united",
+    "ath bilbao": "athletic bilbao",
+    "athletic bilbao": "athletic bilbao",
+    "atletico madrid": "atletico madrid",
+    "atl madrid": "atletico madrid",
+    "rb leipzig": "rasenballsport leipzig",
+    "rbl": "rasenballsport leipzig",
+    "bayern munich": "bayern munchen",
+    "bayern": "bayern munchen",
+    "bayer leverkusen": "bayer 04 leverkusen",
+    "leverkusen": "bayer 04 leverkusen",
+    "frankfurt": "eintracht frankfurt",
+    "eint frankfurt": "eintracht frankfurt",
+    "ein frankfurt": "eintracht frankfurt",
+    "stuttgart": "vfb stuttgart",
+    "freiburg": "sc freiburg",
+    "mainz": "mainz 05",
+    "mainz 05": "mainz 05",
+    "1 fsv mainz 05": "mainz 05",
+    "koln": "koln",
+    "1 fc koln": "koln",
+    "fc koln": "koln",
+    "cologne": "koln",
+    "st pauli": "saint pauli",
+    "union berlin": "1 union berlin",
+    "olympique lyonnais": "lyon",
+    "ol lyon": "lyon",
+    "olympique marseille": "marseille",
+    "om marseille": "marseille",
+    "stade rennais": "rennes",
+    "losc lille": "lille",
+    "losc": "lille",
+    "stade brestois": "brest",
+    "stade brestois 29": "brest",
+    "brest 29": "brest",
+    "rc strasbourg": "strasbourg",
+    "strasbourg alsace": "strasbourg",
+    "rc lens": "lens",
+    "ogc nice": "nice",
+    "aj auxerre": "auxerre",
+    "angers sco": "angers",
+    "fc nantes": "nantes",
+    "toulouse fc": "toulouse",
+    "havre": "le havre",
+    "le havre ac": "le havre",
+    "afc ajax": "ajax",
+    "ajax amsterdam": "ajax",
+    "psv eindhoven": "psv",
+    "feyenoord rotterdam": "feyenoord",
+    "az alkmaar": "az",
+    "sporting cp": "sporting lisbon",
+    "sporting clube de portugal": "sporting lisbon",
+    "sl benfica": "benfica",
+    "fc porto": "porto",
+    "sc braga": "braga",
+    "vitoria guimaraes": "vitoria de guimaraes",
+    "vitoria sc": "vitoria de guimaraes",
+    "betis": "real betis",
+    "sociedad": "real sociedad",
+    "celta vigo": "celta de vigo",
+    "celta": "celta de vigo",
+    "rayo": "rayo vallecano",
+    "alaves": "deportivo alaves",
+    "espanyol": "rcd espanyol",
+    "milan": "ac milan",
+    "juve": "juventus",
+    "napoli": "ssc napoli",
+    "roma": "as roma",
+    "lazio": "ss lazio",
+    "atalanta": "atalanta bc",
+    "verona": "hellas verona",
+    "bournemouth": "afc bournemouth",
+    "afc bournemouth": "afc bournemouth",
+    "crystal palace": "crystal palace",
+    "aston villa": "aston villa",
+    "nottingham forest": "nottingham forest",
+    "brentford": "brentford",
+    "fulham": "fulham",
+    "everton": "everton",
+    "southampton": "southampton",
+    "burnley": "burnley",
+    "sunderland": "sunderland",
+    "middlesbrough": "middlesbrough",
+    "millwall": "millwall",
+    "watford": "watford",
+    "portsmouth": "portsmouth",
+}
+
+_SQUAD_MARKER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\(\s*(?:w|women|f|femenino|femminile|frauen)\s*\)", re.IGNORECASE),
+    re.compile(r"\b(?:women|woman|ladies|femminile|femenina|femenino|femenil|feminines|féminines|frauen|dames)\b", re.IGNORECASE),
+    re.compile(r"\b(?:u-?23|u-?21|u-?20|u-?19|u-?18|u-?17|under[- ]?23|under[- ]?21|under[- ]?19|under[- ]?17)\b", re.IGNORECASE),
+    re.compile(r"\b(?:reserves?|reserve|b-team|youth|academy|juvenil|primavera|castilla|atl[eè]tic)\b", re.IGNORECASE),
+    re.compile(r"^jong\s+", re.IGNORECASE),
+    re.compile(r"\s+(?:ii|b|w|u23|u21|u19|u17)$", re.IGNORECASE),
+)
+
+_RESERVE_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^jong\s+", re.IGNORECASE),
+    re.compile(r"\b(?:reserves?|b-team|castilla|atl[eè]tic|next pro)\b", re.IGNORECASE),
+    re.compile(r"\s+(?:ii|b)$", re.IGNORECASE),
+)
+
+_AGE_ORDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("u23", re.compile(r"\b(?:u-?23|under[- ]?23)\b", re.IGNORECASE)),
+    ("u21", re.compile(r"\b(?:u-?21|under[- ]?21|pl2|premier league 2)\b", re.IGNORECASE)),
+    ("u20", re.compile(r"\b(?:u-?20|under[- ]?20)\b", re.IGNORECASE)),
+    ("u19", re.compile(r"\b(?:u-?19|under[- ]?19|primavera)\b", re.IGNORECASE)),
+    ("u18", re.compile(r"\b(?:u-?18|under[- ]?18)\b", re.IGNORECASE)),
+    ("u17", re.compile(r"\b(?:u-?17|under[- ]?17)\b", re.IGNORECASE)),
+    ("reserve", re.compile(r"\b(?:reserves?|b-team|next pro)\b", re.IGNORECASE)),
+    ("youth", re.compile(r"\b(?:youth|academy|juvenil|junior)\b", re.IGNORECASE)),
+)
+
+_WOMEN_WORD_RE = re.compile(
+    r"\b(?:women|woman|wsl|frauen|feminin|féminin|feminine|femenina|femenil|femminile|liga f|nwsl|damallsvenskan|ladies|female)\b|\(\s*w\s*\)|\.w\.",
+    re.IGNORECASE,
+)
+
+_PHASE_ORDER: dict[str, int] = {
+    "full": 0,
+    "apertura": 1,
+    "inicial": 1,
+    "spring": 1,
+    "verano": 1,
+    "stage 1": 1,
+    "clausura": 2,
+    "final": 2,
+    "fall": 2,
+    "autumn": 2,
+    "invierno": 2,
+    "stage 2": 2,
+    "championship group": 2,
+    "relegation group": 2,
+    "group stage": 1,
+    "knockout": 2,
+    "playoffs": 3,
+}
+
+
+# ---------------------------------------------------------------------------
+# Composite SourceRefKey builders (matching configs/identity/source_key_inventory.yaml)
+# ---------------------------------------------------------------------------
+
+
+def competition_ref_key(source_system: str, source_comp_id: str) -> SourceRefKey:
+    src = source_system.strip().lower()
+    cid = str(source_comp_id).strip()
+    if src == "sofascore":
+        return SourceRefKey("sofascore", "tournament_id", "global", cid)
+    if src == "fotmob":
+        return SourceRefKey("fotmob", "competition_id", "global", cid)
+    if src == "whoscored":
+        return SourceRefKey("whoscored", "competition_id", "global", cid)
+    if src == "espn":
+        return SourceRefKey("espn", "competition_slug", "global", cid)
+    if src == "fbref":
+        return SourceRefKey("fbref", "competition_id", "global", cid)
+    if src == "transfermarkt":
+        return SourceRefKey("transfermarkt", "competition_id", "global", cid)
+    raise ValueError(f"Unsupported competition source_system: {source_system!r}")
+
+
+def season_ref_key(
+    source_system: str,
+    source_comp_id: str,
+    source_season_id: str,
+) -> SourceRefKey:
+    src = source_system.strip().lower()
+    cid = str(source_comp_id).strip()
+    sid = str(source_season_id).strip()
+    if src == "sofascore":
+        return SourceRefKey("sofascore", "season_id", cid, sid)
+    if src == "fotmob":
+        return SourceRefKey("fotmob", "season_key", cid, sid)
+    if src == "whoscored":
+        return SourceRefKey("whoscored", "season_id", cid, sid)
+    if src == "espn":
+        return SourceRefKey("espn", "season_slug", cid, sid)
+    if src == "fbref":
+        return SourceRefKey("fbref", "season_id", cid, sid)
+    if src == "transfermarkt":
+        return SourceRefKey("transfermarkt", "edition_id", cid, sid)
+    raise ValueError(f"Unsupported season source_system: {source_system!r}")
+
+
+def team_ref_key(source_system: str, source_team_id: str) -> SourceRefKey:
+    src = source_system.strip().lower()
+    tid = str(source_team_id).strip()
+    if src == "transfermarkt":
+        return SourceRefKey("transfermarkt", "club_id", "global", tid)
+    if src in MATCH_SOURCES:
+        return SourceRefKey(src, "team_id", "global", tid)
+    raise ValueError(f"Unsupported team source_system: {source_system!r}")
+
+
+def parent_club_ref_key(source_system: str, source_club_id: str) -> SourceRefKey:
+    """Distinct source_scope='parent_club' prevents collision with team_ref_key."""
+    src = source_system.strip().lower()
+    cid = str(source_club_id).strip()
+    id_type = "club_id" if src == "transfermarkt" else "team_id"
+    return SourceRefKey(src, id_type, "parent_club", cid)
+
+
+def match_ref_key(
+    source_system: str,
+    source_match_id: str,
+    *,
+    competition_slug: str | None = None,
+    season_year: int | str | None = None,
+) -> SourceRefKey:
+    src = source_system.strip().lower()
+    mid = str(source_match_id).strip()
+    if src == "sofascore":
+        return SourceRefKey("sofascore", "match_id", "global", mid)
+    if src == "fotmob":
+        return SourceRefKey("fotmob", "match_id", "global", mid)
+    if src == "whoscored":
+        return SourceRefKey("whoscored", "game_id", "global", mid)
+    if src == "espn":
+        if not competition_slug or season_year is None:
+            raise ValueError("ESPN match_ref_key requires competition_slug and season_year")
+        return SourceRefKey("espn", "event_id", f"{competition_slug}:{season_year}", mid)
+    if src == "fbref":
+        return SourceRefKey("fbref", "match_id", "global", mid)
+    raise ValueError(f"Unsupported match source_system: {source_system!r}")
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CompetitionInput:
+    source_system: str
+    source_competition_id: str
+    competition_name: str
+    country_raw: str | None = None
+    gender_raw: str | None = None
+    age_group_raw: str | None = None
+    competition_type_raw: str | None = None
+    tier_raw: int | None = None
+    canonical_competition_id_hint: str | None = None
+    is_youth_by_name: bool = False
+
+
+@dataclass(frozen=True)
+class SeasonInput:
+    source_system: str
+    source_competition_id: str
+    source_season_id: str
+    raw_season: str
+    parent_season_key: str | None = None
+    season_part: str | None = None
+    season_format_hint: str | None = None
+    season_year: int | None = None
+    start_date: date | str | None = None
+    end_date: date | str | None = None
+    is_duplicate_edition: bool = False
+    duplicate_of: str | None = None
+
+
+@dataclass(frozen=True)
+class TeamInput:
+    source_system: str
+    source_team_id: str
+    team_name: str
+    country_raw: str | None = None
+    gender_raw: str | None = None
+    team_type_raw: str | None = None
+    is_national_team: bool = False
+    parent_team_id: str | None = None
+    parent_team_name: str | None = None
+    competition_ids: tuple[str, ...] = ()
+    season_refs: tuple[tuple[str, str], ...] = ()  # (source_comp_id, source_season_id)
+
+
+@dataclass(frozen=True)
+class MatchInput:
+    source_system: str
+    source_match_id: str
+    source_competition_id: str
+    source_season_id: str
+    home_team_id: str
+    home_team_name: str
+    away_team_id: str
+    away_team_name: str
+    match_date_utc: date | str
+    kickoff_utc: datetime | str | None = None
+    home_score_regular: int | None = None
+    away_score_regular: int | None = None
+    home_score_extra_time: int | None = None
+    away_score_extra_time: int | None = None
+    home_score_penalties: int | None = None
+    away_score_penalties: int | None = None
+    raw_status: str | None = None
+    raw_status_detail: str | None = None
+    score_raw: str | None = None
+    is_postponed_flag: bool = False
+    is_completed_flag: bool | None = None
+    is_neutral_venue: bool = False
+    is_duplicate_edition: bool = False
+    duplicate_of: str | None = None
+    season_year: int | None = None
+    season_slug: str | None = None
+    parent_season_key: str | None = None
+    gender_raw: str | None = None
+    age_group_raw: str | None = None
+    competition_type_raw: str | None = None
+    competition_name: str | None = None
+    tier_raw: int | None = None
+    venue_name: str | None = None
+
+
+@dataclass(frozen=True)
+class MatchParticipation:
+    """Source-agnostic match signature input for iterative team confirmation (reused by P3 ClubElo)."""
+
+    team_ref: str
+    source_system: str
+    match_ref: str
+    match_date_utc: date
+    side: str  # home | away
+    opponent_ref: str
+    goals_for: int | None
+    goals_against: int | None
+    is_neutral_venue: bool
+    competition_entity_id: str | None
+    match_status: str
+    gender: str
+    age_group: str
+    team_kind: str
+
+
+@dataclass(frozen=True)
+class ResolvedCompetitionContext:
+    canonical_key_hint: str | None
+    country_code: str | None
+    gender: str
+    age_group: str
+    competition_type: str
+    tier: int | None
+    is_aggregate: bool
+    stratum: str
+    edge_case_tags: tuple[str, ...]
+    norm_name: str
+
+
+@dataclass(frozen=True)
+class TeamProfile:
+    team_kind: str  # first | reserve | u23 | u21 | u19 | u17 | youth | women | national
+    gender: str  # male | female | unknown
+    age_group: str  # senior | u23 | u21 | u20 | u19 | u18 | u17 | youth | reserve | unknown
+    is_friendly_only: bool
+    conflict_reason: str | None
+
+
+@dataclass
+class ReepBridgeIndex:
+    """Verified Reep v1 lookup indexed by (provider, entity_type, external_id) -> reep_id."""
+
+    release_id: str | None = None
+    competitions: dict[tuple[str, str], str] = field(default_factory=dict)
+    teams: dict[tuple[str, str], str] = field(default_factory=dict)
+    matches: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def get_competition(self, source_system: str, source_comp_id: str) -> str | None:
+        return self.competitions.get((source_system, str(source_comp_id)))
+
+    def get_team(self, source_system: str, source_team_id: str) -> str | None:
+        return self.teams.get((source_system, str(source_team_id)))
+
+    def get_match(self, source_system: str, source_match_id: str) -> str | None:
+        return self.matches.get((source_system, str(source_match_id)))
+
+
+@dataclass
+class BackboneRunResult:
+    run_id: str
+    use_reep_evidence: bool
+    iterations_to_converge: int
+    competition_clusters: int
+    season_clusters: int
+    phase_rows: int
+    club_clusters: int
+    team_clusters: int
+    match_clusters: int
+    confirmed_team_pairs: int
+    review_items_created: int
+    review_items_total: int
+    store_stats: dict[str, int]
+    invariants: dict[str, Any]
+    replay_zero_diff: bool | None = None
+    wall_seconds: float = 0.0
+    comp_entity_by_ref: dict[SourceRefKey, str] = field(default_factory=dict)
+    season_entity_by_ref: dict[SourceRefKey, str] = field(default_factory=dict)
+    phase_entity_by_ref: dict[SourceRefKey, str] = field(default_factory=dict)
+    team_entity_by_ref: dict[SourceRefKey, str] = field(default_factory=dict)
+    club_entity_by_team_eid: dict[str, str | None] = field(default_factory=dict)
+    match_entity_by_ref: dict[SourceRefKey, str] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Pure normalizers
+# ---------------------------------------------------------------------------
+
+
+def parse_iso_date(val: date | datetime | str | None) -> date | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    s = str(val).strip()
+    if len(s) >= 10:
+        try:
+            return date.fromisoformat(s[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def parse_iso_datetime(val: datetime | str | None) -> datetime | None:
+    if val is None:
+        return None
+    if isinstance(val, datetime):
+        return val.replace(tzinfo=None) if val.tzinfo is not None else val
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    except ValueError:
+        return None
+
+
+def normalize_country_code(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    up = s.upper()
+    if up in ("INT", "WORLD", "INTERNATIONAL", "EUROPE", "UEFA", "FIFA", "AFRICA", "ASIA", "CONMEBOL", "CONCACAF", "OFC", "SOUTH AMERICA", "NORTH AMERICA"):
+        return "INT"
+    hit = normalize_country(s)
+    if hit is not None:
+        return str(hit["fifa_code"])
+    return None
+
+
+def normalize_competition_name(name: str | None) -> str:
+    if not name:
+        return ""
+    s = str(name).strip()
+    # Strip trailing display markers like "(M)" or "(Men)"
+    s = re.sub(r"\(\s*(?:m|men)\s*\)$", "", s, flags=re.IGNORECASE).strip()
+    norm = normalize_name(s, kind="club")
+    for prefix in COMPETITION_SPONSOR_PREFIXES:
+        p = prefix.strip()
+        if norm.startswith(p + " ") and len(norm) > len(p) + 2:
+            norm = norm[len(p) + 1 :].strip()
+    if norm == "efl championship":
+        norm = "championship"
+    elif norm == "efl league one":
+        norm = "league one"
+    elif norm == "efl league two":
+        norm = "league two"
+    elif norm == "spanish segunda division":
+        norm = "segunda division"
+    elif norm == "laliga 2":
+        norm = "laliga2"
+    elif norm == "la liga":
+        norm = "laliga"
+    elif norm == "primeira liga" or norm == "liga portugal":
+        norm = "liga portugal"
+    return norm
+
+
+def infer_competition_context(comp: CompetitionInput) -> ResolvedCompetitionContext:
+    """Derive canonical isolation context (country, gender, age_group, type, tier, stratum)."""
+    tiers_cfg = load_competition_tiers()
+    overrides = tiers_cfg.get("competition_tier_overrides") or {}
+    known = KNOWN_COMPETITION_MAP.get((comp.source_system.lower(), str(comp.source_competition_id)))
+
+    name_clean = str(comp.competition_name or "").strip()
+    # Guard against malformed TM percentages like "41.7 %"
+    if re.match(r"^\d+(?:\.\d+)?\s*%$", name_clean):
+        name_clean = ""
+    name_l = name_clean.lower()
+
+    canonical_hint: str | None = (
+        (known or {}).get("canonical_key")
+        or (comp.canonical_competition_id_hint or "").strip()
+        or None
+    )
+    if canonical_hint == "":
+        canonical_hint = None
+
+    override = overrides.get(canonical_hint) if canonical_hint else None
+    is_aggregate = bool((known or {}).get("is_aggregate", False)) or str(comp.source_competition_id) == "Big5"
+
+    # Gender: explicit override/metadata first, name pattern fallback only
+    gender_raw = (comp.gender_raw or "").strip().lower()
+    if known and known.get("gender"):
+        gender = str(known["gender"])
+    elif override and override.get("gender"):
+        gender = str(override["gender"])
+    elif gender_raw in ("female", "women", "woman", "f", "w"):
+        gender = "female"
+    elif gender_raw in ("male", "men", "man", "m"):
+        gender = "male"
+    elif _WOMEN_WORD_RE.search(name_l) or _WOMEN_WORD_RE.search(str(comp.source_competition_id).lower()):
+        gender = "female"
+    else:
+        gender = "male"
+
+    # Competition type
+    ctype_raw = (comp.competition_type_raw or "").strip().lower()
+    if known and known.get("competition_type"):
+        comp_type = str(known["competition_type"])
+    elif override and override.get("competition_type"):
+        comp_type = str(override["competition_type"])
+    elif ctype_raw in ("continental_club", "international_club"):
+        comp_type = "international_club"
+    elif ctype_raw in ("national_team_tournament", "national_team"):
+        comp_type = "national_team"
+    elif ctype_raw in ("domestic_cup", "cup", "super_cup"):
+        comp_type = "cup"
+    elif ctype_raw in ("friendly", "club_friendly", "international_friendly"):
+        comp_type = "friendly"
+    elif ctype_raw in ("domestic_league", "league"):
+        comp_type = "league"
+    elif "friendly" in name_l or "friendlies" in name_l:
+        comp_type = "friendly"
+    elif "champions league" in name_l or "europa league" in name_l or "conference league" in name_l or "libertadores" in name_l or "sudamericana" in name_l:
+        comp_type = "international_club"
+    elif "world cup" in name_l or "euro u21" in name_l or "asian cup" in name_l or "gold cup" in name_l or "nations league" in name_l or "olympics" in name_l:
+        comp_type = "national_team"
+    elif "cup" in name_l or "pokal" in name_l or "copa" in name_l or "coppa" in name_l or "coupe" in name_l or "trophy" in name_l:
+        comp_type = "cup"
+    else:
+        comp_type = "league"
+
+    # Age group
+    age_raw = (comp.age_group_raw or "").strip().lower()
+    if known and known.get("age_group"):
+        age_group = str(known["age_group"])
+    elif override and override.get("age_group"):
+        age_group = str(override["age_group"])
+    elif age_raw in ("u23", "u21", "u20", "u19", "u18", "u17", "youth", "reserve"):
+        age_group = age_raw
+    elif age_raw == "uxx":
+        age_group = "reserve" if "reserve" in (comp.competition_type_raw or "").lower() else "youth"
+        for ag, pat in _AGE_ORDER_PATTERNS:
+            if pat.search(name_l):
+                age_group = ag
+                break
+    elif comp_type == "friendly" and "club" in name_l:
+        age_group = "unknown"
+    else:
+        age_group = "senior"
+        if comp.is_youth_by_name:
+            age_group = "youth"
+        for ag, pat in _AGE_ORDER_PATTERNS:
+            if pat.search(name_l):
+                age_group = ag
+                break
+
+    # Country: force INT for continental / national_team / international friendlies
+    if comp_type in ("international_club", "national_team"):
+        country_code: str | None = "INT"
+    elif known and known.get("country_code"):
+        country_code = str(known["country_code"])
+    else:
+        country_code = normalize_country_code(comp.country_raw)
+        if canonical_hint and "-" in canonical_hint and not country_code:
+            prefix = canonical_hint.split("-", 1)[0].upper()
+            if prefix in ("UEFA", "FIFA", "INT", "AGG"):
+                country_code = "INT"
+            else:
+                country_code = normalize_country_code(prefix)
+
+    tier: int | None = (
+        comp.tier_raw
+        if comp.tier_raw is not None
+        else (known or {}).get("tier")
+        if known
+        else None
+    )
+    if tier is None and override:
+        tier = override.get("tier")
+
+    stratum, tags = classify_stratum(
+        tier=tier,
+        gender=gender,
+        age_group=age_group,
+        competition_type=comp_type,
+        competition_name=name_clean,
+    )
+    if canonical_hint == "INT-International Friendlies" or ("international" in name_l and comp_type == "friendly"):
+        if "national_team" not in tags:
+            tags = sorted({*tags, "national_team"})
+
+    return ResolvedCompetitionContext(
+        canonical_key_hint=canonical_hint,
+        country_code=country_code,
+        gender=gender,
+        age_group=age_group,
+        competition_type=comp_type,
+        tier=tier,
+        is_aggregate=is_aggregate,
+        stratum=stratum,
+        edge_case_tags=tuple(tags),
+        norm_name=normalize_competition_name(name_clean),
+    )
+
+
+def normalize_season_phase(season: SeasonInput) -> tuple[str, str, str, int]:
+    """Return (canonical_season_key, phase_name, season_format, phase_order)."""
+    src = season.source_system.lower()
+    raw = str(season.raw_season or "").strip()
+    parent = str(season.parent_season_key or "").strip() or None
+    part = str(season.season_part or "").strip() or None
+
+    # FotMob split seasons: "2026 - Apertura" with parent_season_key="2026"
+    if src == "fotmob" and parent and raw != parent:
+        canon, phase_name, fmt = normalize_season(raw, parent_season_key=parent, source_system="fotmob")
+        if part and phase_name == "full":
+            phase_name = part
+        order = _PHASE_ORDER.get(phase_name.lower(), 1)
+        return canon, phase_name, fmt, order
+
+    # ESPN season_year is integer start year; prefer raw slug or infer split from dates
+    if src == "espn":
+        if re.match(r"^\d{4}[\-/]\d{2,4}$", raw):
+            canon, phase_name, fmt = normalize_season(raw, source_system="espn")
+            return canon, phase_name, fmt, _PHASE_ORDER.get(phase_name.lower(), 0)
+        sd = parse_iso_date(season.start_date)
+        ed = parse_iso_date(season.end_date)
+        yr = season.season_year
+        if yr is None and re.match(r"^\d{4}$", raw):
+            yr = int(raw)
+        if yr is not None and ((sd and ed and sd.year != ed.year) or (season.season_format_hint == "split_year")):
+            return f"{yr}-{(yr + 1) % 100:02d}", "full", "split_year", 0
+        if yr is not None:
+            return f"{yr}", "full", "calendar_year", 0
+
+    # Transfermarkt edition_id is start year (19xx/20xx, e.g. '2025') when season_format is split_year,
+    # whereas season_slug is already a 4-digit split slug like '2526' or '2627'.
+    if src == "transfermarkt":
+        fmt_hint = (season.season_format_hint or "").strip().lower()
+        is_calendar_start_year = bool(re.match(r"^(19|20)\d{2}$", raw)) and raw != "2021"
+        if is_calendar_start_year and (fmt_hint == "split_year" or (
+            parse_iso_date(season.start_date) is not None
+            and parse_iso_date(season.end_date) is not None
+            and parse_iso_date(season.start_date).year != parse_iso_date(season.end_date).year
+        )):
+            yr = int(raw)
+            return f"{yr}-{(yr + 1) % 100:02d}", "full", "split_year", 0
+
+    canon, phase_name, fmt = normalize_season(raw, parent_season_key=parent, source_system=src)
+    if part and phase_name == "full":
+        phase_name = part
+    return canon, phase_name, fmt, _PHASE_ORDER.get(phase_name.lower(), 0)
+
+
+# ---------------------------------------------------------------------------
+# Team profiling & parent-club extraction
+# ---------------------------------------------------------------------------
+
+
+def expand_team_aliases(norm_name: str) -> str:
+    if not norm_name:
+        return ""
+    if norm_name in TEAM_ALIAS_EXPANSIONS:
+        return TEAM_ALIAS_EXPANSIONS[norm_name]
+    tokens = norm_name.split()
+    mapped = [
+        "united" if tok == "utd" else
+        "saint" if tok == "st" and len(tokens) > 1 and tokens[0] != "st" else
+        tok
+        for tok in tokens
+    ]
+    joined = " ".join(mapped)
+    return TEAM_ALIAS_EXPANSIONS.get(joined, joined)
+
+
+def normalize_team_name(name: str | None) -> str:
+    return expand_team_aliases(normalize_name(name, kind="club"))
+
+
+def extract_parent_club_name(name: str | None) -> str:
+    """Strip squad-kind markers (Women, U21, II, Jong, B, Reserves) before normalizing."""
+    if not name:
+        return ""
+    s = str(name).strip()
+    changed = True
+    while changed:
+        changed = False
+        for pat in _SQUAD_MARKER_PATTERNS:
+            new_s = pat.sub(" ", s).strip()
+            if new_s and new_s != s:
+                s = new_s
+                changed = True
+    s = re.sub(r"\s+", " ", s).strip()
+    return normalize_team_name(s)
+
+
+_NON_RESERVE_II_CLUBS: frozenset[str] = frozenset({
+    "willem ii",
+    "willem ii tilburg",
+})
+
+
+def has_reserve_marker(name: str | None) -> bool:
+    if not name:
+        return False
+    raw = str(name).strip()
+    if raw.lower() in _NON_RESERVE_II_CLUBS:
+        return False
+    return any(pat.search(raw) for pat in _RESERVE_NAME_PATTERNS)
+
+
+def detect_age_marker_in_name(name: str | None) -> str | None:
+    if not name:
+        return None
+    s = str(name).strip()
+    for ag, pat in _AGE_ORDER_PATTERNS:
+        if pat.search(s):
+            return ag
+    return None
+
+
+def derive_team_profile(
+    team: TeamInput,
+    comp_contexts: dict[str, ResolvedCompetitionContext],
+) -> TeamProfile:
+    """Derive team_kind, gender, and age_group strictly from competition context first.
+
+    Name markers are only used to distinguish reserve squads inside mixed senior leagues
+    (e.g., Jong Ajax in Eerste Divisie, Borussia Dortmund II in 3. Liga) or TM clubs
+    without match competitions.
+    """
+    ctxs = [comp_contexts[cid] for cid in team.competition_ids if cid in comp_contexts]
+    non_friendly = [c for c in ctxs if c.competition_type != "friendly"]
+    is_friendly_only = bool(ctxs) and not non_friendly
+
+    # Collect gender & age groups from non-friendly competition contexts
+    genders = {c.gender for c in non_friendly if c.gender in ("male", "female")}
+    ages = {c.age_group for c in non_friendly if c.age_group != "unknown"}
+    has_national_comp = any(c.competition_type == "national_team" for c in non_friendly)
+    is_national = bool(team.is_national_team) or has_national_comp or (
+        (team.team_type_raw or "").strip().lower() == "national"
+    )
+
+    conflict: str | None = None
+    if len(genders) > 1:
+        conflict = "gender_age_group_isolation"
+        gender = "unknown"
+    elif len(genders) == 1:
+        gender = next(iter(genders))
+    else:
+        g_raw = (team.gender_raw or "").strip().lower()
+        if g_raw in ("female", "f", "w", "women"):
+            gender = "female"
+        elif g_raw in ("male", "m", "men"):
+            gender = "male"
+        elif _WOMEN_WORD_RE.search(team.team_name):
+            gender = "female"
+        else:
+            gender = "unknown" if is_friendly_only else "male"
+
+    # Age group from competition context (never mix senior league and U21/U19 league)
+    compatible_ages = set(ages)
+    if "senior" in compatible_ages and "reserve" in compatible_ages:
+        compatible_ages.discard("senior")  # mixed senior/reserve league participation
+    if len(compatible_ages) > 1:
+        conflict = conflict or "team_level_conflict"
+        age_group = "unknown"
+    elif len(compatible_ages) == 1:
+        age_group = next(iter(compatible_ages))
+    elif is_friendly_only:
+        age_group = "unknown"
+    else:
+        # Fallback for matchless TM clubs or teams with no comp context
+        name_age = detect_age_marker_in_name(team.team_name)
+        if name_age:
+            age_group = name_age
+        elif (team.team_type_raw or "").strip().lower() == "reserve":
+            age_group = "reserve"
+        else:
+            age_group = "senior"
+
+    # Reserve disambiguation inside mixed senior leagues (explicit parent_team_id or suffix)
+    if age_group == "senior" and not is_national and gender != "female":
+        if team.parent_team_id or has_reserve_marker(team.team_name):
+            age_group = "reserve"
+
+    # Map (is_national, gender, age_group) -> team_kind
+    if is_national:
+        team_kind = "national"
+    elif gender == "female":
+        team_kind = "women"
+    elif age_group in ("u23", "u21", "u19", "u17", "youth", "reserve"):
+        team_kind = age_group
+    elif age_group in ("u20", "u18"):
+        team_kind = "youth"
+    elif is_friendly_only:
+        team_kind = "first" if gender == "male" else "women"
+    else:
+        team_kind = "first"
+
+    return TeamProfile(
+        team_kind=team_kind,
+        gender=gender,
+        age_group=age_group,
+        is_friendly_only=is_friendly_only,
+        conflict_reason=conflict,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Match status & score-type normalization
+# ---------------------------------------------------------------------------
+
+
+def parse_fbref_score_raw(
+    score_raw: str | None,
+) -> tuple[int | None, int | None, int | None, int | None, str | None]:
+    """Parse FBref score_raw into (home_reg, away_reg, home_pen, away_pen, status_hint)."""
+    if not score_raw:
+        return None, None, None, None, None
+    s = str(score_raw).strip()
+    sl = s.lower()
+    if any(tok in sl for tok in ("award", "awd", "forfeit", "walkover")):
+        m = re.search(r"(\d+)\s*[–\-:]\s*(\d+)", s)
+        return (int(m.group(1)), int(m.group(2)), None, None, "forfeit") if m else (None, None, None, None, "forfeit")
+    if "postpon" in sl:
+        return None, None, None, None, "postponed"
+    if any(tok in sl for tok in ("abandon", "cancel", "suspend")):
+        return None, None, None, None, "abandoned"
+    # Penalties format: "(4) 1–1 (3)"
+    m_pen = re.search(r"\((\d+)\)\s*(\d+)\s*[–\-:]\s*(\d+)\s*\((\d+)\)", s)
+    if m_pen:
+        return (
+            int(m_pen.group(2)),
+            int(m_pen.group(3)),
+            int(m_pen.group(1)),
+            int(m_pen.group(4)),
+            "penalties",
+        )
+    m_reg = re.search(r"(\d+)\s*[–\-:]\s*(\d+)", s)
+    if m_reg:
+        hint = "extra_time" if "a.e.t" in sl or "aet" in sl else "regular_90"
+        return int(m_reg.group(1)), int(m_reg.group(2)), None, None, hint
+    return None, None, None, None, None
+
+
+def normalize_match_status(match: MatchInput) -> tuple[str, str]:
+    """Return (match_status, score_type) from real Silver status fields."""
+    src = match.source_system.lower()
+    s1 = str(match.raw_status or "").strip().lower()
+    s2 = str(match.raw_status_detail or "").strip().lower()
+    combined = f"{s1} {s2}".strip()
+
+    if src == "sofascore":
+        if "walkover" in s2 or "forfeit" in combined:
+            return "forfeit", "forfeit"
+        if "postpon" in combined:
+            return "postponed", "none"
+        if any(t in s2 for t in ("retired", "removed", "coverage canceled", "abandon", "cancel")):
+            return "abandoned", "none"
+        if s2 == "ap" or (match.home_score_penalties is not None and match.away_score_penalties is not None):
+            return "completed", "penalties"
+        if s2 == "aet" or (match.home_score_extra_time is not None and match.away_score_extra_time is not None):
+            return "completed", "extra_time"
+        if s1 == "notstarted" or "not started" in s2:
+            return "scheduled", "none"
+        if s1 == "finished" or s2 == "ended":
+            return "completed", "regular_90"
+        return "unknown", "none"
+
+    if src == "fotmob":
+        if match.is_postponed_flag or "postpon" in s1:
+            return "postponed", "none"
+        if any(t in s1 for t in ("abort", "cancel", "abandon")):
+            return "abandoned", "none"
+        if "forfeit" in s1 or "walkover" in s1 or "award" in s1:
+            return "forfeit", "forfeit"
+        if "penalt" in s1 or (match.home_score_penalties is not None and match.away_score_penalties is not None):
+            return "completed", "penalties"
+        if "extratime" in s1 or "aet" in s1:
+            return "completed", "extra_time"
+        if "fulltime" in s1 or (match.home_score_regular is not None and match.away_score_regular is not None):
+            return "completed", "regular_90"
+        return "unknown", "none"
+
+    if src == "espn":
+        if "POSTPONED" in str(match.raw_status or "").upper():
+            return "postponed", "none"
+        if any(t in s1 for t in ("abandon", "cancel", "suspend")):
+            return "abandoned", "none"
+        if "forfeit" in s1 or "walkover" in s1 or "award" in s1:
+            return "forfeit", "forfeit"
+        if "pen" in s1 or (match.home_score_penalties is not None and match.away_score_penalties is not None):
+            return "completed", "penalties"
+        if "aet" in s1 or (match.home_score_extra_time is not None and match.away_score_extra_time is not None):
+            return "completed", "extra_time"
+        if "scheduled" in s1:
+            return "scheduled", "none"
+        if any(t in s1 for t in ("full_time", "final", "agt")):
+            return "completed", "regular_90"
+        return "unknown", "none"
+
+    if src == "whoscored":
+        if any(t in combined for t in ("walkover", "award", "forfeit")):
+            return "forfeit", "forfeit"
+        if "postpon" in combined:
+            return "postponed", "none"
+        if any(t in combined for t in ("abandon", "cancel")):
+            return "abandoned", "none"
+        if any(t in combined for t in ("ap", "pen")):
+            return "completed", "penalties"
+        if "aet" in combined:
+            return "completed", "extra_time"
+        if s1 in ("ft", "ended", "completed", "6") or s2 == "6" or (
+            match.home_score_regular is not None and match.away_score_regular is not None
+        ):
+            return "completed", "regular_90"
+        return "unknown", "none"
+
+    if src == "fbref":
+        _, _, _, _, hint = parse_fbref_score_raw(match.score_raw)
+        if hint == "forfeit":
+            return "forfeit", "forfeit"
+        if hint == "postponed":
+            return "postponed", "none"
+        if hint == "abandoned":
+            return "abandoned", "none"
+        if hint == "penalties":
+            return "completed", "penalties"
+        if hint == "extra_time":
+            return "completed", "extra_time"
+        if match.is_completed_flag or (match.home_score_regular is not None and match.away_score_regular is not None):
+            return "completed", "regular_90"
+        if match.is_completed_flag is False:
+            return "scheduled", "none"
+        return "unknown", "none"
+
+    return "unknown", "none"
+
+
+def resolve_match_scores(match: MatchInput) -> tuple[int | None, int | None, int | None, int | None, int | None, int | None]:
+    """Return (home_reg, away_reg, home_et, away_et, home_pen, away_pen)."""
+    h_reg, a_reg = match.home_score_regular, match.away_score_regular
+    h_et, a_et = match.home_score_extra_time, match.away_score_extra_time
+    h_pen, a_pen = match.home_score_penalties, match.away_score_penalties
+    if match.source_system.lower() == "fbref" and match.score_raw:
+        pr_h, pr_a, pp_h, pp_a, _ = parse_fbref_score_raw(match.score_raw)
+        if h_reg is None:
+            h_reg = pr_h
+        if a_reg is None:
+            a_reg = pr_a
+        if h_pen is None:
+            h_pen = pp_h
+        if a_pen is None:
+            a_pen = pp_a
+    return h_reg, a_reg, h_et, a_et, h_pen, a_pen
+
+
+# ---------------------------------------------------------------------------
+# Reep v1 bridge index loader (evidence only, never canonical IDs)
+# ---------------------------------------------------------------------------
+
+_REEP_PROVIDER_NS: dict[tuple[str, str], str] = {
+    ("sofascore", "competition"): "competition",
+    ("sofascore", "unique_tournament"): "competition",
+    ("sofascore", "team"): "team",
+    ("sofascore", "event"): "match",
+    ("fotmob", "competition"): "competition",
+    ("fotmob", "team"): "team",
+    ("fotmob", "match"): "match",
+    ("whoscored", "tournament"): "competition",
+    ("whoscored", "competition"): "competition",
+    ("whoscored", "team"): "team",
+    ("whoscored", "match"): "match",
+    ("transfermarkt", "wettbewerb"): "competition",
+    ("transfermarkt", "verein"): "team",
+    ("transfermarkt", "spiel"): "match",
+    ("fbref", "competition"): "competition",
+    ("fbref", "team"): "team",
+    ("fbref", "match"): "match",
+}
+
+
+def load_reep_bridge_index(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    release_id: str | None = None,
+    allowed_team_ids: set[tuple[str, str]] | None = None,
+    allowed_match_ids: set[tuple[str, str]] | None = None,
+    allowed_comp_ids: set[tuple[str, str]] | None = None,
+) -> ReepBridgeIndex:
+    """Load competition/team/match Reep bridges from ref_reep_bridge with optional ID scoping."""
+    idx = ReepBridgeIndex(release_id=release_id)
+    where = "WHERE entity_type IN ('competition', 'team', 'match')"
+    params: list[Any] = []
+    if release_id:
+        where += " AND release_id = ?"
+        params.append(release_id)
+    rows = con.execute(
+        f"""
+        SELECT provider, namespace, external_id, reep_id, entity_type
+        FROM ref_reep_bridge
+        {where}
+        ORDER BY provider, namespace, external_id
+        """,
+        params,
+    ).fetchall()
+    for provider, ns, ext_id, reep_id, _etype in rows:
+        mapped = _REEP_PROVIDER_NS.get((str(provider), str(ns)))
+        if mapped is None:
+            continue
+        key = (str(provider), str(ext_id))
+        if mapped == "competition":
+            if allowed_comp_ids is None or key in allowed_comp_ids:
+                idx.competitions.setdefault(key, str(reep_id))
+        elif mapped == "team":
+            if allowed_team_ids is None or key in allowed_team_ids:
+                idx.teams.setdefault(key, str(reep_id))
+        elif mapped == "match":
+            if allowed_match_ids is None or key in allowed_match_ids:
+                idx.matches.setdefault(key, str(reep_id))
+    return idx
