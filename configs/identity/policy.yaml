@@ -1,0 +1,159 @@
+# Canonical policy & numeric thresholds for iceberg.identity.* (Epic #2883, P0 #2884)
+# Every threshold is a single exact number (zero ranges).
+policy_version: "2026-12-26.1"
+algorithm_version: "identity-p0-skeleton-0.1.0"
+
+id_format:
+  scheme: ulid_lowercase_prefixed
+  regex: "^(cmp|clb|tem|sea|phs|mch|plr|ref|mgr|ven)_[0-9a-hjkmnp-tv-z]{26}$"
+  immutable: true
+  never_reuse_ids: true
+  never_derive_from:
+    - name
+    - date_of_birth
+    - min_source_id
+    - cluster_members
+    - external_registry_id
+  prefixes:
+    competition: cmp_
+    club: clb_
+    team: tem_
+    season: sea_
+    season_phase: phs_
+    match: mch_
+    player: plr_
+    referee: ref_
+    manager: mgr_
+    venue: ven_
+
+deterministic_tiebreak_order:
+  - source_system
+  - source_id_type
+  - source_scope
+  - source_id
+
+confidence_tiers:
+  A:
+    label: verified_hard_key
+    publish_default: true
+    strict_consumer_visible: true
+    description: "Verified namespace key, exact manual override, or unambiguously corroborated multi-signal hard key."
+  B:
+    label: high_confidence_auto
+    publish_default: true
+    strict_consumer_visible: true
+    description: "Unambiguous 1-to-1 match lineup/squad link or exact confirmed DOB + name + nationality without conflict."
+  C:
+    label: probabilistic_tail
+    publish_default: true
+    strict_consumer_visible: false
+    description: "Probabilistic tail match (Splink + non-conflicting career overlap). Published with explicit flag; hidden from strict consumers by default."
+  D:
+    label: review_queue_only
+    publish_default: false
+    strict_consumer_visible: false
+    description: "Grey zone or conflicting evidence. Sent to review_item only; stays a separate standalone/provisional entity and blocks nothing."
+
+thresholds:
+  min_candidate_margin: 0.15
+  tier_b_min_probability: 0.995
+  tier_c_min_probability: 0.95
+  tier_d_min_probability: 0.50
+  match_date_window_days: 1
+  clubelo_min_match_signatures: 3
+  team_confirmation_min_match_signatures: 3
+  circuit_breaker_max_existing_merge_share: 0.005
+  input_completeness_max_row_drop_share: 0.05
+  small_stratum_min_auto_links: 600
+  audit_target_precision: 0.995
+  audit_confidence_level: 0.95
+  audit_zero_error_sample_size: 600
+  audit_owner_spot_check_min: 50
+  audit_owner_spot_check_max: 100
+  review_queue_daily_alert_limit: 250
+  weekly_id_stability_target: 0.9999
+
+hard_vetoes:
+  cannot_link_same_match:
+    enabled: true
+    description: "Two distinct player source IDs appearing in the same canonical match cannot merge into one player entity."
+  gender_age_group_isolation:
+    enabled: true
+    description: "Never merge entities across gender (male/female) or incompatible age_group/team_type (first vs reserve vs U21/U19/U17 vs national)."
+  confirmed_dob_conflict:
+    enabled: true
+    exempt_soft_fields:
+      - fbref.birth_year
+    ignore_placeholder_jan1: true
+    description: "Conflicting exact confirmed dates of birth veto auto-merge. FBref birth_year is a soft signal only and never triggers this veto."
+  clubelo_provisional_quarantine:
+    enabled: true
+    provisional_prefix: "~"
+    min_match_signatures_to_promote: 3
+    description: "ClubElo provisional keys (~CC:Name) remain quarantined; stripping ~CC: and name-only matching are forbidden."
+
+within_source_duplicate_policy:
+  default_action: veto_to_review
+  review_reason_code: same_source_duplicate_id
+  allow_auto_merge_same_source: false
+  coexistence_allowed_via:
+    - manual_override_link
+    - verified_source_redirect_with_human_confirmation
+  missing_source_id_behavior: mark_stale
+  never_delete_entity_on_missing_source_id: true
+  description: "Two distinct source_ids from the same (source_system, source_id_type, source_scope) may not auto-merge into one entity. Disappeared source_ids mark the assertion status=stale without deleting the entity."
+
+replay_contract:
+  zero_diff_definition: "Rerunning on identical input slice against persisted identity state yields 0 new entities, 0 new assertions, 0 redirects, 0 status transitions, and 0 decision_log writes."
+  snapshot_strategy: "Copy bounded input slice Parquet with (table_name, snapshot_id, row_count, key_hash) recorded in identity_manifest; never rely solely on Silver snapshot_id survival across CREATE OR REPLACE / DROP+CREATE."
+  refuse_during_silver_rebuild: true
+
+human_decisions_as_raw:
+  append_only_tables:
+    - manual_override
+    - decision_log
+  mutable_queue_tables_with_append_only_decision_log:
+    - review_item
+  never_overwrite_resolved_review_item: true
+  backup_format: jsonl
+  never_overwrite_on_rebuild: true
+  d_tier_blocks_pipeline: false
+
+external_evidence:
+  canonical_id_sources: []
+  reep_v1:
+    role: evidence_and_benchmark_only
+    license: CC0-1.0
+    release_id: "2026-12-18.1"
+    raw_first_replay: true
+    disable_in_audit_ablation: true
+  fpl_id_map:
+    role: local_benchmark_only
+    repo: ChrisMusson/FPL-ID-Map
+    license_status: missing_license_file
+    publish_to_lake: false
+    commit_to_git: false
+    covers_sources:
+      - fpl
+      - opta
+      - fbref
+      - transfermarkt
+      - understat
+      - whoscored
+    not_exam_for:
+      - sofascore
+      - espn
+      - clubelo
+    discrepancy_policy: manual_triage_not_auto_error
+  wikidata:
+    role: deferred_post_p4b
+
+duckdb_resource_budget:
+  memory_limit: "4GB"
+  threads: 4
+  preserve_insertion_order: false
+  spill_dir_dev: ".local/tasks/2884-identity-p0/spill"
+  spill_dir_prod: "/var/lib/dpf/identity/spill"
+  iceberg_read_path: pyiceberg_scan_to_arrow_to_duckdb
+  host_ram_context_gb: 62
+  host_ram_available_approx_gb: 23

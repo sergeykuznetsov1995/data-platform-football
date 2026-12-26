@@ -1,0 +1,22 @@
+{
+  "files": {
+    "bridges.parquet": {
+      "sha256": "2b8d3a046ad54d1d73af13fd8ca072927d66bad84a946c5ca28fb9753f46888c",
+      "size_bytes": 1795
+    },
+    "entities.parquet": {
+      "sha256": "91be115814c65605b62753fb75372ed6255f493ca659f940aa1639123e486fdd",
+      "size_bytes": 1842
+    },
+    "redirects.parquet": {
+      "sha256": "6f0c99535b8a4999c033e922868d522ff5f2e212ad74f5e81f216d23fad85701",
+      "size_bytes": 746
+    }
+  },
+  "license": "CC0-1.0",
+  "release_id": "reep_sample",
+  "role": "evidence_and_benchmark_only",
+  "saved_at_utc": "2026-12-26T12:04:30.695057+00:00",
+  "source": "reep_v1",
+  "source_url": "https://data.reep.football/releases/2026-12-18.1/ (deterministic CI sample)"
+}

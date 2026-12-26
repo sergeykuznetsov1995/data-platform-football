@@ -1,0 +1,110 @@
+# Canonical competition tier, gender, age group, and stratum routing rules (P0 #2884).
+version: "2026-12-26.1"
+
+strata:
+  top_leagues:
+    description: "Tier-1 senior men's domestic leagues (e.g., EPL, La Liga, Bundesliga, Serie A, Ligue 1, Eredivisie, Primeira Liga, etc.)."
+    gate_enabled: true
+    min_auto_links_for_gate: 600
+  lower_leagues:
+    description: "Tier >= 2 senior men's domestic leagues."
+    gate_enabled: true
+    min_auto_links_for_gate: 600
+  youth_reserves:
+    description: "Youth (U23/U21/U19/U17), academy, II/B, and reserve competitions."
+    gate_enabled: true
+    min_auto_links_for_gate: 600
+  women:
+    description: "Women's domestic and international competitions."
+    gate_enabled: true
+    min_auto_links_for_gate: 600
+
+edge_case_tags:
+  - national_team
+  - international_club
+  - cup
+  - friendly
+  - neutral_venue
+  - forfeit
+  - abandoned
+  - postponed
+  - extra_time_or_penalties
+
+known_genders:
+  - male
+  - female
+  - unknown
+
+known_age_groups:
+  - senior
+  - u23
+  - u21
+  - u20
+  - u19
+  - u18
+  - u17
+  - youth
+  - reserve
+  - unknown
+
+known_competition_types:
+  - league
+  - cup
+  - super_cup
+  - international_club
+  - national_team
+  - friendly
+  - unknown
+
+# Keywords used when source metadata omits explicit tier/age/gender flags.
+# Gender and age MUST come from competition metadata first; name heuristics are fallback only.
+age_group_patterns:
+  u23: ["u23", "u-23", "under 23", "under-23"]
+  u21: ["u21", "u-21", "under 21", "under-21", "pl2", "premier league 2"]
+  u20: ["u20", "u-20", "under 20", "under-20"]
+  u19: ["u19", "u-19", "under 19", "under-19", "primavera"]
+  u18: ["u18", "u-18", "under 18", "under-18"]
+  u17: ["u17", "u-17", "under 17", "under-17"]
+  reserve: ["reserve", "reserves", "ii ", " b ", "b-team"]
+  youth: ["youth", "junior", "academy", "juvenil"]
+
+women_patterns:
+  - "women"
+  - "woman"
+  - "wsl"
+  - "frauen"
+  - "feminin"
+  - "féminin"
+  - "femenina"
+  - "femminile"
+  - "liga f"
+  - "nwsl"
+  - "damallsvenskan"
+  - " v "
+  - "(w)"
+
+# Explicit tier overrides for canonical competitions used in P0/P1 stratification.
+competition_tier_overrides:
+  "ENG-Premier League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "ESP-La Liga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "GER-Bundesliga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "ITA-Serie A": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "FRA-Ligue 1": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "NED-Eredivisie": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "POR-Primeira Liga": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "ENG-Championship": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "ENG-League One": {tier: 3, gender: male, age_group: senior, competition_type: league}
+  "ENG-League Two": {tier: 4, gender: male, age_group: senior, competition_type: league}
+  "GER-2. Bundesliga": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "ITA-Serie B": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "ESP-Segunda Division": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "FRA-Ligue 2": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "UEFA-Champions League": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "UEFA-Europa League": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "UEFA-Conference League": {tier: 1, gender: male, age_group: senior, competition_type: international_club}
+  "ENG-FA Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "INT-World Cup": {tier: 1, gender: male, age_group: senior, competition_type: national_team}
+  "ENG-WSL": {tier: 1, gender: female, age_group: senior, competition_type: league}
+  "GER-Frauen-Bundesliga": {tier: 1, gender: female, age_group: senior, competition_type: league}
+  "ESP-Liga F": {tier: 1, gender: female, age_group: senior, competition_type: league}
+  "ENG-Premier League 2": {tier: 1, gender: male, age_group: u21, competition_type: league}

@@ -177,6 +177,7 @@ Thumbs.db
 !configs/**/*.json
 !dags/configs/**/*.json
 !tests/fixtures/**/*.json
+!tests/fixtures/identity/**/*.parquet
 !docker/images/airflow/whoscored-build-provenance-attestation.json
 !docker/images/airflow/whoscored-build-provenance-manifest.json
 
@@ -233,6 +234,9 @@ docs/architecture/*
 !docs/design/
 docs/design/*
 !docs/design/gold-star-schema.md
+!docs/design/identity/
+docs/design/identity/*
+!docs/design/identity/*.md
 scrapers/README.md
 
 # Local ad-hoc SQL (not part of pipeline; only dags/sql/ is tracked)
