@@ -128,6 +128,8 @@ def test_prepare_and_validate_heatmaps_run(tmp_path: Path, monkeypatch):
         run_id="scheduled__2026-12-24T00:30:00+00:00",
         params={},
     )
+    assert default_envs[0]["HEATMAP_SCOPE"] == "all"
+    assert default_envs[0]["HEATMAP_MAX_MATCHES"] == "2000"
     assert default_envs[0]["HEATMAP_WORKERS"] == "3"
     assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "380"
     assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "35"
