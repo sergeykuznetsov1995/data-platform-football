@@ -86,6 +86,9 @@ SHARD_SIZE = "{{ dag_run.conf.get('shard_size', params.shard_size) }}"
 DRY_RUN = "{{ dag_run.conf.get('dry_run', params.dry_run) }}"
 PUBLISH = "{{ dag_run.conf.get('publish', params.publish) }}"
 MAX_BATCHES = "{{ dag_run.conf.get('max_batches', params.max_batches) }}"
+CAMOUFOX_PROFILE = (
+    "{{ dag_run.conf.get('camoufox_profile', params.camoufox_profile) }}"
+)
 
 
 with DAG(
@@ -160,6 +163,16 @@ with DAG(
             minimum=1,
             maximum=BACKFILL_MAX_BATCHES,
             description="Hard ceiling of live batches for one run",
+        ),
+        # Since 22.12.2026 the challenge loops for automation-driven browsers;
+        # the plain-Chromium warm-up passes it (#2877, canary 26.12.2026).
+        "camoufox_profile": Param(
+            "chromium",
+            type="string",
+            description=(
+                "Warm-up launch profile; 'chromium' (default) is the production "
+                "launch, empty selects the legacy Camoufox launch"
+            ),
         ),
     },
     doc_md="""
@@ -351,6 +364,7 @@ with DAG(
             "domain_interval_seconds": DEFAULT_DOMAIN_INTERVAL_SECONDS,
             "max_batches": MAX_BATCHES,
             "deadline_seconds": HISTORY_WAVE_DEADLINE_SECONDS,
+            "camoufox_profile": CAMOUFOX_PROFILE,
         },
         pool=FBREF_SCRAPER_POOL,
         execution_timeout=timedelta(seconds=HISTORY_WAVE_DEADLINE_SECONDS + 5 * 60),

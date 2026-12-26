@@ -1135,3 +1135,27 @@ def test_lock_sensor_forwards_shard_size_to_history_admission(monkeypatch):
     )
     guard.assert_called_once_with(shard_size=25)
     assert acquire.call_args.kwargs["ttl_seconds"] == 190 * 60
+
+
+def test_history_camoufox_profile_renders_from_conf_and_defaults_to_chromium():
+    from jinja2 import StrictUndefined
+    from jinja2.nativetypes import NativeEnvironment
+
+    module = importlib.import_module("dag_fbref_history_controller")
+    settings = module.dag._dag_kwargs
+    params = settings["params"]
+    assert params["camoufox_profile"].default == "chromium"
+
+    env = NativeEnvironment(undefined=StrictUndefined)
+    env.globals.update(settings.get("user_defined_macros") or {})
+    template = env.from_string(
+        module.live_waves._init_kwargs["op_kwargs"]["camoufox_profile"]
+    )
+    defaults = {name: param.default for name, param in params.items()}
+
+    def render(conf):
+        return template.render(dag_run=SimpleNamespace(conf=conf), params=defaults)
+
+    assert render({}) == "chromium"
+    assert render({"camoufox_profile": ""}) == ""
+    assert render({"camoufox_profile": "native"}) == "native"
