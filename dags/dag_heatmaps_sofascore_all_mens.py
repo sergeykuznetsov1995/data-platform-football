@@ -36,13 +36,13 @@ DEFAULT_CHECKPOINT_PATH = "/opt/airflow/runtime/sofascore/all-men/heatmaps-check
 DEFAULT_RUN_ROOT = "/opt/airflow/runtime/sofascore/all-men/heatmaps-runs"
 
 HEATMAP_SCOPES = ("fresh", "top20", "all")
-DEFAULT_SCOPE = "fresh"
+DEFAULT_SCOPE = "all"
 DEFAULT_WORKERS = 3
 DEFAULT_RATE_LIMIT_PER_MINUTE = 380
 DEFAULT_BUDGET_CAP_MB = 35
 DEFAULT_FLUSH_MATCHES = 100
 DEFAULT_MIN_MATCH_AGE_HOURS = 18
-DEFAULT_MAX_MATCHES = 0
+DEFAULT_MAX_MATCHES = 2000
 DEFAULT_MAX_RUNTIME_SECONDS = 5700
 
 # Eight runs/day UTC (00:30, 03:30, 08:30, 10:30, 12:30, 14:30, 16:30, 22:30):

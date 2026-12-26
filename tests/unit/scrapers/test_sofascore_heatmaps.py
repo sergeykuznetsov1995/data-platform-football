@@ -1102,3 +1102,67 @@ def test_heatmap_collection_and_replay_use_dedicated_heatmaps_writer_lock(tmp_pa
     )
     assert replay_summary.matches_completed == 1
     assert calls == ["heatmaps_writer_lock", "heatmaps_writer_lock"]
+
+
+def test_bounded_all_scope_sql_and_cli_forwarding(tmp_path: Path):
+    sql = cli.plan_sql_for_scope(
+        "all",
+        exclude_existing_bronze=True,
+        max_matches=2000,
+        max_match_start_ts=1798000000,
+    )
+    assert "stats_matches AS (" in sql
+    assert "top_matches AS (" in sql
+    assert "LIMIT 2000" in sql
+    assert "CASE WHEN s.season IN ('2026', '2627') THEN 0 ELSE 1 END" in sql
+    assert "s.match_start_ts <= 1798000000" in sql
+    assert "done_matches" in sql
+    assert "AND s.season IN" not in sql
+
+    with pytest.raises(ValueError, match="max_matches"):
+        cli.plan_sql_for_scope("all", max_matches=True)
+    with pytest.raises(ValueError, match="max_matches"):
+        cli.plan_sql_for_scope("all", max_matches=-1)
+    with pytest.raises(ValueError, match="max_match_start_ts"):
+        cli.plan_sql_for_scope("all", max_match_start_ts=True)
+
+    captured_sqls: list[str] = []
+
+    class _FakeManager:
+        def table_exists(self, schema: str, table: str) -> bool:
+            assert (schema, table) == ("bronze", "sofascore_player_heatmaps")
+            return True
+
+        def execute_query(self, query: str):
+            captured_sqls.append(query)
+            return [
+                ("SS-17", "2526", "17", "76986", "17371068", "913654", 1700000000, 35.0, 90.0),
+            ]
+
+    plan_file = tmp_path / "plan_all.json"
+    out_file = tmp_path / "plan_summary.json"
+    rc = cli.run_cli(
+        [
+            "--mode",
+            "plan",
+            "--scope",
+            "all",
+            "--max-matches",
+            "2000",
+            "--plan-file",
+            str(plan_file),
+            "--out",
+            str(out_file),
+        ],
+        trino_manager_factory=_FakeManager,
+    )
+    assert rc == 0
+    assert len(captured_sqls) == 1
+    assert "LIMIT 2000" in captured_sqls[0]
+    assert "stats_matches AS (" in captured_sqls[0]
+    assert "s.match_start_ts <=" in captured_sqls[0]
+    summary = json.loads(out_file.read_text(encoding="utf-8"))
+    assert summary["scope"] == "all"
+    assert summary["matches_planned"] == 1
+    loaded = cli.load_plan_file(plan_file)
+    assert len(loaded) == 1 and loaded[0].match_id == "17371068"

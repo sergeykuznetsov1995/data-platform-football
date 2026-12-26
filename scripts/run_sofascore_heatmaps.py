@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -29,6 +30,7 @@ from scrapers.sofascore.heatmap_worker import (
     run_heatmap_collection,
 )
 from scrapers.sofascore.heatmaps import (
+    DEFAULT_FRESH_SEASONS,
     DEFAULT_MIN_MATCH_AGE_HOURS,
     HEATMAP_BRONZE_TABLE,
     HeatmapCandidate,
@@ -64,10 +66,22 @@ TOP20_TOURNAMENT_IDS: tuple[str, ...] = (
 )
 
 
-def plan_sql_for_scope(scope: str, *, exclude_existing_bronze: bool = False) -> str:
+def plan_sql_for_scope(
+    scope: str,
+    *,
+    exclude_existing_bronze: bool = False,
+    max_matches: Optional[int] = None,
+    max_match_start_ts: Optional[int] = None,
+) -> str:
     """Build a read-only Trino SELECT returning candidate match-player heatmap rows."""
     if scope not in {"fresh", "top20", "all"}:
         raise ValueError(f"Unsupported scope: {scope!r}")
+    if max_matches is not None and (isinstance(max_matches, bool) or not isinstance(max_matches, int) or max_matches < 0):
+        raise ValueError(f"max_matches must be a non-negative integer, got {max_matches!r}")
+    if max_match_start_ts is not None and (
+        isinstance(max_match_start_ts, bool) or not isinstance(max_match_start_ts, int)
+    ):
+        raise ValueError(f"max_match_start_ts must be an integer, got {max_match_start_ts!r}")
 
     scope_where = ""
     if scope == "fresh":
@@ -88,8 +102,13 @@ def plan_sql_for_scope(scope: str, *, exclude_existing_bronze: bool = False) -> 
         done_join = "LEFT JOIN done_matches dm ON dm.match_id = s.match_id"
         done_filter = "AND dm.match_id IS NULL"
 
-    return f"""
-WITH sched AS (
+    age_filter = (
+        f"\n  AND (s.match_start_ts IS NULL OR s.match_start_ts <= {max_match_start_ts})"
+        if max_match_start_ts is not None
+        else ""
+    )
+
+    common_ctes = f"""WITH sched AS (
   SELECT
     CAST(s.game_id AS varchar) AS match_id,
     ARBITRARY(s.league) AS league,
@@ -119,7 +138,57 @@ ev AS (
     BOOL_OR(LOWER(CAST(has_event_player_heat_map AS varchar)) IN ('true', '1', '1.0')) AS ev_hm
   FROM iceberg.bronze.sofascore_events
   GROUP BY id
-){done_cte}
+){done_cte}"""
+
+    if max_matches is not None and max_matches > 0:
+        fresh_sql = ", ".join(f"'{s}'" for s in sorted(DEFAULT_FRESH_SEASONS))
+        return f"""
+{common_ctes},
+stats_matches AS (
+  SELECT DISTINCT match_id
+  FROM iceberg.bronze.sofascore_event_player_stats
+  WHERE minutes_played > 0
+    AND COALESCE(touches, 0) > 0
+),
+top_matches AS (
+  SELECT
+    s.league,
+    s.season,
+    s.source_tournament_id,
+    s.source_season_id,
+    s.match_id,
+    s.match_start_ts
+  FROM sched s
+  LEFT JOIN ev ON ev.match_id = s.match_id
+  {done_join}
+  INNER JOIN stats_matches sm ON sm.match_id = s.match_id
+  WHERE (s.sched_hm OR COALESCE(ev.ev_hm, FALSE))
+    {done_filter}{age_filter}
+  ORDER BY
+    CASE WHEN s.season IN ({fresh_sql}) THEN 0 ELSE 1 END,
+    CASE WHEN s.match_start_ts IS NOT NULL THEN 0 ELSE 1 END,
+    s.match_start_ts DESC,
+    TRY_CAST(s.match_id AS bigint) DESC
+  LIMIT {max_matches}
+)
+SELECT
+  tm.league,
+  tm.season,
+  tm.source_tournament_id,
+  tm.source_season_id,
+  tm.match_id,
+  CAST(p.player_id AS varchar) AS player_id,
+  tm.match_start_ts,
+  CAST(p.touches AS double) AS touches,
+  CAST(p.minutes_played AS double) AS minutes_played
+FROM top_matches tm
+JOIN iceberg.bronze.sofascore_event_player_stats p ON p.match_id = tm.match_id
+WHERE p.minutes_played > 0
+  AND COALESCE(p.touches, 0) > 0
+""".strip()
+
+    return f"""
+{common_ctes}
 SELECT
   s.league,
   s.season,
@@ -135,7 +204,7 @@ LEFT JOIN ev ON ev.match_id = s.match_id
 {done_join}
 JOIN iceberg.bronze.sofascore_event_player_stats p ON p.match_id = s.match_id
 WHERE (s.sched_hm OR COALESCE(ev.ev_hm, FALSE))
-  {done_filter}
+  {done_filter}{age_filter}
   AND p.minutes_played > 0
   AND COALESCE(p.touches, 0) > 0
 """.strip()
@@ -165,9 +234,16 @@ def _load_candidates_from_trino(
     trino_manager: TrinoTableManager,
     *,
     scope: str,
+    max_matches: Optional[int] = None,
+    max_match_start_ts: Optional[int] = None,
 ) -> list[HeatmapCandidate]:
     exclude_existing = trino_manager.table_exists("bronze", HEATMAP_BRONZE_TABLE)
-    sql = plan_sql_for_scope(scope, exclude_existing_bronze=exclude_existing)
+    sql = plan_sql_for_scope(
+        scope,
+        exclude_existing_bronze=exclude_existing,
+        max_matches=max_matches,
+        max_match_start_ts=max_match_start_ts,
+    )
     rows = trino_manager.execute_query(sql)
     candidates: list[HeatmapCandidate] = []
     for row in rows:
@@ -292,7 +368,13 @@ def run_cli(
             _write_summary(args.out, summary)
             return 0
         manager = trino_manager_factory()
-        candidates = _load_candidates_from_trino(manager, scope=args.scope)
+        max_start_ts = int(time.time() - float(args.min_match_age_hours) * 3600.0)
+        candidates = _load_candidates_from_trino(
+            manager,
+            scope=args.scope,
+            max_matches=args.max_matches,
+            max_match_start_ts=max_start_ts,
+        )
         plans = build_match_plans(
             candidates,
             already_done_matches=done_ids,
