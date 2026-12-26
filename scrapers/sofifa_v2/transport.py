@@ -138,6 +138,7 @@ class SoFIFATransport:
 
     def _get_one(self, url: str) -> FetchedResponse:
         self._pace()
+        final_url = url
         if self._http_get is not None:
             status_code, raw_body, headers = self._http_get(url, self.timeout_s)
         else:
@@ -147,6 +148,8 @@ class SoFIFATransport:
             status_code = int(resp.status_code)
             raw_body = bytes(resp.content or b"")
             headers = {str(k): str(v) for k, v in resp.headers.items()}
+            if getattr(resp, "url", None):
+                final_url = str(resp.url)
         self._last_request_at = self._clock_fn()
 
         body = raw_body
@@ -156,7 +159,7 @@ class SoFIFATransport:
         reason = detect_block_or_error_page(int(status_code), body, headers)
         if reason is not None:
             raise SoFIFATransportBlockedError(
-                f"SoFIFA fetch blocked/invalid for {url}: {reason}"
+                f"SoFIFA fetch blocked/invalid for {final_url}: {reason}"
             )
         content_type = None
         for k, v in headers.items():
@@ -164,7 +167,7 @@ class SoFIFATransport:
                 content_type = str(v)
                 break
         return FetchedResponse(
-            url=url,
+            url=final_url,
             status_code=int(status_code),
             body=body,
             headers={str(k): str(v) for k, v in headers.items()},

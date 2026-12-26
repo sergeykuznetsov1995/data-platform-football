@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from scrapers.base.pyiceberg_writer import rows_to_aligned_arrow
 from scrapers.base.raw_pipeline import (
     PlanItem,
     TableBatch,
@@ -22,9 +23,11 @@ from scrapers.sofifa_v2 import (
     PLAYER_TABLE,
     ROSTER_TABLE,
     SQUAD_TABLE,
+    SoFIFAParseError,
     SoFIFARawStore,
     SoFIFAReplayParser,
     SoFIFATransport,
+    TABLE_CONTRACTS,
     TEAM_TABLE,
     parse_leagues_payload,
     parse_player_card_html,
@@ -129,6 +132,42 @@ class TestAllSevenTablesGolden:
         )
         assert [r["league_id"] for r in html_rows] == [13, 16, 78]
         assert all(r["gender"] == "male" for r in html_rows)
+
+        # Ensure "liga f" matches only the women's league, not "Liga FUTVE".
+        boundary_json = (
+            b'{"data":[{"id":1,"name":"Liga FUTVE","country":"Venezuela"},'
+            b'{"id":2,"name":"Liga F","country":"Spain"}]}'
+        )
+        b_rows = parse_leagues_payload(boundary_json, roster_id="270012", lineage=_lineage())
+        assert [r["league_id"] for r in b_rows] == [1]
+
+    def test_empty_or_mismatched_pi_cell_does_not_corrupt_player_id(self):
+        empty_pi = (
+            b'<html><body><table><tbody>'
+            b'<tr><td><a href="/player/12345/test-player/270012/">T. Player</a></td>'
+            b'<td data-col="pi"></td><td data-col="oa"><em>75</em></td></tr>'
+            b'</tbody></table></body></html>'
+        )
+        ps, _ = parse_players_list_html(empty_pi, roster_id="270012", lineage=_lineage())
+        assert ps[0]["player_id"] == 12345
+
+        mismatch_pi = empty_pi.replace(b'data-col="pi"></td>', b'data-col="pi">99999</td>')
+        import pytest
+        with pytest.raises(SoFIFAParseError, match="does not match player URL id"):
+            parse_players_list_html(mismatch_pi, roster_id="270012", lineage=_lineage())
+
+    def test_changelog_blocks_without_roster_links_do_not_collapse(self):
+        html = (
+            b'<html><body>'
+            b'<div class="card"><h5>FC27 Dec 16, 2026</h5><ul><li>Overall rating: 89 -> 90</li></ul></div>'
+            b'<div class="card"><h5>FC27 Nov 3, 2026</h5><ul><li>Overall rating: 88 -> 89</li></ul></div>'
+            b'</body></html>'
+        )
+        rows = parse_player_changelog_html(
+            html, player_id=252371, default_roster_id="270012", lineage=_lineage()
+        )
+        assert len(rows) == 2
+        assert {r["roster_id"] for r in rows} == {"FC27:2026-12-16", "FC27:2026-11-03"}
 
     def test_players_showcol_91_and_4_team_cell_patterns(self):
         players, roles = parse_players_list_html(
@@ -304,6 +343,8 @@ class TestAllSevenTablesGolden:
         live_writer = MagicMock()
 
         def capture_live(rows, spec):
+            # Verify every single produced row aligns cleanly to its PyArrow Bronze schema.
+            rows_to_aligned_arrow(rows, TABLE_CONTRACTS[spec.table].schema)
             live_batches.append(TableBatch(spec=spec, rows=tuple(rows)))
             return MagicMock(skipped_idempotent=False)
 

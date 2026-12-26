@@ -48,21 +48,9 @@ _WEIGHT_RE = re.compile(r"(\d{2,3})\s*kg", re.IGNORECASE)
 _ROLE_RE = re.compile(r"^([A-Z]{2,3})\s+(.+?)\s*(\+\+|\+)?$")
 _ARROW_CHANGE_RE = re.compile(r"^(.*?)\s*(?:→|->)\s*(.*?)$")
 
-_WOMEN_TOKENS = (
-    "women",
-    "woman",
-    "frauen",
-    "féminine",
-    "feminine",
-    "femminile",
-    "femenina",
-    "femenino",
-    "damallsvenskan",
-    "nwsl",
-    "wsl",
-    "arkema",
-    "liga f",
-    "super league women",
+_WOMEN_TOKEN_RE = re.compile(
+    r"\b(?:women|woman|frauen|f[ée]minine|femminile|femenin[ao]|damallsvenskan|nwsl|wsl|arkema|liga\s+f|super\s+league\s+women)\b",
+    re.IGNORECASE,
 )
 
 _PLAYER_INT_FIELDS = frozenset(
@@ -358,10 +346,8 @@ def _classify_league_gender(name: str, explicit_gender: str | None = None) -> st
             return "male"
         if eg in {"female", "women", "f", "w", "1"}:
             return "female"
-    low = name.lower()
-    for token in _WOMEN_TOKENS:
-        if token in low:
-            return "female"
+    if _WOMEN_TOKEN_RE.search(name):
+        return "female"
     return "male"
 
 
@@ -674,20 +660,17 @@ def parse_players_list_html(
                 row["secondary_nationality_id"] = nat_id
                 row["secondary_nationality_name"] = nat_name
 
-        # Position badges inside the player cell.
-        pos_labels = [
-            p for p in (_clean_text(s.text_content()) for s in tr.xpath(".//span[contains(@class,'pos')]")) if p
-        ]
-        # Avoid accidentally capturing bp/cp badges when data-col cells exist elsewhere.
+        # Position badges scoped strictly inside the player cell (avoid leaking bp/cp badges).
         name_td = link.getparent()
-        if name_td is not None:
-            scoped_pos = [
+        pos_labels = (
+            [
                 p
                 for p in (_clean_text(s.text_content()) for s in name_td.xpath(".//span[contains(@class,'pos')]"))
                 if p
             ]
-            if scoped_pos:
-                pos_labels = scoped_pos
+            if name_td is not None
+            else []
+        )
         if pos_labels:
             row["positions"] = ", ".join(pos_labels)
             row["primary_position"] = pos_labels[0]
@@ -734,6 +717,13 @@ def parse_players_list_html(
             if not field_name:
                 continue
             val_text, delta = _extract_cell_value_and_delta(td)
+            if col == "pi":
+                parsed_pi = _parse_int(val_text)
+                if parsed_pi is not None and parsed_pi != pid:
+                    raise SoFIFAParseError(
+                        f"data-col='pi' ({parsed_pi}) does not match player URL id ({pid})"
+                    )
+                continue
             if col == "oa" and delta is not None:
                 row["overall_delta"] = delta
             elif col == "pt" and delta is not None:
@@ -747,11 +737,13 @@ def parse_players_list_html(
             elif field_name in _PLAYER_INT_FIELDS:
                 row[field_name] = _parse_int(val_text)
             elif col in {"ps1", "ps2"}:
-                items = [
-                    t
-                    for t in (_clean_text(n.text_content()) for n in td.xpath(".//span|.//a"))
-                    if t
-                ]
+                items = list(
+                    dict.fromkeys(
+                        t
+                        for t in (_clean_text(n.text_content()) for n in td.xpath(".//span|.//a[not(.//span)]"))
+                        if t
+                    )
+                )
                 row[field_name] = ", ".join(items) if items else val_text
             else:
                 row[field_name] = val_text
@@ -1069,11 +1061,11 @@ def parse_player_changelog_html(
                     block_roster = pm.group(3)
                     break
         if not block_roster:
-            if default_roster_id:
-                block_roster = str(default_roster_id).strip()
-            elif change_date is not None:
+            if change_date is not None:
                 ed_code, _ = _parse_edition_meta(ed_label)
                 block_roster = f"{ed_code}:{change_date.isoformat()}"
+            elif default_roster_id:
+                block_roster = str(default_roster_id).strip()
             else:
                 continue
 
@@ -1348,8 +1340,10 @@ def parse_team_card_html(
             squad_role = "sub"
         elif pos_code == 29:
             squad_role = "reserve"
-        else:
+        elif pos_code is not None:
             squad_role = "starting_xi"
+        else:
+            squad_role = "unknown"
 
         kit_num: int | None = None
         kit_td = tr.xpath("./td[@data-col='cj']")
