@@ -586,6 +586,196 @@ class TestParseMvHistory:
         assert _parse_mv_history({}, '1') == []
         assert _parse_mv_history(None, '1') == []  # type: ignore[arg-type]
 
+    def test_recorded_same_day_duplicate_keeps_latest_point(self):
+        from scrapers.transfermarkt.parsing import reconcile_mv_history_rows
+
+        # Recorded response from player 644580 where two points share the same
+        # midnight epoch x and datum_mw on 21/09/2026 ('-' followed by '€75.0K').
+        payload = {
+            'last_change': '21/09/2026',
+            'list': [
+                {
+                    'x': 1789941600000,
+                    'y': 0,
+                    'mw': '-',
+                    'datum_mw': '21/09/2026',
+                    'verein': 'US Créteil Football',
+                    'age': '30',
+                    'wappen': 'https://img.a.transfermarkt.technology/wappen/profil/2067.png?lm=1789459281',
+                },
+                {
+                    'x': 1789941600000,
+                    'y': 75000,
+                    'mw': '€75.0K',
+                    'datum_mw': '21/09/2026',
+                    'verein': 'US Créteil Football',
+                    'age': '30',
+                    'wappen': 'https://img.a.transfermarkt.technology/wappen/profil/2067.png?lm=1789459281',
+                },
+            ],
+        }
+
+        raw_rows = _parse_mv_history(payload, '644580')
+        assert len(raw_rows) == 2
+
+        rows = reconcile_mv_history_rows(payload['list'], raw_rows)
+
+        assert rows == [{
+            'player_id': '644580',
+            'mv_date': date(2026, 9, 21),
+            'value_eur': 75_000,
+            'is_value_removed': False,
+            'club_id': '2067',
+            'mv_last_change': date(2026, 9, 21),
+            'club_name': 'US Créteil Football',
+            'age': 30,
+            'mv_raw': '€75.0K',
+        }]
+        assert _career_collection_error(
+            'market_value_points', '644580', payload['list'], rows,
+        ) is None
+
+    def test_recorded_same_day_duplicate_passes_core_extract(self):
+        import hashlib
+        import json
+        from scrapers.transfermarkt import core
+
+        payload = {
+            'last_change': '21/09/2026',
+            'list': [
+                {
+                    'x': 1789941600000,
+                    'y': 0,
+                    'mw': '-',
+                    'datum_mw': '21/09/2026',
+                    'verein': 'US Créteil Football',
+                    'age': '30',
+                    'wappen': 'https://img.a.transfermarkt.technology/wappen/profil/2067.png?lm=1789459281',
+                },
+                {
+                    'x': 1789941600000,
+                    'y': 75000,
+                    'mw': '€75.0K',
+                    'datum_mw': '21/09/2026',
+                    'verein': 'US Créteil Football',
+                    'age': '30',
+                    'wappen': 'https://img.a.transfermarkt.technology/wappen/profil/2067.png?lm=1789459281',
+                },
+            ],
+        }
+        body = json.dumps(payload).encode()
+        digest = hashlib.sha256(body).hexdigest()
+        capture = core.SourceCapture(
+            url='https://www.transfermarkt.com/ceapi/marketValueDevelopment/graph/644580',
+            endpoint='market_value_points',
+            body=body,
+            capture_id=digest,
+            body_hash=digest,
+            captured_at='2026-12-26T07:40:03.000000+00:00',
+        )
+        scope = core.ScopeContext(
+            league='FRC',
+            season='2627',
+            scope_id='daily-refresh-FRC-644580',
+            cycle_id='tm-cycle-test',
+            club_id='2067',
+            club_name='US Créteil Football',
+            player_id='644580',
+            edition_id='2026',
+        )
+
+        outcome = core.extract_career_observations(
+            capture,
+            scope,
+            extracted_at='2026-12-26T07:40:03.100000+00:00',
+            universe_version='core-test-universe-v1',
+        )
+
+        assert outcome.status == 'observed_present'
+        assert len(outcome.rows) == 1
+        assert outcome.rows[0]['mv_date'] == '2026-09-21'
+        assert outcome.rows[0]['value_eur'] == 75_000
+        assert outcome.rows[0]['is_value_removed'] is False
+
+    def test_same_day_reverse_order_keeps_later_list_entry(self):
+        from scrapers.transfermarkt.parsing import reconcile_mv_history_rows
+
+        payload = {
+            'last_change': '21/09/2026',
+            'list': [
+                {
+                    'x': 1789941600000, 'y': 75000, 'mw': '€75.0K',
+                    'datum_mw': '21/09/2026', 'verein': 'US Créteil Football',
+                    'age': '30',
+                },
+                {
+                    'x': 1789941600000, 'y': 0, 'mw': '-',
+                    'datum_mw': '21/09/2026', 'verein': 'US Créteil Football',
+                    'age': '30',
+                },
+            ],
+        }
+
+        rows = reconcile_mv_history_rows(
+            payload['list'], _parse_mv_history(payload, '644580'),
+        )
+
+        assert len(rows) == 1
+        assert rows[0]['value_eur'] is None
+        assert rows[0]['is_value_removed'] is True
+        assert rows[0]['mv_raw'] == '-'
+
+    def test_same_day_higher_epoch_wins_regardless_of_list_order(self):
+        from scrapers.transfermarkt.parsing import reconcile_mv_history_rows
+
+        payload = {
+            'list': [
+                {
+                    'x': 1789984800000, 'y': 100000, 'mw': '€100k',
+                    'datum_mw': '21/09/2026', 'verein': 'Club', 'age': '25',
+                },
+                {
+                    'x': 1789941600000, 'y': 75000, 'mw': '€75.0K',
+                    'datum_mw': '21/09/2026', 'verein': 'Club', 'age': '25',
+                },
+            ],
+        }
+
+        rows = reconcile_mv_history_rows(
+            payload['list'], _parse_mv_history(payload, '1'),
+        )
+
+        assert len(rows) == 1
+        assert rows[0]['mv_date'] == date(2026, 9, 21)
+        assert rows[0]['value_eur'] == 100_000
+
+    def test_career_collection_error_still_flags_dropped_or_duplicate_dates(self):
+        source = [
+            {'x': 1789941600000, 'y': 0, 'mw': '-', 'verein': 'A', 'age': '30'},
+            {'x': 1789941600000, 'y': 75000, 'mw': '€75.0K', 'verein': 'A', 'age': '30'},
+            {'x': 1790028000000, 'y': 90000, 'mw': '€90.0K', 'verein': 'A', 'age': '30'},
+        ]
+
+        missing_day_error = _career_collection_error(
+            'market_value_points',
+            '644580',
+            source,
+            [{'player_id': '644580', 'mv_date': date(2026, 9, 21), 'value_eur': 75000}],
+        )
+        assert missing_day_error == '2 distinct source dates (3 source rows) produced 1 parsed rows'
+
+        duplicate_parsed_error = _career_collection_error(
+            'market_value_points',
+            '644580',
+            source,
+            [
+                {'player_id': '644580', 'mv_date': date(2026, 9, 21), 'value_eur': 0},
+                {'player_id': '644580', 'mv_date': date(2026, 9, 21), 'value_eur': 75000},
+            ],
+        )
+        assert duplicate_parsed_error is not None
+        assert 'duplicate parsed natural key' in duplicate_parsed_error
+
 
 class TestParseDates:
     def test_the_day_first_rendering_of_the_com_host_is_understood(self):
