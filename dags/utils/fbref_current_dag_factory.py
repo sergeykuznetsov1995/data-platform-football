@@ -156,12 +156,14 @@ def _scheduled_params() -> dict:
                 "Batch-loop seconds; null selects the UTC window, 0 disables it"
             ),
         ),
+        # Since 22.12.2026 the challenge loops for automation-driven browsers;
+        # the plain-Chromium warm-up passes it (#2877, canary 26.12.2026).
         "camoufox_profile": Param(
-            "",
+            "chromium",
             type="string",
             description=(
-                "Camoufox warm-up launch profile for a manual experiment; "
-                "empty is the production launch"
+                "Warm-up launch profile; 'chromium' (default) is the production "
+                "launch, empty selects the legacy Camoufox launch"
             ),
         ),
     }
