@@ -180,29 +180,31 @@ class SoFIFATransport:
         )
 
     def _load_resumed_page(self, url: str, roster_id: str | None) -> FetchedResponse | None:
-        if self._resume_raw_store is None or not roster_id:
+        if self._resume_raw_store is None or not roster_id or roster_id == "bootstrap":
             return None
         if not self._resume_raw_store.has_url_and_roster(url, roster_id):
             return None
         rec = self._resume_raw_store.load_by_url_and_roster(url, roster_id)
+        is_json = rec.body.lstrip().startswith((b"{", b"["))
         return FetchedResponse(
             url=rec.url,
             status_code=rec.status_code,
             body=rec.body,
             headers={},
             fetched_at=rec.fetched_at,
-            content_type="text/html; charset=utf-8",
+            content_type="application/json" if is_json else "text/html; charset=utf-8",
         )
 
     def fetch(self, item: PlanItem) -> tuple[FetchedResponse, ...]:
         include_gender = item.endpoint in {"rosters", "players_list", "teams_list"}
         scope_roster = str(item.scope.get("roster_id") or "").strip() or None
+        can_resume = item.endpoint != "rosters" and scope_roster != "bootstrap"
         current_url: str | None = force_english_mens_url(
             item.url,
             include_gender_men=include_gender,
         )
         if item.endpoint not in _PAGINATED_ENDPOINTS:
-            resumed = self._load_resumed_page(current_url, scope_roster)
+            resumed = self._load_resumed_page(current_url, scope_roster) if can_resume else None
             if resumed is not None:
                 return (resumed,)
             response = self._get_one(current_url)
@@ -219,7 +221,7 @@ class SoFIFATransport:
                 raise SoFIFATransportError(f"Pagination cycle detected at {current_url}")
             visited_urls.add(current_url)
 
-            resumed = self._load_resumed_page(current_url, scope_roster)
+            resumed = self._load_resumed_page(current_url, scope_roster) if can_resume else None
             from_cache = resumed is not None
             response = resumed if resumed is not None else self._get_one(current_url)
             row_ids = _extract_row_ids(response.body, item.endpoint)

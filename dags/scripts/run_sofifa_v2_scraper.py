@@ -247,6 +247,7 @@ def main(
             raw_store=raw_store,
             writer=active_writer,
             run_id=run_id,
+            cadence=args.cadence,
             entries=receipt_entries,
             roster_id=roster_id,
             replace_roster_scope=args.replace_roster_scope,

@@ -423,3 +423,217 @@ def test_verify_bronze_replay_parity_fails_closed_on_tampered_bronze_row(tmp_pat
             writer=writer,
             batch_id="tamper-check",
         )
+
+
+@pytest.mark.unit
+def test_bootstrap_rosters_refetch_discovers_new_roster_across_runs(tmp_path: Path):
+    raw_store = SoFIFARawStore(tmp_path / "raw")
+    writer = _sql_writer(tmp_path, "boot_fresh")
+    home_v1 = (
+        b'<html><body><div class="dropdown"><a href="/?r=270012&set=true">FC 27 Dec 16, 2026</a></div>'
+        b'<table><tbody><tr><td><a href="/player/1/p/270012/">P1</a></td>'
+        b'<td data-col="oa"><em>80</em></td></tr></tbody></table></body></html>'
+    )
+    home_v2 = (
+        b'<html><body><div class="dropdown">'
+        b'<a href="/?r=270013&set=true">FC 27 Dec 23, 2026</a>'
+        b'<a href="/?r=270012&set=true">FC 27 Dec 16, 2026</a></div>'
+        b'<table><tbody><tr><td><a href="/player/1/p/270013/">P1</a></td>'
+        b'<td data-col="oa"><em>81</em></td></tr></tbody></table></body></html>'
+    )
+    state = {"home": home_v1, "home_hits": 0}
+    leagues_bytes = (FIXTURES / "leagues_api_270012.json").read_bytes()
+    players_bytes = (FIXTURES / "players_showcol_270012.html").read_bytes()
+
+    def http_get(url: str, _timeout: float):
+        path = urlsplit(url).path
+        if path == "/":
+            state["home_hits"] += 1
+            return 200, state["home"], {"Content-Type": "text/html"}
+        if path == "/api/league":
+            return 200, leagues_bytes, {"Content-Type": "application/json"}
+        if path == "/players":
+            return 200, players_bytes, {"Content-Type": "text/html"}
+        return 404, b"not found", {}
+
+    r1 = run_sofifa_collect(
+        raw_store=raw_store,
+        writer=writer,
+        checkpoint_root=tmp_path / "cp",
+        run_id="boot-run-1",
+        http_get=http_get,
+        cadence="list",
+        league_ids=[13],
+        include_changelogs=False,
+        min_interval_s=0.0,
+        jitter_s=0.0,
+        page_step=10,
+    )
+    assert r1.status == "success"
+    assert r1.target_rosters == ["270012"]
+    assert state["home_hits"] == 1
+
+    # Second scheduled run with a new run_id MUST re-fetch homepage and discover 270013.
+    state["home"] = home_v2
+    r2 = run_sofifa_collect(
+        raw_store=raw_store,
+        writer=writer,
+        checkpoint_root=tmp_path / "cp",
+        run_id="boot-run-2",
+        http_get=http_get,
+        cadence="list",
+        league_ids=[13],
+        include_changelogs=False,
+        min_interval_s=0.0,
+        jitter_s=0.0,
+        page_step=10,
+    )
+    assert r2.status == "success"
+    assert r2.target_rosters == ["270013"]
+    assert state["home_hits"] == 2
+
+
+@pytest.mark.unit
+def test_player_role_tier_merge_preserves_card_focus_over_list():
+    from scrapers.sofifa_v2 import consolidate_table_batches
+
+    def _role(tier: str, focus: str | None) -> dict:
+        row = {field.name: None for field in TABLE_CONTRACTS[PLAYER_ROLE_TABLE].schema}
+        row.update(
+            {
+                "roster_id": "270012",
+                "player_id": 252371,
+                "slot": 1,
+                "position_code": "CAM",
+                "role_name": "Shadow Striker",
+                "role_level": "++",
+                "focus": focus,
+                "source_tier": tier,
+                "_source": "sofifa",
+                "_ingested_at": datetime(2026, 12, 26, 12, 0),
+                "_batch_id": tier,
+                "_source_fetched_at": datetime(2026, 12, 26, 12, 0),
+                "raw_uri": f"file:///{tier}",
+                "raw_sha256": ("c" if tier == "card" else "d") * 64,
+                "parser_version": "sofifa-v2.2.0",
+            }
+        )
+        return row
+
+    # Intentionally pass card row BEFORE list row.
+    spec = build_write_spec(PLAYER_ROLE_TABLE, roster_id="270012")
+    consolidated = consolidate_table_batches(
+        [
+            TableBatch(spec, (_role("card", "Attack"),)),
+            TableBatch(spec, (_role("list", None),)),
+        ]
+    )
+    assert len(consolidated) == 1
+    out = consolidated[0].rows[0]
+    assert out["source_tier"] == "card"
+    assert out["focus"] == "Attack"
+
+
+@pytest.mark.unit
+def test_empty_changelog_rejects_soft_404_and_wrong_player_html():
+    from scrapers.sofifa_v2 import SoFIFAParseError
+
+    soft_404 = (
+        b"<html><head><title>Page Not Found | SoFIFA</title></head>"
+        b"<body><h1>404</h1></body></html>"
+    )
+    with pytest.raises(SoFIFAParseError, match="Invalid or unparseable"):
+        parse_player_changelog_html(
+            soft_404,
+            player_id=252371,
+            default_roster_id="270012",
+            lineage=_lineage(),
+        )
+
+    wrong_player = (
+        b'<html><head><title>Other Player | SoFIFA</title>'
+        b'<link rel="canonical" href="https://sofifa.com/player/999999/other/270012/">'
+        b'</head><body><div class="profile"><h1>Other Player</h1></div></body></html>'
+    )
+    with pytest.raises(SoFIFAParseError, match="Invalid or unparseable"):
+        parse_player_changelog_html(
+            wrong_player,
+            player_id=252371,
+            default_roster_id="270012",
+            lineage=_lineage(),
+        )
+
+
+@pytest.mark.unit
+def test_partial_league_collect_succeeds_with_parity_and_restores_transport(tmp_path: Path):
+    writer = _sql_writer(tmp_path, "partial_parity")
+    shared_transport = SoFIFATransport(
+        http_get=_fixture_http_get(),
+        min_interval_s=0.0,
+        jitter_s=0.0,
+        page_step=10,
+    )
+    assert shared_transport._on_page is None
+    assert shared_transport._resume_raw_store is None
+
+    # First partial league run (league 13) into raw store A.
+    r1 = run_sofifa_collect(
+        raw_store=SoFIFARawStore(tmp_path / "raw_a"),
+        writer=writer,
+        checkpoint_root=tmp_path / "cp_a",
+        run_id="part-1",
+        transport=shared_transport,
+        cadence="list",
+        league_ids=[13],
+        include_changelogs=False,
+        verify_parity=True,
+    )
+    assert r1.status == "success", r1.errors
+    assert shared_transport._on_page is None
+    assert shared_transport._resume_raw_store is None
+
+    # Second run adds an extra player in 270012 via upsert and verifies subset parity cleanly.
+    extra = _minimal_player_row("270012", 888888, "SiblingLeague")
+    writer.commit_batch([extra], build_write_spec(PLAYER_TABLE, roster_id="270012", mode="upsert_scope"))
+
+    r2 = run_sofifa_collect(
+        raw_store=SoFIFARawStore(tmp_path / "raw_b"),
+        writer=writer,
+        checkpoint_root=tmp_path / "cp_b",
+        run_id="part-2",
+        transport=shared_transport,
+        cadence="list",
+        league_ids=[14],
+        include_changelogs=False,
+        verify_parity=True,
+    )
+    assert r2.status == "success", r2.errors
+    assert r2.replay_parity_verified is True
+    assert shared_transport._on_page is None
+    assert shared_transport._resume_raw_store is None
+    # Sibling player preserved!
+    ids = {
+        r["player_id"]
+        for r in writer.scan_table(BRONZE_DATABASE, PLAYER_TABLE, row_filter={"roster_id": "270012"}).to_pylist()
+    }
+    assert 888888 in ids
+
+
+@pytest.mark.unit
+def test_consolidate_league_table_isolates_non_target_roster():
+    from scrapers.sofifa_v2 import consolidate_table_batches
+
+    row_27 = {field.name: None for field in TABLE_CONTRACTS[LEAGUE_TABLE].schema}
+    row_27.update({"roster_id": "270012", "league_id": 13, "league_name": "EPL", "gender": "male"})
+    row_26 = {field.name: None for field in TABLE_CONTRACTS[LEAGUE_TABLE].schema}
+    row_26.update({"roster_id": "260046", "league_id": 13, "league_name": "EPL", "gender": "male"})
+
+    batches = consolidate_table_batches(
+        [
+            TableBatch(build_write_spec(LEAGUE_TABLE, roster_id="270012"), (row_27,)),
+            TableBatch(build_write_spec(LEAGUE_TABLE, roster_id="260046"), (row_26,)),
+        ],
+        target_roster_id="270012",
+    )
+    modes = {b.spec.scope_filter["roster_id"]: b.spec.mode for b in batches}
+    assert modes == {"260046": "upsert_scope", "270012": "replace_scope"}

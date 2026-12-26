@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Literal, Mapping, Sequence
 
+import pyarrow as pa
+
 from scrapers.base.atomic_state import atomic_write_json
 from scrapers.base.pyiceberg_writer import (
     DEFAULT_COMPARE_IGNORE_COLUMNS,
@@ -174,7 +176,7 @@ def consolidate_table_batches(
     for table_name, rid in sorted_keys:
         contract = TABLE_CONTRACTS[table_name]
         rows = grouped[(table_name, rid)]
-        if table_name in {PLAYER_TABLE, TEAM_TABLE}:
+        if table_name in {PLAYER_TABLE, TEAM_TABLE, PLAYER_ROLE_TABLE}:
             deduped = _merge_enriched_rows(rows, contract.natural_key)
         else:
             deduped = deduplicate_rows(rows, contract.natural_key, policy="keep_last")
@@ -185,7 +187,7 @@ def consolidate_table_batches(
             mode: Literal["append", "replace_scope", "upsert_scope"] = "upsert_scope"
         elif target_str is not None and rid == target_str and table_name in replace_target_roster_tables:
             mode = "replace_scope"
-        elif target_str is not None and rid != target_str and table_name != LEAGUE_TABLE:
+        elif target_str is not None and rid != target_str:
             mode = "upsert_scope"
         elif contract.write_mode == "replace_scope":
             mode = "replace_scope"
@@ -348,9 +350,18 @@ def verify_bronze_replay_parity(
     roster_id: str | None = None,
     include_bootstrap: bool = True,
     batch_id: str = "sofifa-v2-parity",
+    full_partition_scopes: AbstractSet[tuple[str, str]] | None = None,
+    subset_only: bool = False,
     ignore_columns: Sequence[str] = DEFAULT_COMPARE_IGNORE_COLUMNS,
 ) -> dict[str, dict[str, int]]:
-    """Verify 100% count, natural-key, and canonical row parity between raw store and Bronze."""
+    """Verify 100% count, natural-key, and canonical row parity between raw store and Bronze.
+
+    When ``subset_only=True`` (or when ``full_partition_scopes`` is supplied and a
+    ``(table_name, roster_id)`` pair is not listed as a full replacement), asserts
+    that every replayed natural key is present in Bronze with zero duplicates and
+    an identical canonical payload — without failing on sibling rows added by other
+    leagues or earlier cadences.
+    """
     replay_entries = (
         tuple(entries)
         if entries is not None
@@ -378,6 +389,9 @@ def verify_bronze_replay_parity(
         rid = str(batch.spec.scope_filter["roster_id"])
         contract = TABLE_CONTRACTS[table_name]
         fqn = contract.fqn
+        enforce_full = (not subset_only) and (
+            full_partition_scopes is None or (table_name, rid) in full_partition_scopes
+        )
 
         expected_arrow = rows_to_aligned_arrow(batch.rows, contract.schema)
         bronze_raw = writer.scan_table(
@@ -387,37 +401,55 @@ def verify_bronze_replay_parity(
         )
         bronze_arrow = align_arrow_table_to_schema(bronze_raw, contract.schema)
 
-        if bronze_arrow.num_rows != expected_arrow.num_rows:
-            raise ValueError(
-                f"Replay parity row count mismatch for {fqn} roster_id={rid!r}: "
-                f"bronze={bronze_arrow.num_rows}, replay={expected_arrow.num_rows}"
-            )
-
         bronze_rows = bronze_arrow.to_pylist()
-        bronze_keys = {_normalize_key_tuple(row, contract.natural_key) for row in bronze_rows}
+        bronze_key_list = [_normalize_key_tuple(row, contract.natural_key) for row in bronze_rows]
+        bronze_keys = set(bronze_key_list)
         expected_keys = {_normalize_key_tuple(row, contract.natural_key) for row in batch.rows}
         if len(bronze_keys) != bronze_arrow.num_rows:
             raise ValueError(
                 f"Duplicate natural keys detected in {fqn} roster_id={rid!r}: "
                 f"rows={bronze_arrow.num_rows}, unique_keys={len(bronze_keys)}"
             )
-        if bronze_keys != expected_keys:
-            raise ValueError(
-                f"Replay parity natural key mismatch for {fqn} roster_id={rid!r}: "
-                f"missing={len(expected_keys - bronze_keys)}, "
-                f"extra={len(bronze_keys - expected_keys)}"
-            )
 
-        bronze_canon = _canonical_arrow_rows(bronze_arrow, ignore_columns=ignore_columns)
-        expected_canon = _canonical_arrow_rows(expected_arrow, ignore_columns=ignore_columns)
-        if bronze_canon != expected_canon:
-            raise ValueError(
-                f"Replay parity payload mismatch for {fqn} roster_id={rid!r}"
-            )
+        if enforce_full:
+            if bronze_arrow.num_rows != expected_arrow.num_rows:
+                raise ValueError(
+                    f"Replay parity row count mismatch for {fqn} roster_id={rid!r}: "
+                    f"bronze={bronze_arrow.num_rows}, replay={expected_arrow.num_rows}"
+                )
+            if bronze_keys != expected_keys:
+                raise ValueError(
+                    f"Replay parity natural key mismatch for {fqn} roster_id={rid!r}: "
+                    f"missing={len(expected_keys - bronze_keys)}, "
+                    f"extra={len(bronze_keys - expected_keys)}"
+                )
+            bronze_canon = _canonical_arrow_rows(bronze_arrow, ignore_columns=ignore_columns)
+            expected_canon = _canonical_arrow_rows(expected_arrow, ignore_columns=ignore_columns)
+            if bronze_canon != expected_canon:
+                raise ValueError(
+                    f"Replay parity payload mismatch for {fqn} roster_id={rid!r}"
+                )
+            matched_count = bronze_arrow.num_rows
+        else:
+            missing_keys = expected_keys - bronze_keys
+            if missing_keys:
+                raise ValueError(
+                    f"Replay parity missing keys in {fqn} roster_id={rid!r}: "
+                    f"missing={len(missing_keys)}"
+                )
+            match_indices = [idx for idx, k in enumerate(bronze_key_list) if k in expected_keys]
+            bronze_subset = bronze_arrow.take(pa.array(match_indices, type=pa.int64()))
+            bronze_canon = _canonical_arrow_rows(bronze_subset, ignore_columns=ignore_columns)
+            expected_canon = _canonical_arrow_rows(expected_arrow, ignore_columns=ignore_columns)
+            if bronze_canon != expected_canon:
+                raise ValueError(
+                    f"Replay parity payload mismatch for {fqn} roster_id={rid!r}"
+                )
+            matched_count = len(match_indices)
 
         bucket = summary.setdefault(fqn, {"count": 0, "natural_keys": 0, "rosters": 0})
-        bucket["count"] += bronze_arrow.num_rows
-        bucket["natural_keys"] += len(bronze_keys)
+        bucket["count"] += matched_count
+        bucket["natural_keys"] += len(expected_keys)
         bucket["rosters"] += 1
 
     return summary
@@ -602,13 +634,14 @@ def _build_incremental_transport(
     timeout_s: float,
     max_pages: int,
     page_step: int,
-) -> tuple[SoFIFATransport, bool]:
+) -> tuple[SoFIFATransport, bool, tuple[Any, Any] | None]:
     if transport is not None:
+        saved_state = (transport._on_page, transport._resume_raw_store)
         if transport._on_page is None:
             transport._on_page = lambda item, resp, idx: raw_store.save(item, resp, attempt=idx)
         if transport._resume_raw_store is None:
             transport._resume_raw_store = raw_store
-        return transport, False
+        return transport, False, saved_state
     created = SoFIFATransport(
         http_get=http_get,
         timeout_s=timeout_s,
@@ -619,7 +652,7 @@ def _build_incremental_transport(
         on_page=lambda item, resp, idx: raw_store.save(item, resp, attempt=idx),
         resume_raw_store=raw_store,
     )
-    return created, True
+    return created, True, None
 
 
 def _rows_for_table(batches: Sequence[TableBatch], table_name: str) -> list[dict[str, Any]]:
@@ -677,7 +710,7 @@ def run_sofifa_collect(
 
     ensure_sofifa_tables(writer)
 
-    active_transport, owns_transport = _build_incremental_transport(
+    active_transport, owns_transport, saved_transport_hooks = _build_incremental_transport(
         raw_store=raw_store,
         transport=transport,
         http_get=http_get,
@@ -687,6 +720,7 @@ def run_sofifa_collect(
         max_pages=max_pages,
         page_step=page_step,
     )
+    full_replaced_scopes: set[tuple[str, str]] = set()
 
     try:
         ctx = managed_resource(active_transport) if owns_transport else managed_resource(object())
@@ -786,6 +820,7 @@ def run_sofifa_collect(
                         selected_leagues = all_male_leagues
 
                     if receipt.failed == failed_before_roster:
+                        full_replaced_scopes.add((LEAGUE_TABLE, target_rid))
                         _record_write_results(
                             receipt,
                             commit_sofifa_batches(
@@ -803,6 +838,7 @@ def run_sofifa_collect(
                     team_batches: list[TableBatch] = []
                     discovered_players: list[dict[str, Any]] = []
                     discovered_team_ids: set[int] = set()
+                    list_failed = False
 
                     # 2b. Fast listing cadence (players_list + optional changeLog).
                     if cadence in {"list", "full"}:
@@ -832,6 +868,9 @@ def run_sofifa_collect(
                                 if (is_full_league_scope and not list_failed)
                                 else frozenset()
                             )
+                            if replace_tables:
+                                full_replaced_scopes.add((PLAYER_TABLE, target_rid))
+                                full_replaced_scopes.add((PLAYER_ROLE_TABLE, target_rid))
                             _record_write_results(
                                 receipt,
                                 commit_sofifa_batches(
@@ -937,6 +976,9 @@ def run_sofifa_collect(
                             if (is_full_league_scope and not deep_failed and discovered_team_ids)
                             else frozenset()
                         )
+                        if replace_team_tables:
+                            full_replaced_scopes.add((TEAM_TABLE, target_rid))
+                            full_replaced_scopes.add((SQUAD_TABLE, target_rid))
                         _record_write_results(
                             receipt,
                             commit_sofifa_batches(
@@ -961,6 +1003,7 @@ def run_sofifa_collect(
                                 for srow in _rows_for_table(team_batches, SQUAD_TABLE):
                                     if str(srow.get("roster_id")) == target_rid and srow.get("player_id") is not None:
                                         card_player_ids.add(int(srow["player_id"]))
+                            failed_before_cards = receipt.failed
                             if card_player_ids:
                                 pcard_plan = plan_deep_cards(
                                     target_rid,
@@ -979,7 +1022,24 @@ def run_sofifa_collect(
                                             executed_entries=executed_entries,
                                         )
                                     )
-                            if player_batches:
+                            cards_failed = receipt.failed > failed_before_cards
+                            if cadence == "full" and is_full_league_scope and not list_failed and not cards_failed:
+                                full_replaced_scopes.add((PLAYER_TABLE, target_rid))
+                                full_replaced_scopes.add((PLAYER_ROLE_TABLE, target_rid))
+                                _record_write_results(
+                                    receipt,
+                                    commit_sofifa_batches(
+                                        player_batches,
+                                        writer,
+                                        batch_id=batch_id,
+                                        ensure_tables=False,
+                                        target_roster_id=target_rid,
+                                        replace_target_roster_tables={PLAYER_TABLE, PLAYER_ROLE_TABLE},
+                                        enforce_empty_guard_tables={PLAYER_TABLE},
+                                        min_replace_ratio=min_replace_ratio,
+                                    ),
+                                )
+                            elif player_batches:
                                 _record_write_results(
                                     receipt,
                                     commit_sofifa_batches(
@@ -1012,6 +1072,7 @@ def run_sofifa_collect(
                 writer=writer,
                 entries=ordered_entries,
                 batch_id=batch_id,
+                full_partition_scopes=frozenset(full_replaced_scopes),
             )
             receipt.replay_parity = parity
             receipt.replay_parity_verified = True
@@ -1030,6 +1091,9 @@ def run_sofifa_collect(
             )
         )
         receipt.entries = [_serialize_entry(entry) for entry in ordered_entries]
+    finally:
+        if saved_transport_hooks is not None and transport is not None:
+            transport._on_page, transport._resume_raw_store = saved_transport_hooks
 
     receipt.finished_at = _utc_now_iso()
     if report_path is not None:
@@ -1042,6 +1106,7 @@ def run_sofifa_replay(
     raw_store: SoFIFARawStore,
     writer: PyIcebergBronzeWriter,
     run_id: str,
+    cadence: Cadence = "list",
     entries: Sequence[ReplayEntry] | None = None,
     roster_id: str | None = None,
     replace_roster_scope: bool = False,
@@ -1056,6 +1121,7 @@ def run_sofifa_replay(
         action="replay",
         status="running",
         run_id=run_id,
+        cadence=cadence,
         verify_parity_requested=verify_parity,
     )
 
