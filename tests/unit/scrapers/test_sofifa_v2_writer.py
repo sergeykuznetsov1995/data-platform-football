@@ -89,6 +89,9 @@ def _fixture_http_get(calls: list[str] | None = None):
         if path == "/api/league":
             return 200, leagues_bytes, {"Content-Type": "application/json"}
         if path == "/players":
+            q = dict(parse_qsl(urlsplit(url).query))
+            if q.get("r") == "270013":
+                return 200, players_bytes.replace(b"/270012/", b"/270013/"), {"Content-Type": "text/html"}
             return 200, players_bytes, {"Content-Type": "text/html"}
         if path == "/teams":
             return 200, teams_list_bytes, {"Content-Type": "text/html"}
@@ -458,6 +461,9 @@ def test_bootstrap_rosters_refetch_discovers_new_roster_across_runs(tmp_path: Pa
         if path == "/api/league":
             return 200, leagues_bytes, {"Content-Type": "application/json"}
         if path == "/players":
+            q = dict(parse_qsl(urlsplit(url).query))
+            if q.get("r") == "270013":
+                return 200, players_bytes.replace(b"/270012/", b"/270013/"), {"Content-Type": "text/html"}
             return 200, players_bytes, {"Content-Type": "text/html"}
         return 404, b"not found", {}
 
