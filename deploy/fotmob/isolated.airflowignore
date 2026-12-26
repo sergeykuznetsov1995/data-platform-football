@@ -80,3 +80,7 @@
 # v2.15 (25.12.2026, #2867): новый чужой для изолята FotMob даг — dag_transform_whoscored_silver
 # (Silver WhoScored Charter §8, живёт на общем scheduler, не в изоляте). Дописано append-ом.
 ^dag_transform_whoscored_silver\.py$
+
+# v2.16 (26.12.2026, #2899): новый чужой для изолята FotMob даг — dag_ingest_sofifa_v2
+# (SoFIFA v2 Bronze, paused-on-create, живёт на общем scheduler, не в изоляте). Дописано append-ом.
+^dag_ingest_sofifa_v2\.py$

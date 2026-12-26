@@ -63,12 +63,17 @@ class SoFIFACheckpointStore:
         *,
         run_id: str,
         roster_id: str,
+        flush_every: int = 1,
     ) -> None:
+        if isinstance(flush_every, bool) or int(flush_every) < 1:
+            raise ValueError("flush_every must be >= 1")
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.run_id = validate_path_segment(str(run_id).strip(), name="run_id")
         self.roster_id = validate_path_segment(str(roster_id).strip(), name="roster_id")
+        self.flush_every = int(flush_every)
         self.path = safe_join_under(self.root, self.roster_id, f"{self.run_id}.json")
+        self._dirty_ops = 0
         self._record = self._load_or_init()
 
     def _load_or_init(self) -> CheckpointRecord:
@@ -106,7 +111,13 @@ class SoFIFACheckpointStore:
     def save(self) -> Path:
         self._record.updated_at = _utc_now_iso()
         atomic_write_json(self.path, self._record.to_dict())
+        self._dirty_ops = 0
         return self.path
+
+    def flush(self) -> Path | None:
+        if self._dirty_ops <= 0:
+            return None
+        return self.save()
 
     def mark_completed(self, item: PlanItem, capture_ids: Sequence[str]) -> None:
         ids = tuple(str(cid) for cid in capture_ids)
@@ -119,10 +130,13 @@ class SoFIFACheckpointStore:
             "metadata": dict(item.metadata),
         }
         self._record.failed.pop(item.item_id, None)
-        self.save()
+        self._dirty_ops += 1
+        if self._dirty_ops >= self.flush_every:
+            self.save()
 
     def mark_failed(self, item_id: str, error: str) -> None:
         self._record.failed[item_id] = str(error)
+        self._dirty_ops += 1
         self.save()
 
     def to_replay_entries(self) -> tuple[ReplayEntry, ...]:
@@ -167,28 +181,31 @@ def run_collect_with_checkpoints(
     skipped_tables = 0
     failed = 0
 
-    for item in pending:
-        sub_report = run_collect(
-            (item,),
-            transport=transport,
-            raw_store=raw_store,
-            parser=parser,
-            writer=writer,
-            write_lock=write_lock,
-        )
-        fetched += sub_report.fetched
-        raw_saved += sub_report.raw_saved
-        parsed += sub_report.parsed
-        committed_tables += sub_report.committed_tables
-        skipped_tables += sub_report.skipped_idempotent_tables
-        failed += sub_report.failed
-        all_outcomes.extend(sub_report.items)
+    try:
+        for item in pending:
+            sub_report = run_collect(
+                (item,),
+                transport=transport,
+                raw_store=raw_store,
+                parser=parser,
+                writer=writer,
+                write_lock=write_lock,
+            )
+            fetched += sub_report.fetched
+            raw_saved += sub_report.raw_saved
+            parsed += sub_report.parsed
+            committed_tables += sub_report.committed_tables
+            skipped_tables += sub_report.skipped_idempotent_tables
+            failed += sub_report.failed
+            all_outcomes.extend(sub_report.items)
 
-        for outcome in sub_report.items:
-            if outcome.status in {"committed", "skipped_idempotent"}:
-                checkpoint_store.mark_completed(item_by_id[outcome.item_id], outcome.capture_ids)
-            else:
-                checkpoint_store.mark_failed(outcome.item_id, outcome.error or outcome.status)
+            for outcome in sub_report.items:
+                if outcome.status in {"committed", "skipped_idempotent"}:
+                    checkpoint_store.mark_completed(item_by_id[outcome.item_id], outcome.capture_ids)
+                else:
+                    checkpoint_store.mark_failed(outcome.item_id, outcome.error or outcome.status)
+    finally:
+        checkpoint_store.flush()
 
     report = PipelineReport(
         mode="collect",

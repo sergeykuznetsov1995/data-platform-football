@@ -12,7 +12,7 @@
 ^utils/
 ^dag_(accept|backup|bootstrap|canary|collect|e3|iceberg|master|orchestrate|proxy|refresh|reparse|replay|sofascore|superset|trigger)_
 ^dag_backfill_(fbref|fotmob|sofascore_all_mens|understat|whoscored)\.py$
-^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofascore|sofifa|understat|whoscored)\.py$
+^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofascore|sofifa|sofifa_v2|understat|whoscored)\.py$
 ^dag_transform_(capology|clubelo|e3|e4|espn|fbref|fotmob|sofascore|sofifa|whoscored|xref)[_.]
 ^dag_fbref_history_controller\.py$
 ^dag_fbref_stage_janitor\.py$

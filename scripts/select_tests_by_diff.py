@@ -71,6 +71,7 @@ KNOWN_SOURCES: tuple[str, ...] = (
     "matchhistory",
     "sofascore",
     "sofifa",
+    "sofifa_v2",
     "transfermarkt",
     "understat",
     "whoscored",
@@ -85,10 +86,13 @@ CROSS_SOURCE_SHARED_MODULES: dict[str, str] = {
 
 # Sources whose scraper modules share tightly coupled unit/PyIceberg/golden-fixture
 # tests and fit in a fast focused run (<1 min on xdist).
-SOURCE_WIDE_SCRAPERS: frozenset[str] = frozenset({"whoscored"})
+SOURCE_WIDE_SCRAPERS: frozenset[str] = frozenset({"sofifa_v2", "whoscored"})
 
 # Cross-named unit tests that directly import or verify specific modules.
 MODULE_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
+    "scrapers/sofifa_v2/contracts.py": (
+        "tests/unit/scripts/test_coverage_report.py",
+    ),
     "scrapers/whoscored/catalog.py": (
         "tests/unit/scripts/test_coverage_report.py",
     ),
@@ -125,7 +129,7 @@ CONFIG_EXTRA_TESTS: dict[str, tuple[str, ...]] = {
 
 
 def _source_prefix(name: str) -> str | None:
-    for src in KNOWN_SOURCES:
+    for src in sorted(KNOWN_SOURCES, key=len, reverse=True):
         if name == src or name.startswith(f"{src}_"):
             return src
     return None

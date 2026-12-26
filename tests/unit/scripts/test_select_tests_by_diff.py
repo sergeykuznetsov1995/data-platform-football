@@ -807,3 +807,47 @@ def test_identity_paths_map_to_identity_unit_tests(identity_path):
     assert verdict == 'list'
     assert 'tests/unit/identity/test_identity_contracts_and_ddl.py' in payload
     assert 'tests/unit/identity/test_identity_walking_skeleton.py' in payload
+
+
+def test_sofifa_v2_modules_fixtures_dag_and_runner_map_cleanly_without_legacy_bleed():
+    available = [
+        *AVAILABLE,
+        'tests/unit/dags/test_dag_ingest_sofifa.py',
+        'tests/unit/dags/test_dag_ingest_sofifa_v2.py',
+        'tests/unit/scrapers/test_run_sofifa_scraper.py',
+        'tests/unit/scrapers/test_run_sofifa_v2_scraper.py',
+        'tests/unit/scrapers/test_sofifa_scraper.py',
+        'tests/unit/scrapers/test_sofifa_v2_contracts.py',
+        'tests/unit/scrapers/test_sofifa_v2_parsers.py',
+        'tests/unit/scrapers/test_sofifa_v2_writer.py',
+        'tests/unit/scripts/test_coverage_report.py',
+    ]
+
+    # Source-wide v2 modules select all sofifa_v2 tests without legacy sofifa bleed.
+    for path in (
+        'scrapers/sofifa_v2/writer.py',
+        'scrapers/sofifa_v2/parsers.py',
+        'tests/fixtures/sofifa_v2/fc27_home_270012.html.gz',
+    ):
+        verdict, payload = mod.select_tests([path], available)
+        assert verdict == 'list', path
+        assert 'tests/unit/scrapers/test_sofifa_v2_writer.py' in payload
+        assert 'tests/unit/scrapers/test_sofifa_v2_contracts.py' in payload
+        assert 'tests/unit/scrapers/test_sofifa_scraper.py' not in payload
+        assert 'tests/unit/dags/test_dag_ingest_sofifa.py' not in payload
+
+    _, contracts_payload = mod.select_tests(['scrapers/sofifa_v2/contracts.py'], available)
+    assert 'tests/unit/scripts/test_coverage_report.py' in contracts_payload
+
+    verdict_dag, payload_dag = mod.select_tests(['dags/dag_ingest_sofifa_v2.py'], available)
+    assert verdict_dag == 'list'
+    assert payload_dag == ['tests/unit/dags/test_dag_ingest_sofifa_v2.py']
+
+    verdict_runner, payload_runner = mod.select_tests(['dags/scripts/run_sofifa_v2_scraper.py'], available)
+    assert verdict_runner == 'list'
+    assert payload_runner == ['tests/unit/scrapers/test_run_sofifa_v2_scraper.py']
+
+    # Legacy sofifa mapping remains intact (word-boundary prefix may also include v2 DAG).
+    verdict_legacy, payload_legacy = mod.select_tests(['dags/dag_ingest_sofifa.py'], available)
+    assert verdict_legacy == 'list'
+    assert 'tests/unit/dags/test_dag_ingest_sofifa.py' in payload_legacy

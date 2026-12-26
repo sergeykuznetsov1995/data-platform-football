@@ -164,6 +164,7 @@ class SecondarySource:
     scope_label: str
     scope_expr: str
     identity: str | None = None
+    fallback: tuple[str, str, str] | None = None
 
 
 SECONDARY_SOURCES = (
@@ -172,7 +173,17 @@ SECONDARY_SOURCES = (
     SecondarySource("Understat", "understat_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("ClubElo", "clubelo_rank_snapshot", "дат рейтинга", "CAST(rating_date AS varchar)",
                     identity="src_clubelo"),
-    SecondarySource("SoFIFA", "sofifa_player_ratings", "изданий FIFA", "CAST(fifa_edition AS varchar)"),
+    SecondarySource(
+        "SoFIFA",
+        "sofifa_player",
+        "ростеров FIFA",
+        "CAST(roster_id AS varchar)",
+        fallback=(
+            "sofifa_player_ratings",
+            "изданий FIFA (legacy)",
+            "CAST(fifa_edition AS varchar)",
+        ),
+    ),
     SecondarySource("MatchHistory", "matchhistory_results", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
 )
 SECONDARY_COLUMNS = ("rows", "scopes", "last_ingested_at")
@@ -343,6 +354,15 @@ def _error(exc: Exception) -> str:
     return " ".join(str(text).split())[:160]
 
 
+def _is_missing_table_error(exc: Exception) -> bool:
+    text = _error(exc).lower()
+    return (
+        "table_not_found" in text
+        or "does not exist" in text
+        or "no such table" in text
+    )
+
+
 def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path | None = SOFASCORE_SNAPSHOT,
                      git_sha: str | None = None, now: datetime | None = None,
                      include_fotmob: bool = False) -> dict:
@@ -384,6 +404,21 @@ def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path |
                                                   "scopes": _int(row["scopes"]),
                                                   "last_ingested_at": row["last_ingested_at"]}
         except Exception as exc:  # noqa: BLE001
+            if source.fallback is not None and _is_missing_table_error(exc):
+                fb_table, fb_label, fb_expr = source.fallback
+                fb_source = SecondarySource(
+                    source.name, fb_table, fb_label, fb_expr, identity=source.identity
+                )
+                fb_base = {"table": f"bronze.{fb_table}", "scope_label": fb_label}
+                try:
+                    row = _run_trino(run, secondary_sql(fb_source), SECONDARY_COLUMNS, identity=fb_source.identity)[0]
+                    snapshot["secondary"][source.name] = {**fb_base, "rows": _int(row["rows"]),
+                                                          "scopes": _int(row["scopes"]),
+                                                          "last_ingested_at": row["last_ingested_at"]}
+                    continue
+                except Exception as fb_exc:  # noqa: BLE001
+                    snapshot["secondary"][source.name] = {**fb_base, "error": _error(fb_exc)}
+                    continue
             snapshot["secondary"][source.name] = {**base, "error": _error(exc)}
     return snapshot
 

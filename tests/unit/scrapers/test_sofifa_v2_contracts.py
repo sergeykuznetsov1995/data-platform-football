@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pyarrow as pa
 import pytest
 
 from scrapers.sofifa_v2 import (
     ALL_91_SHOW_COLS,
+    ALL_TABLE_NAMES,
     BRONZE_DATABASE,
     LEAGUE_TABLE,
     PARSER_VERSION,
@@ -20,6 +24,7 @@ from scrapers.sofifa_v2 import (
     TABLE_CONTRACTS,
     TEAM_LIST_SHOW_COLS,
     TEAM_TABLE,
+    arrow_schema_to_trino_columns,
     build_write_spec,
 )
 
@@ -95,3 +100,23 @@ class TestSoFIFAV2Contracts:
             build_write_spec("sofifa_players", roster_id="270012")
         with pytest.raises(ValueError, match="roster_id must not be empty"):
             build_write_spec(PLAYER_TABLE, roster_id="  ")
+
+    def test_bronze_schemas_json_matches_all_7_pyarrow_contracts(self):
+        schemas_path = Path(__file__).resolve().parents[2] / "fixtures" / "bronze_schemas.json"
+        payload = json.loads(schemas_path.read_text(encoding="utf-8"))
+        tables = payload["tables"]
+
+        for name in ALL_TABLE_NAMES:
+            key = f"bronze.{name}"
+            assert key in tables, f"Missing {key} in bronze_schemas.json"
+            assert tables[key]["columns"] == arrow_schema_to_trino_columns(TABLE_CONTRACTS[name].schema), key
+
+        for legacy in (
+            "bronze.sofifa_players",
+            "bronze.sofifa_teams",
+            "bronze.sofifa_player_ratings",
+            "bronze.sofifa_team_ratings",
+            "bronze.sofifa_versions",
+            "bronze.sofifa_leagues",
+        ):
+            assert legacy in tables, f"Legacy table {legacy} must remain until Wave 4.3"
