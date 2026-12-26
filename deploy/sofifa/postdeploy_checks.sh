@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Read-only приёмка изолированного контура SoFIFA v2 (Epic #2868, Wave 3).
+# Приёмка изолированного контура SoFIFA v2 (Epic #2868, Wave 3).
+# Только чтение (плюс мгновенный write-probe файл, удаляемый сразу в logs/raw/checkpoints).
 # Код выхода 1, если хоть одна проверка не сошлась.
 # Использование: bash deploy/sofifa/postdeploy_checks.sh [release-root]
 set -uo pipefail
@@ -40,7 +41,11 @@ echo "== 0. Дерево: $RELEASE =="
 [ "$(stat -c %a "$RELEASE" 2>/dev/null)" = 755 ] && ok "права 755" || fail "права дерева не 755"
 head=$(git -C "$RELEASE" --no-optional-locks rev-parse HEAD 2>/dev/null)
 [ -n "$head" ] && ok "HEAD ${head:0:8}" || fail "HEAD не читается"
-[ -z "$(git -C "$RELEASE" --no-optional-locks status --porcelain 2>/dev/null)" ] && ok "дерево чистое" || fail "в дереве правки"
+if status_out=$(git -C "$RELEASE" --no-optional-locks status --porcelain 2>/dev/null); then
+  [ -z "$status_out" ] && ok "дерево чистое" || fail "в дереве правки"
+else
+  fail "git status не выполнился в $RELEASE"
+fi
 [ "${SOFIFA_RELEASE_ROOT:-}" = "$RELEASE" ] && ok "env-файл указывает на это дерево" || fail "env-файл указывает на '${SOFIFA_RELEASE_ROOT:-}'"
 
 echo "== 1. Контейнеры, сети, монты, zero-proxy/zero-trino =="
@@ -82,7 +87,7 @@ for sub in logs raw checkpoints; do
   d="$RUNTIME/$sub"
   [ -d "$d" ] && [ ! -L "$d" ] && ok "$d есть" || fail "нет каталога $d"
   [ "$(stat -c %u "$d" 2>/dev/null)" = "50000" ] && ok "$d владелец uid 50000" || fail "$d владелец не uid 50000"
-  timeout -k 5 30 docker exec "$SCHED" sh -c "t=/opt/airflow/$sub/.postdeploy-write-probe; : > \"\$t\" && rm -f \"\$t\"" \
+  timeout -k 5 30 docker exec -u 50000 "$SCHED" sh -c "t=/opt/airflow/$sub/.postdeploy-write-probe; : > \"\$t\" && rm -f \"\$t\"" \
     && ok "/opt/airflow/$sub доступен на запись uid 50000" || fail "/opt/airflow/$sub не пишется uid 50000"
 done
 

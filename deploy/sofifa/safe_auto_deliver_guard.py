@@ -31,11 +31,11 @@ _DANGEROUS_DIFF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "proxy_or_trino_leak",
-        re.compile(r"\b(?:TRINO_HOST|TRINO_USER|TRINO_PASSWORD|FLARESOLVERR_URL|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)\b"),
+        re.compile(
+            r"\b(?:TRINO_[A-Z0-9_]*|FLARESOLVERR[A-Z0-9_]*|PROXY_FILTER[A-Z0-9_]*|PROXY_POOL_JSON|(?:HTTP|HTTPS|ALL|SOCKS|SOCKS5|SOFIFA)_PROXY(?:_[A-Z0-9_]*)?)\b",
+            re.IGNORECASE,
+        ),
     ),
-)
-_CONTRACTS_SCHEMA_RE = re.compile(
-    r"\b(?:TABLE_CONTRACTS|PARTITION_SPEC|ROSTER_SCHEMA|LEAGUE_SCHEMA|PLAYER_SCHEMA|PLAYER_ROLE_SCHEMA|PLAYER_CHANGELOG_SCHEMA|TEAM_SCHEMA|SQUAD_SCHEMA)\b"
 )
 
 
@@ -115,16 +115,10 @@ def classify_diff(
         reasons.append(f"shared_core_change: {p}")
 
     for p in source_paths:
-        if p.startswith("deploy/sofifa/") and (
-            p.endswith(".compose.yaml")
-            or p in {
-                "deploy/sofifa/sofifa.env.example",
-                "deploy/sofifa/deploy.sh",
-                "deploy/sofifa/freeze_release.sh",
-                "deploy/sofifa/.airflowignore",
-            }
-        ):
+        if p.startswith("deploy/sofifa/") and p != "deploy/sofifa/README.md":
             reasons.append(f"deploy_recipe_or_env_change: {p}")
+        elif p == "scrapers/sofifa_v2/contracts.py":
+            reasons.append(f"contract_schema_change: {p}")
 
     per_file_lines = _split_diff_by_file(diff_text)
     relevant_files = set(source_paths) | set(shared_paths)
@@ -136,8 +130,6 @@ def classify_diff(
         for label, pattern in _DANGEROUS_DIFF_PATTERNS:
             if pattern.search(joined):
                 reasons.append(f"{label}: {fpath}")
-        if fpath == "scrapers/sofifa_v2/contracts.py" and _CONTRACTS_SCHEMA_RE.search(joined):
-            reasons.append(f"contract_schema_change: {fpath}")
 
     dedup_reasons = sorted(set(reasons))
     verdict = "NEEDS_OWNER" if dedup_reasons else "AUTO_SAFE"

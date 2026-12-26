@@ -221,12 +221,19 @@ def test_env_sh_strict_loader_and_clean_env_check(tmp_path: Path) -> None:
     )
     assert rejected.returncode == 2
 
-    # sofifa_clean_env_ok catches both proxy and Trino env vars.
+    # sofifa_clean_env_ok catches broader proxy and Trino env vars (incl. lowercase/socks/TRINO_URL).
     log_file = tmp_path / "docker.log"
     fake_env = _install_fake_docker(
         tmp_path / "bin_bad",
         log_file,
-        container_env="AIRFLOW__CORE__EXECUTOR=LocalExecutor\nTRINO_USER=src_sofifa\nHTTPS_PROXY=http://p:8080\n",
+        container_env=(
+            "AIRFLOW__CORE__EXECUTOR=LocalExecutor\n"
+            "TRINO_URL=http://t:8080\n"
+            "flaresolverr_url=http://fs:8191\n"
+            "SOCKS_PROXY=socks5://p:1080\n"
+            "SOFIFA_PROXY_URL=http://p:8080\n"
+            "HTTPS_PROXY=http://p:8080\n"
+        ),
     )
     res_bad = subprocess.run(
         ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_clean_env_ok sofifa-airflow-scheduler'],
@@ -236,8 +243,22 @@ def test_env_sh_strict_loader_and_clean_env_check(tmp_path: Path) -> None:
     )
     assert res_bad.returncode == 0
     assert res_bad.stdout.strip() == "0"
-    assert "TRINO_USER" in res_bad.stderr
-    assert "HTTPS_PROXY" in res_bad.stderr
+    for leaked in ("TRINO_URL", "flaresolverr_url", "SOCKS_PROXY", "SOFIFA_PROXY_URL", "HTTPS_PROXY"):
+        assert leaked in res_bad.stderr, res_bad.stderr
+
+    # sofifa_set_env_var handles '#', '&', and '\\' safely and preserves 0600 mode.
+    special_env = tmp_path / "special.env"
+    special_env.write_text("SOFIFA_RELEASE_ROOT=/old\nSOFIFA_NOTE=keep\n", encoding="utf-8")
+    special_env.chmod(0o600)
+    special_val = r"/opt/sofifa/rel#1&a\b"
+    set_res = subprocess.run(
+        ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; sofifa_set_env_var "$1" SOFIFA_RELEASE_ROOT "$2"', "x", str(special_env), special_val],
+        capture_output=True,
+        text=True,
+    )
+    assert set_res.returncode == 0, set_res.stderr
+    assert f"SOFIFA_RELEASE_ROOT={special_val}" in special_env.read_text(encoding="utf-8")
+    assert oct(special_env.stat().st_mode & 0o777) == "0o600"
 
     fake_clean = _install_fake_docker(tmp_path / "bin_ok", log_file)
     res_ok = subprocess.run(
@@ -358,7 +379,7 @@ def test_deploy_sh_happy_path_busy_and_env_leak_rejection(tmp_path: Path) -> Non
     assert "up -d --no-deps --force-recreate airflow-scheduler" in docker_calls
     assert "airflow pools set ingest_scraper_pool 1" in docker_calls
 
-    # Leaked proxy env -> exit 6.
+    # Leaked proxy env -> exit 6 AND SOFIFA_RELEASE_ROOT reverted to prior value.
     fake_leak = _install_fake_docker(
         tmp_path / "bin_leak",
         log_file,
@@ -368,6 +389,11 @@ def test_deploy_sh_happy_path_busy_and_env_leak_rejection(tmp_path: Path) -> Non
         runtime_dir=str(runtime),
         container_env="ALL_PROXY=socks5://bad:1080\n",
     )
+    # Seed env_file back to old_rel to verify revert on rc=6.
+    env_file.write_text(
+        env_file.read_text(encoding="utf-8").replace(f"SOFIFA_RELEASE_ROOT={new_rel}", f"SOFIFA_RELEASE_ROOT={old_rel}"),
+        encoding="utf-8",
+    )
     rc_leak = subprocess.run(
         ["bash", str(new_rel / "deploy/sofifa/deploy.sh"), str(new_rel)],
         env={**fake_leak, "SOFIFA_ENV_FILE": str(env_file)},
@@ -375,6 +401,7 @@ def test_deploy_sh_happy_path_busy_and_env_leak_rejection(tmp_path: Path) -> Non
         text=True,
     )
     assert rc_leak.returncode == 6, rc_leak.stdout + rc_leak.stderr
+    assert f"SOFIFA_RELEASE_ROOT={old_rel}" in env_file.read_text(encoding="utf-8")
 
 
 @pytest.mark.unit
@@ -401,6 +428,7 @@ def test_postdeploy_checks_detects_clean_and_drift(tmp_path: Path) -> None:
         text=True,
     )
     assert res_ok.returncode == 0, res_ok.stdout + res_ok.stderr
+    assert "docker exec -u 50000 sofifa-airflow-scheduler" in log_file.read_text(encoding="utf-8")
 
     # dp-backend network attached -> exit 1.
     fake_bad_net = _install_fake_docker(
@@ -420,6 +448,17 @@ def test_postdeploy_checks_detects_clean_and_drift(tmp_path: Path) -> None:
     assert res_bad.returncode == 1
     assert "dp-backend" in res_bad.stdout
 
+    # Broken .git (git status fails) -> exit 1, must NOT print clean tree.
+    shutil.rmtree(rel / ".git")
+    res_git_fail = subprocess.run(
+        ["bash", str(DEPLOY / "postdeploy_checks.sh"), str(rel)],
+        env={**fake_ok, "SOFIFA_ENV_FILE": str(env_file)},
+        capture_output=True,
+        text=True,
+    )
+    assert res_git_fail.returncode == 1
+    assert "git status не выполнился" in res_git_fail.stdout
+
 
 @pytest.mark.unit
 def test_safe_auto_deliver_guard_classifications() -> None:
@@ -434,13 +473,24 @@ def test_safe_auto_deliver_guard_classifications() -> None:
     )
     for path, diff_text in (
         ("deploy/sofifa/airflow.compose.yaml", ""),
+        ("deploy/sofifa/env.sh", ""),
+        ("deploy/sofifa/postdeploy_checks.sh", ""),
+        ("deploy/sofifa/safe_auto_deliver_guard.py", ""),
+        (
+            "scrapers/sofifa_v2/contracts.py",
+            'diff --git a/scrapers/sofifa_v2/contracts.py b/scrapers/sofifa_v2/contracts.py\n+    pa.field("new_col", pa.string()),\n',
+        ),
         (
             "scrapers/sofifa_v2/contracts.py",
             'diff --git a/scrapers/sofifa_v2/contracts.py b/scrapers/sofifa_v2/contracts.py\n+PARSER_VERSION = "sofifa-v2.3.0"\n',
         ),
         (
             "scrapers/sofifa_v2/transport.py",
-            "diff --git a/scrapers/sofifa_v2/transport.py b/scrapers/sofifa_v2/transport.py\n+TRINO_HOST = 'trino'\n",
+            "diff --git a/scrapers/sofifa_v2/transport.py b/scrapers/sofifa_v2/transport.py\n+trino_url = 'http://trino'\n",
+        ),
+        (
+            "scrapers/sofifa_v2/transport.py",
+            "diff --git a/scrapers/sofifa_v2/transport.py b/scrapers/sofifa_v2/transport.py\n+SOCKS_PROXY = 'socks5://p:1080'\n",
         ),
         ("scrapers/base/pyiceberg_writer.py", ""),
     ):

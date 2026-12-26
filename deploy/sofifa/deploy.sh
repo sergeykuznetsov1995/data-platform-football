@@ -27,7 +27,14 @@ POOL_NAME=ingest_scraper_pool
 POOL_SLOTS="${SOFIFA_INGEST_POOL_SLOTS:-1}"
 PSQL="timeout -k 5 ${SOFIFA_DEPLOY_METADB_TIMEOUT:-30} docker exec $METADB psql -U airflow -d airflow -At -c"
 
-log() { echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*" | tee -a "$LOG"; }
+log() {
+  local msg="[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] $*"
+  if [ -d "$SOFIFA_RUNTIME_DIR" ]; then
+    echo "$msg" | tee -a "$LOG"
+  else
+    echo "$msg"
+  fi
+}
 is_paused() { $PSQL "SELECT coalesce((SELECT CASE WHEN is_paused THEN 't' ELSE 'f' END FROM dag WHERE dag_id='$DAG_ID'),'-');"; }
 set_pool() {
   timeout -k 5 60 docker exec "$SCHED" airflow pools set "$POOL_NAME" "$POOL_SLOTS" 'Serialize SoFIFA v2 ingest runs (isolated sofifa-airflow contour)' >> "$LOG" 2>&1 8>&-
@@ -41,10 +48,19 @@ set_pause() {  # set_pause <t|f>
 
 STEP="start"
 WAS_PAUSED=""
+OLD_RELEASE_ROOT="${SOFIFA_RELEASE_ROOT:-}"
+REPINNED=0
 on_exit() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
   set +e
+  if [ "$REPINNED" = "1" ] && [ "$rc" -eq 6 ] && [ -n "$OLD_RELEASE_ROOT" ]; then
+    if sofifa_set_env_var "$ENV_FILE" SOFIFA_RELEASE_ROOT "$OLD_RELEASE_ROOT"; then
+      log "reverted SOFIFA_RELEASE_ROOT to $OLD_RELEASE_ROOT after failure at step '$STEP' (rollback container manually if started)"
+    else
+      log "MANUAL ACTION REQUIRED: failed to revert SOFIFA_RELEASE_ROOT to $OLD_RELEASE_ROOT in $ENV_FILE"
+    fi
+  fi
   log "FAILED at step '$STEP' (rc=$rc); env file: $ENV_FILE"
   if [ "$rc" -eq 4 ] && [ "$WAS_PAUSED" = f ]; then
     timeout -k 5 60 docker exec "$SCHED" airflow dags unpause "$DAG_ID" >> "$LOG" 2>&1 8>&-
@@ -112,6 +128,7 @@ log "idle: $DAG_ID свободен; deploy $RELEASE"
 
 STEP="repin-env"
 sofifa_set_env_var "$ENV_FILE" SOFIFA_RELEASE_ROOT "$RELEASE"
+REPINNED=1
 sofifa_load_env "$ENV_FILE"
 [ "$SOFIFA_RELEASE_ROOT" = "$RELEASE" ] || { log "env-файл не принял новый SOFIFA_RELEASE_ROOT"; exit 2; }
 log "env-файл $ENV_FILE перепинован на $RELEASE"

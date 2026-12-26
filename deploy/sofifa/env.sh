@@ -63,8 +63,25 @@ sofifa_take_deploy_lock() {
 }
 
 sofifa_set_env_var() {  # sofifa_set_env_var <file> <key> <value>
-  grep -q "^$2=" "$1" || { echo "в $1 нет строки $2=" >&2; return 2; }
-  sed -i "s#^$2=.*#$2=$3#" "$1"
+  local file="$1" key="$2" value="$3" tmp found=0 line
+  [ -f "$file" ] && [ -r "$file" ] || { echo "файл не читается: $file" >&2; return 2; }
+  tmp=$(mktemp "${file}.tmp.XXXXXX") || return 2
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" == "${key}="* ]]; then
+      printf '%s=%s\n' "$key" "$value" >> "$tmp"
+      found=1
+    else
+      printf '%s\n' "$line" >> "$tmp"
+    fi
+  done < "$file"
+  if [ "$found" != "1" ]; then
+    rm -f "$tmp"
+    echo "в $file нет строки $key=" >&2
+    return 2
+  fi
+  # Rewrite in place to preserve file mode (e.g. 0600) and ownership.
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
 }
 
 # Все bind-монты контейнера из каталога релизов ведут в дерево <дерево>, и их не меньше <минимум>.
@@ -89,9 +106,8 @@ sofifa_clean_env_ok() {  # sofifa_clean_env_ok <контейнер>
     {
       k = $1
       kl = tolower(k)
-      if (kl == "http_proxy" || kl == "https_proxy" || kl == "all_proxy" ||
-          k ~ /^FLARESOLVERR/ || k ~ /_PROXY_CONTROL_/ || k ~ /^PROXY_FILTER/ ||
-          k ~ /^PROXY_POOL_JSON$/ || k ~ /^TRINO_(HOST|PORT|USER|PASSWORD|SRC_)/) {
+      if (kl != "no_proxy" &&
+          (kl ~ /(^|_)proxy($|_)/ || kl ~ /^flaresolverr/ || kl ~ /^trino_/)) {
         print k
       }
     }' | sort -u)
