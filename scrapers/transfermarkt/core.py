@@ -721,8 +721,10 @@ def extract_career_observations(
         if problem is not None:
             return LaneOutcome(entity, 'error', 'schema:' + problem, **context)
         if entity == 'market_value_points':
-            parsed = parsing._parse_mv_history(payload, scope.player_id)
             collection = payload.get('list')
+            parsed = parsing.reconcile_mv_history_rows(
+                collection, parsing._parse_mv_history(payload, scope.player_id),
+            )
         else:
             parsed = parsing._parse_transfers(payload, scope.player_id)
             collection = payload.get('transfers')

@@ -113,6 +113,7 @@ from scrapers.transfermarkt.parsing import (
     _stable_transfer_id,
     _stint_overlaps_season,
     _transfer_date,
+    reconcile_mv_history_rows,
     _transfer_date_is_unknown,
     contract_status,
     endpoint_validator,
@@ -2626,6 +2627,10 @@ class TransfermarktScraper(BaseScraper):
                         f'parser raised {type(exc).__name__}: {exc}'
                     )
                 else:
+                    if label in {'mv_history', 'market_value_points'}:
+                        parsed_rows = reconcile_mv_history_rows(
+                            source_rows, parsed_rows,
+                        )
                     collection_error = _career_collection_error(
                         label, pid, source_rows, parsed_rows,
                     )

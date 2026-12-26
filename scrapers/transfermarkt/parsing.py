@@ -817,6 +817,39 @@ def _parse_mv_history(payload: dict, player_id: str) -> List[Dict]:
     return rows
 
 
+def reconcile_mv_history_rows(source_rows, parsed_rows: List[Dict]) -> List[Dict]:
+    """Keep the latest parsed point per ``mv_date`` when TM emits two entries on one day.
+
+    Preserves first-appearance date order and selects the point with highest
+    ``(x_epoch_ms, source_index)``. Unaligned or malformed inputs are returned
+    untouched so ``_career_collection_error`` still rejects partial parses.
+    """
+    if (
+        not isinstance(source_rows, list)
+        or not isinstance(parsed_rows, list)
+        or len(source_rows) != len(parsed_rows)
+    ):
+        return parsed_rows
+    by_date: Dict[date, Tuple[Tuple[float, int], Dict]] = {}
+    for index, (entry, row) in enumerate(zip(source_rows, parsed_rows)):
+        if not isinstance(entry, dict) or not isinstance(row, dict):
+            return parsed_rows
+        mv_date = row.get('mv_date')
+        if mv_date is None:
+            return parsed_rows
+        x_ms = entry.get('x')
+        order_key = (
+            float(x_ms)
+            if isinstance(x_ms, (int, float)) and not isinstance(x_ms, bool)
+            else float('-inf'),
+            index,
+        )
+        existing = by_date.get(mv_date)
+        if existing is None or order_key >= existing[0]:
+            by_date[mv_date] = (order_key, row)
+    return [row for _, row in by_date.values()]
+
+
 def _normalise_event_season(raw, transfer_date: Optional[date]) -> Optional[str]:
     """Normalise a source event season to the Bronze ``2526`` convention.
 
@@ -1053,10 +1086,21 @@ def _career_collection_error(
             return f'source row {index} is not an object'
         if problem := _source_row_semantic_error(label, entry):
             return f'source row {index}: {problem}'
-    if len(parsed_rows) != len(source_rows):
+    expected_dates: Optional[set] = None
+    if label in {'mv_history', 'market_value_points'}:
+        expected_dates = {_market_value_date(entry) for entry in source_rows}
+        expected_count = len(expected_dates)
+    else:
+        expected_count = len(source_rows)
+    if len(parsed_rows) != expected_count:
+        if expected_count == len(source_rows):
+            return (
+                f'{len(source_rows)} source rows produced {len(parsed_rows)} '
+                'parsed rows'
+            )
         return (
-            f'{len(source_rows)} source rows produced {len(parsed_rows)} '
-            'parsed rows'
+            f'{expected_count} distinct source dates ({len(source_rows)} '
+            f'source rows) produced {len(parsed_rows)} parsed rows'
         )
 
     key_fields = (
