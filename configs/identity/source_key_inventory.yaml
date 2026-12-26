@@ -45,6 +45,18 @@ incompatible_namespaces:
 - left: transfermarkt.player_id
   right: sofascore.player_id
   reason: Independent proprietary integer namespaces; never join numerically.
+- left: transfermarkt.coach_id
+  right: transfermarkt.player_id
+  reason: Verified distinct Transfermarkt numeric spaces in live Trino (2026-12-26); never join coach_id to player_id numerically.
+  examples:
+  - coach_id: '8778'
+    coach_name: Roberth Björknesjö
+    player_id: '8778'
+    player_name: Emanuele Pettineo
+  - coach_id: '25520'
+    coach_name: Georg Saringer
+    player_id: '25520'
+    player_name: Remko Pasveer
 keys:
 - source_system: clubelo
   source_id_type: club_key
@@ -4078,8 +4090,15 @@ silver_column_contract:
       status_description: VARCHAR
       referee_id: BIGINT
       referee_name: VARCHAR
+      referee_country_alpha2: VARCHAR
       venue_id: BIGINT
       venue_name: VARCHAR
+      venue_stadium_name: VARCHAR
+      venue_city_name: VARCHAR
+      venue_country_alpha2: VARCHAR
+      venue_latitude: DOUBLE
+      venue_longitude: DOUBLE
+      venue_stadium_capacity: BIGINT
       home_manager_id: BIGINT
       home_manager_name: VARCHAR
       away_manager_id: BIGINT
@@ -4101,8 +4120,15 @@ silver_column_contract:
       parent_team_name: VARCHAR
       manager_id: BIGINT
       manager_name: VARCHAR
+      manager_country_alpha2: VARCHAR
       home_venue_id: BIGINT
       home_venue_name: VARCHAR
+      home_venue_stadium_name: VARCHAR
+      home_venue_city_name: VARCHAR
+      home_venue_country_alpha2: VARCHAR
+      home_venue_latitude: DOUBLE
+      home_venue_longitude: DOUBLE
+      home_venue_capacity: BIGINT
     sofascore_match_lineups:
       bronze_season: VARCHAR
       match_id: BIGINT
@@ -4159,6 +4185,7 @@ silver_column_contract:
       current_team_name: VARCHAR
       current_team_parent_team_id: BIGINT
       position: VARCHAR
+      manager_id: BIGINT
     sofascore_referee_profiles:
       source_tournament_id: VARCHAR
       source_season_id: VARCHAR
@@ -4174,6 +4201,8 @@ silver_column_contract:
       venue_id: BIGINT
       venue_name: VARCHAR
       stadium_name: VARCHAR
+      stadium_capacity: BIGINT
+      surface_type: VARCHAR
       city_name: VARCHAR
       country_alpha2: VARCHAR
       country_alpha3: VARCHAR
@@ -4254,6 +4283,7 @@ silver_column_contract:
       stint_id: VARCHAR
       coach_id: BIGINT
       club_id: BIGINT
+      coach_slug: VARCHAR
       coach_name: VARCHAR
       role: VARCHAR
       appointed_date: DATE
@@ -4263,6 +4293,7 @@ silver_column_contract:
       competition_id: VARCHAR
       edition_id: VARCHAR
       metric: VARCHAR
+      metric_value: DOUBLE
   fotmob:
     fotmob_competitions:
       competition_id: BIGINT
@@ -4299,8 +4330,13 @@ silver_column_contract:
       venue_name: VARCHAR
       venue_city: VARCHAR
       venue_country: VARCHAR
+      venue_capacity: INTEGER
+      venue_latitude: DOUBLE
+      venue_longitude: DOUBLE
+      venue_surface: VARCHAR
       referee_id: BIGINT
       referee_name: VARCHAR
+      referee_country_code: VARCHAR
     fotmob_match_teams:
       competition_id: BIGINT
       source_season_key: VARCHAR
@@ -4365,6 +4401,9 @@ silver_column_contract:
       primary_league_id: BIGINT
       venue_name: VARCHAR
       venue_city: VARCHAR
+      venue_capacity: INTEGER
+      venue_latitude: DOUBLE
+      venue_longitude: DOUBLE
     fotmob_transfers:
       transfer_event_id: VARCHAR
       player_id: BIGINT
