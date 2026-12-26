@@ -4229,8 +4229,11 @@ silver_column_contract:
       club_name: VARCHAR
       player_name: VARCHAR
       shirt_number: BIGINT
+      joined_at: DATE
+      signed_from_club_id: BIGINT
       is_on_loan: BOOLEAN
       loan_from_club_id: BIGINT
+      loan_from_club_name: VARCHAR
       loan_until: DATE
       nationality_secondary: VARCHAR
     transfermarkt_transfer_events:
@@ -4240,9 +4243,13 @@ silver_column_contract:
       event_season: VARCHAR
       from_club_id: BIGINT
       from_club_name: VARCHAR
+      from_is_special: BOOLEAN
       to_club_id: BIGINT
       to_club_name: VARCHAR
+      to_is_special: BOOLEAN
+      fee_kind: VARCHAR
       is_loan_end: BOOLEAN
+      is_upcoming: BOOLEAN
     transfermarkt_coach_stints:
       stint_id: VARCHAR
       coach_id: BIGINT
@@ -4648,9 +4655,26 @@ silver_column_contract:
       name: VARCHAR
       manifest_club_name: VARCHAR
       country: VARCHAR
+      level: INTEGER
       level_group: VARCHAR
+      level_section: VARCHAR
+      is_provisional: BOOLEAN
+      has_history: BOOLEAN
       first_rating_date: DATE
       last_rating_date: DATE
+      rating_days_count: BIGINT
+    clubelo_club_match:
+      slug: VARCHAR
+      row_seq: INTEGER
+      match_date: DATE
+      venue: VARCHAR
+      opp_slug: VARCHAR
+      opp_name: VARCHAR
+      opp_country: VARCHAR
+      ft: VARCHAR
+      et: VARCHAR
+      pen: VARCHAR
+      has_result: BOOLEAN
     clubelo_result:
       match_date: DATE
       home_key: VARCHAR
@@ -4663,6 +4687,10 @@ silver_column_contract:
       away_name: VARCHAR
       away_country: VARCHAR
       has_away_slug: BOOLEAN
+      ft: VARCHAR
+      et: VARCHAR
+      pen: VARCHAR
+      is_final: BOOLEAN
       post_game_delta: DOUBLE
       rating_date: DATE
     clubelo_fixture:
