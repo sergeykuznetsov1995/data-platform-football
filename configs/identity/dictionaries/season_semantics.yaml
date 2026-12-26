@@ -1,0 +1,77 @@
+# Season semantics across the 7 Silver cores (P0 #2884).
+version: "2026-12-26.1"
+
+canonical_formats:
+  split_year:
+    pattern: "^\\d{4}-\\d{2}$"
+    slug_pattern: "^\\d{4}$"
+    example_canonical: "2024-25"
+    example_slug: "2425"
+    description: "European-style autumn-to-spring season spanning two calendar years."
+  calendar_year:
+    pattern: "^\\d{4}$"
+    slug_pattern: "^\\d{4}$"
+    example_canonical: "2024"
+    example_slug: "2024"
+    description: "Single calendar-year season (MLS, Brazil, Scandinavia, World Cup, etc.)."
+
+split_season_phases:
+  apertura: Apertura
+  clausura: Clausura
+  verano: Verano
+  invierno: Invierno
+  torneo inicial: Inicial
+  torneo final: Final
+  spring: Spring
+  fall: Fall
+  autumn: Autumn
+  first stage: Stage 1
+  second stage: Stage 2
+  championship group: Championship Group
+  relegation group: Relegation Group
+  playoffs: Playoffs
+  playoff: Playoffs
+  group stage: Group Stage
+  knockout: Knockout
+
+source_rules:
+  sofascore:
+    raw_fields:
+      - bronze_season
+      - season_slug
+      - season_year
+    notes: "season_slug is canonical slug (e.g. '2425' or '2024'); season_year may carry '24/25' or '2025'."
+  fotmob:
+    raw_fields:
+      - source_season_key
+      - parent_season_key
+    notes: "Split seasons use '<parent> - <phase>' (e.g. '2026 - Apertura') with parent_season_key='2026'. Matches are stored once under the most precise key."
+  espn:
+    raw_fields:
+      - season_year
+      - season_slug
+      - is_duplicate_edition
+      - duplicate_of
+    notes: "season_year is an integer partition year (usually start year of split season); season_slug is derived from edition dates. Duplicate editions must link to the canonical match without losing Silver rows."
+  whoscored:
+    raw_fields:
+      - season
+      - source_season_id
+      - source_season_name
+    notes: "season is 4-digit slug ('2425' or '2024')."
+  fbref:
+    raw_fields:
+      - season
+      - source_season_id
+      - season_label
+      - legacy_season
+    notes: "season is 4-digit slug; season_label carries full display label ('2024-2025' or '2024')."
+  transfermarkt:
+    raw_fields:
+      - edition_id
+      - season_slug
+      - season_format
+    notes: "edition_id is TM season identifier (often start year e.g. '2024'); combine with season_format and start/end dates."
+  clubelo:
+    raw_fields: []
+    notes: "Seasonless source; match_date is mapped to canonical match window UTC +- 1 day."

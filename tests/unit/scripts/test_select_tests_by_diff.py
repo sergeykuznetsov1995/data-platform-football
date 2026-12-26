@@ -785,3 +785,25 @@ def test_real_git_bad_ref_exit_three(tmp_path, monkeypatch, capsys):
     assert code == 3
     assert captured.out == ''
     assert captured.err.strip() != ''
+
+
+@pytest.mark.parametrize(
+    'identity_path',
+    [
+        'identity/__init__.py',
+        'identity/store.py',
+        'configs/identity/policy.yaml',
+        'configs/identity/ddl/iceberg_identity.sql',
+        'tests/fixtures/identity/reep_sample/bridges.parquet',
+    ],
+)
+def test_identity_paths_map_to_identity_unit_tests(identity_path):
+    available = [
+        *AVAILABLE,
+        'tests/unit/identity/test_identity_walking_skeleton.py',
+        'tests/unit/identity/test_identity_contracts_and_ddl.py',
+    ]
+    verdict, payload = mod.select_tests([identity_path], available)
+    assert verdict == 'list'
+    assert 'tests/unit/identity/test_identity_contracts_and_ddl.py' in payload
+    assert 'tests/unit/identity/test_identity_walking_skeleton.py' in payload

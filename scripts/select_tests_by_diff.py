@@ -229,10 +229,14 @@ def classify(path: str) -> tuple[str, str]:
         src = _source_prefix(parts[2])
         if src is not None:
             return "map", src
+        if parts[2] == "identity":
+            return "map", "identity"
         return "full", R_FIXTURES
     if "fixtures" in parts:
         return "full", R_FIXTURES
     if len(parts) >= 3 and parts[0] == "configs":
+        if parts[1] == "identity":
+            return "map", "identity"
         src = _source_prefix(parts[1])
         if src is not None:
             return "map_config", src
@@ -240,6 +244,10 @@ def classify(path: str) -> tuple[str, str]:
         if om_src is not None:
             return "map", om_src
         return "full", R_CONFIGS
+    if parts and parts[0] == "identity":
+        if basename.endswith((".py", ".yaml", ".yml", ".sql")):
+            return "map", "identity"
+        return "none", ""
     if parts and parts[0] == "configs":
         return "full", R_CONFIGS
     if under("dags") and "plugins" in parts[1:-1]:

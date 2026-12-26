@@ -1,0 +1,4572 @@
+version: 2026-12-26.1
+composite_key_tuple:
+- source_system
+- source_id_type
+- source_scope
+- source_id
+sources:
+- clubelo
+- espn
+- fbref
+- fotmob
+- sofascore
+- transfermarkt
+- whoscored
+incompatible_namespaces:
+- left: fotmob.opta_id
+  right: whoscored.player_id
+  reason: Verified distinct Opta/WhoScored numeric spaces in live Trino (2026-12-26).
+  examples:
+  - player: Melih Kabasakal
+    whoscored_player_id: '313474'
+    fotmob_player_id: '718867'
+    fotmob_opta_id: '222098'
+  - player: Hiroki Sakai
+    whoscored_player_id: '62108'
+    fotmob_player_id: '116645'
+  - player: Gotoku Sakai
+    whoscored_player_id: '69138'
+    fotmob_player_id: '157252'
+  - player: Aaron Wan-Bissaka
+    whoscored_player_id: '331924'
+    fotmob_player_id: '760320'
+- left: clubelo.club_key (provisional ~CC:Name)
+  right: clubelo.slug
+  reason: 'Provisional clubs use ~CC:Name and lack a confirmed ClubElo slug; stripping ~CC: and name-only matching are forbidden.'
+- left: fbref.player_key
+  right: fbref.player_id
+  reason: player_key falls back to normalized name slug when player_id is absent; only player_id is a global hard key.
+- left: fotmob.local_player_key
+  right: fotmob.player_id
+  reason: local_player_key is scoped to a single match row when player_id is 0 or NULL.
+- left: sofascore.player_id
+  right: fotmob.player_id
+  reason: Independent proprietary integer namespaces; never join numerically.
+- left: transfermarkt.player_id
+  right: sofascore.player_id
+  reason: Independent proprietary integer namespaces; never join numerically.
+keys:
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: club_key
+  silver_table: clubelo_club
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: slug
+  silver_table: clubelo_club
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: slug
+  silver_table: clubelo_club_elo_history
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: slug
+  silver_table: clubelo_club_match
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: opp_slug
+  silver_table: clubelo_club_match
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: club_key
+  silver_table: clubelo_club_rating_daily
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: slug
+  silver_table: clubelo_club_rating_daily
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: fixture_game_id
+  source_scope: rating_date
+  source_id_column: game_id
+  silver_table: clubelo_fixture
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: Daily ClubElo upcoming fixture game_id scoped by rating_date
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: home_key
+  silver_table: clubelo_fixture
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: home_slug
+  silver_table: clubelo_fixture
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: away_key
+  silver_table: clubelo_fixture
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: away_slug
+  silver_table: clubelo_fixture
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: home_key
+  silver_table: clubelo_result
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_key
+  source_scope: global
+  source_id_column: away_key
+  silver_table: clubelo_result
+  column_type: VARCHAR
+  entity_type: club
+  nullable: false
+  notes: Confirmed slug or provisional ~CC:Name (quarantined until >=3 match signatures)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: home_slug
+  silver_table: clubelo_result
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: clubelo
+  source_id_type: club_slug
+  source_scope: global
+  source_id_column: away_slug
+  silver_table: clubelo_result
+  column_type: VARCHAR
+  entity_type: club
+  nullable: true
+  notes: ClubElo URL slug (NULL for unlinked provisional clubs; NOT sole identity)
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_events
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_events
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_events
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: primary_athlete_id
+  silver_table: espn_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: secondary_athlete_id
+  silver_table: espn_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_lineups
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_lineups
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_lineups
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: athlete_id
+  silver_table: espn_match_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: replaced_athlete_id
+  silver_table: espn_match_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_player_deep_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_player_deep_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_player_deep_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: athlete_id
+  silver_table: espn_match_player_deep_stats
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_plays
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_plays
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_plays
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: primary_athlete_id
+  silver_table: espn_match_plays
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: athlete_id
+  source_scope: global
+  source_id_column: secondary_athlete_id
+  silver_table: espn_match_plays
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: ESPN numeric athlete ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_team_deep_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_team_deep_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_team_deep_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_match_teams
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_match_teams
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: espn_match_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: competition_slug
+  source_scope: global
+  source_id_column: competition_slug
+  silver_table: espn_matches
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: ESPN league slug (e.g. eng.1)
+- source_system: espn
+  source_id_type: event_id
+  source_scope: competition_slug:season_year
+  source_id_column: event_id
+  silver_table: espn_matches
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: 'ESPN match event_id (note: duplicate editions may share or alias event_id)'
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: espn_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: espn_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: ESPN numeric team ID
+- source_system: espn
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: venue_id
+  silver_table: espn_matches
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: ESPN numeric venue ID
+- source_system: espn
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: advance_team_id
+  silver_table: espn_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: ESPN numeric team ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_competition_seasons
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_competition_seasons
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: canonical_season_id
+  source_scope: source_competition_id
+  source_id_column: canonical_season_id
+  silver_table: fbref_competition_seasons
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: FBref normalized season label
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_keeper_season_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_keeper_season_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_keeper_season_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_keeper_season_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_match_events
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_match_events
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_match_events
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_match_events
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: secondary_player_id
+  silver_table: fbref_match_events
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_match_keeper_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_match_keeper_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_match_keeper_stats
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_match_keeper_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_match_keeper_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_match_lineups
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_match_lineups
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_match_lineups
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_match_lineups
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_match_lineups
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_match_player_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_match_player_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_match_player_stats
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_match_player_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_match_player_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: manager_fbref_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: manager
+  nullable: true
+  notes: FBref manager ID
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: captain_id
+  silver_table: fbref_match_teams
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: match
+  nullable: false
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: home_captain_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: away_captain_id
+  silver_table: fbref_matches
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_player_season_misc
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_player_season_misc
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_player_season_misc
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_player_season_misc
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_player_season_playing_time
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_player_season_playing_time
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_player_season_playing_time
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_player_season_playing_time
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_player_season_shooting
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_player_season_shooting
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_player_season_shooting
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_player_season_shooting
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_player_season_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_player_season_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_player_season_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_player_season_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_schedule
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_schedule
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fbref_schedule
+  column_type: VARCHAR
+  entity_type: match
+  nullable: true
+  notes: FBref 8-char hex match report ID
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: squad_id
+  silver_table: fbref_squad_rosters
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_squad_rosters
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: player_key
+  source_scope: match_or_season_context
+  source_id_column: player_key
+  silver_table: fbref_squad_rosters
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FBref fallback key (player_id when present, else normalized name slug); NOT interchangeable with player_id
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_squad_rosters
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fbref_squad_rosters
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: FBref 8-char hex player ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_standings
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_standings
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: team_key
+  source_scope: source_competition_id:source_season_id
+  source_id_column: team_key
+  silver_table: fbref_standings
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref fallback team key; NOT interchangeable with team_id
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_standings
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_team_season_misc
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_team_season_misc
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: team_key
+  source_scope: source_competition_id:source_season_id
+  source_id_column: team_key
+  silver_table: fbref_team_season_misc
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref fallback team key; NOT interchangeable with team_id
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_team_season_misc
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_team_season_playing_time
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_team_season_playing_time
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: team_key
+  source_scope: source_competition_id:source_season_id
+  source_id_column: team_key
+  silver_table: fbref_team_season_playing_time
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref fallback team key; NOT interchangeable with team_id
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_team_season_playing_time
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_team_season_shooting
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_team_season_shooting
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: team_key
+  source_scope: source_competition_id:source_season_id
+  source_id_column: team_key
+  silver_table: fbref_team_season_shooting
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref fallback team key; NOT interchangeable with team_id
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_team_season_shooting
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fbref
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: source_competition_id
+  silver_table: fbref_team_season_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: FBref numeric competition ID string
+- source_system: fbref
+  source_id_type: season_id
+  source_scope: source_competition_id
+  source_id_column: source_season_id
+  silver_table: fbref_team_season_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: FBref season ID scoped by competition
+- source_system: fbref
+  source_id_type: team_key
+  source_scope: source_competition_id:source_season_id
+  source_id_column: team_key
+  silver_table: fbref_team_season_stats
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: FBref fallback team key; NOT interchangeable with team_id
+- source_system: fbref
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fbref_team_season_stats
+  column_type: VARCHAR
+  entity_type: team
+  nullable: true
+  notes: FBref 8-char hex squad/team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_competition_season_history
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: winner_team_id
+  silver_table: fotmob_competition_season_history
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: runner_up_team_id
+  silver_table: fotmob_competition_season_history
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_competition_seasons
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_competition_seasons
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: parent_season_key
+  silver_table: fotmob_competition_seasons
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: winner_team_id
+  silver_table: fotmob_competition_seasons
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: runner_up_team_id
+  silver_table: fotmob_competition_seasons
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: stat_tournament_id
+  source_scope: competition_id:source_season_key
+  source_id_column: stat_tournament_id
+  silver_table: fotmob_competition_seasons
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: FotMob stats tournament ID reference
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_competitions
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_leaderboards
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_leaderboards
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: participant_id
+  silver_table: fotmob_leaderboards
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_leaderboards
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: scope_stage_id
+  silver_table: fotmob_leaderboards
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_events
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_events
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_events
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_match_events
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: assist_player_id
+  silver_table: fotmob_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_heatmap_points
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_heatmap_points
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_heatmap_points
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: local_player_key
+  source_scope: match_id
+  source_id_column: player_key
+  silver_table: fotmob_match_heatmap_points
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FotMob local per-match player key when player_id may be NULL
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_match_heatmap_points
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_heatmaps
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_heatmaps
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_heatmaps
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_lineups
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_lineups
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_lineups
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: local_player_key
+  source_scope: match_id
+  source_id_column: local_player_key
+  silver_table: fotmob_match_lineups
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FotMob local per-match player key when player_id may be NULL
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_match_lineups
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_match_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: opta_id
+  source_scope: fotmob_opta_namespace
+  source_id_column: opta_id
+  silver_table: fotmob_match_lineups
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: INCOMPATIBLE with whoscored.player_id! Verified mismatch in live Trino (e.g. Melih Kabasakal 222098 vs 313474)
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_momentum
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_momentum
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_momentum
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_player_stats
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_player_stats
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_player_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: local_player_key
+  source_scope: match_id
+  source_id_column: local_player_key
+  silver_table: fotmob_match_player_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: false
+  notes: FotMob local per-match player key when player_id may be NULL
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_match_player_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_match_player_stats
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: opta_id
+  source_scope: fotmob_opta_namespace
+  source_id_column: opta_id
+  silver_table: fotmob_match_player_stats
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: INCOMPATIBLE with whoscored.player_id! Verified mismatch in live Trino (e.g. Melih Kabasakal 222098 vs 313474)
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_team_stats
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_team_stats
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_team_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_match_team_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_match_teams
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_match_teams
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_match_teams
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_match_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: coach_id
+  source_scope: global
+  source_id_column: coach_id
+  silver_table: fotmob_match_teams
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: FotMob numeric coach ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_matches
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: parent_season_key
+  silver_table: fotmob_matches
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: scope_stage_id
+  silver_table: fotmob_matches
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: stage_id
+  silver_table: fotmob_matches
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: payload_league_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: payload_parent_league_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: referee_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: referee
+  nullable: true
+  notes: FotMob numeric referee ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_of_the_match_id
+  silver_table: fotmob_matches
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_player_career
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_player_career
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_player_market_values
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_player_market_values
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_players
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: primary_team_id
+  silver_table: fotmob_players
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: main_league_id
+  silver_table: fotmob_players
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_playoff_brackets
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: stage_id
+  silver_table: fotmob_playoff_brackets
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: scope_stage_id
+  silver_table: fotmob_playoff_brackets
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: source_stage_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: winner_team_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: aggregate_winner_team_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: aggregate_loser_team_id
+  silver_table: fotmob_playoff_brackets
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_season_stages
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_season_stages
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: stage_id
+  silver_table: fotmob_season_stages
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: scope_stage_id
+  silver_table: fotmob_season_stages
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: source_stage_id
+  silver_table: fotmob_season_stages
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_season_teams
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_season_teams
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_season_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_shots
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_shots
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: fotmob_shots
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: FotMob numeric match ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_shots
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_shots
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: keeper_id
+  silver_table: fotmob_shots
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: fotmob_standings
+  column_type: BIGINT
+  entity_type: competition
+  nullable: false
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: season_key
+  source_scope: competition_id
+  source_id_column: source_season_key
+  silver_table: fotmob_standings
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: false
+  notes: FotMob season string; split seasons use <parent> - <phase>
+- source_system: fotmob
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_key
+  source_id_column: scope_stage_id
+  silver_table: fotmob_standings
+  column_type: VARCHAR
+  entity_type: season_phase
+  nullable: true
+  notes: FotMob stage identifier
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_standings
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_team_squads
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: member_id
+  silver_table: fotmob_team_squads
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: fotmob_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: primary_league_id
+  silver_table: fotmob_teams
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: FotMob numeric league/competition ID
+- source_system: fotmob
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: fotmob_transfers
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: FotMob numeric player ID (NULL when missing/0)
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: from_team_id
+  silver_table: fotmob_transfers
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: fotmob
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: to_team_id
+  silver_table: fotmob_transfers
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: FotMob numeric team ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_cup_trees
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_cup_trees
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: venue_id
+  silver_table: sofascore_cup_trees
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: SofaScore numeric venue ID
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_incidents
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_incidents
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: assist1_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_in_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_out_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: manager_id
+  silver_table: sofascore_match_incidents
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: SofaScore numeric manager ID
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_lineup_meta
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_lineup_meta
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_lineup_meta
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_match_lineup_meta
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_lineups
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_match_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_lineups
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_lineups
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_match_lineups
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_player_heatmaps
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_match_player_heatmaps
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_player_heatmaps
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_player_heatmaps
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_player_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_match_player_stats
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_player_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_player_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_match_player_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_shots
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_shots
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_shots
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_match_shots
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_match_shots
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: goalkeeper_id
+  silver_table: sofascore_match_shots
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_team_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_team_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_team_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_teams
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_teams
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_teams
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_match_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: manager_id
+  silver_table: sofascore_match_teams
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: SofaScore numeric manager ID
+- source_system: sofascore
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: home_venue_id
+  silver_table: sofascore_match_teams
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: SofaScore numeric venue ID
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: parent_team_id
+  silver_table: sofascore_match_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_match_venues
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_match_venues
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_match_venues
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: venue_id
+  silver_table: sofascore_match_venues
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: SofaScore numeric venue ID
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_matches
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_matches
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: unique_tournament_id
+  source_scope: global
+  source_id_column: unique_tournament_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: tournament_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: season_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: venue_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: SofaScore numeric venue ID
+- source_system: sofascore
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: referee_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: referee
+  nullable: true
+  notes: SofaScore numeric referee ID
+- source_system: sofascore
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: home_manager_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: SofaScore numeric manager ID
+- source_system: sofascore
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: away_manager_id
+  silver_table: sofascore_matches
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: SofaScore numeric manager ID
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_player_profiles
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_player_profiles
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: sofascore_id_str
+  source_scope: global
+  source_id_column: sofascore_id
+  silver_table: sofascore_player_profiles
+  column_type: VARCHAR
+  entity_type: player
+  nullable: true
+  notes: SofaScore string identifier on player profile
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: current_team_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: current_team_tournament_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: unique_tournament_id
+  source_scope: global
+  source_id_column: current_team_primary_unique_tournament_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: current_team_parent_team_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: manager_id
+  source_scope: global
+  source_id_column: manager_id
+  silver_table: sofascore_player_profiles
+  column_type: BIGINT
+  entity_type: manager
+  nullable: true
+  notes: SofaScore numeric manager ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_player_season_stats
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_player_season_stats
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: sofascore_player_season_stats
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: SofaScore numeric player ID
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_player_season_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_referee_profiles
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_referee_profiles
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: requested_referee_id
+  silver_table: sofascore_referee_profiles
+  column_type: BIGINT
+  entity_type: referee
+  nullable: false
+  notes: SofaScore numeric referee ID
+- source_system: sofascore
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: referee_id
+  silver_table: sofascore_referee_profiles
+  column_type: BIGINT
+  entity_type: referee
+  nullable: true
+  notes: SofaScore numeric referee ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_rounds
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_rounds
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: match_id
+  source_scope: global
+  source_id_column: match_id
+  silver_table: sofascore_schedule
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: SofaScore numeric event/match ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_schedule
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_schedule
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: tournament_id
+  silver_table: sofascore_schedule
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: sofascore_schedule
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: sofascore_schedule
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: venue_id
+  source_scope: global
+  source_id_column: venue_id
+  silver_table: sofascore_schedule
+  column_type: BIGINT
+  entity_type: venue
+  nullable: true
+  notes: SofaScore numeric venue ID
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_season_teams
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_season_teams
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_season_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: parent_team_id
+  silver_table: sofascore_season_teams
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: sofascore
+  source_id_type: team_key
+  source_scope: league:bronze_season
+  source_id_column: team_key
+  silver_table: sofascore_standings
+  column_type: VARCHAR
+  entity_type: team
+  nullable: false
+  notes: SofaScore standings team key
+- source_system: sofascore
+  source_id_type: tournament_id
+  source_scope: global
+  source_id_column: source_tournament_id
+  silver_table: sofascore_standings
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: SofaScore tournament / unique_tournament ID
+- source_system: sofascore
+  source_id_type: season_id
+  source_scope: source_tournament_id
+  source_id_column: source_season_id
+  silver_table: sofascore_standings
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: SofaScore season ID scoped by tournament
+- source_system: sofascore
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: sofascore_standings
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: SofaScore numeric team ID (parent_team_id links reserve/U21/women to parent club)
+- source_system: transfermarkt
+  source_id_type: recipient_id
+  source_scope: recipient_type
+  source_id_column: recipient_id
+  silver_table: transfermarkt_achievements
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt achievement recipient ID scoped by recipient_type
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_achievements
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_achievements
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_club_staff
+  column_type: BIGINT
+  entity_type: club
+  nullable: false
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: person_id
+  source_scope: global
+  source_id_column: person_id
+  silver_table: transfermarkt_club_staff
+  column_type: BIGINT
+  entity_type: manager
+  nullable: false
+  notes: Transfermarkt club staff person ID (may overlap coach_id or player_id)
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_clubs
+  column_type: BIGINT
+  entity_type: club
+  nullable: false
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: coach_id
+  source_scope: global
+  source_id_column: coach_id
+  silver_table: transfermarkt_coach_stints
+  column_type: BIGINT
+  entity_type: manager
+  nullable: false
+  notes: Transfermarkt numeric coach ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_coach_stints
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_competition_editions
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: edition_id
+  source_scope: competition_id
+  source_id_column: edition_id
+  silver_table: transfermarkt_competition_editions
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: Transfermarkt edition/season ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_competitions
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_market_value_points
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_market_value_points
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_national_career
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: national_team_id
+  silver_table: transfermarkt_national_career
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_player_absence_history
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_player_absence_history
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_player_absence_history
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_player_injury_history
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_player_observations
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: edition_id
+  source_scope: competition_id
+  source_id_column: edition_id
+  silver_table: transfermarkt_player_observations
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: Transfermarkt edition/season ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_player_observations
+  column_type: BIGINT
+  entity_type: club
+  nullable: false
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_player_observations
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_player_representation
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: representative_id
+  source_scope: relation_type
+  source_id_column: representative_id
+  silver_table: transfermarkt_player_representation
+  column_type: BIGINT
+  entity_type: other
+  nullable: true
+  notes: Transfermarkt agent/agency ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_players
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: latest_competition_id
+  silver_table: transfermarkt_players
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: edition_id
+  source_scope: competition_id
+  source_id_column: latest_edition_id
+  silver_table: transfermarkt_players
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: Transfermarkt edition/season ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: latest_club_id
+  silver_table: transfermarkt_players
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: referee_id
+  silver_table: transfermarkt_referee_aggregates
+  column_type: BIGINT
+  entity_type: referee
+  nullable: false
+  notes: Transfermarkt numeric referee ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_referee_aggregates
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: edition_id
+  source_scope: competition_id
+  source_id_column: edition_id
+  silver_table: transfermarkt_referee_aggregates
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: Transfermarkt edition/season ID
+- source_system: transfermarkt
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: Transfermarkt UPPER(TRIM(competition_id)) code (e.g. GB1)
+- source_system: transfermarkt
+  source_id_type: edition_id
+  source_scope: competition_id
+  source_id_column: edition_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: VARCHAR
+  entity_type: season
+  nullable: false
+  notes: Transfermarkt edition/season ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: club_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: BIGINT
+  entity_type: club
+  nullable: false
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: signed_from_club_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: loan_from_club_id
+  silver_table: transfermarkt_squad_memberships
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: transfermarkt_transfer_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: Transfermarkt numeric player ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: from_club_id
+  silver_table: transfermarkt_transfer_events
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: transfermarkt
+  source_id_type: club_id
+  source_scope: global
+  source_id_column: to_club_id
+  silver_table: transfermarkt_transfer_events
+  column_type: BIGINT
+  entity_type: club
+  nullable: true
+  notes: Transfermarkt numeric club/team ID
+- source_system: whoscored
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: whoscored_competitions
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: WhoScored composite competition identifier
+- source_system: whoscored
+  source_id_type: tournament_id
+  source_scope: region_id
+  source_id_column: tournament_id
+  silver_table: whoscored_competitions
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: WhoScored numeric tournament ID scoped by region_id
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_match_events
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_match_events
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: related_player_id
+  silver_table: whoscored_match_events
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_match_formations
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_match_formations
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: captain_player_id
+  silver_table: whoscored_match_formations
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_match_incidents
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_match_incidents
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: true
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_match_incidents
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: participating_player_id
+  silver_table: whoscored_match_incidents
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_match_lineups
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_match_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_match_lineups
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_match_substitutions
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_match_substitutions
+  column_type: BIGINT
+  entity_type: team
+  nullable: false
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_match_substitutions
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: related_player_id
+  silver_table: whoscored_match_substitutions
+  column_type: BIGINT
+  entity_type: player
+  nullable: true
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: tournament_id
+  source_scope: region_id
+  source_id_column: tournament_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: WhoScored numeric tournament ID scoped by region_id
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: true
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: referee_id
+  source_scope: global
+  source_id_column: referee_id
+  silver_table: whoscored_matches
+  column_type: BIGINT
+  entity_type: referee
+  nullable: true
+  notes: WhoScored numeric referee ID
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_missing_players
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_missing_players
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_player_characteristics
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_player_match_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_player_match_stats
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_player_match_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_player_profiles
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: current_team_id
+  silver_table: whoscored_player_profiles
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_preview_lineups
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: player_id
+  source_scope: global
+  source_id_column: player_id
+  silver_table: whoscored_preview_lineups
+  column_type: BIGINT
+  entity_type: player
+  nullable: false
+  notes: WhoScored numeric player ID (INCOMPATIBLE with fotmob.opta_id!)
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_preview_sections
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: tournament_id
+  source_scope: region_id
+  source_id_column: tournament_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: WhoScored numeric tournament ID scoped by region_id
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: true
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: home_team_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: away_team_id
+  silver_table: whoscored_schedule
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: whoscored_seasons
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: false
+  notes: WhoScored composite competition identifier
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_seasons
+  column_type: BIGINT
+  entity_type: season
+  nullable: false
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: season_id
+  silver_table: whoscored_seasons
+  column_type: VARCHAR
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: tournament_id
+  source_scope: region_id
+  source_id_column: tournament_id
+  silver_table: whoscored_seasons
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: WhoScored numeric tournament ID scoped by region_id
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_stage_forms
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: false
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_stage_forms
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_stage_forms
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_stage_performance
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: false
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_stage_performance
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_stage_performance
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_stage_standings
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: false
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_stage_standings
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_stage_standings
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_stage_streaks
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: false
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_stage_streaks
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_stage_streaks
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+- source_system: whoscored
+  source_id_type: stage_id
+  source_scope: competition_id:source_season_id
+  source_id_column: stage_id
+  silver_table: whoscored_stages
+  column_type: BIGINT
+  entity_type: season_phase
+  nullable: false
+  notes: WhoScored stage ID
+- source_system: whoscored
+  source_id_type: competition_id
+  source_scope: global
+  source_id_column: competition_id
+  silver_table: whoscored_stages
+  column_type: VARCHAR
+  entity_type: competition
+  nullable: true
+  notes: WhoScored composite competition identifier
+- source_system: whoscored
+  source_id_type: tournament_id
+  source_scope: region_id
+  source_id_column: tournament_id
+  silver_table: whoscored_stages
+  column_type: BIGINT
+  entity_type: competition
+  nullable: true
+  notes: WhoScored numeric tournament ID scoped by region_id
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: source_season_id
+  silver_table: whoscored_stages
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: season_id
+  source_scope: competition_id
+  source_id_column: season_id
+  silver_table: whoscored_stages
+  column_type: BIGINT
+  entity_type: season
+  nullable: true
+  notes: WhoScored season ID scoped by competition
+- source_system: whoscored
+  source_id_type: game_id
+  source_scope: global
+  source_id_column: game_id
+  silver_table: whoscored_team_match_stats
+  column_type: BIGINT
+  entity_type: match
+  nullable: false
+  notes: WhoScored numeric match/game ID
+- source_system: whoscored
+  source_id_type: team_id
+  source_scope: global
+  source_id_column: team_id
+  silver_table: whoscored_team_match_stats
+  column_type: BIGINT
+  entity_type: team
+  nullable: true
+  notes: WhoScored numeric team ID
+silver_column_contract:
+  sofascore:
+    sofascore_matches:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      source_tournament_id: VARCHAR
+      source_season_id: VARCHAR
+      league: VARCHAR
+      season_slug: VARCHAR
+      match_date: DATE
+      kickoff_at_utc: TIMESTAMP(6)
+      unique_tournament_id: BIGINT
+      tournament_id: BIGINT
+      tournament_name: VARCHAR
+      category_name: VARCHAR
+      category_country_alpha2: VARCHAR
+      season_name: VARCHAR
+      season_year: VARCHAR
+      home_team_id: BIGINT
+      home_team_name: VARCHAR
+      home_team_gender: VARCHAR
+      away_team_id: BIGINT
+      away_team_name: VARCHAR
+      away_team_gender: VARCHAR
+      home_score_normaltime: INTEGER
+      away_score_normaltime: INTEGER
+      home_score_current: INTEGER
+      away_score_current: INTEGER
+      home_score_overtime: INTEGER
+      away_score_overtime: INTEGER
+      home_score_penalties: INTEGER
+      away_score_penalties: INTEGER
+      status_type: VARCHAR
+      status_description: VARCHAR
+      referee_id: BIGINT
+      referee_name: VARCHAR
+      venue_id: BIGINT
+      venue_name: VARCHAR
+      home_manager_id: BIGINT
+      home_manager_name: VARCHAR
+      away_manager_id: BIGINT
+      away_manager_name: VARCHAR
+    sofascore_match_teams:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      team_side: VARCHAR
+      team_id: BIGINT
+      team_name: VARCHAR
+      short_name: VARCHAR
+      gender: VARCHAR
+      team_type: INTEGER
+      national: BOOLEAN
+      country_alpha2: VARCHAR
+      country_alpha3: VARCHAR
+      country_name: VARCHAR
+      parent_team_id: BIGINT
+      parent_team_name: VARCHAR
+      manager_id: BIGINT
+      manager_name: VARCHAR
+      home_venue_id: BIGINT
+      home_venue_name: VARCHAR
+    sofascore_match_lineups:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      player_id: BIGINT
+      team_id: BIGINT
+      team_side: VARCHAR
+      player_name: VARCHAR
+      position: VARCHAR
+      shirt_number: INTEGER
+      jersey_number: INTEGER
+      is_starter: BOOLEAN
+      is_unused_substitute: BOOLEAN
+      is_substitute: BOOLEAN
+      participation_status: VARCHAR
+      is_captain: BOOLEAN
+    sofascore_player_profiles:
+      league: VARCHAR
+      bronze_season: VARCHAR
+      player_id: BIGINT
+      player_name: VARCHAR
+      first_name: VARCHAR
+      last_name: VARCHAR
+      date_of_birth: DATE
+      height_cm: INTEGER
+      gender: VARCHAR
+      underage: BOOLEAN
+      country_alpha2: VARCHAR
+      country_alpha3: VARCHAR
+      country_name: VARCHAR
+      current_team_id: BIGINT
+      current_team_name: VARCHAR
+      current_team_parent_team_id: BIGINT
+      position: VARCHAR
+    sofascore_referee_profiles:
+      source_tournament_id: VARCHAR
+      source_season_id: VARCHAR
+      requested_referee_id: BIGINT
+      referee_id: BIGINT
+      name: VARCHAR
+      country_alpha2: VARCHAR
+      country_name: VARCHAR
+      date_of_birth: DATE
+    sofascore_match_venues:
+      bronze_season: VARCHAR
+      match_id: BIGINT
+      venue_id: BIGINT
+      venue_name: VARCHAR
+      stadium_name: VARCHAR
+      city_name: VARCHAR
+      country_alpha2: VARCHAR
+      country_alpha3: VARCHAR
+      country_name: VARCHAR
+  transfermarkt:
+    transfermarkt_competitions:
+      competition_id: VARCHAR
+      name: VARCHAR
+      country: VARCHAR
+      competition_type: VARCHAR
+      gender: VARCHAR
+      team_type: VARCHAR
+      age_category: VARCHAR
+      season_format: VARCHAR
+      canonical_competition_id: VARCHAR
+    transfermarkt_competition_editions:
+      competition_id: VARCHAR
+      edition_id: VARCHAR
+      edition_label: VARCHAR
+      season_slug: VARCHAR
+      season_format: VARCHAR
+      start_date: DATE
+      end_date: DATE
+      edition_end_date: DATE
+    transfermarkt_clubs:
+      club_id: BIGINT
+      name: VARCHAR
+      short_name: VARCHAR
+      club_code: VARCHAR
+      official_name: VARCHAR
+      country_id: BIGINT
+      is_national_team: BOOLEAN
+    transfermarkt_players:
+      player_id: BIGINT
+      player_slug: VARCHAR
+      player_name: VARCHAR
+      position: VARCHAR
+      dob: DATE
+      age: BIGINT
+      height_cm: BIGINT
+      nationality: VARCHAR
+      latest_competition_id: VARCHAR
+      latest_edition_id: VARCHAR
+      latest_season_slug: VARCHAR
+      latest_club_id: BIGINT
+      latest_club_name: VARCHAR
+    transfermarkt_squad_memberships:
+      competition_id: VARCHAR
+      edition_id: VARCHAR
+      club_id: BIGINT
+      player_id: BIGINT
+      season_slug: VARCHAR
+      club_name: VARCHAR
+      player_name: VARCHAR
+      shirt_number: BIGINT
+      is_on_loan: BOOLEAN
+      loan_from_club_id: BIGINT
+      loan_until: DATE
+      nationality_secondary: VARCHAR
+    transfermarkt_transfer_events:
+      transfer_id: VARCHAR
+      player_id: BIGINT
+      transfer_date: DATE
+      event_season: VARCHAR
+      from_club_id: BIGINT
+      from_club_name: VARCHAR
+      to_club_id: BIGINT
+      to_club_name: VARCHAR
+      is_loan_end: BOOLEAN
+    transfermarkt_coach_stints:
+      stint_id: VARCHAR
+      coach_id: BIGINT
+      club_id: BIGINT
+      coach_name: VARCHAR
+      role: VARCHAR
+      appointed_date: DATE
+      left_date: DATE
+    transfermarkt_referee_aggregates:
+      referee_id: BIGINT
+      competition_id: VARCHAR
+      edition_id: VARCHAR
+      metric: VARCHAR
+  fotmob:
+    fotmob_competitions:
+      competition_id: BIGINT
+      competition_name: VARCHAR
+      country_code: VARCHAR
+      country_name: VARCHAR
+      gender: VARCHAR
+      competition_type: VARCHAR
+      age_group: VARCHAR
+    fotmob_competition_seasons:
+      competition_id: BIGINT
+      source_season_key: VARCHAR
+      parent_season_key: VARCHAR
+      season_part: VARCHAR
+      has_child_seasons: BOOLEAN
+    fotmob_matches:
+      competition_id: BIGINT
+      source_season_key: VARCHAR
+      parent_season_key: VARCHAR
+      match_id: BIGINT
+      kickoff_utc: TIMESTAMP(6) WITH TIME ZONE
+      country_code: VARCHAR
+      gender: VARCHAR
+      home_team_id: BIGINT
+      home_team_name: VARCHAR
+      away_team_id: BIGINT
+      away_team_name: VARCHAR
+      home_score: INTEGER
+      away_score: INTEGER
+      home_penalty_score: INTEGER
+      away_penalty_score: INTEGER
+      postponed: BOOLEAN
+      status_short_key: VARCHAR
+      venue_name: VARCHAR
+      venue_city: VARCHAR
+      venue_country: VARCHAR
+      referee_id: BIGINT
+      referee_name: VARCHAR
+    fotmob_match_teams:
+      competition_id: BIGINT
+      source_season_key: VARCHAR
+      match_id: BIGINT
+      side: VARCHAR
+      team_id: BIGINT
+      team_name: VARCHAR
+      score: INTEGER
+      coach_id: BIGINT
+      coach_name: VARCHAR
+      coach_country_code: VARCHAR
+    fotmob_match_lineups:
+      competition_id: BIGINT
+      source_season_key: VARCHAR
+      match_id: BIGINT
+      local_player_key: VARCHAR
+      side: VARCHAR
+      team_id: BIGINT
+      player_id: BIGINT
+      opta_id: VARCHAR
+      player_name: VARCHAR
+      shirt_number: INTEGER
+      position_id: INTEGER
+      is_captain: BOOLEAN
+      age: INTEGER
+      country_code: VARCHAR
+      sub_in_minute: INTEGER
+      sub_out_minute: INTEGER
+    fotmob_players:
+      player_id: BIGINT
+      player_name: VARCHAR
+      birth_date: DATE
+      gender: VARCHAR
+      is_coach: BOOLEAN
+      primary_team_id: BIGINT
+      primary_team_name: VARCHAR
+      height_cm: INTEGER
+      country_code: VARCHAR
+      shirt_number: INTEGER
+    fotmob_teams:
+      team_id: BIGINT
+      team_name: VARCHAR
+      short_name: VARCHAR
+      country_code: VARCHAR
+      gender: VARCHAR
+      team_type: VARCHAR
+      primary_league_id: BIGINT
+      venue_name: VARCHAR
+      venue_city: VARCHAR
+    fotmob_transfers:
+      transfer_event_id: VARCHAR
+      player_id: BIGINT
+      transfer_date: DATE
+      from_team_id: BIGINT
+      to_team_id: BIGINT
+      is_on_loan: BOOLEAN
+  whoscored:
+    whoscored_competitions:
+      competition_id: VARCHAR
+      region_id: BIGINT
+      region_name: VARCHAR
+      region_code: VARCHAR
+      tournament_id: BIGINT
+      tournament_name: VARCHAR
+    whoscored_seasons:
+      competition_id: VARCHAR
+      source_season_id: BIGINT
+      season_id: VARCHAR
+      season_format: VARCHAR
+      season_start_date: DATE
+      season_end_date: DATE
+    whoscored_schedule:
+      league: VARCHAR
+      season: VARCHAR
+      game_id: BIGINT
+      region_id: BIGINT
+      tournament_id: BIGINT
+      source_season_id: BIGINT
+      stage_id: BIGINT
+      kickoff_at_utc: TIMESTAMP(6)
+      match_date: DATE
+      home_team_id: BIGINT
+      home_team_name: VARCHAR
+      away_team_id: BIGINT
+      away_team_name: VARCHAR
+      home_team_country_code: VARCHAR
+      away_team_country_code: VARCHAR
+      match_status_code: BIGINT
+    whoscored_matches:
+      league: VARCHAR
+      season: VARCHAR
+      game_id: BIGINT
+      region_id: BIGINT
+      tournament_id: BIGINT
+      source_season_id: BIGINT
+      stage_id: BIGINT
+      home_team_id: BIGINT
+      home_team_name: VARCHAR
+      away_team_id: BIGINT
+      away_team_name: VARCHAR
+      home_manager: VARCHAR
+      away_manager: VARCHAR
+      venue_name: VARCHAR
+      referee_id: BIGINT
+      referee_name: VARCHAR
+      home_score: BIGINT
+      away_score: BIGINT
+      match_status: VARCHAR
+      status_code: BIGINT
+      is_opta: BOOLEAN
+    whoscored_match_lineups:
+      league: VARCHAR
+      season: VARCHAR
+      game_id: BIGINT
+      player_id: BIGINT
+      team_id: BIGINT
+      team_name: VARCHAR
+      side: VARCHAR
+      player_name: VARCHAR
+      player_position: VARCHAR
+      shirt_no: BIGINT
+      is_starter: BOOLEAN
+      subbed_in_expanded_minute: BIGINT
+      subbed_out_expanded_minute: BIGINT
+      minutes_played: BIGINT
+      age: BIGINT
+    whoscored_player_profiles:
+      player_id: BIGINT
+      player_name: VARCHAR
+      current_team_id: BIGINT
+      current_team_name: VARCHAR
+      shirt_number: INTEGER
+      age: INTEGER
+      date_of_birth: DATE
+      height_cm: INTEGER
+      nationality: VARCHAR
+      country_code: VARCHAR
+  espn:
+    espn_matches:
+      competition_slug: VARCHAR
+      season_year: INTEGER
+      event_id: BIGINT
+      season_slug: VARCHAR
+      match_date: DATE
+      kickoff_utc: TIMESTAMP(6)
+      stage_slug: VARCHAR
+      group_name: VARCHAR
+      home_team_id: BIGINT
+      home_team_name: VARCHAR
+      away_team_id: BIGINT
+      away_team_name: VARCHAR
+      venue_id: BIGINT
+      venue_name: VARCHAR
+      referee_name: VARCHAR
+      status: VARCHAR
+      home_score: INTEGER
+      away_score: INTEGER
+      home_score_et: INTEGER
+      away_score_et: INTEGER
+      is_duplicate_edition: BOOLEAN
+      duplicate_of: VARCHAR
+    espn_match_teams:
+      competition_slug: VARCHAR
+      season_year: INTEGER
+      event_id: BIGINT
+      team_id: BIGINT
+      team_name: VARCHAR
+      side: VARCHAR
+      penalty_kick_goals: INTEGER
+    espn_match_lineups:
+      competition_slug: VARCHAR
+      season_year: INTEGER
+      event_id: BIGINT
+      team_id: BIGINT
+      athlete_id: BIGINT
+      team_name: VARCHAR
+      side: VARCHAR
+      player_name: VARCHAR
+      jersey_number: INTEGER
+      position: VARCHAR
+      starter: BOOLEAN
+      sub_in_minute: INTEGER
+      sub_out_minute: INTEGER
+      replaced_athlete_id: BIGINT
+  fbref:
+    fbref_competition_seasons:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      league: VARCHAR
+      season: VARCHAR
+      canonical_season_id: VARCHAR
+      competition_name: VARCHAR
+      season_label: VARCHAR
+      legacy_season: BIGINT
+      is_youth_by_name: BOOLEAN
+    fbref_matches:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      match_id: VARCHAR
+      league: VARCHAR
+      season: VARCHAR
+      match_date: DATE
+      kickoff_time: VARCHAR
+      home_team: VARCHAR
+      home_team_id: VARCHAR
+      away_team: VARCHAR
+      away_team_id: VARCHAR
+      venue: VARCHAR
+      referee: VARCHAR
+      is_youth_by_name: BOOLEAN
+      home_goals: INTEGER
+      away_goals: INTEGER
+      score_raw: VARCHAR
+      is_completed: BOOLEAN
+    fbref_match_teams:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      match_id: VARCHAR
+      team_side: VARCHAR
+      team: VARCHAR
+      team_id: VARCHAR
+      manager_name: VARCHAR
+      manager_fbref_id: VARCHAR
+      goals: INTEGER
+    fbref_match_lineups:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      match_id: VARCHAR
+      team: VARCHAR
+      player_key: VARCHAR
+      player_id: VARCHAR
+      player_name: VARCHAR
+      is_starter: BOOLEAN
+      position: VARCHAR
+      shirt_number: INTEGER
+    fbref_player_season_stats:
+      source_competition_id: VARCHAR
+      source_season_id: VARCHAR
+      player_key: VARCHAR
+      squad: VARCHAR
+      league: VARCHAR
+      season: VARCHAR
+      player_id: VARCHAR
+      player_name: VARCHAR
+      nation_code: VARCHAR
+      age_years: INTEGER
+      birth_year: INTEGER
+    fbref_squad_rosters:
+      squad_id: VARCHAR
+      source_season_id: VARCHAR
+      competition_scope: VARCHAR
+      source_table_id: VARCHAR
+      player_key: VARCHAR
+      source_competition_id: VARCHAR
+      league: VARCHAR
+      season: VARCHAR
+      player_id: VARCHAR
+      player_name: VARCHAR
+      nation_code: VARCHAR
+      shirt_number: INTEGER
+  clubelo:
+    clubelo_club:
+      club_key: VARCHAR
+      slug: VARCHAR
+      name: VARCHAR
+      manifest_club_name: VARCHAR
+      country: VARCHAR
+      level_group: VARCHAR
+      first_rating_date: DATE
+      last_rating_date: DATE
+    clubelo_result:
+      match_date: DATE
+      home_key: VARCHAR
+      away_key: VARCHAR
+      home_slug: VARCHAR
+      home_name: VARCHAR
+      home_country: VARCHAR
+      has_home_slug: BOOLEAN
+      away_slug: VARCHAR
+      away_name: VARCHAR
+      away_country: VARCHAR
+      has_away_slug: BOOLEAN
+      post_game_delta: DOUBLE
+      rating_date: DATE
+    clubelo_fixture:
+      rating_date: DATE
+      game_id: BIGINT
+      kickoff_utc: TIMESTAMP(6)
+      competition: VARCHAR
+      home_key: VARCHAR
+      home_slug: VARCHAR
+      home_name: VARCHAR
+      home_country: VARCHAR
+      has_home_slug: BOOLEAN
+      away_key: VARCHAR
+      away_slug: VARCHAR
+      away_name: VARCHAR
+      away_country: VARCHAR
+      has_away_slug: BOOLEAN
