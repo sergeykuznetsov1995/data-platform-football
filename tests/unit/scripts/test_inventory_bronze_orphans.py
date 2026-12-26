@@ -56,7 +56,7 @@ def test_keep_set_covers_contract_and_producer_only_tables():
     assert mod.EXTRA_PRODUCED == set()
     # Representative contract tables across sources.
     assert 'fbref_player_stats' in keep
-    assert 'capology_player_salaries' in keep
+    assert 'clubelo_rank_snapshot' in keep
     assert 'understat_shots' in keep
     # The contract alone has 60+ tables; KEEP must be at least that big.
     assert len(keep) >= 60
@@ -141,3 +141,27 @@ def test_clubelo_html_tables_never_droppable():
     assert droppable == []
     assert blocked == []
     assert orphans == []
+
+
+CAPOLOGY_ARCHIVE = [
+    'capology_player_salaries',
+    'capology_team_payrolls',
+    'capology_contract_extensions',
+    'capology_transfer_window',
+]
+
+
+def test_capology_archive_never_droppable():
+    mod = _load_module()
+    live = CAPOLOGY_ARCHIVE + ['fbref_player_passing', 'fbref_team_defense']
+    orphans = mod.find_orphans(live, mod.build_keep_set())
+    droppable, blocked = mod.classify_orphans(orphans)
+
+    assert not [t for t in droppable if t.startswith('capology')]
+    assert droppable == ['fbref_player_passing', 'fbref_team_defense']
+    for t in orphans:
+        if t.startswith('capology'):
+            assert t in blocked
+            assert mod.BLOCKED_ORPHANS[t] == 'archive, source retired by owner'
+    _, blocked_all = mod.classify_orphans(CAPOLOGY_ARCHIVE)
+    assert blocked_all == CAPOLOGY_ARCHIVE

@@ -172,7 +172,6 @@ SECONDARY_SOURCES = (
     SecondarySource("Understat", "understat_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("ClubElo", "clubelo_rank_snapshot", "дат рейтинга", "CAST(rating_date AS varchar)",
                     identity="src_clubelo"),
-    SecondarySource("Capology", "capology_player_salaries", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("SoFIFA", "sofifa_player_ratings", "изданий FIFA", "CAST(fifa_edition AS varchar)"),
     SecondarySource("MatchHistory", "matchhistory_results", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
 )

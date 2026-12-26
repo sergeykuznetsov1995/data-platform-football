@@ -33,7 +33,6 @@
 | FBref | [ingest](../../dags/dag_ingest_fbref.py), [backfill](../../dags/dag_backfill_fbref.py) | [typed Bronze](../../scrapers/fbref/typed_bronze.py), [поля страницы матча](fbref-match-fields.md) | [шестичасовые окна](fbref-six-hour-windows-1322.md), [maintenance lock](fbref-maintenance-lock-1322.md), [транспорт](fbref-paid-transport.md), [Silver retirement](fbref-silver-retirement-1634.md), [сводка областей страниц](fbref-page-scope-summary-1805.md) |
 | Understat | [ingest](../../dags/dag_ingest_understat.py) | [table contracts](../../scrapers/understat/contracts.py) | [сбор и приёмка](understat-production.md), [автомат доставки](../../deploy/understat/README.md) |
 | ClubElo | [ingest](../../dags/dag_ingest_clubelo.py) | [parser](../../scrapers/clubelo/parse.py), [daily](../../scrapers/clubelo/daily.py) | [автомат и приёмка](../../deploy/clubelo/README.md) |
-| Capology | [ingest](../../dags/dag_ingest_capology.py) | [scraper](../../scrapers/capology/scraper.py) | Отдельного актуального versioned runbook нет; до live-действий получить host passport/handoff |
 | SoFIFA | [ingest](../../dags/dag_ingest_sofifa.py) | [scraper](../../scrapers/sofifa/scraper.py) | Отдельного актуального versioned runbook нет; до live-действий получить host passport/handoff |
 | Football-Data / MatchHistory | [ingest](../../dags/dag_ingest_matchhistory.py) | [scraper](../../scrapers/matchhistory/scraper.py) | Отдельного актуального versioned runbook нет; до live-действий получить host passport/handoff |
 

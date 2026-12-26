@@ -74,7 +74,7 @@ def silver_sql_files() -> list[Path]:
 # Source prefixes (order matters — longest unambiguous first is not needed, all distinct).
 SOURCE_PREFIXES = (
     'fbref', 'fotmob', 'understat', 'whoscored', 'sofascore',
-    'espn', 'matchhistory', 'transfermarkt', 'capology', 'sofifa', 'clubelo',
+    'espn', 'matchhistory', 'transfermarkt', 'sofifa', 'clubelo',
 )
 
 # Grain / entity-suffix tokens accepted by the naming standard (R5).

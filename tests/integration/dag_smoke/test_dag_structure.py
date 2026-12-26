@@ -208,10 +208,9 @@ class TestMasterPipeline:
         upstream_ids = {t.task_id for t in task.upstream_list}
         assert {
             'trigger_silver_transfermarkt',
-            'trigger_silver_capology',
             'trigger_silver_sofifa',
         } <= upstream_ids, (
-            "trigger_fbref_gold must run after the TM/Capology/SoFIFA Silver "
+            "trigger_fbref_gold must run after the TM/SoFIFA Silver "
             f"block (fct_team_season_stats finance inputs), got: {upstream_ids}"
         )
 

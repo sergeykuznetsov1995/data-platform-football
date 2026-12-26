@@ -217,7 +217,6 @@ def test_master_senses_scheduled_fbref_then_runs_direct_gold_prerequisites():
     assert e4.task_id in e3.downstream_task_ids
     assert {
         "trigger_silver_transfermarkt",
-        "trigger_silver_capology",
         "trigger_silver_sofifa",
     } <= gold.upstream_task_ids
     assert check.task_id in gold.downstream_task_ids

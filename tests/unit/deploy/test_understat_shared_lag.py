@@ -204,7 +204,7 @@ def test_config_used_sees_understat_entries_and_ignores_others():
     src = (UTILS / "config.py").read_text(encoding="utf-8")
     base = config_used(src)
     assert config_used(src.replace("'dag_ingest_understat': '", "'dag_ingest_understat': '1", 1)) != base
-    assert config_used(src.replace("'dag_ingest_capology':", "'dag_ingest_capology_x':", 1)) == base
+    assert config_used(src.replace("'dag_ingest_clubelo':", "'dag_ingest_clubelo_x':", 1)) == base
 
 
 def test_script_allows_exactly_the_checked_blobs():

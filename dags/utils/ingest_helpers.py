@@ -1,7 +1,7 @@
 """Shared helpers for ingest DAG files.
 
 Consolidates byte-identical private helpers that had drifted into copies
-across dag_ingest_capology / dag_ingest_sofascore / dag_ingest_transfermarkt /
+across dag_ingest_sofascore / dag_ingest_transfermarkt /
 dag_ingest_whoscored — a fix applied to one copy (e.g. encoding handling)
 would silently miss the others.
 """

@@ -13,7 +13,7 @@ Current work focuses on Bronze; Silver/Gold work needs an explicit task.
 
 ## Data sources
 
-FBref, SofaScore, WhoScored, Transfermarkt, FotMob, Understat, ClubElo, ESPN, Capology,
+FBref, SofaScore, WhoScored, Transfermarkt, FotMob, Understat, ClubElo, ESPN,
 SoFIFA and Football-Data (MatchHistory). Each source has its own scraper package under
 `scrapers/<source>/`. Active sources run either in dedicated isolated Airflow contours
 (such as ESPN `espn-live` in [`deploy/espn/dags/`](deploy/espn/dags/)) or in the shared

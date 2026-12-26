@@ -8,15 +8,15 @@ per-source rollup line so the residential-proxy spend (``pool.proxys.io``,
 
     PROXY_TRAFFIC_DAILY вчера прокси: распаковано 1.234 GB (1263.6 MB);
         оплачено провайдеру 1200.5 МиБ (transfermarkt): fbref 0.900 GB,
-        transfermarkt 0.300 GB (оплачено 1200.5 МиБ), capology 0.034 GB
+        transfermarkt 0.300 GB (оплачено 1200.5 МиБ)
 
 "распаковано" is decoded body traffic; "оплачено" is provider-billed bytes of
 metered sources only (#1388).  A metered source with some runs lacking billed
 bytes is marked "(итог неполный)" and listed under "без данных биллинга".
 
 The per-run rows are written passively by each ingest run (FBref after durable
-control validation in ``utils.fbref_pipeline_tasks``; Transfermarkt / Capology
-/ SofaScore via their run-script ``_write_results`` → ``record_traffic_run``).
+control validation in ``utils.fbref_pipeline_tasks``; Transfermarkt /
+SofaScore via their run-script ``_write_results`` → ``record_traffic_run``).
 This DAG only aggregates — it never scrapes and touches no bronze.
 
 No Telegram / Superset at this stage (#789 acceptance) — log only.
