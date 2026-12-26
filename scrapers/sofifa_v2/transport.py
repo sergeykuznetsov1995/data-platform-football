@@ -102,6 +102,8 @@ class SoFIFATransport:
             self._session: requests.Session | None = session
         elif http_get is None:
             self._session = requests.Session()
+            # Never inherit HTTP(S)_PROXY / ALL_PROXY from the environment.
+            self._session.trust_env = False
             self._owns_session = True
         else:
             self._session = None

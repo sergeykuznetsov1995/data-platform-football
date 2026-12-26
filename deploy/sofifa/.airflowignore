@@ -1,0 +1,16 @@
+# Изолированный контур SoFIFA v2 (Epic #2868, Wave 3): монтируется поверх
+# dags/.airflowignore дерева релиза (deploy/sofifa/airflow.compose.yaml).
+# В DagBag допускается ТОЛЬКО один DAG: dag_ingest_sofifa_v2.py.
+# Движок regexp в Airflow 2.x — RE2 (negative lookahead (?!...) молча не
+# работает, символ решётки в шаблонах нельзя). Поэтому использовано точное
+# RE2-дополнение имени dag_ingest_sofifa_v2.py: любые более короткие,
+# расходящиеся или более длинные имена (включая dag_ingest_sofifa.py,
+# dag_transform_sofifa_silver.py, __init__.py и будущие чужие DAG) скрываются.
+^configs/
+^plugins/
+^scripts/
+^sql/
+^utils/
+^__pycache__/
+^(?:$|[^d]|d$|d[^a]|da$|da[^g]|dag$|dag[^_]|dag_$|dag_[^i]|dag_i$|dag_i[^n]|dag_in$|dag_in[^g]|dag_ing$|dag_ing[^e]|dag_inge$|dag_inge[^s]|dag_inges$|dag_inges[^t]|dag_ingest$|dag_ingest[^_]|dag_ingest_$|dag_ingest_[^s]|dag_ingest_s$|dag_ingest_s[^o]|dag_ingest_so$|dag_ingest_so[^f]|dag_ingest_sof$|dag_ingest_sof[^i]|dag_ingest_sofi$|dag_ingest_sofi[^f]|dag_ingest_sofif$|dag_ingest_sofif[^a]|dag_ingest_sofifa$|dag_ingest_sofifa[^_]|dag_ingest_sofifa_$|dag_ingest_sofifa_[^v]|dag_ingest_sofifa_v$|dag_ingest_sofifa_v[^2]|dag_ingest_sofifa_v2$|dag_ingest_sofifa_v2[^.]|dag_ingest_sofifa_v2\.$|dag_ingest_sofifa_v2\.[^p]|dag_ingest_sofifa_v2\.p$|dag_ingest_sofifa_v2\.p[^y])
+^dag_ingest_sofifa_v2\.py.

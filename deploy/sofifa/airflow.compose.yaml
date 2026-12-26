@@ -1,0 +1,226 @@
+# Изолированный контур SoFIFA v2 Bronze (Epic #2868, Wave 3):
+# проект sofifa-airflow, своя metadata-DB, scheduler на пинованном образе,
+# код — bind-mount одного замороженного дерева ${SOFIFA_RELEASE_ROOT},
+# живые данные (логи, raw store, чекпоинты) — ${SOFIFA_RUNTIME_DIR} вне дерева.
+#
+# Принципы изоляции:
+#   * Zero-Trino: нет TRINO_HOST / TRINO_USER / TRINO_PASSWORD; вся запись
+#     идёт напрямую через PyIcebergBronzeWriter в Lakekeeper REST + SeaweedFS S3.
+#   * Zero-Proxy: нет *_PROXY*, FLARESOLVERR* и прокси-шлюза; SoFIFATransport
+#     работает напрямую с trust_env=False и fail-closed на блокировках.
+#   * Сети: default (своя metadb <-> scheduler) + внешняя dp-storage (только
+#     алиасы lakekeeper:8181 и seaweedfs:8333). dp-backend НЕ подключаем: он
+#     несёт alias postgres общей Airflow-БД (риск двойного scheduler'а).
+#   * Все пути хоста — переменные без дефолта (create_host_path: false).
+#     Значения приходят из /etc/data-platform/sofifa.env (см. sofifa.env.example).
+#
+# Запуск — только через deploy/sofifa/deploy.sh (первый подъём — см. runbook
+# docs/operations/sofifa-production.md). ВСЕГДА -p sofifa-airflow и --no-deps.
+name: sofifa-airflow
+
+x-sf-logging: &sf-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-sf-airflow-common: &sf-airflow-common
+  image: ${SOFIFA_AIRFLOW_IMAGE:?set the pinned SoFIFA Airflow image}
+  shm_size: '512m'
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+  logging: *sf-logging
+  environment: &sf-airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY:?set the Airflow fernet key}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    # СВОЯ metadata-DB: сервис airflow-metadb этого проекта. Ни при каких
+    # обстоятельствах не менять на общий postgres — двойной scheduler на одной БД.
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${SOFIFA_AIRFLOW_DB_PASSWORD:?set the SoFIFA metadata-DB password}@sofifa-airflow-metadb:5432/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY:?set the Airflow webserver secret key}
+    PYTHONPATH: /opt/airflow:/opt/airflow/dags
+    # Zero-Trino Iceberg write path: Lakekeeper REST + SeaweedFS S3 (через dp-storage).
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3 access key}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3 secret key}
+    S3_ENDPOINT: ${SOFIFA_S3_ENDPOINT:-seaweedfs:8333}
+    S3_SCHEME: ${SOFIFA_S3_SCHEME:-http}
+    S3_REGION: ${S3_REGION:-us-east-1}
+    ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:?set warehouse bucket}
+    ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
+    ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
+    # Долгоживущие каталоги сырья и чекпоинтов (внутри SOFIFA_RUNTIME_DIR).
+    SOFIFA_V2_RAW_ROOT: /opt/airflow/raw
+    SOFIFA_V2_CHECKPOINT_ROOT: /opt/airflow/checkpoints
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ALERT_ENV: sofifa-isolated
+    JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+  volumes:
+    # Везде длинный синтаксис + create_host_path: false: отсутствующий источник —
+    # ошибка запуска, а не молча созданный Docker'ом пустой каталог.
+    - type: bind
+      source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/dags
+      target: /opt/airflow/dags
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/deploy/sofifa/.airflowignore
+      target: /opt/airflow/dags/.airflowignore
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/scrapers
+      target: /opt/airflow/scrapers
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/scripts
+      target: /opt/airflow/scripts
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RELEASE_ROOT:?set the absolute frozen SoFIFA release root}/configs
+      target: /opt/airflow/configs
+      read_only: true
+      bind:
+        create_host_path: false
+    # Логи задач, неизменяемое сырьё и атомарные чекпоинты — вне дерева релиза.
+    - type: bind
+      source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/logs
+      target: /opt/airflow/logs
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/raw
+      target: /opt/airflow/raw
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SOFIFA_RUNTIME_DIR:?set the durable SoFIFA runtime directory}/checkpoints
+      target: /opt/airflow/checkpoints
+      bind:
+        create_host_path: false
+  networks:
+    - default
+    - dp-storage
+
+services:
+  airflow-metadb:
+    image: ${SOFIFA_POSTGRES_IMAGE:?set the pinned SoFIFA metadata-DB image}
+    container_name: sofifa-airflow-metadb
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID, FOWNER, DAC_READ_SEARCH]
+    logging: *sf-logging
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${SOFIFA_AIRFLOW_DB_PASSWORD:?set the SoFIFA metadata-DB password}
+      POSTGRES_DB: airflow
+    volumes:
+      - sf_airflow_pgdata:/var/lib/postgresql/data
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  airflow-init:
+    <<: *sf-airflow-common
+    container_name: sofifa-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow users create \
+          --username $${_AIRFLOW_WWW_USER_USERNAME} \
+          --password $${_AIRFLOW_WWW_USER_PASSWORD} \
+          --firstname Admin --lastname User --role Admin \
+          --email admin@example.com || true
+        airflow pools set 'ingest_scraper_pool' "${SOFIFA_INGEST_POOL_SLOTS:-1}" 'Serialize SoFIFA v2 ingest runs (isolated sofifa-airflow contour)'
+        echo "sofifa-airflow init complete"
+    environment:
+      <<: *sf-airflow-env
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:?set the Airflow admin user}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:?set the Airflow admin password}
+    restart: "no"
+    depends_on:
+      airflow-metadb:
+        condition: service_healthy
+
+  airflow-scheduler:
+    <<: *sf-airflow-common
+    container_name: sofifa-airflow-scheduler
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 512M
+
+  # Опциональный UI для приёмки: ... --profile ui up -d --no-deps airflow-webserver;
+  # http://127.0.0.1:8086
+  airflow-webserver:
+    <<: *sf-airflow-common
+    container_name: sofifa-airflow-webserver
+    command: webserver
+    profiles: ["ui"]
+    ports:
+      - "127.0.0.1:8086:8080"
+    environment:
+      <<: *sf-airflow-env
+      AIRFLOW__WEBSERVER__WORKERS: "1"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+volumes:
+  sf_airflow_pgdata:
+    name: sofifa_airflow_pgdata
+
+networks:
+  default: {}
+  dp-storage:
+    external: true
+    name: dp-storage
