@@ -155,3 +155,8 @@ class TestSoFIFATransport:
         with transport as t:
             assert t._session is not None
         assert transport._session is None
+
+    def test_owned_session_disables_trust_env_for_zero_proxy_guarantee(self):
+        with SoFIFATransport() as transport:
+            assert transport._session is not None
+            assert transport._session.trust_env is False
