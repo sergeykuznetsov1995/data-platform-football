@@ -21,6 +21,6 @@
 ^dag_backfill_(fbref|fotmob|transfermarkt|transfermarkt_referees|understat|whoscored)\.py$
 ^dag_sofascore_pipeline\.py$
 ^dag_trigger_fotmob_daily\.py$
-^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofifa|transfermarkt|transfermarkt_referees|understat|whoscored)\.py$
+^dag_ingest_(capology|clubelo|espn|fbref|fotmob|matchhistory|sofifa|sofifa_v2|transfermarkt|transfermarkt_referees|understat|whoscored)\.py$
 ^dag_dq_transfermarkt_referees\.py$
 ^dag_fbref_history_controller\.py$
