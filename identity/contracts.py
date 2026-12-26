@@ -55,6 +55,11 @@ def load_transliteration() -> dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
+def load_player_nicknames() -> dict[str, Any]:
+    return _load_yaml(DICT_DIR / "player_nicknames.yaml")
+
+
+@lru_cache(maxsize=1)
 def _country_lookup() -> dict[str, dict[str, Any]]:
     lookup: dict[str, dict[str, Any]] = {}
     for entry in load_countries()["countries"]:
