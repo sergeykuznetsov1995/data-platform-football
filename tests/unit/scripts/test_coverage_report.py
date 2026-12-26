@@ -223,3 +223,60 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
         ident for sql, ident in seen if "sofascore_" not in sql and "clubelo_rank_snapshot" not in sql
     ]
     assert other_identities and all(ident is None for ident in other_identities)
+
+
+def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
+    # Case 1: v2 sofifa_player exists -> reported directly with ростеров FIFA.
+    seen_v2 = []
+
+    def run_v2(sql, columns):
+        seen_v2.append(sql)
+        if "transfermarkt_core_pages_v1" in sql:
+            return []
+        if columns == ("proxy",):
+            return [{"proxy": None}]
+        if "sofifa_player " in sql or "sofifa_player\n" in sql or sql.endswith("sofifa_player"):
+            return [{"rows": "18998", "scopes": "1", "last_ingested_at": "2026-12-26 12:00"}]
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+
+    snap_v2 = cr.collect_snapshot(run=run_v2, tm_targets=set(), sofascore_snapshot=None)
+    assert snap_v2["secondary"]["SoFIFA"]["table"] == "bronze.sofifa_player"
+    assert snap_v2["secondary"]["SoFIFA"]["scope_label"] == "ростеров FIFA"
+    assert snap_v2["secondary"]["SoFIFA"]["rows"] == 18998
+
+    # Case 2: v2 table not yet created (TABLE_NOT_FOUND) -> falls back to legacy sofifa_player_ratings.
+    def run_fallback(sql, columns):
+        if "transfermarkt_core_pages_v1" in sql:
+            return []
+        if columns == ("proxy",):
+            return [{"proxy": None}]
+        if "iceberg.bronze.sofifa_player" in sql and "sofifa_player_ratings" not in sql:
+            raise RuntimeError("TABLE_NOT_FOUND: Table 'iceberg.bronze.sofifa_player' does not exist")
+        if "iceberg.bronze.sofifa_player_ratings" in sql:
+            return [{"rows": "12562", "scopes": "20", "last_ingested_at": "2026-07-02 00:00"}]
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+
+    snap_fb = cr.collect_snapshot(run=run_fallback, tm_targets=set(), sofascore_snapshot=None)
+    assert snap_fb["secondary"]["SoFIFA"]["table"] == "bronze.sofifa_player_ratings"
+    assert snap_fb["secondary"]["SoFIFA"]["scope_label"] == "изданий FIFA (legacy)"
+    assert snap_fb["secondary"]["SoFIFA"]["rows"] == 12562
+
+    # Case 3: non-missing-table error (Access Denied) MUST surface as error, not silently fallback.
+    def run_denied(sql, columns):
+        if "transfermarkt_core_pages_v1" in sql:
+            return []
+        if columns == ("proxy",):
+            return [{"proxy": None}]
+        if "iceberg.bronze.sofifa_player" in sql and "sofifa_player_ratings" not in sql:
+            raise RuntimeError("Access Denied: iceberg.bronze.sofifa_player")
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+
+    snap_denied = cr.collect_snapshot(run=run_denied, tm_targets=set(), sofascore_snapshot=None)
+    assert "error" in snap_denied["secondary"]["SoFIFA"]
+    assert "Access Denied" in snap_denied["secondary"]["SoFIFA"]["error"]

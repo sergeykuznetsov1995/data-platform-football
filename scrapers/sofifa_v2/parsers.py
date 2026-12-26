@@ -1137,7 +1137,22 @@ def parse_player_changelog_html(
             rows.append(rec)
 
     if not rows:
-        raise SoFIFAParseError(f"0 changelog rows parsed for player_id={resolved_pid}")
+        has_player_link = False
+        for href in root.xpath("//link[@rel='canonical']/@href | //a[contains(@href,'/player/')]/@href"):
+            pm = _PLAYER_LINK_RE.search(href)
+            if pm and int(pm.group(1)) == resolved_pid:
+                has_player_link = True
+                break
+        has_profile_h1 = bool(root.xpath("//div[contains(@class,'profile')]//h1"))
+        title_text = _clean_text(root.xpath("string(//title[1])")) or ""
+        is_sofifa_page_with_h1 = (
+            "sofifa" in title_text.lower() and bool(root.xpath("//h1"))
+        )
+        if has_player_link or has_profile_h1 or is_sofifa_page_with_h1:
+            return ()
+        raise SoFIFAParseError(
+            f"Invalid or unparseable changeLog HTML for player_id={resolved_pid}"
+        )
     return tuple(deduplicate_rows(rows, ("player_id", "roster_id", "field_name"), policy="keep_last"))
 
 

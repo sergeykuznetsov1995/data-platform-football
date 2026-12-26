@@ -261,6 +261,7 @@ class SoFIFARawStore:
         *,
         roster_id: str | None = None,
         endpoint: str | None = None,
+        include_bootstrap: bool = False,
     ) -> tuple[ReplayEntry, ...]:
         manifests_dir = self.root / "manifests"
         if not manifests_dir.exists():
@@ -271,8 +272,10 @@ class SoFIFARawStore:
             manifest = json.loads(path.read_text(encoding="utf-8"))
             rec_roster = str(manifest.get("roster_id") or "")
             rec_endpoint = str(manifest.get("endpoint") or "")
-            if filter_roster is not None and rec_roster != filter_roster:
-                continue
+            if filter_roster is not None:
+                is_bootstrap = include_bootstrap and rec_roster == "bootstrap" and rec_endpoint == "rosters"
+                if rec_roster != filter_roster and not is_bootstrap:
+                    continue
             if endpoint is not None and rec_endpoint != endpoint:
                 continue
             item_id = str(manifest.get("item_id") or manifest["capture_id"])

@@ -10,7 +10,7 @@ from scrapers.base.pyiceberg_writer import WriteMode, WriteSpec
 
 SOURCE_NAME = "sofifa"
 BRONZE_DATABASE = "bronze"
-PARSER_VERSION = "sofifa-v2.1.0"
+PARSER_VERSION = "sofifa-v2.2.0"
 
 ROSTER_TABLE = "sofifa_roster"
 LEAGUE_TABLE = "sofifa_league"
@@ -476,6 +476,26 @@ TABLE_CONTRACTS: dict[str, TableContract] = {
         schema=SQUAD_SCHEMA,
     ),
 }
+
+
+def arrow_schema_to_trino_columns(schema: pa.Schema) -> dict[str, str]:
+    """Convert a SoFIFA v2 PyArrow schema to sorted Trino column types."""
+    type_map: dict[pa.DataType, str] = {
+        pa.string(): "varchar",
+        pa.int32(): "integer",
+        pa.int64(): "bigint",
+        pa.float64(): "double",
+        pa.bool_(): "boolean",
+        pa.date32(): "date",
+        pa.timestamp("us"): "timestamp(6)",
+    }
+    cols: dict[str, str] = {}
+    for field in schema:
+        trino_type = type_map.get(field.type)
+        if trino_type is None:
+            raise TypeError(f"Unsupported Arrow type for Trino schema mapping: {field.name}={field.type!r}")
+        cols[field.name] = trino_type
+    return {name: cols[name] for name in sorted(cols)}
 
 
 def build_write_spec(

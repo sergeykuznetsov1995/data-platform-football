@@ -3,6 +3,7 @@
 from scrapers.sofifa_v2.checkpoint import CheckpointRecord, SoFIFACheckpointStore, run_collect_with_checkpoints
 from scrapers.sofifa_v2.contracts import (
     ALL_91_SHOW_COLS,
+    ALL_TABLE_NAMES,
     BRONZE_DATABASE,
     LEAGUE_TABLE,
     PARSER_VERSION,
@@ -17,6 +18,7 @@ from scrapers.sofifa_v2.contracts import (
     TEAM_LIST_SHOW_COLS,
     TEAM_TABLE,
     TableContract,
+    arrow_schema_to_trino_columns,
     build_write_spec,
 )
 from scrapers.sofifa_v2.parsers import (
@@ -53,9 +55,21 @@ from scrapers.sofifa_v2.transport import (
     SoFIFATransportError,
     detect_block_or_error_page,
 )
+from scrapers.sofifa_v2.writer import (
+    SoFIFARunReceipt,
+    commit_sofifa_batches,
+    consolidate_table_batches,
+    ensure_sofifa_tables,
+    load_replay_entries_from_receipt,
+    run_sofifa_collect,
+    run_sofifa_replay,
+    verify_bronze_replay_parity,
+    verify_scope_completeness,
+)
 
 __all__ = [
     "ALL_91_SHOW_COLS",
+    "ALL_TABLE_NAMES",
     "BRONZE_DATABASE",
     "CheckpointRecord",
     "LEAGUE_TABLE",
@@ -72,6 +86,7 @@ __all__ = [
     "SoFIFAParseError",
     "SoFIFARawStore",
     "SoFIFAReplayParser",
+    "SoFIFARunReceipt",
     "SoFIFATransport",
     "SoFIFATransportBlockedError",
     "SoFIFATransportError",
@@ -79,11 +94,16 @@ __all__ = [
     "TEAM_LIST_SHOW_COLS",
     "TEAM_TABLE",
     "TableContract",
+    "arrow_schema_to_trino_columns",
     "build_write_spec",
     "canonicalize_sofifa_url",
+    "commit_sofifa_batches",
+    "consolidate_table_batches",
     "detect_block_or_error_page",
+    "ensure_sofifa_tables",
     "filter_male_leagues",
     "force_english_mens_url",
+    "load_replay_entries_from_receipt",
     "parse_leagues_payload",
     "parse_player_card_html",
     "parse_player_changelog_html",
@@ -98,6 +118,10 @@ __all__ = [
     "plan_players_listing",
     "plan_rosters_bootstrap",
     "run_collect_with_checkpoints",
+    "run_sofifa_collect",
+    "run_sofifa_replay",
     "select_target_rosters",
     "validate_sofifa_payload",
+    "verify_bronze_replay_parity",
+    "verify_scope_completeness",
 ]

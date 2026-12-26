@@ -6,7 +6,7 @@ import random
 import re
 import time
 from datetime import datetime, timezone
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 from urllib.parse import urljoin
 
 import requests
@@ -90,6 +90,8 @@ class SoFIFATransport:
         page_step: int = 75,
         stop_at_max_pages: bool = False,
         max_gzip_bytes: int = 64 * 1024 * 1024,
+        on_page: Callable[[PlanItem, FetchedResponse, int], None] | None = None,
+        resume_raw_store: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         rng: random.Random | None = None,
@@ -110,6 +112,8 @@ class SoFIFATransport:
         self.page_step = int(page_step)
         self.stop_at_max_pages = bool(stop_at_max_pages)
         self.max_gzip_bytes = int(max_gzip_bytes)
+        self._on_page = on_page
+        self._resume_raw_store = resume_raw_store
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
         self._rng = rng or random.Random()
@@ -175,14 +179,36 @@ class SoFIFATransport:
             content_type=content_type,
         )
 
+    def _load_resumed_page(self, url: str, roster_id: str | None) -> FetchedResponse | None:
+        if self._resume_raw_store is None or not roster_id:
+            return None
+        if not self._resume_raw_store.has_url_and_roster(url, roster_id):
+            return None
+        rec = self._resume_raw_store.load_by_url_and_roster(url, roster_id)
+        return FetchedResponse(
+            url=rec.url,
+            status_code=rec.status_code,
+            body=rec.body,
+            headers={},
+            fetched_at=rec.fetched_at,
+            content_type="text/html; charset=utf-8",
+        )
+
     def fetch(self, item: PlanItem) -> tuple[FetchedResponse, ...]:
         include_gender = item.endpoint in {"rosters", "players_list", "teams_list"}
+        scope_roster = str(item.scope.get("roster_id") or "").strip() or None
         current_url: str | None = force_english_mens_url(
             item.url,
             include_gender_men=include_gender,
         )
         if item.endpoint not in _PAGINATED_ENDPOINTS:
-            return (self._get_one(current_url),)
+            resumed = self._load_resumed_page(current_url, scope_roster)
+            if resumed is not None:
+                return (resumed,)
+            response = self._get_one(current_url)
+            if self._on_page is not None:
+                self._on_page(item, response, 0)
+            return (response,)
 
         responses: list[FetchedResponse] = []
         visited_urls: set[str] = set()
@@ -193,11 +219,16 @@ class SoFIFATransport:
                 raise SoFIFATransportError(f"Pagination cycle detected at {current_url}")
             visited_urls.add(current_url)
 
-            response = self._get_one(current_url)
+            resumed = self._load_resumed_page(current_url, scope_roster)
+            from_cache = resumed is not None
+            response = resumed if resumed is not None else self._get_one(current_url)
             row_ids = _extract_row_ids(response.body, item.endpoint)
             if previous_ids is not None and row_ids and row_ids == previous_ids:
                 # SoFIFA repeats the final page beyond its offset cap; stop cleanly without saving dupe.
                 break
+            page_idx = len(responses)
+            if not from_cache and self._on_page is not None:
+                self._on_page(item, response, page_idx)
             responses.append(response)
             previous_ids = row_ids
 
