@@ -279,7 +279,6 @@ def release_scheduled_fbref_publication_lock(**context) -> dict:
             'trigger_e3_transforms',
             'trigger_e4_transforms',
             'trigger_silver_transfermarkt',
-            'trigger_silver_capology',
             'trigger_silver_sofifa',
             'trigger_fbref_gold',
         }
@@ -650,16 +649,16 @@ with DAG(
     absent (R0.2B partial-backfill scenarios) so the rest of the chain
     keeps moving.
 
-    ### Transfermarkt + Capology Silver (issue #64)
+    ### Transfermarkt Silver (issue #64)
 
     Transfermarkt native-v2 writes are owned by its exact registry-driven
     ingest/transform cycle. The daily master performs one read-only route gate;
     legacy remains a soft dependency, while an active-v2 readiness failure
-    blocks downstream Gold. Capology remains a normal trigger-only transform.
+    blocks downstream Gold.
 
     ### FBref Gold layer (issue #39)
 
-    After the TM/Capology/SoFIFA Silver block, the master pipeline triggers
+    After the TM/SoFIFA Silver block, the master pipeline triggers
     `dag_transform_fbref_gold`, which materialises the analytical Gold star
     schema (dimensions + season/base facts; the derived feat_*/mart_*/ML tier
     was dropped in #478). It is placed LAST in the chain because it
@@ -669,10 +668,9 @@ with DAG(
         (E3) -> `gold.dim_player_attributes` / `fct_player_season_stats`
         (CTAS fails on a missing table if E3 has not run);
       * `gold.fct_shot` / `fct_event` (E3);
-      * `silver.transfermarkt_players` / `capology_player_salaries`
-        (TM/Cap Silver) -> `gold.fct_team_season_stats`
-        (`squad_market_value_eur` / `total_wage_bill_gbp`), which is why it runs
-        AFTER the TM/Capology Silver block rather than in parallel with it.
+      * `silver.transfermarkt_players` (TM Silver) -> `gold.fct_team_season_stats`
+        (`squad_market_value_eur`), which is why it runs
+        AFTER the TM/SoFIFA Silver block rather than in parallel with it.
     The Gold DAG runs sequentially (`max_active_tasks=1`) for OOM safety on the
     dev Trino (3.5 GB heap). The handoff is fail-closed: a failed prerequisite
     or Gold CTAS cannot be hidden by the reporting tasks.
@@ -687,8 +685,8 @@ with DAG(
       fail-closed
     - Final report is generated only after successful promotion
     - SoFIFA runs weekly (Sunday) and is not included here
-    - Transfermarkt/Capology Bronze run weekly (Monday); master only re-
-      materialises their Silver tables daily (idempotent CTAS, no re-scrape)
+    - Transfermarkt Bronze runs weekly (Monday); master only verifies its
+      Silver readiness daily
     """,
 ) as dag:
 
@@ -947,7 +945,7 @@ with DAG(
     )
 
     # =========================================================================
-    # Transfermarkt + Capology Silver (issue #64)
+    # Transfermarkt Silver (issue #64)
     # =========================================================================
     # Transfermarkt native-v2 writes are owned by its exact registry-driven
     # ingest/transform cycle; the daily master performs one read-only route
@@ -960,21 +958,9 @@ with DAG(
         trigger_rule='all_success',
     )
 
-    trigger_silver_capology = TriggerDagRunOperator(
-        task_id='trigger_silver_capology',
-        trigger_dag_id='dag_transform_capology_silver',
-        wait_for_completion=True,
-        poke_interval=30,
-        allowed_states=['success'],
-        failed_states=['failed'],
-        reset_dag_run=True,
-        execution_date='{{ ds }}',
-        trigger_rule='all_success',
-    )
-
-    # SoFIFA Silver (issue #42) — same dependency profile as TM/Capology:
+    # SoFIFA Silver (issue #42) — same dependency profile as Transfermarkt:
     # reads bronze.sofifa_* + fresh silver.xref_player (source='sofifa') from
-    # E1, so it is kept downstream of E1 and runs in parallel with TM/Capology.
+    # E1, so it is kept downstream of E1 and runs in parallel with Transfermarkt.
     # Bronze ingest is weekly (Sunday); CTAS is idempotent so daily re-
     # materialisation keeps canonical_id coverage aligned.
     trigger_silver_sofifa = TriggerDagRunOperator(
@@ -992,14 +978,13 @@ with DAG(
     # =========================================================================
     # FBref Gold layer (issue #39)
     # =========================================================================
-    # Runs AFTER E4 + TM/Capology/SoFIFA Silver so the Gold builders can read:
+    # Runs AFTER E4 + TM/SoFIFA Silver so the Gold builders can read:
     #   * silver.xref_* (E1)
     #   * silver.sofascore_player_profile / _season_aggregate (E3) ->
     #     gold.dim_player_attributes / fct_player_season_stats
     #   * gold.fct_shot / fct_event (E3)
-    #   * silver.transfermarkt_players / capology_player_salaries (TM/Cap Silver)
-    #     -> gold.fct_team_season_stats (squad_market_value_eur /
-    #        total_wage_bill_gbp)
+    #   * silver.transfermarkt_players (TM Silver)
+    #     -> gold.fct_team_season_stats (squad_market_value_eur)
     #
     # The Gold DAG itself runs sequentially (max_active_tasks=1) for OOM safety.
     # Child failure propagates so reporting cannot turn a failed promotion green.
@@ -1067,12 +1052,10 @@ with DAG(
      >> trigger_e4_transforms)
     trigger_e4_transforms >> [
         trigger_silver_transfermarkt,
-        trigger_silver_capology,
         trigger_silver_sofifa,
     ]
     [
         trigger_silver_transfermarkt,
-        trigger_silver_capology,
         trigger_silver_sofifa,
     ] >> trigger_fbref_gold
     trigger_fbref_gold >> check_success_task >> generate_report_task

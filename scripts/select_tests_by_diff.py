@@ -64,7 +64,6 @@ R_NO_TEST_MAPPING = "no-test-mapping"
 R_UNMAPPED_PATH = "unmapped-path"
 
 KNOWN_SOURCES: tuple[str, ...] = (
-    "capology",
     "clubelo",
     "espn",
     "fbref",

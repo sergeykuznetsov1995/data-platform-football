@@ -57,17 +57,29 @@ EXTRA_PRODUCED: set[str] = set()
 #     tables cannot be re-collected. Listed explicitly so the protection does
 #     not depend on the parser contract (old writers/contract entries go away).
 _CLUBELO_ARCHIVE_REASON = 'archive, source unrecoverable (#1460)'
+_CAPOLOGY_ARCHIVE_REASON = 'archive, source retired by owner'
 BLOCKED_ORPHANS: dict[str, str] = {
-    t: _CLUBELO_ARCHIVE_REASON
-    for t in (
-        'clubelo_ratings',
-        'clubelo_ratings_historical',
-        'clubelo_team_history',
-        'clubelo_ratings_archive_20260924',
-        'clubelo_ratings_historical_archive_20260924',
-        'clubelo_team_history_archive_20260924',
-        'clubelo_api_snapshot_archive',
-    )
+    **{
+        t: _CLUBELO_ARCHIVE_REASON
+        for t in (
+            'clubelo_ratings',
+            'clubelo_ratings_historical',
+            'clubelo_team_history',
+            'clubelo_ratings_archive_20260924',
+            'clubelo_ratings_historical_archive_20260924',
+            'clubelo_team_history_archive_20260924',
+            'clubelo_api_snapshot_archive',
+        )
+    },
+    **{
+        t: _CAPOLOGY_ARCHIVE_REASON
+        for t in (
+            'capology_player_salaries',
+            'capology_team_payrolls',
+            'capology_contract_extensions',
+            'capology_transfer_window',
+        )
+    },
 }
 
 

@@ -412,7 +412,6 @@ def test_master_cleanup_releases_unstarted_path_but_preserves_failed_verdict(
         "trigger_e3_transforms",
         "trigger_e4_transforms",
         "trigger_silver_transfermarkt",
-        "trigger_silver_capology",
         "trigger_silver_sofifa",
         "trigger_fbref_gold",
     }
@@ -584,7 +583,6 @@ def test_no_downstream_publication_task_uses_all_done():
         "trigger_e3_transforms",
         "trigger_e4_transforms",
         "trigger_silver_transfermarkt",
-        "trigger_silver_capology",
         "trigger_silver_sofifa",
     ):
         assert _task(task_id)._init_kwargs["trigger_rule"] == "all_success"

@@ -30,7 +30,7 @@ DEFAULT_ARGS: Dict[str, Any] = {
 }
 
 # Scraper variant of DEFAULT_ARGS for ingest DAGs that use the base args
-# directly (fotmob, capology, transfermarkt, espn, sofascore, understat).
+# directly (fotmob, transfermarkt, espn, sofascore, understat).
 # Carries the pool WITHOUT touching DEFAULT_ARGS — SILVER_ARGS spreads
 # DEFAULT_ARGS, so adding 'pool' there would wrongly serialize transforms.
 SCRAPER_ARGS: Dict[str, Any] = {
