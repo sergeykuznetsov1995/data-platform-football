@@ -238,6 +238,23 @@ def _source_refresh_contract() -> Dict[str, Any]:
     )
 
 
+def _has_allowed_operation_entities(
+    operations: list[Any],
+    required_entities: frozenset[str],
+    optional_entities: frozenset[str] = frozenset({"pause_flush"}),
+) -> bool:
+    """Return True when every required entity appears once and extras are optional."""
+    operation_entities = [
+        item.get("entity") for item in operations if isinstance(item, dict)
+    ]
+    entity_set = set(operation_entities)
+    return (
+        len(operation_entities) == len(entity_set)
+        and required_entities.issubset(entity_set)
+        and entity_set.issubset(required_entities | optional_entities)
+    )
+
+
 def _validate_source_refresh_selection(
     *,
     result: Dict[str, Any],
@@ -286,19 +303,15 @@ def _validate_source_refresh_selection(
         valid_outcomes = observed_targets == contract["targets"]
 
     operations = result.get("operations") or []
-    operation_entities = [
-        item.get("entity") for item in operations if isinstance(item, dict)
-    ]
-    expected_operation_entities = {
-        "player_snapshots",
-        "player_source_refresh_contract",
-        "commit_flush",
-        "current_views",
-    }
-    if (
-        len(operation_entities) != len(expected_operation_entities)
-        or set(operation_entities) != expected_operation_entities
-    ):
+    required_operation_entities = frozenset(
+        {
+            "player_snapshots",
+            "player_source_refresh_contract",
+            "commit_flush",
+            "current_views",
+        }
+    )
+    if not _has_allowed_operation_entities(operations, required_operation_entities):
         violations.append("source refresh performed work outside seven players")
 
     player_operations = [
@@ -455,19 +468,15 @@ def _validate_player_collector_selection(
         violations.append("terminal player outcomes mismatch")
 
     operations = result.get("operations") or []
-    operation_entities = [
-        item.get("entity") for item in operations if isinstance(item, dict)
-    ]
-    expected_operation_entities = {
-        "player_snapshots",
-        "player_collector_contract",
-        "commit_flush",
-        "current_views",
-    }
-    if (
-        len(operation_entities) != len(expected_operation_entities)
-        or set(operation_entities) != expected_operation_entities
-    ):
+    required_operation_entities = frozenset(
+        {
+            "player_snapshots",
+            "player_collector_contract",
+            "commit_flush",
+            "current_views",
+        }
+    )
+    if not _has_allowed_operation_entities(operations, required_operation_entities):
         violations.append("player collector performed work outside players")
     player_operations = [
         item for item in operations if item.get("entity") == "player_snapshots"

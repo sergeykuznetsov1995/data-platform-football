@@ -868,6 +868,34 @@ class TestNativeValidation:
         assert summary["selection"]["explicit_scope_count"] == 0
 
     @pytest.mark.unit
+    def test_source_refresh_accepts_optional_pause_flush_operation(
+        self, tmp_path
+    ):
+        import json
+
+        mod = _reload_dag_module()
+        payload = _source_refresh_report(mod)
+        payload["operations"].insert(
+            2,
+            {
+                "entity": "pause_flush",
+                "status": "success",
+                "attempted": 1,
+                "succeeded": 1,
+                "counts": {},
+                "errors": [],
+                "retryable": [],
+                "terminal": [],
+            },
+        )
+        report = tmp_path / "source-refresh-pause-flush.json"
+        report.write_text(json.dumps(payload), encoding="utf-8")
+
+        summary = mod.validate_data(str(report))
+
+        assert summary["selection"]["profile"] == (mod.PLAYER_SOURCE_REFRESH_PROFILE)
+
+    @pytest.mark.unit
     def test_player_collector_accepts_exact_missing_identity_evidence(
         self, tmp_path
     ):
@@ -886,6 +914,35 @@ class TestNativeValidation:
         assert summary["bronze_inputs_changed"] == [
             "iceberg.bronze.fotmob_player_snapshots"
         ]
+
+    @pytest.mark.unit
+    def test_player_collector_accepts_optional_pause_flush_operation(
+        self, tmp_path
+    ):
+        import json
+
+        mod = _reload_dag_module()
+        payload = _player_collector_report(mod)
+        payload["operations"].insert(
+            2,
+            {
+                "entity": "pause_flush",
+                "status": "success",
+                "attempted": 1,
+                "succeeded": 1,
+                "counts": {},
+                "errors": [],
+                "retryable": [],
+                "terminal": [],
+            },
+        )
+        report = tmp_path / "player-collector-pause-flush.json"
+        report.write_text(json.dumps(payload), encoding="utf-8")
+
+        summary = mod.validate_data(str(report))
+
+        assert summary["status"] == "success"
+        assert summary["mode"] == mod.PLAYER_COLLECTOR_MODE
 
     @pytest.mark.unit
     @pytest.mark.parametrize(
@@ -957,6 +1014,35 @@ class TestNativeValidation:
                         "terminal": [],
                     }
                 ),
+                "performed work outside players",
+            ),
+            (
+                lambda payload: payload["operations"].extend(
+                    [
+                        {
+                            "entity": "pause_flush",
+                            "status": "success",
+                            "attempted": 1,
+                            "succeeded": 1,
+                            "errors": [],
+                            "retryable": [],
+                            "terminal": [],
+                        },
+                        {
+                            "entity": "pause_flush",
+                            "status": "success",
+                            "attempted": 1,
+                            "succeeded": 1,
+                            "errors": [],
+                            "retryable": [],
+                            "terminal": [],
+                        },
+                    ]
+                ),
+                "performed work outside players",
+            ),
+            (
+                lambda payload: payload["operations"].pop(2),
                 "performed work outside players",
             ),
         ],
@@ -1055,6 +1141,31 @@ class TestNativeValidation:
                     "planned_scopes", ["47=2026/2027"]
                 ),
                 "planner surface is not empty",
+            ),
+            (
+                lambda payload: payload["operations"].extend(
+                    [
+                        {
+                            "entity": "pause_flush",
+                            "status": "success",
+                            "attempted": 1,
+                            "succeeded": 1,
+                            "errors": [],
+                            "retryable": [],
+                            "terminal": [],
+                        },
+                        {
+                            "entity": "pause_flush",
+                            "status": "success",
+                            "attempted": 1,
+                            "succeeded": 1,
+                            "errors": [],
+                            "retryable": [],
+                            "terminal": [],
+                        },
+                    ]
+                ),
+                "source refresh performed work outside seven players",
             ),
         ],
     )
