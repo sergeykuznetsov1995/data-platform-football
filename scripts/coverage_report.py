@@ -8,16 +8,16 @@ not stop the other sources.
 
 Definitions (main sources):
   target   - units the source should eventually have (finished matches or,
-             for Transfermarkt, live-core competition editions from the TSV);
+             for Transfermarkt, players of the squad-membership universe that
+             the daily refresh scans);
   raw      - target units with at least one saved raw response;
   parsed   - target units published to typed Bronze;
   new 7d   - target units whose first raw response was saved in the last 7 days;
   proxy 7d - paid proxy bytes in the last 7 days.
 
-FotMob is skipped by default: the FotMob Trino load meter counts any SELECT on
-FotMob tables by the ``airflow`` principal (which trino-ro.sh uses) as a blocking
-operation of norm N5 (docs/operations/fotmob-load-meter.md). ``--include-fotmob``
-opts in explicitly, e.g. with the owner's consent for that UTC day.
+FotMob is read as ``src_fotmob``: the FotMob Trino load meter counts any SELECT
+on FotMob tables by the ``airflow`` principal as a blocking operation of norm N5
+(docs/operations/fotmob-load-meter.md), while its own principal is not blocking.
 """
 
 from __future__ import annotations
@@ -38,9 +38,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 TRINO_RO = "/root/.claude/bin/trino-ro.sh"
-# Sources whose Trino reads are metered against the reader principal (norm N5).
-N5_METERED_SOURCES = frozenset({"FotMob"})
-N5_SKIP_NOTE = "пропущено: чтение под airflow нарушает норму N5 измерителя FotMob (--include-fotmob)"
 SOFASCORE_SNAPSHOT = Path("/root/sofascore-runtime/all-men/snapshot.json")
 USD_PER_GIB = 4.0  # same estimate as /root/watchdog/status_page.py
 MARK_DATA = "coverage_data"
@@ -115,6 +112,7 @@ MAIN_SOURCES = (
             "SELECT sum(proxy_bytes) FROM iceberg.bronze.fotmob_ingest_manifest "
             f"WHERE fetched_at >= {WEEK}",
         ),
+        identity="src_fotmob",
     ),
     MainSource(
         "WhoScored", "завершённый матч турнира класса A",
@@ -130,25 +128,26 @@ MAIN_SOURCES = (
             f"WHERE fetched_at >= {WEEK}",
         ),
     ),
+    # Unit = player of the daily-refresh universe (scrapers/transfermarkt/daily_refresh.py
+    # load_player_universe). A player counts once his career (transfer history or
+    # market-value history) is in Bronze; those rows are replayed from raw captures.
+    MainSource(
+        "Transfermarkt", "игрок (история карьеры)",
+        _main_sql(
+            "SELECT DISTINCT player_id AS id FROM iceberg.bronze.transfermarkt_squad_memberships "
+            "WHERE player_id IS NOT NULL",
+            "SELECT id, min(first_at) AS first_at FROM ("
+            "SELECT player_id AS id, captured_at AS first_at FROM iceberg.bronze.transfermarkt_transfer_events "
+            "WHERE source_capture_id IS NOT NULL "
+            "UNION ALL SELECT player_id AS id, captured_at AS first_at "
+            "FROM iceberg.bronze.transfermarkt_market_value_points WHERE source_capture_id IS NOT NULL"
+            ") careers GROUP BY id",
+            "SELECT player_id AS id FROM iceberg.bronze.transfermarkt_transfer_events "
+            "UNION SELECT player_id AS id FROM iceberg.bronze.transfermarkt_market_value_points",
+            _proxy_runs("transfermarkt"),
+        ),
+    ),
 )
-
-TM_UNIT = "издание соревнования (live core)"
-TM_PAGES_SQL = f"""
-SELECT competition_id, edition_id,
-  max(CASE WHEN source_capture_id IS NOT NULL THEN 1 ELSE 0 END) AS has_raw,
-  max(CASE WHEN row_count > 0 AND acknowledged_at IS NOT NULL THEN 1 ELSE 0 END) AS has_parsed,
-  max(CASE WHEN source_capture_id IS NOT NULL AND captured_at >= {WEEK} THEN 1 ELSE 0 END) AS recent_raw,
-  max(CASE WHEN source_capture_id IS NOT NULL AND captured_at < {WEEK} THEN 1 ELSE 0 END) AS older_raw
-FROM (
-  SELECT regexp_extract(scope_values_json, '"competition_id","([^"]+)"', 1) AS competition_id,
-         regexp_extract(scope_values_json, '"edition_id","([^"]+)"', 1) AS edition_id,
-         source_capture_id, row_count, acknowledged_at, captured_at
-  FROM iceberg.ops.transfermarkt_core_pages_v1
-) pages
-WHERE competition_id IS NOT NULL AND edition_id IS NOT NULL
-GROUP BY 1, 2
-""".strip()
-TM_PAGES_COLUMNS = ("competition_id", "edition_id", "has_raw", "has_parsed", "recent_raw", "older_raw")
 
 SOFASCORE_SEASONS_SQL = (
     "SELECT DISTINCT CAST(CAST(season_id AS bigint) AS varchar) AS season_id "
@@ -169,7 +168,10 @@ class SecondarySource:
 
 SECONDARY_SOURCES = (
     SecondarySource("FBref", "fbref_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
-    SecondarySource("ESPN", "espn_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
+    # Live ESPN Bronze (espn-live contour) publishes matches to espn_match;
+    # espn_schedule is the frozen legacy table (last load 2026-08-01).
+    SecondarySource("ESPN", "espn_match", "лига×сезон",
+                    "competition_slug || '|' || CAST(season_year AS varchar)"),
     SecondarySource("Understat", "understat_schedule", "лига×сезон", "league || '|' || CAST(season AS varchar)"),
     SecondarySource("ClubElo", "clubelo_rank_snapshot", "дат рейтинга", "CAST(rating_date AS varchar)",
                     identity="src_clubelo"),
@@ -197,7 +199,7 @@ def secondary_sql(source: SecondarySource) -> str:
 
 def all_sql() -> list[str]:
     statements = [source.sql for source in MAIN_SOURCES]
-    statements += [TM_PAGES_SQL, _proxy_runs("transfermarkt"), SOFASCORE_SEASONS_SQL]
+    statements += [SOFASCORE_SEASONS_SQL]
     statements += [secondary_sql(source) for source in SECONDARY_SOURCES]
     return statements
 
@@ -251,29 +253,6 @@ def _run_trino(run, query: str, columns: tuple[str, ...], *, identity: str | Non
 
 def _int(value) -> int | None:
     return None if value is None else int(float(value))
-
-
-def transfermarkt_targets(path: Path | None = None) -> set[tuple[str, str]]:
-    from scrapers.transfermarkt.denominator import load_denominator
-
-    denominator = load_denominator(path)
-    targets = set()
-    for competition_id in denominator.denominator_ids():
-        row = denominator.row(competition_id)
-        for saison in (row.current_saison_id, *row.step2_saison_ids):
-            targets.add((competition_id, str(saison)))
-    return targets
-
-
-def transfermarkt_counts(targets: set[tuple[str, str]], rows: list[dict]) -> dict[str, int]:
-    by_key = {(row["competition_id"], row["edition_id"]): row for row in rows}
-    hit = [by_key[key] for key in targets if key in by_key]
-    return {
-        "denominator": len(targets),
-        "raw": sum(_int(row["has_raw"]) == 1 for row in hit),
-        "parsed": sum(_int(row["has_parsed"]) == 1 for row in hit),
-        "new_raw_7d": sum(_int(row["recent_raw"]) == 1 and _int(row["older_raw"]) != 1 for row in hit),
-    }
 
 
 def sofascore_snapshot_seasons(path: Path) -> set[str]:
@@ -363,16 +342,12 @@ def _is_missing_table_error(exc: Exception) -> bool:
     )
 
 
-def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path | None = SOFASCORE_SNAPSHOT,
-                     git_sha: str | None = None, now: datetime | None = None,
-                     include_fotmob: bool = False) -> dict:
+def collect_snapshot(run=host_trino, sofascore_snapshot: Path | None = SOFASCORE_SNAPSHOT,
+                     git_sha: str | None = None, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     snapshot = {"generated_at": now.strftime("%Y-%m-%d %H:%M UTC"), "git_sha": git_sha,
                 "main": {}, "secondary": {}}
     for source in MAIN_SOURCES:
-        if source.name in N5_METERED_SOURCES and not include_fotmob:
-            snapshot["main"][source.name] = {"unit": source.unit, "skipped": N5_SKIP_NOTE}
-            continue
         try:
             row = _run_trino(run, source.sql, MAIN_COLUMNS, identity=source.identity)[0]
             snapshot["main"][source.name] = {"unit": source.unit, **{k: _int(row[k]) for k in MAIN_COLUMNS}}
@@ -389,13 +364,6 @@ def collect_snapshot(run=host_trino, tm_targets=None, sofascore_snapshot: Path |
                                                  "with_schedule": len(expected & seen)}
             except Exception as exc:  # noqa: BLE001
                 snapshot["sofascore_seasons_error"] = _error(exc)
-    try:
-        targets = tm_targets if tm_targets is not None else transfermarkt_targets()
-        counts = transfermarkt_counts(targets, _run_trino(run, TM_PAGES_SQL, TM_PAGES_COLUMNS))
-        proxy = _run_trino(run, _proxy_runs("transfermarkt"), ("proxy",))[0]["proxy"]
-        snapshot["main"]["Transfermarkt"] = {"unit": TM_UNIT, **counts, "proxy_bytes_7d": _int(proxy)}
-    except Exception as exc:  # noqa: BLE001
-        snapshot["main"]["Transfermarkt"] = {"unit": TM_UNIT, "error": _error(exc)}
     for source in SECONDARY_SOURCES:
         base = {"table": f"bronze.{source.table}", "scope_label": source.scope_label}
         try:
@@ -439,8 +407,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshot-out", type=Path, help="write the collected snapshot JSON here")
     parser.add_argument("--output", type=Path, help="write markdown here instead of stdout")
     parser.add_argument("--print-sql", action="store_true", help="print the SELECT statements and exit")
-    parser.add_argument("--include-fotmob", action="store_true",
-                        help="also query FotMob tables (counts against FotMob load-meter norm N5)")
     args = parser.parse_args(argv)
 
     if args.print_sql:
@@ -451,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.input:
         snapshot = json.loads(args.input.read_text())
     else:
-        snapshot = collect_snapshot(git_sha=_git_sha(), include_fotmob=args.include_fotmob)
+        snapshot = collect_snapshot(git_sha=_git_sha())
         if args.snapshot_out:
             args.snapshot_out.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
     markdown = render_markdown(snapshot)
