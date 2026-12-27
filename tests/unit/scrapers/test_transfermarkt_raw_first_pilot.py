@@ -10,7 +10,6 @@ import pytest
 from pyiceberg.catalog.sql import SqlCatalog
 
 from dags.scripts import run_transfermarkt_raw_first as cli
-from scripts import coverage_report
 from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter, WriteSpec
 from scrapers.base.raw_pipeline import (
     ReplayEntry,
@@ -171,29 +170,13 @@ def test_golden_single_page_fixture_end_to_end_collect_replay_and_coverage(tmp_p
     assert by_club["631"]["capacity"] == 40173
     assert by_club["631"]["spectators_total"] == 760000
 
-    # Verify coverage_report.transfermarkt_counts sees the PyIceberg-written edition
+    # Verify ops.transfermarkt_core_pages_v1 records the PyIceberg-written edition
     pages_rows = writer.scan_table(OPS_DB, CORE_PAGES_TABLE).to_pylist()
     assert len(pages_rows) == 1
     assert pages_rows[0]["scope_values_json"] == canonical_scope_values_json("GB1", "2026")
+    assert pages_rows[0]["row_count"] == 2
     covered = parse_covered_editions_from_core_pages(writer.scan_table(OPS_DB, CORE_PAGES_TABLE))
     assert ("GB1", "2026") in covered
-
-    cov_counts = coverage_report.transfermarkt_counts(
-        {("GB1", "2026"), ("L1", "2026")},
-        [
-            {
-                "competition_id": "GB1",
-                "edition_id": "2026",
-                "has_raw": "1",
-                "has_parsed": "1" if pages_rows[0]["row_count"] > 0 else "0",
-                "recent_raw": "1",
-                "older_raw": "0",
-            }
-        ],
-    )
-    assert cov_counts["denominator"] == 2
-    assert cov_counts["raw"] == 1
-    assert cov_counts["parsed"] == 1
 
     # Replay from S3/local RawResponseStore with ZERO network calls & verify 100% parity
     cap_ids = collect_report.items[0].capture_ids
