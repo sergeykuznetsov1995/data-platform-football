@@ -45,7 +45,7 @@ def _health(**overrides: object) -> dict[str, object]:
         "status": "ok",
         "source_mode": "sofascore-only",
         "registry_bytes": 1000,
-        "registry_limit_bytes": 60_000_000,
+        "registry_limit_bytes": preflight.SOFASCORE_REGISTRY_LIMIT_BYTES,
         "sofascore_paid_enabled": True,
         "sofascore_dagrun_budget_bytes": 326_485,
         "sofascore_budget_artifact_id": ARTIFACT_ID,
@@ -534,8 +534,10 @@ def test_scheduler_job_check_discards_output_and_uses_container_hostname(
 
 @pytest.mark.parametrize("values", [
     {"registry_bytes": None}, {"registry_bytes": True}, {"registry_bytes": -1},
-    {"registry_bytes": 60_000_000}, {"registry_limit_bytes": None},
-    {"registry_limit_bytes": 61_000_000},
+    {"registry_bytes": preflight.SOFASCORE_REGISTRY_LIMIT_BYTES},
+    {"registry_limit_bytes": None},
+    {"registry_limit_bytes": 60_000_000},
+    {"registry_limit_bytes": preflight.SOFASCORE_REGISTRY_LIMIT_BYTES + 1_000_000},
 ])
 def test_gateway_health_rejects_missing_invalid_or_exhausted_registry(values):
     with pytest.raises(preflight.ReadinessError, match="registry|registries"):
