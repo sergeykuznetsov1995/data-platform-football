@@ -4081,3 +4081,149 @@ def test_event_schema_validator_requires_season_id(season_payload, expected):
     payload = json.loads(FIXTURES["event"].read_bytes())
     payload["event"]["season"] = season_payload
     assert _schema_validator("event")(payload) is expected
+
+
+def _player_records_with_redirect(player_id: str, returned_id: int) -> dict:
+    records = {}
+    for endpoint in PLAYER_PATHS:
+        payload = json.loads(PLAYER_FIXTURES[endpoint].read_bytes())
+        if endpoint == "player_profile":
+            payload["player"]["id"] = returned_id
+        records[f"{player_id}:{endpoint}"] = {
+            "player_id": player_id,
+            "endpoint": endpoint,
+            "status": 200,
+            "headers": {"content-type": "application/json"},
+            "body": json.dumps(payload).encode("utf-8"),
+        }
+    return records
+
+
+def test_player_runner_allows_unique_merged_redirect_and_guards_poisoning(
+    tmp_path,
+    monkeypatch,
+):
+    from dags.scripts import run_sofascore_scraper as runner
+
+    monkeypatch.setenv("SOFASCORE_PLAYER_FRESHNESS_KEY", "fixture-week")
+    _patch_complete_season_player_universe(monkeypatch)
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (17, 76986))
+
+    # Case 1: 9 valid + 1 unique HTTP 200 merged redirect -> 9/9 (100%) passes and journals 1 reject.
+    player_ids = [str(40_000 + n) for n in range(10)]
+    runtime_ok, transport_ok = _runtime(tmp_path / "ok")
+    specs_ok = {
+        (pid, ep): build_player_spec(
+            source_tournament_id=17,
+            source_season_id=76986,
+            target_id=pid,
+            endpoint=ep,
+            freshness_key="fixture-week",
+            paid_proxy=False,
+        )
+        for pid in player_ids
+        for ep in PLAYER_PATHS
+    }
+    recs_ok = {}
+    for pid in player_ids[:-1]:
+        recs_ok.update(_player_records_for(pid, broken=False))
+    recs_ok.update(_player_records_with_redirect(player_ids[-1], 9994009))
+    ingest_prefetched_records(runtime_ok, specs=specs_ok, records=recs_ok)
+
+    scraper_ok = _runner_player_scraper()
+    scraper_ok._resolve_player_ids_from_bronze.return_value = list(player_ids)
+    saved_ok = {}
+    scraper_ok.save_to_iceberg.side_effect = lambda **kw: saved_ok.setdefault(
+        kw["table_name"], kw
+    ) and ("iceberg.bronze." + kw["table_name"])
+    out_ok = tmp_path / "ok.json"
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper_ok):
+        rc_ok = runner._run_player_capture(
+            leagues=["ENG-Premier League"],
+            season=2025,
+            limit=None,
+            output_path=str(out_ok),
+            capture_runtime=runtime_ok,
+            workload_plan=None,
+            offline_replay=True,
+        )
+    res_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert rc_ok == 0, res_ok["errors"]
+    assert res_ok["merged_player_redirects"] == 1
+    assert res_ok["rejected_players"] == 1
+    assert len(saved_ok["sofascore_player_profile"]["df"]) == 9
+    assert transport_ok.calls == 0
+
+    # Case 2: 3 targets redirect to the same canonical ID (proxy/cache poisoning) -> fail closed!
+    runtime_bad, _ = _runtime(tmp_path / "poison")
+    specs_bad = {
+        (pid, ep): build_player_spec(
+            source_tournament_id=17,
+            source_season_id=76986,
+            target_id=pid,
+            endpoint=ep,
+            freshness_key="fixture-week",
+            paid_proxy=False,
+        )
+        for pid in player_ids
+        for ep in PLAYER_PATHS
+    }
+    recs_bad = {}
+    for pid in player_ids[:7]:
+        recs_bad.update(_player_records_for(pid, broken=False))
+    for pid in player_ids[7:]:
+        recs_bad.update(_player_records_with_redirect(pid, 8888888))
+    ingest_prefetched_records(runtime_bad, specs=specs_bad, records=recs_bad)
+
+    scraper_bad = _runner_player_scraper()
+    scraper_bad._resolve_player_ids_from_bronze.return_value = list(player_ids)
+    out_bad = tmp_path / "poison.json"
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper_bad):
+        rc_bad = runner._run_player_capture(
+            leagues=["ENG-Premier League"],
+            season=2025,
+            limit=None,
+            output_path=str(out_bad),
+            capture_runtime=runtime_bad,
+            workload_plan=None,
+            offline_replay=True,
+        )
+    res_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+    assert rc_bad == 1
+    assert any("player_profile coverage" in err for err in res_bad["errors"])
+
+    # Case 3: all targets redirected (0 valid remaining) -> fail closed!
+    runtime_all, _ = _runtime(tmp_path / "all_redir")
+    specs_all = {
+        (pid, ep): build_player_spec(
+            source_tournament_id=17,
+            source_season_id=76986,
+            target_id=pid,
+            endpoint=ep,
+            freshness_key="fixture-week",
+            paid_proxy=False,
+        )
+        for pid in player_ids
+        for ep in PLAYER_PATHS
+    }
+    recs_all = {}
+    for idx, pid in enumerate(player_ids):
+        recs_all.update(_player_records_with_redirect(pid, 777000 + idx))
+    ingest_prefetched_records(runtime_all, specs=specs_all, records=recs_all)
+
+    scraper_all = _runner_player_scraper()
+    scraper_all._resolve_player_ids_from_bronze.return_value = list(player_ids)
+    out_all = tmp_path / "all_redir.json"
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper_all):
+        rc_all = runner._run_player_capture(
+            leagues=["ENG-Premier League"],
+            season=2025,
+            limit=None,
+            output_path=str(out_all),
+            capture_runtime=runtime_all,
+            workload_plan=None,
+            offline_replay=True,
+        )
+    res_all = json.loads(out_all.read_text(encoding="utf-8"))
+    assert rc_all == 1
+    assert any("player_profile coverage" in err for err in res_all["errors"])

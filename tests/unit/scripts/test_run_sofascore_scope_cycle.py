@@ -1284,3 +1284,43 @@ def test_cycle_runs_the_season_fields_phase_and_forwards_no_forced_key(
 def test_season_fields_phase_maps_to_its_own_entity_and_plan_phase():
     assert cycle.PLAN_PHASES["season_fields"] == "season_fields"
     assert cycle.CAPTURE_ENTITIES["season_fields"] == "season_fields"
+
+
+@pytest.mark.unit
+def test_source_has_no_players_writes_terminal_players_json_and_runs_zero_dq(
+    tmp_path, monkeypatch
+):
+    from dags.scripts.prepare_sofascore_workload import SourceHasNoPlayers
+
+    paths = cycle.ScopeOverlayPaths(
+        tmp_path / "tournaments.json",
+        tmp_path / "medallion" / "competitions.yaml",
+    )
+    monkeypatch.setattr(cycle, "load_exact_scope", lambda *a, **k: _scope())
+    monkeypatch.setattr(cycle, "render_scope_overlays", lambda *a, **k: paths)
+    seen_dq = {}
+
+    def fake_dq(scope, phases, *, require_complete):
+        seen_dq["phases"] = list(phases)
+        seen_dq["require_complete"] = require_complete
+        return {"status": "success"}
+
+    monkeypatch.setattr(cycle, "run_scope_bronze_dq", fake_dq)
+    with (
+        patch(
+            "dags.scripts.prepare_sofascore_workload.prepare_workload_plan",
+            side_effect=SourceHasNoPlayers("SS-16439 has no player evidence"),
+        ),
+        patch("dags.scripts.run_sofascore_scraper.main") as runner,
+    ):
+        assert cycle.main(_cycle_argv(tmp_path, "--phase", "players")) == 0
+
+    runner.assert_not_called()
+    players_doc = json.loads((tmp_path / "run" / "players.json").read_text())
+    assert players_doc["universe_players"] == 0
+    assert players_doc["fallback"] is True
+    assert players_doc["fallback_reason"] == "no_players_in_source"
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["status"] == "success"
+    assert seen_dq["require_complete"] is False
+    assert seen_dq["phases"][0]["fallback_reason"] == "no_players_in_source"

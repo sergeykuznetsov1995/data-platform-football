@@ -158,6 +158,7 @@ PLAYERS_TASK_IDS = frozenset({
 # runner at DAG parse would drag the whole scraper stack in.  The scope cycle
 # stamps the same text as its waiting reason.
 UNSTARTED_SEASON_REASON = "season_has_no_finished_matches"
+NO_PLAYERS_IN_SOURCE_REASON = "no_players_in_source"
 
 
 def _plan_players_batch(**context: Any) -> list[dict[str, str]]:
@@ -241,7 +242,10 @@ def _validate_players_scope(**environment: str) -> dict[str, Any]:
     # would park a genuinely finished scope forever.  A season with nothing
     # played says so explicitly through the runner's fallback reason.
     universe = int(players.get("universe_players") or 0)
-    if universe <= 0 and players.get("fallback_reason") != UNSTARTED_SEASON_REASON:
+    if universe <= 0 and players.get("fallback_reason") not in (
+        UNSTARTED_SEASON_REASON,
+        NO_PLAYERS_IN_SOURCE_REASON,
+    ):
         raise AirflowException("players capture committed no player universe")
     state.mark_completed(
         STATE_PATH,
