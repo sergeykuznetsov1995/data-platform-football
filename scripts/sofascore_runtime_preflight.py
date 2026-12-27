@@ -38,6 +38,9 @@ from scrapers.sofascore.workload_plan import (  # noqa: E402
 from scrapers.sofascore.all_mens_campaign import (  # noqa: E402
     validate_campaign_snapshot,
 )
+from scripts.proxy_filter.sofascore_registry import (  # noqa: E402
+    REGISTRY_LIMIT_BYTES as SOFASCORE_REGISTRY_LIMIT_BYTES,
+)
 
 
 RUNTIME_UID = 50_000
@@ -413,7 +416,12 @@ def validate_gateway_health(
         raise ReadinessError("gateway must run in sofascore-only mode")
     size = payload.get("registry_bytes")
     limit = payload.get("registry_limit_bytes")
-    if type(size) is not int or size < 0 or type(limit) is not int or limit != 60_000_000:
+    if (
+        type(size) is not int
+        or size < 0
+        or type(limit) is not int
+        or limit != SOFASCORE_REGISTRY_LIMIT_BYTES
+    ):
         raise ReadinessError("gateway registry size or limit is invalid")
     if size >= limit:
         raise ReadinessError("gateway registries exceed safe size")

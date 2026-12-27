@@ -41,7 +41,9 @@ SHARED_FILTER_SHA256 = (
     # Transfermarkt P0: per-host-group WAF exit quarantine & tmapi permit controller; FBref unchanged.
     # #1365 Wave A: snapshot latched_at and reclaim finished-claim latched
     # SofaScore reservations in-process; dedicated FBref bytes unchanged.
-    "4efca0bc572071e2284f69d76cb6f0e44fb4ef7dcc48450d3f8dfa331c616b53"
+    # #1365 Wave A 3-slot history: raise SofaScore registry limit to 256 MB
+    # (compact trigger 240 MB); dedicated FBref bytes unchanged.
+    "51d0be54306e6232dfe32407a71330734745ddc1423398aeb5f5f7a7fa7f5677"
 )
 
 
