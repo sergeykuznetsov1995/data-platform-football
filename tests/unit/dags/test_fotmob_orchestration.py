@@ -555,6 +555,11 @@ def test_players_lane_runs_after_daily_before_cutoff_without_mutating_rollback_s
     assert choose_lane(_at(15), done, child_running=False, players_done_today=True).lane is None
 
     conf = build_child_conf(FotMobLane.PLAYERS, _at(15))
+    assert PLAYER_COLLECTOR_PLAYER_LIMIT == 1_800
+    assert PLAYER_COLLECTOR_MAX_REQUESTS - PLAYER_COLLECTOR_PLAYER_LIMIT >= 1_000
+    assert (
+        PLAYER_COLLECTOR_PLAYER_LIMIT / PLAYER_COLLECTOR_REQUESTS_PER_MINUTE <= 90
+    )
     assert conf == {
         "mode": "players",
         "scope": "",
