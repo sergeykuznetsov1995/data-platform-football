@@ -897,3 +897,30 @@ def test_compact_drops_retired_runs_older_than_forensic_window(tmp_path):
     kept_runs = {item["run_id"] for item in registry.iter_events(path)}
     assert "run-retired-old" not in kept_runs
     assert {"run-active-old", "run-retired-recent"} <= kept_runs
+
+
+def test_registry_limits_scale_for_wave_a_and_stay_consistent():
+    import scripts.sofascore_runtime_preflight as preflight
+    from scripts.proxy_filter import filter_proxy
+
+    assert registry.REGISTRY_LIMIT_BYTES == 256_000_000
+    assert registry.MAX_DECODED_BYTES == 2_000_000_000
+    assert filter_proxy.SOFASCORE_REGISTRY_LIMIT_BYTES == registry.REGISTRY_LIMIT_BYTES
+    assert preflight.SOFASCORE_REGISTRY_LIMIT_BYTES == registry.REGISTRY_LIMIT_BYTES
+    assert filter_proxy.SOFASCORE_REGISTRY_COMPACT_BYTES < filter_proxy.SOFASCORE_REGISTRY_LIMIT_BYTES
+
+    digest = "a" * 64
+    archive_name = f"paid_requests.jsonl.forensics-{digest}.jsonl.gz"
+    checkpoint = {
+        "schema_version": 2,
+        "source": "sofascore",
+        "sha256": digest,
+        "archive": archive_name,
+        "events_count": 2_000_000,
+        "uncompressed_bytes": 1_500_000_000,
+    }
+    assert registry._snapshot_name("/tmp/paid_requests.jsonl", checkpoint) == archive_name
+
+    oversized = dict(checkpoint, uncompressed_bytes=registry.MAX_DECODED_BYTES + 1)
+    with pytest.raises(RuntimeError, match="corrupt SofaScore forensic checkpoint"):
+        registry._snapshot_name("/tmp/paid_requests.jsonl", oversized)

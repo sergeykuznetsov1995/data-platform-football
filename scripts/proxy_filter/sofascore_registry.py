@@ -21,7 +21,8 @@ from threading import RLock
 
 PAID_TRIGGER_BYTES = 32_000_000
 WAL_TRIGGER_BYTES = 4_000_000
-REGISTRY_LIMIT_BYTES = 60_000_000
+REGISTRY_LIMIT_BYTES = 256_000_000
+MAX_DECODED_BYTES = 2_000_000_000
 MAX_LINE_BYTES = 4 * 1024 * 1024
 FORENSIC_DAYS = 7
 CHECKPOINT_TYPE = "forensic_checkpoint"
@@ -189,7 +190,7 @@ def _snapshot_name(path, event):
         or type(event.get("events_count")) is not int
         or event["events_count"] < 0
         or type(event.get("uncompressed_bytes")) is not int
-        or not 0 <= event["uncompressed_bytes"] <= 1_000_000_000
+        or not 0 <= event["uncompressed_bytes"] <= MAX_DECODED_BYTES
     ):
         raise RuntimeError("corrupt SofaScore forensic checkpoint")
     return event["archive"]
@@ -513,7 +514,7 @@ def _compact(
             if packed is not None:
                 packed.close()
                 archive_out.flush()
-                if forensic_length > 1_000_000_000:
+                if forensic_length > MAX_DECODED_BYTES:
                     raise RuntimeError("SofaScore forensic snapshot exceeds safe decoded size")
                 digest = _digest(archive_out)
                 archive_name = f"{Path(path).name}.forensics-{digest}.jsonl.gz"

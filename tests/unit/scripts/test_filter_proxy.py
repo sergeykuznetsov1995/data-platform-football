@@ -8806,7 +8806,7 @@ def test_active_compaction_cannot_trip_lease_pressure(shared_mod, tmp_path, monk
 def test_registry_pressure_forcing_is_bounded_but_hard_limit_retries(shared_mod, monkeypatch):
     shared_mod.SOURCE_MODE = "sofascore-only"
     monkeypatch.setattr(shared_mod, "_repair_paid_ledger_append", lambda: None)
-    size = [58_700_000]
+    size = [shared_mod.SOFASCORE_REGISTRY_COMPACT_BYTES + 700_000]
     clock = [1000.0]
     monkeypatch.setattr(shared_mod, "_sofascore_registry_bytes", lambda: size[0])
     monkeypatch.setattr(shared_mod.time, "monotonic", lambda: clock[0])
@@ -8817,14 +8817,15 @@ def test_registry_pressure_forcing_is_bounded_but_hard_limit_retries(shared_mod,
     shared_mod._compact_sofascore_registry("paid.jsonl", kind="paid")
     clock[0] += 300
     shared_mod._compact_sofascore_registry("paid.jsonl", kind="paid")
-    size[0] = 60_000_000
+    size[0] = shared_mod.SOFASCORE_REGISTRY_LIMIT_BYTES
     shared_mod._compact_sofascore_registry("paid.jsonl", kind="paid")
     assert calls == [True, False, True, True]
 
 
-@pytest.mark.parametrize("size,expected_force", [(57_999_999, False), (58_000_000, True), (60_013_623, True)])
+@pytest.mark.parametrize("offset,expected_force", [(-1, False), (0, True), (16_013_623, True)])
 @pytest.mark.parametrize("kind", ["paid", "wal"])
-def test_sofascore_paid_rotation_uses_aggregate_pressure(shared_mod, monkeypatch, size, expected_force, kind):
+def test_sofascore_paid_rotation_uses_aggregate_pressure(shared_mod, monkeypatch, offset, expected_force, kind):
+    size = shared_mod.SOFASCORE_REGISTRY_COMPACT_BYTES + offset
     shared_mod.SOURCE_MODE = "sofascore-only"
     monkeypatch.setattr(shared_mod, "_repair_paid_ledger_append", lambda: None)
     measured = []
@@ -8842,7 +8843,7 @@ def test_sofascore_paid_rotation_uses_aggregate_pressure(shared_mod, monkeypatch
 def test_sofascore_paid_rotation_rechecks_pressure_after_reduction(shared_mod, monkeypatch):
     shared_mod.SOURCE_MODE = "sofascore-only"
     monkeypatch.setattr(shared_mod, "_repair_paid_ledger_append", lambda: None)
-    sizes = iter([60_013_623, 56_952_477])
+    sizes = iter([shared_mod.SOFASCORE_REGISTRY_LIMIT_BYTES + 13_623, shared_mod.SOFASCORE_REGISTRY_COMPACT_BYTES - 1_047_523])
     monkeypatch.setattr(shared_mod, "_sofascore_registry_bytes", lambda: next(sizes))
     calls = []
     monkeypatch.setattr(shared_mod, "_compact_registry", lambda *a, **k: calls.append(k.get("force", False)))
@@ -8989,10 +8990,11 @@ def test_history_pressure_reclaims_small_wal_and_archives_old_daily_sums(shared_
     write(wal, done + [pending])
     pending_raw = wal.read_bytes().splitlines(keepends=True)[-1]
     assert wal.stat().st_size < registry.WAL_TRIGGER_BYTES
-    # Use a sparse unchanged state file; retain the real 58/60 MB limits.
+    # Use a sparse unchanged state file; retain the real 240/256 MB limits.
+    target_size = shared_mod.SOFASCORE_REGISTRY_LIMIT_BYTES + 1_017_183
     with (tmp_path / "allocations.json").open("wb") as out:
-        out.truncate(61_017_183 - shared_mod._sofascore_registry_bytes())
-    assert shared_mod._sofascore_registry_bytes() == 61_017_183
+        out.truncate(target_size - shared_mod._sofascore_registry_bytes())
+    assert shared_mod._sofascore_registry_bytes() == target_size
 
     def restore():
         for name in ("_run_up_bytes", "_run_down_bytes", "_url_up_bytes", "_url_down_bytes"):

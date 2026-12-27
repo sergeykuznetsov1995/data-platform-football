@@ -67,6 +67,7 @@ from scripts.proxy_filter.budget import (  # noqa: E402 - standalone entry point
     SharedBudgetLedger,
     load_verified_policy,
 )
+from scripts.proxy_filter.sofascore_registry import REGISTRY_LIMIT_BYTES as _DEFAULT_SOFASCORE_REGISTRY_LIMIT_BYTES
 from scripts.proxy_filter.sofascore_registry import compact as _compact_registry
 from scripts.proxy_filter.sofascore_registry import registry_bytes as _registry_directory_bytes
 from scripts.proxy_filter.sofascore_registry import iter_events as _iter_registry_events
@@ -3299,8 +3300,8 @@ def _signed_allocation_from_request(
     return plan, allocation
 
 
-SOFASCORE_REGISTRY_LIMIT_BYTES = 60_000_000
-SOFASCORE_REGISTRY_COMPACT_BYTES = 58_000_000
+SOFASCORE_REGISTRY_LIMIT_BYTES = _DEFAULT_SOFASCORE_REGISTRY_LIMIT_BYTES
+SOFASCORE_REGISTRY_COMPACT_BYTES = 240_000_000
 SOFASCORE_REGISTRY_FORCE_INTERVAL_SECONDS = 300
 _REGISTRY_FORCE_LAST: dict[str, float] = {}
 
