@@ -924,3 +924,28 @@ def test_registry_limits_scale_for_wave_a_and_stay_consistent():
     oversized = dict(checkpoint, uncompressed_bytes=registry.MAX_DECODED_BYTES + 1)
     with pytest.raises(RuntimeError, match="corrupt SofaScore forensic checkpoint"):
         registry._snapshot_name("/tmp/paid_requests.jsonl", oversized)
+
+
+def test_compact_paid_enforces_max_decoded_bytes(tmp_path, monkeypatch):
+    path = tmp_path / "paid_requests.jsonl"
+    original_event = event(
+        occurred_at="2026-11-04T12:00:00+00:00",
+        dag_id="dag_backfill_sofascore_all_mens",
+        run_id="run-decoded-cap",
+        lease_id="lease-decoded-cap",
+        direction="down",
+    )
+    write(path, [original_event])
+    original_bytes = path.read_bytes()
+
+    monkeypatch.setattr(registry, "MAX_DECODED_BYTES", 10)
+    with pytest.raises(RuntimeError, match="SofaScore forensic snapshot exceeds safe decoded size"):
+        registry.compact(
+            str(path),
+            RLock(),
+            kind="paid",
+            now=NOW,
+            force=True,
+        )
+
+    assert path.read_bytes() == original_bytes
