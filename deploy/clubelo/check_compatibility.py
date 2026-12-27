@@ -121,8 +121,14 @@ def run_tests(root):
         WriteSpec,
     )
     import pytest
-    tests = sorted(str(p.relative_to(root)) for p in (root / "tests/unit").rglob("test_*clubelo*.py")
-                   if "deploy" not in p.relative_to(root / "tests/unit").parts)
+    # Exclude deploy stand tests and cross-source Silver identity tests
+    # (identity has its own deps like python-ulid/splink outside ClubElo Bronze).
+    excluded_dirs = {"deploy", "identity"}
+    tests = sorted(
+        str(p.relative_to(root))
+        for p in (root / "tests/unit").rglob("test_*clubelo*.py")
+        if not (excluded_dirs & set(p.relative_to(root / "tests/unit").parts))
+    )
     if not tests:
         raise RuntimeError("no ClubElo tests")
     return pytest.main(["-q", "-p", "no:cacheprovider", *tests])

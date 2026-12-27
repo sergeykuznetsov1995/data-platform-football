@@ -533,7 +533,10 @@ def parse_club_page(html: str, slug: str) -> ClubPage:
 
 RANKING_MIN_ROWS = 1500  # eloData rows; 1741 on 2026-09-22 (C5)
 LEVELS_MIN_RATIO = 0.97  # eloData clubs matched in country or regional tables (C6)
-COUNTRY_LEVELS_MIN_RATIO = 0.75  # eloData clubs found in country tables (C6 floor)
+# Country-table floor (C6): 85.45% on 2026-12-21, 60.45% (1047/1732) on
+# 2026-12-26 when calendar-year leagues entered winter off-season and moved
+# into regional catch-all tables while total accordion coverage stayed 100.0%.
+COUNTRY_LEVELS_MIN_RATIO = 0.50  # eloData clubs found in country tables (C6 floor)
 # Club-page links of the country tables: 498 on 22–25.09.2026 (the history
 # queue, same floor as history.MIN_QUEUE). Fewer = the link markup changed and
 # the new-slug branch would silently see nothing (Sol r1 #5).
