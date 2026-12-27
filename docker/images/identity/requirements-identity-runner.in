@@ -1,0 +1,15 @@
+# Direct dependencies for isolated identity runner venv (/opt/identity-runner-venv)
+# Compiled with uv pip compile for linux/x86_64 Python 3.11 with SHA-256 hashes.
+duckdb>=1.5,<2
+pandas>=2.2,<3
+pyiceberg[sql-sqlite]==0.11.1
+pyarrow>=18,<25
+scipy>=1.14,<2
+splink>=4.0,<6
+python-ulid>=3.0,<5
+rapidfuzz>=3.10,<4
+unidecode>=1.3,<2
+pyyaml>=6.0,<7
+trino>=0.330,<1
+boto3==1.42.61
+requests>=2.32,<3

@@ -1,0 +1,14 @@
+# Изолированный контур слоя identity (Epic #2883, P4b #2888): монтируется поверх
+# dags/.airflowignore дерева релиза (deploy/identity/airflow.compose.yaml).
+# В DagBag допускается ТОЛЬКО один DAG: dag_identity_daily.py.
+# Движок regexp в Airflow 2.x — RE2 (negative lookahead (?!...) молча не
+# работает). Поэтому использовано точное RE2-дополнение имени dag_identity_daily.py:
+# любые более короткие, расходящиеся или более длинные имена скрываются.
+^configs/
+^plugins/
+^scripts/
+^sql/
+^utils/
+^__pycache__/
+^(?:$|[^d]|d$|d[^a]|da$|da[^g]|dag$|dag[^_]|dag_$|dag_[^i]|dag_i$|dag_i[^d]|dag_id$|dag_id[^e]|dag_ide$|dag_ide[^n]|dag_iden$|dag_iden[^t]|dag_ident$|dag_ident[^i]|dag_identi$|dag_identi[^t]|dag_identit$|dag_identit[^y]|dag_identity$|dag_identity[^_]|dag_identity_$|dag_identity_[^d]|dag_identity_d$|dag_identity_d[^a]|dag_identity_da$|dag_identity_da[^i]|dag_identity_dai$|dag_identity_dai[^l]|dag_identity_dail$|dag_identity_dail[^y]|dag_identity_daily$|dag_identity_daily[^\.]|dag_identity_daily\.$|dag_identity_daily\.[^p]|dag_identity_daily\.p$|dag_identity_daily\.p[^y])
+^dag_identity_daily\.py.

@@ -18,3 +18,4 @@
 ^dag_fbref_stage_janitor\.py$
 ^dag_players_sofascore_all_mens\.py$
 ^dag_heatmaps_sofascore_all_mens\.py$
+^dag_identity_daily\.py$

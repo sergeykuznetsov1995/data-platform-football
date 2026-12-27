@@ -1,0 +1,229 @@
+# Изолированный контур слоя identity (Epic #2883, P4b #2888):
+# проект identity-airflow, своя metadata-DB, scheduler на пинованном образе с
+# /opt/identity-runner-venv (duckdb, scipy, splink, python-ulid).
+#
+# Принципы изоляции:
+#   * Отдельная metadata-DB (identity-airflow-metadb). Сеть dp-backend НЕ
+#     подключаем: она несёт alias postgres общей Airflow-БД (риск двойного scheduler'а).
+#   * Сеть dp-storage: доступ к lakekeeper:8181, seaweedfs:8333 и trino:8080.
+#   * Все пути хоста — переменные без дефолта (create_host_path: false),
+#     размещение по правилу #2882 (/opt/dpf/..., /var/lib/dpf/identity/...,
+#     /etc/data-platform/identity.env).
+name: identity-airflow
+
+x-id-logging: &id-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-id-airflow-common: &id-airflow-common
+  image: ${IDENTITY_AIRFLOW_IMAGE:?set the pinned identity Airflow image}
+  shm_size: '512m'
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  cap_add: [CHOWN, SETGID, SETUID, SYS_PTRACE]
+  logging: *id-logging
+  environment: &id-airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW__CORE__FERNET_KEY:?set the Airflow fernet key}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    # СВОЯ metadata-DB: никогда не указывать общий postgres.
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${IDENTITY_AIRFLOW_DB_PASSWORD:?set the identity metadata-DB password}@airflow-metadb:5432/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW__WEBSERVER__SECRET_KEY:?set the Airflow webserver secret key}
+    PYTHONPATH: /opt/airflow:/opt/airflow/dags
+    IDENTITY_RUNNER_PYTHON: /opt/identity-runner-venv/bin/python
+    # Iceberg REST + SeaweedFS S3 (через dp-storage)
+    S3_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3 access key}
+    S3_SECRET_KEY: ${S3_SECRET_KEY:?set S3 secret key}
+    S3_ENDPOINT: ${IDENTITY_S3_ENDPOINT:-seaweedfs:8333}
+    S3_SCHEME: ${IDENTITY_S3_SCHEME:-http}
+    S3_REGION: ${S3_REGION:-us-east-1}
+    ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:?set warehouse bucket}
+    ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
+    ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
+    # Trino (только синхронизация/проверка лёгких view identity.current_*)
+    TRINO_HOST: ${IDENTITY_TRINO_HOST:-trino}
+    TRINO_PORT: ${IDENTITY_TRINO_PORT:-8080}
+    TRINO_USER: ${IDENTITY_TRINO_USER:-airflow}
+    TRINO_CATALOG: ${IDENTITY_TRINO_CATALOG:-iceberg}
+    # Долгоживущие каталоги состояния и бюджета DuckDB (внутри IDENTITY_RUNTIME_DIR)
+    IDENTITY_DATABASE: ${IDENTITY_DATABASE:-identity}
+    IDENTITY_STATE_DB: /opt/airflow/state/identity.duckdb
+    IDENTITY_SPILL_DIR: /opt/airflow/spill
+    IDENTITY_HUMAN_BACKUP_DIR: /opt/airflow/human_backup
+    IDENTITY_MONITORING_PATH: /opt/airflow/monitoring/latest.json
+    IDENTITY_DUCKDB_MEMORY_LIMIT: ${IDENTITY_DUCKDB_MEMORY_LIMIT:-4GB}
+    IDENTITY_DUCKDB_THREADS: ${IDENTITY_DUCKDB_THREADS:-4}
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ALERT_ENV: identity-isolated
+  volumes:
+    - type: bind
+      source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/dags
+      target: /opt/airflow/dags
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/deploy/identity/.airflowignore
+      target: /opt/airflow/dags/.airflowignore
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/identity
+      target: /opt/airflow/identity
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/scrapers
+      target: /opt/airflow/scrapers
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RELEASE_ROOT:?set the absolute frozen identity release root}/configs
+      target: /opt/airflow/configs
+      read_only: true
+      bind:
+        create_host_path: false
+    # Живые данные и spill — вне дерева релиза.
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/logs
+      target: /opt/airflow/logs
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/state
+      target: /opt/airflow/state
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/spill
+      target: /opt/airflow/spill
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/human_backup
+      target: /opt/airflow/human_backup
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/monitoring
+      target: /opt/airflow/monitoring
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${IDENTITY_RUNTIME_DIR:?set the durable identity runtime directory}/slices
+      target: /opt/airflow/slices
+      bind:
+        create_host_path: false
+  networks:
+    - default
+    - dp-storage
+
+services:
+  airflow-metadb:
+    image: ${IDENTITY_POSTGRES_IMAGE:?set the pinned identity metadata-DB image}
+    container_name: identity-airflow-metadb
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID, FOWNER, DAC_READ_SEARCH]
+    logging: *id-logging
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${IDENTITY_AIRFLOW_DB_PASSWORD:?set the identity metadata-DB password}
+      POSTGRES_DB: airflow
+    volumes:
+      - identity_airflow_pgdata:/var/lib/postgresql/data
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+
+  airflow-init:
+    <<: *id-airflow-common
+    container_name: identity-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        airflow db migrate
+        airflow users create \
+          --username "$${_AIRFLOW_WWW_USER_USERNAME}" \
+          --password "$${_AIRFLOW_WWW_USER_PASSWORD}" \
+          --firstname Admin --lastname User --role Admin \
+          --email admin@example.com || true
+        airflow pools set 'identity_writer' "1" 'Serialize identity single-writer runs (isolated identity-airflow contour)'
+        echo "identity-airflow init complete"
+    environment:
+      <<: *id-airflow-env
+      _AIRFLOW_WWW_USER_USERNAME: ${IDENTITY_ADMIN_USER:?set admin username}
+      _AIRFLOW_WWW_USER_PASSWORD: ${IDENTITY_ADMIN_PASSWORD:?set admin password}
+    depends_on:
+      airflow-metadb:
+        condition: service_healthy
+    restart: "no"
+
+  airflow-scheduler:
+    <<: *id-airflow-common
+    container_name: identity-airflow-scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-metadb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $$(hostname)"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 6G
+        reservations:
+          memory: 1G
+
+  airflow-webserver:
+    <<: *id-airflow-common
+    container_name: identity-airflow-webserver
+    command: webserver
+    profiles: ["ui"]
+    restart: unless-stopped
+    depends_on:
+      airflow-metadb:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 256M
+
+volumes:
+  identity_airflow_pgdata:
+    name: identity_airflow_pgdata
+
+networks:
+  default:
+  dp-storage:
+    external: true
