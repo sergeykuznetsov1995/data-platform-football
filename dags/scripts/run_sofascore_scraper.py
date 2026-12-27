@@ -1079,18 +1079,19 @@ def _verified_merged_player_redirect_ids(
     redirects: dict[str, str] = {}
     for result in replayed:
         manifest = getattr(result, "manifest", None)
-        if manifest is None:
+        key = getattr(manifest, "key", None) if manifest is not None else None
+        if key is None:
             continue
-        key = manifest.key
+        raw_blob_key = getattr(manifest, "raw_blob_key", None)
         if (
-            key.endpoint != "player_profile"
-            or manifest.status != ManifestStatus.SCHEMA_ERROR
-            or manifest.http_status != 200
-            or not manifest.raw_blob_key
+            getattr(key, "endpoint", None) != "player_profile"
+            or getattr(manifest, "status", None) != ManifestStatus.SCHEMA_ERROR
+            or getattr(manifest, "http_status", None) != 200
+            or not raw_blob_key
         ):
             continue
         try:
-            payload = capture_runtime.raw_store.load_blob_json(manifest.raw_blob_key)
+            payload = capture_runtime.raw_store.load_blob_json(raw_blob_key)
         except Exception:
             continue
         if not isinstance(payload, dict):
