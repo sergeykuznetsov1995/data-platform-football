@@ -203,6 +203,7 @@ def run_phase(
     from dags.scripts.prepare_sofascore_workload import (
         CompetitionSeason,
         PlayerEvidenceNotReady,
+        SourceHasNoPlayers,
         prepare_workload_plan,
     )
     from dags.scripts.run_sofascore_scraper import main as run_capture
@@ -259,6 +260,37 @@ def run_phase(
             "exit_code": None,
             "plan": None,
             "deferral_reason": f"{type(exc).__name__}: {exc}",
+            "source_request_count": 0,
+            "trino_queries": trino_accounting.snapshot(),
+        }
+    except SourceHasNoPlayers as exc:
+        # SofaScore publishes no squads/lineups for this finished competition.
+        # Write terminal zero-universe metadata so validate/Bronze DQ can verify
+        # zero Bronze players fail-closed without false alerting (#1374).
+        _atomic_json(
+            destination / f"{phase}.json",
+            {
+                "entity": entity,
+                "tables": [],
+                "rows": 0,
+                "profile_players": 0,
+                "season_stats_rows": 0,
+                "season_stats_players": 0,
+                "universe_players": 0,
+                "players_total": 0,
+                "fallback": True,
+                "fallback_reason": "no_players_in_source",
+                "errors": [],
+            },
+        )
+        return {
+            "phase": phase,
+            "status": "success",
+            "exit_code": 0,
+            "plan": None,
+            "fallback": True,
+            "fallback_reason": "no_players_in_source",
+            "note": f"{type(exc).__name__}: {exc}",
             "source_request_count": 0,
             "trino_queries": trino_accounting.snapshot(),
         }

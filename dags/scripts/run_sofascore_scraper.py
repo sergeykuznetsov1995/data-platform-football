@@ -1065,6 +1065,73 @@ def _hold_rejected_matches(pipeline_results, rejected_match_ids, rejected_rows):
     return kept, held
 
 
+def _verified_merged_player_redirect_ids(
+    capture_runtime,
+    replayed,
+    *,
+    max_duplicates_per_canonical: int = 2,
+) -> set[str]:
+    """Return target player IDs whose HTTP 200 profile redirected to a distinct canonical ID."""
+    from collections import Counter
+
+    from scrapers.sofascore.manifest import ManifestStatus
+
+    redirects: dict[str, str] = {}
+    for result in replayed:
+        manifest = getattr(result, "manifest", None)
+        if manifest is None:
+            continue
+        key = manifest.key
+        if (
+            key.endpoint != "player_profile"
+            or manifest.status != ManifestStatus.SCHEMA_ERROR
+            or manifest.http_status != 200
+            or not manifest.raw_blob_key
+        ):
+            continue
+        try:
+            payload = capture_runtime.raw_store.load_blob_json(manifest.raw_blob_key)
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        player = payload.get("player")
+        if not isinstance(player, dict):
+            continue
+        returned_raw = player.get("id")
+        if isinstance(returned_raw, bool):
+            continue
+        if isinstance(returned_raw, int):
+            if returned_raw <= 0:
+                continue
+            returned_id = str(returned_raw)
+        elif (
+            isinstance(returned_raw, str)
+            and returned_raw.isdigit()
+            and int(returned_raw) > 0
+        ):
+            returned_id = returned_raw
+        else:
+            continue
+        name = player.get("name")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or returned_id == str(key.target_id)
+        ):
+            continue
+        redirects[str(key.target_id)] = returned_id
+
+    if not redirects:
+        return set()
+    counts = Counter(redirects.values())
+    return {
+        target_id
+        for target_id, canonical_id in redirects.items()
+        if counts[canonical_id] <= max_duplicates_per_canonical
+    }
+
+
 def _hold_rejected_players(replayed, mismatched, *, league: str, season: str):
     """Journal schema_error / mismatched player records (#1352).
 
@@ -3041,12 +3108,23 @@ def _run_player_capture(
                 if not profile_df.empty
                 else set()
             )
+            merged_redirect_ids = _verified_merged_player_redirect_ids(
+                capture_runtime, replayed
+            )
+            all_player_ids = {str(player_id) for player_id in player_ids}
+            expected_profile_ids = (
+                all_player_ids - merged_redirect_ids
+                if merged_redirect_ids and (all_player_ids - merged_redirect_ids)
+                else all_player_ids
+            )
             validate_minimum_coverage(
                 "player_profile",
                 profile_ids,
-                {str(player_id) for player_id in player_ids},
+                expected_profile_ids,
                 threshold=0.95,
             ).require()
+            if merged_redirect_ids:
+                results["merged_player_redirects"] = len(merged_redirect_ids)
             for frame in (profile_df, season_df):
                 if not frame.empty:
                     validate_season_alignment(

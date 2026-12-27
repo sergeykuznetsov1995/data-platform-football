@@ -53,6 +53,7 @@ def _assert_equivalent(
     require_complete: bool = True,
     require_player_universe: bool = True,
     verify_unstarted_season: bool = False,
+    verify_no_source_players: bool = False,
 ):
     conn_plain = _SQLiteTrinoConnection(model)
     conn_batched = _SQLiteTrinoConnection(model)
@@ -62,6 +63,7 @@ def _assert_equivalent(
         require_complete=require_complete,
         require_player_universe=require_player_universe,
         verify_unstarted_season=verify_unstarted_season,
+        verify_no_source_players=verify_no_source_players,
         batched=False,
     )
     batched = dq.run_bronze_partition_dq(
@@ -70,6 +72,7 @@ def _assert_equivalent(
         require_complete=require_complete,
         require_player_universe=require_player_universe,
         verify_unstarted_season=verify_unstarted_season,
+        verify_no_source_players=verify_no_source_players,
         batched=True,
     )
     assert batched == plain
@@ -145,6 +148,41 @@ def test_batched_equivalence_clean_shared_season_and_flags():
     assert any(v["name"] == "unstarted_season_has_no_finished_matches" for v in unstarted_rep["violations"])
 
 
+def test_batched_equivalence_no_source_players_detects_observed_bronze_actors():
+    part = ActiveRegistryPartition(
+        shared.LEAGUE, shared.SEASON, shared.TOURNAMENT, shared.FIRST, (shared.SECOND,)
+    )
+    queries = dq.build_bronze_partition_dq_queries(
+        shared.LEAGUE,
+        shared.SEASON,
+        shared.TOURNAMENT,
+        shared.FIRST,
+        require_complete=False,
+        require_player_universe=False,
+        verify_no_source_players=True,
+        shared_source_season_ids=(shared.SECOND,),
+    )
+    for table, row in (
+        ("iceberg_bronze_sofascore_player_ratings", {"league": shared.LEAGUE, "season": shared.SEASON, "player_id": "42"}),
+        ("iceberg_bronze_sofascore_incidents", {"league": shared.LEAGUE, "season": shared.SEASON, "player_in_id": "99"}),
+    ):
+        model = shared.Partition()
+        model.prepare(shared._bronze_queries() + queries)
+        model.add(table, [row])
+        rep = _assert_equivalent(
+            model,
+            part,
+            require_complete=False,
+            require_player_universe=False,
+            verify_no_source_players=True,
+        )
+        assert rep["status"] == "failed"
+        assert any(
+            v["name"] == "no_source_players_has_zero_bronze_players"
+            for v in rep["violations"]
+        )
+
+
 def test_batched_equivalence_empty_partition():
     model = shared.Partition()
     model.prepare(shared._bronze_queries())
@@ -163,6 +201,11 @@ def test_batched_equivalence_empty_partition():
         ],
     )
     model._ensure("iceberg_bronze_sofascore_schedule", ["status_type"])
+    model._ensure("iceberg_bronze_sofascore_player_ratings", ["player_id"])
+    model._ensure(
+        "iceberg_bronze_sofascore_incidents",
+        ["player_id", "player_in_id", "player_out_id", "assist1_id"],
+    )
     part = ActiveRegistryPartition(
         shared.LEAGUE, shared.SEASON, shared.TOURNAMENT, shared.FIRST, (shared.SECOND,)
     )
@@ -179,6 +222,10 @@ def test_batched_equivalence_empty_partition():
         model, part, require_complete=False, require_player_universe=False, verify_unstarted_season=True
     )
     assert rep_unstarted["status"] == "success"
+    rep_no_players = _assert_equivalent(
+        model, part, require_complete=False, require_player_universe=False, verify_no_source_players=True
+    )
+    assert rep_no_players["status"] == "success"
 
 
 def test_batched_equivalence_all_defect_classes():

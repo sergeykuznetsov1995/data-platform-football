@@ -1113,3 +1113,82 @@ def test_committed_state_queries_guard_the_season_capture_tables():
         for column in key:
             assert f'"{column}"' in duplicate.sql
             assert f'"{column}" IS NULL' in null_key.sql
+
+
+def test_run_scope_bronze_dq_swaps_universe_gate_for_verified_no_source_players(
+    monkeypatch,
+):
+    import utils.sofascore_dq as dq
+
+    scope = {
+        "capture_key": "ENG-Premier League",
+        "canonical_season": "2526",
+        "tournament_id": 17,
+        "source_season_id": 76986,
+        "active_registry_partitions": [
+            {
+                "league": "ENG-Premier League",
+                "season": "2526",
+                "source_tournament_id": 17,
+                "source_season_id": 76986,
+            }
+        ],
+    }
+    phase = {
+        "phase": "players",
+        "status": "success",
+        "fallback": True,
+        "fallback_reason": dq.NO_PLAYERS_IN_SOURCE_REASON,
+        "errors": [],
+        "planned_endpoints": 0,
+        "terminal_endpoints": 0,
+        "rejected_endpoints": 0,
+    }
+    seen_kwargs = {}
+
+    def fake_run_bronze(partition, conn, **kwargs):
+        seen_kwargs.update(kwargs)
+        return {
+            "status": "success",
+            "checks": 1,
+            "results": [],
+            "violations": [],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(dq, "run_bronze_partition_dq", fake_run_bronze)
+    res_scope = dq.run_scope_bronze_dq(
+        scope, [phase], require_complete=False, connection=_ScalarConnection()
+    )
+    assert res_scope["status"] == "success"
+    assert seen_kwargs["require_player_universe"] is False
+    assert seen_kwargs["verify_no_source_players"] is True
+
+    monkeypatch.undo()
+    part = ActiveRegistryPartition("ENG-Premier League", "2526", 17, 76986)
+    res_ok = dq.run_bronze_partition_dq(
+        part,
+        _ScalarConnection(),
+        require_complete=False,
+        require_player_universe=False,
+        verify_no_source_players=True,
+        batched=False,
+    )
+    assert res_ok["status"] == "success"
+    names_ok = [item["name"] for item in res_ok["results"]]
+    assert "no_source_players_has_zero_bronze_players" in names_ok
+    assert "player_profile_expected_universe_nonempty" not in names_ok
+
+    res_fail = dq.run_bronze_partition_dq(
+        part,
+        _ScalarConnection(overrides={"sofascore_lineups": 5}),
+        require_complete=False,
+        require_player_universe=False,
+        verify_no_source_players=True,
+        batched=False,
+    )
+    assert res_fail["status"] == "failed"
+    assert any(
+        v["name"] == "no_source_players_has_zero_bronze_players"
+        for v in res_fail["violations"]
+    )

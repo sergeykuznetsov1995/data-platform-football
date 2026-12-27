@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 from scrapers.sofascore import trino_accounting
 from scrapers.sofascore.catalog import SofaScoreCatalog
-from scrapers.sofascore.manifest import preload_manifest_scope
+from scrapers.sofascore.manifest import ManifestKey, ManifestStatus, preload_manifest_scope
 from scrapers.sofascore.match_deadline import match_deadline_sql
 from scrapers.sofascore.pipeline import (
     EVENT_PATHS,
@@ -105,6 +105,55 @@ class PlayerEvidenceNotReady(RuntimeError):
     not a defect: the scope defers green (exit 0) and comes back later,
     instead of poisoning the lane's failure memory (#1374).
     """
+
+
+class SourceHasNoPlayers(RuntimeError):
+    """All finished matches are terminal in manifest with zero lineup/squad rows."""
+
+
+_TERMINAL_NO_PLAYER_STATUSES = frozenset({
+    ManifestStatus.NOT_SUPPORTED,
+    ManifestStatus.LEGITIMATE_EMPTY,
+})
+
+
+def _manifest_confirms_no_players(
+    runtime,
+    *,
+    source_tournament_id: int | str,
+    source_season_id: int | str,
+    match_ids: Iterable[str],
+    match_freshness: str,
+) -> bool:
+    """True only when every finished match has a terminal 0-row lineup manifest."""
+    match_list = list(match_ids)
+    if not match_list:
+        return False
+    manifest_store = getattr(runtime, "manifest_store", None)
+    if manifest_store is None:
+        return False
+    for match_id in match_list:
+        rec = manifest_store.get(
+            ManifestKey(
+                source_tournament_id=str(source_tournament_id),
+                source_season_id=str(source_season_id),
+                target_type="event",
+                target_id=str(match_id),
+                endpoint="lineups",
+                freshness_key=str(match_freshness),
+            )
+        )
+        status = getattr(rec, "status", None) if rec is not None else None
+        if status not in _TERMINAL_NO_PLAYER_STATUSES:
+            return False
+        row_count = getattr(rec, "row_count", None)
+        is_zero = not isinstance(row_count, bool) and isinstance(row_count, int) and row_count == 0
+        if status == ManifestStatus.LEGITIMATE_EMPTY:
+            if not is_zero:
+                return False
+        elif row_count is not None and not is_zero:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -897,12 +946,18 @@ def prepare_workload_plan(
         observed = _observed_player_ids(item.league, canonical)
         universe = tuple(sorted(registered | observed, key=int))
         if not universe and matches:
-            # Finished matches but nobody to capture means the evidence was
-            # lost, and planning past that would hide it. With no finished
-            # match either, the league is simply waiting for its first
-            # matchday (#1109): plan the partition empty and let the runner's
-            # schedule probe decide, the same way the capture phase does. It
-            # still fails closed there when the season is actually running.
+            if _manifest_confirms_no_players(
+                runtime,
+                source_tournament_id=tournament.unique_tournament_id,
+                source_season_id=source_season.season_id,
+                match_ids=matches,
+                match_freshness=match_freshness,
+            ):
+                raise SourceHasNoPlayers(
+                    f"{item.league} has no player evidence in SofaScore squads or finished matches"
+                )
+            # Finished matches with unverified or non-empty lineup manifest mean
+            # evidence was lost; fail closed rather than silently skipping.
             raise RuntimeError(
                 f"{item.league} player universe is empty after squads and matches"
             )

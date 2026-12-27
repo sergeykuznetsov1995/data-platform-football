@@ -838,6 +838,113 @@ def test_players_phase_still_refuses_when_played_matches_have_no_players(
         _players_phase_without_a_universe(tmp_path, matches={"7"})
 
 
+def test_players_phase_raises_source_has_no_players_when_manifest_confirms_empty(
+    tmp_path, monkeypatch
+):
+    """Terminal 0-row lineup manifests for every finished match raise SourceHasNoPlayers."""
+    from types import SimpleNamespace
+    from dags.scripts.prepare_sofascore_workload import SourceHasNoPlayers
+    from scrapers.sofascore.manifest import ManifestStatus
+
+    monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
+    patches = _common_patches(_season_plan())
+    manifest = SimpleNamespace(status=ManifestStatus.NOT_SUPPORTED, row_count=0)
+    runtime = SimpleNamespace(
+        raw_store=MagicMock(),
+        manifest_store=MagicMock(get=MagicMock(return_value=manifest)),
+    )
+    with (
+        patches[0],
+        patch(
+            "dags.scripts.prepare_sofascore_workload.build_capture_runtime",
+            return_value=runtime,
+        ),
+        patches[2],
+        patches[3],
+        patch(
+            "dags.scripts.prepare_sofascore_workload.squad_player_ids",
+            return_value=(),
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._observed_player_ids",
+            return_value=set(),
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._finished_match_ids",
+            return_value={"7"},
+        ),
+        patch(
+            "dags.scripts.prepare_sofascore_workload._pending_targets",
+            return_value=(),
+        ),
+    ):
+        with pytest.raises(SourceHasNoPlayers, match="no player evidence"):
+            prepare_workload_plan(
+                dag_id="dag_ingest_sofascore",
+                base_run_id="scheduled-1",
+                phase="players",
+                competition_seasons=[CompetitionSeason("ENG-Premier League", "2526")],
+                artifact_path=tmp_path / "artifact.json",
+                output_path=tmp_path / "player-plan.json",
+            )
+
+
+def test_players_phase_still_refuses_when_lineup_manifest_has_positive_row_count(
+    tmp_path, monkeypatch
+):
+    """If manifest says a match had lineup rows (or SUCCESS None), empty universe fails closed."""
+    from types import SimpleNamespace
+    from dags.scripts.prepare_sofascore_workload import SourceHasNoPlayers
+    from scrapers.sofascore.manifest import ManifestStatus
+
+    monkeypatch.setenv("SOFASCORE_PROXY_CONTROL_TOKEN", TOKEN)
+    patches = _common_patches(_season_plan())
+    for manifest in (
+        SimpleNamespace(status=ManifestStatus.SUCCESS, row_count=11),
+        SimpleNamespace(status=ManifestStatus.SUCCESS, row_count=None),
+        SimpleNamespace(status=ManifestStatus.LEGITIMATE_EMPTY, row_count=None),
+    ):
+        runtime = SimpleNamespace(
+            raw_store=MagicMock(),
+            manifest_store=MagicMock(get=MagicMock(return_value=manifest)),
+        )
+        with (
+            patches[0],
+            patch(
+                "dags.scripts.prepare_sofascore_workload.build_capture_runtime",
+                return_value=runtime,
+            ),
+            patches[2],
+            patches[3],
+            patch(
+                "dags.scripts.prepare_sofascore_workload.squad_player_ids",
+                return_value=(),
+            ),
+            patch(
+                "dags.scripts.prepare_sofascore_workload._observed_player_ids",
+                return_value=set(),
+            ),
+            patch(
+                "dags.scripts.prepare_sofascore_workload._finished_match_ids",
+                return_value={"7"},
+            ),
+            patch(
+                "dags.scripts.prepare_sofascore_workload._pending_targets",
+                return_value=(),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="player universe is empty") as exc_info:
+                prepare_workload_plan(
+                    dag_id="dag_ingest_sofascore",
+                    base_run_id="scheduled-1",
+                    phase="players",
+                    competition_seasons=[CompetitionSeason("ENG-Premier League", "2526")],
+                    artifact_path=tmp_path / "artifact.json",
+                    output_path=tmp_path / "player-plan.json",
+                )
+            assert not isinstance(exc_info.value, SourceHasNoPlayers)
+
+
 def test_target_phase_fails_before_ids_if_season_raw_is_incomplete(
     tmp_path, monkeypatch
 ):

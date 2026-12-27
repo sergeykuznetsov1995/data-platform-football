@@ -1912,6 +1912,7 @@ def build_bronze_partition_dq_queries(
     require_complete: bool = True,
     require_player_universe: bool = True,
     verify_unstarted_season: bool = False,
+    verify_no_source_players: bool = False,
     shared_source_season_ids: Sequence[str | int] = (),
 ) -> list[DQQuery]:
     """Build the Bronze-readable committed-state gates for one partition.
@@ -1985,6 +1986,36 @@ def build_bronze_partition_dq_queries(
                 expected_value=0,
             )
         )
+    if verify_no_source_players:
+        def _nonempty_col(alias: str, col: str) -> str:
+            return f"NULLIF(TRIM(CAST({alias}.{col} AS varchar)), '') IS NOT NULL"
+
+        incident_actors = " OR ".join(
+            _nonempty_col("ti", c)
+            for c in ("player_id", "player_in_id", "player_out_id", "assist1_id")
+        )
+        single_player_terms = " + ".join(
+            f"(SELECT COUNT(*) FROM iceberg.bronze.{tbl} {alias} "
+            f"WHERE {alias}.league = {parts['league_sql']} AND {alias}.season = {parts['season_sql']} "
+            f"AND {_nonempty_col(alias, 'player_id')})"
+            for alias, tbl in (
+                ("tl", "sofascore_lineups"),
+                ("tp", "sofascore_event_player_stats"),
+                ("tr", "sofascore_player_ratings"),
+            )
+        )
+        queries.append(
+            DQQuery(
+                name="no_source_players_has_zero_bronze_players",
+                sql=(
+                    f"SELECT {single_player_terms} + "
+                    f"(SELECT COUNT(*) FROM iceberg.bronze.sofascore_incidents ti "
+                    f"WHERE ti.league = {parts['league_sql']} AND ti.season = {parts['season_sql']} "
+                    f"AND ({incident_actors}))"
+                ),
+                expected_value=0,
+            )
+        )
     return queries
 
 
@@ -2041,6 +2072,7 @@ def build_batched_bronze_partition_dq_queries(
     require_complete: bool = True,
     require_player_universe: bool = True,
     verify_unstarted_season: bool = False,
+    verify_no_source_players: bool = False,
     shared_source_season_ids: Sequence[str | int] = (),
 ) -> list[BatchedDQQuery]:
     """Consolidate Bronze DQ gates into minimal single-scan queries (#2127).
@@ -2063,6 +2095,7 @@ def build_batched_bronze_partition_dq_queries(
         require_complete=require_complete,
         require_player_universe=require_player_universe,
         verify_unstarted_season=verify_unstarted_season,
+        verify_no_source_players=verify_no_source_players,
         shared_source_season_ids=shared_source_season_ids,
     )
     by_name = {query.name: query for query in canonical_queries}
@@ -2365,6 +2398,16 @@ def build_batched_bronze_partition_dq_queries(
             )
         )
 
+    if verify_no_source_players:
+        zero_q = by_name["no_source_players_has_zero_bronze_players"]
+        batches.append(
+            BatchedDQQuery(
+                name=f"batch[{zero_q.name}]",
+                sql=zero_q.sql,
+                checks=(zero_q,),
+            )
+        )
+
     batched_names = [check.name for batch in batches for check in batch.checks]
     canonical_names = [query.name for query in canonical_queries]
     if len(batched_names) != len(set(batched_names)) or set(batched_names) != set(
@@ -2487,6 +2530,7 @@ def run_bronze_partition_dq(
     require_complete: bool = True,
     require_player_universe: bool = True,
     verify_unstarted_season: bool = False,
+    verify_no_source_players: bool = False,
     batched: bool = False,
 ) -> dict[str, Any]:
     """Execute the Bronze-only gates for one partition and report, not raise.
@@ -2512,6 +2556,7 @@ def run_bronze_partition_dq(
         require_complete=require_complete,
         require_player_universe=require_player_universe,
         verify_unstarted_season=verify_unstarted_season,
+        verify_no_source_players=verify_no_source_players,
         shared_source_season_ids=partition.shared_source_season_ids,
     )
     results: list[dict[str, Any]] = []
@@ -2527,6 +2572,7 @@ def run_bronze_partition_dq(
             require_complete=require_complete,
             require_player_universe=require_player_universe,
             verify_unstarted_season=verify_unstarted_season,
+            verify_no_source_players=verify_no_source_players,
             shared_source_season_ids=partition.shared_source_season_ids,
         )
         results_by_name: dict[str, dict[str, Any]] = {}
@@ -2969,6 +3015,9 @@ def _aggregate_scope_counters(
     return counters, rejected_rows, violations
 
 
+NO_PLAYERS_IN_SOURCE_REASON = "no_players_in_source"
+
+
 def _is_unstarted_players_phase(phase: Mapping[str, Any]) -> bool:
     """True when a players phase cleanly verified an unstarted season (#1374)."""
 
@@ -2978,6 +3027,18 @@ def _is_unstarted_players_phase(phase: Mapping[str, Any]) -> bool:
         and not phase.get("errors")
         and phase.get("fallback") is False
         and phase.get("fallback_reason") == "season_has_no_finished_matches"
+    )
+
+
+def _is_no_players_in_source_phase(phase: Mapping[str, Any]) -> bool:
+    """True when finished matches in source cleanly have 0 lineup/squad players."""
+
+    return (
+        isinstance(phase, Mapping)
+        and phase.get("status") == "success"
+        and not phase.get("errors")
+        and phase.get("fallback") is True
+        and phase.get("fallback_reason") == NO_PLAYERS_IN_SOURCE_REASON
     )
 
 
@@ -2995,11 +3056,11 @@ def run_scope_bronze_dq(
     results, violations and errors; scope accounting violations are added on
     top instead of masking SQL findings (nor being masked by them).  The
     player-universe gate runs only for the separate players phase; when that
-    phase cleanly reports ``fallback_reason="season_has_no_finished_matches"``,
-    Bronze DQ swaps the non-empty universe gate for a fail-closed SQL check
-    that ``sofascore_schedule`` indeed has zero finished matches.  An
-    injected connection stays open, while a lazily created
-    ``utils.data_quality._get_conn()`` connection is closed in ``finally``.
+    phase cleanly reports ``fallback_reason="season_has_no_finished_matches"`` or
+    ``"no_players_in_source"``, Bronze DQ swaps the non-empty universe gate for
+    a fail-closed SQL check proving zero finished matches or zero Bronze
+    player rows respectively.  An injected connection stays open, while a lazily
+    created ``utils.data_quality._get_conn()`` connection is closed in ``finally``.
     """
 
     partition = _scope_active_registry_partition(scope)
@@ -3012,7 +3073,12 @@ def run_scope_bronze_dq(
     unstarted_players = bool(players_phases) and all(
         _is_unstarted_players_phase(phase) for phase in players_phases
     )
-    require_player_universe = bool(players_phases) and not unstarted_players
+    no_source_players = bool(players_phases) and all(
+        _is_no_players_in_source_phase(phase) for phase in players_phases
+    )
+    require_player_universe = (
+        bool(players_phases) and not unstarted_players and not no_source_players
+    )
     counters, rejected_rows, counter_violations = _aggregate_scope_counters(
         phase_list, require_complete=require_complete
     )
@@ -3029,6 +3095,8 @@ def run_scope_bronze_dq(
         }
         if unstarted_players:
             dq_kwargs["verify_unstarted_season"] = True
+        if no_source_players:
+            dq_kwargs["verify_no_source_players"] = True
         if "batched" in inspect.signature(run_bronze_partition_dq).parameters:
             dq_kwargs["batched"] = True
         partition_report = run_bronze_partition_dq(

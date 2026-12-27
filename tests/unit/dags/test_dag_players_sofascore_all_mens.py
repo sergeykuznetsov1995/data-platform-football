@@ -427,6 +427,26 @@ def test_validate_accepts_a_season_that_simply_has_not_started(
 
 
 @pytest.mark.unit
+def test_validate_accepts_no_players_in_source_fallback(clean_env, tmp_path, monkeypatch):
+    module = _load_dag_module()
+    completed = []
+    monkeypatch.setattr(
+        module.state, "mark_completed", lambda *a, **k: completed.append(k)
+    )
+    monkeypatch.setattr(module.state, "clear_failed", lambda *a, **k: None)
+    assert module.NO_PLAYERS_IN_SOURCE_REASON == "no_players_in_source"
+    _write_scope_result(
+        tmp_path,
+        _success_result(),
+        {"universe_players": 0, "fallback_reason": module.NO_PLAYERS_IN_SOURCE_REASON},
+    )
+
+    res = module._validate_players_scope(**_scope_env(tmp_path))
+    assert res["status"] == "complete"
+    assert len(completed) == 1
+
+
+@pytest.mark.unit
 def test_validate_refuses_a_green_but_empty_capture(clean_env, tmp_path, monkeypatch):
     module = _load_dag_module()
     monkeypatch.setattr(
