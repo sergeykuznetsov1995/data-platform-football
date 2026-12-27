@@ -84,3 +84,7 @@
 # v2.16 (26.12.2026, #2899): новый чужой для изолята FotMob даг — dag_ingest_sofifa_v2
 # (SoFIFA v2 Bronze, paused-on-create, живёт на общем scheduler, не в изоляте). Дописано append-ом.
 ^dag_ingest_sofifa_v2\.py$
+
+# v2.17 (27.12.2026, #2888): новый чужой для изолята FotMob даг — dag_identity_daily
+# (слой identity, paused-on-create, живёт в изолированном контуре identity-airflow). Дописано append-ом.
+^dag_identity_daily\.py$
