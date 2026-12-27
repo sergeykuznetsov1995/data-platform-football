@@ -30,7 +30,14 @@ def test_marked_columns_are_aliased_in_sql():
 def test_bigint_seasons_are_cast_before_concatenation():
     for source in cr.SECONDARY_SOURCES:
         if "season" in source.scope_expr:
-            assert "CAST(season AS varchar)" in source.scope_expr
+            assert re.search(r"CAST\(season\w* AS varchar\)", source.scope_expr), source.scope_expr
+
+
+def test_espn_counts_live_espn_match_not_frozen_legacy_schedule():
+    espn = next(source for source in cr.SECONDARY_SOURCES if source.name == "ESPN")
+    assert espn.table == "espn_match"
+    assert "FROM iceberg.bronze.espn_match" in cr.secondary_sql(espn)
+    assert "competition_slug" in espn.scope_expr
 
 
 def test_marked_csv_round_trip_and_empty_result():
@@ -50,26 +57,12 @@ def test_marked_csv_rejects_truncated_output(stdout):
         cr.parse_marked_csv(stdout, ("a", "b"))
 
 
-def test_transfermarkt_counts_only_target_editions():
-    targets = {("GB1", "2025"), ("GB1", "2024"), ("ES1", "2025")}
-    rows = [
-        {"competition_id": "GB1", "edition_id": "2025", "has_raw": "1", "has_parsed": "1",
-         "recent_raw": "1", "older_raw": "1"},
-        {"competition_id": "GB1", "edition_id": "2024", "has_raw": "1", "has_parsed": "0",
-         "recent_raw": "1", "older_raw": "0"},
-        {"competition_id": "XX9", "edition_id": "2025", "has_raw": "1", "has_parsed": "1",
-         "recent_raw": "1", "older_raw": "0"},
-    ]
-    assert cr.transfermarkt_counts(targets, rows) == {
-        "denominator": 3, "raw": 2, "parsed": 1, "new_raw_7d": 1,
-    }
-
-
-def test_transfermarkt_targets_from_versioned_tsv():
-    targets = cr.transfermarkt_targets()
-    assert ("GB1", next(e for c, e in targets if c == "GB1")) in targets
-    assert all(edition.isdigit() for _, edition in targets)
-    assert len(targets) > 547  # every live core competition has at least its current edition
+def test_transfermarkt_counts_players_of_the_daily_refresh_universe():
+    sql = next(source.sql for source in cr.MAIN_SOURCES if source.name == "Transfermarkt")
+    assert "FROM iceberg.bronze.transfermarkt_squad_memberships" in sql
+    assert "transfermarkt_transfer_events" in sql and "transfermarkt_market_value_points" in sql
+    assert "source = 'transfermarkt'" in sql
+    assert "transfermarkt_core_pages_v1" not in "\n".join(cr.all_sql())
 
 
 def test_sofascore_snapshot_seasons(tmp_path):
@@ -103,14 +96,12 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
         "CAST(CAST(season_id": [{"season_id": "7"}],
         "fotmob_ingest_manifest": main_row,
         "whoscored_match_ingest_manifest": RuntimeError("Access Denied: boom"),
-        "transfermarkt_core_pages_v1": [{"competition_id": "GB1", "edition_id": "2025", "has_raw": "1",
-                                         "has_parsed": "1", "recent_raw": "0", "older_raw": "1"}],
-        "source = 'transfermarkt'": [{"proxy": None}],
+        "transfermarkt_squad_memberships": [{"denominator": "2", "raw": "1", "parsed": "1",
+                                             "new_raw_7d": "0", "proxy_bytes_7d": None}],
         "FROM iceberg.bronze.": [{"rows": "10", "scopes": "2", "last_ingested_at": "2026-12-14 01:00"}],
     })
-    snapshot = cr.collect_snapshot(run=run, tm_targets={("GB1", "2025"), ("GB1", "2024")},
-                                   sofascore_snapshot=snapshot_file, git_sha="abc123",
-                                   now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc), include_fotmob=True)
+    snapshot = cr.collect_snapshot(run=run, sofascore_snapshot=snapshot_file, git_sha="abc123",
+                                   now=datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc))
     assert snapshot["main"]["WhoScored"]["error"] == "Access Denied: boom"
     assert snapshot["main"]["Transfermarkt"]["parsed"] == 1
     assert snapshot["sofascore_seasons"] == {"snapshot": 2, "with_schedule": 1}
@@ -120,7 +111,7 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
     assert "`abc123`" in markdown
     assert "| SofaScore | завершённый матч | 1 000 | 900 | 90.0% | 850 | 85.0% | 12 | 2.00 GiB (≈$8) |" in markdown
     assert "| WhoScored | завершённый матч турнира класса A | ошибка: Access Denied: boom |" in markdown
-    assert "| Transfermarkt | издание соревнования (live core) | 2 | 1 | 50.0% | 1 | 50.0% | 0 | нет данных |" in markdown
+    assert "| Transfermarkt | игрок (история карьеры) | 2 | 1 | 50.0% | 1 | 50.0% | 0 | нет данных |" in markdown
     assert "1 из 2 (50.0%)" in markdown
     assert "| ClubElo | `bronze.clubelo_rank_snapshot` | 10 | 2 дат рейтинга | 2026-12-14 01:00 |" in markdown
 
@@ -139,8 +130,6 @@ def test_main_renders_saved_snapshot(tmp_path, capsys):
 def _counting_run(seen):
     def run(sql, columns):
         seen.append(sql)
-        if "transfermarkt_core_pages_v1" in sql:
-            return []
         if columns == ("proxy",):
             return [{"proxy": None}]
         if columns == cr.SECONDARY_COLUMNS:
@@ -149,19 +138,17 @@ def _counting_run(seen):
     return run
 
 
-def test_fotmob_is_not_queried_by_default_n5_load_meter():
+def test_fotmob_is_queried_as_src_fotmob_not_airflow():
+    # The FotMob load meter counts airflow-principal reads as blocking (norm N5).
     seen = []
-    snapshot = cr.collect_snapshot(run=_counting_run(seen), tm_targets=set(), sofascore_snapshot=None)
-    assert not any("fotmob" in sql for sql in seen)
-    assert "skipped" in snapshot["main"]["FotMob"]
-    assert "| FotMob | завершённый матч | пропущено: чтение под airflow нарушает норму N5" in cr.render_markdown(snapshot)
 
+    def run(sql, columns, *, identity=None):
+        seen.append((sql, identity))
+        return _counting_run([])(sql, columns)
 
-def test_include_fotmob_opts_in():
-    seen = []
-    snapshot = cr.collect_snapshot(run=_counting_run(seen), tm_targets=set(), sofascore_snapshot=None,
-                                   include_fotmob=True)
-    assert any("fotmob_ingest_manifest" in sql for sql in seen)
+    snapshot = cr.collect_snapshot(run=run, sofascore_snapshot=None)
+    fotmob = [identity for sql, identity in seen if "fotmob_" in sql]
+    assert fotmob == ["src_fotmob"]
     assert snapshot["main"]["FotMob"]["denominator"] == 1
 
 
@@ -201,8 +188,6 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
 
     def run(sql, columns, *, identity=None):
         seen.append((sql, identity))
-        if "transfermarkt_core_pages_v1" in sql:
-            return []
         if columns == ("proxy",):
             return [{"proxy": None}]
         if columns == ("season_id",):
@@ -211,7 +196,7 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
             return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
         return [{column: "1" for column in columns}]
 
-    cr.collect_snapshot(run=run, tm_targets=set(), sofascore_snapshot=snapshot_file)
+    cr.collect_snapshot(run=run, sofascore_snapshot=snapshot_file)
 
     sofascore_identities = [ident for sql, ident in seen if "sofascore_" in sql]
     assert sofascore_identities == ["src_sofascore", "src_sofascore"]
@@ -219,8 +204,12 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
     clubelo_identities = [ident for sql, ident in seen if "clubelo_rank_snapshot" in sql]
     assert clubelo_identities == ["src_clubelo"]
 
+    fotmob_identities = [ident for sql, ident in seen if "fotmob_" in sql]
+    assert fotmob_identities == ["src_fotmob"]
+
     other_identities = [
-        ident for sql, ident in seen if "sofascore_" not in sql and "clubelo_rank_snapshot" not in sql
+        ident for sql, ident in seen
+        if "sofascore_" not in sql and "clubelo_rank_snapshot" not in sql and "fotmob_" not in sql
     ]
     assert other_identities and all(ident is None for ident in other_identities)
 
@@ -231,8 +220,6 @@ def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
 
     def run_v2(sql, columns):
         seen_v2.append(sql)
-        if "transfermarkt_core_pages_v1" in sql:
-            return []
         if columns == ("proxy",):
             return [{"proxy": None}]
         if "sofifa_player " in sql or "sofifa_player\n" in sql or sql.endswith("sofifa_player"):
@@ -241,15 +228,13 @@ def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
             return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
         return [{column: "1" for column in columns}]
 
-    snap_v2 = cr.collect_snapshot(run=run_v2, tm_targets=set(), sofascore_snapshot=None)
+    snap_v2 = cr.collect_snapshot(run=run_v2, sofascore_snapshot=None)
     assert snap_v2["secondary"]["SoFIFA"]["table"] == "bronze.sofifa_player"
     assert snap_v2["secondary"]["SoFIFA"]["scope_label"] == "ростеров FIFA"
     assert snap_v2["secondary"]["SoFIFA"]["rows"] == 18998
 
     # Case 2: v2 table not yet created (TABLE_NOT_FOUND) -> falls back to legacy sofifa_player_ratings.
     def run_fallback(sql, columns):
-        if "transfermarkt_core_pages_v1" in sql:
-            return []
         if columns == ("proxy",):
             return [{"proxy": None}]
         if "iceberg.bronze.sofifa_player" in sql and "sofifa_player_ratings" not in sql:
@@ -260,15 +245,13 @@ def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
             return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
         return [{column: "1" for column in columns}]
 
-    snap_fb = cr.collect_snapshot(run=run_fallback, tm_targets=set(), sofascore_snapshot=None)
+    snap_fb = cr.collect_snapshot(run=run_fallback, sofascore_snapshot=None)
     assert snap_fb["secondary"]["SoFIFA"]["table"] == "bronze.sofifa_player_ratings"
     assert snap_fb["secondary"]["SoFIFA"]["scope_label"] == "изданий FIFA (legacy)"
     assert snap_fb["secondary"]["SoFIFA"]["rows"] == 12562
 
     # Case 3: non-missing-table error (Access Denied) MUST surface as error, not silently fallback.
     def run_denied(sql, columns):
-        if "transfermarkt_core_pages_v1" in sql:
-            return []
         if columns == ("proxy",):
             return [{"proxy": None}]
         if "iceberg.bronze.sofifa_player" in sql and "sofifa_player_ratings" not in sql:
@@ -277,6 +260,6 @@ def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
             return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
         return [{column: "1" for column in columns}]
 
-    snap_denied = cr.collect_snapshot(run=run_denied, tm_targets=set(), sofascore_snapshot=None)
+    snap_denied = cr.collect_snapshot(run=run_denied, sofascore_snapshot=None)
     assert "error" in snap_denied["secondary"]["SoFIFA"]
     assert "Access Denied" in snap_denied["secondary"]["SoFIFA"]["error"]

@@ -131,6 +131,20 @@ def test_success_uses_bounded_no_bytecode_transport(monkeypatch, capsys):
     assert capsys.readouterr().out == '"1"\n'
 
 
+def test_fotmob_identity_reads_in_shared_scheduler_with_its_own_password(monkeypatch, capsys):
+    def run(command, **kwargs):
+        assert command[4:8] == ["--env", "TRINO_MONITOR_IDENTITY=src_fotmob",
+                                "--env", "TRINO_MONITOR_PASSWORD_ENV=TRINO_SRC_FOTMOB_PASSWORD"]
+        assert command[8] == "airflow-scheduler"
+        return SimpleNamespace(returncode=0, stdout='"1"\n', stderr="")
+
+    monkeypatch.setattr(client.subprocess, "run", run)
+    assert client.main(["--identity", "src_fotmob", "SELECT 1"]) == 0
+    assert capsys.readouterr().out == '"1"\n'
+    monkeypatch.setattr(client.subprocess, "run", lambda *a, **k: pytest.fail("transport invoked"))
+    assert client.main(["--identity", "src_fotmob", "DELETE FROM iceberg.bronze.fotmob_matches"]) == 2
+
+
 def test_source_identity_changes_only_the_principal_and_never_the_gate(monkeypatch, capsys):
     def run(command, **kwargs):
         assert command[:4] == ["docker", "exec", "--workdir", "/tmp"]

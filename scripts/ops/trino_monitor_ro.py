@@ -19,6 +19,9 @@ TIMEOUT_SECONDS = 870
 # is read inside the target scheduler container, exactly like TRINO_PASSWORD.
 IDENTITIES = {
     "src_clubelo": "TRINO_SRC_CLUBELO_PASSWORD",
+    # Coverage report reads FotMob tables as src_fotmob so the FotMob load
+    # meter does not count them as blocking platform operations (norm N5).
+    "src_fotmob": "TRINO_SRC_FOTMOB_PASSWORD",
     "src_sofascore": "TRINO_PASSWORD",
 }
 IDENTITY_CONTAINERS = {
