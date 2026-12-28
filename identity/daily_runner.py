@@ -1,11 +1,15 @@
 """Production & dry-run CLI entrypoint for dag_identity_daily (Epic #2883, P4b #2888).
 
 Subcommands:
-  - preflight: verifies maintenance blackout window, Silver rebuild locks, and writable runtime dirs.
+  - preflight: verifies maintenance blackout window, live Trino HTTPS 8443 connectivity
+               and Silver rebuild locks (unless --dry-run / --skip-trino-check), and
+               writable durable runtime dirs.
   - run: executes one serialized incremental run via identity.pipeline.run_incremental_pipeline
-         (local SqlCatalog when --dry-run / --local-warehouse, else REST Lakekeeper PyIcebergBronzeWriter).
+         with live Silver slice extraction over Trino HTTPS 8443 and incremental
+         P1 -> P2 -> P3 -> P4a resolution (or offline Parquet / manifest-only dry-run).
   - sync-views: renders configs/identity/ddl/trino_views.sql and applies/verifies views in Trino
-                (or validates locally in DuckDB when --dry-run).
+                over HTTPS 8443 with password authentication (or validates locally in DuckDB
+                when --dry-run).
 """
 
 from __future__ import annotations
@@ -19,6 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from identity.daily_extract import (
+    DailySliceConfig,
+    capture_live_input_manifest,
+)
+from identity.daily_resolver import (
+    build_incremental_resolve_fn,
+    slice_dir_has_parquet_data,
+)
 from identity.pipeline import (
     IncrementalPipelineConfig,
     check_maintenance_window,
@@ -29,20 +41,36 @@ from identity.snapshot import (
     TableSliceEntry,
     check_silver_rebuild_lock,
 )
+from identity.trino_client import (
+    SILVER_SOURCES,
+    TrinoQueryClient,
+    open_identity_trino_connection,
+)
 from identity.views import (
     ALL_TRINO_VIEWS,
     apply_trino_views_duckdb,
     render_trino_views_sql,
     verify_trino_views_invariants,
 )
+from scrapers.base.safe_raw import safe_join_under
 
 DEFAULT_DATABASE = "identity"
 DEFAULT_MEMORY_LIMIT = "4GB"
 DEFAULT_THREADS = 4
+DEFAULT_SINCE_DATE = "2025-03-01"
+DEFAULT_LOOKBACK_DAYS = 14
+_RUN_ID_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.\-]+")
 
 
 def _env_path(name: str, default: str) -> Path:
     return Path(os.environ.get(name, default))
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _load_active_rebuilds() -> dict[str, bool]:
@@ -53,6 +81,25 @@ def _load_active_rebuilds() -> dict[str, bool]:
     if not isinstance(parsed, dict):
         raise ValueError("IDENTITY_ACTIVE_SILVER_REBUILDS must be a JSON object")
     return {str(k): bool(v) for k, v in parsed.items()}
+
+
+def _merge_active_rebuilds(
+    env_rebuilds: dict[str, bool],
+    live_rebuilds: dict[str, bool],
+) -> dict[str, bool]:
+    merged: dict[str, bool] = {src: False for src in SILVER_SOURCES}
+    for k, v in live_rebuilds.items():
+        merged[k] = bool(v)
+    for k, v in env_rebuilds.items():
+        merged[k] = bool(merged.get(k, False) or v)
+    return merged
+
+
+def _sanitize_run_subdir(run_id: str) -> str:
+    cleaned = _RUN_ID_SAFE_RE.sub("_", str(run_id).strip()).strip("._-")
+    if not cleaned:
+        cleaned = "manual"
+    return cleaned[:120]
 
 
 def _split_sql_statements(sql_text: str) -> list[str]:
@@ -104,7 +151,22 @@ def _check_dir_writable(path: Path) -> bool:
 def cmd_preflight(args: argparse.Namespace) -> int:
     if not args.skip_window_check:
         check_maintenance_window()
+
     active_rebuilds = _load_active_rebuilds()
+    trino_checked = False
+    if not args.dry_run and not args.skip_trino_check:
+        conn = open_identity_trino_connection(catalog=args.trino_catalog)
+        try:
+            with TrinoQueryClient(conn, close_on_exit=False) as client:
+                ping = client.query_scalar("SELECT 1")
+                if int(ping or 0) != 1:
+                    raise RuntimeError(f"Unexpected Trino preflight ping result: {ping!r}")
+                live_rebuilds = client.probe_active_silver_rebuilds()
+                active_rebuilds = _merge_active_rebuilds(active_rebuilds, live_rebuilds)
+                trino_checked = True
+        finally:
+            conn.close()
+
     if active_rebuilds:
         check_silver_rebuild_lock(sorted(active_rebuilds.keys()), active_rebuilds)
 
@@ -113,6 +175,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "spill_dir": Path(args.spill_dir),
         "human_backup_dir": Path(args.human_backup_dir),
         "monitoring_dir": Path(args.monitoring_out).parent,
+        "slices_dir": Path(args.slices_dir),
     }
     writable = {k: _check_dir_writable(p) for k, p in dirs.items()}
     if not all(writable.values()):
@@ -122,6 +185,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
         "status": "ok",
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
         "window_checked": not args.skip_window_check,
+        "trino_checked": trino_checked,
         "active_rebuilds_checked": sorted(active_rebuilds.keys()),
         "writable_dirs": writable,
     }
@@ -153,33 +217,26 @@ def _build_writer(args: argparse.Namespace):
     return IdentityIcebergWriter(PyIcebergBronzeWriter(), database=args.database)
 
 
+def _slice_config_from_args(args: argparse.Namespace) -> DailySliceConfig:
+    return DailySliceConfig(
+        since_date=str(args.since_date or DEFAULT_SINCE_DATE).strip(),
+        date_cutoff=str(args.date_cutoff).strip() or None,
+        incremental_lookback_days=int(args.lookback_days),
+        full_window=bool(args.full_window),
+        include_clubelo=not bool(args.skip_clubelo),
+        include_tm_players=not bool(args.skip_tm_players),
+        include_p4a=not bool(args.skip_p4a),
+        enable_splink_tail=not bool(args.disable_splink_tail),
+        use_reep_evidence=bool(args.use_reep_evidence),
+    )
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     run_id = args.run_id or f"identity_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     identity_version = args.identity_version or run_id
-
-    if args.input_manifest:
-        manifest_file = Path(args.input_manifest)
-        if not manifest_file.is_file():
-            raise FileNotFoundError(f"Input manifest not found: {manifest_file}")
-        input_manifest = _load_input_manifest(manifest_file)
-    elif args.slice_dir:
-        manifest_file = Path(args.slice_dir) / "input_manifest.json"
-        if not manifest_file.is_file():
-            raise FileNotFoundError(f"Missing input_manifest.json in --slice-dir: {manifest_file}")
-        input_manifest = _load_input_manifest(manifest_file)
-    else:
-        if not args.dry_run and not args.allow_empty_manifest:
-            raise ValueError(
-                "Live run requires --input-manifest or --slice-dir (or explicit --allow-empty-manifest)"
-            )
-        input_manifest = InputSliceManifest(
-            identity_version=identity_version,
-            run_id=run_id,
-            policy_version="2026-12-26.1",
-            algorithm_version="identity-p4b-0.1.0",
-            created_at=datetime.now(timezone.utc).isoformat(),
-            tables={},
-        )
+    slice_cfg = _slice_config_from_args(args)
+    env_rebuilds = _load_active_rebuilds()
+    resolver_summary_holder: dict[str, Any] = {}
 
     cfg = IncrementalPipelineConfig(
         state_db_path=Path(args.state_db),
@@ -192,19 +249,116 @@ def cmd_run(args: argparse.Namespace) -> int:
         enforce_window=args.enforce_window,
     )
     writer = _build_writer(args)
-    active_rebuilds = _load_active_rebuilds()
 
-    result = run_incremental_pipeline(
-        cfg,
-        run_id=run_id,
-        identity_version=identity_version,
-        input_manifest=input_manifest,
-        resolve_fn=lambda store, rid: None,
-        active_silver_rebuilds=active_rebuilds,
-        covered_sources=tuple(sorted(active_rebuilds.keys())),
-        iceberg_writer=writer,
-    )
-    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    trino_conn = None
+    try:
+        covered_sources: tuple[str, ...] = tuple(sorted(env_rebuilds.keys()))
+        active_rebuilds: dict[str, bool] = dict(env_rebuilds)
+        covered_namespaces_keys: dict[tuple[str, str, str], set[str]] | None = None
+
+        if args.slice_dir:
+            # Case A: offline pre-built slice directory
+            slice_dir = Path(args.slice_dir)
+            manifest_file = slice_dir / "input_manifest.json"
+            if not manifest_file.is_file():
+                raise FileNotFoundError(f"Missing input_manifest.json in --slice-dir: {manifest_file}")
+            input_manifest = _load_input_manifest(manifest_file)
+            if slice_dir_has_parquet_data(slice_dir):
+                resolve_fn = build_incremental_resolve_fn(
+                    client=None,
+                    slice_dir=slice_dir,
+                    input_manifest=input_manifest,
+                    config=slice_cfg,
+                    spill_dir=Path(args.spill_dir),
+                    force_resolve=args.force_resolve,
+                    summary_holder=resolver_summary_holder,
+                )
+            else:
+                resolve_fn = lambda store, rid: None
+                resolver_summary_holder["summary"] = {"mode": "manifest_only", "skipped_unchanged": False}
+        elif args.input_manifest:
+            # Case B: explicit manifest file (optionally paired with sibling Parquet files)
+            manifest_file = Path(args.input_manifest)
+            if not manifest_file.is_file():
+                raise FileNotFoundError(f"Input manifest not found: {manifest_file}")
+            input_manifest = _load_input_manifest(manifest_file)
+            sibling_dir = manifest_file.parent
+            if not args.allow_empty_manifest and slice_dir_has_parquet_data(sibling_dir):
+                resolve_fn = build_incremental_resolve_fn(
+                    client=None,
+                    slice_dir=sibling_dir,
+                    input_manifest=input_manifest,
+                    config=slice_cfg,
+                    spill_dir=Path(args.spill_dir),
+                    force_resolve=args.force_resolve,
+                    summary_holder=resolver_summary_holder,
+                )
+            else:
+                resolve_fn = lambda store, rid: None
+                resolver_summary_holder["summary"] = {"mode": "manifest_only", "skipped_unchanged": False}
+        elif args.allow_empty_manifest or (args.dry_run and not args.live_extract):
+            # Case C: explicit empty manifest or offline dry-run without Trino
+            input_manifest = InputSliceManifest(
+                identity_version=identity_version,
+                run_id=run_id,
+                policy_version="2026-12-26.1",
+                algorithm_version="identity-p4b-0.1.0",
+                created_at=datetime.now(timezone.utc).isoformat(),
+                tables={},
+            )
+            resolve_fn = lambda store, rid: None
+            resolver_summary_holder["summary"] = {"mode": "empty_manifest", "skipped_unchanged": False}
+        else:
+            # Case D: live scheduled run (or explicit --live-extract) via Trino HTTPS 8443
+            trino_conn = open_identity_trino_connection(catalog=args.trino_catalog)
+            client = TrinoQueryClient(trino_conn, close_on_exit=False)
+            live_rebuilds = client.probe_active_silver_rebuilds()
+            active_rebuilds = _merge_active_rebuilds(env_rebuilds, live_rebuilds)
+            covered_sources = SILVER_SOURCES
+            check_silver_rebuild_lock(covered_sources, active_rebuilds)
+
+            slices_root = Path(args.slices_dir)
+            slices_root.mkdir(parents=True, exist_ok=True)
+            run_slice_dir = safe_join_under(slices_root, _sanitize_run_subdir(run_id))
+
+            bundle = capture_live_input_manifest(
+                client,
+                slice_dir=run_slice_dir,
+                run_id=run_id,
+                identity_version=identity_version,
+                config=slice_cfg,
+            )
+            input_manifest = bundle.manifest
+            covered_namespaces_keys = bundle.covered_namespaces_keys
+            resolve_fn = build_incremental_resolve_fn(
+                client=client,
+                slice_dir=run_slice_dir,
+                input_manifest=input_manifest,
+                config=slice_cfg,
+                spill_dir=Path(args.spill_dir),
+                force_resolve=args.force_resolve,
+                summary_holder=resolver_summary_holder,
+            )
+
+        result = run_incremental_pipeline(
+            cfg,
+            run_id=run_id,
+            identity_version=identity_version,
+            input_manifest=input_manifest,
+            resolve_fn=resolve_fn,
+            active_silver_rebuilds=active_rebuilds,
+            covered_sources=covered_sources,
+            covered_namespaces_keys=covered_namespaces_keys,
+            iceberg_writer=writer,
+        )
+    finally:
+        if trino_conn is not None:
+            trino_conn.close()
+
+    payload = result.to_dict()
+    if "summary" in resolver_summary_holder:
+        payload["resolver"] = resolver_summary_holder["summary"]
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -301,15 +455,7 @@ def cmd_sync_views(args: argparse.Namespace) -> int:
         )
         return 0
 
-    import trino
-
-    conn = trino.dbapi.connect(
-        host=os.environ.get("TRINO_HOST", "trino"),
-        port=int(os.environ.get("TRINO_PORT", "8080")),
-        user=os.environ.get("TRINO_USER", "airflow"),
-        catalog=args.catalog,
-        schema=args.database,
-    )
+    conn = open_identity_trino_connection(catalog=args.catalog, schema=args.database)
     try:
         cur = conn.cursor()
         res = _run_trino_view_sync(database=args.database, catalog=args.catalog, cursor=cur)
@@ -323,18 +469,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Daily runner CLI for iceberg.identity.*")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_pre = sub.add_parser("preflight", help="Check maintenance window, Silver locks, and dirs")
+    p_pre = sub.add_parser("preflight", help="Check maintenance window, Trino/Silver locks, and dirs")
     p_pre.add_argument("--state-db", default=str(_env_path("IDENTITY_STATE_DB", "/var/lib/dpf/identity/state/identity.duckdb")))
     p_pre.add_argument("--spill-dir", default=str(_env_path("IDENTITY_SPILL_DIR", "/var/lib/dpf/identity/spill")))
     p_pre.add_argument("--human-backup-dir", default=str(_env_path("IDENTITY_HUMAN_BACKUP_DIR", "/var/lib/dpf/identity/human_backup")))
     p_pre.add_argument("--monitoring-out", default=str(_env_path("IDENTITY_MONITORING_PATH", "/var/lib/dpf/identity/monitoring/latest.json")))
+    p_pre.add_argument("--slices-dir", default=str(_env_path("IDENTITY_SLICES_DIR", "/var/lib/dpf/identity/slices")))
+    p_pre.add_argument("--trino-catalog", default=os.environ.get("TRINO_CATALOG", "iceberg"))
     p_pre.add_argument("--skip-window-check", action="store_true")
+    p_pre.add_argument("--skip-trino-check", action="store_true")
+    p_pre.add_argument("--dry-run", action="store_true")
 
     p_run = sub.add_parser("run", help="Run one serialized incremental identity publish")
     p_run.add_argument("--run-id", default="")
     p_run.add_argument("--identity-version", default="")
     p_run.add_argument("--input-manifest", default="")
     p_run.add_argument("--slice-dir", default="")
+    p_run.add_argument("--slices-dir", default=str(_env_path("IDENTITY_SLICES_DIR", "/var/lib/dpf/identity/slices")))
+    p_run.add_argument("--trino-catalog", default=os.environ.get("TRINO_CATALOG", "iceberg"))
     p_run.add_argument("--state-db", default=str(_env_path("IDENTITY_STATE_DB", "/var/lib/dpf/identity/state/identity.duckdb")))
     p_run.add_argument("--spill-dir", default=str(_env_path("IDENTITY_SPILL_DIR", "/var/lib/dpf/identity/spill")))
     p_run.add_argument("--human-backup-dir", default=str(_env_path("IDENTITY_HUMAN_BACKUP_DIR", "/var/lib/dpf/identity/human_backup")))
@@ -343,6 +495,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--database", default=os.environ.get("IDENTITY_DATABASE", DEFAULT_DATABASE))
     p_run.add_argument("--memory-limit", default=os.environ.get("IDENTITY_DUCKDB_MEMORY_LIMIT", DEFAULT_MEMORY_LIMIT))
     p_run.add_argument("--threads", type=int, default=int(os.environ.get("IDENTITY_DUCKDB_THREADS", str(DEFAULT_THREADS))))
+    p_run.add_argument("--since-date", default=os.environ.get("IDENTITY_SLICE_SINCE_DATE", DEFAULT_SINCE_DATE))
+    p_run.add_argument("--date-cutoff", default="")
+    p_run.add_argument("--lookback-days", type=int, default=int(os.environ.get("IDENTITY_INCREMENTAL_LOOKBACK_DAYS", str(DEFAULT_LOOKBACK_DAYS))))
+    p_run.add_argument("--full-window", action="store_true", default=_env_bool("IDENTITY_FULL_WINDOW", False))
+    p_run.add_argument("--force-resolve", action="store_true")
+    p_run.add_argument("--use-reep-evidence", action="store_true", default=_env_bool("IDENTITY_USE_REEP_EVIDENCE", False))
+    p_run.add_argument("--skip-clubelo", action="store_true")
+    p_run.add_argument("--skip-tm-players", action="store_true")
+    p_run.add_argument("--skip-p4a", action="store_true")
+    p_run.add_argument("--disable-splink-tail", action="store_true")
+    p_run.add_argument("--live-extract", action="store_true")
     p_run.add_argument("--local-warehouse", default="")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--allow-empty-manifest", action="store_true")

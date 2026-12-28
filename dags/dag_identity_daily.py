@@ -50,6 +50,8 @@ def preflight_identity_window(**context) -> None:
     cli_args = ["preflight"]
     if not params.get("enforce_window", True):
         cli_args.append("--skip-window-check")
+    if params.get("dry_run", False):
+        cli_args.append("--dry-run")
     _run_cli(cli_args)
 
 

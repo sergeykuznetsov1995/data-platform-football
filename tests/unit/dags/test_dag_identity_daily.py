@@ -121,6 +121,7 @@ def test_dag_tasks_dispatch_runner_venv_commands(monkeypatch):
 
     with patch.object(module.subprocess, "run", side_effect=fake_run):
         module.preflight_identity_window(params={"enforce_window": False})
+        module.preflight_identity_window(params={"enforce_window": False, "dry_run": True})
         module.run_identity_incremental_publish(
             run_id="manual__123",
             params={
@@ -135,6 +136,7 @@ def test_dag_tasks_dispatch_runner_venv_commands(monkeypatch):
 
     assert calls == [
         ["/custom/venv/bin/python", "-m", "identity.daily_runner", "preflight", "--skip-window-check"],
+        ["/custom/venv/bin/python", "-m", "identity.daily_runner", "preflight", "--skip-window-check", "--dry-run"],
         [
             "/custom/venv/bin/python",
             "-m",
