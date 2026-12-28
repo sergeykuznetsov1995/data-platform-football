@@ -390,3 +390,84 @@ def test_incremental_parent_club_preserves_existing_representative_ref():
         ).fetchone()[0] == bvb_club_eid
         assert verify_backbone_invariants(store)["all_ok"] is True
         assert res1.club_clusters >= 1
+
+
+def test_incremental_reclassified_club_team_syncs_entity_age_and_gender():
+    """Refining club_team (e.g. Willem II legacy 'reserve' -> 'senior') must sync
+    entity.(gender, age_group) without mutating updated_at on identical replays.
+    """
+    from identity.store import compute_full_store_fingerprint, verify_backbone_invariants
+
+    comps = [
+        CompetitionInput("sofascore", "37", "Eredivisie", country_raw="NL"),
+        CompetitionInput("fotmob", "57", "Eredivisie", country_raw="NED"),
+        CompetitionInput("espn", "ned.1", "Eredivisie", country_raw="NED"),
+    ]
+    seasons = [
+        SeasonInput("sofascore", "37", "s2526", "2526"),
+        SeasonInput("fotmob", "57", "2025/2026", "2025/2026"),
+        SeasonInput("espn", "ned.1", "2025:2025-26", "2025-26", season_year=2025, season_format_hint="split_year"),
+    ]
+    teams = [
+        TeamInput("sofascore", "2961", "Willem II", country_raw="NL", competition_ids=("37",)),
+        TeamInput("fotmob", "8525", "Willem II", country_raw="NED", competition_ids=("57",)),
+        TeamInput("espn", "156", "Willem II", country_raw="NED", competition_ids=("ned.1",)),
+    ]
+
+    with IdentityStore(":memory:") as store:
+        run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=teams,
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r1",
+            verify_invariants=True,
+        )
+        willem_eid = store.con.execute(
+            """
+            SELECT entity_id FROM source_ref_current
+            WHERE source_system='fotmob' AND source_id_type='team_id'
+              AND source_scope='global' AND source_id='8525'
+            """
+        ).fetchone()[0]
+
+        # Simulate legacy pre-fix Willem II state persisted as 'reserve'
+        store.con.execute("UPDATE entity SET age_group = 'reserve' WHERE entity_id = ?", [willem_eid])
+        store.con.execute(
+            "UPDATE club_team SET age_group = 'reserve', team_kind = 'reserve' WHERE team_entity_id = ?",
+            [willem_eid],
+        )
+
+        # Re-run must sync entity.age_group back to 'senior' and pass all invariants
+        res2 = run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=teams,
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r2",
+            verify_invariants=True,
+        )
+        assert res2.invariants["all_ok"] is True
+        assert res2.invariants["gender_age_team_kind_violations"] == 0
+        assert store.con.execute("SELECT age_group FROM entity WHERE entity_id = ?", [willem_eid]).fetchone()[0] == "senior"
+        assert store.con.execute("SELECT age_group FROM club_team WHERE team_entity_id = ?", [willem_eid]).fetchone()[0] == "senior"
+        assert verify_backbone_invariants(store)["all_ok"] is True
+
+        # Identical replay must leave full store fingerprint completely untouched (no updated_at churn)
+        fp_after_r2 = compute_full_store_fingerprint(store)
+        run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=teams,
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r3",
+            verify_invariants=True,
+        )
+        fp_after_r3 = compute_full_store_fingerprint(store)
+        assert fp_after_r3 == fp_after_r2

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -2486,6 +2486,33 @@ def run_backbone_resolution(
         buf.flush()
     finally:
         store._buffer = None
+
+    # Keep entity.(gender, age_group) in sync when club_team classification is refined
+    # across incremental runs (e.g., Willem II reclassified from legacy 'reserve' to 'senior').
+    now_sync = datetime.now(timezone.utc).replace(tzinfo=None)
+    store.con.execute(
+        """
+        UPDATE entity
+        SET
+            gender = CASE
+                WHEN ct.gender IN ('male', 'female') THEN ct.gender
+                ELSE entity.gender
+            END,
+            age_group = CASE
+                WHEN ct.age_group <> 'unknown' THEN ct.age_group
+                ELSE entity.age_group
+            END,
+            updated_at = ?
+        FROM club_team AS ct
+        WHERE entity.entity_id = ct.team_entity_id
+          AND entity.entity_type = 'team'
+          AND (
+              (ct.gender IN ('male', 'female') AND COALESCE(entity.gender, 'unknown') <> ct.gender)
+              OR (ct.age_group <> 'unknown' AND COALESCE(entity.age_group, 'unknown') <> ct.age_group)
+          )
+        """,
+        [now_sync],
+    )
 
     invariants = verify_backbone_invariants(store) if verify_invariants else {}
     if verify_invariants and not invariants["all_ok"]:
