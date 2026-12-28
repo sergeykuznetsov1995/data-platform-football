@@ -135,7 +135,17 @@ def test_daily_runner_fail_closed_manifest_and_ident_validation(tmp_path: Path):
     empty_slice = tmp_path / "empty_slice"
     empty_slice.mkdir()
     with pytest.raises(FileNotFoundError, match="input_manifest.json"):
-        runner_main(["run", "--slice-dir", str(empty_slice), "--dry-run"])
+        runner_main(
+            [
+                "run",
+                "--slice-dir", str(empty_slice),
+                "--state-db", str(tmp_path / "state" / "identity.duckdb"),
+                "--local-warehouse", str(tmp_path / "local_wh"),
+                "--dry-run",
+            ]
+        )
+    # Fail-closed validation must abort BEFORE creating a local warehouse directory
+    assert not (tmp_path / "local_wh").exists()
 
 
 def test_sync_views_and_live_run_fail_closed_without_trino_password(tmp_path: Path, monkeypatch):

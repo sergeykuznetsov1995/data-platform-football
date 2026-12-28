@@ -249,7 +249,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         threads=args.threads,
         enforce_window=args.enforce_window,
     )
-    writer = _build_writer(args)
 
     trino_conn = None
     try:
@@ -344,6 +343,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 summary_holder=resolver_summary_holder,
             )
 
+        writer = _build_writer(args)
         result = run_incremental_pipeline(
             cfg,
             run_id=run_id,
