@@ -244,3 +244,140 @@ def test_name_only_forbidden_tilde_quarantine_and_zero_diff_replay():
         assert res2.store_stats["created_entities"] == 0
         assert res2.store_stats["added_xrefs"] == 0
         assert res2.review_items_created == 0
+
+
+def test_incremental_clubelo_rolling_match_key_shift_and_same_batch_dedup():
+    """Shifted rolling row_seq keys (`cm:Arsenal:8` -> `cm:Arsenal:9` / `cm:Chelsea:12`)
+    and two same-batch ClubElo rows matching the same canonical match must NOT create
+    duplicate active `clubelo:match_key:global` assertions on one match entity.
+    """
+    from identity.clubelo import verify_clubelo_invariants
+    from identity.store import verify_backbone_invariants
+
+    with IdentityStore(":memory:") as store:
+        ids = _seed_canonical_backbone(store)
+        clubs = [
+            ClubEloClubInput("Arsenal", "Arsenal", "Arsenal", country="ENG", level=1),
+            ClubEloClubInput("Chelsea", "Chelsea", "Chelsea", country="ENG", level=1),
+            ClubEloClubInput("Liverpool", "Liverpool", "Liverpool", country="ENG", level=1),
+            ClubEloClubInput("ManCity", "ManCity", "Manchester City", country="ENG", level=1),
+        ]
+        base_matches = [
+            # m1: Arsenal vs Chelsea 2026-03-01 (2-1) keyed as cm:Arsenal:8
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 8, "match_date": "2026-03-01", "venue": "H", "opp_slug": "Chelsea", "ft": "2-1", "has_result": True}),
+            # m2: Liverpool vs Arsenal 2026-03-08 (1-3)
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 2, "match_date": "2026-03-08", "venue": "A", "opp_slug": "Liverpool", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 3, "match_date": "2026-03-15", "venue": "H", "opp_slug": "ManCity", "ft": "1-0", "has_result": True}),
+            club_match_row_to_input({"slug": "Chelsea", "row_seq": 1, "match_date": "2026-03-22", "venue": "H", "opp_slug": "Liverpool", "ft": "0-2", "has_result": True}),
+            club_match_row_to_input({"slug": "ManCity", "row_seq": 1, "match_date": "2026-03-29", "venue": "H", "opp_slug": "Chelsea", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Liverpool", "row_seq": 1, "match_date": "2026-04-05", "venue": "H", "opp_slug": "ManCity", "ft": "2-2", "has_result": True}),
+        ]
+        base_matches = [m for m in base_matches if m is not None]
+        res1 = run_clubelo_resolution(store, clubs, base_matches, run_id="ce_roll_1")
+        assert res1.invariants["all_ok"] is True
+
+        # Incremental run: m1 appears under shifted key cm:Arsenal:9 AND mirror key cm:Chelsea:12;
+        # m2 appears twice in the same batch under cm:Liverpool:14 and cm:Arsenal:15.
+        inc_matches = [
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 9, "match_date": "2026-03-01", "venue": "H", "opp_slug": "Chelsea", "ft": "2-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Chelsea", "row_seq": 12, "match_date": "2026-03-01", "venue": "A", "opp_slug": "Arsenal", "ft": "1-2", "has_result": True}),
+            club_match_row_to_input({"slug": "Liverpool", "row_seq": 14, "match_date": "2026-03-08", "venue": "H", "opp_slug": "Arsenal", "ft": "1-3", "has_result": True}),
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 15, "match_date": "2026-03-08", "venue": "A", "opp_slug": "Liverpool", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Arsenal", "row_seq": 3, "match_date": "2026-03-15", "venue": "H", "opp_slug": "ManCity", "ft": "1-0", "has_result": True}),
+            club_match_row_to_input({"slug": "Chelsea", "row_seq": 1, "match_date": "2026-03-22", "venue": "H", "opp_slug": "Liverpool", "ft": "0-2", "has_result": True}),
+            club_match_row_to_input({"slug": "ManCity", "row_seq": 1, "match_date": "2026-03-29", "venue": "H", "opp_slug": "Chelsea", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Liverpool", "row_seq": 1, "match_date": "2026-04-05", "venue": "H", "opp_slug": "ManCity", "ft": "2-2", "has_result": True}),
+        ]
+        inc_matches = [m for m in inc_matches if m is not None]
+        res2 = run_clubelo_resolution(store, clubs, inc_matches, run_id="ce_roll_2")
+        assert res2.invariants["all_ok"] is True
+        assert res2.invariants["same_source_duplicate_violations"] == 0
+        assert verify_clubelo_invariants(store)["all_ok"] is True
+        assert verify_backbone_invariants(store)["same_source_duplicate_violations"] == 0
+
+        m1_keys = [
+            r[0]
+            for r in store.con.execute(
+                "SELECT source_id FROM source_ref_current WHERE entity_id = ? AND source_system = 'clubelo' AND entity_type = 'match'",
+                [ids["m1"]],
+            ).fetchall()
+        ]
+        assert m1_keys == ["cm:Arsenal:8"]
+
+        # Verify verify_clubelo_invariants catches injected duplicate match keys too
+        store.con.execute(
+            """
+            INSERT INTO decision_log VALUES ('dec_bad_ce_m', 'add_xref', 'match', NULL, ?, 'clubelo', 'match_key', 'global', 'cm:dup:99', 'B', 'seed', NULL, '2026-12-26.1', 'seed', 'bad', 'system', TIMESTAMP '2026-01-02 00:00:00')
+            """,
+            [ids["m1"]],
+        )
+        store.con.execute(
+            """
+            INSERT INTO source_ref_assertion VALUES ('asr_bad_ce_m', 'clubelo', 'match_key', 'global', 'cm:dup:99', ?, 'match', 'active', 'B', 'seed', 0.995, 'dec_bad_ce_m', NULL, TIMESTAMP '2026-01-02 00:00:00', 'bad')
+            """,
+            [ids["m1"]],
+        )
+        bad_inv = verify_clubelo_invariants(store)
+        assert bad_inv["all_ok"] is False
+        assert bad_inv["same_source_duplicate_violations"] == 1
+
+
+def test_incremental_clubelo_team_respects_persisted_link_when_old_club_in_batch():
+    """If persisted ClubElo club `Arsenal` is present in the batch (unmatched in that batch)
+    while another ClubElo club `ArsenalAlt` tries to claim the same canonical team, the
+    second club must be blocked with `same_source_duplicate_id`.
+    """
+    from identity.clubelo import verify_clubelo_invariants
+
+    with IdentityStore(":memory:") as store:
+        ids = _seed_canonical_backbone(store)
+        # Seed already-persisted clubelo:club_slug:global:Arsenal -> ids["arsenal"]
+        store.con.execute(
+            """
+            INSERT INTO decision_log VALUES ('dec_ce_ars', 'add_xref', 'team', NULL, ?, 'clubelo', 'club_slug', 'global', 'Arsenal', 'A', 'clubelo_match_signatures', '{"match_signatures": 5}', '2026-12-26.1', 'p3', 'p3', 'system', TIMESTAMP '2026-01-01 00:00:00')
+            """,
+            [ids["arsenal"]],
+        )
+        store.con.execute(
+            """
+            INSERT INTO evidence VALUES ('ev_ce_ars', 'dec_ce_ars', 'match_signature', 'clubelo_match_signatures', 5.0, TRUE, NULL, NULL, TIMESTAMP '2026-01-01 00:00:00')
+            """
+        )
+        store.con.execute(
+            """
+            INSERT INTO source_ref_assertion VALUES ('asr_ce_ars', 'clubelo', 'club_slug', 'global', 'Arsenal', ?, 'team', 'active', 'A', 'clubelo_match_signatures', 0.998, 'dec_ce_ars', NULL, TIMESTAMP '2026-01-01 00:00:00', 'p3')
+            """,
+            [ids["arsenal"]],
+        )
+        clubs = [
+            # Old persisted club IS present in batch, but has 0 matches in this slice
+            ClubEloClubInput("Arsenal", "Arsenal", "Arsenal", country="ENG", level=1),
+            # New rival club tries to claim Arsenal via 3 matches
+            ClubEloClubInput("ArsenalAlt", "ArsenalAlt", "Arsenal", country="ENG", level=1),
+            ClubEloClubInput("Chelsea", "Chelsea", "Chelsea", country="ENG", level=1),
+            ClubEloClubInput("Liverpool", "Liverpool", "Liverpool", country="ENG", level=1),
+            ClubEloClubInput("ManCity", "ManCity", "Manchester City", country="ENG", level=1),
+        ]
+        matches = [
+            club_match_row_to_input({"slug": "ArsenalAlt", "row_seq": 1, "match_date": "2026-03-01", "venue": "H", "opp_slug": "Chelsea", "ft": "2-1", "has_result": True}),
+            club_match_row_to_input({"slug": "ArsenalAlt", "row_seq": 2, "match_date": "2026-03-08", "venue": "A", "opp_slug": "Liverpool", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "ArsenalAlt", "row_seq": 3, "match_date": "2026-03-15", "venue": "H", "opp_slug": "ManCity", "ft": "1-0", "has_result": True}),
+            club_match_row_to_input({"slug": "Chelsea", "row_seq": 1, "match_date": "2026-03-22", "venue": "H", "opp_slug": "Liverpool", "ft": "0-2", "has_result": True}),
+            club_match_row_to_input({"slug": "ManCity", "row_seq": 1, "match_date": "2026-03-29", "venue": "H", "opp_slug": "Chelsea", "ft": "3-1", "has_result": True}),
+            club_match_row_to_input({"slug": "Liverpool", "row_seq": 1, "match_date": "2026-04-05", "venue": "H", "opp_slug": "ManCity", "ft": "2-2", "has_result": True}),
+        ]
+        matches = [m for m in matches if m is not None]
+        res = run_clubelo_resolution(store, clubs, matches, run_id="ce_team_guard")
+        assert res.invariants["all_ok"] is True
+        assert verify_clubelo_invariants(store)["all_ok"] is True
+        ce_ids = [
+            r[0]
+            for r in store.con.execute(
+                "SELECT source_id FROM source_ref_current WHERE entity_id = ? AND source_system = 'clubelo' AND entity_type = 'team'",
+                [ids["arsenal"]],
+            ).fetchall()
+        ]
+        assert ce_ids == ["Arsenal"]
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE reason_code = 'same_source_duplicate_id'"
+        ).fetchone()[0] >= 1

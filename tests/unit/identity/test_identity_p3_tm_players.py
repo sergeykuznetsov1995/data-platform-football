@@ -401,3 +401,82 @@ def test_incremental_tm_player_respects_persisted_active_tm_id():
         assert store.con.execute(
             "SELECT COUNT(*) FROM review_item WHERE reason_code = 'same_source_duplicate_id'"
         ).fetchone()[0] >= 1
+
+
+def test_incremental_tm_player_respects_persisted_tm_id_when_in_batch():
+    """Even when persisted TM player 433177 IS included in the incremental batch
+    (without matching evidence in that batch), TM player 999999 must NOT attach to e1.
+    """
+    from identity.tm_players import verify_tm_player_invariants
+
+    with IdentityStore(":memory:") as store:
+        e1, rk1 = _seed_canon_player_in_store(
+            store,
+            source_system="sofascore",
+            source_id="5001",
+            name="Bukayo Saka",
+            dob="2001-09-05",
+        )
+        store.con.execute(
+            "INSERT INTO entity VALUES ('tem_ars', 'team', 'active', NULL, 'Arsenal FC', 'male', 'senior', 'ENG', FALSE, 'p1', TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-01 00:00:00')"
+        )
+        store.con.execute(
+            "INSERT INTO decision_log VALUES ('dec_tma', 'create_entity', 'team', 'tem_ars', NULL, 'transfermarkt', 'club_id', 'global', '11', 'A', 'seed', NULL, '2026-12-26.1', 'p1', 'p1', 'system', TIMESTAMP '2026-01-01 00:00:00')"
+        )
+        store.con.execute(
+            "INSERT INTO source_ref_assertion VALUES ('asr_tma', 'transfermarkt', 'club_id', 'global', '11', 'tem_ars', 'team', 'active', 'A', 'seed', 1.0, 'dec_tma', NULL, TIMESTAMP '2026-01-01 00:00:00', 'p1')"
+        )
+        store.con.execute(
+            """
+            INSERT INTO decision_log VALUES ('dec_tm_seed', 'add_xref', 'player', NULL, ?, 'transfermarkt', 'player_id', 'global', '433177', 'A', 'tm_squad_interval', NULL, '2026-12-26.1', 'p3', 'p3', 'system', TIMESTAMP '2026-01-01 00:00:00')
+            """,
+            [e1],
+        )
+        store.con.execute(
+            """
+            INSERT INTO evidence VALUES ('ev_tm_seed', 'dec_tm_seed', 'tm_squad_interval', 'squad_bipartite', 1.0, TRUE, NULL, NULL, TIMESTAMP '2026-01-01 00:00:00')
+            """
+        )
+        store.con.execute(
+            """
+            INSERT INTO source_ref_assertion VALUES ('asr_tm_seed', 'transfermarkt', 'player_id', 'global', '433177', ?, 'player', 'active', 'A', 'tm_squad_interval', 1.0, 'dec_tm_seed', NULL, TIMESTAMP '2026-01-01 00:00:00', 'p3')
+            """,
+            [e1],
+        )
+        canon = [
+            CanonicalPlayerClusterInput(
+                e1, rk1, (rk1,), ("Bukayo Saka",), "Bukayo Saka", ("2001-09-05",), (2001,),
+                ("ENG",), ("FWD",), (178,), "male", "senior", "top_leagues",
+                (("tem_ars", "2025-26"),), (), {("tem_ars", "2025-26"): frozenset({7})},
+                (("tem_ars", None, date(2025, 9, 1)),),
+            )
+        ]
+        # Old TM player 433177 IS in the batch with no squad membership (unmatched in batch)
+        tm_old = TMPlayerInput(433177, "Bukayo Saka", "2001-09-05", "ENG", position="FWD", height_cm=178, latest_club_id=999)
+        tm_new = TMPlayerInput(999999, "Bukayo Saka", "2001-09-05", "ENG", position="FWD", height_cm=178, latest_club_id=11)
+        tm_sq_new = TMSquadMembershipInput("GB1", "2025", "2526", 11, 999999, shirt_number=7)
+        run_tm_player_resolution(
+            store,
+            [tm_old, tm_new],
+            [tm_sq_new],
+            [],
+            canon_players=canon,
+            run_id="inc_tm_in_batch",
+            enable_splink_tail=False,
+        )
+        tm_ids_on_e1 = [
+            r[0]
+            for r in store.con.execute(
+                "SELECT source_id FROM source_ref_current WHERE entity_id = ? AND source_system = 'transfermarkt'",
+                [e1],
+            ).fetchall()
+        ]
+        assert tm_ids_on_e1 == ["433177"]
+        assert verify_tm_player_invariants(
+            store,
+            tm_players_by_ref={tm_old.ref_key: tm_old, tm_new.ref_key: tm_new},
+            canon_clusters_by_eid={e1: canon[0]},
+        )["all_ok"] is True
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE reason_code = 'same_source_duplicate_id'"
+        ).fetchone()[0] >= 1

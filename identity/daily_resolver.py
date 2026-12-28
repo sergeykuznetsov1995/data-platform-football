@@ -528,6 +528,8 @@ def build_incremental_resolve_fn(
                     run_id=f"{run_id}:p3_clubelo",
                     verify_invariants=True,
                 )
+                if not ce_res.invariants.get("all_ok", False):
+                    raise RuntimeError(f"P3 ClubElo invariants failed during incremental run: {ce_res.invariants}")
                 summary.stages["p3_clubelo"] = {
                     "clubs_seen": ce_res.clubs_seen,
                     "clubs_linked": ce_res.clubs_linked_to_canonical,
@@ -578,6 +580,8 @@ def build_incremental_resolve_fn(
                     verify_invariants=True,
                     create_standalone_for_unmatched=True,
                 )
+                if not tm_res.invariants.get("all_ok", False):
+                    raise RuntimeError(f"P3 Transfermarkt invariants failed during incremental run: {tm_res.invariants}")
                 summary.stages["p3_tm"] = {
                     "tm_players_selected": len(sel_players),
                     "tm_players_total": len(tm_players),

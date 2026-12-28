@@ -1193,13 +1193,13 @@ def run_tm_player_resolution(
     accepted_by_tm: dict[int, str] = {}
     accepted_meta_by_tm: dict[int, dict[str, Any]] = {}
     used_canon_eids: set[str] = set()
+    persisted_tm_by_canon_eid: dict[str, set[SourceRefKey]] = defaultdict(set)
     for ek, ep in existing_assertions.items():
         if (
             (ek.source_system, ek.source_id_type, ek.source_scope) == ("transfermarkt", "player_id", "global")
             and ep.get("status") == "active"
-            and ek not in tm_by_ref
         ):
-            used_canon_eids.add(_follow_redir(str(ep["entity_id"])))
+            persisted_tm_by_canon_eid[_follow_redir(str(ep["entity_id"]))].add(ek)
 
     for rk, target_eid in sorted(manual_overrides.items()):
         if rk in tm_by_ref and target_eid in canon_by_eid:
@@ -1230,7 +1230,10 @@ def run_tm_player_resolution(
     for c in sorted(accepted_raw, key=_rank_cand):
         if c["pid"] in accepted_by_tm:
             continue
-        if c["eid"] in used_canon_eids:
+        if (
+            c["eid"] in used_canon_eids
+            or bool(persisted_tm_by_canon_eid.get(c["eid"], set()) - {tm_by_id[c["pid"]].ref_key})
+        ):
             review_items_pending.append(
                 {
                     "reason_code": "same_source_duplicate_id",
