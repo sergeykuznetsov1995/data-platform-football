@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any, Iterable, Mapping
 
 from ulid import ULID
 
@@ -99,3 +101,75 @@ class SourceRefKey:
 
     def as_token(self) -> str:
         return f"{self.source_system}:{self.source_id_type}:{self.source_scope}:{self.source_id}"
+
+
+def build_persisted_entity_ref_index(
+    assertions_map: Mapping[SourceRefKey, Mapping[str, Any]],
+    redirect_map: Mapping[str, str],
+    *,
+    entity_prefix: str | None = None,
+) -> tuple[dict[SourceRefKey, str], dict[str, set[SourceRefKey]]]:
+    """Index persisted active/stale assertions onto their live redirected entity_id.
+
+    Returns ``(eid_by_ref, active_refs_by_eid)`` so incremental resolvers can enforce
+    within-source exclusivity and whole-cluster vetoes against already-persisted state.
+    """
+
+    def _follow(eid: str) -> str:
+        seen: set[str] = set()
+        cur = eid
+        while cur in redirect_map and cur not in seen:
+            seen.add(cur)
+            cur = redirect_map[cur]
+        return cur
+
+    eid_by_ref: dict[SourceRefKey, str] = {}
+    active_refs_by_eid: dict[str, set[SourceRefKey]] = defaultdict(set)
+    for rk, meta in assertions_map.items():
+        status = meta.get("status")
+        if status not in ("active", "stale"):
+            continue
+        live_eid = _follow(str(meta["entity_id"]))
+        if entity_prefix is not None and not live_eid.startswith(entity_prefix):
+            continue
+        eid_by_ref[rk] = live_eid
+        if status == "active":
+            active_refs_by_eid[live_eid].add(rk)
+    return eid_by_ref, active_refs_by_eid
+
+
+def has_persisted_namespace_conflict(
+    keys_a: Iterable[SourceRefKey],
+    keys_b: Iterable[SourceRefKey],
+    eid_by_ref: Mapping[SourceRefKey, str] | None,
+    active_refs_by_eid: Mapping[str, set[SourceRefKey]] | None,
+    *,
+    manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
+) -> bool:
+    """Return True if merging keys_a and keys_b would place two distinct IDs from the
+    same (source_system, source_id_type, source_scope) on one live entity.
+    """
+    eid_map = eid_by_ref or {}
+    refs_map = active_refs_by_eid or {}
+    force_links = manual_force_links or set()
+
+    def _expand(keys: Iterable[SourceRefKey]) -> set[SourceRefKey]:
+        expanded = set(keys)
+        for k in list(expanded):
+            eid = eid_map.get(k)
+            if eid is not None:
+                expanded.update(refs_map.get(eid, ()))
+        return expanded
+
+    exp_a = _expand(keys_a)
+    exp_b = _expand(keys_b)
+    for ka in exp_a:
+        ns_a = (ka.source_system, ka.source_id_type, ka.source_scope)
+        for kb in exp_b:
+            if ka == kb:
+                continue
+            if (kb.source_system, kb.source_id_type, kb.source_scope) == ns_a and ka.source_id != kb.source_id:
+                pair = (ka, kb) if ka <= kb else (kb, ka)
+                if pair not in force_links:
+                    return True
+    return False

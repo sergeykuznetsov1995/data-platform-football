@@ -20,7 +20,12 @@ from typing import Any, Mapping, Sequence
 
 from identity.backbone_models import normalize_country_code
 from identity.contracts import load_policy, normalize_name
-from identity.ids import EntityType, SourceRefKey
+from identity.ids import (
+    EntityType,
+    SourceRefKey,
+    build_persisted_entity_ref_index,
+    has_persisted_namespace_conflict,
+)
 from identity.staff_models import (
     DeterministicUnionFind,
     ReepStaffBridgeIndex,
@@ -613,9 +618,25 @@ def run_referee_resolution(
             accepted_edges.append((a_key, b_key, info))
 
         # 3. Deterministic clustering of global referee IDs (strict component checks)
+        persisted_eid_by_ref, persisted_refs_by_eid = build_persisted_entity_ref_index(
+            existing_assertions, redirect_map, entity_prefix="ref_"
+        )
         all_global_keys = sorted(global_meta)
         uf = DeterministicUnionFind(all_global_keys)
         comp_members: dict[SourceRefKey, set[SourceRefKey]] = {k: {k} for k in all_global_keys}
+        by_persisted_eid: dict[str, list[SourceRefKey]] = defaultdict(list)
+        for k in all_global_keys:
+            peid = persisted_eid_by_ref.get(k)
+            if peid is not None:
+                by_persisted_eid[peid].append(k)
+        for peid in sorted(by_persisted_eid):
+            group = sorted(by_persisted_eid[peid])
+            for other in group[1:]:
+                ra, rb = uf.find(group[0]), uf.find(other)
+                if ra != rb:
+                    ma, mb = comp_members[ra], comp_members[rb]
+                    nr = uf.union(ra, rb)
+                    comp_members[nr] = ma | mb
         edge_evidence_by_pair: dict[tuple[SourceRefKey, SourceRefKey], dict[str, Any]] = {}
 
         for a_key, b_key, info in accepted_edges:
@@ -624,10 +645,8 @@ def run_referee_resolution(
                 edge_evidence_by_pair[(a_key, b_key)] = info
                 continue
             ma, mb = comp_members[ra], comp_members[rb]
-            # Within-source duplicate guard across full merged component
-            ns_a = {_pick_namespace(k) for k in ma}
-            ns_b = {_pick_namespace(k) for k in mb}
-            if ns_a & ns_b:
+            # Within-source duplicate guard across full merged component + persisted assertions
+            if has_persisted_namespace_conflict(ma, mb, persisted_eid_by_ref, persisted_refs_by_eid):
                 veto_counts["same_source_duplicate_id"] += 1
                 if _queue_review_with_candidate(
                     store,
@@ -762,8 +781,14 @@ def run_referee_resolution(
                 redirect_map=redirect_map,
             )
             _merge_stats(store_stats, st)
+            merged_refs = persisted_refs_by_eid.setdefault(eid, set())
             for k in comp:
+                old_eid = persisted_eid_by_ref.get(k)
+                if old_eid is not None and old_eid != eid:
+                    merged_refs.update(persisted_refs_by_eid.pop(old_eid, ()))
                 entity_by_ref[k] = eid
+                persisted_eid_by_ref[k] = eid
+            merged_refs.update(comp)
             comp_meta_by_eid[eid] = {
                 "name": canon_name,
                 "country": canon_cc,
@@ -864,6 +889,10 @@ def run_referee_resolution(
                             any_first_conflict = True
                     cc_compat = countries_compatible(so.country_code, tgt_cc)
                     if any_ok and not any_first_conflict and cc_compat is not False:
+                        if has_persisted_namespace_conflict([so.ref_key], [tgt_anchor], persisted_eid_by_ref, persisted_refs_by_eid):
+                            veto_counts["same_source_duplicate_id"] += 1
+                            unmatched_in_match.append(so)
+                            continue
                         attached_in_match.append(so)
                         cp_id_key = f"{so.ref_key.as_token()}|{tgt_anchor.as_token()}"
                         rec = SourceRefRecord(
@@ -924,6 +953,8 @@ def run_referee_resolution(
                         )
                         _merge_stats(store_stats, st)
                         entity_by_ref[so.ref_key] = tgt_eid
+                        persisted_eid_by_ref[so.ref_key] = tgt_eid
+                        persisted_refs_by_eid.setdefault(tgt_eid, set()).add(so.ref_key)
                         match_scoped_attached += 1
                     else:
                         reason = (
@@ -1182,6 +1213,15 @@ def run_referee_resolution(
                 if len(matched_targets) == 1:
                     linked_eid, linked_fm_key, overlap_cs = matched_targets[0]
 
+            if (
+                linked_eid is not None
+                and linked_fm_key is not None
+                and has_persisted_namespace_conflict([tm_key], [linked_fm_key], persisted_eid_by_ref, persisted_refs_by_eid)
+            ):
+                veto_counts["same_source_duplicate_id"] += 1
+                linked_eid = None
+                linked_fm_key = None
+
             if linked_eid is not None and linked_fm_key is not None:
                 c_meta = comp_meta_by_eid[linked_eid]
                 tag = f"{tm_key.as_token()}|{linked_fm_key.as_token()}"
@@ -1245,6 +1285,8 @@ def run_referee_resolution(
                 _merge_stats(store_stats, st)
                 c_meta["members"].append(tm_key)
                 entity_by_ref[tm_key] = linked_eid
+                persisted_eid_by_ref[tm_key] = linked_eid
+                persisted_refs_by_eid.setdefault(linked_eid, set()).add(tm_key)
                 tm_linked += 1
             else:
                 eid, st = reconcile_cluster(

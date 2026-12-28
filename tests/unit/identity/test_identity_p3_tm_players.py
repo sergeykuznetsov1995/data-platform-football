@@ -329,3 +329,75 @@ def test_tm_players_policy_vetoes_duplicates_stale_reep_and_replay():
         assert res3.marked_stale == 1
         ent_status = store.con.execute("SELECT status FROM entity WHERE entity_id = ?", [e1]).fetchone()[0]
         assert ent_status == "active"
+
+
+def test_incremental_tm_player_respects_persisted_active_tm_id():
+    """Incremental P3 TM run must NOT attach a second TM player_id to a canonical plr_
+    entity that already holds a different active transfermarkt player_id in the store.
+    """
+    with IdentityStore(":memory:") as store:
+        e1, rk1 = _seed_canon_player_in_store(
+            store,
+            source_system="sofascore",
+            source_id="5001",
+            name="Bukayo Saka",
+            dob="2001-09-05",
+        )
+        # Seed TM club 11 -> tem_ars and already-persisted TM link 433177 on e1
+        store.con.execute(
+            "INSERT INTO entity VALUES ('tem_ars', 'team', 'active', NULL, 'Arsenal FC', 'male', 'senior', 'ENG', FALSE, 'p1', TIMESTAMP '2026-01-01 00:00:00', TIMESTAMP '2026-01-01 00:00:00')"
+        )
+        store.con.execute(
+            "INSERT INTO decision_log VALUES ('dec_tma', 'create_entity', 'team', 'tem_ars', NULL, 'transfermarkt', 'club_id', 'global', '11', 'A', 'seed', NULL, '2026-12-26.1', 'p1', 'p1', 'system', TIMESTAMP '2026-01-01 00:00:00')"
+        )
+        store.con.execute(
+            "INSERT INTO source_ref_assertion VALUES ('asr_tma', 'transfermarkt', 'club_id', 'global', '11', 'tem_ars', 'team', 'active', 'A', 'seed', 1.0, 'dec_tma', NULL, TIMESTAMP '2026-01-01 00:00:00', 'p1')"
+        )
+        store.con.execute(
+            """
+            INSERT INTO decision_log VALUES ('dec_tm_seed', 'add_xref', 'player', NULL, ?, 'transfermarkt', 'player_id', 'global', '433177', 'A', 'tm_squad_interval', NULL, '2026-12-26.1', 'p3', 'p3', 'system', TIMESTAMP '2026-01-01 00:00:00')
+            """,
+            [e1],
+        )
+        store.con.execute(
+            """
+            INSERT INTO evidence VALUES ('ev_tm_seed', 'dec_tm_seed', 'tm_squad_interval', 'squad_bipartite', 1.0, TRUE, NULL, NULL, TIMESTAMP '2026-01-01 00:00:00')
+            """
+        )
+        store.con.execute(
+            """
+            INSERT INTO source_ref_assertion VALUES ('asr_tm_seed', 'transfermarkt', 'player_id', 'global', '433177', ?, 'player', 'active', 'A', 'tm_squad_interval', 1.0, 'dec_tm_seed', NULL, TIMESTAMP '2026-01-01 00:00:00', 'p3')
+            """,
+            [e1],
+        )
+        canon = [
+            CanonicalPlayerClusterInput(
+                e1, rk1, (rk1,), ("Bukayo Saka",), "Bukayo Saka", ("2001-09-05",), (2001,),
+                ("ENG",), ("FWD",), (178,), "male", "senior", "top_leagues",
+                (("tem_ars", "2025-26"),), (), {("tem_ars", "2025-26"): frozenset({7})},
+                (("tem_ars", None, date(2025, 9, 1)),),
+            )
+        ]
+        # Incremental batch ONLY contains a new conflicting TM player 999999 (433177 absent)
+        tm_p = TMPlayerInput(999999, "Bukayo Saka", "2001-09-05", "ENG", position="FWD", height_cm=178, latest_club_id=11)
+        tm_sq = TMSquadMembershipInput("GB1", "2025", "2526", 11, 999999, shirt_number=7)
+        run_tm_player_resolution(
+            store,
+            [tm_p],
+            [tm_sq],
+            [],
+            canon_players=canon,
+            run_id="inc_tm",
+            enable_splink_tail=False,
+        )
+        tm_ids_on_e1 = [
+            r[0]
+            for r in store.con.execute(
+                "SELECT source_id FROM source_ref_current WHERE entity_id = ? AND source_system = 'transfermarkt'",
+                [e1],
+            ).fetchall()
+        ]
+        assert tm_ids_on_e1 == ["433177"]
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE reason_code = 'same_source_duplicate_id'"
+        ).fetchone()[0] >= 1

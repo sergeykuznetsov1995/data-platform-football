@@ -145,3 +145,30 @@ def test_pass1_regression_spanish_maternal_surname_mismatch_goes_to_review():
         assert res.entity_by_ref[referee_global_key("sofascore", "5001")] != res.entity_by_ref[referee_match_scoped_key("espn", "e1", "José Antonio Sánchez Villalobos")]
         assert res.entity_by_ref[referee_global_key("fotmob", "5002")] != res.entity_by_ref[referee_match_scoped_key("espn", "e2", "José María Sánchez Santos")]
         assert res.veto_counts["referee_match_name_conflict"] >= 2
+
+
+def test_incremental_referee_persisted_same_source_duplicate_veto():
+    """Incremental P4a referee resolution must check persisted refs on touched entities
+    and route cross-run same_source_duplicate_id conflicts to review instead of crashing.
+    """
+    r1_obs = [
+        MatchRefereeObs("sofascore", "s1", "mch_1", "100", "Carlos Lopez", "ESP"),
+        MatchRefereeObs("fotmob", "f1", "mch_1", "200", "Carlos Lopez", "ESP"),
+    ]
+    # Run 2: sofascore:100 absent; fotmob:200 co-occurs with a DIFFERENT sofascore:999
+    r2_obs = [
+        MatchRefereeObs("sofascore", "s2", "mch_2", "999", "Carlos Lopez", "ESP"),
+        MatchRefereeObs("fotmob", "f2", "mch_2", "200", "Carlos Lopez", "ESP"),
+    ]
+    with IdentityStore(":memory:") as store:
+        r1 = run_referee_resolution(store, r1_obs, run_id="r1")
+        ref_eid = r1.entity_by_ref[referee_global_key("fotmob", "200")]
+        assert ref_eid == r1.entity_by_ref[referee_global_key("sofascore", "100")]
+
+        r2 = run_referee_resolution(store, r2_obs, run_id="r2")
+        assert r2.veto_counts["same_source_duplicate_id"] >= 1
+        assert r2.entity_by_ref[referee_global_key("sofascore", "999")] != ref_eid
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM source_ref_current WHERE entity_id = ? AND source_system = 'sofascore'",
+            [ref_eid],
+        ).fetchone()[0] == 1
