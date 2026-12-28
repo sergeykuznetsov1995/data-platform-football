@@ -273,3 +273,120 @@ def test_willem_ii_is_senior_first_team_not_reserve():
     prof = derive_team_profile(TeamInput("sofascore", "2961", "Willem II", country_raw="NL", competition_ids=("37",)), ctx)
     assert prof.team_kind == "first"
     assert prof.age_group == "senior"
+
+
+def test_incremental_parent_club_preserves_existing_representative_ref():
+    """Adding a reserve squad with a smaller source_id (e.g. fotmob 8395 < 9789)
+    must keep the existing parent_club representative ref and never raise VetoViolationError.
+    """
+    from identity.store import verify_backbone_invariants
+
+    comps = [
+        CompetitionInput("sofascore", "35", "Bundesliga", country_raw="GER"),
+        CompetitionInput("fotmob", "54", "Bundesliga", country_raw="GER"),
+        CompetitionInput("fotmob", "208", "3. Liga", country_raw="GER"),
+        CompetitionInput("transfermarkt", "L1", "Bundesliga", country_raw="GER"),
+    ]
+    seasons = [
+        SeasonInput("sofascore", "35", "s2526", "2526"),
+        SeasonInput("fotmob", "54", "2025/2026", "2025/2026"),
+        SeasonInput("fotmob", "208", "2025/2026", "2025/2026"),
+        SeasonInput("transfermarkt", "L1", "2025", "2025", season_format_hint="split_year"),
+    ]
+    bvb_ss = TeamInput("sofascore", "2673", "Borussia Dortmund", country_raw="GER", competition_ids=("35",))
+    bvb_fm = TeamInput("fotmob", "9789", "Borussia Dortmund", country_raw="GER", competition_ids=("54",))
+    bvb_tm = TeamInput("transfermarkt", "16", "Borussia Dortmund", country_raw="GER", competition_ids=("L1",))
+    bvb_ii_fm = TeamInput("fotmob", "8395", "Borussia Dortmund II", country_raw="GER", competition_ids=("208",))
+
+    with IdentityStore(":memory:") as store:
+        # Run 1: persist first team only -> clb_ holds ('fotmob', 'team_id', 'parent_club')='9789'
+        res1 = run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=[bvb_ss, bvb_fm, bvb_tm],
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r1",
+            verify_invariants=True,
+        )
+        bvb_club_eid = store.con.execute(
+            """
+            SELECT entity_id FROM source_ref_current
+            WHERE source_system='fotmob' AND source_id_type='team_id'
+              AND source_scope='parent_club' AND source_id='9789'
+            """
+        ).fetchone()[0]
+        assert bvb_club_eid.startswith("clb_")
+
+        # Run 2 (Case 1): add BVB II (8395 < 9789) alongside first team
+        res2 = run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=[bvb_ss, bvb_fm, bvb_tm, bvb_ii_fm],
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r2",
+            verify_invariants=True,
+        )
+        fm_parent_ids_r2 = [
+            r[0]
+            for r in store.con.execute(
+                """
+                SELECT source_id FROM source_ref_current
+                WHERE entity_id = ? AND source_system = 'fotmob' AND source_scope = 'parent_club'
+                """,
+                [bvb_club_eid],
+            ).fetchall()
+        ]
+        assert fm_parent_ids_r2 == ["9789"]
+        assert store.con.execute(
+            """
+            SELECT COUNT(*) FROM source_ref_current
+            WHERE source_system='fotmob' AND source_scope='parent_club' AND source_id='8395'
+            """
+        ).fetchone()[0] == 0
+
+        bvb_first_tem = res2.team_entity_by_ref[team_ref_key("fotmob", "9789")]
+        bvb_ii_tem = res2.team_entity_by_ref[team_ref_key("fotmob", "8395")]
+        assert bvb_first_tem != bvb_ii_tem
+        ct_rows = dict(
+            store.con.execute(
+                "SELECT team_entity_id, club_entity_id FROM club_team WHERE team_entity_id IN (?, ?)",
+                [bvb_first_tem, bvb_ii_tem],
+            ).fetchall()
+        )
+        assert ct_rows[bvb_first_tem] == bvb_club_eid
+        assert ct_rows[bvb_ii_tem] == bvb_club_eid
+        assert verify_backbone_invariants(store)["all_ok"] is True
+
+        # Run 3 (Case 2): BVB II appears in incremental slice WITHOUT senior fotmob:9789 present
+        res3 = run_backbone_resolution(
+            store,
+            competitions=comps,
+            seasons=seasons,
+            teams=[bvb_ss, bvb_ii_fm],
+            matches=[],
+            use_reep_evidence=False,
+            run_id="r3",
+            verify_invariants=True,
+        )
+        fm_parent_ids_r3 = [
+            r[0]
+            for r in store.con.execute(
+                """
+                SELECT source_id FROM source_ref_current
+                WHERE entity_id = ? AND source_system = 'fotmob' AND source_scope = 'parent_club'
+                """,
+                [bvb_club_eid],
+            ).fetchall()
+        ]
+        assert fm_parent_ids_r3 == ["9789"]
+        bvb_ii_tem_r3 = res3.team_entity_by_ref[team_ref_key("fotmob", "8395")]
+        assert store.con.execute(
+            "SELECT club_entity_id FROM club_team WHERE team_entity_id = ?",
+            [bvb_ii_tem_r3],
+        ).fetchone()[0] == bvb_club_eid
+        assert verify_backbone_invariants(store)["all_ok"] is True
+        assert res1.club_clusters >= 1
