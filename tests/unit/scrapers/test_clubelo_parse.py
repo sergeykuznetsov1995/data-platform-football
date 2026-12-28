@@ -631,6 +631,51 @@ def test_20261221_regional_catchall_breaks_fail_closed():
         check_ranking(parse_ranking(html), min_country_levels_ratio=0.90)
 
 
+def test_saved_20261226_ranking_winter_offseason_passes_c6():
+    import hashlib
+
+    path = Path(__file__).resolve().parents[2] / "fixtures/clubelo/20261226/Ranking.html.gz"
+    body = gzip.decompress(path.read_bytes())
+    assert hashlib.sha256(body).hexdigest() == (
+        "32d5f0424dec044d984302c59147ae48d62711d028f78b67d3c24ef6004d0846"
+    )
+    html = body.decode("utf-8")
+    page = parse_ranking(html)
+    check_ranking(page)
+    assert page.rating_date == date(2026, 12, 26)
+    assert (page.elo_rows, page.provisional) == (1732, 3)
+    assert page.levels_matched == 1047
+    assert page.levels_matched_pct == 60.45
+    assert page.regional_matched == 685
+    assert page.accordion_matched == 1732
+    assert page.accordion_matched_pct == 100.0
+    assert len(page.linked_slugs) == 1050
+
+    by_key = {row["club_key"]: row for row in page.rows}
+    for slug in ("Flamengo", "BocaJuniors", "BodoeGlimt"):
+        row = by_key[slug]
+        assert row["is_provisional"] is False
+        assert (row["level"], row["level_group"], row["level_section"]) == (None, None, None)
+        assert slug not in page.linked_slugs
+
+    arsenal = by_key["Arsenal"]
+    assert arsenal["level"] == 1
+    assert arsenal["level_section"] == "England"
+    assert "Arsenal" in page.linked_slugs
+
+    # Regional catch-all break and severe country-table collapse still fail closed.
+    sa_marker = '<div class="accordion-header"> <a href="CONMEBOL">South America</a></div>'
+    assert sa_marker in html
+    broken_sa = html.replace(
+        sa_marker, '<div class="accordion-header">South America</div>', 1
+    )
+    with pytest.raises(LayoutChanged, match="C6 levels matched"):
+        check_ranking(parse_ranking(broken_sa))
+
+    with pytest.raises(LayoutChanged, match="C6 country levels matched"):
+        check_ranking(page, min_country_levels_ratio=0.65)
+
+
 def test_regional_fallback_rejects_duplicates_and_mismatches():
     path = Path(__file__).resolve().parents[2] / "fixtures/clubelo/20261221/Ranking.html.gz"
     html = gzip.decompress(path.read_bytes()).decode("utf-8")

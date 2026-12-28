@@ -638,3 +638,20 @@ def test_documented_cron_has_one_attempt_across_dst(stand: Stand, day: str) -> N
     assert stand.tree_text(MAIN) == "VERSION = 2\n"
     assert len(list(stand.state.glob("clubelo-auto-deliver-attempted-*"))) == 1
     assert stand.tg().count("sendMessage") == 1
+
+
+def test_identity_clubelo_tests_are_excluded_from_compatibility_check(stand: Stand) -> None:
+    """Cross-source tests/unit/identity/*clubelo* tests must not block ClubElo Bronze delivery."""
+    sha = stand.master({
+        MAIN: "VERSION = 2\n",
+        "tests/unit/identity/test_identity_p3_clubelo.py": (
+            "import nonexistent_identity_ulid_dep\n"
+            "def test_identity(): pass\n"
+        ),
+    })
+    checked = stand.run("--check")
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    res = stand.run()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert stand.accepted() == sha
+    assert stand.tree_text(MAIN) == "VERSION = 2\n"
