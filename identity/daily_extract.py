@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -333,33 +334,51 @@ def _to_float(val: Any) -> float | None:
         return None
 
 
+def _coerce_arrow_value(val: Any, target_type: pa.DataType) -> Any:
+    """Coerce a raw DBAPI/Python scalar to match the target Arrow column type."""
+    if val is None:
+        return None
+    if pa.types.is_string(target_type) or pa.types.is_large_string(target_type):
+        return val.isoformat() if isinstance(val, (datetime, date)) else str(val)
+    if pa.types.is_boolean(target_type):
+        if isinstance(val, bool):
+            return val
+        s = str(val).strip()
+        return None if not s else _to_bool(s)
+    if pa.types.is_integer(target_type):
+        if isinstance(val, bool):
+            return int(val)
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        try:
+            return _to_int(val)
+        except (ValueError, TypeError, OverflowError):
+            return None
+    if pa.types.is_floating(target_type):
+        if isinstance(val, bool):
+            return float(int(val))
+        f = _to_float(val)
+        return f if (f is not None and math.isfinite(f)) else None
+    return val
+
+
 def _write_typed_parquet(rows: list[dict[str, Any]], path: Path, schema_key: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     schema = _EMPTY_SCHEMAS.get(schema_key)
-    if not rows:
-        if schema is not None:
-            arrays = [pa.nulls(0, type=f.type) for f in schema]
-            pq.write_table(pa.Table.from_arrays(arrays, schema=schema), path)
-        else:
-            pq.write_table(pa.table({}), path)
-        return
-    table = pa.Table.from_pylist(rows)
     if schema is not None:
-        # Preserve expected column order and ensure missing optional cols are present as typed nulls.
-        arrays = []
-        for f in schema:
-            if f.name in table.column_names:
-                col = table[f.name]
-                if pa.types.is_null(col.type):
-                    arrays.append(pa.nulls(table.num_rows, type=f.type))
-                elif col.type != f.type:
-                    arrays.append(col.cast(f.type))
-                else:
-                    arrays.append(col)
-            else:
-                arrays.append(pa.nulls(table.num_rows, type=f.type))
-        table = pa.Table.from_arrays(arrays, names=[f.name for f in schema])
-    pq.write_table(table, path)
+        if not rows:
+            arrays = [pa.nulls(0, type=f.type) for f in schema]
+        else:
+            arrays = [
+                pa.array([_coerce_arrow_value(r.get(f.name), f.type) for r in rows], type=f.type)
+                for f in schema
+            ]
+        pq.write_table(pa.Table.from_arrays(arrays, schema=schema), path)
+        return
+    if not rows:
+        pq.write_table(pa.table({}), path)
+        return
+    pq.write_table(pa.Table.from_pylist(rows), path)
 
 
 def _resolve_iceberg_snapshot_id(
@@ -1008,7 +1027,7 @@ def extract_p1_backbone_live(
             "transfermarkt",
             club_id,
             cm.get("name") or r["club_name"] or club_id,
-            country_raw=cm.get("cc"),
+            country_raw=str(cm["cc"]) if cm.get("cc") is not None else None,
             is_national_team=_to_bool(cm.get("is_nat")),
             comp_id=str(r["cid"]),
             season_id=str(r["eid"]),

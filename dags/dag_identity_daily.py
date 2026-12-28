@@ -9,6 +9,7 @@ Zero heavy imports (duckdb, pyiceberg, scipy, splink, ulid, trino) at DAG parse 
 
 from __future__ import annotations
 
+import logging
 import os
 import subprocess
 from datetime import datetime, timedelta
@@ -25,6 +26,8 @@ IDENTITY_WRITER_POOL = "identity_writer"
 # and Sunday weekly maintenance (19:15-22:30 UTC), and after morning Silver builds (06:15 UTC).
 IDENTITY_DAILY_SCHEDULE = "30 7 * * *"
 DEFAULT_RUNNER_PYTHON = "/opt/identity-runner-venv/bin/python"
+_LOG = logging.getLogger(__name__)
+_MAX_LOG_CHARS = 16_000
 
 DAG_DEFAULT_ARGS = {
     **SILVER_ARGS,
@@ -36,13 +39,29 @@ def _runner_python() -> str:
     return os.environ.get("IDENTITY_RUNNER_PYTHON", DEFAULT_RUNNER_PYTHON)
 
 
+def _tail_for_log(text: str, limit: int = _MAX_LOG_CHARS) -> str:
+    cleaned = text.rstrip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"...[truncated]...\n{cleaned[-limit:]}"
+
+
 def _run_cli(args: list[str], *, env: dict[str, str] | None = None) -> None:
     cmd = [_runner_python(), "-m", "identity.daily_runner", *args]
     run_env = os.environ.copy()
     run_env.setdefault("PYTHONPATH", "/opt/airflow")
     if env:
         run_env.update(env)
-    subprocess.run(cmd, env=run_env, check=True)
+    proc = subprocess.run(cmd, env=run_env, capture_output=True, text=True)
+    if proc.stdout and proc.stdout.strip():
+        _LOG.info("daily_runner stdout:\n%s", _tail_for_log(proc.stdout))
+    if proc.stderr and proc.stderr.strip():
+        log_fn = _LOG.error if proc.returncode != 0 else _LOG.warning
+        log_fn("daily_runner stderr:\n%s", _tail_for_log(proc.stderr))
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr
+        )
 
 
 def preflight_identity_window(**context) -> None:
