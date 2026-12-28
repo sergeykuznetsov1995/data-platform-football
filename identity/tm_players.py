@@ -1193,6 +1193,13 @@ def run_tm_player_resolution(
     accepted_by_tm: dict[int, str] = {}
     accepted_meta_by_tm: dict[int, dict[str, Any]] = {}
     used_canon_eids: set[str] = set()
+    for ek, ep in existing_assertions.items():
+        if (
+            (ek.source_system, ek.source_id_type, ek.source_scope) == ("transfermarkt", "player_id", "global")
+            and ep.get("status") == "active"
+            and ek not in tm_by_ref
+        ):
+            used_canon_eids.add(_follow_redir(str(ep["entity_id"])))
 
     for rk, target_eid in sorted(manual_overrides.items()):
         if rk in tm_by_ref and target_eid in canon_by_eid:

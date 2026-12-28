@@ -903,6 +903,9 @@ def run_clubelo_resolution(
         return cur
 
     used_team_eids: set[str] = set(confirmed_team_by_ref.values())
+    for ek, ep in existing_assertions.items():
+        if ek.source_system == "clubelo" and ep.get("status") == "active" and ek not in club_by_ref:
+            used_team_eids.add(_follow_redir(str(ep["entity_id"])))
     review_queue_pending: list[dict[str, Any]] = []
     near_miss_best: dict[SourceRefKey, dict[str, Any]] = {}
     excluded_total = 0

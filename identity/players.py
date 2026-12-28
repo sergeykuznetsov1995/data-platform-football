@@ -20,13 +20,13 @@ import json
 import time
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from identity.backbone import _load_existing_state_maps, _record_conflict_and_review
-from identity.ids import EntityType, SourceRefKey
+from identity.ids import EntityType, SourceRefKey, build_persisted_entity_ref_index
 from identity.player_models import (
     ANCHOR_TIEBREAK_RANK,
     AggregatedPlayerEdge,
@@ -74,6 +74,29 @@ def _team_bucket_key(slot: LineupSlotInput) -> str:
     if side in ("home", "away"):
         return f"side:{side}"
     return f"raw:{slot.source_system}:{slot.source_team_id}"
+
+
+def _is_opposing_team_buckets(buckets_a: set[str], buckets_b: set[str]) -> bool:
+    """Return True only when both sides have resolved teams/sides that do not overlap.
+
+    Unresolved ``raw:...`` fallback buckets (e.g. FBref rows missing both
+    ``canonical_team_id`` and ``team_side``) are never treated as opposing teams.
+    """
+    res_a = {b for b in buckets_a if b and not b.startswith("raw:")}
+    res_b = {b for b in buckets_b if b and not b.startswith("raw:")}
+    if not res_a or not res_b:
+        return False
+    teams_a = {b for b in res_a if b.startswith("team:")}
+    teams_b = {b for b in res_b if b.startswith("team:")}
+    if teams_a and teams_b:
+        return teams_a.isdisjoint(teams_b)
+    sides_a = {b for b in res_a if b.startswith("side:")}
+    sides_b = {b for b in res_b if b.startswith("side:")}
+    if sides_a and sides_b:
+        return sides_a.isdisjoint(sides_b)
+    if (teams_a and sides_b) or (sides_a and teams_b):
+        return False
+    return res_a.isdisjoint(res_b)
 
 
 def _dedup_source_slots(slots: Sequence[LineupSlotInput]) -> list[LineupSlotInput]:
@@ -823,22 +846,49 @@ def _check_cluster_merge_contradiction(
     cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]],
     manual_force_splits: set[tuple[SourceRefKey, SourceRefKey]],
+    persisted_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
+    persisted_refs_by_eid: Mapping[str, set[SourceRefKey]] | None = None,
+    persisted_entity_attrs: Mapping[str, tuple[str | None, str | None]] | None = None,
 ) -> str | None:
     """Check ALL whole-cluster invariants before committing merge(cluster_a, cluster_b).
 
+    Expands both sides with already-persisted active assertions on touched live entities
+    so cross-run upstream ID reuse never crashes ``store.merge_entities``.
+
     Returns veto/review reason_code if merge is forbidden, else None.
     """
+    eid_map = persisted_eid_by_ref or {}
+    refs_map = persisted_refs_by_eid or {}
+    ent_attrs = persisted_entity_attrs or {}
+
+    def _expand(cluster: set[SourceRefKey]) -> tuple[set[SourceRefKey], set[str]]:
+        exp = set(cluster)
+        eids: set[str] = set()
+        for k in cluster:
+            eid = eid_map.get(k)
+            if eid is not None:
+                eids.add(eid)
+                exp.update(refs_map.get(eid, ()))
+        return exp, eids
+
+    exp_a, eids_a = _expand(cluster_a)
+    exp_b, eids_b = _expand(cluster_b)
+
     # 0. Explicit manual force_split veto
-    for ka in cluster_a:
-        for kb in cluster_b:
+    for ka in exp_a:
+        for kb in exp_b:
+            if ka == kb:
+                continue
             pair = _canonical_pair(ka, kb)
             if pair in manual_force_splits:
                 return "manual_force_split"
 
     # 1. Explicit cannot-link pairs & same-match cannot-link
-    for ka in cluster_a:
+    for ka in exp_a:
         app_a = match_appearances.get(ka)
-        for kb in cluster_b:
+        for kb in exp_b:
+            if ka == kb:
+                continue
             if _canonical_pair(ka, kb) in cannot_link_pairs:
                 return "cannot_link_same_match"
             if app_a:
@@ -852,40 +902,56 @@ def _check_cluster_merge_contradiction(
                         # Opposing teams in the same match -> cannot-link!
                         sides_a = app_a[mid]
                         sides_b = app_b[mid]
-                        if sides_a and sides_b and not (sides_a & sides_b):
+                        if _is_opposing_team_buckets(sides_a, sides_b):
                             return "cannot_link_same_match"
 
     # 2. Within-source duplicate ID veto (allowed only via explicit manual_override force_link)
-    for ka in cluster_a:
-        for kb in cluster_b:
+    for ka in exp_a:
+        for kb in exp_b:
+            if ka == kb:
+                continue
             if same_namespace(ka, kb) and ka.source_id != kb.source_id:
                 if _canonical_pair(ka, kb) not in manual_force_links:
                     return "same_source_duplicate_id"
 
-    # 3. Gender / age-group isolation across whole clusters
-    for ka in cluster_a:
-        pa = profiles.get(ka)
-        if not pa:
-            continue
-        ga = (pa.gender or "").strip().lower()
-        aa = (pa.age_group or "").strip().lower()
-        for kb in cluster_b:
-            pb = profiles.get(kb)
-            if not pb:
-                continue
-            gb = (pb.gender or "").strip().lower()
-            ab = (pb.age_group or "").strip().lower()
-            if ga in ("male", "female") and gb in ("male", "female") and ga != gb:
-                return "gender_age_group_isolation"
-            if aa and ab and aa != "unknown" and ab != "unknown" and aa != ab:
-                return "gender_age_group_isolation"
+    # 3. Gender / age-group isolation across whole clusters (including persisted entity attrs)
+    def _collect_attrs(keys: set[SourceRefKey], eids: set[str]) -> tuple[set[str], set[str]]:
+        genders: set[str] = set()
+        ages: set[str] = set()
+        for k in keys:
+            p = profiles.get(k)
+            if p:
+                g = (p.gender or "").strip().lower()
+                if g in ("male", "female"):
+                    genders.add(g)
+                a = (p.age_group or "").strip().lower()
+                if a and a != "unknown":
+                    ages.add(a)
+        for eid in eids:
+            eg_raw, ea_raw = ent_attrs.get(eid, (None, None))
+            eg = (eg_raw or "").strip().lower()
+            if eg in ("male", "female"):
+                genders.add(eg)
+            ea = (ea_raw or "").strip().lower()
+            if ea and ea != "unknown":
+                ages.add(ea)
+        return genders, ages
+
+    genders_a, ages_a = _collect_attrs(exp_a, eids_a)
+    genders_b, ages_b = _collect_attrs(exp_b, eids_b)
+    if genders_a and genders_b and genders_a != genders_b:
+        return "gender_age_group_isolation"
+    if ages_a and ages_b and ages_a != ages_b:
+        return "gender_age_group_isolation"
 
     # 4. Confirmed DOB conflict & day/month transposition across whole clusters
-    for ka in cluster_a:
+    for ka in exp_a:
         pa = profiles.get(ka)
         if not pa:
             continue
-        for kb in cluster_b:
+        for kb in exp_b:
+            if ka == kb:
+                continue
             pb = profiles.get(kb)
             if not pb:
                 continue
@@ -912,12 +978,16 @@ def cluster_players_commit_late(
     cannot_link_pairs: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
     manual_force_splits: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
+    persisted_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
+    persisted_refs_by_eid: Mapping[str, set[SourceRefKey]] | None = None,
+    persisted_entity_attrs: Mapping[str, tuple[str | None, str | None]] | None = None,
 ) -> tuple[list[set[SourceRefKey]], list[AggregatedPlayerEdge], list[tuple[AggregatedPlayerEdge, str]]]:
     """Commit-late clustering: never does naive transitive closure over weak edges.
 
     Merges clusters in deterministic descending edge strength order ONLY if the
-    entire combined cluster passes every hard constraint. Otherwise breaks the
-    weakest conflicting bridge edge and routes it to review_item.
+    entire combined cluster passes every hard constraint (including already-persisted
+    assertions on touched live entities). Otherwise breaks the weakest conflicting
+    bridge edge and routes it to review_item.
 
     Returns (clusters, committed_edges, broken_edges_with_reason).
     """
@@ -935,6 +1005,28 @@ def cluster_players_commit_late(
             x = owner[x]
         return x
 
+    # Seed DSU with batch nodes that already belong to the same live persisted entity
+    # so two separate output clusters can never mutate the same persisted plr_ entity.
+    if persisted_eid_by_ref:
+        by_eid: dict[str, list[SourceRefKey]] = defaultdict(list)
+        for k in nodes:
+            eid = persisted_eid_by_ref.get(k)
+            if eid is not None:
+                by_eid[eid].append(k)
+        for eid in sorted(by_eid):
+            group = sorted(by_eid[eid])
+            anchor = group[0]
+            for other in group[1:]:
+                if _canonical_pair(anchor, other) in force_splits:
+                    continue
+                ra, ro = _find(anchor), _find(other)
+                if ra != ro:
+                    keep, drop = (ra, ro) if ra < ro else (ro, ra)
+                    members[keep] |= members[drop]
+                    for m in members[drop]:
+                        owner[m] = keep
+                    del members[drop]
+
     def _try_merge(u: SourceRefKey, v: SourceRefKey) -> str | None:
         ru, rv = _find(u), _find(v)
         if ru == rv:
@@ -947,6 +1039,9 @@ def cluster_players_commit_late(
             cannot_link_pairs=cl_pairs,
             manual_force_links=force_links,
             manual_force_splits=force_splits,
+            persisted_eid_by_ref=persisted_eid_by_ref,
+            persisted_refs_by_eid=persisted_refs_by_eid,
+            persisted_entity_attrs=persisted_entity_attrs,
         )
         if reason is not None:
             return reason
@@ -1069,6 +1164,8 @@ def verify_player_invariants(
     profiles: dict[SourceRefKey, PlayerProfileSummary],
     match_appearances: dict[SourceRefKey, dict[str, set[str]]],
     manual_force_links: set[tuple[SourceRefKey, SourceRefKey]] | None = None,
+    preexisting_eid_by_ref: Mapping[SourceRefKey, str] | None = None,
+    drift_pairs_out: list[tuple[SourceRefKey, SourceRefKey]] | None = None,
 ) -> dict[str, Any]:
     """Verify P2 hard invariants over persisted player clusters in IdentityStore."""
     force_links = manual_force_links or set()
@@ -1099,6 +1196,7 @@ def verify_player_invariants(
     cannot_link_violations = 0
     gender_age_violations = 0
     confirmed_dob_violations = 0
+    preexisting_dob_drift = 0
     same_source_dup_violations = 0
 
     for _eid, refs in by_entity.items():
@@ -1117,7 +1215,7 @@ def verify_player_invariants(
                         same_source_dup_violations += 1
                 if ai and aj:
                     for mid in set(ai) & set(aj):
-                        if same_namespace(ki, kj) or (ai[mid] and aj[mid] and not (ai[mid] & aj[mid])):
+                        if same_namespace(ki, kj) or _is_opposing_team_buckets(ai[mid], aj[mid]):
                             cannot_link_violations += 1
                 if pi and pj:
                     gi = (pi.gender or "").strip().lower()
@@ -1135,7 +1233,16 @@ def verify_player_invariants(
                         right_birth_year=pj.birth_year,
                     )
                     if dob_rel == "confirmed_conflict":
-                        confirmed_dob_violations += 1
+                        if (
+                            preexisting_eid_by_ref is not None
+                            and preexisting_eid_by_ref.get(ki) == _eid
+                            and preexisting_eid_by_ref.get(kj) == _eid
+                        ):
+                            preexisting_dob_drift += 1
+                            if drift_pairs_out is not None:
+                                drift_pairs_out.append((ki, kj))
+                        else:
+                            confirmed_dob_violations += 1
 
     # Evidence coverage check across active player assertions
     ev_rows = store.con.execute(
@@ -1198,6 +1305,7 @@ def verify_player_invariants(
         "cannot_link_violations": cannot_link_violations,
         "gender_age_violations": gender_age_violations,
         "confirmed_dob_violations": confirmed_dob_violations,
+        "preexisting_dob_drift": preexisting_dob_drift,
         "same_source_duplicate_violations": same_source_dup_violations,
         "broken_redirect_chains": broken_redirects,
         "reused_entity_ids": reused_ids,
@@ -1328,6 +1436,18 @@ def run_player_resolution(
     # Load explicit manual overrides from IdentityStore
     manual_force_links, manual_force_splits = _load_manual_player_overrides(store)
 
+    # Load existing state maps before clustering so commit-late checks see persisted assertions.
+    assertions_map, redirect_map = _load_existing_state_maps(store)
+    persisted_eid_by_ref, persisted_refs_by_eid = build_persisted_entity_ref_index(
+        assertions_map, redirect_map, entity_prefix="plr_"
+    )
+    persisted_entity_attrs = {
+        str(r[0]): (r[1], r[2])
+        for r in store.con.execute(
+            "SELECT entity_id, gender, age_group FROM entity WHERE entity_type = 'player' AND status IN ('active', 'provisional')"
+        ).fetchall()
+    }
+
     # Commit-late clustering with whole-cluster invariant checks
     clusters, committed_edges, broken_edges = cluster_players_commit_late(
         all_global_refs,
@@ -1337,6 +1457,9 @@ def run_player_resolution(
         cannot_link_pairs=cannot_link_pairs,
         manual_force_links=manual_force_links,
         manual_force_splits=manual_force_splits,
+        persisted_eid_by_ref=persisted_eid_by_ref,
+        persisted_refs_by_eid=persisted_refs_by_eid,
+        persisted_entity_attrs=persisted_entity_attrs,
     )
 
     # Index committed edges per cluster root for evidence attachment
@@ -1344,7 +1467,6 @@ def run_player_resolution(
         (e.left_key, e.right_key): e for e in committed_edges
     }
 
-    assertions_map, redirect_map = _load_existing_state_maps(store)
     total_stats: dict[str, int] = defaultdict(int)
     reviews_created = 0
     player_eid_by_ref: dict[SourceRefKey, str] = {}
@@ -1572,18 +1694,49 @@ def run_player_resolution(
     finally:
         store._buffer = None
 
+    preexisting_dob_drift_pairs: list[tuple[SourceRefKey, SourceRefKey]] = []
     invariants = (
         verify_player_invariants(
             store,
             profiles=merged_profiles,
             match_appearances=match_appearances,
             manual_force_links=manual_force_links,
+            preexisting_eid_by_ref=persisted_eid_by_ref,
+            drift_pairs_out=preexisting_dob_drift_pairs,
         )
         if verify_invariants
         else {}
     )
     if verify_invariants and not invariants["all_ok"]:
         raise RuntimeError(f"P2 player invariants failed: {invariants}")
+
+    for ki, kj in preexisting_dob_drift_pairs:
+        pi = merged_profiles.get(ki)
+        pj = merged_profiles.get(kj)
+        if _record_conflict_and_review(
+            store,
+            run_id=run_id,
+            queue="player",
+            entity_type=EntityType.PLAYER,
+            reason_code="persisted_dob_drift",
+            left_key=ki,
+            right_key=kj,
+            stratum="top_leagues",
+            raw_score=0.0,
+            veto_code="confirmed_dob_conflict",
+            evidence_source="persisted_profile_audit",
+            evidence_type="persisted_dob_drift",
+            details={
+                "left_name": pi.canonical_name if pi else ki.source_id,
+                "right_name": pj.canonical_name if pj else kj.source_id,
+                "left_dob": pi.dob if pi else None,
+                "right_dob": pj.dob if pj else None,
+                "left_dob_field": pi.dob_source_field if pi else None,
+                "right_dob_field": pj.dob_source_field if pj else None,
+            },
+            priority=25,
+        ):
+            reviews_created += 1
 
     review_total = int(store.con.execute("SELECT COUNT(*) FROM review_item").fetchone()[0])
     slot_rate = (

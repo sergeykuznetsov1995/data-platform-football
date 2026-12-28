@@ -342,3 +342,165 @@ def test_dual_squad_senior_and_reserve_player_merges_and_streaming_matches(tmp_p
         assert r_mem.accepted_edges == r_str.accepted_edges == 1
         assert r_str.seasons_processed == 2
         assert r_str.invariants["all_ok"] is True
+
+
+def test_incremental_polluted_espn_id_breaks_bridge_edge_without_veto_crash(tmp_path: Path):
+    """Exact Víctor García regression: ESPN reuses espn:203680 across two distinct players
+    (1997-09-16 vs 1994-06-11). Incremental P2 must break the conflicting edge into review_item
+    instead of crashing store.merge_entities with same_source_duplicate_id.
+    """
+    from identity.store import compute_full_store_fingerprint
+
+    # Run 1: Player A (1997) holds {sofascore:952222, fotmob:977618, espn:203680};
+    #        Player B (1994) holds {sofascore:193946}
+    r1_slots = [
+        _mk_slot("sofascore", "952222", "Víctor García", cmid="m1", ctid="tem_a", shirt=17, pos_g="MID",
+                 dob="1997-01-01", dob_field="sofascore.date_of_birth"),
+        _mk_slot("fotmob", "977618", "Victor Garcia", cmid="m1", ctid="tem_a", shirt=17, pos_g="MID",
+                 dob="1997-09-16", dob_field="fotmob.birth_date"),
+        _mk_slot("espn", "203680", "Víctor García", cmid="m1", ctid="tem_a", shirt=17, pos_g="MID"),
+        _mk_slot("sofascore", "193946", "Víctor García", cmid="m2", ctid="tem_b", shirt=24, pos_g="DEF",
+                 dob="1994-06-11", dob_field="sofascore.date_of_birth"),
+    ]
+    # Run 2: Player B appears with fotmob:243789 AND polluted espn:203680 (Player A absent!)
+    r2_slots = [
+        _mk_slot("sofascore", "193946", "Víctor García", cmid="m3", ctid="tem_b", shirt=24, pos_g="DEF",
+                 dob="1994-06-11", dob_field="sofascore.date_of_birth"),
+        _mk_slot("fotmob", "243789", "Victor Garcia", cmid="m3", ctid="tem_b", shirt=24, pos_g="DEF",
+                 dob="1994-06-11", dob_field="fotmob.birth_date"),
+        _mk_slot("espn", "203680", "Víctor García", cmid="m3", ctid="tem_b", shirt=24, pos_g="DEF"),
+    ]
+    with IdentityStore(db_path=tmp_path / "vg.duckdb") as store:
+        r1 = run_player_resolution(store, r1_slots, run_id="r1")
+        eid_a = r1.player_entity_by_ref[player_ref_key("sofascore", "952222")]
+        eid_b = r1.player_entity_by_ref[player_ref_key("sofascore", "193946")]
+        assert eid_a != eid_b
+
+        r2 = run_player_resolution(store, r2_slots, run_id="r2")
+        assert r2.invariants["all_ok"] is True
+        cur = {
+            (ss, sid): eid
+            for ss, sid, eid in store.con.execute(
+                "SELECT source_system, source_id, entity_id FROM source_ref_current WHERE entity_type='player'"
+            ).fetchall()
+        }
+        assert cur[("sofascore", "952222")] == eid_a
+        assert cur[("fotmob", "977618")] == eid_a
+        assert cur[("espn", "203680")] == eid_a
+        assert cur[("sofascore", "193946")] == eid_b
+        assert cur[("fotmob", "243789")] == eid_b
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE queue='player' AND reason_code='same_source_duplicate_id'"
+        ).fetchone()[0] >= 1
+
+        # Replay of Run 2 yields zero diff
+        fp_after_r2 = compute_full_store_fingerprint(store)
+        run_player_resolution(store, r2_slots, run_id="r3")
+        assert compute_full_store_fingerprint(store) == fp_after_r2
+
+
+def test_incremental_seeded_dsu_prevents_split_batch_same_source_collision(tmp_path: Path):
+    """Persisted entity E1 holds {fotmob:100, sofascore:200}. In Run 2, fotmob:100 matches
+    espn:501 in match 1 while sofascore:200 matches espn:502 in match 2.
+    Seeding the DSU with persisted E1 ensures only one ESPN ID attaches and the other goes to review.
+    """
+    r1_slots = [
+        _mk_slot("sofascore", "200", "Alex Martin", cmid="m1", shirt=8, pos_g="MID"),
+        _mk_slot("fotmob", "100", "Alex Martin", cmid="m1", shirt=8, pos_g="MID"),
+    ]
+    r2_slots = [
+        _mk_slot("fotmob", "100", "Alex Martin", cmid="m2", shirt=8, pos_g="MID"),
+        _mk_slot("espn", "501", "Alex Martin", cmid="m2", shirt=8, pos_g="MID"),
+        _mk_slot("sofascore", "200", "Alex Martin", cmid="m3", shirt=8, pos_g="MID"),
+        _mk_slot("espn", "502", "Alex Martin", cmid="m3", shirt=8, pos_g="MID"),
+    ]
+    with IdentityStore(db_path=tmp_path / "split.duckdb") as store:
+        r1 = run_player_resolution(store, r1_slots, run_id="r1")
+        e1 = r1.player_entity_by_ref[player_ref_key("fotmob", "100")]
+        assert e1 == r1.player_entity_by_ref[player_ref_key("sofascore", "200")]
+
+        r2 = run_player_resolution(store, r2_slots, run_id="r2")
+        assert r2.invariants["all_ok"] is True
+        espn_on_e1 = store.con.execute(
+            "SELECT COUNT(*) FROM source_ref_current WHERE entity_id = ? AND source_system = 'espn'",
+            [e1],
+        ).fetchone()[0]
+        assert espn_on_e1 == 1
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE queue='player' AND reason_code='same_source_duplicate_id'"
+        ).fetchone()[0] >= 1
+
+
+def test_unresolved_raw_team_bucket_not_flagged_as_opposing_cannot_link(tmp_path: Path):
+    """Unresolved FBref raw:... buckets (no canonical_team_id and no team_side) must not
+    falsely trip opposing-team cannot_link against resolved team:... buckets.
+    """
+    from identity.players import _is_opposing_team_buckets, verify_player_invariants
+
+    assert _is_opposing_team_buckets({"team:tem_1"}, {"raw:fbref:None"}) is False
+    assert _is_opposing_team_buckets({"side:home"}, {"raw:fbref:None"}) is False
+    assert _is_opposing_team_buckets({"team:tem_1"}, {"team:tem_2"}) is True
+    assert _is_opposing_team_buckets({"side:home"}, {"side:away"}) is True
+    assert _is_opposing_team_buckets({"team:tem_1"}, {"team:tem_1"}) is False
+
+    # Persisted pair: SofaScore (team:tem_1) & FBref (raw:fbref:None) in same match
+    r1_slots = [
+        _mk_slot("sofascore", "309218", "Test Player", cmid="m_shared", ctid="tem_1", shirt=8, pos_g="MID"),
+        _mk_slot("fbref", "c9009a1f", "Test Player", cmid="m_shared", ctid="tem_1", shirt=8, pos_g="MID"),
+    ]
+    r2_unresolved_fbref = [
+        _mk_slot("sofascore", "309218", "Test Player", cmid="m_shared", ctid="tem_1", shirt=8, pos_g="MID"),
+        _mk_slot("fbref", "c9009a1f", "Test Player", cmid="m_shared", ctid=None, side="", tid="None", shirt=8, pos_g="MID"),
+    ]
+    with IdentityStore(db_path=tmp_path / "raw_bkt.duckdb") as store:
+        r1 = run_player_resolution(store, r1_slots, run_id="r1")
+        assert r1.invariants["all_ok"] is True
+        r2 = run_player_resolution(store, r2_unresolved_fbref, run_id="r2")
+        assert r2.invariants["all_ok"] is True
+        assert r2.invariants["cannot_link_violations"] == 0
+        # Confirm direct verify_player_invariants with opposing team:tem_2 still flags violation
+        k_ss = player_ref_key("sofascore", "309218")
+        k_fb = player_ref_key("fbref", "c9009a1f")
+        bad_inv = verify_player_invariants(
+            store,
+            profiles={},
+            match_appearances={k_ss: {"m_shared": {"team:tem_1"}}, k_fb: {"m_shared": {"team:tem_2"}}},
+        )
+        assert bad_inv["cannot_link_violations"] == 1
+        assert bad_inv["all_ok"] is False
+
+
+def test_preexisting_persisted_dob_drift_routes_to_review_without_breaking_run(tmp_path: Path):
+    """When an already-linked pair later receives a 1-day upstream DOB shift, it must
+    route to review_item (persisted_dob_drift) instead of crashing P2 invariants,
+    while replay remains zero-diff.
+    """
+    from identity.store import compute_full_store_fingerprint
+
+    r1_slots = [
+        _mk_slot("sofascore", "1861665", "Quentin Ndjantou", cmid="m1", ctid="tem_psg", shirt=47, pos_g="FWD",
+                 dob="2007-07-22", dob_field="sofascore.date_of_birth"),
+        _mk_slot("fotmob", "1699549", "Quentin Ndjantou", cmid="m1", ctid="tem_psg", shirt=47, pos_g="FWD",
+                 dob=None, dob_field=None),
+    ]
+    r2_slots = [
+        _mk_slot("sofascore", "1861665", "Quentin Ndjantou", cmid="m2", ctid="tem_psg", shirt=47, pos_g="FWD",
+                 dob="2007-07-22", dob_field="sofascore.date_of_birth"),
+        _mk_slot("fotmob", "1699549", "Quentin Ndjantou", cmid="m2", ctid="tem_psg", shirt=47, pos_g="FWD",
+                 dob="2007-07-23", dob_field="fotmob.birth_date"),
+    ]
+    with IdentityStore(db_path=tmp_path / "dob_drift.duckdb") as store:
+        r1 = run_player_resolution(store, r1_slots, run_id="r1")
+        assert r1.player_entity_by_ref[player_ref_key("sofascore", "1861665")] == r1.player_entity_by_ref[player_ref_key("fotmob", "1699549")]
+
+        r2 = run_player_resolution(store, r2_slots, run_id="r2")
+        assert r2.invariants["all_ok"] is True
+        assert r2.invariants["confirmed_dob_violations"] == 0
+        assert r2.invariants["preexisting_dob_drift"] == 1
+        assert store.con.execute(
+            "SELECT COUNT(*) FROM review_item WHERE queue='player' AND reason_code='persisted_dob_drift'"
+        ).fetchone()[0] == 1
+
+        fp_after_r2 = compute_full_store_fingerprint(store)
+        run_player_resolution(store, r2_slots, run_id="r3")
+        assert compute_full_store_fingerprint(store) == fp_after_r2
