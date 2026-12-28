@@ -5,13 +5,22 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pyarrow.parquet as pq
 import pytest
 
-from identity.daily_extract import DailySliceConfig, capture_live_input_manifest, extract_p1_backbone_live
+from identity.daily_extract import (
+    _EMPTY_SCHEMAS,
+    DailySliceConfig,
+    _write_typed_parquet,
+    capture_live_input_manifest,
+    extract_p1_backbone_live,
+)
 from identity.daily_runner import main as runner_main
 from identity.ids import EntityType, SourceRefKey
 from identity.lifecycle import apply_manual_override
@@ -231,7 +240,7 @@ def _make_fake_trino_conn(world: _World):
         if "SELECT DISTINCT competition_id, edition_id, club_id, club_name FROM iceberg.silver.transfermarkt_squad_memberships" in s:
             return [("GB1", "2025", "11", "Arsenal FC"), ("GB1", "2025", "631", "Chelsea FC")]
         if "SELECT club_id, name, country_id, is_national_team FROM iceberg.silver.transfermarkt_clubs" in s:
-            return [("11", "Arsenal FC", "ENG", False), ("631", "Chelsea FC", "ENG", False)]
+            return [("11", "Arsenal FC", 189, False), ("631", "Chelsea FC", 189, False)]
 
         # --- P2 Players (strictly respect IN (...) filters so Day 2 tests real _p2_cache!) ---
         if "FROM iceberg.silver.sofascore_match_lineups" in s:
@@ -565,3 +574,89 @@ def test_offline_slice_dir_parquet_resolution_without_trino(tmp_path: Path, caps
     assert res["resolver"]["mode"] == "offline_parquet"
     assert res["resolver"]["stages"]["p1"]["match_clusters"] >= 1
     assert res["view_invariants"]["all_ok"] is True
+
+
+def test_write_typed_parquet_coerces_mixed_trino_types(tmp_path: Path):
+    # teams: mixed str/int/None country_raw (mirrors TM bigint country_id vs varchar sources)
+    teams_path = tmp_path / "teams.parquet"
+    _write_typed_parquet(
+        [
+            {"source_system": "sofascore", "source_team_id": 42, "team_name": "Arsenal", "country_raw": "ENG", "is_national_team": False},
+            {"source_system": "transfermarkt", "source_team_id": 11, "team_name": "Arsenal FC", "country_raw": 189, "is_national_team": "false"},
+            {"source_system": "espn", "source_team_id": "359", "team_name": "Arsenal", "country_raw": None, "is_national_team": ""},
+        ],
+        teams_path,
+        "teams",
+    )
+    t_teams = pq.read_table(teams_path)
+    assert t_teams.schema == _EMPTY_SCHEMAS["teams"]
+    assert t_teams.column("country_raw").to_pylist() == ["ENG", "189", None]
+    assert t_teams.column("source_team_id").to_pylist() == ["42", "11", "359"]
+    assert t_teams.column("is_national_team").to_pylist() == [False, False, None]
+
+    # matches: date/datetime/Decimal/nan/string-int/empty-string/bool
+    matches_path = tmp_path / "matches.parquet"
+    _write_typed_parquet(
+        [
+            {
+                "source_system": "fotmob",
+                "source_match_id": 9000,
+                "match_date_utc": date(2026, 12, 27),
+                "kickoff_utc": datetime(2026, 12, 27, 15, 0, 0),
+                "home_score_regular": Decimal("2"),
+                "away_score_regular": "1",
+                "home_score_extra_time": float("nan"),
+                "away_score_extra_time": float("inf"),
+                "season_year": "",
+                "is_completed_flag": "true",
+                "is_postponed_flag": False,
+                "tier_raw": True,
+            }
+        ],
+        matches_path,
+        "matches",
+    )
+    t_matches = pq.read_table(matches_path)
+    assert t_matches.schema == _EMPTY_SCHEMAS["matches"]
+    assert t_matches.column("match_date_utc").to_pylist() == ["2026-12-27"]
+    assert t_matches.column("kickoff_utc").to_pylist() == ["2026-12-27T15:00:00"]
+    assert t_matches.column("home_score_regular").to_pylist() == [2]
+    assert t_matches.column("away_score_regular").to_pylist() == [1]
+    assert t_matches.column("home_score_extra_time").to_pylist() == [None]
+    assert t_matches.column("away_score_extra_time").to_pylist() == [None]
+    assert t_matches.column("season_year").to_pylist() == [None]
+    assert t_matches.column("is_completed_flag").to_pylist() == [True]
+    assert t_matches.column("is_postponed_flag").to_pylist() == [False]
+    assert t_matches.column("tier_raw").to_pylist() == [1]
+
+    # clubelo_clubs: bool / string / empty booleans
+    ce_path = tmp_path / "clubelo_clubs.parquet"
+    _write_typed_parquet(
+        [
+            {"club_key": "arsenal", "is_provisional": "1", "has_history": True, "level": "1"},
+            {"club_key": "chelsea", "is_provisional": "", "has_history": "no", "level": None},
+        ],
+        ce_path,
+        "clubelo_clubs",
+    )
+    t_ce = pq.read_table(ce_path)
+    assert t_ce.schema == _EMPTY_SCHEMAS["clubelo_clubs"]
+    assert t_ce.column("is_provisional").to_pylist() == [True, None]
+    assert t_ce.column("has_history").to_pylist() == [True, False]
+    assert t_ce.column("level").to_pylist() == [1, None]
+
+    # match_venues: Decimal / nan / inf coordinates
+    venues_path = tmp_path / "match_venues.parquet"
+    _write_typed_parquet(
+        [
+            {"source_system": "sofascore", "latitude": Decimal("51.5549"), "longitude": float("nan"), "capacity": "60704"},
+            {"source_system": "fotmob", "latitude": float("inf"), "longitude": True, "capacity": ""},
+        ],
+        venues_path,
+        "match_venues",
+    )
+    t_venues = pq.read_table(venues_path)
+    assert t_venues.schema == _EMPTY_SCHEMAS["match_venues"]
+    assert t_venues.column("latitude").to_pylist() == [pytest.approx(51.5549), None]
+    assert t_venues.column("longitude").to_pylist() == [None, pytest.approx(1.0)]
+    assert t_venues.column("capacity").to_pylist() == [60704, None]

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import importlib
+import logging
+import subprocess
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -114,10 +116,12 @@ def test_dag_tasks_dispatch_runner_venv_commands(monkeypatch):
     monkeypatch.setenv("IDENTITY_RUNNER_PYTHON", "/custom/venv/bin/python")
     calls: list[list[str]] = []
 
-    def fake_run(cmd, env=None, check=False):
-        assert check is True
+    def fake_run(cmd, env=None, capture_output=False, text=False):
+        assert capture_output is True
+        assert text is True
         assert env and "PYTHONPATH" in env
         calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with patch.object(module.subprocess, "run", side_effect=fake_run):
         module.preflight_identity_window(params={"enforce_window": False})
@@ -153,3 +157,25 @@ def test_dag_tasks_dispatch_runner_venv_commands(monkeypatch):
         ],
         ["/custom/venv/bin/python", "-m", "identity.daily_runner", "sync-views", "--dry-run"],
     ]
+
+
+def test_run_cli_logs_stderr_and_raises_on_failure(caplog):
+    module = _reload()
+    long_stderr = ("x" * 20_000) + "\nArrowTypeError: Expected bytes, got a 'int' object\n"
+    failed_proc = subprocess.CompletedProcess(
+        ["python", "-m", "identity.daily_runner", "run"],
+        1,
+        stdout="progress line\n",
+        stderr=long_stderr,
+    )
+    with patch.object(module.subprocess, "run", return_value=failed_proc), caplog.at_level(logging.INFO):
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            module._run_cli(["run"])
+
+    assert exc_info.value.returncode == 1
+    error_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_messages) == 1
+    assert "...[truncated]..." in error_messages[0]
+    assert "ArrowTypeError: Expected bytes, got a 'int' object" in error_messages[0]
+    info_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert any("progress line" in m for m in info_messages)
