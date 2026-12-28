@@ -115,7 +115,7 @@ def _dag_run(start):
 
 @pytest.mark.unit
 class TestValidateData:
-    """#1463: only this run's file, fresh, a date, >= 95 % of 1741 clubs."""
+    """#1463: only this run's file, fresh, a date, >= 85 % of 1741 clubs."""
 
     START = datetime(2026, 9, 25, 9, 30, tzinfo=timezone.utc)
 

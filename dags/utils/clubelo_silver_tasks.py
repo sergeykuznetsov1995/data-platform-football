@@ -28,7 +28,7 @@ CLUBELO_TRINO_SOURCE = "clubelo:silver"
 
 # Same baseline as scrapers/clubelo/daily.py and dags/utils/clubelo_tasks.py.
 EXPECTED_CLUBS = 1741
-MIN_COMPLETENESS = 0.85
+MIN_COMPLETENESS = 0.95
 DEFAULT_MAX_RATING_AGE_DAYS = 1
 
 
