@@ -494,8 +494,47 @@ class TestRebuildDirtyPartitions:
 
 
 class TestReconcileEspnSilverWithBronze:
-    def _run_reconcile(self, monkeypatch, bronze_results, silver_rows, range_rows, *, params=None):
-        conn, cursor = _mock_conn([*bronze_results, silver_rows, range_rows])
+    def _run_reconcile(
+        self,
+        monkeypatch,
+        bronze_results,
+        silver_rows,
+        range_rows,
+        *,
+        params=None,
+        null_part_rows=None,
+    ):
+        bronze_seq = []
+        for spec, res in zip(mod.ESPN_SILVER_TABLES, bronze_results):
+            if spec.fencing in mod._RECONCILE_PARTITION_CHUNKED_FENCING:
+                bronze_seq.append([("eng.1", 2025)])
+                bronze_seq.append(res)
+            elif spec.table_name in mod._RECONCILE_YEAR_CHUNKED_TABLES:
+                bronze_seq.append([(2025,)])
+                bronze_seq.append(res)
+            else:
+                bronze_seq.append(res)
+
+        silver_by_name = {row[0]: [(row[1], row[2], row[3])] for row in silver_rows}
+        silver_seq = []
+        chunked_names = []
+        for spec in mod.ESPN_SILVER_TABLES:
+            res = silver_by_name[spec.table_name]
+            if spec.fencing in mod._RECONCILE_PARTITION_CHUNKED_FENCING:
+                chunked_names.append(spec.table_name)
+                silver_seq.append([("eng.1", 2025)])
+                silver_seq.append(res)
+            elif spec.table_name in mod._RECONCILE_YEAR_CHUNKED_TABLES:
+                chunked_names.append(spec.table_name)
+                silver_seq.append([(2025,)])
+                silver_seq.append(res)
+            else:
+                silver_seq.append(res)
+
+        if null_part_rows is None:
+            null_part_rows = [(name, 0) for name in chunked_names]
+
+        conn, cursor = _mock_conn([*bronze_seq, *silver_seq, null_part_rows, range_rows])
         monkeypatch.setattr(mod, "_open_trino_connection", lambda: conn)
         try:
             return mod.reconcile_espn_silver_with_bronze(params=params or {}), cursor
@@ -516,7 +555,68 @@ class TestReconcileEspnSilverWithBronze:
         assert res["tables"]["espn_match_plays"]["fenced_bronze_keys"] == 5000
         assert res["tables"]["espn_match_plays"]["in_flight_unfenced_keys"] == 42
         assert "in_flight_unfenced_keys=42" in caplog.text
-        assert cursor.execute.call_count == 9
+        sqls = [call[0][0] for call in cursor.execute.call_args_list]
+        assert any("deep_stats_json IS NOT NULL" in s for s in sqls)
+        assert not any("distinct_keys AS (\n    SELECT DISTINCT" in s and "FROM stats" in s for s in sqls)
+
+    def test_chunks_deep_tables_by_partition_batch_and_events_by_season_year(self, monkeypatch):
+        """Deep EAV tables chunk in batches of RECONCILE_DEEP_PARTITIONS_PER_BATCH; events/lineups by year."""
+        bronze_seq = [
+            [(100, 100, 0)],  # espn_matches
+            [(200, 200, 0)],  # espn_match_teams
+            [(2024,), (2025,)], [(1600, 1600, 0)], [(2000, 2000, 0)],  # lineups (2 years)
+            [(2024,), (2025,)], [(500, 500, 0)], [(700, 700, 0)],  # events (2 years)
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(3000, 3000, 0)], [(2000, 2000, 0)],  # plays (3 parts -> 2 batches)
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(2100, 2100, 0)], [(900, 900, 0)],  # team_deep
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(10000, 10000, 0)], [(5000, 5000, 0)],  # player_deep
+        ]
+        silver_seq = [
+            [(100, 100, 0)],
+            [(200, 200, 0)],
+            [(2024,), (2025,)], [(1600, 1600, 0)], [(2000, 2000, 0)],
+            [(2024,), (2025,)], [(500, 500, 0)], [(700, 700, 0)],
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(3000, 3000, 0)], [(2000, 2000, 0)],
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(2100, 2100, 0)], [(900, 900, 0)],
+            [("eng.1", 2026), ("esp.1", 2026), ("ger.1", 2026)], [(10000, 10000, 0)], [(5000, 5000, 0)],
+        ]
+        null_part_rows = [
+            ("espn_match_lineups", 0),
+            ("espn_match_events", 0),
+            ("espn_match_plays", 0),
+            ("espn_match_team_deep_stats", 0),
+            ("espn_match_player_deep_stats", 0),
+        ]
+        conn, cursor = _mock_conn([*bronze_seq, *silver_seq, null_part_rows, _healthy_range_dq_rows()])
+        monkeypatch.setattr(mod, "_open_trino_connection", lambda: conn)
+        res = mod.reconcile_espn_silver_with_bronze(params={})
+        assert res["status"] == "success"
+        assert res["tables"]["espn_match_player_deep_stats"]["fenced_bronze_keys"] == 15000
+        assert res["tables"]["espn_match_events"]["silver_rows"] == 1200
+        sqls = [call[0][0] for call in cursor.execute.call_args_list]
+        player_bronze_sqls = [
+            s for s in sqls if "FROM iceberg.bronze.espn_match_lineup s" in s and "dedup_unfenced" in s
+        ]
+        assert len(player_bronze_sqls) == 2
+        assert "'eng.1'" in player_bronze_sqls[0] and "'esp.1'" in player_bronze_sqls[0]
+        assert "'ger.1'" not in player_bronze_sqls[0]
+        assert "'ger.1'" in player_bronze_sqls[1]
+
+    def test_null_partition_row_in_chunked_silver_table_fails_closed(self, monkeypatch):
+        null_part_rows = [
+            ("espn_match_lineups", 0),
+            ("espn_match_events", 0),
+            ("espn_match_plays", 0),
+            ("espn_match_team_deep_stats", 0),
+            ("espn_match_player_deep_stats", 2),
+        ]
+        with pytest.raises(Exception, match="espn_match_player_deep_stats: 2 row\\(s\\) with NULL natural key"):
+            self._run_reconcile(
+                monkeypatch,
+                _healthy_bronze_map(),
+                _healthy_silver_rows(),
+                _healthy_range_dq_rows(),
+                null_part_rows=null_part_rows,
+            )
 
     def test_unexplained_key_mismatch_fails(self, monkeypatch):
         silver = _healthy_silver_rows()
@@ -842,5 +942,160 @@ class TestDuckDbSqlExecution:
             )
             for name in mod.EXPECTED_RANGE_DQ_CHECKS:
                 assert bad_res[name] >= 1, (name, bad_res)
+        finally:
+            con.close()
+
+    def test_chunked_reconcile_end_to_end_across_multiple_partitions_in_duckdb(
+        self, monkeypatch
+    ):
+        """Run reconcile_espn_silver_with_bronze end-to-end over 3 deep partitions (> batch size 2)."""
+        sqlglot = pytest.importorskip("sqlglot")
+        duckdb = pytest.importorskip("duckdb")
+        from scrapers.espn import bronze_schema, deep_schema
+
+        def _duck_type(pa_type):
+            import pyarrow as pa
+
+            if pa.types.is_string(pa_type):
+                return "VARCHAR"
+            if pa.types.is_int32(pa_type):
+                return "INTEGER"
+            if pa.types.is_int64(pa_type):
+                return "BIGINT"
+            if pa.types.is_float64(pa_type):
+                return "DOUBLE"
+            if pa.types.is_boolean(pa_type):
+                return "BOOLEAN"
+            if pa.types.is_date32(pa_type):
+                return "DATE"
+            if pa.types.is_timestamp(pa_type):
+                return "TIMESTAMP"
+            raise AssertionError(pa_type)
+
+        schemas = {
+            "espn_match": bronze_schema.MATCH_SCHEMA,
+            "espn_team_stats": bronze_schema.TEAM_STATS_SCHEMA,
+            "espn_match_lineup": bronze_schema.LINEUP_SCHEMA,
+            "espn_match_events": bronze_schema.EVENTS_SCHEMA,
+            "espn_plays": deep_schema.PLAYS_SCHEMA,
+        }
+        ts = datetime(2026, 12, 28, 6, 0, 0)
+        deep_json_ok = json.dumps(
+            {
+                "parser_version": "espn-deep-v2",
+                "has_xg": True,
+                "players_state": "completed",
+                "statistics": {
+                    "splits": {
+                        "categories": [
+                            {
+                                "name": "offensive",
+                                "stats": [
+                                    {"name": "expectedGoals", "abbreviation": "xG", "value": 1.1, "displayValue": "1.1"},
+                                    {"name": "shots", "abbreviation": "SH", "value": 3.0, "displayValue": "3"},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            }
+        )
+
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("SET TimeZone = 'UTC'")
+            con.execute("CREATE SCHEMA bronze")
+            con.execute("CREATE SCHEMA silver")
+            for tbl, pa_schema in schemas.items():
+                cols_ddl = ", ".join(f'"{f.name}" {_duck_type(f.type)}' for f in pa_schema)
+                con.execute(f"CREATE TABLE bronze.{tbl} ({cols_ddl})")
+
+            def _ins(tbl, row_dict):
+                cols = [f.name for f in schemas[tbl]]
+                con.execute(
+                    f"INSERT INTO bronze.{tbl} ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
+                    [row_dict.get(c) for c in cols],
+                )
+
+            # 3 competitions across 2 season years (exceeds RECONCILE_DEEP_PARTITIONS_PER_BATCH=2).
+            for idx, (comp, yr, eid) in enumerate(
+                (("eng.1", 2025, 101), ("esp.1", 2026, 201), ("ger.1", 2026, 301))
+            ):
+                _ins("espn_match", {
+                    "competition_slug": comp, "season_year": yr, "event_id": eid,
+                    "kickoff": ts, "played_final": True, "home_score": 1, "away_score": 0,
+                    "deep_state": "completed", "_batch_id": "b1", "_source_fetched_at": ts, "_ingested_at": ts,
+                })
+                for tid, side in ((10 + idx, "home"), (20 + idx, "away")):
+                    _ins("espn_team_stats", {
+                        "competition_slug": comp, "season_year": yr, "event_id": eid,
+                        "team_id": tid, "home_away": side, "possession_pct": 50.0, "pass_pct": 0.8,
+                        "deep_stats_json": deep_json_ok, "_batch_id": "b1", "_source_fetched_at": ts, "_ingested_at": ts,
+                    })
+                _ins("espn_match_lineup", {
+                    "competition_slug": comp, "season_year": yr, "event_id": eid,
+                    "team_id": 10 + idx, "athlete_id": 1000 + idx, "home_away": "home",
+                    "deep_stats_json": deep_json_ok, "_batch_id": "b1", "_source_fetched_at": ts, "_ingested_at": ts,
+                })
+                _ins("espn_match_events", {
+                    "competition_slug": comp, "season_year": yr, "event_id": eid,
+                    "kind": "key_event", "event_key": f"ev-{eid}",
+                    "_batch_id": "b1", "_source_fetched_at": ts, "_ingested_at": ts,
+                })
+                _ins("espn_plays", {
+                    "competition_slug": comp, "season_year": yr, "event_id": eid,
+                    "play_id": f"p-{eid}", "xg": 0.2, "xgot": 0.1,
+                    "_batch_id": "b1", "_source_fetched_at": ts, "_ingested_at": ts,
+                })
+
+            def _to_duck(trino_sql: str) -> str:
+                duck_sql = sqlglot.transpile(trino_sql, read="trino", write="duckdb")[0]
+                return duck_sql.replace("iceberg.bronze.", "bronze.").replace(
+                    "iceberg.silver.", "silver."
+                )
+
+            for spec in mod.ESPN_SILVER_TABLES:
+                raw_sql = (REPO_ROOT / spec.sql_file).read_text(encoding="utf-8")
+                con.execute(
+                    f"CREATE TABLE silver.{spec.table_name} AS "
+                    f"SELECT *, CURRENT_TIMESTAMP AS _silver_created_at FROM ({_to_duck(raw_sql)})"
+                )
+
+            class _DuckCursor:
+                def __init__(self):
+                    self._rows = []
+
+                def execute(self, sql):
+                    self._rows = con.execute(_to_duck(sql)).fetchall()
+
+                def fetchall(self):
+                    return list(self._rows)
+
+                def close(self):
+                    pass
+
+            class _DuckConn:
+                def cursor(self):
+                    return _DuckCursor()
+
+                def close(self):
+                    pass
+
+            monkeypatch.setattr(mod, "_open_trino_connection", _DuckConn)
+            res = mod.reconcile_espn_silver_with_bronze(params={})
+            assert res["status"] == "success"
+            assert res["tables"]["espn_matches"]["silver_rows"] == 3
+            assert res["tables"]["espn_match_player_deep_stats"]["silver_rows"] == 6
+            assert res["tables"]["espn_match_player_deep_stats"]["fenced_bronze_keys"] == 6
+            assert res["tables"]["espn_match_events"]["silver_rows"] == 3
+
+            # Inject a NULL season_year row in a chunked Silver table -> must fail closed!
+            con.execute(
+                "INSERT INTO silver.espn_match_player_deep_stats "
+                "(competition_slug, season_year, event_id, team_id, athlete_id, stat_category, stat_name, _silver_created_at) "
+                "VALUES ('eng.1', NULL, 999, 10, 1000, 'offensive', 'shots', CURRENT_TIMESTAMP)"
+            )
+            with pytest.raises(Exception, match="NULL natural key or _silver_created_at"):
+                mod.reconcile_espn_silver_with_bronze(params={})
         finally:
             con.close()
