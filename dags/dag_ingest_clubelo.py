@@ -84,7 +84,7 @@ with DAG(
 
     Red and nothing parsed written when: the page layout changed (h1 date,
     "Page created", eloData, vegaJson, country tables, a cell), fewer than 1500
-    clubs, levels matched < 97 %, fewer than 95 % of 1741 clubs or of the
+    clubs, levels matched < 97 %, fewer than 85 % of 1741 clubs or of the
     previous rating date, `/Results` with an h1 date older than `/Ranking`
     after 3 retries 10 min apart (a newer one is written: each page under its
     own date). The alert names the failed check. `validate_data` reads only

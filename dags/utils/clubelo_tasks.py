@@ -13,9 +13,10 @@ from typing import Any, Dict
 from airflow.exceptions import AirflowException
 
 # Same numbers as scrapers/clubelo/daily.py (EXPECTED_CLUBS, MIN_COMPLETENESS):
-# eloData clubs of /Ranking on 2026-09-22 and the completeness floor.
+# eloData clubs of /Ranking on 2026-09-22 and the completeness floor (0.85
+# accommodates year-end inactive-club pruning such as 2026-12-27: 1581 clubs).
 EXPECTED_CLUBS = 1741
-MIN_COMPLETENESS = 0.95
+MIN_COMPLETENESS = 0.85
 
 
 def gate_history(**context) -> bool:

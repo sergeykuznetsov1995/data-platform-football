@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import gzip
 from datetime import date, datetime
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
 import pytest
 
-from scrapers.clubelo import daily, history
+from scrapers.clubelo import daily, history, parse
 from scrapers.clubelo.parse import parse_ranking_slugs
 from scrapers.clubelo.transport import ClubEloTransport
 from tests.unit.scrapers.clubelo_fakes import (
@@ -218,7 +219,7 @@ def test_new_date_fetches_results_even_when_earlier_results_are_stored():
 
 def test_completeness_against_the_previous_date_guards_a_new_partition():
     # the new rating date has no partition yet: G2 still compares with 2026-09-21
-    store = MemoryDailyStore({date(2026, 9, 21): 1900})
+    store = MemoryDailyStore({date(2026, 9, 21): 2100})
     result, store, _, _, sent, _ = _run(store=store)
     assert result["check"].startswith("G2 1741 clubs")
     assert store.replaces == [] and store.results == {}
@@ -226,8 +227,8 @@ def test_completeness_against_the_previous_date_guards_a_new_partition():
 
 
 @pytest.mark.parametrize("elo_rows, same, previous, check", [
-    (1653, None, None, "G1"),
-    (1700, None, 1800, "G2"),
+    (1479, None, None, "G1"),
+    (1500, None, 1800, "G2"),
     (1700, 1900, None, "G3"),
 ])
 def test_check_completeness_refuses(elo_rows, same, previous, check):
@@ -236,9 +237,27 @@ def test_check_completeness_refuses(elo_rows, same, previous, check):
 
 
 def test_check_completeness_passes():
-    daily.check_completeness(1654, None, None)
+    daily.check_completeness(1480, None, None)
+    daily.check_completeness(1581, None, 1733)
     daily.check_completeness(1741, 1741, 1741)
     daily.check_completeness(1700, 1850, 1780)
+
+
+def test_winter_prune_20261227_ranking_fixture_passes_parse_and_completeness():
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "fixtures"
+        / "clubelo"
+        / "20261227"
+        / "Ranking.html.gz"
+    )
+    html = gzip.decompress(fixture_path.read_bytes()).decode("utf-8")
+    ranking = parse.parse_ranking(html)
+    parse.check_ranking(ranking)
+    assert ranking.rating_date == date(2026, 12, 27)
+    assert ranking.elo_rows == 1581
+    assert ranking.accordion_matched == 1581
+    daily.check_completeness(ranking.elo_rows, same=None, previous=1733)
 
 
 def test_layout_change_writes_nothing_parsed_and_names_the_check():

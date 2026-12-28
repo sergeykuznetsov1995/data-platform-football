@@ -254,33 +254,39 @@ class TestCheckBronzeReady:
         )
         assert ok is True
 
-        # Completeness < 95% must still skip even when force_rebuild=True.
+        # Completeness < 85% must still skip even when force_rebuild=True.
         ok_incomplete, _ = self._run_gate(
             monkeypatch,
-            [(date(2026, 12, 1), 1700), (date(2026, 11, 30), 1800)],
+            [(date(2026, 12, 1), 1529), (date(2026, 11, 30), 1800)],
             params={"force_rebuild": True},
         )
         assert ok_incomplete is False
 
     def test_incomplete_vs_previous_date_skips(self, monkeypatch):
-        # 95% of 1800 = 1710; 1709 must skip, 1710 must pass.
+        # 85% of 1800 = 1530; 1529 must skip, 1530 must pass (and winter 1581 vs 1733 passes).
         ok_below, _ = self._run_gate(
             monkeypatch,
-            [(date(2026, 12, 7), 1709), (date(2026, 12, 5), 1800)],
+            [(date(2026, 12, 7), 1529), (date(2026, 12, 5), 1800)],
         )
         assert ok_below is False
 
         ok_boundary, _ = self._run_gate(
             monkeypatch,
-            [(date(2026, 12, 7), 1710), (date(2026, 12, 5), 1800)],
+            [(date(2026, 12, 7), 1530), (date(2026, 12, 5), 1800)],
         )
         assert ok_boundary is True
 
+        ok_winter, _ = self._run_gate(
+            monkeypatch,
+            [(date(2026, 12, 7), 1581), (date(2026, 12, 5), 1733)],
+        )
+        assert ok_winter is True
+
     def test_below_absolute_floor_skips_even_when_matching_small_prev(self, monkeypatch):
-        # 95% of 1741 = 1653.95 -> 1653 must skip even if prev was 1653.
+        # 85% of 1741 = 1479.85 -> 1479 must skip even if prev was 1479.
         ok, _ = self._run_gate(
             monkeypatch,
-            [(date(2026, 12, 7), 1653), (date(2026, 12, 5), 1653)],
+            [(date(2026, 12, 7), 1479), (date(2026, 12, 5), 1479)],
         )
         assert ok is False
 

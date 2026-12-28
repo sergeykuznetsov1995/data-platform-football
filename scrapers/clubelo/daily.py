@@ -14,7 +14,7 @@ One run, in this order:
    ``clubelo_result`` (#1465: the run is every 4 h, the date lives ~10–57 h);
    the ~3-day /Results window of the next date updates ``is_final``.
 3. Completeness guard of the snapshot (``check_completeness``): absolute
-   (>= 95 % of 1741 clubs), against the previous rating date (>= 95 %) and,
+   (>= 85 % of 1741 clubs), against the previous rating date (>= 85 %) and,
    only when this rating date is already stored, ``min_replace_ratio`` 0.9
    (M-06). A new partition is therefore still guarded.
 4. ``bronze.clubelo_rank_snapshot``: the ``rating_date`` partition is replaced
@@ -86,7 +86,11 @@ RESULT_KEYS = ("match_date", "home_key", "away_key")
 FIXTURE_TABLE = "clubelo_fixture"
 FIXTURE_KEYS = ("rating_date", "game_id")
 EXPECTED_CLUBS = 1741  # eloData rows of /Ranking on 2026-09-22
-MIN_COMPLETENESS = 0.95
+# Seasonal off-season pruning on ClubElo dropped /Ranking from 1,813 (2026-12-20)
+# to 1,733 (2026-12-21..25) and 1,581 (2026-12-27: -8.7% DoD, -9.2% vs baseline,
+# 100.0% accordion integrity). 0.85 accommodates year-end inactive-club pruning
+# while parse.RANKING_MIN_ROWS (1500) and G3 MIN_REPLACE_RATIO (0.90) stay intact.
+MIN_COMPLETENESS = 0.85
 MIN_REPLACE_RATIO = 0.9
 SNAPSHOT_LOOKBACK_DAYS = 14
 _REPLACE_COMPARE_IGNORE_COLUMNS = (*DEFAULT_COMPARE_IGNORE_COLUMNS, "fetched_at")
