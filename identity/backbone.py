@@ -1605,17 +1605,91 @@ def _resolve_clubs_and_teams(
     # Reconcile parent clubs safely (respecting within-source exclusivity: distinct squads
     # of the same club from the same source like Arsenal + Arsenal Women attach to the same clb_
     # via club_team.club_entity_id, while only unique parent_club refs go on source_ref_assertion).
+    def _follow_club_eid(eid: str) -> str:
+        seen: set[str] = set()
+        cur = eid
+        while cur in redirect_map and cur not in seen:
+            seen.add(cur)
+            cur = redirect_map[cur]
+        return cur
+
+    active_club_ns_by_eid: dict[str, dict[tuple[str, str, str], str]] = defaultdict(dict)
+    for ak, ap in assertions_map.items():
+        if ap["status"] == "active" and ak.source_scope == "parent_club":
+            active_club_ns_by_eid[_follow_club_eid(ap["entity_id"])][
+                (ak.source_system, ak.source_id_type, ak.source_scope)
+            ] = ak.source_id
+
     club_eid_by_group: dict[tuple[str, str], str] = {}
     store_stats: dict[str, int] = defaultdict(int)
     for gkey in sorted(club_group_refs):
-        refs = sorted(club_group_refs[gkey])
-        # Pick 1 representative parent_club ref per source_system (e.g. prefer first team)
-        by_ns: dict[tuple[str, str, str], SourceRefKey] = {}
+        refs = sorted(set(club_group_refs[gkey]))
+        # Group parent_club candidate refs by (source_system, source_id_type, source_scope).
+        refs_by_ns: dict[tuple[str, str, str], list[SourceRefKey]] = defaultdict(list)
         for prk in refs:
             ns = (prk.source_system, prk.source_id_type, prk.source_scope)
-            if ns not in by_ns:
-                by_ns[ns] = prk
-        dedup_refs = [by_ns[ns] for ns in sorted(by_ns)]
+            refs_by_ns[ns].append(prk)
+
+        existing_eids = sorted({
+            _follow_club_eid(prev["entity_id"])
+            for prk in refs
+            if (prev := assertions_map.get(prk)) is not None and prev["status"] in ("active", "stale")
+        })
+        occupied_ns_ids: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+        for eid in existing_eids:
+            for ns, sid in active_club_ns_by_eid.get(eid, {}).items():
+                occupied_ns_ids[ns].add(sid)
+
+        # If two distinct existing clb_ entities already hold different active parent_club refs
+        # in the same namespace, keep only the canonical earliest entity (plus brand-new refs
+        # for unoccupied namespaces) so we never trigger a within-source merge veto.
+        if len(existing_eids) > 1 and any(len(sids) > 1 for sids in occupied_ns_ids.values()):
+            canon_eid = existing_eids[0]
+            filtered_by_ns: dict[tuple[str, str, str], list[SourceRefKey]] = defaultdict(list)
+            for ns, ns_refs in refs_by_ns.items():
+                for prk in ns_refs:
+                    prev = assertions_map.get(prk)
+                    if prev is not None and prev["status"] in ("active", "stale"):
+                        if _follow_club_eid(prev["entity_id"]) == canon_eid:
+                            filtered_by_ns[ns].append(prk)
+                    else:
+                        filtered_by_ns[ns].append(prk)
+            refs_by_ns = filtered_by_ns
+            existing_eids = [canon_eid]
+            occupied_ns_ids = defaultdict(set)
+            for ns, sid in active_club_ns_by_eid.get(canon_eid, {}).items():
+                occupied_ns_ids[ns].add(sid)
+
+        dedup_refs: list[SourceRefKey] = []
+        for ns in sorted(refs_by_ns):
+            ns_refs = refs_by_ns[ns]
+            active_hits = [
+                prk for prk in ns_refs
+                if (prev := assertions_map.get(prk)) is not None and prev["status"] == "active"
+            ]
+            if active_hits:
+                dedup_refs.append(active_hits[0])
+                continue
+            occ = occupied_ns_ids.get(ns)
+            stale_hits = [
+                prk for prk in ns_refs
+                if (prev := assertions_map.get(prk)) is not None
+                and prev["status"] == "stale"
+                and (not occ or prk.source_id in occ)
+            ]
+            if stale_hits:
+                dedup_refs.append(stale_hits[0])
+                continue
+            if occ:
+                # Existing clb_ entity already holds another squad's parent_club ref for ns
+                # (possibly absent from this slice); link the new squad via club_team only.
+                continue
+            dedup_refs.append(ns_refs[0])
+
+        if not dedup_refs and existing_eids:
+            club_eid_by_group[gkey] = existing_eids[0]
+            continue
+
         cc = None if gkey[0] == "UNK" else gkey[0]
         c_recs = [
             SourceRefRecord(
@@ -1642,6 +1716,13 @@ def _resolve_clubs_and_teams(
             existing_assertions_map=assertions_map,
             redirect_map=redirect_map,
         )
+        for eid in existing_eids:
+            if eid != c_eid:
+                merged_map = active_club_ns_by_eid.pop(eid, {})
+                for ns, sid in merged_map.items():
+                    active_club_ns_by_eid[c_eid].setdefault(ns, sid)
+        for prk in dedup_refs:
+            active_club_ns_by_eid[c_eid][(prk.source_system, prk.source_id_type, prk.source_scope)] = prk.source_id
         for k, v in st.items():
             store_stats[k] += v
         club_eid_by_group[gkey] = c_eid
