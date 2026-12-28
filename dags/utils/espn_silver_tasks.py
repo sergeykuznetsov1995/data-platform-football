@@ -35,6 +35,7 @@ BUILD_STATE_TABLE = "iceberg.ops.espn_silver_build_state"
 
 DEFAULT_MAX_PARTITIONS_PER_BATCH = 20
 MAX_PARTITIONS_PER_BATCH_CAP = 50
+RECONCILE_DEEP_PARTITIONS_PER_BATCH = 2
 MIN_COMPLETENESS_RATIO = 0.95
 PCT_TOLERANCE = 1e-3
 
@@ -380,6 +381,18 @@ def scope_filter_sql(
     return "".join(f"\n  AND {p}" for p in parts)
 
 
+def _scope_or_partitions_sql(
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
+    alias: str = "",
+) -> str:
+    """Build ``AND ...`` predicate from explicit partition batch or scope filters."""
+    if partitions:
+        return f"\n  AND {partitions_where(partitions, alias=alias)}"
+    return scope_filter_sql(competitions, season_years, alias=alias)
+
+
 def _raise_task_error(message: str) -> None:
     """Raise ``AirflowException`` inside Airflow, or ``RuntimeError`` standalone."""
     try:
@@ -643,9 +656,12 @@ def _write_build_state_batch(
 
 
 def _fenced_matches_exists_cte(
-    *, competitions: Sequence[str] = (), season_years: Sequence[int] = ()
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
 ) -> str:
-    flt = scope_filter_sql(competitions, season_years)
+    flt = _scope_or_partitions_sql(competitions, season_years, partitions)
     return f"""fenced_matches AS (
     SELECT DISTINCT
         competition_slug,
@@ -659,9 +675,12 @@ def _fenced_matches_exists_cte(
 
 
 def _fenced_matches_deep_stage1_cte(
-    *, competitions: Sequence[str] = (), season_years: Sequence[int] = ()
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
 ) -> str:
-    flt = scope_filter_sql(competitions, season_years, alias="m")
+    flt = _scope_or_partitions_sql(competitions, season_years, partitions, alias="m")
     return f"""fenced_matches AS (
     SELECT
         competition_slug,
@@ -690,12 +709,15 @@ def _fenced_matches_deep_stage1_cte(
 
 
 def _fenced_matches_deep_stage2_ctes(
-    *, competitions: Sequence[str] = (), season_years: Sequence[int] = ()
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
 ) -> str:
     stage1 = _fenced_matches_deep_stage1_cte(
-        competitions=competitions, season_years=season_years
+        competitions=competitions, season_years=season_years, partitions=partitions
     )
-    flt_t = scope_filter_sql(competitions, season_years, alias="t")
+    flt_t = _scope_or_partitions_sql(competitions, season_years, partitions, alias="t")
     return f"""{stage1},
 dedup_team_stats AS (
     SELECT
@@ -1529,11 +1551,11 @@ def build_bronze_reconciliation_sql(
     *,
     competitions: Sequence[str] = (),
     season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
 ) -> str:
     """Build single-snapshot query returning ``(raw_bronze_keys, fenced_bronze_keys, in_flight_unfenced_keys)``."""
-    flt_s = scope_filter_sql(competitions, season_years, alias="s")
+    flt_s = _scope_or_partitions_sql(competitions, season_years, partitions, alias="s")
     if spec.fencing == "none":
-        distinct_expr = _distinct_key_expr(spec.natural_key)
         return f"""WITH scoped AS (
     SELECT DISTINCT competition_slug, season_year, event_id
     FROM iceberg.bronze.espn_match s
@@ -1549,17 +1571,17 @@ FROM scoped""".strip()
 
     if spec.fencing == "match_exists":
         fence_cte = _fenced_matches_exists_cte(
-            competitions=competitions, season_years=season_years
+            competitions=competitions, season_years=season_years, partitions=partitions
         )
         fence_name = "fenced_matches"
     elif spec.fencing in ("deep_stage1", "deep_stage1_eav"):
         fence_cte = _fenced_matches_deep_stage1_cte(
-            competitions=competitions, season_years=season_years
+            competitions=competitions, season_years=season_years, partitions=partitions
         )
         fence_name = "fenced_matches"
     elif spec.fencing == "deep_stage2_eav":
         fence_cte = _fenced_matches_deep_stage2_ctes(
-            competitions=competitions, season_years=season_years
+            competitions=competitions, season_years=season_years, partitions=partitions
         )
         fence_name = "fenced_stage2_matches"
     else:
@@ -1600,7 +1622,6 @@ FROM distinct_keys""".strip()
         )
     parent_part = ", ".join(f"s.{c}" for c in parent_cols)
     parent_nulls = "\n          AND ".join(f"s.{c} IS NOT NULL" for c in parent_cols)
-    nk_cols_sql = ", ".join(spec.natural_key)
     return f"""WITH
 {fence_cte},
 dedup_unfenced AS (
@@ -1654,16 +1675,242 @@ stats AS (
     ) AS s(stat_j)
     WHERE c.stat_category IS NOT NULL
       AND NULLIF(TRIM(json_extract_scalar(s.stat_j, '$.name')), '') IS NOT NULL
-),
-distinct_keys AS (
-    SELECT DISTINCT {nk_cols_sql}, is_fenced
-    FROM stats
 )
 SELECT
     COUNT(*) AS raw_bronze_keys,
     COALESCE(SUM(CASE WHEN is_fenced THEN 1 ELSE 0 END), 0) AS fenced_bronze_keys,
     COALESCE(SUM(CASE WHEN NOT is_fenced THEN 1 ELSE 0 END), 0) AS in_flight_unfenced_keys
-FROM distinct_keys""".strip()
+FROM stats""".strip()
+
+
+def build_silver_table_reconciliation_sql(
+    spec: EspnSilverTable,
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    partitions: Sequence[PartitionKey] = (),
+) -> str:
+    """Build single-table Silver reconciliation query returning ``(silver_rows, distinct_key_rows, null_key_or_ts_rows)``."""
+    _validate_identifier(spec.table_name, "table")
+    for col in spec.natural_key:
+        _validate_identifier(col, "column")
+    flt = _scope_or_partitions_sql(competitions, season_years, partitions)
+    where_clause = f"\nWHERE 1 = 1{flt}" if flt else ""
+    distinct_expr = _distinct_key_expr(spec.natural_key)
+    null_expr = _null_key_or_ts_expr(spec.natural_key)
+    return (
+        f"SELECT\n"
+        f"    COUNT(*) AS silver_rows,\n"
+        f"    {distinct_expr} AS distinct_key_rows,\n"
+        f"    {null_expr} AS null_key_or_ts_rows\n"
+        f"FROM {SILVER_CATALOG}.{SILVER_SCHEMA}.{spec.table_name}{where_clause}"
+    )
+
+
+_RECONCILE_PARTITION_CHUNKED_FENCING = frozenset(
+    {"deep_stage1", "deep_stage1_eav", "deep_stage2_eav"}
+)
+_RECONCILE_YEAR_CHUNKED_TABLES = frozenset(
+    {"espn_match_lineups", "espn_match_events"}
+)
+
+
+def build_silver_null_partition_sql(
+    specs: Sequence[EspnSilverTable],
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+) -> str:
+    """Count rows excluded by partition/year chunk predicates so chunked scans stay fail-closed."""
+    flt = scope_filter_sql(competitions, season_years)
+    branches: List[str] = []
+    for spec in specs:
+        _validate_identifier(spec.table_name, "table")
+        if spec.fencing in _RECONCILE_PARTITION_CHUNKED_FENCING:
+            null_pred = "(competition_slug IS NULL OR season_year IS NULL)"
+        else:
+            null_pred = "season_year IS NULL"
+        branches.append(
+            f"SELECT\n"
+            f"    {_sql_str(spec.table_name)} AS table_name,\n"
+            f"    COUNT(*) AS null_partition_rows\n"
+            f"FROM {SILVER_CATALOG}.{SILVER_SCHEMA}.{spec.table_name}\n"
+            f"WHERE {null_pred}{flt}"
+        )
+    return "\nUNION ALL\n".join(branches)
+
+
+def _discover_reconcile_partitions(
+    conn: Any,
+    full_table: str,
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+    require_deep_json: bool = False,
+) -> List[PartitionKey]:
+    flt = scope_filter_sql(competitions, season_years)
+    extra = "\n  AND deep_stats_json IS NOT NULL" if require_deep_json else ""
+    sql = (
+        "SELECT DISTINCT competition_slug, season_year\n"
+        f"FROM {full_table}\n"
+        f"WHERE competition_slug IS NOT NULL\n"
+        f"  AND season_year IS NOT NULL{extra}{flt}\n"
+        "ORDER BY competition_slug, season_year"
+    )
+    rows = _execute(conn, sql, fetch=True) or []
+    return [_normalize_partition_key((r[0], r[1])) for r in rows]
+
+
+def _discover_reconcile_years(
+    conn: Any,
+    full_table: str,
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+) -> List[int]:
+    flt = scope_filter_sql(competitions, season_years)
+    sql = (
+        "SELECT DISTINCT season_year\n"
+        f"FROM {full_table}\n"
+        f"WHERE season_year IS NOT NULL{flt}\n"
+        "ORDER BY season_year"
+    )
+    rows = _execute(conn, sql, fetch=True) or []
+    return sorted({int(r[0]) for r in rows if r and r[0] is not None})
+
+
+def _reconcile_bronze_table(
+    conn: Any,
+    spec: EspnSilverTable,
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+) -> Tuple[int, int, int]:
+    """Count ``(raw_bronze_keys, fenced_bronze_keys, in_flight_unfenced_keys)`` with bounded Trino memory."""
+    bronze_fqn = f"{SILVER_CATALOG}.{BRONZE_SCHEMA}.{spec.bronze_source}"
+    if spec.fencing in _RECONCILE_PARTITION_CHUNKED_FENCING:
+        parts = _discover_reconcile_partitions(
+            conn,
+            bronze_fqn,
+            competitions=competitions,
+            season_years=season_years,
+            require_deep_json=spec.fencing in ("deep_stage1_eav", "deep_stage2_eav"),
+        )
+        if not parts:
+            return (0, 0, 0)
+        totals = [0, 0, 0]
+        for i in range(0, len(parts), RECONCILE_DEEP_PARTITIONS_PER_BATCH):
+            batch = parts[i : i + RECONCILE_DEEP_PARTITIONS_PER_BATCH]
+            b_sql = build_bronze_reconciliation_sql(spec, partitions=batch)
+            b_rows = _execute(conn, b_sql, fetch=True) or []
+            if len(b_rows) != 1:
+                raise RuntimeError(
+                    f"{spec.table_name}: bronze reconciliation returned {len(b_rows)} rows"
+                )
+            totals[0] += int(b_rows[0][0] or 0)
+            totals[1] += int(b_rows[0][1] or 0)
+            totals[2] += int(b_rows[0][2] or 0)
+        return (totals[0], totals[1], totals[2])
+
+    if spec.table_name in _RECONCILE_YEAR_CHUNKED_TABLES:
+        years = _discover_reconcile_years(
+            conn, bronze_fqn, competitions=competitions, season_years=season_years
+        )
+        if not years:
+            return (0, 0, 0)
+        totals = [0, 0, 0]
+        for yr in years:
+            b_sql = build_bronze_reconciliation_sql(
+                spec, competitions=competitions, season_years=(yr,)
+            )
+            b_rows = _execute(conn, b_sql, fetch=True) or []
+            if len(b_rows) != 1:
+                raise RuntimeError(
+                    f"{spec.table_name}: bronze reconciliation returned {len(b_rows)} rows"
+                )
+            totals[0] += int(b_rows[0][0] or 0)
+            totals[1] += int(b_rows[0][1] or 0)
+            totals[2] += int(b_rows[0][2] or 0)
+        return (totals[0], totals[1], totals[2])
+
+    b_sql = build_bronze_reconciliation_sql(
+        spec, competitions=competitions, season_years=season_years
+    )
+    b_rows = _execute(conn, b_sql, fetch=True) or []
+    if len(b_rows) != 1:
+        raise RuntimeError(
+            f"{spec.table_name}: bronze reconciliation returned {len(b_rows)} rows"
+        )
+    return (
+        int(b_rows[0][0] or 0),
+        int(b_rows[0][1] or 0),
+        int(b_rows[0][2] or 0),
+    )
+
+
+def _reconcile_silver_table(
+    conn: Any,
+    spec: EspnSilverTable,
+    *,
+    competitions: Sequence[str] = (),
+    season_years: Sequence[int] = (),
+) -> Tuple[int, int, int]:
+    """Count ``(silver_rows, distinct_key_rows, null_key_or_ts_rows)`` with bounded Trino memory."""
+    silver_fqn = f"{SILVER_CATALOG}.{SILVER_SCHEMA}.{spec.table_name}"
+    if spec.fencing in _RECONCILE_PARTITION_CHUNKED_FENCING:
+        parts = _discover_reconcile_partitions(
+            conn, silver_fqn, competitions=competitions, season_years=season_years
+        )
+        if not parts:
+            return (0, 0, 0)
+        totals = [0, 0, 0]
+        for i in range(0, len(parts), RECONCILE_DEEP_PARTITIONS_PER_BATCH):
+            batch = parts[i : i + RECONCILE_DEEP_PARTITIONS_PER_BATCH]
+            s_sql = build_silver_table_reconciliation_sql(spec, partitions=batch)
+            s_rows = _execute(conn, s_sql, fetch=True) or []
+            if len(s_rows) != 1:
+                raise RuntimeError(
+                    f"{spec.table_name}: silver reconciliation returned {len(s_rows)} rows"
+                )
+            totals[0] += int(s_rows[0][0] or 0)
+            totals[1] += int(s_rows[0][1] or 0)
+            totals[2] += int(s_rows[0][2] or 0)
+        return (totals[0], totals[1], totals[2])
+
+    if spec.table_name in _RECONCILE_YEAR_CHUNKED_TABLES:
+        years = _discover_reconcile_years(
+            conn, silver_fqn, competitions=competitions, season_years=season_years
+        )
+        if not years:
+            return (0, 0, 0)
+        totals = [0, 0, 0]
+        for yr in years:
+            s_sql = build_silver_table_reconciliation_sql(
+                spec, competitions=competitions, season_years=(yr,)
+            )
+            s_rows = _execute(conn, s_sql, fetch=True) or []
+            if len(s_rows) != 1:
+                raise RuntimeError(
+                    f"{spec.table_name}: silver reconciliation returned {len(s_rows)} rows"
+                )
+            totals[0] += int(s_rows[0][0] or 0)
+            totals[1] += int(s_rows[0][1] or 0)
+            totals[2] += int(s_rows[0][2] or 0)
+        return (totals[0], totals[1], totals[2])
+
+    s_sql = build_silver_table_reconciliation_sql(
+        spec, competitions=competitions, season_years=season_years
+    )
+    s_rows = _execute(conn, s_sql, fetch=True) or []
+    if len(s_rows) != 1:
+        raise RuntimeError(
+            f"{spec.table_name}: silver reconciliation returned {len(s_rows)} rows"
+        )
+    return (
+        int(s_rows[0][0] or 0),
+        int(s_rows[0][1] or 0),
+        int(s_rows[0][2] or 0),
+    )
 
 
 def build_silver_reconciliation_sql(
@@ -1805,52 +2052,55 @@ def reconcile_espn_silver_with_bronze(**context: Any) -> Dict[str, Any]:
     competitions = normalize_competitions(params.get("competitions"))
     season_years = normalize_season_years(params.get("season_years"))
 
-    silver_sql = build_silver_reconciliation_sql(
-        competitions=competitions, season_years=season_years
+    chunked_specs = tuple(
+        spec
+        for spec in ESPN_SILVER_TABLES
+        if spec.fencing in _RECONCILE_PARTITION_CHUNKED_FENCING
+        or spec.table_name in _RECONCILE_YEAR_CHUNKED_TABLES
+    )
+    null_part_sql = build_silver_null_partition_sql(
+        chunked_specs, competitions=competitions, season_years=season_years
     )
     range_sql = build_range_dq_sql(
         competitions=competitions, season_years=season_years
     )
 
     bronze_map: Dict[str, Tuple[int, int, int]] = {}
+    silver_map: Dict[str, Tuple[int, int, int]] = {}
     conn = _open_trino_connection()
     try:
         for spec in ESPN_SILVER_TABLES:
-            b_sql = build_bronze_reconciliation_sql(
-                spec, competitions=competitions, season_years=season_years
+            bronze_map[spec.table_name] = _reconcile_bronze_table(
+                conn, spec, competitions=competitions, season_years=season_years
             )
-            b_rows = _execute(conn, b_sql, fetch=True) or []
-            if len(b_rows) != 1:
-                raise RuntimeError(
-                    f"{spec.table_name}: bronze reconciliation returned {len(b_rows)} rows"
-                )
-            bronze_map[spec.table_name] = (
-                int(b_rows[0][0] or 0),
-                int(b_rows[0][1] or 0),
-                int(b_rows[0][2] or 0),
+        for spec in ESPN_SILVER_TABLES:
+            silver_map[spec.table_name] = _reconcile_silver_table(
+                conn, spec, competitions=competitions, season_years=season_years
             )
-        silver_rows = _execute(conn, silver_sql, fetch=True) or []
+        null_part_rows = _execute(conn, null_part_sql, fetch=True) or []
         range_rows = _execute(conn, range_sql, fetch=True) or []
     finally:
         conn.close()
 
-    expected_tables = tuple(spec.table_name for spec in ESPN_SILVER_TABLES)
+    expected_chunked = {spec.table_name for spec in chunked_specs}
     problems: List[str] = []
 
-    silver_map: Dict[str, Tuple[int, int, int]] = {}
-    for row in silver_rows:
+    null_part_seen: set[str] = set()
+    for row in null_part_rows:
         name = str(row[0])
-        if name in silver_map:
-            problems.append(f"{name}: duplicate row in silver reconciliation result")
-        silver_map[name] = (
-            int(row[1] or 0),
-            int(row[2] or 0),
-            int(row[3] or 0),
-        )
-
-    unexpected_silver = sorted(set(silver_map) - set(expected_tables))
-    if unexpected_silver:
-        problems.append(f"unexpected silver tables: {unexpected_silver}")
+        if name in null_part_seen:
+            problems.append(f"{name}: duplicate row in silver null-partition check")
+        null_part_seen.add(name)
+        if name not in expected_chunked:
+            problems.append(f"unexpected silver null-partition table: {name}")
+            continue
+        null_rows = int(row[1] or 0)
+        if null_rows > 0:
+            s_rows, d_keys, null_keys = silver_map[name]
+            silver_map[name] = (s_rows + null_rows, d_keys, null_keys + null_rows)
+    missing_null_part = sorted(expected_chunked - null_part_seen)
+    if missing_null_part:
+        problems.append(f"missing from silver null-partition check: {missing_null_part}")
 
     report: Dict[str, Dict[str, int]] = {}
     for spec in ESPN_SILVER_TABLES:
