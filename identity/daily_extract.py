@@ -1873,6 +1873,7 @@ def extract_p3_asymmetric_live(
         scoped_tm_pids: set[int] = set()
         tm_squads: list[dict[str, Any]] = []
         tm_transfers: list[dict[str, Any]] = []
+        seen_tr: set[str] = set()
         if tm_club_id_strs:
             tm_squads = client.query_batched(
                 """
@@ -1892,7 +1893,7 @@ def extract_p3_asymmetric_live(
                 if pid is not None and _to_int(r.get("club_id")) in scoped_club_set:
                     scoped_tm_pids.add(pid)
 
-            tm_transfers = client.query_batched(
+            raw_transfers = client.query_batched(
                 """
                 SELECT transfer_id, player_id, transfer_date, event_season, from_club_id,
                        from_club_name, from_is_special, to_club_id, to_club_name,
@@ -1905,12 +1906,19 @@ def extract_p3_asymmetric_live(
                 is_int=True,
                 batch_size=400,
             )
-            for r in tm_transfers:
+            # Deduplicate across chunks when a transfer connects clubs in different 400-club batches.
+            for r in raw_transfers:
+                tid = str(r.get("transfer_id"))
+                if tid in seen_tr:
+                    continue
+                seen_tr.add(tid)
+                tm_transfers.append(r)
                 pid = _to_int(r.get("player_id"))
                 fc = _to_int(r.get("from_club_id"))
                 tc = _to_int(r.get("to_club_id"))
                 if pid is not None and (fc in scoped_club_set or tc in scoped_club_set):
                     scoped_tm_pids.add(pid)
+            del raw_transfers
 
         p2_dob_surnames: set[tuple[str, str]] = set()
         prof_path = p2_slice_dir / "player_profiles.parquet"
@@ -2010,7 +2018,6 @@ def extract_p3_asymmetric_live(
                     seen_sq.add(dk)
                     tm_squads.append(r)
 
-            seen_tr = {str(r.get("transfer_id")) for r in tm_transfers}
             for r in client.query_batched(
                 """
                 SELECT transfer_id, player_id, transfer_date, event_season, from_club_id,

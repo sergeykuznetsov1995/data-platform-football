@@ -50,10 +50,10 @@ class _World:
 
 
 def _match_in_list(sql: str) -> set[str] | None:
-    m = re.search(r"IN \(([^)]+)\)", sql)
-    if not m:
+    matches = re.findall(r"IN \(([^)]+)\)", sql)
+    if not matches:
         return None
-    raw = m.group(1)
+    raw = matches[-1]
     return {tok.strip().strip("'") for tok in raw.split(",") if tok.strip()}
 
 
@@ -233,7 +233,7 @@ def _make_fake_trino_conn(world: _World):
         if "SELECT club_id, name, country_id, is_national_team FROM iceberg.silver.transfermarkt_clubs" in s:
             return [("11", "Arsenal FC", "ENG", False), ("631", "Chelsea FC", "ENG", False)]
 
-        # --- P2 Players ---
+        # --- P2 Players (strictly respect IN (...) filters so Day 2 tests real _p2_cache!) ---
         if "FROM iceberg.silver.sofascore_match_lineups" in s:
             # 90103 (Martin Odegaard) only appears in the older match 10001 (>14 days before Day 2!)
             rows = [
@@ -244,9 +244,12 @@ def _make_fake_trino_conn(world: _World):
                 rows.append(("10002", "42", "away", "90101", "Bukayo Saka", "F", 7, 7, True, False, False, "started"))
                 if world.extra_player_day2:
                     rows.append(("10002", "38", "home", "90102", "Cole Palmer", "M", 20, 20, True, False, False, "started"))
-            return rows
+            in_ids = _match_in_list(s)
+            return [r for r in rows if r[0] in in_ids] if in_ids is not None else rows
         if "FROM iceberg.silver.sofascore_match_player_stats" in s:
-            return [("10001", "90101", 90, 1, 0, 0), ("10001", "90103", 90, 0, 1, 0)]
+            rows = [("10001", "90101", 90, 1, 0, 0), ("10001", "90103", 90, 0, 1, 0)]
+            in_ids = _match_in_list(s)
+            return [r for r in rows if r[0] in in_ids] if in_ids is not None else rows
         if "FROM iceberg.silver.sofascore_match_incidents" in s:
             return []
         if "FROM iceberg.silver.sofascore_player_profiles" in s and "manager_id" not in s and "height_cm" not in s:
@@ -256,7 +259,8 @@ def _make_fake_trino_conn(world: _World):
             ]
             if world.extra_player_day2:
                 rows.append(("90102", "Cole Palmer", "2002-05-06", "M", "ENG", "GB"))
-            return rows
+            in_ids = _match_in_list(s)
+            return [r for r in rows if r[0] in in_ids] if in_ids is not None else rows
         if "FROM iceberg.silver.fotmob_match_lineups" in s:
             rows = [
                 ("9000", "9825", "home", "5001", None, "223340", "Bukayo Saka", 7, "87", 87, "starter", 25, "ENG", None, None),
@@ -266,7 +270,8 @@ def _make_fake_trino_conn(world: _World):
                 rows.append(("9001", "9825", "away", "5001", None, "223340", "Bukayo Saka", 7, "87", 87, "starter", 25, "ENG", None, None))
                 if world.extra_player_day2:
                     rows.append(("9001", "8455", "home", "5003", None, "244851", "Cole Palmer", 20, "75", 75, "starter", 24, "ENG", None, None))
-            return rows
+            in_ids = _match_in_list(s)
+            return [r for r in rows if r[0] in in_ids] if in_ids is not None else rows
         if "FROM iceberg.silver.fotmob_match_events" in s:
             return []
         if "FROM iceberg.silver.fotmob_players" in s and "height_cm" not in s:
@@ -276,7 +281,8 @@ def _make_fake_trino_conn(world: _World):
             ]
             if world.extra_player_day2:
                 rows.append(("5003", "Cole Palmer", "2002-05-06", "male", "ENG"))
-            return rows
+            in_ids = _match_in_list(s)
+            return [r for r in rows if r[0] in in_ids] if in_ids is not None else rows
         if "FROM iceberg.silver.whoscored_match_lineups" in s:
             return []
         if "FROM iceberg.silver.espn_match_lineups" in s:

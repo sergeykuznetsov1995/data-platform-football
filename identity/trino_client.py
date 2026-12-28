@@ -37,7 +37,7 @@ _WRITE_DDL_DML_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _SILVER_WRITE_TARGET_RE = re.compile(
-    r"\b(?:create(?:\s+or\s+replace)?\s+(?:table|view)"
+    r"\b(?:create(?:\s+or\s+replace)?\s+(?:table|view)(?:\s+if\s+not\s+exists)?"
     r"|insert\s+into"
     r"|delete\s+from"
     r"|merge\s+into"

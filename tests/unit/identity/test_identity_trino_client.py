@@ -181,6 +181,8 @@ def test_trino_query_client_helpers_and_rebuild_probe():
                 ("airflow", "CREATE TABLE iceberg.gold.summary AS SELECT * FROM iceberg.silver.fbref_matches"),
                 # Read-only SELECT with string literal 'merge' -> must NOT flag transfermarkt
                 ("airflow", "SELECT * FROM iceberg.silver.transfermarkt_clubs WHERE note = 'merge'"),
+                # CREATE TABLE IF NOT EXISTS into silver.espn_matches -> must flag espn
+                ("airflow", "CREATE TABLE IF NOT EXISTS iceberg.silver.espn_matches (event_id BIGINT)"),
             ]
         return []
 
@@ -216,8 +218,8 @@ def test_trino_query_client_helpers_and_rebuild_probe():
         assert set(rebuilds.keys()) == set(SILVER_SOURCES)
         assert rebuilds["fotmob"] is True
         assert rebuilds["whoscored"] is True
+        assert rebuilds["espn"] is True
         assert rebuilds["sofascore"] is False
-        assert rebuilds["espn"] is False
         assert rebuilds["fbref"] is False
         assert rebuilds["clubelo"] is False
         assert rebuilds["transfermarkt"] is False
