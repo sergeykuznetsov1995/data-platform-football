@@ -100,6 +100,18 @@ def test_identity_compose_isolation_mounts_and_no_root_literals():
     assert "IDENTITY_RELEASE_ROOT=/opt/dpf/" in env_text
     assert "IDENTITY_RUNTIME_DIR=/var/lib/dpf/identity" in env_text
 
+    # Stage 3: Trino HTTPS 8443 with required password auth (zero plaintext 8080 literals)
+    assert "8080" not in raw
+    assert "8080" not in env_text
+    sched_env = sched["environment"]
+    assert sched_env["TRINO_PORT"] == "${IDENTITY_TRINO_PORT:-8443}"
+    assert sched_env["TRINO_HTTP_SCHEME"] == "${IDENTITY_TRINO_HTTP_SCHEME:-https}"
+    assert sched_env["TRINO_PASSWORD"].startswith("${IDENTITY_TRINO_PASSWORD:?")
+    assert sched_env["IDENTITY_SLICES_DIR"] == "/opt/airflow/slices"
+    assert "IDENTITY_TRINO_PORT=8443" in env_text
+    assert "IDENTITY_TRINO_PASSWORD=REPLACE_ME" in env_text
+    assert "IDENTITY_TRINO_HTTP_SCHEME=https" in env_text
+
 
 def test_identity_dockerfile_and_hash_lock():
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")

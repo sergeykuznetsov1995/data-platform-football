@@ -5,7 +5,7 @@
 # Принципы изоляции:
 #   * Отдельная metadata-DB (identity-airflow-metadb). Сеть dp-backend НЕ
 #     подключаем: она несёт alias postgres общей Airflow-БД (риск двойного scheduler'а).
-#   * Сеть dp-storage: доступ к lakekeeper:8181, seaweedfs:8333 и trino:8080.
+#   * Сеть dp-storage: доступ к lakekeeper:8181, seaweedfs:8333 и trino:8443.
 #   * Все пути хоста — переменные без дефолта (create_host_path: false),
 #     размещение по правилу #2882 (/opt/dpf/..., /var/lib/dpf/identity/...,
 #     /etc/data-platform/identity.env).
@@ -44,10 +44,12 @@ x-id-airflow-common: &id-airflow-common
     ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE:?set warehouse bucket}
     ICEBERG_REST_WAREHOUSE: ${ICEBERG_REST_WAREHOUSE:-football}
     ICEBERG_REST_URI: ${ICEBERG_REST_URI:-http://lakekeeper:8181/catalog}
-    # Trino (только синхронизация/проверка лёгких view identity.current_*)
+    # Trino HTTPS 8443 (чтение свежих срезов Silver и синхронизация/проверка лёгких view identity.current_*)
     TRINO_HOST: ${IDENTITY_TRINO_HOST:-trino}
-    TRINO_PORT: ${IDENTITY_TRINO_PORT:-8080}
+    TRINO_PORT: ${IDENTITY_TRINO_PORT:-8443}
     TRINO_USER: ${IDENTITY_TRINO_USER:-airflow}
+    TRINO_PASSWORD: ${IDENTITY_TRINO_PASSWORD:?set the Trino password for HTTPS 8443}
+    TRINO_HTTP_SCHEME: ${IDENTITY_TRINO_HTTP_SCHEME:-https}
     TRINO_CATALOG: ${IDENTITY_TRINO_CATALOG:-iceberg}
     # Долгоживущие каталоги состояния и бюджета DuckDB (внутри IDENTITY_RUNTIME_DIR)
     IDENTITY_DATABASE: ${IDENTITY_DATABASE:-identity}
@@ -55,6 +57,7 @@ x-id-airflow-common: &id-airflow-common
     IDENTITY_SPILL_DIR: /opt/airflow/spill
     IDENTITY_HUMAN_BACKUP_DIR: /opt/airflow/human_backup
     IDENTITY_MONITORING_PATH: /opt/airflow/monitoring/latest.json
+    IDENTITY_SLICES_DIR: /opt/airflow/slices
     IDENTITY_DUCKDB_MEMORY_LIMIT: ${IDENTITY_DUCKDB_MEMORY_LIMIT:-4GB}
     IDENTITY_DUCKDB_THREADS: ${IDENTITY_DUCKDB_THREADS:-4}
     TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
