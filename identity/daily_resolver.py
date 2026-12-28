@@ -10,6 +10,8 @@ Supports both:
 from __future__ import annotations
 
 import gc
+import os
+import shutil
 import time
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -114,10 +116,109 @@ def _parquet_row_count(path: Path) -> int:
     try:
         row = con.execute("SELECT COUNT(*) FROM read_parquet(?)", [str(path)]).fetchone()
         return int(row[0]) if row else 0
-    except Exception:
-        return 0
     finally:
         con.close()
+
+
+def _merge_p2_cache_parquet(
+    *,
+    prev_cache_dir: Path | None,
+    curr_p2_dir: Path,
+    merged_dir: Path,
+) -> Path:
+    """Merge rolling P2 profile & lineup attributes without mutating ``prev_cache_dir``.
+
+    Ensures incremental TM matching and P4a player-manager role links retain full DOB,
+    team-season, shirt, and appearance history for canonical players whose last match
+    predates ``incremental_lookback_days``.
+    """
+    merged_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(":memory:")
+    try:
+        # 1. player_profiles.parquet deduped by (source_system, source_player_id), preferring latest row.
+        prof_sources: list[str] = []
+        if prev_cache_dir is not None and (prev_cache_dir / "player_profiles.parquet").is_file():
+            prof_sources.append(str(prev_cache_dir / "player_profiles.parquet"))
+        if (curr_p2_dir / "player_profiles.parquet").is_file():
+            prof_sources.append(str(curr_p2_dir / "player_profiles.parquet"))
+
+        if prof_sources:
+            out_prof = merged_dir / "player_profiles.parquet"
+            safe_out = str(out_prof).replace("'", "''")
+            union_sql = " UNION ALL BY NAME ".join(
+                f"SELECT *, {idx} AS _dpf_ord FROM read_parquet('{p.replace(chr(39), chr(39) * 2)}')"
+                for idx, p in enumerate(prof_sources)
+            )
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * EXCLUDE (_dpf_ord, _dpf_rn)
+                    FROM (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY CAST(source_system AS VARCHAR),
+                                                CAST(source_player_id AS VARCHAR)
+                                   ORDER BY _dpf_ord DESC
+                               ) AS _dpf_rn
+                        FROM ({union_sql})
+                    )
+                    WHERE _dpf_rn = 1
+                    ORDER BY source_system, source_player_id
+                ) TO '{safe_out}' (FORMAT PARQUET)
+                """
+            )
+
+        # 2. lineups.parquet deduped by (source_system, source_match_id, player_key), preferring latest row.
+        lin_sources: list[str] = []
+        if prev_cache_dir is not None and (prev_cache_dir / "lineups.parquet").is_file():
+            lin_sources.append(str(prev_cache_dir / "lineups.parquet"))
+        if (curr_p2_dir / "lineups.parquet").is_file():
+            lin_sources.append(str(curr_p2_dir / "lineups.parquet"))
+
+        if lin_sources:
+            out_lin = merged_dir / "lineups.parquet"
+            safe_out = str(out_lin).replace("'", "''")
+            union_sql = " UNION ALL BY NAME ".join(
+                f"SELECT *, {idx} AS _dpf_ord FROM read_parquet('{p.replace(chr(39), chr(39) * 2)}')"
+                for idx, p in enumerate(lin_sources)
+            )
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * EXCLUDE (_dpf_ord, _dpf_rn)
+                    FROM (
+                        SELECT *,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY CAST(source_system AS VARCHAR),
+                                                CAST(source_match_id AS VARCHAR),
+                                                COALESCE(CAST(source_player_id AS VARCHAR), ''),
+                                                COALESCE(CAST(local_player_key AS VARCHAR), ''),
+                                                COALESCE(CAST(player_name AS VARCHAR), '')
+                                   ORDER BY _dpf_ord DESC
+                               ) AS _dpf_rn
+                        FROM ({union_sql})
+                    )
+                    WHERE _dpf_rn = 1
+                    ORDER BY season_key, source_system, source_match_id
+                ) TO '{safe_out}' (FORMAT PARQUET)
+                """
+            )
+    finally:
+        con.close()
+    return merged_dir
+
+
+def commit_p2_cache_dir(merged_dir: Path, cache_dir: Path) -> None:
+    """Atomically promote staged ``merged_dir`` Parquet files into durable ``cache_dir``."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("player_profiles.parquet", "lineups.parquet"):
+        src = merged_dir / fname
+        if not src.is_file():
+            continue
+        dst = cache_dir / fname
+        tmp = cache_dir / f".{fname}.tmp.{os.getpid()}"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
 
 
 def _compute_touched_scope(
@@ -249,6 +350,7 @@ def build_incremental_resolve_fn(
     input_manifest: InputSliceManifest,
     config: DailySliceConfig | None = None,
     spill_dir: Path | None = None,
+    p2_cache_dir: Path | None = None,
     skip_if_unchanged: bool = True,
     force_resolve: bool = False,
     summary_holder: dict[str, Any] | None = None,
@@ -386,6 +488,21 @@ def build_incremental_resolve_fn(
         else:
             summary.stages["p2"] = {"skipped": True, "reason": "no_lineup_rows"}
 
+        # Build a non-mutating merged P2 enrichment dir so incremental TM matching & P4a role links
+        # still see full DOB / team-season / shirt history for players older than lookback_days.
+        p2_enrich_dir = p2_dir
+        if client is not None and p2_cache_dir is not None:
+            merged_candidate = slice_dir / "p2_merged"
+            p2_enrich_dir = _merge_p2_cache_parquet(
+                prev_cache_dir=p2_cache_dir,
+                curr_p2_dir=p2_dir,
+                merged_dir=merged_candidate,
+            )
+            if summary_holder is not None:
+                summary_holder["p2_merged_dir"] = str(merged_candidate)
+            if (p2_enrich_dir / "player_profiles.parquet").is_file():
+                p2_profiles = load_player_profiles(p2_enrich_dir)
+
         # ------------------------------------------------------------------
         # Stage 3: P3 Asymmetric (ClubElo + Transfermarkt players)
         # ------------------------------------------------------------------
@@ -394,10 +511,9 @@ def build_incremental_resolve_fn(
             summary.extracted_counts["p3"] = extract_p3_asymmetric_live(
                 client,
                 store,
-                p2_dir,
+                p2_enrich_dir,
                 p3_dir,
                 cfg,
-                target_team_entity_ids=touched_teams,
             )
         else:
             p3_dir = _resolve_stage_dir(slice_dir, "p3", ("clubelo_clubs.parquet", "tm_players.parquet"))
@@ -433,7 +549,7 @@ def build_incremental_resolve_fn(
                 touched_teams,
             )
             if sel_players:
-                canon_clusters = build_canon_player_clusters_from_slice(store, p2_dir, heights)
+                canon_clusters = build_canon_player_clusters_from_slice(store, p2_enrich_dir, heights)
                 reep_p3 = None
                 if cfg.use_reep_evidence:
                     allowed_refs = {("transfermarkt", str(p.player_id)) for p in sel_players}
@@ -514,7 +630,7 @@ def build_incremental_resolve_fn(
             p4a_data = load_p4a_slice(p4a_dir)
             role_players = load_player_candidates_for_role_link(
                 store,
-                p2_slice_dir=p2_dir if p2_dir.is_dir() else None,
+                p2_slice_dir=p2_enrich_dir if p2_enrich_dir.is_dir() else None,
                 p3_slice_dir=p3_dir if p3_dir.is_dir() else None,
             )
             reep_ref = (

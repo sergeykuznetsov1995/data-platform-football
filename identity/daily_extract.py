@@ -8,6 +8,7 @@ all joins, matching, and clustering run locally in Python + DuckDB.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import defaultdict
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from identity.trino_client import TrinoQueryClient
 from scrapers.base.atomic_state import atomic_write_json
 
 MSK = ZoneInfo("Europe/Moscow")
+_LOG = logging.getLogger(__name__)
 
 # Curated competition scopes aligned with identity/backbone_extract.py.
 SOFASCORE_COMP_IDS: tuple[str, ...] = (
@@ -347,7 +349,13 @@ def _write_typed_parquet(rows: list[dict[str, Any]], path: Path, schema_key: str
         arrays = []
         for f in schema:
             if f.name in table.column_names:
-                arrays.append(table[f.name])
+                col = table[f.name]
+                if pa.types.is_null(col.type):
+                    arrays.append(pa.nulls(table.num_rows, type=f.type))
+                elif col.type != f.type:
+                    arrays.append(col.cast(f.type))
+                else:
+                    arrays.append(col)
             else:
                 arrays.append(pa.nulls(table.num_rows, type=f.type))
         table = pa.Table.from_arrays(arrays, names=[f.name for f in schema])
@@ -370,8 +378,12 @@ def _resolve_iceberg_snapshot_id(
         )
         if snap is not None and str(snap).strip():
             return str(snap).strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning(
+            "Falling back to deterministic key_hash snapshot_id for silver.%s: %s",
+            physical_table,
+            exc,
+        )
     return f"sha256:{fallback_key_hash[:16]}"
 
 
@@ -1163,38 +1175,39 @@ def extract_p2_players_live(
         return team_eid_map.get((src, str(raw_tid)))
 
     # 1. SofaScore
+    ss_seasons = _sql_str_tuple(_validate_tokens(config.sofascore_seasons, "sofascore_seasons"))
     ss_mids = mids_by_src.get("sofascore", [])
     if ss_mids:
         ss_l_rows = client.query_batched(
-            """
+            f"""
             SELECT match_id, team_id, team_side, player_id, player_name, position,
                    shirt_number, jersey_number, is_starter, is_unused_substitute,
                    is_substitute, participation_status
             FROM iceberg.silver.sofascore_match_lineups
-            WHERE bronze_season IN ('2425','2526','2627')
-              AND match_id IN {in_list}
+            WHERE bronze_season IN {ss_seasons}
+              AND match_id IN {{in_list}}
             """,
             ss_mids,
             ["mid", "tid", "side", "pid", "pname", "pos", "shirt", "jersey", "starter", "unused", "issub", "pstatus"],
             is_int=True,
         )
         ss_s_rows = client.query_batched(
-            """
+            f"""
             SELECT match_id, player_id, minutes_played, goals, goal_assist, own_goals
             FROM iceberg.silver.sofascore_match_player_stats
-            WHERE bronze_season IN ('2425','2526','2627')
-              AND match_id IN {in_list}
+            WHERE bronze_season IN {ss_seasons}
+              AND match_id IN {{in_list}}
             """,
             ss_mids,
             ["mid", "pid", "mins", "goals", "assists", "og"],
             is_int=True,
         )
         ss_i_rows = client.query_batched(
-            """
+            f"""
             SELECT match_id, incident_type, minute, player_id, player_in_id, player_out_id, assist1_id
             FROM iceberg.silver.sofascore_match_incidents
-            WHERE bronze_season IN ('2425','2526','2627')
-              AND match_id IN {in_list}
+            WHERE bronze_season IN {ss_seasons}
+              AND match_id IN {{in_list}}
             """,
             ss_mids,
             ["mid", "itype", "min", "pid", "pin", "pout", "aid"],
@@ -1489,28 +1502,29 @@ def extract_p2_players_live(
             })
 
     # 4. ESPN
+    es_years = _sql_int_tuple(config.espn_season_years)
     es_mids = mids_by_src.get("espn", [])
     if es_mids:
         es_l_rows = client.query_batched(
-            """
+            f"""
             SELECT event_id, team_id, side, athlete_id, player_name, jersey_number,
                    position, starter, subbed_in, subbed_out, sub_in_minute, sub_out_minute,
                    total_goals, goal_assists, own_goals, yellow_cards, red_cards
             FROM iceberg.silver.espn_match_lineups
-            WHERE season_year IN (2024, 2025, 2026)
-              AND event_id IN {in_list}
+            WHERE season_year IN {es_years}
+              AND event_id IN {{in_list}}
             """,
             es_mids,
             ["mid", "tid", "side", "pid", "pname", "shirt", "pos", "starter", "subin_f", "subout_f", "subin", "subout", "goals", "assists", "og", "yc", "rc"],
             is_int=True,
         )
         es_e_rows = client.query_batched(
-            """
+            f"""
             SELECT event_id, minute, primary_athlete_id, secondary_athlete_id,
                    scoring_play, red_card, yellow_card
             FROM iceberg.silver.espn_match_events
-            WHERE season_year IN (2024, 2025, 2026)
-              AND event_id IN {in_list}
+            WHERE season_year IN {es_years}
+              AND event_id IN {{in_list}}
               AND (scoring_play = true OR red_card = true OR yellow_card = true)
             """,
             es_mids,
@@ -1736,10 +1750,8 @@ def extract_p3_asymmetric_live(
     p2_slice_dir: Path,
     out_dir: Path,
     config: DailySliceConfig,
-    *,
-    target_team_entity_ids: set[str] | None = None,
 ) -> dict[str, int]:
-    """Extract ClubElo + Transfermarkt + P2 heights slice via Trino DBAPI using open store."""
+    """Extract ClubElo + Transfermarkt + P2 heights slice via bounded streaming Trino DBAPI."""
     out_dir.mkdir(parents=True, exist_ok=True)
     con = store.con
 
@@ -1837,62 +1849,68 @@ def extract_p3_asymmetric_live(
                 "season_format", "start_date", "end_date", "edition_end_date",
             ],
         )
-        all_tm_players = client.query_dicts(
-            """
-            SELECT player_id, player_slug, player_name, position, dob, age, height_cm,
-                   nationality, latest_competition_id, latest_edition_id, latest_season_slug,
-                   latest_club_id, latest_club_name
-            FROM iceberg.silver.transfermarkt_players
-            """,
-            [
-                "player_id", "player_slug", "player_name", "position", "dob", "age",
-                "height_cm", "nationality", "latest_competition_id", "latest_edition_id",
-                "latest_season_slug", "latest_club_id", "latest_club_name",
-            ],
-        )
-        all_tm_squads = client.query_dicts(
-            """
-            SELECT competition_id, edition_id, club_id, player_id, season_slug, club_name,
-                   player_name, shirt_number, joined_at, signed_from_club_id, is_on_loan,
-                   loan_from_club_id, loan_from_club_name, loan_until, nationality_secondary
-            FROM iceberg.silver.transfermarkt_squad_memberships
-            """,
-            [
-                "competition_id", "edition_id", "club_id", "player_id", "season_slug",
-                "club_name", "player_name", "shirt_number", "joined_at",
-                "signed_from_club_id", "is_on_loan", "loan_from_club_id",
-                "loan_from_club_name", "loan_until", "nationality_secondary",
-            ],
-        )
-        all_tm_transfers = client.query_dicts(
-            """
-            SELECT transfer_id, player_id, transfer_date, event_season, from_club_id,
-                   from_club_name, from_is_special, to_club_id, to_club_name,
-                   to_is_special, fee_kind, is_loan_end, is_upcoming
-            FROM iceberg.silver.transfermarkt_transfer_events
-            """,
-            [
-                "transfer_id", "player_id", "transfer_date", "event_season", "from_club_id",
-                "from_club_name", "from_is_special", "to_club_id", "to_club_name",
-                "to_is_special", "fee_kind", "is_loan_end", "is_upcoming",
-            ],
-        )
 
-        # Restrict club set to active P1 TM clubs for squad/transfer pulls.
+        # Scope squads/transfers in Trino by active P1 TM clubs to stay well inside 6 GB RAM.
+        tm_club_id_strs = [str(cid) for cid in tm_club_ids]
+        squad_cols = [
+            "competition_id", "edition_id", "club_id", "player_id", "season_slug",
+            "club_name", "player_name", "shirt_number", "joined_at",
+            "signed_from_club_id", "is_on_loan", "loan_from_club_id",
+            "loan_from_club_name", "loan_until", "nationality_secondary",
+        ]
+        transfer_cols = [
+            "transfer_id", "player_id", "transfer_date", "event_season", "from_club_id",
+            "from_club_name", "from_is_special", "to_club_id", "to_club_name",
+            "to_is_special", "fee_kind", "is_loan_end", "is_upcoming",
+        ]
+        tm_player_cols = [
+            "player_id", "player_slug", "player_name", "position", "dob", "age",
+            "height_cm", "nationality", "latest_competition_id", "latest_edition_id",
+            "latest_season_slug", "latest_club_id", "latest_club_name",
+        ]
+
         scoped_club_set = set(tm_club_ids)
-
         scoped_tm_pids: set[int] = set()
-        for r in all_tm_squads:
-            cid = _to_int(r.get("club_id"))
-            pid = _to_int(r.get("player_id"))
-            if cid in scoped_club_set and pid is not None:
-                scoped_tm_pids.add(pid)
-        for r in all_tm_transfers:
-            fc = _to_int(r.get("from_club_id"))
-            tc = _to_int(r.get("to_club_id"))
-            pid = _to_int(r.get("player_id"))
-            if pid is not None and (fc in scoped_club_set or tc in scoped_club_set):
-                scoped_tm_pids.add(pid)
+        tm_squads: list[dict[str, Any]] = []
+        tm_transfers: list[dict[str, Any]] = []
+        if tm_club_id_strs:
+            tm_squads = client.query_batched(
+                """
+                SELECT competition_id, edition_id, club_id, player_id, season_slug, club_name,
+                       player_name, shirt_number, joined_at, signed_from_club_id, is_on_loan,
+                       loan_from_club_id, loan_from_club_name, loan_until, nationality_secondary
+                FROM iceberg.silver.transfermarkt_squad_memberships
+                WHERE club_id IN {in_list}
+                """,
+                tm_club_id_strs,
+                squad_cols,
+                is_int=True,
+                batch_size=500,
+            )
+            for r in tm_squads:
+                pid = _to_int(r.get("player_id"))
+                if pid is not None and _to_int(r.get("club_id")) in scoped_club_set:
+                    scoped_tm_pids.add(pid)
+
+            tm_transfers = client.query_batched(
+                """
+                SELECT transfer_id, player_id, transfer_date, event_season, from_club_id,
+                       from_club_name, from_is_special, to_club_id, to_club_name,
+                       to_is_special, fee_kind, is_loan_end, is_upcoming
+                FROM iceberg.silver.transfermarkt_transfer_events
+                WHERE from_club_id IN {in_list} OR to_club_id IN {in_list}
+                """,
+                tm_club_id_strs,
+                transfer_cols,
+                is_int=True,
+                batch_size=400,
+            )
+            for r in tm_transfers:
+                pid = _to_int(r.get("player_id"))
+                fc = _to_int(r.get("from_club_id"))
+                tc = _to_int(r.get("to_club_id"))
+                if pid is not None and (fc in scoped_club_set or tc in scoped_club_set):
+                    scoped_tm_pids.add(pid)
 
         p2_dob_surnames: set[tuple[str, str]] = set()
         prof_path = p2_slice_dir / "player_profiles.parquet"
@@ -1916,24 +1934,103 @@ def extract_p3_asymmetric_live(
             finally:
                 con_tmp.close()
 
+        # Stream transfermarkt_players in bounded chunks instead of buffering the whole table.
+        extra_tm_pids: set[int] = set()
         tm_dup_groups: dict[tuple[str, str], list[int]] = defaultdict(list)
-        for r in all_tm_players:
-            pid = _to_int(r.get("player_id"))
-            dob_s = str(r.get("dob") or "")[:10]
-            nm_s = str(r.get("player_name") or "").strip().lower()
-            if pid is None or len(dob_s) < 10 or dob_s.endswith("-01-01") or not nm_s:
-                continue
-            tm_dup_groups[(nm_s, dob_s)].append(pid)
-            toks = parse_person_name(nm_s).core_tokens
-            if toks and (dob_s, toks[-1]) in p2_dob_surnames:
-                scoped_tm_pids.add(pid)
+        tm_players_by_id: dict[int, dict[str, Any]] = {}
+        tm_player_sql = """
+            SELECT player_id, player_slug, player_name, position, dob, age, height_cm,
+                   nationality, latest_competition_id, latest_edition_id, latest_season_slug,
+                   latest_club_id, latest_club_name
+            FROM iceberg.silver.transfermarkt_players
+        """
+        for batch in client.iter_dicts(tm_player_sql, tm_player_cols, batch_size=25_000):
+            for r in batch:
+                pid = _to_int(r.get("player_id"))
+                if pid is None:
+                    continue
+                keep = pid in scoped_tm_pids
+                dob_s = str(r.get("dob") or "")[:10]
+                nm_s = str(r.get("player_name") or "").strip().lower()
+                if len(dob_s) >= 10 and not dob_s.endswith("-01-01") and nm_s:
+                    tm_dup_groups[(nm_s, dob_s)].append(pid)
+                    toks = parse_person_name(nm_s).core_tokens
+                    if toks and (dob_s, toks[-1]) in p2_dob_surnames:
+                        extra_tm_pids.add(pid)
+                        keep = True
+                if keep:
+                    tm_players_by_id[pid] = r
+
         for pids_g in tm_dup_groups.values():
             if len(pids_g) > 1:
-                scoped_tm_pids.update(pids_g)
+                extra_tm_pids.update(pids_g)
+        del tm_dup_groups
 
-        tm_players = [r for r in all_tm_players if _to_int(r.get("player_id")) in scoped_tm_pids]
-        tm_squads = [r for r in all_tm_squads if _to_int(r.get("player_id")) in scoped_tm_pids]
-        tm_transfers = [r for r in all_tm_transfers if _to_int(r.get("player_id")) in scoped_tm_pids]
+        missing_extra = sorted(extra_tm_pids - set(tm_players_by_id.keys()))
+        if missing_extra:
+            for r in client.query_batched(
+                """
+                SELECT player_id, player_slug, player_name, position, dob, age, height_cm,
+                       nationality, latest_competition_id, latest_edition_id, latest_season_slug,
+                       latest_club_id, latest_club_name
+                FROM iceberg.silver.transfermarkt_players
+                WHERE player_id IN {in_list}
+                """,
+                [str(p) for p in missing_extra],
+                tm_player_cols,
+                is_int=True,
+                batch_size=800,
+            ):
+                pid = _to_int(r.get("player_id"))
+                if pid is not None:
+                    tm_players_by_id[pid] = r
+
+        # Fetch squads/transfers for DOB-matched or within-source-duplicate players not on club filter.
+        extra_only_ids = sorted(extra_tm_pids - scoped_tm_pids)
+        if extra_only_ids:
+            seen_sq = {
+                (str(r.get("competition_id")), str(r.get("edition_id")), str(r.get("club_id")), str(r.get("player_id")))
+                for r in tm_squads
+            }
+            for r in client.query_batched(
+                """
+                SELECT competition_id, edition_id, club_id, player_id, season_slug, club_name,
+                       player_name, shirt_number, joined_at, signed_from_club_id, is_on_loan,
+                       loan_from_club_id, loan_from_club_name, loan_until, nationality_secondary
+                FROM iceberg.silver.transfermarkt_squad_memberships
+                WHERE player_id IN {in_list}
+                """,
+                [str(p) for p in extra_only_ids],
+                squad_cols,
+                is_int=True,
+                batch_size=800,
+            ):
+                dk = (str(r.get("competition_id")), str(r.get("edition_id")), str(r.get("club_id")), str(r.get("player_id")))
+                if dk not in seen_sq:
+                    seen_sq.add(dk)
+                    tm_squads.append(r)
+
+            seen_tr = {str(r.get("transfer_id")) for r in tm_transfers}
+            for r in client.query_batched(
+                """
+                SELECT transfer_id, player_id, transfer_date, event_season, from_club_id,
+                       from_club_name, from_is_special, to_club_id, to_club_name,
+                       to_is_special, fee_kind, is_loan_end, is_upcoming
+                FROM iceberg.silver.transfermarkt_transfer_events
+                WHERE player_id IN {in_list}
+                """,
+                [str(p) for p in extra_only_ids],
+                transfer_cols,
+                is_int=True,
+                batch_size=800,
+            ):
+                tid = str(r.get("transfer_id"))
+                if tid not in seen_tr:
+                    seen_tr.add(tid)
+                    tm_transfers.append(r)
+
+        tm_players = [tm_players_by_id[pid] for pid in sorted(tm_players_by_id)]
+        del tm_players_by_id, scoped_tm_pids, extra_tm_pids
 
         heights: list[dict[str, Any]] = []
         for src, sql in (
@@ -1944,14 +2041,15 @@ def extract_p3_asymmetric_live(
             src_set = p2_ids_by_src.get(src, set())
             if not src_set:
                 continue
-            for r in client.query_dicts(sql, ["player_id", "height_cm"]):
-                sid = str(r["player_id"])
-                if sid in src_set:
-                    heights.append({
-                        "source_system": src,
-                        "source_player_id": sid,
-                        "height_cm": _to_int(r["height_cm"]),
-                    })
+            for batch in client.iter_dicts(sql, ["player_id", "height_cm"], batch_size=25_000):
+                for r in batch:
+                    sid = str(r["player_id"])
+                    if sid in src_set:
+                        heights.append({
+                            "source_system": src,
+                            "source_player_id": sid,
+                            "height_cm": _to_int(r["height_cm"]),
+                        })
     else:
         tm_editions, tm_players, tm_squads, tm_transfers, heights = [], [], [], [], []
 

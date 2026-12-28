@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from identity.daily_extract import DailySliceConfig, extract_p1_backbone_live
+from identity.daily_extract import DailySliceConfig, capture_live_input_manifest, extract_p1_backbone_live
 from identity.daily_runner import main as runner_main
 from identity.ids import EntityType, SourceRefKey
 from identity.lifecycle import apply_manual_override
@@ -44,6 +44,9 @@ class _World:
     fotmob_match_ids: list[str] = field(default_factory=lambda: [str(9000 + i) for i in range(20)])
     extra_match_day2: bool = False
     extra_player_day2: bool = False
+    extra_tm_day2: bool = False
+    seen_sql: list[str] = field(default_factory=list)
+    conn_closed_count: int = 0
 
 
 def _match_in_list(sql: str) -> set[str] | None:
@@ -89,10 +92,11 @@ def _make_fake_trino_conn(world: _World):
             return _Cursor()
 
         def close(self) -> None:
-            pass
+            world.conn_closed_count += 1
 
     def _route(sql: str) -> list[tuple[Any, ...]]:
         s = " ".join(sql.split())
+        world.seen_sql.append(s)
 
         if "system.runtime.queries" in s:
             return list(world.runtime_queries)
@@ -231,8 +235,10 @@ def _make_fake_trino_conn(world: _World):
 
         # --- P2 Players ---
         if "FROM iceberg.silver.sofascore_match_lineups" in s:
+            # 90103 (Martin Odegaard) only appears in the older match 10001 (>14 days before Day 2!)
             rows = [
                 ("10001", "42", "home", "90101", "Bukayo Saka", "F", 7, 7, True, False, False, "started"),
+                ("10001", "42", "home", "90103", "Martin Odegaard", "M", 8, 8, True, False, False, "started"),
             ]
             if world.extra_match_day2:
                 rows.append(("10002", "42", "away", "90101", "Bukayo Saka", "F", 7, 7, True, False, False, "started"))
@@ -240,17 +246,21 @@ def _make_fake_trino_conn(world: _World):
                     rows.append(("10002", "38", "home", "90102", "Cole Palmer", "M", 20, 20, True, False, False, "started"))
             return rows
         if "FROM iceberg.silver.sofascore_match_player_stats" in s:
-            return [("10001", "90101", 90, 1, 0, 0)]
+            return [("10001", "90101", 90, 1, 0, 0), ("10001", "90103", 90, 0, 1, 0)]
         if "FROM iceberg.silver.sofascore_match_incidents" in s:
             return []
         if "FROM iceberg.silver.sofascore_player_profiles" in s and "manager_id" not in s and "height_cm" not in s:
-            rows = [("90101", "Bukayo Saka", "2001-09-05", "M", "ENG", "GB")]
+            rows = [
+                ("90101", "Bukayo Saka", "2001-09-05", "M", "ENG", "GB"),
+                ("90103", "Martin Odegaard", "1998-12-17", "M", "NOR", "NO"),
+            ]
             if world.extra_player_day2:
                 rows.append(("90102", "Cole Palmer", "2002-05-06", "M", "ENG", "GB"))
             return rows
         if "FROM iceberg.silver.fotmob_match_lineups" in s:
             rows = [
                 ("9000", "9825", "home", "5001", None, "223340", "Bukayo Saka", 7, "87", 87, "starter", 25, "ENG", None, None),
+                ("9000", "9825", "home", "5002", None, "184029", "Martin Odegaard", 8, "75", 75, "starter", 27, "NOR", None, None),
             ]
             if world.extra_match_day2:
                 rows.append(("9001", "9825", "away", "5001", None, "223340", "Bukayo Saka", 7, "87", 87, "starter", 25, "ENG", None, None))
@@ -260,7 +270,10 @@ def _make_fake_trino_conn(world: _World):
         if "FROM iceberg.silver.fotmob_match_events" in s:
             return []
         if "FROM iceberg.silver.fotmob_players" in s and "height_cm" not in s:
-            rows = [("5001", "Bukayo Saka", "2001-09-05", "male", "ENG")]
+            rows = [
+                ("5001", "Bukayo Saka", "2001-09-05", "male", "ENG"),
+                ("5002", "Martin Odegaard", "1998-12-17", "male", "NOR"),
+            ]
             if world.extra_player_day2:
                 rows.append(("5003", "Cole Palmer", "2002-05-06", "male", "ENG"))
             return rows
@@ -284,13 +297,26 @@ def _make_fake_trino_conn(world: _World):
         if "FROM iceberg.silver.transfermarkt_competition_editions" in s and "edition_label" in s:
             return [("GB1", "2025", "25/26", "2025-26", "split_year", "2025-08-01", "2026-05-31", "2026-05-31")]
         if "FROM iceberg.silver.transfermarkt_players" in s:
-            return [
+            rows = [
                 (433177, "bukayo-saka", "Bukayo Saka", "Right Winger", "2001-09-05", 25, 178, "England", "GB1", "2025", "2025-26", 11, "Arsenal FC"),
             ]
+            if world.extra_tm_day2:
+                rows.append(
+                    (316264, "martin-odegaard", "Martin Odegaard", "Attacking Midfield", "1998-12-17", 27, 178, "Norway", "GB1", "2025", "2025-26", 11, "Arsenal FC")
+                )
+            in_ids = _match_in_list(s)
+            if in_ids is not None:
+                rows = [r for r in rows if str(r[0]) in in_ids]
+            return rows
         if "FROM iceberg.silver.transfermarkt_squad_memberships" in s and "shirt_number" in s:
-            return [
+            rows = [
                 ("GB1", "2025", 11, 433177, "2025-26", "Arsenal FC", "Bukayo Saka", 7, "2019-07-01", None, False, None, None, None, None),
             ]
+            if world.extra_tm_day2:
+                rows.append(
+                    ("GB1", "2025", 11, 316264, "2025-26", "Arsenal FC", "Martin Odegaard", 8, "2021-08-20", None, False, None, None, None, None)
+                )
+            return rows
         if "FROM iceberg.silver.transfermarkt_transfer_events" in s:
             return []
         if "height_cm FROM iceberg.silver." in s:
@@ -404,17 +430,20 @@ def test_live_incremental_lifecycle_replay_stale_guards_and_override(tmp_path: P
             )
             assert ov.decision_id
 
-        # 4. Day 2 incremental update: +1 match, +1 player, -1 fotmob match (5% <= threshold)
+        # 4. Day 2 incremental update: +1 match, +1 player, +1 new TM player matching
+        # an existing Day 1 P2 player older than lookback_days (Odegaard), -1 fotmob match (5%)
         world.snapshot_ids["sofascore_matches"] = "1002"
         world.snapshot_ids["whoscored_matches"] = "2002"
         world.fotmob_match_ids = [m for m in world.fotmob_match_ids if m != "9000"]
         world.extra_match_day2 = True
         world.extra_player_day2 = True
+        world.extra_tm_day2 = True
         assert runner_main(_base_cli_args(tmp_path, "day2", "v2", "--live-extract")) == 0
         r4 = json.loads(capsys.readouterr().out)
         assert r4["circuit_breaker"]["ok"] is True
         assert r4["view_invariants"]["all_ok"] is True
         assert r4["staled_missing_refs"] == 1
+        assert r4["resolver"]["stages"]["p3_tm"]["tm_players_selected"] == 1
 
         with IdentityStore(state_db) as st:
             # Disappeared fotmob match 9000 is stale, entity is NOT deleted
@@ -433,18 +462,70 @@ def test_live_incremental_lifecycle_replay_stale_guards_and_override(tmp_path: P
                 "SELECT entity_id FROM source_ref_current WHERE source_system='sofascore' AND source_id='90102'"
             ).fetchone()
             assert new_p is not None
+            # New Day 2 TM player (Odegaard, 316264) linked to existing Day 1 P2 player (90103) via _p2_cache!
+            ode_ss_eid = st.con.execute(
+                "SELECT entity_id FROM source_ref_current WHERE source_system='sofascore' AND source_id='90103'"
+            ).fetchone()[0]
+            ode_tm_eid = st.con.execute(
+                "SELECT entity_id FROM source_ref_current WHERE source_system='transfermarkt' AND source_id='316264'"
+            ).fetchone()[0]
+            assert ode_tm_eid == ode_ss_eid
+
+        # Verify bounded FotMob since_date predicate & P2 dynamic config predicates were used
+        assert any("CAST(kickoff_utc AS DATE) >= DATE '2025-03-01'" in q for q in world.seen_sql)
+        assert any("bronze_season IN ('2526','2627')" in q and "sofascore_match_lineups" in q for q in world.seen_sql)
+        assert any("season_year IN (2025,2026)" in q and "espn_match_lineups" in q for q in world.seen_sql)
+
+        # Verify rolling _p2_cache persisted Odegaard & Saka profiles
+        assert (tmp_path / "slices" / "_p2_cache" / "player_profiles.parquet").is_file()
+        assert (tmp_path / "slices" / "_p2_cache" / "lineups.parquet").is_file()
 
         # 5. Completeness guard: shrink fotmob_matches by 25% (>5%) -> abort without mutation
         world.fotmob_match_ids = world.fotmob_match_ids[:14]
         with pytest.raises(InputCompletenessError):
             runner_main(_base_cli_args(tmp_path, "day3_shrink", "v3", "--live-extract"))
 
-        # 6. Active Silver rebuild guard: running src_fotmob write -> abort before extraction
+        # 6. Active Silver rebuild guard: running src_fotmob write -> abort before extraction & close conn
+        closed_before = world.conn_closed_count
         world.runtime_queries = [
             ("src_fotmob", "CREATE OR REPLACE TABLE iceberg.silver.fotmob_matches AS SELECT 1")
         ]
         with pytest.raises(SilverRebuildInProgressError, match="fotmob"):
             runner_main(_base_cli_args(tmp_path, "day3_busy", "v3", "--live-extract"))
+        assert world.conn_closed_count == closed_before + 1
+
+
+def test_capture_live_manifest_covered_namespaces_and_deterministic_ids(tmp_path: Path):
+    world = _World()
+    with TrinoQueryClient(_make_fake_trino_conn(world)) as client:
+        bundle = capture_live_input_manifest(
+            client,
+            slice_dir=tmp_path / "m",
+            run_id="r1",
+            identity_version="v1",
+            config=DailySliceConfig(sofascore_seasons=("2728",), espn_season_years=(2027,)),
+        )
+    # Exact 9 Stage 2 keys
+    assert set(bundle.manifest.tables.keys()) == {
+        "fotmob_matches",
+        "fotmob_competitions",
+        "fotmob_players",
+        "sofascore_matches_2526_2627",
+        "whoscored_matches",
+        "espn_matches_2025_2026",
+        "fbref_matches_2526_2627",
+        "clubelo_club",
+        "transfermarkt_clubs",
+    }
+    # Only unfiltered primary global tables in covered_namespaces_keys (never players/clubs)
+    assert set(bundle.covered_namespaces_keys.keys()) == {
+        ("fotmob", "match_id", "global"),
+        ("fotmob", "competition_id", "global"),
+        ("whoscored", "game_id", "global"),
+    }
+    # Dynamic season config propagated
+    assert any("bronze_season IN ('2728')" in q for q in world.seen_sql)
+    assert any("season_year IN (2027)" in q for q in world.seen_sql)
 
 
 def test_offline_slice_dir_parquet_resolution_without_trino(tmp_path: Path, capsys):

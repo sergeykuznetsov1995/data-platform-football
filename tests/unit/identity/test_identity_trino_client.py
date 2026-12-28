@@ -175,6 +175,12 @@ def test_trino_query_client_helpers_and_rebuild_probe():
                 ("airflow", "-- create report\nSELECT * FROM iceberg.silver.espn_matches"),
                 # Active CTE INSERT into whoscored silver table -> must flag whoscored
                 ("airflow", "WITH x AS (SELECT 1) INSERT INTO iceberg.silver.whoscored_matches SELECT * FROM x"),
+                # Read-only CTE mentioning 'delete' inside a string literal -> must NOT flag clubelo
+                ("airflow", "WITH x AS (SELECT * FROM iceberg.silver.clubelo_club WHERE status = 'delete') SELECT * FROM x"),
+                # Gold write reading FROM silver.fbref_matches -> must NOT flag fbref
+                ("airflow", "CREATE TABLE iceberg.gold.summary AS SELECT * FROM iceberg.silver.fbref_matches"),
+                # Read-only SELECT with string literal 'merge' -> must NOT flag transfermarkt
+                ("airflow", "SELECT * FROM iceberg.silver.transfermarkt_clubs WHERE note = 'merge'"),
             ]
         return []
 
@@ -190,6 +196,8 @@ def test_trino_query_client_helpers_and_rebuild_probe():
                 "empty": None,
             }
         ]
+        streamed = list(client.iter_dicts("SELECT * FROM demo_tbl", ("id", "d", "ts", "flag", "empty"), batch_size=1))
+        assert len(streamed) == 1 and streamed[0][0]["id"] == 1
 
         batched = client.query_batched(
             "SELECT id, name FROM t WHERE id IN {in_list}",

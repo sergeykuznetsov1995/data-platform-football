@@ -30,13 +30,22 @@ SILVER_SOURCES: tuple[str, ...] = (
 )
 
 _SQL_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\n]*", re.DOTALL)
+_SQL_STRING_LITERAL_RE = re.compile(r"'(?:''|[^'])*'")
 _WRITE_DDL_DML_RE = re.compile(
     r"^\s*(?:create|insert|delete|merge|drop|alter|update|truncate)\b"
     r"|^\s*with\b.*\b(?:insert|delete|merge|update)\b",
     re.IGNORECASE | re.DOTALL,
 )
-_SILVER_TARGET_RE = re.compile(
-    r"\b(?:iceberg\.)?silver\.([a-z][a-z0-9_]*)",
+_SILVER_WRITE_TARGET_RE = re.compile(
+    r"\b(?:create(?:\s+or\s+replace)?\s+(?:table|view)"
+    r"|insert\s+into"
+    r"|delete\s+from"
+    r"|merge\s+into"
+    r"|drop\s+(?:table|view)(?:\s+if\s+exists)?"
+    r"|alter\s+(?:table|view)"
+    r"|update"
+    r"|truncate(?:\s+table)?)"
+    r"\s+(?:iceberg\.)?silver\.([a-z][a-z0-9_]*)",
     re.IGNORECASE,
 )
 _PROBE_MARKER = "/* identity_silver_rebuild_probe */"
@@ -246,16 +255,15 @@ class TrinoQueryClient:
         if self._close_on_exit:
             self.close()
 
-    def query_dicts(
+    def iter_dicts(
         self,
         sql: str,
         cols: Sequence[str],
         *,
-        batch_size: int = 50_000,
-    ) -> list[dict[str, Any]]:
-        """Execute ``sql`` and stream rows as dicts mapped by ``cols``."""
+        batch_size: int = 25_000,
+    ):
+        """Stream rows from ``sql`` in bounded batches as dicts mapped by ``cols``."""
         cur = self.conn.cursor()
-        out: list[dict[str, Any]] = []
         ncols = len(cols)
         try:
             cur.execute(sql)
@@ -263,15 +271,29 @@ class TrinoQueryClient:
                 batch = cur.fetchmany(batch_size)
                 if not batch:
                     break
+                out: list[dict[str, Any]] = []
                 for row in batch:
                     if len(row) != ncols:
                         raise ValueError(
                             f"Expected {ncols} columns for {list(cols)!r}, got {len(row)}"
                         )
                     out.append({c: _normalize_cell(v) for c, v in zip(cols, row)})
-            return out
+                yield out
         finally:
             cur.close()
+
+    def query_dicts(
+        self,
+        sql: str,
+        cols: Sequence[str],
+        *,
+        batch_size: int = 50_000,
+    ) -> list[dict[str, Any]]:
+        """Execute ``sql`` and collect rows as dicts mapped by ``cols``."""
+        out: list[dict[str, Any]] = []
+        for batch in self.iter_dicts(sql, cols, batch_size=batch_size):
+            out.extend(batch)
+        return out
 
     def query_batched(
         self,
@@ -340,26 +362,21 @@ class TrinoQueryClient:
         )
         rows = self.query_dicts(sql, ("user", "query"))
         for row in rows:
-            query_text = _SQL_COMMENT_RE.sub(" ", str(row.get("query") or "")).strip()
+            query_no_comments = _SQL_COMMENT_RE.sub(" ", str(row.get("query") or ""))
+            query_text = _SQL_STRING_LITERAL_RE.sub("''", query_no_comments).strip()
             if not query_text:
                 continue
-            # Only consider write statements targeting the silver schema.
+            # Only consider write statements whose target is the silver schema.
             if not _WRITE_DDL_DML_RE.search(query_text):
                 continue
-            targets = [m.group(1).lower() for m in _SILVER_TARGET_RE.finditer(query_text)]
-            if not targets:
+            write_targets = [m.group(1).lower() for m in _SILVER_WRITE_TARGET_RE.finditer(query_text)]
+            if not write_targets:
                 continue
 
             user = str(row.get("user") or "").strip().lower()
-            matched_any = False
             for src in SILVER_SOURCES:
                 if user == f"src_{src}":
                     status[src] = True
-                    matched_any = True
-                elif any(t.startswith(f"{src}_") or t == src for t in targets):
+                elif any(t.startswith(f"{src}_") or t == src for t in write_targets):
                     status[src] = True
-                    matched_any = True
-            # If a write targets a silver table whose name matches none of the 7 prefixes,
-            # leave per-source flags unchanged unless the user is explicitly src_<src>.
-            _ = matched_any
         return status

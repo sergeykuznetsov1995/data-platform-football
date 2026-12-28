@@ -29,6 +29,7 @@ from identity.daily_extract import (
 )
 from identity.daily_resolver import (
     build_incremental_resolve_fn,
+    commit_p2_cache_dir,
     slice_dir_has_parquet_data,
 )
 from identity.pipeline import (
@@ -255,6 +256,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         covered_sources: tuple[str, ...] = tuple(sorted(env_rebuilds.keys()))
         active_rebuilds: dict[str, bool] = dict(env_rebuilds)
         covered_namespaces_keys: dict[tuple[str, str, str], set[str]] | None = None
+        p2_cache_dir: Path | None = None
 
         if args.slice_dir:
             # Case A: offline pre-built slice directory
@@ -314,12 +316,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             client = TrinoQueryClient(trino_conn, close_on_exit=False)
             live_rebuilds = client.probe_active_silver_rebuilds()
             active_rebuilds = _merge_active_rebuilds(env_rebuilds, live_rebuilds)
-            covered_sources = SILVER_SOURCES
+            covered_sources = tuple(sorted(set(SILVER_SOURCES) | set(env_rebuilds.keys())))
             check_silver_rebuild_lock(covered_sources, active_rebuilds)
 
             slices_root = Path(args.slices_dir)
             slices_root.mkdir(parents=True, exist_ok=True)
             run_slice_dir = safe_join_under(slices_root, _sanitize_run_subdir(run_id))
+            p2_cache_dir = safe_join_under(slices_root, "_p2_cache")
 
             bundle = capture_live_input_manifest(
                 client,
@@ -336,6 +339,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 input_manifest=input_manifest,
                 config=slice_cfg,
                 spill_dir=Path(args.spill_dir),
+                p2_cache_dir=p2_cache_dir,
                 force_resolve=args.force_resolve,
                 summary_holder=resolver_summary_holder,
             )
@@ -351,6 +355,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             covered_namespaces_keys=covered_namespaces_keys,
             iceberg_writer=writer,
         )
+        # Promote rolling P2 profile/lineup cache strictly AFTER pipeline commit succeeded.
+        p2_merged_raw = resolver_summary_holder.get("p2_merged_dir")
+        if p2_cache_dir is not None and p2_merged_raw:
+            commit_p2_cache_dir(Path(str(p2_merged_raw)), p2_cache_dir)
     finally:
         if trino_conn is not None:
             trino_conn.close()
