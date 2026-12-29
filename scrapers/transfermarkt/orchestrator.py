@@ -340,6 +340,11 @@ def planned_urls(plan: CoreScopePlan) -> tuple[str, ...]:
     return tuple(request.url for request, _ in _requests(plan))
 
 
+def planned_requests(plan: CoreScopePlan) -> tuple[tuple[str, str], ...]:
+    """The run's ``(endpoint label, url)`` pairs, in fetch order."""
+    return tuple((request.label, request.url) for request, _ in _requests(plan))
+
+
 def _requests(plan: CoreScopePlan):
     """The run's requests: one scope is never replaced twice in a run.
 
