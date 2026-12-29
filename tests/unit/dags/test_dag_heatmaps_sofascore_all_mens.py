@@ -130,8 +130,8 @@ def test_prepare_and_validate_heatmaps_run(tmp_path: Path, monkeypatch):
     )
     assert default_envs[0]["HEATMAP_SCOPE"] == "all"
     assert default_envs[0]["HEATMAP_MAX_MATCHES"] == "2000"
-    assert default_envs[0]["HEATMAP_WORKERS"] == "3"
-    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "380"
+    assert default_envs[0]["HEATMAP_WORKERS"] == "1"
+    assert default_envs[0]["HEATMAP_RATE_LIMIT_PER_MINUTE"] == "180"
     assert default_envs[0]["HEATMAP_BUDGET_CAP_MB"] == "35"
     assert default_envs[0]["HEATMAP_FLUSH_MATCHES"] == "100"
 
