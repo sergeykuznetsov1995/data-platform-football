@@ -16,7 +16,7 @@ strata:
     min_auto_links_for_gate: 600
   women:
     description: "Women's domestic and international competitions."
-    gate_enabled: true
+    gate_enabled: false
     min_auto_links_for_gate: 600
 
 edge_case_tags:
@@ -108,3 +108,8 @@ competition_tier_overrides:
   "GER-Frauen-Bundesliga": {tier: 1, gender: female, age_group: senior, competition_type: league}
   "ESP-Liga F": {tier: 1, gender: female, age_group: senior, competition_type: league}
   "ENG-Premier League 2": {tier: 1, gender: male, age_group: u21, competition_type: league}
+  "RUS-Premier League": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "RUS-Premier League Playoff": {tier: 1, gender: male, age_group: senior, competition_type: league}
+  "RUS-First League": {tier: 2, gender: male, age_group: senior, competition_type: league}
+  "RUS-Russian Cup": {tier: 1, gender: male, age_group: senior, competition_type: cup}
+  "RUS-Russian Super Cup": {tier: 1, gender: male, age_group: senior, competition_type: super_cup}

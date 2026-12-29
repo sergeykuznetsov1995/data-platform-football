@@ -187,7 +187,7 @@ def restore_human_decisions_archive(
     require_manifest: bool = True,
     run_id: str = "restore_rebuild",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
 ) -> dict[str, int]:
     """Verify archive checksums, restore append-only human tables, and re-apply manual overrides."""
     manifest_path = safe_join_under(backup_dir, BACKUP_MANIFEST_NAME)
@@ -342,7 +342,7 @@ def import_review_decisions_csv(
     run_id: str = "manual_review",
     backup_dir: Path | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
 ) -> ReviewImportResult:
     """Import human review decisions from CSV into decision_log and manual_override idempotently."""
     with decisions_csv.open("r", encoding="utf-8", newline="") as fh:

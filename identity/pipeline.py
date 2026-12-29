@@ -114,7 +114,7 @@ class IncrementalPipelineConfig:
     stability_snapshot_path: Path | None = None
     lock_path: Path | None = None
     policy_version: str = "2026-12-26.1"
-    algorithm_version: str = "identity-p4b-0.1.0"
+    algorithm_version: str = "identity-p4b-0.2.0"
     memory_limit: str = "4GB"
     threads: int = 4
     max_row_drop_share: float = 0.05
@@ -183,10 +183,27 @@ def _read_latest_store_input_manifest(store: IdentityStore) -> dict[str, TableSl
     return out
 
 
+def _latest_store_algorithm_version(store: IdentityStore) -> str | None:
+    row = store.con.execute(
+        """
+        SELECT algorithm_version
+        FROM identity_manifest
+        WHERE table_role = 'input_silver'
+        ORDER BY created_at DESC, manifest_id DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    return str(row[0]) if row and row[0] is not None else None
+
+
 def _input_manifest_differs(
     prev: Mapping[str, TableSliceEntry],
     curr: InputSliceManifest,
+    *,
+    prev_algorithm_version: str | None = None,
 ) -> bool:
+    if prev_algorithm_version is not None and prev_algorithm_version != curr.algorithm_version:
+        return True
     if set(prev.keys()) != set(curr.tables.keys()):
         return True
     for name, c in curr.tables.items():
@@ -324,7 +341,11 @@ def run_incremental_pipeline(
                         input_manifest.tables,
                         max_drop_share=config.max_row_drop_share,
                     )
-                input_changed = _input_manifest_differs(prev_manifest, input_manifest)
+                input_changed = _input_manifest_differs(
+                    prev_manifest,
+                    input_manifest,
+                    prev_algorithm_version=_latest_store_algorithm_version(store),
+                )
 
                 pre_fp = compute_full_store_fingerprint(store)
                 pre_existing_active = int(

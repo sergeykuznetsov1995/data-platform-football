@@ -36,9 +36,14 @@ from identity.daily_extract import (
     extract_p3_asymmetric_live,
     extract_p4a_staff_venues_live,
 )
+from identity.lifecycle import has_active_female_scope, retire_female_scope
 from identity.managers import run_manager_resolution
 from identity.p4a_extract import load_p4a_slice, load_player_candidates_for_role_link
-from identity.pipeline import _input_manifest_differs, _read_latest_store_input_manifest
+from identity.pipeline import (
+    _input_manifest_differs,
+    _latest_store_algorithm_version,
+    _read_latest_store_input_manifest,
+)
 from identity.player_extract import iter_player_slice_by_season, load_player_profiles
 from identity.player_models import load_reep_player_bridge_index
 from identity.players import run_player_resolution
@@ -125,6 +130,7 @@ def _merge_p2_cache_parquet(
     prev_cache_dir: Path | None,
     curr_p2_dir: Path,
     merged_dir: Path,
+    exclude_female_scope: bool = True,
 ) -> Path:
     """Merge rolling P2 profile & lineup attributes without mutating ``prev_cache_dir``.
 
@@ -133,6 +139,17 @@ def _merge_p2_cache_parquet(
     predates ``incremental_lookback_days``.
     """
     merged_dir.mkdir(parents=True, exist_ok=True)
+    prof_filter = (
+        "AND LOWER(COALESCE(CAST(gender AS VARCHAR), '')) NOT IN ('female', 'f', 'w', 'women', 'woman')"
+        if exclude_female_scope
+        else ""
+    )
+    lin_filter = (
+        "AND LOWER(COALESCE(CAST(gender AS VARCHAR), '')) NOT IN ('female', 'f', 'w', 'women', 'woman') "
+        "AND LOWER(COALESCE(CAST(stratum AS VARCHAR), '')) <> 'women'"
+        if exclude_female_scope
+        else ""
+    )
     con = duckdb.connect(":memory:")
     try:
         # 1. player_profiles.parquet deduped by (source_system, source_player_id), preferring latest row.
@@ -163,6 +180,7 @@ def _merge_p2_cache_parquet(
                         FROM ({union_sql})
                     )
                     WHERE _dpf_rn = 1
+                      {prof_filter}
                     ORDER BY source_system, source_player_id
                 ) TO '{safe_out}' (FORMAT PARQUET)
                 """
@@ -199,6 +217,7 @@ def _merge_p2_cache_parquet(
                         FROM ({union_sql})
                     )
                     WHERE _dpf_rn = 1
+                      {lin_filter}
                     ORDER BY season_key, source_system, source_match_id
                 ) TO '{safe_out}' (FORMAT PARQUET)
                 """
@@ -245,12 +264,25 @@ def _compute_touched_scope(
         ).fetchall()
     }
 
-    max_row = con.execute("SELECT MAX(match_date_utc) FROM canonical_match").fetchone()
+    max_row = con.execute(
+        """
+        SELECT MAX(cm.match_date_utc)
+        FROM canonical_match cm
+        JOIN entity e ON e.entity_id = cm.match_entity_id
+        WHERE e.status IN ('active', 'provisional')
+        """
+    ).fetchone()
     max_dt: date | None = parse_iso_date(max_row[0]) if max_row and max_row[0] else None
     if max_dt is not None and config.incremental_lookback_days > 0:
         cutoff = max_dt - timedelta(days=int(config.incremental_lookback_days))
         for r in con.execute(
-            "SELECT match_entity_id FROM canonical_match WHERE match_date_utc >= ?",
+            """
+            SELECT cm.match_entity_id
+            FROM canonical_match cm
+            JOIN entity e ON e.entity_id = cm.match_entity_id
+            WHERE e.status IN ('active', 'provisional')
+              AND cm.match_date_utc >= ?
+            """,
             [cutoff],
         ).fetchall():
             touched_matches.add(str(r[0]))
@@ -370,7 +402,12 @@ def build_incremental_resolve_fn(
         )
         if skip_if_unchanged and not force_resolve and existing_entities > 0:
             prev_manifest = _read_latest_store_input_manifest(store)
-            if prev_manifest and not _input_manifest_differs(prev_manifest, input_manifest):
+            prev_algo = _latest_store_algorithm_version(store)
+            if (
+                prev_manifest
+                and not _input_manifest_differs(prev_manifest, input_manifest, prev_algorithm_version=prev_algo)
+                and not (cfg.exclude_female_scope and has_active_female_scope(store))
+            ):
                 summary.skipped_unchanged = True
                 summary.wall_seconds = time.monotonic() - t0
                 if summary_holder is not None:
@@ -497,6 +534,7 @@ def build_incremental_resolve_fn(
                 prev_cache_dir=p2_cache_dir,
                 curr_p2_dir=p2_dir,
                 merged_dir=merged_candidate,
+                exclude_female_scope=cfg.exclude_female_scope,
             )
             if summary_holder is not None:
                 summary_holder["p2_merged_dir"] = str(merged_candidate)
@@ -696,6 +734,16 @@ def build_incremental_resolve_fn(
             gc.collect()
         else:
             summary.stages["p4a"] = {"skipped": True}
+
+        if cfg.exclude_female_scope:
+            summary.stages["retire_female"] = retire_female_scope(
+                store,
+                f"{run_id}:retire_female",
+                policy_version=input_manifest.policy_version,
+                algorithm_version=input_manifest.algorithm_version,
+            )
+        else:
+            summary.stages["retire_female"] = {"skipped": True}
 
         summary.wall_seconds = time.monotonic() - t0
         if summary_holder is not None:

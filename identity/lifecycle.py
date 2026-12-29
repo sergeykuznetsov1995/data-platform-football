@@ -349,7 +349,7 @@ def merge_keep_older(
     reason: str = "verified_match",
     meta: MergeCandidateMeta | None = None,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
     actor: str = "system",
     bypass_circuit_breaker: bool = False,
     proposed_merges_in_run: int = 1,
@@ -465,7 +465,7 @@ def split_entity(
     reason: str = "split_distinct_entities",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
     group_names: Sequence[str | None] | None = None,
 ) -> SplitResult:
     """Split a live entity into >= 2 brand-new ULID entities, transferring all active assertions."""
@@ -647,7 +647,7 @@ def split_off_keys(
     reason: str = "split_detached_keys",
     actor: str = "system",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
 ) -> SplitResult:
     """Convenience wrapper splitting detach_keys off into a new entity while keeping the rest together."""
     live_id = store.resolve_redirect(entity_id)
@@ -951,7 +951,7 @@ def apply_manual_override(
     evidence_ref: str | None = None,
     run_id: str = "manual",
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
     override_id: str | None = None,
     decision_id: str | None = None,
     created_at: datetime | str | None = None,
@@ -1127,7 +1127,7 @@ def enforce_manual_overrides(
     run_id: str,
     *,
     policy_version: str = "2026-12-26.1",
-    algorithm_version: str = "identity-p4b-0.1.0",
+    algorithm_version: str = "identity-p4b-0.2.0",
 ) -> dict[str, int]:
     """Idempotently re-apply all persisted manual_override rows without duplicating them."""
     rows = store.con.execute(
@@ -1314,3 +1314,369 @@ def evaluate_run_circuit_breaker(
             "Circuit breaker tripped; publication aborted: " + "; ".join(violations)
         )
     return report
+
+
+_FEMALE_RETIRE_REASON = "retired_out_of_scope_gender_female"
+
+
+def has_active_female_scope(store: IdentityStore) -> bool:
+    """Return True when any active/provisional female entity, women match, or open women review remains."""
+    ent_cnt = int(
+        store.con.execute(
+            """
+            SELECT COUNT(*) FROM entity
+            WHERE status IN ('active', 'provisional')
+              AND LOWER(COALESCE(gender, '')) = 'female'
+            """
+        ).fetchone()[0]
+    )
+    if ent_cnt > 0:
+        return True
+    match_cnt = int(
+        store.con.execute(
+            """
+            SELECT COUNT(*) FROM canonical_match cm
+            JOIN entity e ON e.entity_id = cm.match_entity_id
+            WHERE e.status IN ('active', 'provisional')
+              AND LOWER(COALESCE(cm.stratum, '')) = 'women'
+            """
+        ).fetchone()[0]
+    )
+    if match_cnt > 0:
+        return True
+    rev_cnt = int(
+        store.con.execute(
+            """
+            SELECT COUNT(*) FROM review_item
+            WHERE status = 'open'
+              AND LOWER(COALESCE(stratum, '')) = 'women'
+            """
+        ).fetchone()[0]
+    )
+    return rev_cnt > 0
+
+
+def retire_female_scope(
+    store: IdentityStore,
+    run_id: str,
+    *,
+    policy_version: str = "2026-12-26.1",
+    algorithm_version: str = "identity-p4b-0.2.0",
+) -> dict[str, int]:
+    """Idempotently retire out-of-scope female entities, assertions, and open women review items.
+
+    Preserves shared parent clubs (e.g. clubs with both men's and women's teams),
+    shared venues/referees/managers/players that still have non-female active assertions,
+    and keeps append-only decision_log / source_ref_assertion / change_feed history intact.
+    """
+    con = store.con
+
+    # 1. Female competitions
+    female_comp_eids = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT entity_id FROM entity WHERE entity_type = 'competition' AND LOWER(COALESCE(gender, '')) = 'female'"
+        ).fetchall()
+    }
+
+    # 2. Female season phases & exclusively female seasons
+    female_phase_eids: set[str] = set()
+    female_season_eids: set[str] = set()
+    if female_comp_eids:
+        all_phases = con.execute(
+            "SELECT phase_entity_id, season_entity_id, competition_entity_id FROM season_phase"
+        ).fetchall()
+        non_female_seasons: set[str] = set()
+        candidate_female_seasons: set[str] = set()
+        for phs_id, sea_id, cmp_id in all_phases:
+            if str(cmp_id) in female_comp_eids:
+                female_phase_eids.add(str(phs_id))
+                candidate_female_seasons.add(str(sea_id))
+            else:
+                non_female_seasons.add(str(sea_id))
+        female_season_eids = candidate_female_seasons - non_female_seasons
+
+    # 3. Female matches (from female competitions, stratum='women', or gender='female')
+    female_match_eids = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT entity_id FROM entity WHERE entity_type = 'match' AND LOWER(COALESCE(gender, '')) = 'female'"
+        ).fetchall()
+    }
+    for meid, ceid, stratum in con.execute(
+        "SELECT match_entity_id, competition_entity_id, stratum FROM canonical_match"
+    ).fetchall():
+        if (ceid is not None and str(ceid) in female_comp_eids) or str(stratum or "").lower() == "women":
+            female_match_eids.add(str(meid))
+
+    retired_source_matches: set[tuple[str, str]] = set()
+    if female_match_eids:
+        for ss, sid, eid in con.execute(
+            "SELECT source_system, source_id, entity_id FROM source_ref_assertion WHERE entity_type = 'match'"
+        ).fetchall():
+            if store.resolve_redirect(str(eid)) in female_match_eids:
+                retired_source_matches.add((str(ss).lower(), str(sid)))
+
+    # 4. Female teams
+    female_team_eids = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT entity_id FROM entity WHERE entity_type = 'team' AND LOWER(COALESCE(gender, '')) = 'female'"
+        ).fetchall()
+    }
+    club_teams_rows = con.execute(
+        "SELECT team_entity_id, club_entity_id, gender, team_kind FROM club_team"
+    ).fetchall()
+    for tid, _cid, gender, tkind in club_teams_rows:
+        if str(gender or "").lower() == "female" or str(tkind or "").lower() == "women":
+            female_team_eids.add(str(tid))
+
+    # 5. Exclusively female clubs (NEVER retire shared clubs like Arsenal/Chelsea/Barcelona)
+    female_teams_by_club: dict[str, int] = {}
+    non_female_teams_by_club: dict[str, int] = {}
+    for tid, cid, _gender, _tkind in club_teams_rows:
+        if cid is None:
+            continue
+        cid_s = str(cid)
+        if str(tid) in female_team_eids:
+            female_teams_by_club[cid_s] = female_teams_by_club.get(cid_s, 0) + 1
+        else:
+            non_female_teams_by_club[cid_s] = non_female_teams_by_club.get(cid_s, 0) + 1
+    female_only_club_eids = {
+        cid
+        for cid, fcnt in female_teams_by_club.items()
+        if fcnt > 0 and non_female_teams_by_club.get(cid, 0) == 0
+    }
+
+    # 6. Explicitly female persons/venues
+    female_other_eids = {
+        str(r[0])
+        for r in con.execute(
+            """
+            SELECT entity_id FROM entity
+            WHERE entity_type IN ('player', 'manager', 'referee', 'venue')
+              AND LOWER(COALESCE(gender, '')) = 'female'
+            """
+        ).fetchall()
+    }
+
+    retired_eids: set[str] = (
+        female_comp_eids
+        | female_phase_eids
+        | female_season_eids
+        | female_match_eids
+        | female_team_eids
+        | female_only_club_eids
+        | female_other_eids
+    )
+
+    def _is_retired_match_scoped(source_system: str, source_scope: str) -> bool:
+        if not retired_source_matches or not source_scope.startswith("match:"):
+            return False
+        rest = source_scope[6:]
+        mid = rest.split(":", 1)[0]
+        return (source_system.lower(), mid) in retired_source_matches
+
+    # 8. Retract active assertions on retired entities or match-scoped to retired female matches
+    latest_active = con.execute(
+        """
+        SELECT source_system, source_id_type, source_scope, source_id,
+               assertion_id, entity_id, entity_type, confidence_tier
+        FROM (
+            SELECT *,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY source_system, source_id_type, source_scope, source_id
+                       ORDER BY asserted_at DESC, assertion_id DESC
+                   ) AS rn
+            FROM source_ref_assertion
+        )
+        WHERE rn = 1 AND status = 'active'
+        ORDER BY source_system, source_id_type, source_scope, source_id
+        """
+    ).fetchall()
+
+    retracted_count = 0
+    retracted_candidate_eids: set[str] = set()
+    for r in latest_active:
+        src_sys, src_type, src_scope, src_id = str(r[0]), str(r[1]), str(r[2]), str(r[3])
+        prev_ast_id, raw_eid, etype, prev_tier = str(r[4]), str(r[5]), str(r[6]), str(r[7])
+        resolved_eid = store.resolve_redirect(raw_eid)
+        if resolved_eid not in retired_eids and not _is_retired_match_scoped(src_sys, src_scope):
+            continue
+        key = SourceRefKey(src_sys, src_type, src_scope, src_id)
+        ts = _next_monotonic_ts(
+            store,
+            "source_ref_assertion",
+            "asserted_at",
+            "source_system = ? AND source_id_type = ? AND source_scope = ? AND source_id = ?",
+            [src_sys, src_type, src_scope, src_id],
+        )
+        dec_id = store._append_decision(
+            action="retract_xref",
+            entity_type=etype,
+            subject_entity_id=resolved_eid,
+            key=key,
+            confidence_tier=prev_tier,
+            reason_code=_FEMALE_RETIRE_REASON,
+            policy_version=policy_version,
+            algorithm_version=algorithm_version,
+            run_id=run_id,
+            decided_at=ts,
+        )
+        store._append_assertion(
+            key=key,
+            entity_id=resolved_eid,
+            entity_type=etype,
+            status="retracted",
+            confidence_tier=prev_tier,
+            link_method=_FEMALE_RETIRE_REASON,
+            calibrated_probability=None,
+            decision_id=dec_id,
+            supersedes_assertion_id=prev_ast_id,
+            run_id=run_id,
+            asserted_at=ts,
+        )
+        retracted_count += 1
+        if etype in ("player", "manager", "referee", "venue"):
+            retracted_candidate_eids.add(resolved_eid)
+
+    # Include historically retracted female-match-only persons/venues so reruns stay clean
+    for ss, sc, raw_eid, etype in con.execute(
+        """
+        SELECT source_system, source_scope, entity_id, entity_type
+        FROM source_ref_assertion
+        WHERE entity_type IN ('player', 'manager', 'referee', 'venue')
+          AND (
+              (status = 'retracted' AND link_method = ?)
+              OR source_scope LIKE 'match:%'
+          )
+        """,
+        [_FEMALE_RETIRE_REASON],
+    ).fetchall():
+        if _is_retired_match_scoped(str(ss), str(sc)):
+            retracted_candidate_eids.add(store.resolve_redirect(str(raw_eid)))
+
+    # 9. Add orphan persons/venues that only existed due to retracted female assertions
+    if retracted_candidate_eids:
+        still_active_eids = {
+            str(r[0])
+            for r in con.execute(
+                "SELECT DISTINCT entity_id FROM source_ref_current WHERE entity_type IN ('player', 'manager', 'referee', 'venue')"
+            ).fetchall()
+        }
+        for cand_eid in retracted_candidate_eids:
+            if cand_eid not in still_active_eids:
+                retired_eids.add(cand_eid)
+
+    # 10. Retire active/provisional entities in deterministic sorted order
+    retired_entities_count = 0
+    if retired_eids:
+        live_rows = con.execute(
+            """
+            SELECT entity_id, entity_type, status
+            FROM entity
+            WHERE status IN ('active', 'provisional')
+            ORDER BY entity_id
+            """
+        ).fetchall()
+        for eid_raw, etype_raw, old_status_raw in live_rows:
+            eid = str(eid_raw)
+            if eid not in retired_eids:
+                continue
+            etype = str(etype_raw)
+            old_status = str(old_status_raw)
+            ts = _next_monotonic_ts(store, "entity", "updated_at", "entity_id = ?", [eid])
+            dec_id = store._append_decision(
+                action="retire_entity",
+                entity_type=etype,
+                subject_entity_id=eid,
+                reason_code=_FEMALE_RETIRE_REASON,
+                policy_version=policy_version,
+                algorithm_version=algorithm_version,
+                run_id=run_id,
+                details={"previous_status": old_status},
+                decided_at=ts,
+            )
+            con.execute(
+                "UPDATE entity SET status = 'retired', updated_at = ? WHERE entity_id = ?",
+                [ts, eid],
+            )
+            _emit_change_feed(
+                store,
+                run_id=run_id,
+                event_type="status_change",
+                entity_type=etype,
+                old_entity_id=eid,
+                new_entity_id=eid,
+                decision_id=dec_id,
+                payload={
+                    "old_status": old_status,
+                    "new_status": "retired",
+                    "reason": _FEMALE_RETIRE_REASON,
+                },
+                emitted_at=ts,
+            )
+            retired_entities_count += 1
+
+    # 11. Dismiss open review items referencing women stratum, retired entities, or retracted female refs
+    retracted_female_tokens: set[str] = {
+        SourceRefKey(str(r[0]), str(r[1]), str(r[2]), str(r[3])).as_token()
+        for r in con.execute(
+            """
+            SELECT DISTINCT source_system, source_id_type, source_scope, source_id
+            FROM source_ref_assertion
+            WHERE status = 'retracted' AND link_method = ?
+            """,
+            [_FEMALE_RETIRE_REASON],
+        ).fetchall()
+    }
+    open_reviews = con.execute(
+        """
+        SELECT review_item_id, entity_type, stratum, left_ref, right_ref
+        FROM review_item
+        WHERE status = 'open'
+        ORDER BY review_item_id
+        """
+    ).fetchall()
+    dismissed_reviews_count = 0
+    for rev_id, etype, stratum, left_ref, right_ref in open_reviews:
+        l_tok = str(left_ref) if left_ref is not None else ""
+        r_tok = str(right_ref) if right_ref is not None else ""
+        if not (
+            str(stratum or "").lower() == "women"
+            or l_tok in retired_eids
+            or r_tok in retired_eids
+            or l_tok in retracted_female_tokens
+            or r_tok in retracted_female_tokens
+        ):
+            continue
+        ts = _next_monotonic_ts(store, "review_item", "resolved_at", "review_item_id = ?", [str(rev_id)])
+        dec_id = store._append_decision(
+            action="reject",
+            entity_type=str(etype),
+            reason_code=_FEMALE_RETIRE_REASON,
+            policy_version=policy_version,
+            algorithm_version=algorithm_version,
+            run_id=run_id,
+            details={"review_item_id": str(rev_id), "left_ref": l_tok or None, "right_ref": r_tok or None},
+            decided_at=ts,
+        )
+        con.execute(
+            """
+            UPDATE review_item
+            SET status = 'dismissed',
+                reviewer = 'system',
+                resolution_note = ?,
+                resolution_decision_id = ?,
+                resolved_at = ?
+            WHERE review_item_id = ? AND status = 'open'
+            """,
+            [_FEMALE_RETIRE_REASON, dec_id, ts, str(rev_id)],
+        )
+        dismissed_reviews_count += 1
+
+    return {
+        "entities_retired": retired_entities_count,
+        "assertions_retracted": retracted_count,
+        "review_items_dismissed": dismissed_reviews_count,
+    }

@@ -295,14 +295,16 @@ def _load_canonical_backbone_context(
     """Load canonical teams, matches, team name aliases, and date index from IdentityStore."""
     team_rows = store.con.execute(
         """
-        SELECT team_entity_id, club_entity_id, team_kind, gender, age_group,
-               country_code, display_name, is_provisional
-        FROM club_team
+        SELECT ct.team_entity_id, ct.club_entity_id, ct.team_kind, ct.gender, ct.age_group,
+               ct.country_code, ct.display_name, ct.is_provisional, ct.confirmed_match_signatures
+        FROM club_team ct
+        JOIN entity e ON e.entity_id = ct.team_entity_id
+        WHERE e.status IN ('active', 'provisional')
         """
     ).fetchall()
     teams: dict[str, dict[str, Any]] = {}
     aliases_by_team: dict[str, set[str]] = defaultdict(set)
-    for tid, cid, tkind, gender, age_group, cc, dname, is_prov in team_rows:
+    for tid, cid, tkind, gender, age_group, cc, dname, is_prov, conf_sigs in team_rows:
         tid_s = str(tid)
         teams[tid_s] = {
             "team_entity_id": tid_s,
@@ -313,6 +315,7 @@ def _load_canonical_backbone_context(
             "country_code": normalize_country_code(str(cc)) if cc else None,
             "display_name": str(dname or ""),
             "is_provisional": bool(is_prov),
+            "confirmed_match_signatures": int(conf_sigs or 0),
         }
         if dname:
             norm = normalize_team_name(str(dname))
@@ -334,17 +337,19 @@ def _load_canonical_backbone_context(
     # keeping them indexed separately so invariants verify 0 cross-gender/age merges.
     m_rows = store.con.execute(
         """
-        SELECT match_entity_id, home_team_entity_id, away_team_entity_id,
-               match_date_utc, home_score_regular, away_score_regular,
-               match_status, is_neutral_venue, COALESCE(edge_case_tags_json, '[]'),
-               COALESCE(stratum, 'unknown'), competition_entity_id
-        FROM canonical_match
-        WHERE home_team_entity_id IS NOT NULL
-          AND away_team_entity_id IS NOT NULL
-          AND home_score_regular IS NOT NULL
-          AND away_score_regular IS NOT NULL
-          AND match_status IN ('completed', 'forfeit')
-        ORDER BY match_date_utc, match_entity_id
+        SELECT cm.match_entity_id, cm.home_team_entity_id, cm.away_team_entity_id,
+               cm.match_date_utc, cm.home_score_regular, cm.away_score_regular,
+               cm.match_status, cm.is_neutral_venue, COALESCE(cm.edge_case_tags_json, '[]'),
+               COALESCE(cm.stratum, 'unknown'), cm.competition_entity_id
+        FROM canonical_match cm
+        JOIN entity e ON e.entity_id = cm.match_entity_id
+        WHERE e.status IN ('active', 'provisional')
+          AND cm.home_team_entity_id IS NOT NULL
+          AND cm.away_team_entity_id IS NOT NULL
+          AND cm.home_score_regular IS NOT NULL
+          AND cm.away_score_regular IS NOT NULL
+          AND cm.match_status IN ('completed', 'forfeit')
+        ORDER BY cm.match_date_utc, cm.match_entity_id
         """
     ).fetchall()
     matches: dict[str, dict[str, Any]] = {}
@@ -463,6 +468,13 @@ def _build_opponent_name_seeds(
         if len(matched_tids) == 1:
             seeds[rk] = next(iter(matched_tids))
             continue
+        if len(matched_tids) > 1:
+            confirmed_tids = [
+                t for t in matched_tids if int(teams[t].get("confirmed_match_signatures", 0)) > 0
+            ]
+            if len(confirmed_tids) == 1:
+                seeds[rk] = confirmed_tids[0]
+                continue
         # Mild country-scoped fuzzy opponent seed (never a merge — still needs >= N match signatures)
         if cc and cc in by_cc and club.name:
             norm_q = normalize_team_name(club.name)
@@ -478,8 +490,14 @@ def _build_opponent_name_seeds(
                         if sc >= 0.88:
                             scored[tid] = max(scored.get(tid, 0.0), sc)
                 if scored:
-                    best_tid, best_sc = max(scored.items(), key=lambda x: (x[1], x[0]))
-                    second_sc = sorted(scored.values(), reverse=True)[1] if len(scored) > 1 else 0.0
+                    confirmed_scored = {
+                        tid: sc
+                        for tid, sc in scored.items()
+                        if int(teams[tid].get("confirmed_match_signatures", 0)) > 0 and sc >= 0.88
+                    }
+                    pool = confirmed_scored if confirmed_scored else scored
+                    best_tid, best_sc = max(pool.items(), key=lambda x: (x[1], x[0]))
+                    second_sc = sorted(pool.values(), reverse=True)[1] if len(pool) > 1 else 0.0
                     if best_sc - second_sc >= 0.08:
                         seeds[rk] = best_tid
     return seeds
@@ -1121,6 +1139,8 @@ def run_clubelo_resolution(
         for k, v in s.items():
             agg_stats[k] = agg_stats.get(k, 0) + v
 
+    provisional_promotions: list[tuple[str, str, str, datetime]] = []
+
     buf = BulkWriteBuffer(store)
     buf.preload()
     store._buffer = buf
@@ -1265,6 +1285,8 @@ def run_clubelo_resolution(
                     )
                 )
                 agg_stats["added_xrefs"] += 1
+                if already_active_eid is not None and already_active_eid != target_tid:
+                    provisional_promotions.append((already_active_eid, target_tid, dec_id, now))
                 # Also attach parent club ref onto club_team.club_entity_id if present
                 # Note: kept strictly read-compatible with P1; no club merge is forced if missing.
             else:
@@ -1520,6 +1542,74 @@ def run_clubelo_resolution(
         buf.flush()
     finally:
         store._buffer = None
+
+    for old_eid, raw_target_tid, dec_id, ts in provisional_promotions:
+        target_tid = _follow_redir(raw_target_tid)
+        if old_eid == target_tid:
+            continue
+        rem_active = int(
+            store.con.execute(
+                "SELECT COUNT(*) FROM source_ref_current WHERE entity_id = ?",
+                [old_eid],
+            ).fetchone()[0]
+        )
+        in_club_team = int(
+            store.con.execute(
+                "SELECT COUNT(*) FROM club_team WHERE team_entity_id = ?",
+                [old_eid],
+            ).fetchone()[0]
+        )
+        old_ent = store.con.execute(
+            "SELECT status, is_provisional FROM entity WHERE entity_id = ?",
+            [old_eid],
+        ).fetchone()
+        if (
+            old_ent is not None
+            and rem_active == 0
+            and in_club_team == 0
+            and str(old_ent[0]) in ("active", "provisional")
+            and bool(old_ent[1])
+        ):
+            store.con.execute(
+                """
+                UPDATE entity
+                SET status = 'merged', merged_into_id = ?, updated_at = ?
+                WHERE entity_id = ? AND status IN ('active', 'provisional')
+                """,
+                [target_tid, ts, old_eid],
+            )
+            store.con.execute(
+                """
+                UPDATE redirect
+                SET current_entity_id = ?, updated_at = ?
+                WHERE current_entity_id = ?
+                """,
+                [target_tid, ts, old_eid],
+            )
+            existing_red = store.con.execute(
+                "SELECT 1 FROM redirect WHERE old_entity_id = ?",
+                [old_eid],
+            ).fetchone()
+            if existing_red is None:
+                store.con.execute(
+                    """
+                    INSERT INTO redirect (
+                        old_entity_id, current_entity_id, entity_type,
+                        reason, decision_id, created_at, updated_at
+                    ) VALUES (?, ?, 'team', 'clubelo_provisional_promoted_to_canonical', ?, ?, ?)
+                    """,
+                    [old_eid, target_tid, dec_id, ts, ts],
+                )
+            else:
+                store.con.execute(
+                    """
+                    UPDATE redirect
+                    SET current_entity_id = ?, reason = 'clubelo_provisional_promoted_to_canonical',
+                        decision_id = ?, updated_at = ?
+                    WHERE old_entity_id = ?
+                    """,
+                    [target_tid, dec_id, ts, old_eid],
+                )
 
     result.store_stats = agg_stats
     if verify_invariants:
