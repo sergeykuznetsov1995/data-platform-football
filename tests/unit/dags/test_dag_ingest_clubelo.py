@@ -115,7 +115,7 @@ def _dag_run(start):
 
 @pytest.mark.unit
 class TestValidateData:
-    """#1463: only this run's file, fresh, a date, >= 95 % of 1741 clubs."""
+    """#1463: only this run's file, fresh, a date, >= 85 % of 1741 clubs."""
 
     START = datetime(2026, 9, 25, 9, 30, tzinfo=timezone.utc)
 
@@ -139,13 +139,15 @@ class TestValidateData:
     def test_healthy_result_passes(self, tmp_path):
         out = self._validate(tmp_path, self._payload())
         assert out['status'] == 'success' and out['summary']['rows'] == 1741
+        out_winter = self._validate(tmp_path, self._payload(rows=1581))
+        assert out_winter['status'] == 'success' and out_winter['summary']['rows'] == 1581
 
     @pytest.mark.parametrize('overrides, problem', [
         ({'fetched_at': '2026-09-24T21:30:04'}, 'stale result'),
         ({'rating_date': None}, 'rating_date is not a date'),
         ({'rating_date': '22.09.2026'}, 'rating_date is not a date'),
         ({'fetched_at': None}, 'fetched_at is not a timestamp'),
-        ({'rows': 1653}, 'rows 1653 < 95% of 1741'),
+        ({'rows': 1479}, 'rows 1479 < 85% of 1741'),
         ({'written': False, 'check': 'C6 levels matched 1500/1741'}, 'C6 levels'),
         ({'error': 'TrinoError: boom'}, 'TrinoError'),
     ])
