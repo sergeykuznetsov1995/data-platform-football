@@ -1063,6 +1063,11 @@ class TransfermarktHttpClient:
             0, int(decoded_body_bytes),
         )
 
+    @property
+    def traffic_ledger(self) -> SharedTrafficLedger:
+        """Read-only access to the run traffic ledger for run summaries."""
+        return self._traffic_ledger
+
     def begin_request_scope(
         self,
         *,
