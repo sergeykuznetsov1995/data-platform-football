@@ -4583,3 +4583,116 @@ def test_runner_season_fields_publishes_four_datasets_without_schedule(tmp_path,
         raw_store, manifest, **_common()
     )
     assert committed.complete
+
+
+def _offline_season_run(tmp_path, monkeypatch, *, raw_store, manifest, pywriter, output):
+    """Real runner -> SofaScoreScraper.save_to_iceberg -> PyIceberg SqlCatalog."""
+    from dags.scripts import run_sofascore_scraper as runner
+    from scrapers.base.base_scraper import BaseScraper
+    from scrapers.sofascore import SofaScoreScraper
+    from scrapers.sofascore.iceberg_writer import SofaScoreIcebergWriter
+
+    engine, transport = _engine(
+        tmp_path, raw_store=raw_store, manifest_store=manifest, sink=DeferredCaptureSink(),
+    )
+    scraper = MagicMock()
+    scraper.__enter__.return_value = scraper
+    scraper.__exit__.return_value = False
+    scraper._add_metadata.side_effect = lambda frame, entity: frame.assign(
+        _entity_type=entity, _ingested_at="fixture",
+    )
+    scraper._iceberg_writer = SofaScoreIcebergWriter(pyiceberg_writer=pywriter)
+    scraper._stats = {"tables_written": []}
+    scraper.SOURCE_NAME = "sofascore"
+    scraper.save_to_iceberg.side_effect = lambda **kwargs: (
+        SofaScoreScraper.save_to_iceberg(scraper, **kwargs)
+    )
+    scraper._build_partition_delete_filter.side_effect = (
+        BaseScraper._build_partition_delete_filter
+    )
+    with patch("scrapers.sofascore.SofaScoreScraper", return_value=scraper):
+        rc = runner._run_legacy(
+            leagues=["SS-17"], season=2025, output_path=str(output),
+            capture_runtime=CaptureRuntime(engine, manifest, raw_store),
+            workload_plan=None, offline_replay=True,
+        )
+    assert transport.calls == 0
+    return rc, json.loads(output.read_text(encoding="utf-8"))
+
+
+@pytest.mark.unit
+def test_rounds_replace_guard_skips_only_rounds_and_season_still_commits(tmp_path, monkeypatch):
+    """S3: the source answers the saved 3-round page for a partition that
+    already holds 10 rounds. The guard keeps the 10 rows, the season commit
+    (schedule, other fields, manifest) continues, and the refusal is recorded
+    so the match phase of the scope is no longer blocked forever."""
+    pytest.importorskip("pyiceberg")
+    from pyiceberg.catalog.sql import SqlCatalog
+    from dags.scripts import run_sofascore_scraper as runner
+    from dags.scripts.run_sofascore_scope_cycle import _phase_report
+    from scrapers.base.pyiceberg_writer import PyIcebergBronzeWriter
+    from scrapers.base.trino_manager import TrinoTableManager
+    from scrapers.sofascore import iceberg_writer
+
+    monkeypatch.setattr("utils.proxy_traffic.record_traffic_run", lambda *args, **kwargs: False)
+    monkeypatch.setenv("SOFASCORE_SEASON_FRESHNESS_KEY", FRESHNESS)
+    monkeypatch.delenv("SOFASCORE_BRONZE_WRITER", raising=False)
+    monkeypatch.setattr(runner, "_source_context", lambda *args: (TOURNAMENT_ID, SEASON_ID))
+    monkeypatch.setattr(
+        TrinoTableManager, "__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Trino must not be called")),
+    )
+    warehouse = tmp_path / "guard_warehouse"
+    warehouse.mkdir(parents=True, exist_ok=True)
+    pywriter = PyIcebergBronzeWriter(
+        catalog_factory=lambda: SqlCatalog(
+            "rounds_guard_test", uri=f"sqlite:///{tmp_path / 'guard_catalog.db'}",
+            warehouse=warehouse.as_uri(),
+        )
+    )
+    monkeypatch.setattr(iceberg_writer, "get_sofascore_pyiceberg_writer", lambda **kwargs: pywriter)
+
+    # Earlier capture: the same season page shape with ten rounds.
+    earlier_store = RawPayloadStore(fs.LocalFileSystem(), str(tmp_path / "raw-earlier"))
+    earlier_manifest = InMemoryManifestStore()
+    _complete_plan_with_expansion_raw(earlier_store, earlier_manifest)
+    ten_rounds = _payload(FIXTURE_PATHS["rounds"])
+    ten_rounds["rounds"] = [{"round": n, "name": f"Round {n}"} for n in range(1, 11)]
+    _seed_json(earlier_store, build_rounds_spec(**_common()), ten_rounds)
+    rc, earlier = _offline_season_run(
+        tmp_path, monkeypatch, raw_store=earlier_store, manifest=earlier_manifest,
+        pywriter=pywriter, output=tmp_path / "season-earlier.json",
+    )
+    assert rc == 0 and earlier["rounds_rows"] == 10
+
+    # Now the saved real page with three rounds: 3 < 90% of 10.
+    raw_store = _raw_store(tmp_path)
+    manifest = InMemoryManifestStore()
+    _complete_plan_with_expansion_raw(raw_store, manifest)
+    rc, report = _offline_season_run(
+        tmp_path, monkeypatch, raw_store=raw_store, manifest=manifest,
+        pywriter=pywriter, output=tmp_path / "season-guarded.json",
+    )
+
+    assert rc == 0
+    rounds = pywriter.scan_table(
+        "bronze", "sofascore_rounds", row_filter={"league": "SS-17", "season": "2526"}
+    )
+    assert sorted(rounds["round_id"].to_pylist(), key=int) == [str(n) for n in range(1, 11)]
+    [reject] = report["season_field_guard_rejects"]
+    assert reject["table"] == "sofascore_rounds" and reject["rows"] == 3
+    assert reject["reason"].startswith("SOFASCORE_REPLACE_GUARD: ")
+    assert report["rounds_rows"] == 0
+    assert [r["table"] for r in report["publication_receipts"]] == [
+        "sofascore_schedule", "sofascore_league_table",
+        "sofascore_cup_trees", "sofascore_participants",
+    ]
+    assert report["errors"] == []
+    assert report["manifest_committed"] is True and report["match_phase_ready"] is True
+    committed = plan_season_partition(
+        raw_store, manifest, source_tournament_id=TOURNAMENT_ID, source_season_id=SEASON_ID,
+        freshness_key=FRESHNESS, event_freshness_key="final", paid_proxy=True,
+    )
+    assert committed.match_phase_ready
+    # The scope-cycle phase report keeps the refusal for owner review.
+    assert _phase_report(tmp_path / "season-guarded.json")["season_field_guard_rejects"] == [reject]

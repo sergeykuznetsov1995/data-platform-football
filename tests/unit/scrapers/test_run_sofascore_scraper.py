@@ -1095,3 +1095,35 @@ def test_materialize_endpoint_results_rejects_event_without_season_id():
     assert [(r.code, r.row["match_id"]) for r in only_missing["rejected_rows"]] == [
         ("season_missing", "1002")
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("decoded_bytes", [None, 1048576])
+def test_sofascore_traffic_line_is_not_an_error_when_decoded_bytes_are_absent(
+    tmp_path, monkeypatch, caplog, decoded_bytes,
+):
+    """S12: the capture engine reports paid lease bytes, not decoded-body bytes.
+    ``total=UNKNOWN`` is its normal answer and must not be logged at ERROR
+    after every scope; a producer that does report decoded bytes keeps the
+    normal summary line."""
+    import logging
+
+    runner = _runner_module()
+    telemetry = importlib.import_module("utils.proxy_traffic")
+    monkeypatch.setattr(telemetry, "record_traffic_run", lambda *a, **kw: True)
+    monkeypatch.delenv("SOFASCORE_REFRESH_EVIDENCE_DIR", raising=False)
+    traffic = {"paid_proxy_bytes": 734003, "request_count": 4, "source_request_count": 4}
+    if decoded_bytes is not None:
+        traffic["decoded_response_body_bytes"] = decoded_bytes
+    caplog.set_level(logging.INFO)
+
+    runner._write_results(str(tmp_path / "result.json"), {"errors": [], "traffic": traffic})
+
+    lines = [r for r in caplog.records if "PROXY_TRAFFIC source=sofascore" in r.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].levelno == logging.INFO
+    if decoded_bytes is None:
+        assert "total=UNKNOWN" in lines[0].getMessage()
+        assert "paid_proxy_bytes=734003" in lines[0].getMessage()
+    else:
+        assert "total=1.00 MB" in lines[0].getMessage()
