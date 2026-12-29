@@ -1924,6 +1924,31 @@ def test_orphan_scope_batch_recovery_parser_replay_and_retry_caps(tmp_path):
     repo.write_failure_rows([unrelated_fail_row])
     assert 7001 not in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
 
+    # #2177: a stored maintenance shell under the current parser is
+    # re-selectable by its payload SHA.
+    shell_fail_row, _ = repo.build_failure_row(
+        ManifestFailure(
+            game_id=7001,
+            league=league,
+            season=season,
+            state="parse_failed",
+            failure_code="content",
+            error=(
+                "content validator failed: JavaScript assignment "
+                "'matchCentreData' not found"
+            ),
+            retry_after=None,
+            attempt_no=3,
+            raw_uri="s3://raw/7001-shell.html.gz",
+            payload_sha256=(
+                "3dfadd5aff7c27f4362ce38884095bec118b357d02cf3cf973614af96548ab1f"
+            ),
+        )
+    )
+    shell_fail_row["fetched_at"] = now + timedelta(minutes=3)
+    repo.write_failure_rows([shell_fail_row])
+    assert 7001 in [c.game_id for c in repo.list_match_candidates(league, season, now=now)]
+
 
 @pytest.mark.unit
 def test_pyiceberg_arrow_timezone_normalization_and_snapshot_cache_invalidation(

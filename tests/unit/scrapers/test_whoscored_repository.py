@@ -3310,6 +3310,35 @@ def test_match_candidates_reselect_isp_block_parse_failed_payloads():
 
 
 @pytest.mark.unit
+def test_stored_maintenance_shells_are_recoverable_parse_failed_payloads():
+    # #2177: the exact raw pages stored for 9 bricked WS-233-85=2025 games.
+    # Each is the HTTP 200 maintenance shell the live transport now treats as
+    # retryable, so its SHA must stay re-selectable (no parser bump).
+    import gzip
+    import hashlib
+    from pathlib import Path
+
+    from scrapers.whoscored.repository import (
+        _MAINTENANCE_SHELL_PAYLOAD_SHA256S,
+        _RECOVERABLE_PARSE_FAILED_SHA256S,
+    )
+    from scrapers.whoscored.transport import _is_whoscored_maintenance_page
+
+    fixtures = sorted(
+        (Path(__file__).parents[2] / "fixtures/whoscored/maintenance_shells").glob(
+            "*.html.gz"
+        )
+    )
+    shas = {path.name.removesuffix(".html.gz") for path in fixtures}
+    assert shas == _MAINTENANCE_SHELL_PAYLOAD_SHA256S
+    for path in fixtures:
+        payload = gzip.decompress(path.read_bytes())
+        assert hashlib.sha256(payload).hexdigest() == path.name.removesuffix(".html.gz")
+        assert _is_whoscored_maintenance_page(payload) is True
+    assert _MAINTENANCE_SHELL_PAYLOAD_SHA256S <= _RECOVERABLE_PARSE_FAILED_SHA256S
+
+
+@pytest.mark.unit
 def test_load_published_scope_incidents_reads_business_columns_of_the_published_batch():
     from scrapers.whoscored.repository import _SCOPE_STORAGE_COLUMNS
 

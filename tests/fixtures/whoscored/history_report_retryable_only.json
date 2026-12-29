@@ -1,0 +1,81 @@
+{
+  "schema_version": 3,
+  "command": "history",
+  "status": "failed",
+  "errors": [
+    "matches [WS-177-21=1617]: matches retryable ids: 1104296, 1104308",
+    "history: matches retryable ids: 1104296, 1104308",
+    "matches [WS-155-13=1819]: matches retryable ids: 1283668, 1283498, 1283499",
+    "history: matches retryable ids: 1283668, 1283498, 1283499"
+  ],
+  "error_details": [
+    {
+      "entity": "matches",
+      "message": "matches retryable ids: 1104296, 1104308",
+      "retryable": true,
+      "scope": "WS-177-21=1617",
+      "type": "RetryableWork"
+    },
+    {
+      "entity": "history",
+      "message": "matches retryable ids: 1104296, 1104308",
+      "retryable": false,
+      "scope": null,
+      "type": "RuntimeError"
+    },
+    {
+      "entity": "matches",
+      "message": "matches retryable ids: 1283668, 1283498, 1283499",
+      "retryable": true,
+      "scope": "WS-155-13=1819",
+      "type": "RetryableWork"
+    },
+    {
+      "entity": "history",
+      "message": "matches retryable ids: 1283668, 1283498, 1283499",
+      "retryable": false,
+      "scope": null,
+      "type": "RuntimeError"
+    }
+  ],
+  "history": {
+    "attempted": 25,
+    "did_work": true,
+    "pace": {
+      "alert": false,
+      "closed_day": 3243,
+      "parked": 7,
+      "remaining": 5344,
+      "text": "темп истории: 3243 матчей/сутки; остаток 5344; парковки 7",
+      "unresolved_scopes": 20
+    },
+    "workers": [
+      {
+        "attempted": 0,
+        "reason": "failed",
+        "worker": 0
+      },
+      {
+        "attempted": 25,
+        "did_work": true,
+        "duration_seconds": 216.2666793735698,
+        "pace": {
+          "alert": false,
+          "closed_day": 3243,
+          "parked": 7,
+          "remaining": 5344,
+          "text": "темп истории: 3243 матчей/сутки; остаток 5344; парковки 7",
+          "unresolved_scopes": 20
+        },
+        "scope": "WS-225-17=1617",
+        "wave": 2,
+        "worker": 1
+      },
+      {
+        "attempted": 0,
+        "reason": "failed",
+        "worker": 2
+      }
+    ]
+  }
+}

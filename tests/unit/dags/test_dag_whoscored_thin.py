@@ -1135,3 +1135,116 @@ def test_finalize_chunk_on_failure_suppresses_duplicate_when_producer_failed(
     ctx_success = {"dag_run": _Run("success")}
     backfill._finalize_chunk_on_failure(ctx_success)
     assert sent == [ctx_success]
+
+
+# ------------------- retryable-only history chunks (F7) -------------------
+
+_RETRYABLE_ONLY_FIXTURE = (
+    __import__("pathlib").Path(__file__).parents[2]
+    / "fixtures/whoscored/history_report_retryable_only.json"
+)
+
+
+def _non_retryable_variant():
+    report = json.loads(_RETRYABLE_ONLY_FIXTURE.read_text(encoding="utf-8"))
+    report["errors"].append("matches [WS-177-21=1617]: content validator failed")
+    report["error_details"].append({
+        "scope": "WS-177-21=1617", "entity": "matches", "type": "RuntimeError",
+        "message": "content validator failed", "retryable": False,
+    })
+    return report
+
+
+@pytest.mark.parametrize(
+    ("runner_rc", "report", "expected_rc"),
+    [
+        (0, "clean", 0),
+        (1, "retryable_only", 0),
+        (1, "non_retryable", 1),
+        (1, None, 1),
+        (3, "retryable_only_source_unavailable", 1),
+    ],
+)
+def test_backfill_chunk_exit_is_green_only_for_retryable_only_reports(
+    monkeypatch, tmp_path, runner_rc, report, expected_rc
+):
+    # The rendered run_backfill_chunk command, run by bash against a stub
+    # runner that writes the report and exits like the real one (rc=1 for a
+    # production retryable-only report of 29.12).
+    import os
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    root = tmp_path / "root"
+    (root / "dags/scripts").mkdir(parents=True)
+    repo = Path(__file__).parents[3]
+    shutil.copy(
+        repo / "dags/scripts/whoscored_history_report.py",
+        root / "dags/scripts/whoscored_history_report.py",
+    )
+    reports = {
+        "clean": {"schema_version": 3, "command": "history", "status": "success",
+                  "errors": [], "history": {"attempted": 0}},
+        "retryable_only": json.loads(_RETRYABLE_ONLY_FIXTURE.read_text(encoding="utf-8")),
+        "non_retryable": _non_retryable_variant(),
+        "retryable_only_source_unavailable": {
+            **json.loads(_RETRYABLE_ONLY_FIXTURE.read_text(encoding="utf-8")),
+            "source_unavailable": {"scope": "WS-177-21=1617", "message": "407"},
+        },
+    }
+    body = "import sys\n"
+    if report is not None:
+        body += (
+            "out = sys.argv[sys.argv.index('--output') + 1]\n"
+            f"open(out, 'w').write({json.dumps(json.dumps(reports[report]))})\n"
+        )
+    body += f"sys.exit({runner_rc})\n"
+    (root / "dags/scripts/run_whoscored_scraper.py").write_text(body, encoding="utf-8")
+
+    monkeypatch.setenv("WHOSCORED_RUNTIME_ROOT", str(root))
+    _reload("dag_backfill_whoscored")
+    template = Environment().from_string(
+        _bash("run_backfill_chunk")._init_kwargs["bash_command"]
+    )
+    ts = f"pytest{os.getpid()}{runner_rc}{report}"
+    rendered = template.render(
+        var={"value": {"whoscored_history_enabled": "true",
+                       "whoscored_history_workers": "3"}},
+        ts_nodash=ts,
+    )
+    python_dir = tmp_path / "bin"
+    python_dir.mkdir()
+    (python_dir / "python").symlink_to(sys.executable)
+    try:
+        done = subprocess.run(
+            ["bash", "-c", rendered],
+            env={"PATH": f"{python_dir}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    finally:
+        Path(f"/tmp/whoscored_backfill_{ts}.json").unlink(missing_ok=True)
+    assert done.returncode == expected_rc, done.stderr
+
+
+def test_history_finalize_accepts_production_retryable_only_report(backfill, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    report = json.loads(_RETRYABLE_ONLY_FIXTURE.read_text(encoding="utf-8"))
+    context = _budget_context(tmp_path, report)
+    context["dag_run"] = SimpleNamespace(
+        get_task_instance=lambda task: SimpleNamespace(state="success")
+    )
+    context["ti"] = MagicMock()
+    backfill.finalize_chunk(**context)
+    context["ti"].xcom_push.assert_called_once()
+
+    context = _budget_context(tmp_path, _non_retryable_variant())
+    context["dag_run"] = SimpleNamespace(
+        get_task_instance=lambda task: SimpleNamespace(state="success")
+    )
+    with pytest.raises(Exception, match="failed validation"):
+        backfill.finalize_chunk(**context)

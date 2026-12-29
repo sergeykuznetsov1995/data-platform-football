@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 
 DAG_ID = "dag_backfill_whoscored"
 RUNNER = "dags/scripts/run_whoscored_scraper.py"
+HISTORY_REPORT_CHECKER = "dags/scripts/whoscored_history_report.py"
 RESULT_PATH = "/tmp/whoscored_backfill_{{ ts_nodash }}.json"
 REPLAY_RESULT_PATH = "/tmp/whoscored_replay_{{ ts_nodash }}.json"
 # Owner-approved one-off recovery (2026-11-07, "качай заново") after the
@@ -51,79 +52,13 @@ _TASK_ENV = {
 }
 
 
-_WORKER_FATAL_REASONS = frozenset({"timeout", "no_report", "spawn_failed"})
-
-
 def _is_routine_retryable_only_report(report: Any) -> bool:
     """Return True only when every failure in a history report is RetryableWork."""
-    if (
-        not isinstance(report, dict)
-        or report.get("schema_version") != 3
-        or report.get("command") != "history"
-        or report.get("source_unavailable")
-    ):
-        return False
-    history = report.get("history")
-    if isinstance(history, dict):
-        pace = history.get("pace")
-        if isinstance(pace, dict) and pace.get("alert") is True:
-            return False
-        workers = history.get("workers")
-        if isinstance(workers, list) and any(
-            isinstance(w, dict) and w.get("reason") in _WORKER_FATAL_REASONS
-            for w in workers
-        ):
-            return False
+    from dags.scripts.whoscored_history_report import (
+        is_routine_retryable_only_report,
+    )
 
-    details = report.get("error_details")
-    if not isinstance(details, list) or not details:
-        return False
-
-    retryable_msgs: set[str] = set()
-    allowed_error_strings: set[str] = set()
-    for detail in details:
-        if not isinstance(detail, dict):
-            return False
-        if detail.get("type") == "RetryableWork" and detail.get("retryable") is True:
-            msg = detail.get("message")
-            if not isinstance(msg, str) or not msg:
-                return False
-            retryable_msgs.add(msg)
-            allowed_error_strings.add(msg)
-            entity = detail.get("entity")
-            scope = detail.get("scope")
-            if isinstance(entity, str) and entity:
-                if isinstance(scope, str) and scope:
-                    allowed_error_strings.add(f"{entity} [{scope}]: {msg}")
-                else:
-                    allowed_error_strings.add(f"{entity}: {msg}")
-
-    if not retryable_msgs:
-        return False
-
-    for detail in details:
-        if detail.get("type") == "RetryableWork" and detail.get("retryable") is True:
-            continue
-        if (
-            detail.get("entity") == "history"
-            and detail.get("type") == "RuntimeError"
-            and isinstance(detail.get("message"), str)
-        ):
-            parts = [p.strip() for p in detail["message"].split("; ") if p.strip()]
-            if parts and all(part in retryable_msgs for part in parts):
-                allowed_error_strings.add(detail["message"])
-                allowed_error_strings.add(f"history: {detail['message']}")
-                continue
-        return False
-
-    errors = report.get("errors")
-    if errors is not None:
-        if not isinstance(errors, list):
-            return False
-        if any(not isinstance(err, str) or err not in allowed_error_strings for err in errors):
-            return False
-
-    return True
+    return is_routine_retryable_only_report(report)
 
 
 def _load_backfill_report_from_context(context: dict[str, Any]) -> Any:
@@ -174,9 +109,12 @@ def finalize_chunk(**context: Any) -> None:
             report = json.load(handle)
     except (OSError, ValueError) as exc:
         raise AirflowException("history report is missing or invalid") from exc
+    clean = (isinstance(report, dict) and report.get("status") == "success"
+             and report.get("errors") == [])
     if (not isinstance(report, dict) or report.get("schema_version") != 3
-            or report.get("command") != "history" or report.get("status") != "success"
-            or report.get("errors") != [] or not isinstance(report.get("history"), dict)):
+            or report.get("command") != "history"
+            or not (clean or _is_routine_retryable_only_report(report))
+            or not isinstance(report.get("history"), dict)):
         raise AirflowException("history chunk report failed validation")
     task = context["dag_run"].get_task_instance("run_backfill_chunk")
     if task is None or task.state != "success":
@@ -365,6 +303,19 @@ with DAG(
     # existing BashOperator Jinja template stays untouched in the diff.
     run_chunk.on_failure_callback = _backfill_chunk_on_failure
     finalize.on_failure_callback = _finalize_chunk_on_failure
+
+    # Wrap post-construction so the existing BashOperator Jinja call span stays
+    # untouched in the diff (same pattern as #2832 above), while preserving the
+    # `cd <root> && rm -f <result> && ` prefix so cd/rm failures still fail fast.
+    _runner_prefix = f"python {shlex.quote(RUNNER)} history "
+    if _runner_prefix not in run_chunk.bash_command:
+        raise RuntimeError("Unexpected run_backfill_chunk bash_command layout")
+    run_chunk.bash_command = (
+        run_chunk.bash_command.replace(_runner_prefix, f"{{ {_runner_prefix}", 1)
+        + f" || python {shlex.quote(HISTORY_REPORT_CHECKER)} {RESULT_PATH}; }}"
+    )
+    if hasattr(run_chunk, "_init_kwargs") and "bash_command" in run_chunk._init_kwargs:
+        run_chunk._init_kwargs["bash_command"] = run_chunk.bash_command
 
     # Both all_done finalizers hang off the branch as well, so the unchosen
     # path is skipped outright instead of running on a skipped producer.

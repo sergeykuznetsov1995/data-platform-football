@@ -322,8 +322,24 @@ _ISP_BLOCK_PAYLOAD_SHA256S = frozenset(
 _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S = frozenset(
     {"7c3f5ccbb467cbb89d9d063c4aa934ff1060f7bc878a1f42dada8084813880af"}
 )
+# #2177: WhoScored's HTTP 200 maintenance shell ("We are unable to respond to
+# you at the moment...", <1KiB) was stored as match pages of 9 WS-233-85=2025
+# games (Sep-Nov 2026) and committed as parse_failed before the transport
+# learned to classify it as retryable.  Keep these payloads re-selectable so
+# the games recover from the source without a parser bump.
+_MAINTENANCE_SHELL_PAYLOAD_SHA256S = frozenset(
+    {
+        "0bb1ae59e90fe3def3ba22839afaf200841505901670dedcf4aa824bdc3ee78b",
+        "1a31ff2f5a789eb37073d2fdac11dc68cfbd92b6ad6f2e9a6a0e291e1a3853ae",
+        "3dfadd5aff7c27f4362ce38884095bec118b357d02cf3cf973614af96548ab1f",
+        "b3e3bbaae8c342513058c5db900a6676e56c0411f0f78405d1c8c0cc12ab1156",
+        "d046e9592f9bd87c7fa523418d09463d247e3446ca47ea78ae1cc7353c19d431",
+    }
+)
 _RECOVERABLE_PARSE_FAILED_SHA256S = (
-    _ISP_BLOCK_PAYLOAD_SHA256S | _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S
+    _ISP_BLOCK_PAYLOAD_SHA256S
+    | _BROWSER_INTERNAL_PAGE_PAYLOAD_SHA256S
+    | _MAINTENANCE_SHELL_PAYLOAD_SHA256S
 )
 # Historical feeds (e.g. 2017/18) emit synthetic OffsideGiven markers with
 # fractional Opta id ``<base>.1`` (omitted ``eventId``); allow previously stored
