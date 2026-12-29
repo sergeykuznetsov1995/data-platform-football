@@ -366,7 +366,8 @@ def trino(ingest, monkeypatch):
     """Fake Trino: no overdue games, every schedule refreshed an hour ago."""
     from datetime import timedelta
 
-    state = {"overdue": [], "schedule_age_h": {}, "fail": None, "sql": []}
+    state = {"overdue": [], "schedule_age_h": {}, "stage_age_h": {}, "fail": None,
+             "stage_fail": None, "sql": []}
 
     def query(sql):
         state["sql"].append(sql)
@@ -379,6 +380,16 @@ def trino(ingest, monkeypatch):
                 league, season = spec.split("=")
                 age = state["schedule_age_h"].get(spec, 1)
                 if age is not None:
+                    rows.append((league, season, now - timedelta(hours=age)))
+            return rows
+        if "whoscored_scope_ingest_manifest" in sql and "'stages'" in sql:
+            if state["stage_fail"]:
+                raise state["stage_fail"]
+            rows = []
+            for spec in DENOMINATOR:
+                league, season = spec.split("=")
+                age = state["stage_age_h"].get(spec, 24)
+                if age is not None and f"('{league}', '{season}')" in sql:
                     rows.append((league, season, now - timedelta(hours=age)))
             return rows
         if "AS table_name" in sql:
@@ -521,12 +532,17 @@ def test_freshness_is_error_per_denominator_partition(ingest, tmp_path, trino, m
     context = _budget_context(tmp_path, _report())
 
     ingest.validate_bronze_freshness(**context)
-    assert sent[-1].errors == [] and len(sent[-1].results) == 3
+    assert sent[-1].errors == [] and len(sent[-1].results) == 4
+    assert sent[-1].warnings == []
 
     trino["schedule_age_h"] = {"ENG-Premier League=2627": 50}
     with pytest.raises(AirflowException, match="ENG-Premier League=2627"):
         ingest.validate_bronze_freshness(**context)
-    assert all(result.severity == "ERROR" for result in sent[-1].results)
+    assert all(
+        result.severity == "ERROR"
+        for result in sent[-1].results
+        if "stage xG" not in result.name
+    )
 
     trino["schedule_age_h"] = {}
     trino["content_age_h"] = 49
@@ -557,6 +573,44 @@ def test_freshness_schedule_finished_season_needs_rows_not_age(
     trino["schedule_age_h"] = {"ENG-Premier League=2627": 56}
     with pytest.raises(AirflowException, match=r"older than 48 h: ENG-Premier League=2627 \(56h\)"):
         ingest.validate_bronze_freshness(**context)
+
+
+def test_freshness_stale_stage_xg_is_warning_only(ingest, tmp_path, trino, monkeypatch):
+    # Weekly stage xG staleness is shown in the summary but never turns the
+    # DAG red; finished seasons keep their final snapshot and are not checked.
+    import utils.alerts as alerts
+
+    sent = []
+    monkeypatch.setattr(alerts, "telegram_dq_summary", lambda report, header: sent.append(report))
+    report = _report()
+    report["scopes"] = [
+        _scope("ENG-Premier League=2627", is_active=True),
+        _scope("WS-182-77=2627", is_active=False),
+        _scope(PROBE),
+    ]
+    context = _budget_context(tmp_path, report)
+
+    trino["stage_age_h"] = {"ENG-Premier League=2627": 9 * 24, "WS-182-77=2627": None}
+    ingest.validate_bronze_freshness(**context)
+    assert sent[-1].errors == []
+    [warning] = sent[-1].warnings
+    assert warning.severity == "WARNING"
+    assert warning.details == "1/1 stale: 1 older: ENG-Premier League=2627 (9d)"
+
+    trino["stage_age_h"] = {"ENG-Premier League=2627": None}
+    ingest.validate_bronze_freshness(**context)
+    assert sent[-1].warnings[0].details == (
+        "1/1 stale: 1 without stage xG: ENG-Premier League=2627"
+    )
+
+    trino["stage_age_h"] = {"ENG-Premier League=2627": 7 * 24 + 6}
+    ingest.validate_bronze_freshness(**context)
+    assert sent[-1].warnings == []
+
+    trino["stage_fail"] = RuntimeError("trino down")
+    ingest.validate_bronze_freshness(**context)
+    assert sent[-1].errors == []
+    assert "trino down" in sent[-1].warnings[0].error
 
 
 def test_freshness_without_report_is_error(ingest, tmp_path, trino, monkeypatch):

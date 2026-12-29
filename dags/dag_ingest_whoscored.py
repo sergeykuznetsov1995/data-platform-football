@@ -269,16 +269,19 @@ def validate_bronze_freshness(**context: Any) -> None:
     Schedule: every active denominator partition refreshed within 48 h, a
     finished one (catalog ``is_active`` False) has schedule rows.  Matches and
     events: the newest write over the denominator partitions within 48 h.
-    Telegram summary, then red on any ERROR.
+    Stage xG: WARNING when an active partition has no successful weekly
+    ``stages`` commit within 8 days.  Telegram summary, then red on any ERROR.
     """
     from dags.scripts.whoscored_criterion import (
         CONTENT_MAX_AGE_HOURS,
         CONTENT_TABLES,
         SCHEDULE_MAX_AGE_HOURS,
+        STAGE_XG_MAX_AGE_HOURS,
         content_age_hours,
         denominator_partitions,
         inactive_partitions,
         stale_schedule_partitions,
+        stale_stage_xg_partitions,
     )
     from utils.alerts import telegram_dq_summary
     from utils.data_quality import CheckResult, RunReport
@@ -286,12 +289,18 @@ def validate_bronze_freshness(**context: Any) -> None:
     dq = RunReport()
     now = _utc_now()
 
-    def _add(name: str, passed: bool, details: str = "", error: str = "") -> None:
+    def _add(
+        name: str,
+        passed: bool,
+        details: str = "",
+        error: str = "",
+        severity: str = "ERROR",
+    ) -> None:
         dq.results.append(
             CheckResult(
                 name=name,
                 kind="freshness",
-                severity="ERROR",
+                severity=severity,
                 passed=passed,
                 details=details,
                 error=error or None,
@@ -336,6 +345,33 @@ def validate_bronze_freshness(**context: Any) -> None:
                 name,
                 age is not None and age <= CONTENT_MAX_AGE_HOURS,
                 details=f"age={'never' if age is None else f'{age:.0f}h'}",
+            )
+        # Weekly stage xG (WARNING only: a stale feed is shown, never red).
+        name = (
+            "freshness[whoscored stage xG per active partition, "
+            f"max {STAGE_XG_MAX_AGE_HOURS // 24}d]"
+        )
+        try:
+            older, absent, checked = stale_stage_xg_partitions(
+                _trino_query, partitions, now, inactive_partitions(report)
+            )
+        except Exception as exc:
+            _add(name, False, error=f"{type(exc).__name__}: {exc}", severity="WARNING")
+        else:
+            parts = []
+            if older:
+                parts.append(f"{len(older)} older: {_listed(older)}")
+            if absent:
+                parts.append(f"{len(absent)} without stage xG: {_listed(absent)}")
+            _add(
+                name,
+                not parts,
+                details=(
+                    f"{len(older) + len(absent)}/{checked} stale: " + "; ".join(parts)
+                    if parts
+                    else f"{checked} active partitions fresh"
+                ),
+                severity="WARNING",
             )
     logger.info("validate_bronze_freshness: %s", dq.summary())
     telegram_dq_summary(dq, header="WhoScored Bronze freshness")
