@@ -308,6 +308,7 @@ class TestIcebergWriterWriteToIceberg:
 
             mock_trino.create_iceberg_table.assert_called_once()
             mock_trino.insert_dataframe_atomic.assert_called_once()
+            assert "single_statement_replace" not in mock_trino.insert_dataframe_atomic.call_args.kwargs
             assert result == "iceberg.bronze.test_table"
 
     def test_write_to_iceberg_skips_table_creation_if_exists(self):
@@ -375,6 +376,12 @@ class TestIcebergWriterWriteToIceberg:
             assert (
                 mock_trino.insert_dataframe_atomic.call_args.kwargs["delete_filter"]
                 == "TRUE"
+            )
+            assert (
+                mock_trino.insert_dataframe_atomic.call_args.kwargs[
+                    "single_statement_replace"
+                ]
+                is True
             )
 
     def test_write_to_iceberg_overwrite_failure_is_not_downgraded(self):
@@ -452,6 +459,12 @@ class TestIcebergWriterWriteToIceberg:
             assert (
                 mock_trino.insert_dataframe_atomic.call_args.kwargs.get("delete_filter")
                 == "league = 'EPL'"
+            )
+            assert (
+                mock_trino.insert_dataframe_atomic.call_args.kwargs.get(
+                    "single_statement_replace"
+                )
+                is True
             )
             # ...and the writer no longer issues a standalone partition DELETE.
             delete_calls = [
@@ -970,3 +983,74 @@ class TestIcebergWriterReadOperations:
 
             sql = mock_trino.execute_query.call_args[0][0]
             assert "FOR VERSION AS OF 12345" in sql
+
+
+class TestAlignPyIcebergArrowTable:
+    """I15: PyArrow alignment uses safe=True and rejects lossy/overflow casts."""
+
+    @staticmethod
+    def _target(schema: pa.Schema):
+        from pyiceberg.io.pyarrow import pyarrow_to_schema
+
+        schema_with_ids = pa.schema(
+            [
+                field.with_metadata({b"PARQUET:field_id": str(idx).encode()})
+                for idx, field in enumerate(schema, start=1)
+            ]
+        )
+        target = MagicMock()
+        target.schema.return_value = pyarrow_to_schema(schema_with_ids)
+        return target
+
+    def test_lossless_casts_succeed(self):
+        with patch.dict(
+            "sys.modules", {"trino": MagicMock(), "trino.dbapi": MagicMock()}
+        ):
+            from scrapers.base.iceberg_writer import IcebergWriter
+
+            target_schema = pa.schema(
+                [
+                    pa.field("wide_float", pa.float64()),
+                    pa.field("small_int", pa.int32()),
+                    pa.field("whole_int", pa.int64()),
+                ]
+            )
+            src = pa.table(
+                {
+                    "wide_float": pa.array([10, 20], type=pa.int64()),
+                    "small_int": pa.array([1, 2], type=pa.int64()),
+                    "whole_int": pa.array([12.0, 34.0], type=pa.float64()),
+                }
+            )
+            aligned = IcebergWriter._align_pyiceberg_arrow_table(
+                src, target=self._target(target_schema)
+            )
+            assert aligned.schema.field("wide_float").type == pa.float64()
+            assert aligned.schema.field("small_int").type == pa.int32()
+            assert aligned.schema.field("whole_int").type == pa.int64()
+            assert aligned.to_pylist() == [
+                {"wide_float": 10.0, "small_int": 1, "whole_int": 12},
+                {"wide_float": 20.0, "small_int": 2, "whole_int": 34},
+            ]
+
+    @pytest.mark.parametrize(
+        "col_name,src_array,target_type",
+        [
+            ("big_id", pa.array([2**40], type=pa.int64()), pa.int32()),
+            ("score", pa.array([12.7], type=pa.float64()), pa.int64()),
+        ],
+    )
+    def test_lossy_or_overflow_cast_raises_value_error(
+        self, col_name, src_array, target_type
+    ):
+        with patch.dict(
+            "sys.modules", {"trino": MagicMock(), "trino.dbapi": MagicMock()}
+        ):
+            from scrapers.base.iceberg_writer import IcebergWriter
+
+            src = pa.table({col_name: src_array})
+            target_schema = pa.schema([pa.field(col_name, target_type)])
+            with pytest.raises(ValueError, match=col_name):
+                IcebergWriter._align_pyiceberg_arrow_table(
+                    src, target=self._target(target_schema)
+                )

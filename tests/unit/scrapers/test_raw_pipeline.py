@@ -237,3 +237,40 @@ def test_raw_store_failure_and_empty_batches_reporting(tmp_path):
     assert empty_report.failed == 0
     assert empty_report.parsed == 1
     assert empty_report.items[0].status == "skipped_idempotent"
+
+
+@pytest.mark.unit
+def test_local_raw_store_save_uses_fsync_dir(tmp_path, monkeypatch):
+    import scrapers.base.raw_pipeline as raw_pipeline_mod
+
+    bytes_calls: list[dict] = []
+    json_calls: list[dict] = []
+    orig_bytes = raw_pipeline_mod.atomic_write_bytes
+    orig_json = raw_pipeline_mod.atomic_write_json
+
+    def _bytes(path, data, **kwargs):
+        bytes_calls.append(kwargs)
+        return orig_bytes(path, data, **kwargs)
+
+    def _json(path, payload, **kwargs):
+        json_calls.append(kwargs)
+        return orig_json(path, payload, **kwargs)
+
+    monkeypatch.setattr(raw_pipeline_mod, "atomic_write_bytes", _bytes)
+    monkeypatch.setattr(raw_pipeline_mod, "atomic_write_json", _json)
+
+    store = LocalRawStore(tmp_path / "raw")
+    item = PlanItem(item_id="s1", endpoint="demo", url="https://example.invalid/1", scope={})
+    store.save(
+        item,
+        FetchedResponse(
+            url="https://example.invalid/1",
+            status_code=200,
+            body=b"durability-check",
+            headers={},
+            fetched_at="2026-12-18T10:00:00.000000+00:00",
+        ),
+    )
+
+    assert len(bytes_calls) == 1 and bytes_calls[0].get("fsync_dir") is True
+    assert len(json_calls) == 1 and json_calls[0].get("fsync_dir") is True

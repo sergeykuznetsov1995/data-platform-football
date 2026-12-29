@@ -1621,3 +1621,104 @@ def test_commit_arrow_append_commits_and_updates_snapshot_in_place(tmp_path):
                 source="whoscored",
             ),
         )
+
+
+@pytest.mark.unit
+def test_replace_and_upsert_scope_count_via_single_column_before_wide_scan(
+    tmp_path, monkeypatch
+):
+    writer = PyIcebergBronzeWriter(catalog_factory=_sql_catalog_factory(tmp_path))
+    writer.ensure_table(
+        "bronze", "attendance", _TEST_SCHEMA, partition_columns=("competition_id", "edition_id")
+    )
+    spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="replace_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="transfermarkt",
+        batch_id="batch-1",
+    )
+    writer.commit_batch(
+        [_row("GB1", "2025", "11", 60000), _row("GB1", "2025", "631", 40000)],
+        spec,
+    )
+
+    recorded_scans: list[tuple[object, bool]] = []
+    orig_load = writer.load_table
+
+    def _tracking_load(db, tbl):
+        table = orig_load(db, tbl)
+        orig_scan = table.scan
+
+        def _scan(*args, **kwargs):
+            selected = kwargs.get("selected_fields")
+            scan_obj = orig_scan(*args, **kwargs)
+            orig_to_arrow = scan_obj.to_arrow
+
+            def _to_arrow():
+                recorded_scans.append((selected, True))
+                return orig_to_arrow()
+
+            orig_reader = scan_obj.to_arrow_batch_reader
+
+            def _to_reader():
+                recorded_scans.append((selected, False))
+                return orig_reader()
+
+            scan_obj.to_arrow = _to_arrow
+            scan_obj.to_arrow_batch_reader = _to_reader
+            return scan_obj
+
+        monkeypatch.setattr(table, "scan", _scan)
+        return table
+
+    monkeypatch.setattr(writer, "load_table", _tracking_load)
+
+    # 1. Completeness guard rejects -> only 1-column batch reader ran, NO full to_arrow().
+    with pytest.raises(CompletenessGuardError):
+        writer.commit_batch([_row("GB1", "2025", "11", 60000)], spec)
+    assert recorded_scans == [(("competition_id",), False)]
+
+    # 2. Different count (3 > 2) -> only 1-column batch reader ran, NO full to_arrow().
+    recorded_scans.clear()
+    res_grow = writer.commit_batch(
+        [
+            _row("GB1", "2025", "11", 60000),
+            _row("GB1", "2025", "631", 40000),
+            _row("GB1", "2025", "31", 50000),
+        ],
+        spec,
+    )
+    assert res_grow.rows_written == 3
+    assert recorded_scans == [(("competition_id",), False)]
+
+    # 3. Same count (3 == 3) -> 1-column count first, THEN full to_arrow() for idempotency check.
+    recorded_scans.clear()
+    res_same = writer.commit_batch(
+        [
+            _row("GB1", "2025", "11", 60000),
+            _row("GB1", "2025", "631", 40000),
+            _row("GB1", "2025", "31", 50000),
+        ],
+        spec,
+    )
+    assert res_same.skipped_idempotent is True
+    assert recorded_scans == [(("competition_id",), False), (None, True)]
+
+    # 4. upsert_scope with 0 rows -> 1-column batch reader returns exact count (3).
+    recorded_scans.clear()
+    upsert_spec = WriteSpec(
+        database="bronze",
+        table="attendance",
+        mode="upsert_scope",
+        natural_key=("competition_id", "edition_id", "club_id"),
+        scope_filter={"competition_id": "GB1", "edition_id": "2025"},
+        source="transfermarkt",
+        batch_id="batch-empty",
+    )
+    res_empty = writer.commit_batch([], upsert_spec)
+    assert res_empty.existing_scope_rows == 3
+    assert res_empty.skipped_idempotent is True
+    assert recorded_scans == [(("competition_id",), False)]

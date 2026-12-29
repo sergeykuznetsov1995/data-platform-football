@@ -552,6 +552,151 @@ class TestTrinoTableManagerInsertDataFrame:
             # 1 DESCRIBE (get_table_columns) + 3 INSERT batches: [A,B], [C,D], [E] = 4 calls
             assert mock_cursor.execute.call_count == 4
 
+    def test_insert_dataframe_does_not_replay_on_connection_reset(self):
+        import pandas as pd
+        with patch.dict('sys.modules', {'trino': MagicMock(), 'trino.dbapi': MagicMock()}):
+            from scrapers.base.trino_manager import TrinoAmbiguousWriteError, TrinoTableManager
+
+            manager = TrinoTableManager()
+            executed = []
+
+            def _cursor_execute(sql, params=None):
+                executed.append(sql)
+                if sql.lstrip().startswith('INSERT INTO'):
+                    raise OSError('Connection reset by peer')
+
+            mock_cursor = MagicMock()
+            mock_cursor.execute.side_effect = _cursor_execute
+            mock_cursor.fetchall.return_value = []
+            mock_conn = MagicMock()
+            mock_conn.cursor.return_value = mock_cursor
+            manager._conn = mock_conn
+
+            df = pd.DataFrame({'team': ['A'], 'goals': [1]})
+            with patch.object(manager, '_reset_connection') as mock_reset:
+                with pytest.raises(TrinoAmbiguousWriteError):
+                    manager.insert_dataframe('bronze', 'test_table', df, column_types={'team': 'VARCHAR', 'goals': 'BIGINT'})
+
+            assert sum(1 for s in executed if s.lstrip().startswith('INSERT INTO')) == 1
+            mock_reset.assert_called_once()
+
+    def test_insert_single_batch_does_not_replay_on_connection_reset(self):
+        import pandas as pd
+        with patch.dict('sys.modules', {'trino': MagicMock(), 'trino.dbapi': MagicMock()}):
+            from scrapers.base.trino_manager import TrinoAmbiguousWriteError, TrinoTableManager
+
+            manager = TrinoTableManager()
+            executed = []
+
+            def _cursor_execute(sql, params=None):
+                executed.append(sql)
+                if sql.lstrip().startswith('INSERT INTO'):
+                    raise OSError('Connection reset by peer')
+
+            mock_cursor = MagicMock()
+            mock_cursor.execute.side_effect = _cursor_execute
+            mock_cursor.fetchall.return_value = []
+            mock_conn = MagicMock()
+            mock_conn.cursor.return_value = mock_cursor
+            manager._conn = mock_conn
+
+            df = pd.DataFrame({'team': ['A'], 'goals': [1]})
+            with patch.object(manager, 'get_table_columns', return_value={'team': 'VARCHAR', 'goals': 'BIGINT'}), \
+                 patch.object(manager, '_reset_connection') as mock_reset:
+                with pytest.raises(TrinoAmbiguousWriteError):
+                    manager._insert_single_batch('bronze', 'test_table', df, batch_size=10)
+
+            assert sum(1 for s in executed if s.lstrip().startswith('INSERT INTO')) == 1
+            mock_reset.assert_called_once()
+
+    def test_insert_dataframe_atomic_single_batch_does_not_replay_on_connection_reset(self):
+        import pandas as pd
+        with patch.dict('sys.modules', {'trino': MagicMock(), 'trino.dbapi': MagicMock()}):
+            from scrapers.base.trino_manager import TrinoAmbiguousWriteError, TrinoTableManager
+
+            manager = TrinoTableManager()
+            executed = []
+
+            def _cursor_execute(sql, params=None):
+                executed.append(sql)
+                if sql.lstrip().startswith('INSERT INTO'):
+                    raise OSError('Connection reset by peer')
+
+            mock_cursor = MagicMock()
+            mock_cursor.execute.side_effect = _cursor_execute
+            mock_cursor.fetchall.return_value = []
+            mock_conn = MagicMock()
+            mock_conn.cursor.return_value = mock_cursor
+            manager._conn = mock_conn
+
+            df = pd.DataFrame({'team': ['A'], 'goals': [1]})
+            with patch.object(manager, 'get_table_columns', return_value={'team': 'VARCHAR', 'goals': 'BIGINT'}), \
+                 patch.object(manager, '_reset_connection') as mock_reset:
+                with pytest.raises(TrinoAmbiguousWriteError):
+                    manager.insert_dataframe_atomic('bronze', 'test_table', df, batch_size=10)
+
+            assert sum(1 for s in executed if s.lstrip().startswith('INSERT INTO')) == 1
+            mock_reset.assert_called_once()
+
+    def test_insert_dataframe_atomic_phase1_and_phase2_no_replay_stage_lifecycle(self):
+        import pandas as pd
+        with patch.dict('sys.modules', {'trino': MagicMock(), 'trino.dbapi': MagicMock()}):
+            from scrapers.base.trino_manager import TrinoAmbiguousWriteError, TrinoTableManager
+
+            # Phase 1: staging INSERT fails with Connection reset -> no replay, stage dropped
+            manager = TrinoTableManager()
+            p1_executed = []
+
+            def _p1_cursor_execute(sql, params=None):
+                p1_executed.append(sql)
+                if 'INSERT INTO iceberg.bronze.test_table__stg_' in sql:
+                    raise OSError('Connection reset by peer')
+
+            mock_cursor = MagicMock()
+            mock_cursor.execute.side_effect = _p1_cursor_execute
+            mock_cursor.fetchall.return_value = []
+            mock_conn = MagicMock()
+            mock_conn.cursor.return_value = mock_cursor
+            manager._conn = mock_conn
+
+            df = pd.DataFrame({'team': ['A', 'B'], 'goals': [1, 2]})
+            with patch.object(manager, 'get_table_columns', return_value={'team': 'VARCHAR', 'goals': 'BIGINT'}), \
+                 patch.object(manager, '_reset_connection'), \
+                 patch.object(manager, 'drop_table') as mock_drop:
+                with pytest.raises(TrinoAmbiguousWriteError):
+                    manager.insert_dataframe_atomic('bronze', 'test_table', df, batch_size=1)
+
+            assert sum(1 for s in p1_executed if 'INSERT INTO iceberg.bronze.test_table__stg_' in s) == 1
+            assert mock_drop.call_count == 1
+
+            # Phase 2: legacy INSERT ... SELECT fails with Connection reset -> no replay, stage retained
+            p2_executed = []
+
+            def _p2_cursor_execute(sql, params=None):
+                p2_executed.append(sql)
+                if sql.lstrip().startswith('INSERT INTO iceberg.bronze.test_table ('):
+                    raise OSError('Connection reset by peer')
+
+            mock_cursor2 = MagicMock()
+            mock_cursor2.execute.side_effect = _p2_cursor_execute
+            mock_cursor2.fetchall.side_effect = lambda: [[2]] if any(
+                'SELECT count(*)' in s for s in p2_executed[-1:]
+            ) else []
+            mock_conn2 = MagicMock()
+            mock_conn2.cursor.return_value = mock_cursor2
+            manager._conn = mock_conn2
+
+            with patch.object(manager, 'get_table_columns', return_value={'team': 'VARCHAR', 'goals': 'BIGINT'}), \
+                 patch.object(manager, '_reset_connection'), \
+                 patch.object(manager, 'drop_table') as mock_drop2:
+                with pytest.raises(TrinoAmbiguousWriteError):
+                    manager.insert_dataframe_atomic(
+                        'bronze', 'test_table', df, batch_size=1, delete_filter="team = 'A'",
+                    )
+
+            assert sum(1 for s in p2_executed if s.lstrip().startswith('INSERT INTO iceberg.bronze.test_table (')) == 1
+            mock_drop2.assert_not_called()
+
 
 class TestTrinoTableManagerInsertDataFrameAtomic:
     """Tests for insert_dataframe_atomic (stage+merge → one target snapshot, #269;
@@ -561,7 +706,7 @@ class TestTrinoTableManagerInsertDataFrameAtomic:
     def _exec_ok(staged_count):
         """_execute side_effect: return a row count for the count(*) probe,
         None for every other (DDL/DML) statement."""
-        def _exec(sql, fetch=False):
+        def _exec(sql, fetch=False, *, replay_safe=True):
             if fetch:
                 return [[staged_count]]
             return None
@@ -909,7 +1054,7 @@ class TestTrinoTableManagerInsertDataFrameAtomic:
             manager = TrinoTableManager()
             df = pd.DataFrame({'team': ['A', 'B'], 'goals': [1, 2]})
 
-            def _exec(sql, fetch=False):
+            def _exec(sql, fetch=False, *, replay_safe=True):
                 if fetch:
                     return [[2]]
                 if sql.lstrip().startswith('INSERT INTO'):

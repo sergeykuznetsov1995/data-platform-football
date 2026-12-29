@@ -889,7 +889,7 @@ WITH (
             if not pending_rows:
                 return
             batch_num += 1
-            self._execute(header + ",\n".join(pending_rows))
+            self._execute(header + ",\n".join(pending_rows), replay_safe=False)
             total_inserted += len(pending_rows)
             logger.debug(
                 f"Inserted batch {batch_num}: {len(pending_rows)} rows "
@@ -966,7 +966,7 @@ WITH (
                 return None
             rendered.append(row_sql)
 
-        self._execute(header + ",\n".join(rendered))
+        self._execute(header + ",\n".join(rendered), replay_safe=False)
         return len(rendered)
 
     def insert_dataframe_atomic(
@@ -1319,7 +1319,8 @@ WITH (
                     )
                 self._execute(
                     f"INSERT INTO {qualified_target} ({cols}) "
-                    f"SELECT {cols} FROM {qualified_stage}"
+                    f"SELECT {cols} FROM {qualified_stage}",
+                    replay_safe=False,
                 )
         except Exception:
             # The stage is retained for inspection/recovery. For the legacy

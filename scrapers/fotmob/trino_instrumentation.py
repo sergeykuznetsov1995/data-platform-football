@@ -314,7 +314,7 @@ class FotMobTrinoTableManager(TrinoTableManager):
                     self._reset_connection()
                     _sleep(pause)
 
-    def _execute_guarded(self, sql, fetch, params):
+    def _execute_guarded(self, sql, fetch, params, *, replay_safe: bool = True):
         from scrapers.base import trino_manager as base
 
         self._check_write_authority()
@@ -332,6 +332,20 @@ class FotMobTrinoTableManager(TrinoTableManager):
             raise
         except Exception as exc:
             self._check_write_authority()
+            if not replay_safe and any(
+                msg in str(exc) for msg in self._CONNECTION_ERRORS
+            ):
+                try:
+                    self._reset_connection()
+                except Exception:
+                    logger.warning(
+                        "Connection reset failed after ambiguous write failure",
+                        exc_info=True,
+                    )
+                raise base.TrinoAmbiguousWriteError(
+                    f"Connection lost while executing SQL; the write "
+                    f"may have committed and must not be replayed: {exc}"
+                ) from exc
             raise base.TrinoError(f"SQL execution failed: {exc}") from exc
         except BaseException:
             # Handled TERM/KeyboardInterrupt can be followed by an
@@ -377,6 +391,8 @@ class FotMobTrinoTableManager(TrinoTableManager):
         sql: str,
         fetch: bool = False,
         params: Optional[tuple] = None,
+        *,
+        replay_safe: bool = True,
     ) -> Optional[List[Any]]:
         started = _now_seconds()
         try:
@@ -398,10 +414,13 @@ class FotMobTrinoTableManager(TrinoTableManager):
             if self._write_authority is None:
                 result = self._run_with_read_retries(
                     sql, lambda: super(FotMobTrinoTableManager, self)._execute(
-                        sql, fetch=fetch, params=params))
+                        sql, fetch=fetch, params=params,
+                        **({"replay_safe": False} if not replay_safe else {})))
             else:
                 result = self._run_with_read_retries(
-                    sql, lambda: self._execute_guarded(sql, fetch, params))
+                    sql, lambda: self._execute_guarded(
+                        sql, fetch, params,
+                        **({"replay_safe": False} if not replay_safe else {})))
             if state is not None and drop:
                 state["stages"].discard(drop.group(1))
             return result
