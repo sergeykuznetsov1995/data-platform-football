@@ -1206,15 +1206,25 @@ def _probe_delete_partition_candidates(
     max_input_bytes: int,
     max_files: int = COMPACTION_MAX_FILES_PER_PORTION,
     partition_cursor: Optional[str] = None,
+    excluded_partitions: Sequence[str] = (),
 ) -> Optional[_DeletePartitionCandidate]:
     """Select one bounded partition with live delete files using a cyclic cursor."""
     if type(max_files) is not int or not 2 <= max_files <= COMPACTION_MAX_FILES_PER_PORTION:
         raise ValueError("max_files exceeds the portion bound")
     if type(max_input_bytes) is not int or max_input_bytes <= 0:
         raise ValueError("max_input_bytes must be a positive integer")
+    if isinstance(excluded_partitions, (str, bytes)):
+        raise ValueError("excluded_partitions must be a sequence of partition keys")
+    excluded_keys = tuple(excluded_partitions)
+    excluded_literals = [_path_sql_literal(p) for p in excluded_keys]
     budget = min(max_input_bytes, COMPACTION_MAX_INPUT_BYTES_PER_TABLE)
     if budget <= 0:
         return None
+    exclude_sql = (
+        f" AND partition_key NOT IN ({','.join(excluded_literals)})"
+        if excluded_literals
+        else ""
+    )
     schema_sql = _quote_identifier(schema)
     files_sql = _quote_identifier(f"{table}$files")
     cursor_sql = _path_sql_literal(partition_cursor) if partition_cursor is not None else "''"
@@ -1228,19 +1238,33 @@ def _probe_delete_partition_candidates(
                     SELECT
                         json_format(CAST(partition AS JSON)) AS partition_key,
                         count(*) AS file_count,
+                        count_if(content = 0) AS data_count,
                         count_if(content IS DISTINCT FROM 0) AS delete_count,
+                        min(IF(content = 0, data_sequence_number, NULL)) AS min_data_seq,
+                        max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL)) AS max_delete_seq,
+                        bool_or(content = 0 AND data_sequence_number IS NULL) AS has_null_data_seq,
+                        bool_or(content IS DISTINCT FROM 0 AND data_sequence_number IS NULL) AS has_null_delete_seq,
                         coalesce(sum(file_size_in_bytes), 0) AS total_bytes
                     FROM iceberg.{schema_sql}.{files_sql}
                     GROUP BY partition
                 )
                 SELECT partition_key, file_count, total_bytes
                 FROM partition_inventory
-                WHERE delete_count > 0
+                WHERE data_count > 0
+                  AND delete_count > 0
+                  AND (
+                      has_null_data_seq
+                      OR has_null_delete_seq
+                      OR min_data_seq IS NULL
+                      OR max_delete_seq IS NULL
+                      OR max_delete_seq >= min_data_seq
+                  )
                   AND file_count >= 2
                   AND file_count <= {max_files}
                   AND total_bytes > 0
-                  AND total_bytes <= {budget}
-                ORDER BY CASE WHEN partition_key > {cursor_sql} THEN 0 ELSE 1 END,
+                  AND total_bytes <= {budget}{exclude_sql}
+                ORDER BY CASE WHEN data_count >= 2 THEN 0 ELSE 1 END,
+                         CASE WHEN partition_key > {cursor_sql} THEN 0 ELSE 1 END,
                          partition_key
                 LIMIT 1
                 """
@@ -1249,6 +1273,8 @@ def _probe_delete_partition_candidates(
         except Exception as exc:
             if not _is_missing_partition_column_error(exc):
                 raise
+            if "__unpartitioned__" in excluded_keys:
+                return None
             partitioned = False
             cur.execute(
                 f"""
@@ -1257,7 +1283,16 @@ def _probe_delete_partition_candidates(
                     count(*) AS file_count,
                     coalesce(sum(file_size_in_bytes), 0) AS total_bytes
                 FROM iceberg.{schema_sql}.{files_sql}
-                HAVING count_if(content IS DISTINCT FROM 0) > 0
+                HAVING count_if(content = 0) > 0
+                   AND count_if(content IS DISTINCT FROM 0) > 0
+                   AND (
+                       bool_or(content = 0 AND data_sequence_number IS NULL)
+                       OR bool_or(content IS DISTINCT FROM 0 AND data_sequence_number IS NULL)
+                       OR min(IF(content = 0, data_sequence_number, NULL)) IS NULL
+                       OR max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL)) IS NULL
+                       OR max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL))
+                          >= min(IF(content = 0, data_sequence_number, NULL))
+                   )
                    AND count(*) >= 2
                    AND count(*) <= {max_files}
                    AND coalesce(sum(file_size_in_bytes), 0) > 0

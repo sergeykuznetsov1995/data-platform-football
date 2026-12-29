@@ -577,3 +577,64 @@ def test_cli_validates_priority_tables(host, monkeypatch, capsys):
     monkeypatch.setattr(direct, "run_direct", lambda a, d: calls.append(a) or 0)
     assert cli.main(base + ["--priority-table", "espn_match"]) == 0
     assert calls[0].priority_table == ["espn_match"]
+
+
+def test_direct_propagates_dangling_delete_partitions_across_portions(host, monkeypatch):
+    args, deadline, _, _, _ = host
+    args.table = ["whoscored_player_stage_stats"]
+    args.portions = 5
+    monkeypatch.setattr(compaction.maintenance, "_list_tables", lambda *_: ["whoscored_player_stage_stats"])
+    monkeypatch.setattr(
+        compaction.maintenance, "_compaction_candidates",
+        lambda *_, **kw: compaction.maintenance._CompactionProbeResult((), 2, None),
+    )
+    seen_excluded = []
+    compacted = []
+
+    def probe_delete(_c, *, excluded_partitions=(), **_kw):
+        seen_excluded.append(tuple(excluded_partitions))
+        if '{"league":"D1","season":"2627"}' not in excluded_partitions:
+            return compaction.maintenance._DeletePartitionCandidate(
+                partition_key='{"league":"D1","season":"2627"}',
+                file_count=3,
+                total_bytes=10,
+                column_types={"league": "varchar", "season": "varchar"},
+                next_partition_cursor='{"league":"D1","season":"2627"}',
+                partitioned=True,
+                delete_paths=("s3://ws/d1.parquet",),
+            )
+        if '{"league":"B1","season":"2627"}' not in excluded_partitions and '{"league":"B1","season":"2627"}' not in compacted:
+            return compaction.maintenance._DeletePartitionCandidate(
+                partition_key='{"league":"B1","season":"2627"}',
+                file_count=4,
+                total_bytes=10,
+                column_types={"league": "varchar", "season": "varchar"},
+                next_partition_cursor='{"league":"B1","season":"2627"}',
+                partitioned=True,
+                delete_paths=("s3://ws/b1.parquet",),
+            )
+        return None
+
+    def compact_delete(_c, *, candidate, **_kw):
+        compacted.append(candidate.partition_key)
+        if "D1" in candidate.partition_key:
+            return {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0}
+        return {"rewritten_data_files_count": 4, "added_data_files_count": 1, "removed_delete_files_count": 1}
+
+    counts = iter([20, 1, 20, 20, 0, 16])
+    monkeypatch.setattr(compaction.maintenance, "_probe_delete_partition_candidates", probe_delete)
+    monkeypatch.setattr(compaction.maintenance, "_compact_partition_with_deletes", compact_delete)
+    monkeypatch.setattr(compaction.maintenance, "_fetch_scalar", lambda *_, **kw: next(counts))
+
+    assert direct.run_direct(args, deadline) == 0
+    assert seen_excluded == [
+        (),
+        ('{"league":"D1","season":"2627"}',),
+        ('{"league":"D1","season":"2627"}',),
+    ]
+    assert compacted == [
+        '{"league":"D1","season":"2627"}',
+        '{"league":"B1","season":"2627"}',
+    ]
+    assert summary(args)["portions"] == 2
+    assert summary(args)["stop_reason"] == "exhausted"
