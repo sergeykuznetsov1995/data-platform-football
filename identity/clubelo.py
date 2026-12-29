@@ -734,14 +734,14 @@ def verify_clubelo_invariants(
         ).fetchone()[0]
     )
 
-    # 4. Same-source duplicate ClubElo team IDs on one entity (without manual override)
+    # 4. Same-source duplicate ClubElo team or match IDs on one entity (without manual override)
     same_source_dups = int(
         store.con.execute(
             """
             SELECT COUNT(*) FROM (
                 SELECT entity_id, source_id_type, source_scope, COUNT(DISTINCT source_id) AS cnt
                 FROM source_ref_current
-                WHERE source_system = 'clubelo' AND entity_type = 'team'
+                WHERE source_system = 'clubelo'
                 GROUP BY 1, 2, 3
                 HAVING COUNT(DISTINCT source_id) > 1
             )
@@ -903,9 +903,10 @@ def run_clubelo_resolution(
         return cur
 
     used_team_eids: set[str] = set(confirmed_team_by_ref.values())
+    persisted_ce_by_team_eid: dict[str, set[SourceRefKey]] = defaultdict(set)
     for ek, ep in existing_assertions.items():
-        if ek.source_system == "clubelo" and ep.get("status") == "active" and ek not in club_by_ref:
-            used_team_eids.add(_follow_redir(str(ep["entity_id"])))
+        if ek.source_system == "clubelo" and ep.get("entity_type") == "team" and ep.get("status") == "active":
+            persisted_ce_by_team_eid[_follow_redir(str(ep["entity_id"]))].add(ek)
     review_queue_pending: list[dict[str, Any]] = []
     near_miss_best: dict[SourceRefKey, dict[str, Any]] = {}
     excluded_total = 0
@@ -1031,8 +1032,8 @@ def run_clubelo_resolution(
         # Two distinct ClubElo clubs may NOT auto-merge onto the same team_entity_id.
         claims_by_tid: dict[str, list[tuple[SourceRefKey, int, float, float, dict[str, Any]]]] = defaultdict(list)
         for rk, (cnt, w, tid, margin, info) in proposed_by_club.items():
-            if tid in used_team_eids:
-                # Already claimed by another ClubElo club in an earlier round -> route to review
+            if tid in used_team_eids or bool(persisted_ce_by_team_eid.get(tid, set()) - {rk}):
+                # Already claimed by another ClubElo club (persisted or earlier round) -> route to review
                 review_queue_pending.append(
                     {
                         "reason_code": "same_source_duplicate_id",
@@ -1332,6 +1333,14 @@ def run_clubelo_resolution(
             cm_by_pair_date[(minfo["home_team_entity_id"], minfo["away_team_entity_id"])].append(minfo)
             cm_by_pair_date_rev[(minfo["away_team_entity_id"], minfo["home_team_entity_id"])].append(minfo)
 
+        used_match_eids: set[str] = set()
+        for ek, ep in existing_assertions.items():
+            if (
+                (ek.source_system, ek.source_id_type, ek.source_scope) == ("clubelo", "match_key", "global")
+                and ep.get("status") == "active"
+            ):
+                used_match_eids.add(_follow_redir(str(ep["entity_id"])))
+
         for m in deduped_matches:
             h_ref = club_key_to_ref.get(m.home_club_key)
             a_ref = club_key_to_ref.get(m.away_club_key)
@@ -1376,10 +1385,14 @@ def run_clubelo_resolution(
             target_mid = target_cm["match_entity_id"]
             m_rk = SourceRefKey("clubelo", "match_key", "global", m.match_key)
             prev_m = existing_assertions.get(m_rk)
-            result.matches_linked_to_canonical += 1
             if prev_m is not None and prev_m["status"] == "active" and _follow_redir(prev_m["entity_id"]) == target_mid:
+                result.matches_linked_to_canonical += 1
                 agg_stats["unchanged"] += 1
                 continue
+            if target_mid in used_match_eids:
+                agg_stats["unchanged"] += 1
+                continue
+            result.matches_linked_to_canonical += 1
 
             anchor_m = store.con.execute(
                 """
@@ -1485,6 +1498,7 @@ def run_clubelo_resolution(
                     run_id,
                 )
             )
+            used_match_eids.add(target_mid)
             agg_stats["added_xrefs"] += 1
 
         # 3. Emit deduplicated review items
