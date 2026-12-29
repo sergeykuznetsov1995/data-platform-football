@@ -688,6 +688,23 @@ class IdentityIcebergWriter:
             )
         return out
 
+    def read_latest_input_algorithm_version(self) -> str | None:
+        """Return algorithm_version of the latest input_silver manifest row, or None."""
+        if not _table_exists_in_catalog(self.bronze_writer, self.database, "identity_manifest"):
+            return None
+        tbl = self.bronze_writer.load_table(self.database, "identity_manifest")
+        arrow_tbl = tbl.scan(
+            selected_fields=("table_role", "algorithm_version", "created_at", "manifest_id")
+        ).to_arrow()
+        if arrow_tbl.num_rows == 0:
+            return None
+        rows = [r for r in arrow_tbl.to_pylist() if r.get("table_role") == "input_silver"]
+        if not rows:
+            return None
+        rows.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("manifest_id") or "")))
+        val = rows[-1].get("algorithm_version")
+        return str(val) if val is not None else None
+
     @staticmethod
     def _input_manifest_equal(
         prev: Mapping[str, TableSliceEntry],
@@ -763,9 +780,10 @@ class IdentityIcebergWriter:
 
         data_changed = any(not r.skipped_idempotent for r in table_results.values())
         prev_input = self.read_latest_input_manifest()
-        input_changed = (
-            input_manifest is not None
-            and not self._input_manifest_equal(prev_input, input_manifest)
+        prev_algo = self.read_latest_input_algorithm_version()
+        input_changed = input_manifest is not None and (
+            not self._input_manifest_equal(prev_input, input_manifest)
+            or (prev_algo is not None and prev_algo != algorithm_version)
         )
 
         snapshots_created = sum(1 for r in table_results.values() if r.committed)

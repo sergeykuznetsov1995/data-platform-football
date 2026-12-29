@@ -1332,6 +1332,21 @@ def has_active_female_scope(store: IdentityStore) -> bool:
     )
     if ent_cnt > 0:
         return True
+    team_cnt = int(
+        store.con.execute(
+            """
+            SELECT COUNT(*) FROM club_team ct
+            JOIN entity e ON e.entity_id = ct.team_entity_id
+            WHERE e.status IN ('active', 'provisional')
+              AND (
+                  LOWER(COALESCE(ct.gender, '')) = 'female'
+                  OR LOWER(COALESCE(ct.team_kind, '')) = 'women'
+              )
+            """
+        ).fetchone()[0]
+    )
+    if team_cnt > 0:
+        return True
     match_cnt = int(
         store.con.execute(
             """

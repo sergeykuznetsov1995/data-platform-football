@@ -490,12 +490,17 @@ def _build_opponent_name_seeds(
                         if sc >= 0.88:
                             scored[tid] = max(scored.get(tid, 0.0), sc)
                 if scored:
+                    best_overall = max(scored.values())
                     confirmed_scored = {
                         tid: sc
                         for tid, sc in scored.items()
-                        if int(teams[tid].get("confirmed_match_signatures", 0)) > 0 and sc >= 0.88
+                        if int(teams[tid].get("confirmed_match_signatures", 0)) > 0
                     }
-                    pool = confirmed_scored if confirmed_scored else scored
+                    pool = (
+                        confirmed_scored
+                        if confirmed_scored and max(confirmed_scored.values()) >= best_overall - 0.02
+                        else scored
+                    )
                     best_tid, best_sc = max(pool.items(), key=lambda x: (x[1], x[0]))
                     second_sc = sorted(pool.values(), reverse=True)[1] if len(pool) > 1 else 0.0
                     if best_sc - second_sc >= 0.08:
@@ -1234,6 +1239,19 @@ def run_clubelo_resolution(
                 # Persist source_ref_assertion + decision_log directly onto target_tid
                 # (preserving canonical team's entity_id even if clubelo was never seen before).
                 now = datetime.utcnow()
+                if prev is not None:
+                    prev_ts = store.con.execute(
+                        """
+                        SELECT MAX(asserted_at) FROM source_ref_assertion
+                        WHERE source_system = ? AND source_id_type = ?
+                          AND source_scope = ? AND source_id = ?
+                        """,
+                        [rk.source_system, rk.source_id_type, rk.source_scope, rk.source_id],
+                    ).fetchone()[0]
+                    if prev_ts is not None:
+                        prev_naive = prev_ts.replace(tzinfo=None) if getattr(prev_ts, "tzinfo", None) else prev_ts
+                        if prev_naive >= now:
+                            now = prev_naive + timedelta(microseconds=1)
                 dec_id = f"dec_{str(ULID()).lower()}"
                 asrt_id = f"asr_{str(ULID()).lower()}"
                 buf.rows["decision_log"].append(
@@ -1570,6 +1588,19 @@ def run_clubelo_resolution(
             and str(old_ent[0]) in ("active", "provisional")
             and bool(old_ent[1])
         ):
+            merge_dec_id = store._append_decision(
+                action="merge",
+                entity_type="team",
+                subject_entity_id=old_eid,
+                target_entity_id=target_tid,
+                reason_code="clubelo_provisional_promoted_to_canonical",
+                details={"source_add_xref_decision_id": dec_id},
+                policy_version=policy_ver,
+                algorithm_version=CLUBELO_ALGO_VERSION,
+                run_id=run_id,
+                actor="system",
+                decided_at=ts,
+            )
             store.con.execute(
                 """
                 UPDATE entity
@@ -1578,14 +1609,38 @@ def run_clubelo_resolution(
                 """,
                 [target_tid, ts, old_eid],
             )
-            store.con.execute(
-                """
-                UPDATE redirect
-                SET current_entity_id = ?, updated_at = ?
-                WHERE current_entity_id = ?
-                """,
-                [target_tid, ts, old_eid],
-            )
+            collapsed_rows = store.con.execute(
+                "SELECT old_entity_id FROM redirect WHERE current_entity_id = ?",
+                [old_eid],
+            ).fetchall()
+            if collapsed_rows:
+                store.con.execute(
+                    """
+                    UPDATE redirect
+                    SET current_entity_id = ?, updated_at = ?
+                    WHERE current_entity_id = ?
+                    """,
+                    [target_tid, ts, old_eid],
+                )
+                for (col_old_eid,) in collapsed_rows:
+                    store.con.execute(
+                        """
+                        INSERT INTO change_feed (
+                            event_id, run_id, event_type, entity_type,
+                            old_entity_id, new_entity_id, decision_id,
+                            payload_json, emitted_at
+                        ) VALUES (?, ?, 'redirect_collapse', 'team', ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            f"chg_{str(ULID()).lower()}",
+                            run_id,
+                            str(col_old_eid),
+                            target_tid,
+                            merge_dec_id,
+                            json.dumps({"collapsed_via": old_eid, "reason": "clubelo_provisional_promoted_to_canonical"}),
+                            ts,
+                        ],
+                    )
             existing_red = store.con.execute(
                 "SELECT 1 FROM redirect WHERE old_entity_id = ?",
                 [old_eid],
@@ -1598,7 +1653,7 @@ def run_clubelo_resolution(
                         reason, decision_id, created_at, updated_at
                     ) VALUES (?, ?, 'team', 'clubelo_provisional_promoted_to_canonical', ?, ?, ?)
                     """,
-                    [old_eid, target_tid, dec_id, ts, ts],
+                    [old_eid, target_tid, merge_dec_id, ts, ts],
                 )
             else:
                 store.con.execute(
@@ -1608,8 +1663,26 @@ def run_clubelo_resolution(
                         decision_id = ?, updated_at = ?
                     WHERE old_entity_id = ?
                     """,
-                    [target_tid, dec_id, ts, old_eid],
+                    [target_tid, merge_dec_id, ts, old_eid],
                 )
+            store.con.execute(
+                """
+                INSERT INTO change_feed (
+                    event_id, run_id, event_type, entity_type,
+                    old_entity_id, new_entity_id, decision_id,
+                    payload_json, emitted_at
+                ) VALUES (?, ?, 'merge', 'team', ?, ?, ?, ?, ?)
+                """,
+                [
+                    f"chg_{str(ULID()).lower()}",
+                    run_id,
+                    old_eid,
+                    target_tid,
+                    merge_dec_id,
+                    json.dumps({"reason": "clubelo_provisional_promoted_to_canonical", "source_add_xref_decision_id": dec_id}),
+                    ts,
+                ],
+            )
 
     result.store_stats = agg_stats
     if verify_invariants:

@@ -392,7 +392,6 @@ TEAM_ALIAS_EXPANSIONS: dict[str, str] = {
     "kamaz": "kamaz naberezhnye chelny",
     "neftekhimik": "neftekhimik nizhnekamsk",
     "chayka": "chayka peschanokopskoye",
-    "10": "10 moscow",
 }
 
 _SQUAD_MARKER_PATTERNS: tuple[re.Pattern[str], ...] = (

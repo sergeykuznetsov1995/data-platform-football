@@ -351,6 +351,24 @@ def test_clubelo_provisional_russian_club_promoted_and_redirected():
         assert old_status == "merged"
         assert merged_into == canon_ids["2321"]
         assert store.resolve_redirect(old_zenit_eid) == canon_ids["2321"]
+        # Auditability: merge decision_log row & change_feed event recorded.
+        merge_dec_cnt = store.con.execute(
+            """
+            SELECT COUNT(*) FROM decision_log
+            WHERE action = 'merge' AND subject_entity_id = ? AND target_entity_id = ?
+              AND reason_code = 'clubelo_provisional_promoted_to_canonical'
+            """,
+            [old_zenit_eid, canon_ids["2321"]],
+        ).fetchone()[0]
+        assert merge_dec_cnt == 1
+        chg_cnt = store.con.execute(
+            """
+            SELECT COUNT(*) FROM change_feed
+            WHERE event_type = 'merge' AND old_entity_id = ? AND new_entity_id = ?
+            """,
+            [old_zenit_eid, canon_ids["2321"]],
+        ).fetchone()[0]
+        assert chg_cnt == 1
 
         # Zero orphan provisional duplicates remain in active/provisional entity rows.
         orphan_prov = store.con.execute(
@@ -816,3 +834,57 @@ def test_clubelo_seed_prefers_unique_confirmed_team_over_unconfirmed_duplicate()
             "SELECT entity_id FROM source_ref_current WHERE source_system='clubelo' AND source_id='Zenit'"
         ).fetchone()[0]
         assert zenit_eid == canon_ids["2321"]
+
+
+def test_has_active_female_scope_detects_club_team_women_with_unknown_entity_gender():
+    with IdentityStore(":memory:") as store:
+        tid, _ = reconcile_cluster(
+            store, "seed", "team",
+            [SourceRefRecord(team_ref_key("fotmob", "77777"), "team", "Unknown Gender Women")],
+            canonical_name="Unknown Gender Women",
+            gender="unknown",
+            age_group="senior",
+            bypass_circuit_breaker=True,
+        )
+        upsert_club_team(
+            store,
+            team_entity_id=tid,
+            club_entity_id=None,
+            team_kind="women",
+            gender="female",
+            age_group="senior",
+            country_code="ENG",
+            display_name="Unknown Gender Women",
+        )
+        assert has_active_female_scope(store) is True
+        ret = retire_female_scope(store, "ret_test")
+        assert ret["entities_retired"] == 1
+        assert has_active_female_scope(store) is False
+
+
+def test_writer_publish_records_algorithm_version_bump_even_with_zero_data_diff(tmp_path: Path):
+    db_path = tmp_path / "algo_bump.duckdb"
+    writer = _local_iceberg_writer(tmp_path)
+    with IdentityStore(db_path) as store:
+        reconcile_cluster(
+            store, "seed", "competition",
+            [SourceRefRecord(SourceRefKey("fotmob", "competition_id", "global", "47"), "competition", "ENG-Premier League", gender="male", age_group="senior", country_code="ENG")],
+            canonical_name="ENG-Premier League", gender="male", age_group="senior", country_code="ENG", bypass_circuit_breaker=True,
+        )
+    slice_dir = tmp_path / "empty"
+    slice_dir.mkdir()
+    m1 = InputSliceManifest("v1", "r1", "2026-12-26.1", "identity-p4b-0.1.0", "2026-12-29T10:00:00+00:00", {"t": TableSliceEntry("t", "s1", 1, "h1")})
+    m2 = InputSliceManifest("v2", "r2", "2026-12-26.1", "identity-p4b-0.2.0", "2026-12-29T11:00:00+00:00", {"t": TableSliceEntry("t", "s1", 1, "h1")})
+    cfg1 = IncrementalPipelineConfig(state_db_path=db_path, spill_dir=tmp_path / "sp1", human_backup_dir=tmp_path / "hb1", algorithm_version="identity-p4b-0.1.0")
+    cfg2 = IncrementalPipelineConfig(state_db_path=db_path, spill_dir=tmp_path / "sp2", human_backup_dir=tmp_path / "hb2", algorithm_version="identity-p4b-0.2.0")
+
+    r1 = run_incremental_pipeline(cfg1, run_id="r1", identity_version="v1", input_manifest=m1, resolve_fn=lambda s, r: None, iceberg_writer=writer)
+    assert r1.publish_summary is not None and r1.publish_summary.manifest_published is True
+    assert writer.read_latest_input_algorithm_version() == "identity-p4b-0.1.0"
+
+    r2 = run_incremental_pipeline(cfg2, run_id="r2", identity_version="v2", input_manifest=m2, resolve_fn=lambda s, r: None, iceberg_writer=writer)
+    assert r2.publish_summary is not None and r2.publish_summary.manifest_published is True
+    assert writer.read_latest_input_algorithm_version() == "identity-p4b-0.2.0"
+
+    r3 = run_incremental_pipeline(cfg2, run_id="r3", identity_version="v2", input_manifest=m2, resolve_fn=lambda s, r: None, iceberg_writer=writer)
+    assert r3.publish_summary is not None and r3.publish_summary.snapshots_created == 0

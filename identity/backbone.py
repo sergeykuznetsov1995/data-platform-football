@@ -2526,6 +2526,7 @@ def run_backbone_resolution(
         FROM club_team AS ct
         WHERE entity.entity_id = ct.team_entity_id
           AND entity.entity_type = 'team'
+          AND entity.status IN ('active', 'provisional')
           AND (
               (ct.gender IN ('male', 'female') AND COALESCE(entity.gender, 'unknown') <> ct.gender)
               OR (ct.age_group <> 'unknown' AND COALESCE(entity.age_group, 'unknown') <> ct.age_group)
