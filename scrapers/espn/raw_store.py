@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 
 from pyarrow import fs
 
+from scrapers.base.safe_raw import validate_path_segment
+
 from .transport_contracts import normalize_transport_origin
 
 
@@ -156,7 +158,13 @@ class EspnRawStore:
         return cls.from_uri(uri)
 
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        # Keys are built from digests and encoded components; reject any
+        # empty, '.', '..' or control-character segment before joining.
+        segments = [
+            validate_path_segment(part, name="raw key segment")
+            for part in relative.split("/")
+        ]
+        return str(PurePosixPath(self.root).joinpath(*segments))
 
     def _uri(self, relative: str) -> str:
         return f"{self.uri_prefix}/{relative.lstrip('/')}"

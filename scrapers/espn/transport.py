@@ -237,8 +237,12 @@ class EspnHttpClient:
         for name, (value, hard_maximum) in hard_bounds.items():
             if value > hard_maximum:
                 raise ValueError(f"{name} cannot exceed {hard_maximum}")
+        # An owned Session lives as long as the client; close() releases it.
         self._owns_session = session is None
-        self.session = self._configure_session(requests.Session() if session is None else session)
+        if session is None:
+            self.session = self._configure_session(requests.Session())
+        else:
+            self.session = self._configure_session(session)
         self._session_lock = threading.RLock() if self._owns_session and self.lane == 'history' else None
         self._session_last_finished = None
         self.sleep_fn = sleep_fn

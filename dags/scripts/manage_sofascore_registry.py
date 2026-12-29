@@ -29,6 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from scrapers.base.atomic_state import atomic_write_text  # noqa: E402
 from scrapers.sofascore.catalog import SofaScoreCatalog, registry_path  # noqa: E402
 from scrapers.sofascore.discovery import write_registry_atomic  # noqa: E402
 from scrapers.sofascore.registry import (  # noqa: E402
@@ -292,10 +293,9 @@ def _write_review_file(path: Path, approvals: Sequence[Mapping[str, Any]]) -> No
         "reviewed_at": None,
         "approvals": list(approvals),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    atomic_write_text(
+        path,
         json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
 

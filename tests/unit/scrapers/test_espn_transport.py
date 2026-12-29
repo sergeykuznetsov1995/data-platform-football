@@ -1053,6 +1053,22 @@ def test_history_idle_starts_after_slow_http_and_cache_does_not_reset_it(monkeyp
 
 
 @pytest.mark.unit
+def test_close_releases_the_owned_session_but_not_an_external_one(monkeypatch, tmp_path):
+    client, clock, sessions = _owned_history(monkeypatch, tmp_path / 'owned', lane='live')
+    assert _history_fetch(client).status == 200
+    client.close()
+    assert [s.close_calls for s in sessions] == [1]
+
+    external = OwnedSession(clock)
+    other = EspnHttpClient(EspnRawStore.from_uri((tmp_path / 'external').as_uri()),
+                           gate=_gate(tmp_path / 'external'), session=external,
+                           environ={}, monotonic_fn=lambda: clock[0])
+    assert _history_fetch(other).status == 200
+    other.close()
+    assert external.close_calls == 0
+
+
+@pytest.mark.unit
 def test_idle_session_scope_live_external_and_false_external(monkeypatch, tmp_path):
     client, clock, sessions = _owned_history(monkeypatch, tmp_path / 'live', lane='live')
     _history_fetch(client); clock[0] = 100; _history_fetch(client)
