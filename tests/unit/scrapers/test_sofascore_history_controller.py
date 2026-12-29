@@ -551,7 +551,7 @@ def test_slot_outcome_recovery_accounts_failure_only_once(tmp_path):
     controller.account_scope(env,failure,**args)  # crash after v1 accounting, before releasing slot
     assert run_slot(checkpoint=path,campaign_id='history-test',run_id='run1',slot=0,
                     admitted=lambda:False,clock=lambda:NOW,
-                    execute=lambda *a:pytest.fail('must not restart an accounted capture'),**args) == 1
+                    execute=lambda *a:pytest.fail('must not restart an accounted capture'),**args) == 0
     assert __import__('dags.utils.sofascore_all_mens_state',fromlist=['read_failures']).read_failures(
         args['failures_path'],campaign_id='history-test')[env['SOFASCORE_SCOPE_KEY']]['count'] == 1
     controller.finalize(path,campaign_id='history-test',run_id='run1')
@@ -613,7 +613,7 @@ def test_failed_scope_retries_same_identity_and_does_not_poison_next(tmp_path):
         return 1 if failed else 0
     assert run_slot(checkpoint=path,campaign_id='history-test',run_id='run1',slot=0,
                     state_path=tmp_path/'state.json',failures_path=tmp_path/'failures.json',
-                    admitted=lambda:True,execute=execute,clock=lambda:NOW,sleep=lambda _:None)==1
+                    admitted=lambda:True,execute=execute,clock=lambda:NOW,sleep=lambda _:None)==0
     assert attempts[0]==attempts[1] and attempts[2]!=attempts[1]
     value=controller.read_summary(path,'history-test')['run']
     assert all(item['accounted'] for item in value['items'].values())
@@ -673,7 +673,7 @@ def test_pool_closed_during_retry_delay_does_not_recapture(tmp_path):
     def sleep(seconds):open_door[0]=False
     assert run_slot(checkpoint=path,campaign_id='history-test',run_id='run1',slot=0,
                     state_path=tmp_path/'state.json',failures_path=tmp_path/'failures.json',
-                    admitted=lambda:open_door[0],execute=execute,clock=lambda:NOW,sleep=sleep)==1
+                    admitted=lambda:open_door[0],execute=execute,clock=lambda:NOW,sleep=sleep)==0
     assert len(attempts)==1 and controller.read_summary(path,'history-test')['run']['cursor']==1
 
 
@@ -697,7 +697,7 @@ def test_restarted_slot_never_captures_when_door_closed(tmp_path,attempts):
     assert run_slot(checkpoint=path,campaign_id='history-test',run_id='run1',slot=0,
                     state_path=tmp_path/'state.json',failures_path=tmp_path/'failures.json',
                     admitted=lambda:False,execute=lambda *a:pytest.fail('closed admission must prohibit capture'),
-                    clock=lambda:NOW)==(0 if attempts==0 else 1)
+                    clock=lambda:NOW)==0
     item=controller.read_summary(path,'history-test')['run']['items']['0']
     assert item['accounted']
     assert item['outcome']['status']==('not_started' if attempts==0 else 'failed')
@@ -712,7 +712,7 @@ def test_restarted_slot_does_not_exceed_persisted_two_attempt_limit(tmp_path):
         controller.record_scope(path,campaign_id='history-test',run_id='run1',slot=0,index=index,started_attempt=True)
     assert run_slot(checkpoint=path,campaign_id='history-test',run_id='run1',slot=0,
                     state_path=tmp_path/'state.json',failures_path=tmp_path/'failures.json',
-                    admitted=lambda:True,execute=lambda *a:pytest.fail('third execution forbidden'),clock=lambda:NOW)==1
+                    admitted=lambda:True,execute=lambda *a:pytest.fail('third execution forbidden'),clock=lambda:NOW)==0
     assert controller.read_summary(path,'history-test')['run']['items']['0']['attempts']==2
 
 
@@ -958,9 +958,51 @@ def test_slot_timeout_at_deadline_skips_retry_sleep_and_accounts_cleanly(tmp_pat
         clock=lambda: current[0],
         sleep=lambda _: pytest.fail('must not sleep past run deadline'),
         release='test',
-    ) == 1
+    ) == 0
     assert len(attempts) == 1
     item = controller.read_summary(path, 'history-test')['run']['items']['0']
     assert item['accounted'] is True
     assert item['attempts'] == 1
     assert 'TimeoutExpired' in item['outcome']['reason']
+
+
+# Reasons copied from production failures.json (#2874, 25–28.12.2026).
+_CONTROL_PLANE_REASONS = (
+    "season: capture_engine: proxy lease API rejected POST /v1/leases (HTTP 503): durable accounting unavailable",
+    "season: capture_engine: proxy lease API rejected POST /v1/leases (HTTP 429): paid-proxy DagRun or URL budget exhausted",
+    "matches: proxy lease API rejected POST /v1/leases (HTTP 429): paid-proxy concurrency limit reached",
+    "matches: proxy lease API rejected POST /v1/leases (HTTP 409): allocation 'alloc-567ca802e4a338291b68b5dd0a87a1' already has an active attempt",
+    "season: capture_engine: another SofaScore writer held the bronze writer lock (key -6401002291934799236) for 1800s",
+)
+
+
+@pytest.mark.parametrize('reason', _CONTROL_PLANE_REASONS)
+def test_control_plane_refusal_at_zero_source_requests_is_not_parked(tmp_path, reason):
+    """S9: our own lease/writer refusal before any source request leaves the
+    failure memory untouched: no count toward the park, no quarantine streak."""
+    _, _, path = slot_queue(tmp_path, ids=(8,))
+    _, env = claim(path, 0)
+    state = __import__('dags.utils.sofascore_all_mens_state', fromlist=['mark_failed'])
+    failures = tmp_path / 'failures.json'
+    state.mark_failed(failures, campaign_id='history-test', scope_key=env['SOFASCORE_SCOPE_KEY'],
+                      run_id='prior', reason='prior source failure', source_requests=7, release='test')
+    before = failures.read_bytes()
+    controller.account_scope(env, {'status': 'failed', 'reason': reason, 'source_requests': 0},
+                             state_path=tmp_path / 'state.json', failures_path=failures, release='test')
+    assert failures.read_bytes() == before
+
+
+@pytest.mark.parametrize('reason,requests', [
+    (_CONTROL_PLANE_REASONS[0], 12),    # the source was already reached
+    (_CONTROL_PLANE_REASONS[0], None),  # unknown traffic is never free
+    ('season: capture_engine: SofaScore endpoint did not reach a publishable state', 0),
+])
+def test_source_or_unmeasured_failures_still_count(tmp_path, reason, requests):
+    _, _, path = slot_queue(tmp_path, ids=(8,))
+    _, env = claim(path, 0)
+    failures = tmp_path / 'failures.json'
+    controller.account_scope(env, {'status': 'failed', 'reason': reason, 'source_requests': requests},
+                             state_path=tmp_path / 'state.json', failures_path=failures, release='test')
+    state = __import__('dags.utils.sofascore_all_mens_state', fromlist=['read_failures'])
+    record = state.read_failures(failures, campaign_id='history-test')[env['SOFASCORE_SCOPE_KEY']]
+    assert record['count'] == 1 and record['last_reason'] == reason[:len(record['last_reason'])]

@@ -785,3 +785,65 @@ def test_legacy_history_waiting_does_not_mark_scope_complete(monkeypatch, tmp_pa
     else:
         with pytest.raises(module.AirflowException, match="unverified"):
             module._validate_historical_scope(**env)
+
+
+@pytest.mark.unit
+def test_green_slot_worker_keeps_failures_visible_and_does_not_park_control_plane(monkeypatch, tmp_path):
+    """S8/S9: the slot task exits 0 once every scope is accounted; red_share
+    still counts both failed scopes from the receipt, failures.json keeps the
+    source failure, and a lease-API 503 at 0 source requests is not parked."""
+    from datetime import datetime
+    from scrapers.sofascore import history_controller as controller
+    from scrapers.sofascore.history_worker import run_slot
+    from dags.utils.sofascore_red_share import history_scope_counts
+    from tests.unit.scrapers.test_sofascore_history_controller import snapshot, evidence, denominator, NOW
+    module = _load_dag_module()
+    snap = snapshot(ids=(8, 17))
+    workers = controller.plan(snap, inventory=evidence(snap), checkpoint_path=module.CONTROLLER_PATH,
+        denominator=denominator((8, 17)), dag_run_id='run1', slot_count=1,
+        result_dir=str(tmp_path/'results'), moment=NOW)
+    outcomes = {
+        '8': (['matches: SofaScore endpoint did not reach a publishable state: event'], 5),
+        '17': (['season: capture_engine: proxy lease API rejected POST /v1/leases (HTTP 503): '
+                'durable accounting unavailable'], 0),
+    }
+    def execute(env, timeout):
+        errors, requests = outcomes.get(env['SOFASCORE_TOURNAMENT_ID'], ([], 3))
+        dest = pathlib.Path(env['SOFASCORE_SCOPE_RESULT_PATH'])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps({
+            'status': 'failed' if errors else 'success', 'errors': errors,
+            'bronze_dq': _successful_bronze_dq(), 'campaign_id': snap['campaign_id'],
+            'scope_digest': env['SOFASCORE_SCOPE_KEY'],
+            'tournament_id': int(env['SOFASCORE_TOURNAMENT_ID']),
+            'source_season_id': int(env['SOFASCORE_SOURCE_SEASON_ID']),
+            'run_id': env['SOFASCORE_SCOPE_RUN_ID'],
+            'phases': [{'phase': 'season', 'errors': errors, 'source_request_count': requests}]}))
+        return 1 if errors else 0
+    monkeypatch.setattr(module, 'STATE_PATH', str(tmp_path/'state.json'))
+    monkeypatch.setattr(module, 'FAILURES_PATH', str(tmp_path/'failures.json'))
+    monkeypatch.setattr(module, 'RESULT_DIR', str(tmp_path/'results'))
+    monkeypatch.setattr(module.state, 'read_snapshot', lambda *a, **kw: snap)
+
+    assert run_slot(checkpoint=module.CONTROLLER_PATH, campaign_id=snap['campaign_id'], run_id='run1',
+                    slot=0, state_path=module.STATE_PATH, failures_path=module.FAILURES_PATH,
+                    admitted=lambda: True, execute=execute, clock=lambda: NOW,
+                    sleep=lambda _: None, release='test') == 0
+
+    ledger = controller.read_summary(module.CONTROLLER_PATH, snap['campaign_id'])['run']
+    failed_tids = sorted(ledger['plan'][item['plan_index']]['SOFASCORE_TOURNAMENT_ID']
+                         for item in ledger['items'].values() if item['outcome']['status'] == 'failed')
+    assert failed_tids == ['17', '8'] and all(item['accounted'] for item in ledger['items'].values())
+    failures = module.state.read_failures(module.FAILURES_PATH, campaign_id=snap['campaign_id'])
+    assert [key.split(':')[1] for key in failures] == ['8']
+    assert failures[next(iter(failures))]['count'] == 1
+
+    ti = SimpleNamespace(xcom_pull=lambda **kw: workers, xcom_push=lambda **kw: None)
+    dr = SimpleNamespace(get_task_instance=lambda *a, **kw: SimpleNamespace(state='success'))
+    result = module._finalize_historical_run(ti=ti, dag_run=dr, run_id='run1')
+    receipt = json.loads(pathlib.Path(result['receipt']).read_text())
+    failed = sum(item['outcome']['status'] == 'failed' for item in receipt['items'])
+    assert failed == 2
+    end = max(datetime.fromisoformat(item['finished_at']) for item in receipt['items'])
+    assert history_scope_counts(tmp_path/'results', NOW.strftime('%Y-%m-%dT00:00:00Z'),
+        (end + timedelta(days=1)).strftime('%Y-%m-%dT00:00:00Z'), {'run1'}) == (2, len(receipt['items']))

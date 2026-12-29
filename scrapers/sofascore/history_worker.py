@@ -207,7 +207,6 @@ def run_slot(*, checkpoint, campaign_id, run_id, slot, state_path, failures_path
              sleep=time.sleep, release=None):
     """Validate/account before releasing a slot; independent failures continue FIFO."""
     release = state.current_release() if release is None else release
-    failed = False
     terminated = False
     while True:
         report = controller.read_summary(checkpoint, campaign_id)
@@ -268,13 +267,15 @@ def run_slot(*, checkpoint, campaign_id, run_id, slot, state_path, failures_path
         controller.account_scope(env, outcome, state_path=state_path, failures_path=failures_path, release=release)
         controller.record_scope(checkpoint, campaign_id=campaign_id, run_id=run_id,
                                 slot=slot, index=index, accounted=True)
-        failed |= outcome["status"] == "failed"
         if terminated:
             break
-    # A retry of a whole worker remembers failures from earlier scopes too.
-    items = controller.read_summary(checkpoint, campaign_id)["run"]["items"].values()
-    failed |= any(i["slot"] == str(slot) and i["outcome"] and i["outcome"]["status"] == "failed" for i in items)
-    return 1 if failed else 0
+    # Every claimed scope above was accounted before the next claim: a failed
+    # scope already sits in failures.json, the scope report and the finalize
+    # receipt, where red_share counts it. Failing the slot task as well only
+    # made every DagRun red, triggered a 3-second Airflow retry at the
+    # deadline and a Telegram alert per slot. Only an interrupted worker
+    # (SIGTERM) still exits non-zero; an accounting error raises above.
+    return 1 if terminated else 0
 
 
 def main(argv=None):
