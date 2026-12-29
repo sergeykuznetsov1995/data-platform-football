@@ -57,9 +57,11 @@ def test_run_refresh_connection_contract(monkeypatch, refresh_fails):
     )
     monkeypatch.setattr(c1, "build_writer_lock", build_writer_lock)
 
-    def refresh(writer, *, writer_lock, stage_manager=None):
+    def refresh(writer, *, writer_lock, stage_manager=None, defer_large_during_wave=False):
         assert type(writer) is trino_instrumentation.FotMobIcebergWriter
         assert stage_manager is None
+        # The hourly run defers a large rebuild while a wave is running.
+        assert defer_large_during_wave is True
         assert writer.run_id == "c1-inputs"
         assert writer.source == "fotmob:current:c1-inputs"
         assert not authority.held
@@ -139,7 +141,7 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
     calls = []
     writers = []
 
-    def refresh(writer, *, writer_lock, stage_manager=None):
+    def refresh(writer, *, writer_lock, stage_manager=None, defer_large_during_wave=False):
         calls.append(None)
         writers.append(id(writer))
         if len(calls) < c1.C1_REFRESH_ATTEMPTS:
@@ -156,7 +158,7 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
     exhausted = RuntimeError(message)
     calls.clear()
 
-    def refresh_exhausted(writer, *, writer_lock, stage_manager=None):
+    def refresh_exhausted(writer, *, writer_lock, stage_manager=None, defer_large_during_wave=False):
         calls.append(None)
         raise exhausted
 
@@ -169,7 +171,7 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
     fatal = RuntimeError("C1 requires an approved bootstrap")
     calls.clear()
 
-    def refresh_fatal(writer, *, writer_lock, stage_manager=None):
+    def refresh_fatal(writer, *, writer_lock, stage_manager=None, defer_large_during_wave=False):
         calls.append(None)
         raise fatal
 
@@ -183,7 +185,7 @@ def test_run_refresh_retries_snapshot_invalidation(monkeypatch, message):
     lost = WriterLockLost("C1 checkpoint changed during refresh after lease loss")
     calls.clear()
 
-    def refresh_lost(writer, *, writer_lock, stage_manager=None):
+    def refresh_lost(writer, *, writer_lock, stage_manager=None, defer_large_during_wave=False):
         calls.append(None)
         raise lost
 

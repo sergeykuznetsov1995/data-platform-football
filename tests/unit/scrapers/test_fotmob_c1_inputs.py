@@ -1014,11 +1014,11 @@ def test_c1_refresh_compaction_noop_lazy_inputs_and_touched_date_pruning(
     matches_sid = int(matches_tbl.current_snapshot().snapshot_id)
     assert c1._c1_scan_snapshot_for_pairs(
         matches_tbl, c1.MATCHES, matches_sid, ("match_id",), {(55, "2026/2027")}
-    ) == [{"match_id": 6001}]
+    ).to_pylist() == [{"match_id": 6001}]
     monkeypatch.setattr(c1, "_c1_identity_partition_indexes", lambda *a, **kw: {})
     assert c1._c1_scan_snapshot_for_pairs(
         matches_tbl, c1.MATCHES, matches_sid, ("match_id",), {(55, "2026/2027")}
-    ) == [{"match_id": 6001}]
+    ).to_pylist() == [{"match_id": 6001}]
     assert c1._c1_partition_date(0) == c1.CONTROL_DAY
     assert c1._c1_partition_date(20770) == date(2026, 11, 13)
 
@@ -1186,3 +1186,219 @@ def test_c1_scan_snapshot_for_ids_bounds_pruning_and_fail_closed(
         {"9001"},
     ) == [{"competition_id": 48, "source_season_key": "2026/2027"}]
     assert len(seen_stream_tasks[-1:] or []) == 1 and seen_stream_tasks[-1] >= 2
+
+
+def _append_matches(writer: FotMobIcebergWriter, rows: list[dict]) -> None:
+    writer.write_dataframe(
+        pd.DataFrame(rows),
+        "bronze",
+        c1.MATCHES,
+        partition_spec=[
+            ("competition_id", "identity"),
+            ("source_season_key", "identity"),
+        ],
+        add_metadata=False,
+    )
+
+
+def _append_cancel_of_5001(writer: FotMobIcebergWriter, batch_id: str) -> None:
+    ts_cancel = datetime(2026, 11, 14, 10, 0, 0)
+    _append_matches(
+        writer,
+        [
+            {
+                "competition_id": 47,
+                "source_season_key": "2026/2027",
+                "match_id": 5001,
+                "utc_time": "2026-11-12T18:00:00Z",
+                "finished": False,
+                "cancelled": True,
+                "postponed": "false",
+                "_target_batch_id": batch_id,
+                "_observed_at": ts_cancel,
+                "_ingested_at": ts_cancel,
+            }
+        ],
+    )
+    writer.write_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "run_id": f"r-{batch_id}",
+                    "target_type": "league_season",
+                    "target_key": "tk-ls-47",
+                    "competition_id": "47",
+                    "source_season_key": "2026/2027",
+                    "batch_id": batch_id,
+                    "parser_version": c1.PARSER_VERSION,
+                    "status": "success",
+                    "completed_at": ts_cancel,
+                    "_ingested_at": ts_cancel,
+                }
+            ]
+        ),
+        "bronze",
+        c1.MANIFEST,
+        partition_spec=[("target_type", "identity")],
+        add_metadata=False,
+    )
+
+
+def test_c1_scan_snapshot_for_pairs_returns_requested_rows_as_arrow(
+    writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    _seed_c1_sources(writer)
+    _append_matches(
+        writer,
+        [
+            {
+                "competition_id": 47,
+                "source_season_key": "2026/2027",
+                "match_id": 5002,
+                "utc_time": "2026-11-12T20:00:00Z",
+                "finished": None,
+                "cancelled": False,
+                "postponed": "false",
+                "_target_batch_id": None,
+                "_observed_at": datetime(2026, 11, 12, 23, 0, 0),
+                "_ingested_at": datetime(2026, 11, 12, 23, 1, 0),
+            }
+        ],
+    )
+    matches_tbl = writer._get_pyiceberg_writer().load_table("bronze", c1.MATCHES)
+    matches_sid = int(matches_tbl.current_snapshot().snapshot_id)
+    columns = ("match_id", "finished", "_target_batch_id", "not_a_column")
+    expected = [
+        {"match_id": 5001, "finished": False, "_target_batch_id": "b-ls-47-1", "not_a_column": None},
+        {"match_id": 5001, "finished": True, "_target_batch_id": "b-ls-47-2", "not_a_column": None},
+        {"match_id": 5002, "finished": None, "_target_batch_id": None, "not_a_column": None},
+    ]
+
+    def scan(pairs):
+        rows = c1._c1_scan_snapshot_for_pairs(
+            matches_tbl, c1.MATCHES, matches_sid, columns, pairs
+        ).to_pylist()
+        return sorted(rows, key=lambda r: (r["match_id"], str(r["_target_batch_id"])))
+
+    assert scan({("47", "2026/2027")}) == expected
+    assert scan({("47", "2026/2027"), ("47", "1999/2000")}) == expected
+    assert scan({("99", "2026/2027")}) == []
+    assert c1._c1_scan_snapshot_for_pairs(
+        matches_tbl, c1.MATCHES, matches_sid, columns, set()
+    ).to_pylist() == []
+    # Files without identity (cid, season) partitions take the row-filter path.
+    monkeypatch.setattr(c1, "_c1_identity_partition_indexes", lambda *a, **kw: {})
+    assert scan({("47", "2026/2027")}) == expected
+    assert scan({("47", "2026/2027"), ("55", "1999/2000")}) == expected
+
+
+def test_c1_arrow_scan_tasks_streams_batches(writer: FotMobIcebergWriter):
+    _seed_c1_sources(writer)
+    matches_tbl = writer._get_pyiceberg_writer().load_table("bronze", c1.MATCHES)
+    tasks = list(matches_tbl.scan().plan_files())
+
+    batches = c1._c1_arrow_scan_tasks(matches_tbl, tasks, ("match_id",))
+
+    # An iterator, not a materialised list of every batch.
+    assert iter(batches) is batches
+    assert sorted(
+        mid for batch in batches for mid in batch.column("match_id").to_pylist()
+    ) == [5001, 5001, 6001]
+
+
+def test_c1_calendar_skips_rows_of_uncommitted_or_null_batches(
+    writer: FotMobIcebergWriter,
+):
+    _seed_c1_sources(writer)
+    late = datetime(2026, 11, 13, 1, 0, 0)
+    common = {
+        "competition_id": 47,
+        "source_season_key": "2026/2027",
+        "match_id": 5001,
+        "utc_time": "2026-11-12T18:00:00Z",
+        "finished": None,
+        "cancelled": True,
+        "postponed": "false",
+        "_observed_at": late,
+        "_ingested_at": late,
+    }
+    # Later cancellations that no committed league_season batch backs.
+    _append_matches(
+        writer,
+        [
+            {**common, "_target_batch_id": None},
+            {**common, "_target_batch_id": ""},
+            {**common, "_target_batch_id": "b-ls-47-uncommitted"},
+        ],
+    )
+
+    boot = c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+
+    assert boot["seasons"] == 2
+    inputs = {r["match_id"]: r for r in _read_c1_rows(writer) if r["kind"] == "input"}
+    assert set(inputs) == {"5001", "6001"}
+    assert inputs["5001"]["first_ft"] == datetime(2026, 11, 12, 23, 30, 0)
+    assert inputs["5001"]["saw_unfinished"] == 1
+
+
+def _c1_snapshot_id(writer: FotMobIcebergWriter) -> int:
+    tbl = writer._get_pyiceberg_writer().load_table("bronze", "fotmob_c1_inputs")
+    return int(tbl.current_snapshot().snapshot_id)
+
+
+def test_c1_refresh_defers_large_rebuild_while_wave_runs(
+    writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    _seed_c1_sources(writer)
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    _append_cancel_of_5001(writer, "b-ls-47-cancel")
+    published = _c1_snapshot_id(writer)
+    rows_before = _read_c1_rows(writer)
+    monkeypatch.setattr(c1, "_wave_running_now", lambda: True)
+    monkeypatch.setattr(c1, "C1_WAVE_SKIP_MIN_SEASONS", 0)
+
+    skipped = c1.refresh(writer, defer_large_during_wave=True)
+
+    assert skipped == {"skipped": "wave_running", "seasons": 1, "rows": 0}
+    assert _c1_snapshot_id(writer) == published
+    assert _read_c1_rows(writer) == rows_before
+
+    # At or below the threshold the same change publishes during the wave, and
+    # the untouched checkpoint still carries it.
+    monkeypatch.setattr(c1, "C1_WAVE_SKIP_MIN_SEASONS", 1)
+    delta = c1.refresh(writer, defer_large_during_wave=True)
+    assert delta["seasons"] == 1
+    inputs = {r["match_id"] for r in _read_c1_rows(writer) if r["kind"] == "input"}
+    assert inputs == {"6001"}
+
+
+def test_c1_refresh_stops_deferring_when_publication_is_stale(
+    writer: FotMobIcebergWriter,
+    monkeypatch,
+):
+    _seed_c1_sources(writer)
+    c1.refresh(writer, first_day=DAY1, last_day=DAY2)
+    _append_cancel_of_5001(writer, "b-ls-47-cancel")
+    monkeypatch.setattr(c1, "_wave_running_now", lambda: True)
+    monkeypatch.setattr(c1, "C1_WAVE_SKIP_MIN_SEASONS", 0)
+    monkeypatch.setattr(c1, "C1_WAVE_SKIP_MAX_STALE_SECONDS", 0)
+
+    assert c1.refresh(writer, defer_large_during_wave=True)["seasons"] == 1
+    # Without the flag (bootstrap, manual runs) nothing is deferred either.
+    monkeypatch.setattr(c1, "C1_WAVE_SKIP_MAX_STALE_SECONDS", 6 * 3600)
+    _append_cancel_of_5001(writer, "b-ls-47-cancel-2")
+    assert c1.refresh(writer)["seasons"] == 1
+
+
+def test_c1_wave_probe_failure_means_no_running_wave(monkeypatch):
+    from scrapers.fotmob import maintenance
+
+    def broken_probe(*args, **kwargs):
+        raise OSError("metadb unreachable")
+
+    monkeypatch.setattr(maintenance, "probe_wave", broken_probe)
+    assert c1._wave_running_now() is False
+    monkeypatch.setattr(maintenance, "probe_wave", lambda *a, **kw: (True, None))
+    assert c1._wave_running_now() is True

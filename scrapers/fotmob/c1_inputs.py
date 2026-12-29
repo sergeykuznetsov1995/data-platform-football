@@ -47,6 +47,12 @@ C1_WAVE_WAIT_SECONDS = 600.0
 C1_WAVE_POLL_SECONDS = 60.0
 C1_WAVE_PROBE_ATTEMPTS = 3
 C1_REFRESH_ATTEMPTS = 3
+# An hourly refresh that would rebuild more seasons than this while a wave runs
+# is deferred: the full-universe pass shares the wave's memory cgroup. The
+# checkpoint stays put, so a later hour picks the same changes up.
+C1_WAVE_SKIP_MIN_SEASONS = 500
+# ...but never leave C1 unpublished for longer than this.
+C1_WAVE_SKIP_MAX_STALE_SECONDS = 6 * 3600
 C1_METADATA_PIN_ATTEMPTS = 5
 _sleep = time.sleep
 COLUMNS = (
@@ -824,6 +830,43 @@ def wait_for_wave():
             return
 
 
+def _wave_running_now() -> bool:
+    """Best effort: an unreachable metadb means no wave is known to run."""
+    from scrapers.fotmob.maintenance import probe_wave
+
+    try:
+        running, _ = probe_wave()
+    except Exception:
+        return False
+    return bool(running)
+
+
+def _c1_publication_age_seconds(pywriter) -> float | None:
+    """Seconds since the last C1 publication; compaction rewrites do not count."""
+    try:
+        c1_tbl = pywriter.load_table(C1_DATABASE, C1_TABLE_NAME)
+    except Exception:
+        return None
+    published_ms = [
+        snap.timestamp_ms
+        for snap in c1_tbl.metadata.snapshots
+        if str(getattr(getattr(snap.summary, "operation", None), "value", ""))
+        != "replace"
+    ]
+    if not published_ms:
+        return None
+    return time.time() - max(published_ms) / 1000.0
+
+
+def _defer_for_running_wave(pywriter, seasons: int) -> bool:
+    if seasons <= C1_WAVE_SKIP_MIN_SEASONS:
+        return False
+    age = _c1_publication_age_seconds(pywriter)
+    if age is None or age >= C1_WAVE_SKIP_MAX_STALE_SECONDS:
+        return False
+    return _wave_running_now()
+
+
 class C1LockHoldOverrun(RuntimeError):
     """Publication held the writer lock longer than C1_MAX_LOCK_HOLD_SECONDS."""
 
@@ -933,6 +976,18 @@ C1_DATABASE = "bronze"
 C1_TABLE_NAME = "fotmob_c1_inputs"
 _PYICEBERG_PAIR_SEASON_CHUNK = 64
 _PYICEBERG_ID_CHUNK = 5_000
+# Matches columns C1 reads, in the order the calendar pass unpacks them.
+C1_CALENDAR_COLUMNS = (
+    "competition_id",
+    "source_season_key",
+    "match_id",
+    "utc_time",
+    "finished",
+    "cancelled",
+    "_target_batch_id",
+    "_observed_at",
+    "_ingested_at",
+)
 
 
 def _resolve_pyiceberg_writer(manager):
@@ -1189,14 +1244,47 @@ def _c1_arrow_scan_tasks(tbl, tasks, selected_cols: Sequence[str]):
     present = tuple(dict.fromkeys(col for col in selected_cols if col in available))
     if not present:
         return []
-    return list(
-        stream_pyiceberg_tasks(
-            tbl,
-            tasks,
-            present,
-            parquet_row_threshold=100_000,
-        )
+    # Stream: a list() here kept every Arrow batch of a full-universe scan
+    # resident at once (the 28.12 OOM kills). All callers iterate once.
+    return stream_pyiceberg_tasks(
+        tbl,
+        tasks,
+        present,
+        parquet_row_threshold=100_000,
     )
+
+
+def _c1_value_mask(column, keep):
+    """Boolean mask of rows whose Python value satisfies ``keep``.
+
+    ``keep`` runs once per distinct value (``None`` included), so the result
+    equals ``[keep(v) for v in column.to_pylist()]`` without converting rows.
+    """
+    if pa.types.is_null(column.type):
+        return pa.array([bool(keep(None))] * len(column), type=pa.bool_())
+    distinct = pc.unique(column).to_pylist()
+    wanted = [value for value in distinct if value is not None and keep(value)]
+    mask = pc.is_in(column, value_set=pa.array(wanted, type=column.type))
+    if None in distinct and keep(None):
+        mask = pc.or_(mask, pc.is_null(column))
+    return mask
+
+
+def _c1_project_columns(batch, columns: Sequence[str], present) -> pa.Table:
+    """Project ``batch`` to ``columns``; absent columns become all-null."""
+    arrays = [
+        batch.column(col) if col in present else pa.nulls(batch.num_rows)
+        for col in columns
+    ]
+    return pa.Table.from_arrays(arrays, names=list(columns))
+
+
+def _c1_concat_parts(parts: list[pa.Table], columns: Sequence[str]) -> pa.Table:
+    if not parts:
+        return pa.Table.from_arrays(
+            [pa.nulls(0) for _ in columns], names=list(columns)
+        )
+    return pa.concat_tables(parts, promote_options="permissive")
 
 
 def _c1_scan_snapshot_for_pairs(
@@ -1207,16 +1295,19 @@ def _c1_scan_snapshot_for_pairs(
     pairs,
     *,
     check_fn=None,
-) -> list[dict]:
+) -> pa.Table:
+    """Rows of the requested pairs as one Arrow table, in scan order.
+
+    ``.to_pylist()`` of the result equals the old list of row dicts.
+    """
     from pyiceberg.expressions import AlwaysTrue
 
     sid = _require_pyiceberg_snapshot(tbl, table_name, snapshot_id)
     pair_set = {(str(cid), str(sk)) for cid, sk in pairs}
     if not pair_set:
-        return []
+        return _c1_concat_parts([], columns)
     available = {field.name for field in tbl.schema().fields}
     present = tuple(dict.fromkeys(col for col in columns if col in available))
-    missing = [col for col in columns if col not in available]
     if check_fn is not None:
         check_fn(mutation=False)
 
@@ -1254,25 +1345,20 @@ def _c1_scan_snapshot_for_pairs(
         else:
             unpruned_tasks.append(task)
 
-    rows: list[dict] = []
+    # Rows stay columnar: a full-universe pass is ~5.5 M rows, and one Python
+    # dict per row (the old to_pylist) cost ~5 GiB inside the wave's cgroup.
+    parts: list[pa.Table] = []
+    pair_cids = {cid for cid, _ in pair_set}
+    pair_sks = {sk for _, sk in pair_set}
     try:
         if pruned_tasks:
-            if not present:
-                for batch in _c1_arrow_scan_tasks(tbl, pruned_tasks, ("competition_id",)):
-                    if check_fn is not None:
-                        check_fn(mutation=False)
-                    rows.extend({col: None for col in columns} for _ in range(batch.num_rows))
-            else:
-                for batch in _c1_arrow_scan_tasks(tbl, pruned_tasks, present):
-                    if check_fn is not None:
-                        check_fn(mutation=False)
-                    if missing:
-                        for row in batch.to_pylist():
-                            for col in missing:
-                                row.setdefault(col, None)
-                            rows.append(row)
-                    else:
-                        rows.extend(batch.to_pylist())
+            # Identity partitions already match a requested pair row for row.
+            for batch in _c1_arrow_scan_tasks(
+                tbl, pruned_tasks, present or ("competition_id",)
+            ):
+                if check_fn is not None:
+                    check_fn(mutation=False)
+                parts.append(_c1_project_columns(batch, columns, present))
         if unpruned_tasks:
             need_cols = tuple(
                 dict.fromkeys((*present, "competition_id", "source_season_key"))
@@ -1280,19 +1366,32 @@ def _c1_scan_snapshot_for_pairs(
             for batch in _c1_arrow_scan_tasks(tbl, unpruned_tasks, need_cols):
                 if check_fn is not None:
                     check_fn(mutation=False)
-                for row in batch.to_pylist():
-                    if (
-                        str(row.get("competition_id")),
-                        str(row.get("source_season_key")),
-                    ) not in pair_set:
-                        continue
-                    out = {col: row.get(col) for col in columns}
-                    rows.append(out)
+                cid_col = batch.column("competition_id")
+                sk_col = batch.column("source_season_key")
+                # Coarse vectorised filter, then the exact pair check on the
+                # survivors only.
+                coarse = pc.and_(
+                    _c1_value_mask(cid_col, lambda v: str(v) in pair_cids),
+                    _c1_value_mask(sk_col, lambda v: str(v) in pair_sks),
+                )
+                batch = batch.filter(coarse)
+                if not batch.num_rows:
+                    continue
+                exact = [
+                    (str(cid), str(sk)) in pair_set
+                    for cid, sk in zip(
+                        batch.column("competition_id").to_pylist(),
+                        batch.column("source_season_key").to_pylist(),
+                    )
+                ]
+                batch = batch.filter(pa.array(exact, type=pa.bool_()))
+                if batch.num_rows:
+                    parts.append(_c1_project_columns(batch, columns, present))
     finally:
         pa.default_memory_pool().release_unused()
     if check_fn is not None:
         check_fn(mutation=False)
-    return rows
+    return _c1_concat_parts(parts, columns)
 
 
 def _c1_scan_snapshot_for_pairs_match_ids(
@@ -2037,6 +2136,7 @@ def _refresh_pyiceberg(
     first_day=None,
     last_day=None,
     writer_lock=None,
+    defer_large_during_wave=False,
 ):
     from pyiceberg.exceptions import CommitFailedException, NoSuchTableError
     from pyiceberg.expressions import (
@@ -2251,6 +2351,14 @@ def _refresh_pyiceberg(
     else:
         affected |= {(cid, sk) for _, cid, sk, _ in _get_target_inputs()}
 
+    if (
+        defer_large_during_wave
+        and not bootstrap
+        and _defer_for_running_wave(pywriter, len(affected))
+    ):
+        # Nothing is published and the checkpoint is not advanced.
+        return {"skipped": "wave_running", "seasons": len(affected), "rows": 0}
+
     checkpoint = {
         "contract_version": CONTRACT_VERSION,
         "detection": 2,
@@ -2272,25 +2380,15 @@ def _refresh_pyiceberg(
             matches_tbl,
             MATCHES,
             before[MATCHES],
-            (
-                "competition_id",
-                "source_season_key",
-                "match_id",
-                "utc_time",
-                "finished",
-                "cancelled",
-                "_target_batch_id",
-                "_observed_at",
-                "_ingested_at",
-            ),
+            C1_CALENDAR_COLUMNS,
             affected,
             check_fn=check_authority,
         )
 
         nonempty_batches = {
-            str(r["_target_batch_id"])
-            for r in raw_matches
-            if r.get("_target_batch_id") is not None
+            str(value)
+            for value in pc.unique(raw_matches.column("_target_batch_id")).to_pylist()
+            if value is not None
         }
         ls_manifests = _c1_scan_snapshot(
             source_tables[MANIFEST],
@@ -2344,49 +2442,55 @@ def _refresh_pyiceberg(
             and w.get("batch_id") is not None
         }
 
+        # Only rows of a committed calendar batch can win; filter them in
+        # Arrow and keep each winner as a compact tuple, not a row dict.
+        calendar_rows = raw_matches.filter(
+            _c1_value_mask(
+                raw_matches.column("_target_batch_id"),
+                lambda value: str(value or "") in committed_ls,
+            )
+        )
         best_calendar: dict[
-            tuple[str, str, str], tuple[tuple[int, str, str, str], dict]
+            tuple[str, str, str], tuple[tuple[int, str, str, str], tuple]
         ] = {}
-        for r in raw_matches:
-            bid = str(r.get("_target_batch_id") or "")
-            pv = committed_ls.get(bid)
-            if pv is None:
-                continue
-            nat = (
-                str(r["competition_id"]),
-                str(r["source_season_key"]),
-                str(r["match_id"]),
-            )
-            rank = (
-                1 if pv == PARSER_VERSION else 0,
-                _c1_ts_key(r.get("_observed_at")),
-                _c1_ts_key(r.get("_ingested_at")),
-                bid,
-            )
-            prev = best_calendar.get(nat)
-            if prev is None or rank >= prev[0]:
-                best_calendar[nat] = (rank, r)
+        for chunk in calendar_rows.to_batches(max_chunksize=65_536):
+            for (
+                cid_v, sk_v, mid_v, utc_v, fin_v, canc_v, bid_v, obs_v, ing_v,
+            ) in zip(*(chunk.column(col).to_pylist() for col in C1_CALENDAR_COLUMNS)):
+                bid = str(bid_v or "")
+                pv = committed_ls[bid]
+                nat = (str(cid_v), str(sk_v), str(mid_v))
+                rank = (
+                    1 if pv == PARSER_VERSION else 0,
+                    _c1_ts_key(obs_v),
+                    _c1_ts_key(ing_v),
+                    bid,
+                )
+                prev = best_calendar.get(nat)
+                if prev is None or rank >= prev[0]:
+                    best_calendar[nat] = (rank, (cid_v, sk_v, mid_v, utc_v, fin_v, canc_v))
+        del calendar_rows
 
         comps_with_latest = {
             cid for (cid, _), is_lat in semantic["seasons"].items() if is_lat
         }
         first_day_dt = datetime.combine(first_day, datetime.min.time())
         candidates: list[dict] = []
-        for _, m in best_calendar.values():
-            if m.get("cancelled") is not False:
+        for _, (cid_v, sk_v, mid_v, utc_v, fin_v, canc_v) in best_calendar.values():
+            if canc_v is not False:
                 continue
-            cid_str = str(m["competition_id"])
-            sk_str = str(m["source_season_key"])
+            cid_str = str(cid_v)
+            sk_str = str(sk_v)
             if semantic["scope"].get(cid_str) != "included":
                 continue
-            if m.get("finished") is not True:
+            if fin_v is not True:
                 if (
                     semantic["seasons"].get((cid_str, sk_str)) is False
                     and cid_str in comps_with_latest
                 ):
                     continue
-            kickoff = _c1_naive_utc(m.get("utc_time"))
-            if kickoff is None or m.get("match_id") is None:
+            kickoff = _c1_naive_utc(utc_v)
+            if kickoff is None or mid_v is None:
                 continue
             deadline = kickoff + timedelta(hours=26)
             if deadline < first_day_dt:
@@ -2395,8 +2499,8 @@ def _refresh_pyiceberg(
                 {
                     "competition_id": cid_str,
                     "source_season_key": sk_str,
-                    "match_id_raw": m["match_id"],
-                    "match_id": str(m["match_id"]),
+                    "match_id_raw": mid_v,
+                    "match_id": str(mid_v),
                     "deadline": deadline,
                     "deadline_day": deadline.date(),
                 }
@@ -2461,13 +2565,14 @@ def _refresh_pyiceberg(
 
             cand_mid_set = set(cand_mids_str)
             raw_by_mid: dict[str, list[dict]] = {}
-            for r in raw_matches:
-                mid_val = r.get("match_id")
-                if mid_val is None:
-                    continue
-                mid_s = str(mid_val)
-                if mid_s in cand_mid_set:
-                    raw_by_mid.setdefault(mid_s, []).append(r)
+            # Only candidate matches become row dicts.
+            for r in raw_matches.filter(
+                _c1_value_mask(
+                    raw_matches.column("match_id"),
+                    lambda value: value is not None and str(value) in cand_mid_set,
+                )
+            ).to_pylist():
+                raw_by_mid.setdefault(str(r["match_id"]), []).append(r)
 
             cands_by_mid_day: dict[tuple[str, date], list[dict]] = {}
             for c in candidates:
@@ -2693,6 +2798,7 @@ def _refresh_pyiceberg(
 
 def refresh(
     manager, *, first_day=None, last_day=None, writer_lock=None, stage_manager=None,
+    defer_large_during_wave=False,
 ):
     """Pin reads first and lease only shared writes; first_day is bootstrap only.
 
@@ -2704,6 +2810,9 @@ def refresh(
     The private candidate table is staged by ``stage_manager``. It defaults to
     ``manager`` and must never take a lease: a refresh manager refuses lease-free
     mutations once it has published, which would doom every retry.
+
+    ``defer_large_during_wave`` (PyIceberg path) skips a large rebuild while a
+    wave runs; see ``C1_WAVE_SKIP_MIN_SEASONS``.
     """
     pywriter = _resolve_pyiceberg_writer(manager)
     if pywriter is not None:
@@ -2713,6 +2822,7 @@ def refresh(
             first_day=first_day,
             last_day=last_day,
             writer_lock=writer_lock,
+            defer_large_during_wave=defer_large_during_wave,
         )
     bootstrap = first_day is not None
     staging = stage_manager or manager
@@ -2923,7 +3033,9 @@ def run_refresh(**context):
         attempts -= 1
         try:
             return refresh(
-                writer, writer_lock=build_writer_lock(),
+                writer,
+                writer_lock=build_writer_lock(),
+                defer_large_during_wave=True,
             )
         except WriterLockBusy:
             raise
