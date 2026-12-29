@@ -4,8 +4,8 @@ Uses the standard atomic ``CREATE OR REPLACE`` runner (``utils.silver_tasks.run_
 under the dedicated ``src_clubelo`` Trino principal (#2132):
 
   1. ``check_bronze_ready`` (ShortCircuitOperator): verifies a fresh, complete
-     ``rating_date`` in ``iceberg.bronze.clubelo_rank_snapshot`` (>= 95% of the
-     previous date's clubs and >= 95% of ``EXPECTED_CLUBS``). Otherwise skips
+     ``rating_date`` in ``iceberg.bronze.clubelo_rank_snapshot`` (>= 85% of the
+     previous date's clubs and >= 85% of ``EXPECTED_CLUBS``). Otherwise skips
      downstream publication so yesterday's Silver stays intact.
   2. ``silver_transforms`` (TaskGroup, serialized at DAG level via
      ``max_active_tasks=1``):
@@ -63,7 +63,7 @@ with DAG(
             type="boolean",
             description=(
                 "Manual override to bypass the rating_date freshness gate "
-                "(completeness >= 95% remains enforced)"
+                "(completeness >= 85% remains enforced)"
             ),
         ),
         "max_rating_age_days": Param(
@@ -83,8 +83,8 @@ with DAG(
     `src_clubelo`:
 
     1. `check_bronze_ready`: skips publication (preserving yesterday's Silver) if
-       Bronze has no fresh `rating_date` or fewer than 95% of the previous date's
-       clubs.
+       Bronze has no fresh `rating_date` or fewer than 85% of the previous date's
+       clubs (or of `EXPECTED_CLUBS`).
     2. `silver_transforms`: sequentially materializes `clubelo_club_rating_daily`,
        `clubelo_club`, `clubelo_club_elo_history`, `clubelo_club_match`,
        `clubelo_result`, and `clubelo_fixture`.

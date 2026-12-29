@@ -26,9 +26,10 @@ CLUBELO_TRINO_USER = "src_clubelo"
 CLUBELO_TRINO_PASSWORD_ENV = "TRINO_SRC_CLUBELO_PASSWORD"
 CLUBELO_TRINO_SOURCE = "clubelo:silver"
 
-# Same baseline as scrapers/clubelo/daily.py and dags/utils/clubelo_tasks.py.
+# Same baseline as scrapers/clubelo/daily.py and dags/utils/clubelo_tasks.py
+# (0.85 accommodates year-end inactive-club pruning such as 2026-12-27: 1581 clubs).
 EXPECTED_CLUBS = 1741
-MIN_COMPLETENESS = 0.95
+MIN_COMPLETENESS = 0.85
 DEFAULT_MAX_RATING_AGE_DAYS = 1
 
 
@@ -282,9 +283,9 @@ def check_bronze_ready(**context: Any) -> bool:
       1. At least one valid ``rating_date`` exists.
       2. Freshness: ``latest_date >= ref_utc_date - max_rating_age_days``
          (bypassed only when manual param ``force_rebuild=True``).
-      3. Absolute completeness floor: ``latest_clubs >= 95%`` of ``EXPECTED_CLUBS``.
+      3. Absolute completeness floor: ``latest_clubs >= 85%`` of ``EXPECTED_CLUBS``.
       4. Relative completeness: when a previous ``rating_date`` exists,
-         ``latest_clubs >= 95%`` of the previous date's distinct club count.
+         ``latest_clubs >= 85%`` of the previous date's distinct club count.
 
     Returning ``False`` skips all downstream Silver rebuild tasks so yesterday's
     Silver remains untouched. Trino / connectivity errors propagate as failures.
