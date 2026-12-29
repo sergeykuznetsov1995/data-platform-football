@@ -707,3 +707,311 @@ def test_refresh_changed_players_still_fails_closed_on_partial_404_and_500(tmp_p
     persisted = load_daily_state(state_path)
     assert "1595869" in persisted["changed_queue"]
     assert "1595869" not in persisted["players"]
+
+
+def _serve_rows(rows_by_id):
+    def serve(url: str, _label: str):
+        from urllib.parse import parse_qs, urlsplit
+
+        ids = parse_qs(urlsplit(url).query)["ids[]"]
+        return {
+            "success": True,
+            "message": "OK",
+            "data": [rows_by_id[i] for i in ids if i in rows_by_id],
+        }
+
+    return serve
+
+
+def test_scan_requeues_player_returning_after_tmapi_omission(tmp_path):
+    """TM-5: a queued change dropped by the omission tombstone is not lost."""
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pid, other_pid = list(rows_by_id)[:2]
+    universe = [
+        PlayerUniverseEntry(pid, "URU1", "2627", "2026", "84744"),
+        PlayerUniverseEntry(other_pid, "GB1", "2627", "2026", "631"),
+    ]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+
+    def scan(rows, day: int):
+        return scan_player_signals(
+            universe=universe,
+            state_path=state_path,
+            client=_StubClient(raw_store, _serve_rows(rows)),
+            raw_store=raw_store,
+            cycle_id=f"scan-day-{day}",
+            now=datetime(2026, 12, day, 7, 0, tzinfo=timezone.utc),
+        )
+
+    scan(rows_by_id, 20)  # first sighting -> queued as new player
+    state = load_daily_state(state_path)
+    state["changed_queue"] = {}
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+
+    mutated = json.loads(json.dumps(rows_by_id))
+    mutated[pid]["marketValueDetails"]["current"]["value"] = 123_456
+    mutated[pid]["marketValueDetails"]["current"]["determined"] = "2026-12-21"
+    scan(mutated, 21)
+    assert load_daily_state(state_path)["changed_queue"][pid]["reasons"] == [
+        "market_value_changed"
+    ]
+
+    # tmapi briefly omits the player before the refresh ran.
+    omitted = scan({other_pid: mutated[other_pid]}, 22)
+    assert omitted.players_missing == 1
+    assert pid not in load_daily_state(state_path)["changed_queue"]
+
+    returned = scan(mutated, 23)  # same signature as on day 21
+    assert returned.players_changed == 1
+    persisted = load_daily_state(state_path)
+    assert persisted["changed_queue"][pid]["reasons"] == ["new_player"]
+    assert "missing_in_tmapi" not in persisted["players"][pid]
+    plan = build_targeted_refresh_plan(persisted["changed_queue"][pid], cycle_id="c")
+    assert plan.market_value_player_ids == (pid,)
+
+
+def test_scan_does_not_requeue_unchanged_player_after_career_404_tombstone(tmp_path):
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pid = next(iter(rows_by_id))
+    universe = [PlayerUniverseEntry(pid, "URU1", "2627", "2026", "84744")]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    signal = parse_player_signals(
+        {"success": True, "message": "OK", "data": [rows_by_id[pid]]}, expected_ids=(pid,)
+    )[pid]
+    record = {
+        "signature": signal.signature,
+        "scanned_at": "2026-12-20T07:00:00+00:00",
+        "missing_in_tmapi": True,
+        "missing_reason": "career_endpoints_404",
+    }
+    state_path.write_text(
+        json.dumps({"version": 1, "players": {pid: record}, "changed_queue": {}}),
+        encoding="utf-8",
+    )
+
+    summary = scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=_StubClient(raw_store, _serve_rows(rows_by_id)),
+        raw_store=raw_store,
+        cycle_id="scan-after-404",
+        now=datetime(2026, 12, 23, 7, 0, tzinfo=timezone.utc),
+    )
+
+    assert (summary.players_changed, summary.players_unchanged) == (0, 1)
+    assert load_daily_state(state_path)["changed_queue"] == {}
+
+
+def test_scan_keeps_first_detected_at_when_change_is_detected_again(tmp_path):
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows_by_id = {row["id"]: row for row in fixture["data"]}
+    pid = next(iter(rows_by_id))
+    universe = [PlayerUniverseEntry(pid, "URU1", "2627", "2026", "84744")]
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "players": {pid: {"signature": "old"}},
+                "changed_queue": {
+                    pid: {
+                        "player_id": pid,
+                        "reasons": ["contract_changed"],
+                        "detected_at": "2026-12-20T07:00:00+00:00",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    scan_player_signals(
+        universe=universe,
+        state_path=state_path,
+        client=_StubClient(raw_store, _serve_rows(rows_by_id)),
+        raw_store=raw_store,
+        cycle_id="scan-redetect",
+        now=datetime(2026, 12, 23, 7, 0, tzinfo=timezone.utc),
+    )
+
+    entry = load_daily_state(state_path)["changed_queue"][pid]
+    assert entry["first_detected_at"] == "2026-12-20T07:00:00+00:00"
+    assert entry["detected_at"].startswith("2026-12-23T07:00:00")
+
+
+def _signal_only_queue(detected_by_pid: dict[str, str]) -> dict[str, Any]:
+    return {
+        pid: {
+            "player_id": pid,
+            "league": "GB1",
+            "season": "2627",
+            "edition_id": "2026",
+            "reasons": ["contract_changed"],
+            "detected_at": detected_at,
+        }
+        for pid, detected_at in detected_by_pid.items()
+    }
+
+
+def test_refresh_changed_players_processes_oldest_detected_change_first(tmp_path):
+    """TM-3: a capped run drains the oldest queued changes, not the lowest IDs."""
+    writer = _make_writer(tmp_path, "queue_order")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    queue = _signal_only_queue(
+        {
+            "100": "2026-12-27T07:00:00+00:00",
+            "900000": "2026-12-20T07:00:00+00:00",
+            "500": "2026-12-25T07:00:00+00:00",
+        }
+    )
+    queue["100"]["first_detected_at"] = "2026-12-19T07:00:00+00:00"
+    state_path.write_text(
+        json.dumps({"version": 1, "players": {}, "changed_queue": queue}), encoding="utf-8"
+    )
+
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=_StubClient(raw_store, lambda _u, _l: AssertionError("no network")),
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-order",
+        limit_players=2,
+    )
+
+    assert summary.players_signal_only == 2
+    assert list(load_daily_state(state_path)["changed_queue"]) == ["500"]
+
+
+def test_refresh_changed_players_batches_state_saves_for_skipped_players(tmp_path, monkeypatch):
+    """TM-4: skipped players no longer rewrite the full state file one by one."""
+    from scrapers.transfermarkt import daily_refresh
+
+    writer = _make_writer(tmp_path, "batched_saves")
+    raw_store = RawResponseStore(pafs.LocalFileSystem(), str(tmp_path / "raw"))
+    state_path = tmp_path / "state.json"
+    queue = _signal_only_queue(
+        {str(1000 + i): f"2026-12-20T07:{i // 60:02d}:{i % 60:02d}+00:00" for i in range(120)}
+    )
+    state_path.write_text(
+        json.dumps({"version": 1, "players": {}, "changed_queue": queue}), encoding="utf-8"
+    )
+    writes: list[int] = []
+    real_save = daily_refresh.save_daily_state
+
+    def counting_save(path, state):
+        writes.append(len(state["changed_queue"]))
+        real_save(path, state)
+
+    monkeypatch.setattr(daily_refresh, "save_daily_state", counting_save)
+
+    summary = refresh_changed_players(
+        state_path=state_path,
+        client=_StubClient(raw_store, lambda _u, _l: AssertionError("no network")),
+        raw_store=raw_store,
+        writer=writer,
+        cycle_id="refresh-batched",
+        checkpoint_every_skips=50,
+    )
+
+    assert summary.players_signal_only == 120
+    assert writes == [70, 20, 0]
+    persisted = load_daily_state(state_path)
+    assert persisted["changed_queue"] == {}
+    assert persisted["last_refresh_at"] is not None
+
+
+def test_scan_summary_reports_real_client_traffic(tmp_path):
+    """TM-6: summaries read the production client's ledger, not a zero default."""
+    from scrapers.transfermarkt.client import TransfermarktHttpClient
+    from scrapers.transfermarkt.models import SharedTrafficLedger
+    from tests.unit.scrapers.test_transfermarkt_traffic import _ClientFactory, _FakeResp
+
+    fixture = json.loads((FIXTURES / "tmapi_signal_packet_real.json").read_text(encoding="utf-8"))
+    rows = fixture["data"][:2]
+    payload = {"success": True, "message": "OK", "data": rows}
+    body = json.dumps(payload).encode("utf-8")
+    universe = [
+        PlayerUniverseEntry(str(row["id"]), "GB1", "2627", "2026", "631") for row in rows
+    ]
+    store = RawResponseStore.from_uri((tmp_path / "raw").as_uri())
+    client = TransfermarktHttpClient(
+        proxy="http://127.0.0.1:8080",
+        client_factory=_ClientFactory([_FakeResp(body, json_value=payload)]),
+        traffic_ledger=SharedTrafficLedger(),
+        raw_store=store,
+        require_raw_store=True,
+    )
+
+    summary = scan_player_signals(
+        universe=universe,
+        state_path=tmp_path / "state.json",
+        client=client,
+        raw_store=store,
+        cycle_id="scan-real-ledger",
+        now=datetime(2026, 12, 23, 7, 0, tzinfo=timezone.utc),
+    )
+
+    assert summary.packets_fetched == 1
+    assert summary.players_scanned == 2
+    assert summary.requests == 1
+
+
+def test_season_sort_key_orders_split_and_calendar_seasons_chronologically():
+    """TM-12: ``2526`` must not outrank a current calendar-year ``2026`` season."""
+    from scrapers.transfermarkt.daily_refresh import season_sort_key
+
+    seasons = ["2026", "2627", "2526", "2027", "", "abcd"]
+    assert sorted(seasons, key=season_sort_key) == ["", "abcd", "2526", "2026", "2627", "2027"]
+
+
+def test_load_player_universe_prefers_current_calendar_season_over_older_split(tmp_path):
+    from scrapers.base.pyiceberg_writer import WriteSpec
+
+    writer = _make_writer(tmp_path, "universe_season_rank")
+    ensure_core_tables(writer, ("squad_memberships",))
+
+    def row(league: str, season: str, club_id: str, player_id: str) -> dict[str, str]:
+        return {
+            "league": league,
+            "season": season,
+            "club_id": club_id,
+            "club_name": f"C{club_id}",
+            "player_id": player_id,
+            "player_slug": "p",
+            "player_name": f"P{player_id}",
+            "observed_at": "2026-12-18T00:00:00.000000+00:00",
+            "observation_status": "observed_present",
+            "status_reason": "ok",
+        }
+
+    writer.commit_batch(
+        [
+            row("BRA1", "2026", "210", "300"),
+            row("PO1", "2526", "720", "300"),
+            row("BRA1", "2026", "210", "400"),
+            row("GB1", "2627", "11", "400"),
+        ],
+        WriteSpec(
+            database=BRONZE_DB,
+            table="transfermarkt_squad_memberships",
+            mode="append",
+            natural_key=("league", "season", "club_id", "player_id"),
+            scope_filter={},
+            source="transfermarkt",
+            batch_id="seed-season-rank",
+        ),
+    )
+
+    entries = {e.player_id: e for e in load_player_universe(writer)}
+    assert (entries["300"].league, entries["300"].season, entries["300"].club_id) == (
+        "BRA1",
+        "2026",
+        "210",
+    )
+    assert (entries["400"].league, entries["400"].season) == ("GB1", "2627")

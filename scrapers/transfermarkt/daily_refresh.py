@@ -83,6 +83,8 @@ DEFAULT_CYCLE_VERSION = "tm-daily-refresh-v1"
 STOP_STATUS_CODES = frozenset({202, 405, 429})
 
 _PLAYER_ID_RE = re.compile(r"[1-9][0-9]*")
+MISSING_REASON_TMAPI_OMITTED = "tmapi_omitted"
+MISSING_REASON_CAREER_404 = "career_endpoints_404"
 logger = logging.getLogger(__name__)
 
 
@@ -149,6 +151,7 @@ def _record_missing_player_tombstone(
     *,
     observed_at: str,
     raw_capture_id: str | None,
+    reason: str = MISSING_REASON_TMAPI_OMITTED,
 ) -> None:
     """Persist a missing-player tombstone and drop stale refresh queue items."""
     players_map = state["players"]
@@ -159,6 +162,7 @@ def _record_missing_player_tombstone(
             "scanned_at": observed_at,
             "raw_capture_id": raw_capture_id,
             "missing_in_tmapi": True,
+            "missing_reason": reason,
         }
     )
     players_map[pid] = tombstone
@@ -197,6 +201,32 @@ def derive_edition_id(
         return str(core.saison_year(raw))
     except ValueError:
         return fallback
+
+
+def season_sort_key(season: str | None) -> tuple[int, int]:
+    """Return a chronological ``(start_year, end_year)`` key for a squad season.
+
+    Split seasons use the ``YYZZ`` slug (``2627`` -> 2026/2027); calendar-year
+    leagues use the plain year (``2026`` -> 2026/2026).  Comparing raw strings
+    ranks ``2526`` above ``2026`` and so picks an older European context over a
+    current calendar-year one.  Unknown values sort first.
+    """
+    raw = str(season or "").strip()
+    if len(raw) != 4 or not raw.isdecimal():
+        return (-1, -1)
+    first, second = int(raw[:2]), int(raw[2:])
+    if second == (first + 1) % 100:
+        start = 2000 + first
+        if start > _utc_now().year + 1:
+            start = 1900 + first
+        return (start, start + 1)
+    year = int(raw)
+    return (year, year)
+
+
+def _traffic_snapshot(client: Any) -> Mapping[str, Any]:
+    ledger = getattr(client, "traffic_ledger", None)
+    return ledger.snapshot() if ledger is not None else {}
 
 
 def load_player_universe(
@@ -242,7 +272,9 @@ def load_player_universe(
     raw_clubs = arrow_tbl["club_id"].to_pylist()
     raw_players = arrow_tbl["player_id"].to_pylist()
 
-    best_by_player: dict[str, tuple[tuple[str, str, str], PlayerUniverseEntry]] = {}
+    best_by_player: dict[
+        str, tuple[tuple[tuple[int, int], str, str], PlayerUniverseEntry]
+    ] = {}
     for lg, sea, cid, pid in zip(raw_leagues, raw_seasons, raw_clubs, raw_players, strict=True):
         pid_str = str(pid or "").strip()
         if not _PLAYER_ID_RE.fullmatch(pid_str):
@@ -257,7 +289,7 @@ def load_player_universe(
             continue
         season_str = str(sea or "").strip()
         club_str = str(cid or "").strip()
-        rank = (season_str, bronze_lg, club_str)
+        rank = (season_sort_key(season_str), bronze_lg, club_str)
         entry = PlayerUniverseEntry(
             player_id=pid_str,
             league=bronze_lg,
@@ -375,6 +407,15 @@ def diff_player_signal(
     """Classify semantic differences between persisted and live tmapi PlayerSignal."""
     if prev is None:
         return () if seed_only else ("new_player",)
+    if (
+        prev.get("missing_in_tmapi") is True
+        and prev.get("missing_reason") != MISSING_REASON_CAREER_404
+    ):
+        # The scan tombstone dropped any queued change for this player.  Requeue
+        # a reappearing player in full so that change still reaches Bronze.
+        # Career-404 tombstones are not requeued: that would refetch the same
+        # 404 endpoints every day.
+        return ("new_player",)
     if prev.get("signature") == signal.signature:
         return ()
 
@@ -593,6 +634,11 @@ def scan_player_signals(
                         set(prev_q.get("reasons", []) if isinstance(prev_q, Mapping) else [])
                         | set(reasons)
                     )
+                    first_detected_at = (
+                        prev_q.get("first_detected_at") or prev_q.get("detected_at")
+                        if isinstance(prev_q, Mapping)
+                        else None
+                    ) or scanned_at
                     queue_map[pid] = {
                         "player_id": pid,
                         "league": meta.league,
@@ -601,6 +647,7 @@ def scan_player_signals(
                         "club_id": meta.club_id,
                         "reasons": merged_reasons,
                         "detected_at": scanned_at,
+                        "first_detected_at": first_detected_at,
                         "signal_capture_id": getattr(outcome, "raw_capture_id", None),
                     }
                 else:
@@ -611,11 +658,7 @@ def scan_player_signals(
     finally:
         save_daily_state(state_path, state)
 
-    snap = (
-        client.traffic_ledger.snapshot()
-        if getattr(client, "traffic_ledger", None) is not None
-        else {}
-    )
+    snap = _traffic_snapshot(client)
     return ScanSummary(
         universe_total=len(universe),
         due_players=len(due),
@@ -821,6 +864,16 @@ def _commit_refresh_chunk(
     return commits_executed, rows_written_by_entity, receipts_written
 
 
+def _queue_age_key(pid: str, entry: Any) -> tuple[datetime, int]:
+    """Oldest queued change first so later (higher) player IDs never starve."""
+    detected = None
+    if isinstance(entry, Mapping):
+        detected = _parse_iso(entry.get("first_detected_at")) or _parse_iso(
+            entry.get("detected_at")
+        )
+    return (detected or datetime.min.replace(tzinfo=timezone.utc), int(pid))
+
+
 def refresh_changed_players(
     *,
     state_path: Path,
@@ -834,10 +887,13 @@ def refresh_changed_players(
     full_careers: bool = False,
     max_duration_seconds: float | None = None,
     stop_check: Callable[[], bool] | None = None,
+    checkpoint_every_skips: int = 50,
 ) -> RefreshSummary:
     """Re-fetch minimal changed career endpoints and commit batched Bronze updates."""
     if players_per_commit < 1:
         raise ValueError("players_per_commit must be >= 1")
+    if checkpoint_every_skips < 1:
+        raise ValueError("checkpoint_every_skips must be >= 1")
     if limit_players is not None and limit_players < 0:
         raise ValueError("limit_players must be >= 0")
 
@@ -845,7 +901,9 @@ def refresh_changed_players(
     players_map: dict[str, Any] = state["players"]
     queue_map: dict[str, dict[str, Any]] = state["changed_queue"]
     queued_total = len(queue_map)
-    ordered_pids = sorted(queue_map, key=lambda item: int(item))
+    ordered_pids = sorted(
+        queue_map, key=lambda item: _queue_age_key(item, queue_map[item])
+    )
     if limit_players is not None:
         ordered_pids = ordered_pids[:limit_players]
 
@@ -859,9 +917,21 @@ def refresh_changed_players(
     stopped_reason: str | None = None
     pending_chunk: list[tuple[str, Sequence[Any], Sequence[dict[str, Any]]]] = []
     started_monotonic = time.monotonic()
+    unsaved_skips = 0
+
+    def _note_skip() -> None:
+        # Skips change only the queue.  Rewriting the whole (~85 MB) state per
+        # skipped player wasted the refresh time cap, so save in batches; the
+        # chunk flush and the ``finally`` save below persist the remainder.
+        nonlocal unsaved_skips
+        state["last_refresh_at"] = _utc_iso()
+        unsaved_skips += 1
+        if unsaved_skips >= checkpoint_every_skips:
+            save_daily_state(state_path, state)
+            unsaved_skips = 0
 
     def _flush_pending() -> None:
-        nonlocal commits_executed, receipts_written, players_refreshed
+        nonlocal commits_executed, receipts_written, players_refreshed, unsaved_skips
         if not pending_chunk:
             return
         commits, row_counts, rec_count = _commit_refresh_chunk(
@@ -876,6 +946,7 @@ def refresh_changed_players(
             players_refreshed += 1
         state["last_refresh_at"] = _utc_iso()
         save_daily_state(state_path, state)
+        unsaved_skips = 0
         pending_chunk.clear()
 
     try:
@@ -900,8 +971,7 @@ def refresh_changed_players(
                 )
                 queue_map.pop(pid, None)
                 players_missing_skipped += 1
-                state["last_refresh_at"] = _utc_iso()
-                save_daily_state(state_path, state)
+                _note_skip()
                 continue
 
             try:
@@ -917,8 +987,7 @@ def refresh_changed_players(
             if not urls:
                 queue_map.pop(pid, None)
                 players_signal_only += 1
-                state["last_refresh_at"] = _utc_iso()
-                save_daily_state(state_path, state)
+                _note_skip()
                 continue
 
             try:
@@ -942,10 +1011,10 @@ def refresh_changed_players(
                         pid,
                         observed_at=_utc_iso(),
                         raw_capture_id=records[-1].capture_id,
+                        reason=MISSING_REASON_CAREER_404,
                     )
                     players_missing_skipped += 1
-                    state["last_refresh_at"] = _utc_iso()
-                    save_daily_state(state_path, state)
+                    _note_skip()
                     continue
                 extracted_at = max(rec.fetched_at for rec in records)
                 _, native_plans, receipt_rows = parse_scope_plan_to_batches(
@@ -968,11 +1037,7 @@ def refresh_changed_players(
     finally:
         save_daily_state(state_path, state)
 
-    snap = (
-        client.traffic_ledger.snapshot()
-        if getattr(client, "traffic_ledger", None) is not None
-        else {}
-    )
+    snap = _traffic_snapshot(client)
     return RefreshSummary(
         queued_total=queued_total,
         players_planned=len(ordered_pids),
