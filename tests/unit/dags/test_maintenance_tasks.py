@@ -1793,6 +1793,85 @@ class TestDeletePartitionCompaction:
             max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
         ) is None
 
+    def test_probe_delete_partition_sql_guards_seq_prioritizes_multi_file_and_excludes(self):
+        import utils.maintenance_tasks as maintenance
+
+        class _SqlCaptureConn:
+            def __init__(self, *, unpartitioned=False):
+                self.unpartitioned = unpartitioned
+                self.statements = []
+
+            def cursor(self):
+                owner = self
+
+                class _Cur:
+                    def execute(self, sql):
+                        owner.statements.append(sql)
+                        if owner.unpartitioned and "GROUP BY partition" in sql:
+                            raise RuntimeError("COLUMN_NOT_FOUND: 'partition' cannot be resolved")
+
+                    def fetchall(self):
+                        return []
+
+                    def close(self):
+                        pass
+
+                return _Cur()
+
+        c1 = _SqlCaptureConn()
+        assert maintenance._probe_delete_partition_candidates(
+            c1,
+            schema="bronze",
+            table="whoscored_player_stage_stats",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+            excluded_partitions=('{"league":"GER-Bundesliga","season":"2627"}',),
+        ) is None
+        sql = " ".join(c1.statements[0].split())
+        assert "data_count > 0" in sql
+        assert "max_delete_seq >= min_data_seq" in sql
+        assert "ORDER BY CASE WHEN data_count >= 2 THEN 0 ELSE 1 END," in sql
+        assert 'partition_key NOT IN (\'{"league":"GER-Bundesliga","season":"2627"}\')' in sql
+
+        # Unpartitioned fallback skips probing when already marked dangling, and includes seq guard otherwise.
+        c2 = _SqlCaptureConn(unpartitioned=True)
+        assert maintenance._probe_delete_partition_candidates(
+            c2,
+            schema="bronze",
+            table="whoscored_seasons",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+            excluded_partitions=("__unpartitioned__",),
+        ) is None
+        assert len(c2.statements) == 1
+
+        c3 = _SqlCaptureConn(unpartitioned=True)
+        assert maintenance._probe_delete_partition_candidates(
+            c3,
+            schema="bronze",
+            table="whoscored_seasons",
+            max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+        ) is None
+        unpart_sql = " ".join(c3.statements[1].split())
+        assert "count_if(content = 0) > 0" in unpart_sql
+        assert ">= min(IF(content = 0, data_sequence_number, NULL))" in unpart_sql
+
+        # Fail-closed validation on invalid excluded_partitions entries.
+        with pytest.raises(RuntimeError, match="control character"):
+            maintenance._probe_delete_partition_candidates(
+                _SqlCaptureConn(),
+                schema="bronze",
+                table="whoscored_player_stage_stats",
+                max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+                excluded_partitions=("bad\nkey",),
+            )
+        with pytest.raises(ValueError, match="sequence"):
+            maintenance._probe_delete_partition_candidates(
+                _SqlCaptureConn(),
+                schema="bronze",
+                table="whoscored_player_stage_stats",
+                max_input_bytes=maintenance.COMPACTION_MAX_INPUT_BYTES_PER_TABLE,
+                excluded_partitions='{"league":"x"}',
+            )
+
     def test_compact_partition_with_deletes_rechecks_live_bounds(self, monkeypatch):
         import utils.maintenance_tasks as maintenance
 

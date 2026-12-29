@@ -412,9 +412,18 @@ def run_compaction(
         "failures": [],
         "targets": {},
         "delete_partitions": {},
+        "dangling_delete_partitions": {},
         "stop_reason": "exhausted",
     }
     _migrate_partition_cursors(result)
+    dangling = result.setdefault("dangling_delete_partitions", {})
+    if not isinstance(dangling, dict):
+        raise ValueError("Invalid compaction dangling delete partitions")
+    for key, values in dangling.items():
+        if not isinstance(key, str) or not isinstance(values, list):
+            raise ValueError("Invalid compaction dangling delete partition entry")
+        for value in values:
+            maintenance._path_sql_literal(value)
     result["stop_reason"] = "exhausted"
     portions_at_start = result["portions"]
     raw = (connection_factory or maintenance._get_trino_connection)()
@@ -473,8 +482,14 @@ def run_compaction(
                         max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
                     )
                     result["delete_partitions"][table] = probe.skipped_delete_partitions
+                    seen_dangling = tuple(dangling.get(table, ()))
                     delete_candidate = None
-                    if probe.skipped_delete_partitions:
+                    if probe.skipped_delete_partitions > len(seen_dangling):
+                        delete_kwargs = (
+                            {"excluded_partitions": seen_dangling}
+                            if seen_dangling
+                            else {}
+                        )
                         delete_candidate = maintenance._probe_delete_partition_candidates(
                             conn,
                             schema="bronze",
@@ -482,12 +497,17 @@ def run_compaction(
                             max_input_bytes=input_budget,
                             max_files=maintenance.COMPACTION_MAX_FILES_PER_PORTION,
                             partition_cursor=partition_cursors.get(table),
+                            **delete_kwargs,
                         )
                     if delete_candidate is None and not probe.candidates:
                         result["targets"][table] = (
-                            "live_delete_files"
-                            if probe.skipped_delete_partitions
-                            else "no_candidates"
+                            "skipped"
+                            if seen_dangling
+                            else (
+                                "live_delete_files"
+                                if probe.skipped_delete_partitions
+                                else "no_candidates"
+                            )
                         )
                         continue
                     if delete_candidate is not None:
@@ -519,6 +539,7 @@ def run_compaction(
                     before = after = None
                     if not dry_run:
                         skipped = False
+                        dangling_noop = False
                         if delete_candidate is not None:
                             before = maintenance._fetch_scalar(
                                 conn,
@@ -592,6 +613,7 @@ def run_compaction(
                                     and added_data == 0
                                 ):
                                     skipped = True
+                                    dangling_noop = True
                                     logger.info(
                                         "Bronze compaction skipped dangling-delete partition "
                                         "on %s (%s; remaining_deletes=%s)",
@@ -641,6 +663,19 @@ def run_compaction(
                         if skipped:
                             result["targets"][table] = "skipped"
                             after = before
+                            if dangling_noop:
+                                dangling_key = (
+                                    delete_candidate.partition_key
+                                    if delete_candidate.partitioned
+                                    else "__unpartitioned__"
+                                )
+                                updated_seen = sorted(set(seen_dangling) | {dangling_key})
+                                dangling[table] = updated_seen
+                                if (
+                                    len(updated_seen) < probe.skipped_delete_partitions
+                                    or bool(probe.candidates)
+                                ):
+                                    queue.append(table)
                         else:
                             result["targets"][table] = "compacted"
                             queue.append(table)

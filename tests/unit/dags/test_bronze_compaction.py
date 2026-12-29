@@ -1069,3 +1069,118 @@ def test_run_compaction_accepts_proven_rewrite_and_skips_noop_with_dangling_dele
     assert res["targets"]["sofascore_events"] == "skipped"
     assert res["partition_cursors"]["fbref_match_managers"] == '{"t":"fbref_match_managers"}'
     assert res["partition_cursors"]["sofascore_events"] == '{"t":"sofascore_events"}'
+
+
+def test_run_compaction_requeues_after_dangling_delete_and_excludes_it(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["whoscored_player_stage_stats"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 2, None),
+    )
+    excluded_seen = []
+
+    def probe_delete(_c, *, excluded_partitions=(), **_kw):
+        excluded_seen.append(tuple(excluded_partitions))
+        dangling_key = '{"league":"GER-Bundesliga","season":"2627"}'
+        if dangling_key not in excluded_partitions:
+            return maintenance._DeletePartitionCandidate(
+                partition_key=dangling_key,
+                file_count=67,
+                total_bytes=2424612,
+                column_types={"league": "varchar", "season": "varchar"},
+                next_partition_cursor=dangling_key,
+                partitioned=True,
+                delete_paths=("s3://ws/dangling.parquet",),
+            )
+        return maintenance._DeletePartitionCandidate(
+            partition_key='{"league":"WS-250-12","season":"2526"}',
+            file_count=154,
+            total_bytes=326337000,
+            column_types={"league": "varchar", "season": "varchar"},
+            next_partition_cursor='{"league":"WS-250-12","season":"2526"}',
+            partitioned=True,
+            delete_paths=("s3://ws/active.parquet",),
+        )
+
+    monkeypatch.setattr(maintenance, "_probe_delete_partition_candidates", probe_delete)
+    compacted_keys = []
+
+    def compact_delete(_c, *, candidate, **_kw):
+        compacted_keys.append(candidate.partition_key)
+        if "GER-Bundesliga" in candidate.partition_key:
+            return {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0}
+        return {"rewritten_data_files_count": 154, "added_data_files_count": 1, "removed_delete_files_count": 152}
+
+    monkeypatch.setattr(maintenance, "_compact_partition_with_deletes", compact_delete)
+    counts = iter([500, 1, 500, 500, 0, 195])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(
+        tables=("whoscored_player_stage_stats",),
+        deadline=runner,
+        max_portions=2,
+    )
+    assert res["failures"] == []
+    assert excluded_seen == [(), ('{"league":"GER-Bundesliga","season":"2627"}',)]
+    assert compacted_keys == [
+        '{"league":"GER-Bundesliga","season":"2627"}',
+        '{"league":"WS-250-12","season":"2526"}',
+    ]
+    assert res["dangling_delete_partitions"]["whoscored_player_stage_stats"] == [
+        '{"league":"GER-Bundesliga","season":"2627"}'
+    ]
+    assert res["targets"]["whoscored_player_stage_stats"] == "pending"
+
+
+def test_run_compaction_falls_back_to_clean_after_only_delete_partition_is_dangling(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["sofascore_events"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult(
+            (("s3://ss/a.parquet", 10), ("s3://ss/b.parquet", 20)), 1, "p1"
+        ),
+    )
+    delete_probe_calls = []
+
+    def probe_delete(_c, *, excluded_partitions=(), **_kw):
+        delete_probe_calls.append(tuple(excluded_partitions))
+        return maintenance._DeletePartitionCandidate(
+            partition_key='{"league":"SS-9413","season":"2627"}',
+            file_count=3,
+            total_bytes=1024,
+            column_types={"league": "varchar", "season": "varchar"},
+            next_partition_cursor='{"league":"SS-9413","season":"2627"}',
+            partitioned=True,
+            delete_paths=("s3://ss/dangling.parquet",),
+        )
+
+    monkeypatch.setattr(maintenance, "_probe_delete_partition_candidates", probe_delete)
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda *_a, **_kw: {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0},
+    )
+    clean_calls = []
+    monkeypatch.setattr(
+        maintenance, "_compact_exact_files",
+        lambda *_a, **kw: clean_calls.append(kw["candidates"]) or {},
+    )
+    counts = iter([50, 1, 50, 50, 0, 49])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(
+        tables=("sofascore_events",),
+        deadline=runner,
+        max_portions=2,
+    )
+    assert res["failures"] == []
+    assert delete_probe_calls == [()]
+    assert clean_calls == [(("s3://ss/a.parquet", 10), ("s3://ss/b.parquet", 20))]
+    assert res["targets"]["sofascore_events"] == "pending"
