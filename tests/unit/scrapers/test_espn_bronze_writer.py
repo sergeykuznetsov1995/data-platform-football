@@ -222,7 +222,7 @@ def test_real_manager_replaces_with_one_merge_per_table() -> None:
         staged[stage] = len(frame)
         return len(frame)
 
-    def execute(sql, fetch=False, params=None):
+    def execute(sql, fetch=False, params=None, *, replay_safe=True):
         if sql.startswith("SELECT competition_slug, season_year, event_id,"):
             return []
         if fetch:
@@ -252,6 +252,12 @@ def test_real_manager_replaces_with_one_merge_per_table() -> None:
     assert not [sql for sql in statements if sql.startswith("DELETE FROM")]
     tombstones = [sql for sql in statements if "'delete' FROM iceberg.bronze." in sql]
     assert len(tombstones) == 4
+    assert all(call.kwargs.get("replay_safe") is False for call in committed.call_args_list)
+    assert all(
+        call.kwargs.get("replay_safe") is False
+        for call in executed.call_args_list
+        if "'delete' FROM iceberg.bronze." in call.args[0]
+    )
     assert all(
         sql.endswith(
             "WHERE competition_slug = 'eng.1' AND season_year = 2020 "

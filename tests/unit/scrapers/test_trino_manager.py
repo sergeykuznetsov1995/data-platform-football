@@ -1004,7 +1004,7 @@ class TestTrinoTableManagerInsertDataFrameAtomic:
             df = pd.DataFrame({'control_run_id': ['run-1'], 'rows': [2]})
             merge_attempts = 0
 
-            def execute(sql, fetch=False):
+            def execute(sql, fetch=False, *, replay_safe=True):
                 nonlocal merge_attempts
                 if fetch:
                     return [[1]]
