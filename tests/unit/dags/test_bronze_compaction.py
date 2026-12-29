@@ -1148,12 +1148,15 @@ def test_run_compaction_falls_back_to_clean_after_only_delete_partition_is_dangl
 
     def probe_delete(_c, *, excluded_partitions=(), **_kw):
         delete_probe_calls.append(tuple(excluded_partitions))
+        key = '{"league":"SS-9413","season":"2627"}'
+        if key in excluded_partitions:
+            return None
         return maintenance._DeletePartitionCandidate(
-            partition_key='{"league":"SS-9413","season":"2627"}',
+            partition_key=key,
             file_count=3,
             total_bytes=1024,
             column_types={"league": "varchar", "season": "varchar"},
-            next_partition_cursor='{"league":"SS-9413","season":"2627"}',
+            next_partition_cursor=key,
             partitioned=True,
             delete_paths=("s3://ss/dangling.parquet",),
         )
@@ -1181,6 +1184,178 @@ def test_run_compaction_falls_back_to_clean_after_only_delete_partition_is_dangl
         max_portions=2,
     )
     assert res["failures"] == []
-    assert delete_probe_calls == [()]
+    assert delete_probe_calls == [(), ('{"league":"SS-9413","season":"2627"}',)]
     assert clean_calls == [(("s3://ss/a.parquet", 10), ("s3://ss/b.parquet", 20))]
     assert res["targets"]["sofascore_events"] == "pending"
+
+
+def test_run_compaction_still_probes_when_old_dangling_partition_vanishes(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["whoscored_player_stage_stats"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 1, None),
+    )
+    seen_excluded = []
+
+    def probe_delete(_c, *, excluded_partitions=(), **_kw):
+        seen_excluded.append(tuple(excluded_partitions))
+        return maintenance._DeletePartitionCandidate(
+            partition_key='{"league":"P2","season":"2627"}',
+            file_count=5,
+            total_bytes=4096,
+            column_types={"league": "varchar", "season": "varchar"},
+            next_partition_cursor='{"league":"P2","season":"2627"}',
+            partitioned=True,
+            delete_paths=("s3://ws/p2-del.parquet",),
+        )
+
+    monkeypatch.setattr(maintenance, "_probe_delete_partition_candidates", probe_delete)
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda *_a, **_kw: {"rewritten_data_files_count": 5, "added_data_files_count": 1, "removed_delete_files_count": 1},
+    )
+    counts = iter([20, 0, 15])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(
+        tables=("whoscored_player_stage_stats",),
+        deadline=runner,
+        max_portions=1,
+        dangling_delete_partitions={
+            "whoscored_player_stage_stats": ['{"league":"P1","season":"2627"}']
+        },
+    )
+    assert res["failures"] == []
+    assert seen_excluded == [('{"league":"P1","season":"2627"}',)]
+    assert res["targets"]["whoscored_player_stage_stats"] == "pending"
+
+
+def test_run_compaction_checkpoint_resume_dedups_and_validates_dangling(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["whoscored_player_stage_stats"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 2, None),
+    )
+    excluded_seen = []
+
+    def probe_delete(_c, *, excluded_partitions=(), **_kw):
+        excluded_seen.append(tuple(excluded_partitions))
+        if '{"league":"D1","season":"2627"}' not in excluded_partitions:
+            return maintenance._DeletePartitionCandidate(
+                partition_key='{"league":"D1","season":"2627"}',
+                file_count=3,
+                total_bytes=1024,
+                column_types={"league": "varchar", "season": "varchar"},
+                next_partition_cursor='{"league":"D1","season":"2627"}',
+                partitioned=True,
+                delete_paths=("s3://ws/d1.parquet",),
+            )
+        return maintenance._DeletePartitionCandidate(
+            partition_key='{"league":"A1","season":"2627"}',
+            file_count=4,
+            total_bytes=2048,
+            column_types={"league": "varchar", "season": "varchar"},
+            next_partition_cursor='{"league":"A1","season":"2627"}',
+            partitioned=True,
+            delete_paths=("s3://ws/a1.parquet",),
+        )
+
+    monkeypatch.setattr(maintenance, "_probe_delete_partition_candidates", probe_delete)
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda _c, *, candidate, **_kw: (
+            {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0}
+            if "D1" in candidate.partition_key
+            else {"rewritten_data_files_count": 4, "added_data_files_count": 1, "removed_delete_files_count": 1}
+        ),
+    )
+    counts = iter([20, 1, 20, 20, 0, 16])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res1 = compaction.run_compaction(
+        tables=("whoscored_player_stage_stats",),
+        deadline=runner,
+        portion_limit=1,
+        max_portions=2,
+    )
+    assert res1["stop_reason"] == "yield"
+    # Inject a duplicate entry to confirm resume deduplication.
+    res1["dangling_delete_partitions"]["whoscored_player_stage_stats"].append(
+        '{"league":"D1","season":"2627"}'
+    )
+    res2 = compaction.run_compaction(
+        tables=("whoscored_player_stage_stats",),
+        deadline=runner,
+        checkpoint=res1,
+        portion_limit=1,
+        max_portions=2,
+    )
+    assert res2["failures"] == []
+    assert excluded_seen == [(), ('{"league":"D1","season":"2627"}',)]
+    assert res2["dangling_delete_partitions"]["whoscored_player_stage_stats"] == [
+        '{"league":"D1","season":"2627"}'
+    ]
+
+    for bad in ("not-a-dict", {"t": "not-a-list"}):
+        with pytest.raises(ValueError, match="dangling delete"):
+            compaction.run_compaction(
+                tables=("whoscored_player_stage_stats",),
+                deadline=runner,
+                checkpoint={"portions": 0, "input_bytes": 0, "selected_files": 0,
+                            "failures": [], "targets": {}, "delete_partitions": {},
+                            "queue": [], "dangling_delete_partitions": bad},
+            )
+    with pytest.raises(RuntimeError, match="control character"):
+        compaction.run_compaction(
+            tables=("whoscored_player_stage_stats",),
+            deadline=runner,
+            dangling_delete_partitions={"whoscored_player_stage_stats": ["bad\nkey"]},
+        )
+
+
+def test_run_compaction_unpartitioned_dangling_noop_records_sentinel_without_requeue(runner, monkeypatch):
+    monkeypatch.setattr(maintenance, "_list_tables", lambda *_a, **_kw: ["whoscored_seasons"])
+    monkeypatch.setattr(
+        maintenance, "_compaction_candidates",
+        lambda *_a, **_kw: maintenance._CompactionProbeResult((), 1, None),
+    )
+    monkeypatch.setattr(
+        maintenance, "_probe_delete_partition_candidates",
+        lambda *_a, **_kw: maintenance._DeletePartitionCandidate(
+            partition_key=None,
+            file_count=3,
+            total_bytes=1024,
+            column_types={},
+            next_partition_cursor=None,
+            partitioned=False,
+            delete_paths=("s3://ws/unpart-del.parquet",),
+        ),
+    )
+    monkeypatch.setattr(
+        maintenance, "_compact_partition_with_deletes",
+        lambda *_a, **_kw: {"rewritten_data_files_count": 0, "added_data_files_count": 0, "removed_delete_files_count": 0},
+    )
+    counts = iter([10, 1, 10])
+    monkeypatch.setattr(maintenance, "_fetch_scalar", lambda *_a, **_kw: next(counts))
+    monkeypatch.setattr(
+        maintenance, "_get_trino_connection",
+        lambda: type("C", (), {"close": lambda self: None})(),
+    )
+
+    res = compaction.run_compaction(
+        tables=("whoscored_seasons",),
+        deadline=runner,
+        max_portions=2,
+    )
+    assert res["failures"] == []
+    assert res["dangling_delete_partitions"]["whoscored_seasons"] == ["__unpartitioned__"]
+    assert res["queue"] == []
+    assert res["targets"]["whoscored_seasons"] == "skipped"

@@ -1215,7 +1215,8 @@ def _probe_delete_partition_candidates(
         raise ValueError("max_input_bytes must be a positive integer")
     if isinstance(excluded_partitions, (str, bytes)):
         raise ValueError("excluded_partitions must be a sequence of partition keys")
-    excluded_literals = [_path_sql_literal(p) for p in excluded_partitions]
+    excluded_keys = tuple(excluded_partitions)
+    excluded_literals = [_path_sql_literal(p) for p in excluded_keys]
     budget = min(max_input_bytes, COMPACTION_MAX_INPUT_BYTES_PER_TABLE)
     if budget <= 0:
         return None
@@ -1241,6 +1242,8 @@ def _probe_delete_partition_candidates(
                         count_if(content IS DISTINCT FROM 0) AS delete_count,
                         min(IF(content = 0, data_sequence_number, NULL)) AS min_data_seq,
                         max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL)) AS max_delete_seq,
+                        bool_or(content = 0 AND data_sequence_number IS NULL) AS has_null_data_seq,
+                        bool_or(content IS DISTINCT FROM 0 AND data_sequence_number IS NULL) AS has_null_delete_seq,
                         coalesce(sum(file_size_in_bytes), 0) AS total_bytes
                     FROM iceberg.{schema_sql}.{files_sql}
                     GROUP BY partition
@@ -1250,7 +1253,9 @@ def _probe_delete_partition_candidates(
                 WHERE data_count > 0
                   AND delete_count > 0
                   AND (
-                      min_data_seq IS NULL
+                      has_null_data_seq
+                      OR has_null_delete_seq
+                      OR min_data_seq IS NULL
                       OR max_delete_seq IS NULL
                       OR max_delete_seq >= min_data_seq
                   )
@@ -1268,7 +1273,7 @@ def _probe_delete_partition_candidates(
         except Exception as exc:
             if not _is_missing_partition_column_error(exc):
                 raise
-            if "__unpartitioned__" in excluded_partitions:
+            if "__unpartitioned__" in excluded_keys:
                 return None
             partitioned = False
             cur.execute(
@@ -1281,7 +1286,9 @@ def _probe_delete_partition_candidates(
                 HAVING count_if(content = 0) > 0
                    AND count_if(content IS DISTINCT FROM 0) > 0
                    AND (
-                       min(IF(content = 0, data_sequence_number, NULL)) IS NULL
+                       bool_or(content = 0 AND data_sequence_number IS NULL)
+                       OR bool_or(content IS DISTINCT FROM 0 AND data_sequence_number IS NULL)
+                       OR min(IF(content = 0, data_sequence_number, NULL)) IS NULL
                        OR max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL)) IS NULL
                        OR max(IF(content IS DISTINCT FROM 0, data_sequence_number, NULL))
                           >= min(IF(content = 0, data_sequence_number, NULL))

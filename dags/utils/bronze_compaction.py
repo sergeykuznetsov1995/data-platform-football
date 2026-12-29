@@ -377,6 +377,7 @@ def run_compaction(
     reserve=None,
     window_budget=None,
     partition_cursors=None,
+    dangling_delete_partitions=None,
     connection_factory=None,
 ):
     """Re-read metadata for each portion; never replay paths or run retention.
@@ -416,14 +417,22 @@ def run_compaction(
         "stop_reason": "exhausted",
     }
     _migrate_partition_cursors(result)
-    dangling = result.setdefault("dangling_delete_partitions", {})
-    if not isinstance(dangling, dict):
+    raw_dangling = result.setdefault("dangling_delete_partitions", {})
+    if not isinstance(raw_dangling, dict):
         raise ValueError("Invalid compaction dangling delete partitions")
-    for key, values in dangling.items():
-        if not isinstance(key, str) or not isinstance(values, list):
-            raise ValueError("Invalid compaction dangling delete partition entry")
-        for value in values:
-            maintenance._path_sql_literal(value)
+    dangling = {}
+    for source_map in (raw_dangling, dangling_delete_partitions or {}):
+        if not isinstance(source_map, dict):
+            raise ValueError("Invalid compaction dangling delete partitions")
+        for key, values in source_map.items():
+            if not isinstance(key, str) or not isinstance(values, (list, tuple)):
+                raise ValueError("Invalid compaction dangling delete partition entry")
+            validated = set(dangling.get(key, ()))
+            for value in values:
+                maintenance._path_sql_literal(value)
+                validated.add(value)
+            dangling[key] = sorted(validated)
+    result["dangling_delete_partitions"] = dangling
     result["stop_reason"] = "exhausted"
     portions_at_start = result["portions"]
     raw = (connection_factory or maintenance._get_trino_connection)()
@@ -484,7 +493,7 @@ def run_compaction(
                     result["delete_partitions"][table] = probe.skipped_delete_partitions
                     seen_dangling = tuple(dangling.get(table, ()))
                     delete_candidate = None
-                    if probe.skipped_delete_partitions > len(seen_dangling):
+                    if probe.skipped_delete_partitions > 0:
                         delete_kwargs = (
                             {"excluded_partitions": seen_dangling}
                             if seen_dangling
@@ -672,7 +681,10 @@ def run_compaction(
                                 updated_seen = sorted(set(seen_dangling) | {dangling_key})
                                 dangling[table] = updated_seen
                                 if (
-                                    len(updated_seen) < probe.skipped_delete_partitions
+                                    (
+                                        delete_candidate.partitioned
+                                        and probe.skipped_delete_partitions > 1
+                                    )
                                     or bool(probe.candidates)
                                 ):
                                     queue.append(table)

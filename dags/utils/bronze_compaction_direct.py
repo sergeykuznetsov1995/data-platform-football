@@ -237,6 +237,7 @@ def run_direct(args, deadline):
                         counts["files_after"] = event["files_after"]
 
                     busy = set()
+                    dangling_deletes = {}
                     while state["queue"]:
                         if (state["portions"] >= args.portions
                                 or state["input_bytes"] >= args.bytes):
@@ -249,12 +250,17 @@ def run_direct(args, deadline):
                             stop=stop, max_portions=args.portions,
                             max_input_bytes=args.bytes - state["input_bytes"], portion_limit=1,
                             partition_cursors=state["partition_cursors"],
+                            dangling_delete_partitions=dangling_deletes,
                             window_budget=state if args.apply else None,
                             reserve=reserve if args.apply else None,
                             connection_factory=lambda: compaction.maintenance._get_trino_connection(
                                 host="127.0.0.1", port=8082),
                             record=portion,
                         )
+                        dangling_deletes = {
+                            k: list(v)
+                            for k, v in result.get("dangling_delete_partitions", dangling_deletes).items()
+                        }
                         if not args.apply:
                             summary["portions"] += result["portions"]
                             summary["input_bytes"] += result["input_bytes"]

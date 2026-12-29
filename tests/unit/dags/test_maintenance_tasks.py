@@ -1828,6 +1828,7 @@ class TestDeletePartitionCompaction:
         ) is None
         sql = " ".join(c1.statements[0].split())
         assert "data_count > 0" in sql
+        assert "has_null_data_seq" in sql and "has_null_delete_seq" in sql
         assert "max_delete_seq >= min_data_seq" in sql
         assert "ORDER BY CASE WHEN data_count >= 2 THEN 0 ELSE 1 END," in sql
         assert 'partition_key NOT IN (\'{"league":"GER-Bundesliga","season":"2627"}\')' in sql
@@ -1852,6 +1853,8 @@ class TestDeletePartitionCompaction:
         ) is None
         unpart_sql = " ".join(c3.statements[1].split())
         assert "count_if(content = 0) > 0" in unpart_sql
+        assert "bool_or(content = 0 AND data_sequence_number IS NULL)" in unpart_sql
+        assert "bool_or(content IS DISTINCT FROM 0 AND data_sequence_number IS NULL)" in unpart_sql
         assert ">= min(IF(content = 0, data_sequence_number, NULL))" in unpart_sql
 
         # Fail-closed validation on invalid excluded_partitions entries.
