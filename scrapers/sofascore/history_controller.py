@@ -19,6 +19,30 @@ GROUPS = ("1", "2", "july", "3", "4", "5")
 LABELS = {"1": "текущие", "2": "последние завершённые", "july": "июльский хвост",
           "3": "10 предыдущих", "4": "глубже", "5": "спорные"}
 SCHEMA_VERSION = 1
+# Failure texts of our own control plane (gateway lease API, allocation
+# ledger, Bronze writer lock), never of the source. Matched only together
+# with a measured zero source-request count; see ``control_plane_failure``.
+CONTROL_PLANE_FAILURE_MARKERS = (
+    "proxy lease API rejected POST /v1/leases (HTTP 503)",
+    "proxy lease API rejected POST /v1/leases (HTTP 429)",
+    "already has an active attempt",
+    "another SofaScore writer held the bronze writer lock",
+)
+
+
+def control_plane_failure(outcome: Mapping) -> bool:
+    """A failed attempt refused by our own control plane before the source.
+
+    Lease API 503 (durable accounting), 429 (DagRun/URL budget or concurrency
+    limit), an allocation that already has an active attempt, or a writer-lock
+    timeout, with exactly 0 measured source requests. An unknown count
+    (``None``) is never treated as free.
+    """
+    requests = outcome.get("source_requests")
+    if isinstance(requests, bool) or not isinstance(requests, int) or requests != 0:
+        return False
+    reason = str(outcome.get("reason") or "")
+    return any(marker in reason for marker in CONTROL_PLANE_FAILURE_MARKERS)
 
 
 def _read(path: Path, campaign: str) -> dict:
@@ -429,6 +453,13 @@ def account_scope(environment, outcome, *, state_path, failures_path, release):
     scope_key = environment["SOFASCORE_SCOPE_KEY"]
     run_id = environment["SOFASCORE_SCOPE_RUN_ID"]
     if outcome["status"] in {"not_started", "waiting"}:
+        return
+    if outcome["status"] == "failed" and control_plane_failure(outcome):
+        # Our own lease/writer control plane refused the scope before any
+        # source request. Like a closed door it says nothing about the scope,
+        # so it neither counts toward the park nor grows a no-traffic
+        # quarantine streak; the attempt stays ``failed`` in the scope report
+        # and the finalize receipt, so red_share still shows the outage.
         return
     if outcome["status"] == "partial":
         from dags.utils.sofascore_red_share import validate_season_continuation
