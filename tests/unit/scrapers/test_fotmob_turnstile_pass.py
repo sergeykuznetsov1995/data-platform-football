@@ -10,11 +10,13 @@ from scrapers.fotmob.turnstile_pass import (
     EXPIRY_MARGIN_SECONDS,
     FAILURE_BACKOFF_SECONDS,
     STATE_PATH_ENV,
+    _PLAIN_CHROMIUM_ARGS,
     TurnstilePassProvider,
     TurnstileSolveError,
     is_turnstile_rejection,
     parse_meminfo_available,
     pass_from_cookie,
+    solve_with_chromium,
 )
 
 
@@ -251,3 +253,206 @@ def test_state_path_comes_from_the_contour_environment(tmp_path):
     assert TurnstilePassProvider.from_env({}).state_path == DEFAULT_STATE_PATH
     chosen = tmp_path / "durable" / "pass.json"
     assert TurnstilePassProvider.from_env({STATE_PATH_ENV: str(chosen)}).state_path == chosen
+
+
+def _clock():
+    now = {"t": 0.0}
+
+    def monotonic():
+        return now["t"]
+
+    def sleep(seconds):
+        now["t"] += seconds
+
+    return monotonic, sleep
+
+
+class _Display:
+    def __init__(self):
+        self.stopped = False
+
+    def start(self):
+        return ":9"
+
+    def stop(self):
+        self.stopped = True
+
+
+class _Screen:
+    def __init__(self):
+        self.clicks = []
+        self.closed = False
+
+    def grab(self):
+        return "frame"
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+
+    def close(self):
+        self.closed = True
+
+
+class _Browser:
+    def __init__(self):
+        self.returncode = None
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 0
+
+    def wait(self, timeout=None):
+        self.returncode = 0
+        return 0
+
+
+def _chromium_fakes(tmp_path, *, finder, present, reader, chromium_file=True):
+    executable = tmp_path / "chromium"
+    if chromium_file:
+        executable.write_text("")
+    display = _Display()
+    screen = _Screen()
+    browser = _Browser()
+    argv = {}
+    monotonic, sleep = _clock()
+
+    def popen(command, **kwargs):
+        argv["command"] = command
+        argv["env"] = kwargs["env"]
+        return browser
+
+    def solve(**extra):
+        return solve_with_chromium(
+            chromium=str(executable),
+            display_factory=lambda: display,
+            screen_factory=lambda _name: screen,
+            popen=popen,
+            cookie_present_fn=present,
+            cookie_reader=reader,
+            checkbox_finder=finder,
+            sleep=sleep,
+            monotonic=monotonic,
+            timeout_seconds=8,
+            cookie_wait_seconds=0,
+            settle_seconds=3,
+            poll_seconds=1,
+            **extra,
+        )
+
+    return solve, argv, screen, display, browser
+
+
+def _site_cookie():
+    issued = int(datetime(2026, 12, 29, 12, 20, 38, tzinfo=timezone.utc).timestamp())
+    return f"3.{issued}.s.{'a' * 16}.{'b' * 64}"
+
+
+def test_contour_uses_plain_chromium_for_a_new_pass(tmp_path):
+    provider = TurnstilePassProvider(tmp_path / "pass.json")
+    assert provider._solve is solve_with_chromium
+
+
+def test_plain_chromium_args_match_the_fbref_warmup():
+    from scrapers.fbref.chromium_warmup import CHROMIUM_ARGS
+
+    assert _PLAIN_CHROMIUM_ARGS == CHROMIUM_ARGS
+
+
+def test_plain_chromium_click_stores_the_site_cookie(tmp_path):
+    cookie = _site_cookie()
+    seen = {"ready": False}
+
+    def finder(_frame):
+        return (504, 521)
+
+    def present(_path, name):
+        return seen["ready"] and name == "turnstile_verified"
+
+    box = {}
+
+    def reader(_path):
+        # Chromium flushes the cookie file as it exits, so the read is after that.
+        assert box["browser"].terminated
+        return {"turnstile_verified": cookie}
+
+    solve, argv, screen, display, browser = _chromium_fakes(
+        tmp_path, finder=finder, present=present, reader=reader
+    )
+    box["browser"] = browser
+
+    def click_then_ready(x, y):
+        screen.clicks.append((x, y))
+        seen["ready"] = True
+
+    screen.click = click_then_ready
+    issued = solve()
+    assert issued.widget == "s"
+    assert issued.expires_at - issued.issued_at == timedelta(days=7)
+    assert screen.clicks == [(504, 521)]
+    command = argv["command"]
+    assert "https://www.fotmob.com/" in command
+    assert "--window-size=1280,800" in command
+    assert "--remote-debugging-port" not in " ".join(command)
+    assert "playwright" not in " ".join(command).lower()
+    assert argv["env"]["DISPLAY"] == ":9"
+    assert browser.terminated
+    assert screen.closed
+    assert display.stopped
+
+
+def test_plain_chromium_without_a_checkbox_times_out(tmp_path):
+    solve, argv, *_rest = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: None,
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+    assert caught.value.reason == "timeout"
+    assert argv["command"][0].endswith("chromium")
+
+
+def test_plain_chromium_click_without_a_cookie_is_a_failed_check(tmp_path):
+    solve, *_rest = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: (10, 10),
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+    assert caught.value.reason == "challenge_failed"
+
+
+def test_plain_chromium_does_not_start_when_memory_is_low(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "scrapers.fotmob.turnstile_pass.available_memory_bytes", lambda: 1024
+    )
+    solve, argv, *_rest = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: (1, 1),
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve()
+    assert caught.value.reason == "low_memory"
+    assert "command" not in argv
+
+
+def test_plain_chromium_stops_when_the_wave_cancels(tmp_path):
+    solve, argv, *_rest = _chromium_fakes(
+        tmp_path,
+        finder=lambda _frame: None,
+        present=lambda _path, _name: False,
+        reader=lambda _path: {},
+    )
+    with pytest.raises(TurnstileSolveError) as caught:
+        solve(cancel_check=lambda: True)
+    assert caught.value.reason == "cancelled"
+    assert "command" not in argv

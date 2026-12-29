@@ -48,9 +48,11 @@
   Общие правила — [контракт автодоставки](../../deploy/shared/auto_deliver_contract.md).
 - Пропуск Turnstile ([#2689](https://github.com/sergeykuznetsov1995/data-platform-football/issues/2689)):
   с `15.12.2026` `/api/data/*` без cookie `turnstile_verified` получает с edge-функции CloudFront
-  `403 {"code":"TURNSTILE_SILENT"}`. Пропуск подписан сайтом, его один раз получает браузер Camoufox
-  (движок SofaScore и FBref, рецепт [camoufox_fetch.py](../../scrapers/fbref/camoufox_fetch.py));
-  волны только показывают его. Хранится в `/tmp/fotmob-turnstile-pass/pass.json` (`0600`, общий для
+  `403 {"code":"TURNSTILE_SILENT"}`. Пропуск подписан сайтом. С `29.12.2026` его получает
+  обычный Chromium без протокола автоматизации (тот же приём, что FBref
+  [#2877](https://github.com/sergeykuznetsov1995/data-platform-football/issues/2877)):
+  сайт не засчитывает галочку браузеру под Playwright. Волны только показывают куку.
+  Хранится в `/tmp/fotmob-turnstile-pass/pass.json` (`0600`, общий для
   всех процессов контура; путь — `FOTMOB_TURNSTILE_STATE_PATH`) примерно `7` суток. Браузер запускается
   один на контур (`flock`), не запускается при `MemAvailable < 6 ГБ` и `15 минут` после неудачи;
   волна без пропуска останавливается как раньше — серия `403` → `ban`. Код —
