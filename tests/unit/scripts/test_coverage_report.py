@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 from datetime import datetime, timezone
 
 import pytest
@@ -92,8 +93,7 @@ def test_collect_and_render_isolates_failing_source(tmp_path):
     snapshot_file.write_text(json.dumps({"tournaments": [{"seasons": [{"source_season_id": 7},
                                                                       {"source_season_id": 8}]}]}))
     run = fake_run({
-        "sofascore_capture_manifest": main_row,
-        "CAST(CAST(season_id": [{"season_id": "7"}],
+        "sofascore_capture_manifest": [{**main_row[0], "season_ids": "7,99"}],
         "fotmob_ingest_manifest": main_row,
         "whoscored_match_ingest_manifest": RuntimeError("Access Denied: boom"),
         "transfermarkt_squad_memberships": [{"denominator": "2", "raw": "1", "parsed": "1",
@@ -152,13 +152,12 @@ def test_fotmob_is_queried_as_src_fotmob_not_airflow():
     assert snapshot["main"]["FotMob"]["denominator"] == 1
 
 
-def test_whoscored_denominator_is_class_a_and_parsed_counts_legacy_events():
+def test_whoscored_denominator_is_class_a():
     from scrapers.whoscored.catalog import CLASS_A_TOURNAMENT_IDS
 
     sql = next(s.sql for s in cr.MAIN_SOURCES if s.name == "WhoScored")
     ids = re.search(r"tournament_id IN \(([^)]*)\)", sql).group(1)
     assert {int(x) for x in ids.split(",")} == set(CLASS_A_TOURNAMENT_IDS)
-    assert "FROM iceberg.bronze.whoscored_events" in sql
 
 
 def test_host_trino_passes_identity_flag_only_when_requested(monkeypatch):
@@ -190,16 +189,15 @@ def test_collect_snapshot_uses_source_identities_for_metered_sources(tmp_path):
         seen.append((sql, identity))
         if columns == ("proxy",):
             return [{"proxy": None}]
-        if columns == ("season_id",):
-            return [{"season_id": "7"}]
         if columns == cr.SECONDARY_COLUMNS:
             return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
         return [{column: "1" for column in columns}]
 
     cr.collect_snapshot(run=run, sofascore_snapshot=snapshot_file)
 
+    # Seasons are a column of the one SofaScore query.
     sofascore_identities = [ident for sql, ident in seen if "sofascore_" in sql]
-    assert sofascore_identities == ["src_sofascore", "src_sofascore"]
+    assert sofascore_identities == ["src_sofascore"]
 
     clubelo_identities = [ident for sql, ident in seen if "clubelo_rank_snapshot" in sql]
     assert clubelo_identities == ["src_clubelo"]
@@ -263,3 +261,51 @@ def test_sofifa_queries_v2_sofifa_player_and_falls_back_only_on_missing_table():
     snap_denied = cr.collect_snapshot(run=run_denied, sofascore_snapshot=None)
     assert "error" in snap_denied["secondary"]["SoFIFA"]
     assert "Access Denied" in snap_denied["secondary"]["SoFIFA"]["error"]
+
+
+def test_main_sql_counts_each_target_once_and_ignores_null_and_foreign_ids():
+    duckdb = pytest.importorskip("duckdb")
+    sql = cr._main_sql(
+        "SELECT DISTINCT id FROM (VALUES ('1'), ('2'), ('3'), ('4'), (NULL)) t(id)",
+        "SELECT id, min(first_at) AS first_at FROM (VALUES "
+        "('1', TIMESTAMP '2026-12-25 00:00:00'), ('1', TIMESTAMP '2026-12-01 00:00:00'), "
+        "('2', TIMESTAMP '2026-12-01 00:00:00'), ('9', TIMESTAMP '2026-12-25 00:00:00'), "
+        "(NULL, TIMESTAMP '2026-12-25 00:00:00')) t(id, first_at) GROUP BY id",
+        "SELECT DISTINCT id FROM (VALUES ('2'), ('3'), ('8'), (NULL)) t(id)",
+        "SELECT 42 AS proxy",
+        week="TIMESTAMP '2026-12-20 00:00:00'",
+        extra=(("note", "SELECT 'x'"),),
+    )
+    row = duckdb.sql(sql).fetchone()
+    # A raw first seen on 01.12 is not new even if it was re-fetched later.
+    assert row == (5, 2, 2, 0, 42, "x")
+
+
+def test_main_sql_new_raw_uses_first_fetch_inside_the_week():
+    duckdb = pytest.importorskip("duckdb")
+    sql = cr._main_sql(
+        "SELECT DISTINCT id FROM (VALUES ('1'), ('2')) t(id)",
+        "SELECT id, first_at FROM (VALUES ('1', TIMESTAMP '2026-12-25 00:00:00'), "
+        "('2', TIMESTAMP '2026-12-01 00:00:00')) t(id, first_at)",
+        "SELECT id FROM (VALUES ('1')) t(id)",
+        "SELECT NULL AS proxy",
+        week="TIMESTAMP '2026-12-20 00:00:00'",
+    )
+    assert duckdb.sql(sql).fetchone() == (2, 2, 1, 1, None)
+
+
+def test_collect_snapshot_runs_queries_in_parallel_and_keeps_report_order():
+    # 10 queries: pairs pass only when two of them are in flight together.
+    barrier = threading.Barrier(2, timeout=10)
+
+    def run(sql, columns):
+        barrier.wait()  # breaks (and fails every source) if queries run one by one
+        if columns == cr.SECONDARY_COLUMNS:
+            return [{"rows": "1", "scopes": "1", "last_ingested_at": None}]
+        return [{column: "1" for column in columns}]
+
+    snapshot = cr.collect_snapshot(run=run, sofascore_snapshot=None)
+    assert list(snapshot["main"]) == [source.name for source in cr.MAIN_SOURCES]
+    assert list(snapshot["secondary"]) == [source.name for source in cr.SECONDARY_SOURCES]
+    assert all("error" not in item for item in snapshot["main"].values())
+    assert all("error" not in item for item in snapshot["secondary"].values())

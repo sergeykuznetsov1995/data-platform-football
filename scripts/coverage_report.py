@@ -23,6 +23,7 @@ on FotMob tables by the ``airflow`` principal as a blocking operation of norm N5
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -46,20 +47,36 @@ WEEK = "current_timestamp - INTERVAL '7' DAY"
 # ISO-8601 UTC text, for manifests that store fetched_at as varchar.
 WEEK_ISO = "to_iso8601(current_timestamp AT TIME ZONE 'UTC' - INTERVAL '7' DAY)"
 MAIN_COLUMNS = ("denominator", "raw", "parsed", "new_raw_7d", "proxy_bytes_7d")
+COLLECT_WORKERS = 4  # parallel trino-ro.sh queries
 
 
-def _main_sql(target: str, raw: str, parsed: str, proxy: str, week: str = WEEK) -> str:
-    """Counts of target units; ``raw`` yields (id, first_at), ``parsed`` yields id."""
+def _main_sql(target: str, raw: str, parsed: str, proxy: str, week: str = WEEK,
+              extra: tuple[tuple[str, str], ...] = ()) -> str:
+    """Counts of target units; ``raw`` yields (id, first_at), ``parsed`` yields id.
+
+    Trino inlines CTEs, so every input is referenced exactly once: the three id
+    sets are stacked with presence flags and grouped by id. A NULL id never
+    matches a target id (as with ``IN``), but still counts once in the target.
+    ``extra`` adds scalar ``(name, sql)`` columns after the main ones.
+    """
+    extra_sql = "".join(f",\n  ({sql}) AS {name}" for name, sql in extra)
     return f"""
-WITH d AS ({target}),
-r AS ({raw}),
-p AS ({parsed})
+WITH u AS (
+  SELECT id, 0 AS in_d, 1 AS in_r, 0 AS in_p, first_at FROM ({raw}) r
+  UNION ALL SELECT id, 1, 0, 0, NULL FROM ({target}) d
+  UNION ALL SELECT id, 0, 0, 1, NULL FROM ({parsed}) p
+),
+g AS (
+  SELECT id, max(in_d) AS in_d, max(in_r) AS in_r, max(in_p) AS in_p, max(first_at) AS first_at
+  FROM u GROUP BY id
+)
 SELECT
-  (SELECT count(*) FROM d) AS denominator,
-  (SELECT count(*) FROM r WHERE id IN (SELECT id FROM d)) AS raw,
-  (SELECT count(*) FROM p WHERE id IN (SELECT id FROM d)) AS parsed,
-  (SELECT count(*) FROM r WHERE first_at >= {week} AND id IN (SELECT id FROM d)) AS new_raw_7d,
-  ({proxy}) AS proxy_bytes_7d
+  count_if(in_d = 1) AS denominator,
+  count_if(in_d = 1 AND in_r = 1 AND id IS NOT NULL) AS raw,
+  count_if(in_d = 1 AND in_p = 1 AND id IS NOT NULL) AS parsed,
+  count_if(in_d = 1 AND in_r = 1 AND id IS NOT NULL AND first_at >= {week}) AS new_raw_7d,
+  ({proxy}) AS proxy_bytes_7d{extra_sql}
+FROM g
 """.strip()
 
 
@@ -75,12 +92,21 @@ def _whoscored_class_a_sql() -> str:
     return ", ".join(str(tid) for tid in sorted(CLASS_A_TOURNAMENT_IDS))
 
 
+# Seasons with any schedule row, as one comma-separated cell of the SofaScore row.
+SOFASCORE_SEASONS_SQL = (
+    "SELECT array_join(array_agg(DISTINCT CAST(CAST(season_id AS bigint) AS varchar)), ',') "
+    "FROM iceberg.bronze.sofascore_schedule "
+    "WHERE season_id IS NOT NULL"
+)
+
+
 @dataclass(frozen=True)
 class MainSource:
     name: str
     unit: str
     sql: str
     identity: str | None = None
+    extra_columns: tuple[str, ...] = ()
 
 
 MAIN_SOURCES = (
@@ -96,8 +122,10 @@ MAIN_SOURCES = (
             "FROM iceberg.bronze.sofascore_match_capture_status WHERE capture_complete",
             _proxy_runs("sofascore"),
             week=WEEK_ISO,
+            extra=(("season_ids", SOFASCORE_SEASONS_SQL),),
         ),
         identity="src_sofascore",
+        extra_columns=("season_ids",),
     ),
     MainSource(
         "FotMob", "завершённый матч",
@@ -121,9 +149,11 @@ MAIN_SOURCES = (
             f"WHERE CAST(status AS varchar) = '6' AND tournament_id IN ({_whoscored_class_a_sql()})",
             "SELECT CAST(game_id AS varchar) AS id, min(fetched_at) AS first_at "
             "FROM iceberg.bronze.whoscored_match_ingest_manifest WHERE raw_uri IS NOT NULL GROUP BY 1",
-            # Typed events of any batch: legacy top-5 history (before the raw
-            # store) is published Bronze too, though it has no raw to replay.
-            "SELECT DISTINCT CAST(game_id AS varchar) AS id FROM iceberg.bronze.whoscored_events",
+            # The 'success' manifest row is appended after the match datasets are
+            # published. On 2026-12-29 it matched DISTINCT game_id of
+            # whoscored_events (112 M rows) exactly within the target: 60 637 each.
+            "SELECT DISTINCT CAST(game_id AS varchar) AS id FROM iceberg.bronze.whoscored_match_ingest_manifest "
+            "WHERE state = 'success'",
             "SELECT sum(paid_bytes) FROM iceberg.bronze.whoscored_match_ingest_manifest "
             f"WHERE fetched_at >= {WEEK}",
         ),
@@ -148,13 +178,6 @@ MAIN_SOURCES = (
         ),
     ),
 )
-
-SOFASCORE_SEASONS_SQL = (
-    "SELECT DISTINCT CAST(CAST(season_id AS bigint) AS varchar) AS season_id "
-    "FROM iceberg.bronze.sofascore_schedule "
-    "WHERE season_id IS NOT NULL"
-)
-
 
 @dataclass(frozen=True)
 class SecondarySource:
@@ -199,7 +222,6 @@ def secondary_sql(source: SecondarySource) -> str:
 
 def all_sql() -> list[str]:
     statements = [source.sql for source in MAIN_SOURCES]
-    statements += [SOFASCORE_SEASONS_SQL]
     statements += [secondary_sql(source) for source in SECONDARY_SOURCES]
     return statements
 
@@ -342,52 +364,64 @@ def _is_missing_table_error(exc: Exception) -> bool:
     )
 
 
+def _collect_main(run, source: MainSource) -> tuple[dict, dict | None]:
+    """Return the snapshot item and the raw row (``None`` on error)."""
+    try:
+        row = _run_trino(run, source.sql, MAIN_COLUMNS + source.extra_columns, identity=source.identity)[0]
+    except Exception as exc:  # noqa: BLE001 - one source must not hide the rest
+        return {"unit": source.unit, "error": _error(exc)}, None
+    return {"unit": source.unit, **{k: _int(row[k]) for k in MAIN_COLUMNS}}, row
+
+
+def _secondary_item(run, source: SecondarySource) -> dict:
+    row = _run_trino(run, secondary_sql(source), SECONDARY_COLUMNS, identity=source.identity)[0]
+    return {"table": f"bronze.{source.table}", "scope_label": source.scope_label,
+            "rows": _int(row["rows"]), "scopes": _int(row["scopes"]),
+            "last_ingested_at": row["last_ingested_at"]}
+
+
+def _collect_secondary(run, source: SecondarySource) -> dict:
+    try:
+        return _secondary_item(run, source)
+    except Exception as exc:  # noqa: BLE001
+        if source.fallback is None or not _is_missing_table_error(exc):
+            return {"table": f"bronze.{source.table}", "scope_label": source.scope_label,
+                    "error": _error(exc)}
+    fb_table, fb_label, fb_expr = source.fallback
+    fb_source = SecondarySource(source.name, fb_table, fb_label, fb_expr, identity=source.identity)
+    try:
+        return _secondary_item(run, fb_source)
+    except Exception as fb_exc:  # noqa: BLE001
+        return {"table": f"bronze.{fb_table}", "scope_label": fb_label, "error": _error(fb_exc)}
+
+
 def collect_snapshot(run=host_trino, sofascore_snapshot: Path | None = SOFASCORE_SNAPSHOT,
-                     git_sha: str | None = None, now: datetime | None = None) -> dict:
+                     git_sha: str | None = None, now: datetime | None = None,
+                     workers: int = COLLECT_WORKERS) -> dict:
     now = now or datetime.now(timezone.utc)
     snapshot = {"generated_at": now.strftime("%Y-%m-%d %H:%M UTC"), "git_sha": git_sha,
                 "main": {}, "secondary": {}}
-    for source in MAIN_SOURCES:
-        try:
-            row = _run_trino(run, source.sql, MAIN_COLUMNS, identity=source.identity)[0]
-            snapshot["main"][source.name] = {"unit": source.unit, **{k: _int(row[k]) for k in MAIN_COLUMNS}}
-        except Exception as exc:  # noqa: BLE001 - one source must not hide the rest
-            snapshot["main"][source.name] = {"unit": source.unit, "error": _error(exc)}
-        if source.name == "SofaScore" and sofascore_snapshot and sofascore_snapshot.exists():
-            try:
-                expected = sofascore_snapshot_seasons(sofascore_snapshot)
-                seen = {
-                    row["season_id"]
-                    for row in _run_trino(run, SOFASCORE_SEASONS_SQL, ("season_id",), identity=source.identity)
-                }
-                snapshot["sofascore_seasons"] = {"snapshot": len(expected),
-                                                 "with_schedule": len(expected & seen)}
-            except Exception as exc:  # noqa: BLE001
-                snapshot["sofascore_seasons_error"] = _error(exc)
-    for source in SECONDARY_SOURCES:
-        base = {"table": f"bronze.{source.table}", "scope_label": source.scope_label}
-        try:
-            row = _run_trino(run, secondary_sql(source), SECONDARY_COLUMNS, identity=source.identity)[0]
-            snapshot["secondary"][source.name] = {**base, "rows": _int(row["rows"]),
-                                                  "scopes": _int(row["scopes"]),
-                                                  "last_ingested_at": row["last_ingested_at"]}
-        except Exception as exc:  # noqa: BLE001
-            if source.fallback is not None and _is_missing_table_error(exc):
-                fb_table, fb_label, fb_expr = source.fallback
-                fb_source = SecondarySource(
-                    source.name, fb_table, fb_label, fb_expr, identity=source.identity
-                )
-                fb_base = {"table": f"bronze.{fb_table}", "scope_label": fb_label}
+    # Each query is one trino-ro.sh subprocess; run sources side by side and
+    # keep the report order fixed. The slowest (SofaScore) is submitted first.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        main = [(source, pool.submit(_collect_main, run, source)) for source in MAIN_SOURCES]
+        secondary = [(source, pool.submit(_collect_secondary, run, source)) for source in SECONDARY_SOURCES]
+        for source, future in main:
+            item, row = future.result()
+            snapshot["main"][source.name] = item
+            if source.name == "SofaScore" and sofascore_snapshot and sofascore_snapshot.exists():
+                if row is None:
+                    snapshot["sofascore_seasons_error"] = item["error"]
+                    continue
                 try:
-                    row = _run_trino(run, secondary_sql(fb_source), SECONDARY_COLUMNS, identity=fb_source.identity)[0]
-                    snapshot["secondary"][source.name] = {**fb_base, "rows": _int(row["rows"]),
-                                                          "scopes": _int(row["scopes"]),
-                                                          "last_ingested_at": row["last_ingested_at"]}
-                    continue
-                except Exception as fb_exc:  # noqa: BLE001
-                    snapshot["secondary"][source.name] = {**fb_base, "error": _error(fb_exc)}
-                    continue
-            snapshot["secondary"][source.name] = {**base, "error": _error(exc)}
+                    expected = sofascore_snapshot_seasons(sofascore_snapshot)
+                    seen = set(filter(None, (row.get("season_ids") or "").split(",")))
+                    snapshot["sofascore_seasons"] = {"snapshot": len(expected),
+                                                     "with_schedule": len(expected & seen)}
+                except Exception as exc:  # noqa: BLE001
+                    snapshot["sofascore_seasons_error"] = _error(exc)
+        for source, future in secondary:
+            snapshot["secondary"][source.name] = future.result()
     return snapshot
 
 
