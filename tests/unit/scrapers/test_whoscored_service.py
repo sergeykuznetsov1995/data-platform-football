@@ -4711,6 +4711,25 @@ def test_xg_final_snapshot_is_not_downloaded_again(tmp_path):
     ]
 
 
+def test_xg_all_retained_scope_does_not_read_published_counts(tmp_path):
+    """A finished scope with every stage retained skips without the heavy
+    published-count scan (weekly OOM on the World Cup partition)."""
+    service, repo, now, prepared, fetched, _, version = _xg_service(
+        tmp_path, final=True
+    )
+    _xg_previous(repo, now, version, final=True, days_ago=40)
+
+    def heavy_scan(*_args, **_kwargs):
+        raise MemoryError("published partition scan must not run")
+
+    repo.published_stage_xg_counts = heavy_scan
+    result = service.sync_stage_feeds()
+    assert result.status == "success", result.errors
+    assert result.skipped == 1
+    assert result.metadata["stage_xg_retained"] == [700]
+    assert not prepared and not fetched and not repo.scope_snapshots
+
+
 def test_xg_mixed_refresh_keeps_skipped_stage_rows_and_original_timestamp(tmp_path):
     service, repo, now, prepared, fetched, _, version = _xg_service(
         tmp_path, stages=(700, 701)

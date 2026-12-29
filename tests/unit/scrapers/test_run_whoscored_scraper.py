@@ -1455,6 +1455,45 @@ def test_daily_stages_part_runs_only_the_stage_feeds(monkeypatch, tmp_path):
 
 
 @pytest.mark.unit
+def test_daily_stages_part_runs_active_scopes_first(monkeypatch, tmp_path):
+    # A large finished scope that fails must not cost the active seasons their
+    # weekly xG: active scopes run first, finished ones after them.
+    monkeypatch.setattr(
+        _Catalog,
+        "active_scopes",
+        lambda self, *, on=None: [
+            value for value in self._scopes.values() if value.is_active
+        ],
+    )
+    rc, report, service_cls, _ = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            "daily",
+            "--daily-part",
+            "stages",
+            "--skip-profiles",
+            "--weekly-gate",
+            MONDAY_MORNING_SLOT,
+            "--scope",
+            "ENG-Premier League=2526",
+            "--scope",
+            "INT-World Cup=2026",
+        ],
+    )
+
+    assert rc == 0, report
+    assert [item["scope"] for item in report["scopes"]] == [
+        "INT-World Cup=2026",
+        "ENG-Premier League=2526",
+    ]
+    assert [service.scope.scope.spec for service in service_cls.instances] == [
+        "INT-World Cup=2026",
+        "ENG-Premier League=2526",
+    ]
+
+
+@pytest.mark.unit
 def test_preview_retryable_does_not_block_matches_in_preview_first_daily_mode(
     monkeypatch, tmp_path
 ):

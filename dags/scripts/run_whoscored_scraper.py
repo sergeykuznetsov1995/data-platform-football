@@ -629,6 +629,23 @@ def _select_denominator_scopes(catalog: Any) -> list[tuple[RunnerScope, Any]]:
     return selected
 
 
+def _active_scopes_first(
+    selected: Sequence[tuple[RunnerScope, Any]], catalog: Any
+) -> list[tuple[RunnerScope, Any]]:
+    """Order active scopes first, keeping the spec order inside each group.
+
+    Weekly stage feeds of a finished season are rarely due, while one large
+    finished partition can stop the whole run.  Active seasons go first so
+    they get their weekly xG even when a later finished scope fails.
+    """
+    try:
+        active = {season.scope.spec for season in catalog.active_scopes()}
+    except Exception:  # noqa: BLE001 - ordering is best effort only
+        logger.warning("WhoScored stage order: catalog activity unavailable")
+        return list(selected)
+    return sorted(selected, key=lambda item: item[0].spec not in active)
+
+
 def _select_persisted_scopes(
     repository: Any,
     requested: Sequence[RunnerScope],
@@ -2591,6 +2608,8 @@ def _run_scoped_workflow(
                 )
             return _finish(report, args.output)
 
+        if args.command == "daily" and args.daily_part == "stages":
+            selected = _active_scopes_first(selected, catalog_snapshot)
         report = _new_report(args.command, [item[0] for item in selected])
         if args.command == "daily" and args.split_lanes == "true":
             report["match_lane"] = "current"

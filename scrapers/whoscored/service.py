@@ -2862,11 +2862,10 @@ class WhoScoredIngestService:
             checked_stages: list[int] = []
             now = datetime.now(timezone.utc)
             changed = False
-            published = self.repository.published_stage_xg_counts(
-                self.scope.competition_id,
-                self.scope.season_id,
-                stage_ids=stage_ids,
-            )
+            # Read published counts only once a stage is actually fetched: a
+            # finished scope whose stages are all retained must not scan its
+            # partition just to skip (weekly OOM on large finished partitions).
+            published: Optional[dict[tuple[int, str], int]] = None
             for stage in collected.stage_rows:
                 stage_id = int(stage["stage_id"])
                 key = str(stage_id)
@@ -3037,6 +3036,12 @@ class WhoScoredIngestService:
                         spool.rollback_stage()
                     raise
                 else:
+                    if published is None:
+                        published = self.repository.published_stage_xg_counts(
+                            self.scope.competition_id,
+                            self.scope.season_id,
+                            stage_ids=stage_ids,
+                        )
                     counts = {
                         category: {
                             "old": published.get((stage_id, category), 0),

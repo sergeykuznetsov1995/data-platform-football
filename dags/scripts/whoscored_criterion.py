@@ -197,6 +197,16 @@ WHERE (league, season) IN ({partitions})"""
 
 CONTENT_TABLES = ("whoscored_matches", "whoscored_events")
 
+# Weekly stage xG: last successful ``stages`` scope commit per partition.  An
+# active season re-checks its open stages every 7 days, so 8 days is one
+# missed Monday.  Warn-only: it never turns the DAG red.
+STAGE_XG_MAX_AGE_HOURS = 8 * 24
+STAGE_XG_FRESHNESS_SQL = """SELECT league, season, MAX(completed_at) AS refreshed_at
+FROM iceberg.bronze.whoscored_scope_ingest_manifest
+WHERE entity_group = 'stages' AND state = 'success'
+AND (league, season) IN ({partitions})
+GROUP BY league, season"""
+
 
 def _now_literal(now: datetime) -> str:
     if now.tzinfo is not None:
@@ -240,6 +250,10 @@ def render_content_freshness_sql(
     return CONTENT_FRESHNESS_SQL.replace("{table}", table).replace(
         "{partitions}", _partitions_sql(partitions)
     )
+
+
+def render_stage_xg_freshness_sql(partitions: Sequence[tuple[str, str]]) -> str:
+    return STAGE_XG_FRESHNESS_SQL.replace("{partitions}", _partitions_sql(partitions))
 
 
 def denominator_partitions(report: dict[str, Any]) -> list[tuple[str, str]]:
@@ -348,6 +362,35 @@ def stale_schedule_partitions(
     return older, absent
 
 
+def stale_stage_xg_partitions(
+    query: Callable[[str], Sequence[Sequence[Any]]],
+    partitions: Sequence[tuple[str, str]],
+    now: datetime,
+    inactive: Collection[tuple[str, str]] = frozenset(),
+) -> tuple[list[str], list[str], int]:
+    """Active denominator partitions failing the weekly xG rule.
+
+    Returns ``(older, absent, checked)``: ``older`` has a last successful
+    ``stages`` commit older than ``STAGE_XG_MAX_AGE_HOURS``; ``absent`` has
+    none.  A finished season keeps its final stage snapshot, so it is not
+    checked; ``checked`` counts the active partitions.
+    """
+    active = [p for p in partitions if p not in set(inactive)]
+    if not active:
+        return [], [], 0
+    rows = query(render_stage_xg_freshness_sql(active))
+    refreshed = {(str(row[0]), str(row[1])): row[2] for row in rows}
+    older = []
+    absent = []
+    for league, season in active:
+        age = _age_hours(refreshed.get((league, season)), now)
+        if age is None:
+            absent.append(f"{league}={season}")
+        elif age > STAGE_XG_MAX_AGE_HOURS:
+            older.append(f"{league}={season} ({age / 24:.0f}d)")
+    return older, absent, len(active)
+
+
 def content_age_hours(
     query: Callable[[str], Sequence[Sequence[Any]]],
     table: str,
@@ -368,6 +411,8 @@ __all__ = [
     "OVERDUE_SQL",
     "SCHEDULE_FRESHNESS_SQL",
     "SCHEDULE_MAX_AGE_HOURS",
+    "STAGE_XG_FRESHNESS_SQL",
+    "STAGE_XG_MAX_AGE_HOURS",
     "TARGET_PCT",
     "WINDOW_DAYS",
     "DayResult",
@@ -381,5 +426,7 @@ __all__ = [
     "render_missed_sql",
     "render_overdue_sql",
     "render_schedule_freshness_sql",
+    "render_stage_xg_freshness_sql",
     "stale_schedule_partitions",
+    "stale_stage_xg_partitions",
 ]
