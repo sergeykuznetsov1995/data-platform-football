@@ -8,14 +8,17 @@ transport cannot compute one — it has to come from a browser.  The client keep
 ``3.<issued unix time>.<g|s>.<id>.<signature>`` for one day (``g``) or seven
 days (``s``).
 
-:class:`TurnstilePassProvider` runs the project's Camoufox engine — the one
-SofaScore and FBref already pass Turnstile with — once per pass lifetime and
-keeps the cookie in an atomic JSON state file shared by every process of the
-contour.  A refresh holds a file lock, so one browser runs at a time, and a
-failed solve is not repeated before its backoff has passed.
+:class:`TurnstilePassProvider` earns one pass per lifetime with plain Chromium
+and no automation protocol, the same way FBref's warm-up does (#2877).  On
+2026-12-29 the site rejected the Camoufox/Playwright solver
+(:func:`solve_with_camoufox`) with ``challenge_failed`` while that plain
+browser was accepted.  The cookie is kept in an atomic JSON state file shared
+by every process of the contour.  A refresh holds a file lock, so one browser
+runs at a time, and a failed solve is not repeated before its backoff has
+passed.
 
-The browser imports stay inside :func:`solve_with_camoufox`, so importing this
-module costs nothing for DAG parsing and offline replay.
+The browser imports stay inside the solve functions, so importing this module
+costs nothing for DAG parsing and offline replay.
 """
 
 from __future__ import annotations
@@ -349,6 +352,264 @@ def solve_with_camoufox(
     return issued
 
 
+# Same flags as FBref's plain-Chromium warm-up.  No debugging port and no
+# automation protocol: the site treats those as a remote control and refuses
+# the checkbox.  Kept equal to ``chromium_warmup.CHROMIUM_ARGS``.
+_PLAIN_CHROMIUM_ARGS = (
+    "--no-sandbox",
+    "--disable-gpu-sandbox",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--password-store=basic",
+    "--use-angle=gl",
+    "--ignore-gpu-blocklist",
+    "--disable-dev-shm-usage",
+    "--disable-features=TranslateUI",
+)
+_CHROMIUM_WINDOW = (1280, 800)
+_CHROMIUM_SCREEN = (1920, 1080)
+_CHROMIUM_SOLVE_TIMEOUT_SECONDS = 80.0
+_CHROMIUM_COOKIE_WAIT_SECONDS = 25.0
+_CHROMIUM_SETTLE_SECONDS = 3.0
+_CHROMIUM_CLICK_ATTEMPTS = 2
+_CHROMIUM_POLL_SECONDS = 1.5
+
+
+def _cookie_paths(profile: str) -> tuple:
+    """Where Chromium writes the site's cookies, old layout and current one."""
+
+    return (
+        os.path.join(profile, "Default", "Cookies"),
+        os.path.join(profile, "Default", "Network", "Cookies"),
+    )
+
+
+def _cookie_file_with(profile: str, present) -> Optional[str]:
+    for path in _cookie_paths(profile):
+        try:
+            found = present(path, TURNSTILE_COOKIE_NAME)
+        except Exception:
+            found = False
+        if found:
+            return path
+    return None
+
+
+def _stop_plain_browser(browser) -> None:
+    """Ask the browser to exit so it flushes its cookie file, then kill it."""
+
+    if browser is None:
+        return
+    try:
+        running = browser.poll() is None
+    except Exception:
+        running = True
+    if not running:
+        return
+    try:
+        browser.terminate()
+        browser.wait(timeout=12)
+    except Exception:
+        killer = getattr(browser, "kill", None)
+        if not callable(killer):
+            return
+        try:
+            killer()
+            browser.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def solve_with_chromium(
+    *,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    timeout_seconds: float = _CHROMIUM_SOLVE_TIMEOUT_SECONDS,
+    cookie_wait_seconds: float = _CHROMIUM_COOKIE_WAIT_SECONDS,
+    settle_seconds: float = _CHROMIUM_SETTLE_SECONDS,
+    click_attempts: int = _CHROMIUM_CLICK_ATTEMPTS,
+    poll_seconds: float = _CHROMIUM_POLL_SECONDS,
+    chromium: Optional[str] = None,
+    display_factory: Optional[Callable[[], object]] = None,
+    screen_factory: Optional[Callable[[str], object]] = None,
+    popen: Optional[Callable[..., object]] = None,
+    cookie_present_fn: Optional[Callable[[str, str], bool]] = None,
+    cookie_reader: Optional[Callable[[str], dict]] = None,
+    checkbox_finder: Optional[Callable[[object], Optional[tuple]]] = None,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> TurnstilePass:
+    """Earn one pass by opening the homepage in plain Chromium.
+
+    Nothing attaches to the browser.  The checkbox is read off the screen and
+    clicked through the X server, and the cookie is read from Chromium's own
+    file after the process has been asked to exit.  Callers that only need a
+    different browser pass the pieces in; the contour uses the defaults.
+    """
+
+    if cancel_check is not None and cancel_check():
+        raise TurnstileSolveError("cancelled")
+    memory = available_memory_bytes()
+    if memory is not None and memory < MIN_AVAILABLE_MEMORY_BYTES:
+        raise TurnstileSolveError("low_memory", f"MemAvailable={int(memory)}")
+
+    import shutil
+    import subprocess
+
+    if (
+        chromium is None
+        or display_factory is None
+        or screen_factory is None
+        or cookie_present_fn is None
+        or cookie_reader is None
+        or checkbox_finder is None
+    ):
+        from scrapers.fbref.camoufox_fetch import NativeInputScreen
+        from scrapers.fbref.chromium_warmup import (
+            CHROMIUM_EXECUTABLE,
+            XScreen,
+            checkbox_center,
+            cookie_present,
+            read_cookie_file,
+        )
+
+        chromium = chromium or CHROMIUM_EXECUTABLE
+        display_factory = display_factory or (lambda: NativeInputScreen(size=_CHROMIUM_SCREEN))
+        screen_factory = screen_factory or XScreen
+        cookie_present_fn = cookie_present_fn or cookie_present
+        cookie_reader = cookie_reader or read_cookie_file
+        checkbox_finder = checkbox_finder or checkbox_center
+    if not os.path.isfile(chromium) and shutil.which(chromium) is None:
+        raise TurnstileSolveError("browser_unavailable", chromium)
+    popen = popen or subprocess.Popen
+
+    display = None
+    screen = None
+    browser = None
+    home = None
+    profile: Optional[str] = None
+    clicks = 0
+    value: Optional[str] = None
+    try:
+        assert display_factory is not None and screen_factory is not None
+        assert cookie_present_fn is not None and cookie_reader is not None
+        assert checkbox_finder is not None
+        display = display_factory()
+        display_name = display.start()
+        # The image seals /home/airflow.  Keep the profile on the writable temp dir.
+        home = tempfile.TemporaryDirectory(prefix="fotmob-chromium-home-", dir="/tmp")
+        profile = os.path.join(home.name, "profile")
+        os.mkdir(profile, mode=0o700)
+        cache = os.path.join(home.name, ".cache")
+        os.mkdir(cache, mode=0o700)
+        screen = screen_factory(display_name)
+        env = dict(os.environ)
+        env.update(
+            HOME=home.name,
+            XDG_CACHE_HOME=cache,
+            DISPLAY=display_name,
+            TZ="UTC",
+        )
+        browser = popen(
+            [
+                chromium,
+                *_PLAIN_CHROMIUM_ARGS,
+                "--user-data-dir=" + profile,
+                "--window-size=%d,%d" % _CHROMIUM_WINDOW,
+                "--window-position=0,0",
+                "--lang=en-US",
+                MAS_HOMEPAGE_URL,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            cwd=home.name,
+        )
+        started = monotonic()
+        center = None
+        seen_at: Optional[float] = None
+        while monotonic() - started < timeout_seconds:
+            if cancel_check is not None and cancel_check():
+                raise TurnstileSolveError("cancelled")
+            sleep(poll_seconds)
+            if browser.poll() is not None:
+                raise TurnstileSolveError("browser_failed", "exited")
+            if _cookie_file_with(profile, cookie_present_fn) is not None:
+                break
+            found = checkbox_finder(screen.grab())
+            if found is None:
+                center = None
+                seen_at = None
+                continue
+            if found != center:
+                center = found
+                seen_at = monotonic()
+                continue
+            if (
+                clicks >= click_attempts
+                or seen_at is None
+                or monotonic() - seen_at < settle_seconds
+            ):
+                continue
+            screen.click(found[0], found[1])
+            clicks += 1
+            # Do not hammer the same settled box on the next poll.
+            seen_at = monotonic()
+        else:
+            # The checkbox wait ended.  Chromium may still be flushing the cookie.
+            deadline = monotonic() + cookie_wait_seconds
+            while monotonic() < deadline:
+                if cancel_check is not None and cancel_check():
+                    raise TurnstileSolveError("cancelled")
+                if _cookie_file_with(profile, cookie_present_fn) is not None:
+                    break
+                sleep(poll_seconds)
+    except TurnstileSolveError:
+        raise
+    except Exception as exc:
+        raise TurnstileSolveError("browser_failed", type(exc).__name__) from exc
+    finally:
+        _stop_plain_browser(browser)
+        if profile is not None and cookie_reader is not None and cookie_present_fn is not None:
+            path = _cookie_file_with(profile, cookie_present_fn)
+            if path is not None:
+                try:
+                    found_cookies = cookie_reader(path)
+                except Exception:
+                    found_cookies = None
+                if isinstance(found_cookies, dict):
+                    raw = found_cookies.get(TURNSTILE_COOKIE_NAME)
+                    if isinstance(raw, str):
+                        value = raw
+        if screen is not None:
+            closer = getattr(screen, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if home is not None:
+            try:
+                home.cleanup()
+            except Exception:
+                pass
+        if display is not None:
+            stopper = getattr(display, "stop", None)
+            if callable(stopper):
+                try:
+                    stopper()
+                except Exception:
+                    pass
+
+    # ``finally`` stops the browser first, which is what flushes the cookie file.
+    if not isinstance(value, str):
+        reason = "challenge_failed" if clicks else "timeout"
+        raise TurnstileSolveError(reason, f"clicks={clicks}")
+    issued = pass_from_cookie(value)
+    if issued is None:
+        raise TurnstileSolveError("unexpected_cookie")
+    return issued
+
+
 class TurnstilePassProvider:
     """One stored pass for every worker of the contour, refreshed on demand."""
 
@@ -356,7 +617,7 @@ class TurnstilePassProvider:
         self,
         state_path: Optional[os.PathLike] = None,
         *,
-        solve: Callable[..., TurnstilePass] = solve_with_camoufox,
+        solve: Callable[..., TurnstilePass] = solve_with_chromium,
         clock: Callable[[], datetime] = _utc_now,
         expiry_margin_seconds: float = EXPIRY_MARGIN_SECONDS,
         failure_backoff_seconds: float = FAILURE_BACKOFF_SECONDS,
