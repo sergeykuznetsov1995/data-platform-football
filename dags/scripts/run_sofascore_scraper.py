@@ -3332,9 +3332,19 @@ _SEASON_FIELD_TABLES = (
 
 
 def _publish_normalized_season_fields(scraper, results, materialized) -> None:
-    """Publish the non-empty #1367 season datasets inside the writer lock."""
+    """Publish the non-empty #1367 season datasets inside the writer lock.
+
+    A replace guard refusal of one season-field table (the source shrank its
+    ``rounds`` list below 90% of the stored partition) keeps that partition
+    untouched and skips only this table: the payload stays in raw for an
+    owner-approved replay, the refusal is recorded in
+    ``season_field_guard_rejects`` of the phase report, and the season commit
+    continues so the match phase of the scope is not blocked forever.
+    """
 
     import pandas as pd
+
+    from scrapers.base.base_scraper import ReplaceGuardError
 
     for counter, table_name, entity, key_columns in _SEASON_FIELD_TABLES:
         rows = getattr(materialized, counter)
@@ -3351,13 +3361,24 @@ def _publish_normalized_season_fields(scraper, results, materialized) -> None:
                 "replace_partitions": ["league", "season"],
                 "min_replace_ratio": 0.9,
             }
-        path = _save_publication(
-            scraper, results,
-            df=frame,
-            table_name=table_name,
-            partition_cols=["league", "season"],
-            **save_kwargs,
-        )
+        try:
+            path = _save_publication(
+                scraper, results,
+                df=frame,
+                table_name=table_name,
+                partition_cols=["league", "season"],
+                **save_kwargs,
+            )
+        except ReplaceGuardError as exc:
+            reason = f"{REPLACE_GUARD_MARKER}: {exc}"
+            logger.warning(
+                "season field table %s kept unchanged, write skipped: %s",
+                table_name, reason,
+            )
+            results.setdefault("season_field_guard_rejects", []).append(
+                {"table": table_name, "rows": len(frame), "reason": reason}
+            )
+            continue
         results["tables"].append(path)
         results[counter] = len(frame)
 
@@ -3406,7 +3427,17 @@ def _write_results(path: str, payload: dict) -> None:
             )
 
             summary = summarize_result_traffic("sofascore", traffic)
-            log_traffic_summary(summary)
+            if summary.get("total_mb") is None:
+                # The capture engine reports paid lease bytes, not the
+                # decoded-body counter this summary line totals, so UNKNOWN
+                # is the normal answer for this producer, not an error.
+                logger.info(
+                    "PROXY_TRAFFIC source=sofascore total=UNKNOWN "
+                    "(decoded-body bytes not reported; paid_proxy_bytes=%s)",
+                    traffic.get("paid_proxy_bytes"),
+                )
+            else:
+                log_traffic_summary(summary)
             from scrapers.sofascore.iceberg_writer import use_pyiceberg_bronze_writer
 
             if (
