@@ -23,6 +23,8 @@ from urllib.parse import urlparse
 
 from pyarrow import fs
 
+from scrapers.base.safe_raw import validate_path_segment
+
 
 RAW_MANIFEST_VERSION = "sofascore-raw-v1"
 FETCHER_VERSION = "sofascore-capture-engine-v1"
@@ -168,7 +170,13 @@ class RawPayloadStore:
         )
 
     def _path(self, relative: str) -> str:
-        return str(PurePosixPath(self.root) / relative)
+        # Keys are built from digests and encoded components; reject any
+        # empty, '.', '..' or control-character segment before joining.
+        segments = [
+            validate_path_segment(part, name="raw key segment")
+            for part in relative.split("/")
+        ]
+        return str(PurePosixPath(self.root).joinpath(*segments))
 
     def _exists(self, relative: str) -> bool:
         return self.filesystem.get_file_info(self._path(relative)).type != fs.FileType.NotFound

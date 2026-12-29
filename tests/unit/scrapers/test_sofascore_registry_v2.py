@@ -919,6 +919,29 @@ def test_prepare_review_snapshots_source_state_and_blocks_broken_links(tmp_path)
 
 
 @pytest.mark.unit
+def test_prepare_review_failed_write_keeps_the_previous_review_file(tmp_path, monkeypatch):
+    module = _cli()
+    path = _registry_fixture(tmp_path)
+    output = tmp_path / "review.json"
+    output.write_text('{"approvals": ["previous draft"]}\n', encoding="utf-8")
+    args = ["--registry", str(path), "prepare-review", "--tournament-ids", "8", "--output", str(output)]
+
+    def crash(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module.atomic_write_text.__globals__["os"], "replace", crash)
+    with pytest.raises(OSError, match="disk full"):
+        module.main(args)
+    # A crash mid-write leaves the old draft whole and no temporary file behind.
+    assert output.read_text(encoding="utf-8") == '{"approvals": ["previous draft"]}\n'
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".review.json")] == []
+
+    monkeypatch.undo()
+    assert module.main(args) == 0
+    assert [row["tournament_id"] for row in json.loads(output.read_text())["approvals"]] == [8]
+
+
+@pytest.mark.unit
 def test_prepare_review_blocks_a_canonical_id_outside_competitions(tmp_path):
     module = _cli()
     path = _registry_fixture(tmp_path)
