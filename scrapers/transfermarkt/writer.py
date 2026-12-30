@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import numbers
 import os
 import re
 import time  # noqa: F401 — donor tests patch the shared time module through here
@@ -1941,9 +1942,6 @@ _ROW_TIMESTAMP_COLUMNS = frozenset({"fetched_at", "observed_at", "_ingested_at",
 
 def _cell(column: str, value: Any) -> Any:
     """Store-independent value for one frame cell (matches transfermarkt_current_write._cell)."""
-    import numbers
-    from datetime import date
-
     import pandas as pd
 
     if value is None:

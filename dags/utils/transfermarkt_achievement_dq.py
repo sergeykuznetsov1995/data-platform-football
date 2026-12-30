@@ -140,6 +140,9 @@ def count_achievement_reconciliation_violations(
         if str(receipt.get("source_capture_id") or "") != str(capture_id or ""):
             violations += 1
             continue
+        if str(receipt.get("observation_status") or "") != str(r_status or ""):
+            violations += 1
+            continue
         expected_rows = int(receipt.get("row_count") or 0)
         actual_rows = physical_counts[(str(r_type), str(r_id), str(capture_id))]
         if r_status == "observed_empty":

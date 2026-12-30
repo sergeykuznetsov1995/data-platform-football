@@ -187,6 +187,65 @@ def test_post_season_proof_and_universe_use_pyiceberg_zero_trino(tmp_path):
     ]
 
 
+def test_post_season_proof_uses_canonical_promoted_snapshot_only(tmp_path):
+    import json
+    import pyarrow as pa
+    from dags.utils import transfermarkt_registry_publish as reg_pub
+    from scrapers.base.pyiceberg_writer import WriteSpec
+
+    py_writer = make_pyiceberg_writer(tmp_path, "ach_post_season")
+    py_writer.ensure_table(
+        "ops", "transfermarkt_registry_state_v2", reg_pub.registry_state_arrow_schema(),
+    )
+    py_writer.commit_batch(
+        [{
+            "state_key": "canonical",
+            "registry_snapshot_id": "snap-promoted",
+            "source_hash": "a" * 64,
+            "competition_count": 1,
+            "edition_count": 2,
+            "unknown_active_count": 0,
+            "status": "promoted",
+            "revision": 1,
+            "promoted_at": NOW.replace(tzinfo=None),
+        }],
+        WriteSpec(
+            database="ops", table="transfermarkt_registry_state_v2", mode="append",
+            natural_key=("state_key",), scope_filter={}, source="transfermarkt",
+        ),
+    )
+    py_writer.ensure_table(
+        "bronze",
+        "transfermarkt_competition_editions",
+        pa.schema([
+            pa.field("competition_id", pa.string()),
+            pa.field("edition_id", pa.string()),
+            pa.field("registry_snapshot_id", pa.string()),
+            pa.field("current", pa.bool_()),
+            pa.field("end_date", pa.string()),
+        ]),
+    )
+    py_writer.commit_batch(
+        [
+            {"competition_id": "GB1", "edition_id": "2025", "registry_snapshot_id": "snap-promoted", "current": False, "end_date": "2026-05-30"},
+            {"competition_id": "GB1", "edition_id": "2026", "registry_snapshot_id": "snap-promoted", "current": True, "end_date": "2027-05-30"},
+            {"competition_id": "ES1", "edition_id": "2025", "registry_snapshot_id": "snap-unpromoted", "current": False, "end_date": "2026-06-15"},
+            {"competition_id": "ES1", "edition_id": "2026", "registry_snapshot_id": "snap-unpromoted", "current": True, "end_date": "2027-06-15"},
+        ],
+        WriteSpec(
+            database="bronze", table="transfermarkt_competition_editions", mode="append",
+            natural_key=("competition_id", "edition_id", "registry_snapshot_id"), scope_filter={}, source="transfermarkt",
+        ),
+    )
+
+    proof = runner.post_season_proof(py_writer, today=NOW)
+    assert proof is not None
+    parsed = json.loads(proof)
+    assert parsed["competition_id"] == "GB1"
+    assert parsed["edition_id"] == "2025"
+    assert parsed["registry_snapshot_id"] == "snap-promoted"
+
+
 def test_runtime_refuses_unmetered_execution():
     with pytest.raises(ValueError, match="TM_REQUIRE_METERED_PROXY"):
         runner._require_metered_proxy_environment({})

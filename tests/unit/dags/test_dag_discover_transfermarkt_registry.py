@@ -524,8 +524,6 @@ def _write_registry_policy(tmp_path: Path, **overrides) -> tuple[Path, str]:
             "iceberg.bronze.transfermarkt_competition_editions",
             "iceberg.bronze.transfermarkt_competitions",
             "iceberg.ops.transfermarkt_registry_state_v2",
-            "iceberg.silver.transfermarkt_competition_editions_v2",
-            "iceberg.silver.transfermarkt_competitions_v2",
         ],
     }
     value.update(overrides)

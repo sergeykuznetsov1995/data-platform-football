@@ -148,15 +148,48 @@ def post_season_proof(py_writer: Any, *, today: datetime) -> str | None:
         )
 
     try:
-        editions = py_writer.scan_keys(
-            "bronze",
-            "transfermarkt_competition_editions",
-            ("competition_id", "edition_id", "registry_snapshot_id", "current", "end_date"),
+        state_rows = py_writer.scan_keys(
+            "ops",
+            "transfermarkt_registry_state_v2",
+            ("state_key", "status", "unknown_active_count", "registry_snapshot_id"),
+            scope_filter={"state_key": "canonical", "status": "promoted"},
         ).to_pylist()
     except Exception as exc:
         if not is_missing_iceberg_table_error(exc):
             raise
-        editions = []
+        return None
+    if len(state_rows) != 1 or int(state_rows[0].get("unknown_active_count") or 0) != 0:
+        return None
+    promoted_snapshot_id = str(state_rows[0].get("registry_snapshot_id") or "")
+    if not promoted_snapshot_id:
+        return None
+
+    try:
+        raw_editions = py_writer.scan_keys(
+            "bronze",
+            "transfermarkt_competition_editions",
+            ("competition_id", "edition_id", "registry_snapshot_id", "current", "end_date"),
+            scope_filter={"registry_snapshot_id": promoted_snapshot_id},
+        ).to_pylist()
+    except Exception as exc:
+        if not is_missing_iceberg_table_error(exc):
+            raise
+        raw_editions = []
+    deduped: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in raw_editions:
+        key = (str(row.get("competition_id") or ""), str(row.get("edition_id") or ""))
+        if not all(key):
+            continue
+        prev = deduped.get(key)
+        if prev is None or (
+            str(row.get("end_date") or ""),
+            bool(row.get("current")),
+        ) > (
+            str(prev.get("end_date") or ""),
+            bool(prev.get("current")),
+        ):
+            deduped[key] = row
+    editions = list(deduped.values())
     current_comps = {
         str(r["competition_id"]) for r in editions if bool(r.get("current"))
     }

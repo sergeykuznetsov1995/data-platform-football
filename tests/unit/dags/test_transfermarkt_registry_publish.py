@@ -312,3 +312,37 @@ def test_a6_report_flags_only_live_pokal_disagreements():
         'checked': 1,
         'mismatches': [{'competition_id': 'C1', 'denominator': 2025, 'regulation': 2026}],
     }
+
+
+@pytest.mark.parametrize('bad_rev', [-1, True, False, '1'])
+def test_registry_state_rejects_invalid_revision(bad_rev):
+    row = _prev_state()
+    row['revision'] = bad_rev
+    with pytest.raises(publish.RegistryCasError, match='non-negative integer'):
+        publish.RegistryState.from_mapping(row)
+
+
+def test_initial_publish_readback_failure_leaves_canonical_absent(tmp_path, monkeypatch):
+    py_writer = make_pyiceberg_writer(tmp_path, 'reg_init_rollback')
+    comps = [_comp_row('GB1'), _comp_row('ES1', c_status='excluded')]
+    eds = [
+        _ed_row('GB1', '2025', current=True, season='2526'),
+        _ed_row('GB1', '2024', current=False, season='2425'),
+        _ed_row('ES1', '2025', current=True, season='2526'),
+    ]
+    _seed_bronze(py_writer, comps, eds, prev_state=None)
+    manifest, mhash = _manifest(previous_snapshot_id=None)
+
+    monkeypatch.setattr(publish, '_assert_readback', lambda *a, **kw: (_ for _ in ()).throw(publish.RegistryCasError('transient')))
+    with pytest.raises(publish.RegistryCasError, match='transient'):
+        publish.publish_registry(
+            manifest,
+            manifest_hash=mhash,
+            snapshot_id=SNAPSHOT_ID,
+            competition_count=2,
+            edition_count=3,
+            expected_revision=0,
+            apply=True,
+            py_writer=py_writer,
+        )
+    assert publish.read_canonical_registry_state(py_writer) is None

@@ -203,15 +203,17 @@ def _dedup_rows(
     key_fields: tuple[str, ...],
 ) -> list[dict[str, Any]]:
     best: dict[tuple[str, ...], tuple[tuple[float, float, str, str], dict[str, Any]]] = {}
+    unkeyed: list[dict[str, Any]] = []
     for raw in rows:
         if any(raw.get(field) is None for field in key_fields):
+            unkeyed.append(dict(raw))
             continue
         key = tuple(str(raw[field]) for field in key_fields)
         rank = _dedup_rank(raw)
         current = best.get(key)
         if current is None or rank > current[0]:
             best[key] = (rank, dict(raw))
-    return [entry[1] for entry in best.values()]
+    return [entry[1] for entry in best.values()] + unkeyed
 
 
 @dataclass(frozen=True)
@@ -231,6 +233,11 @@ class RegistryState:
         missing = [field for field in _STATE_COLUMNS if field not in value]
         if missing:
             raise RegistryCasError(f'registry state is missing fields: {missing}')
+        raw_rev = value['revision']
+        if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 0:
+            raise RegistryCasError(
+                'registry state revision must be a non-negative integer'
+            )
         return cls(
             state_key=str(value['state_key']),
             registry_snapshot_id=str(value['registry_snapshot_id'] or ''),
@@ -239,7 +246,7 @@ class RegistryState:
             edition_count=int(value['edition_count'] or 0),
             unknown_active_count=int(value['unknown_active_count'] or 0),
             status=str(value['status'] or ''),
-            revision=int(value['revision']),
+            revision=raw_rev,
             promoted_at=_as_utc_aware(value.get('promoted_at')),
         )
 
@@ -884,17 +891,7 @@ def publish_registry(
                 comp_tbl_obj = writer.load_table(state_db, state_tbl)
                 comp_now = _naive_utc()
                 if snapshot_previous is None:
-                    rollback_canonical = _state_row_dict(
-                        'canonical',
-                        registry_snapshot_id='',
-                        source_hash='',
-                        competition_count=0,
-                        edition_count=0,
-                        unknown_active_count=0,
-                        status='uninitialized',
-                        revision=plan.promoted_revision + 1,
-                        promoted_at=comp_now,
-                    )
+                    rollback_rows = list(history_rows)
                 else:
                     rollback_canonical = _state_row_dict(
                         'canonical',
@@ -907,7 +904,8 @@ def publish_registry(
                         revision=plan.promoted_revision + 1,
                         promoted_at=snapshot_previous.promoted_at or comp_now,
                     )
-                _overwrite_state_rows(comp_tbl_obj, [*history_rows, rollback_canonical])
+                    rollback_rows = [*history_rows, rollback_canonical]
+                _overwrite_state_rows(comp_tbl_obj, rollback_rows)
             except Exception as rollback_exc:
                 raise RegistryCasError(
                     'registry publication failed after CAS and automatic '

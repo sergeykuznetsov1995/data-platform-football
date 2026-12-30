@@ -10,9 +10,9 @@ committed standing policy's ``scaling`` block.
 The paid discovery and its two Bronze writes run in one proxy-only process.
 Silver publication is a separate boundary: the exact discovery manifest is
 validated and rendered into a side-effect-free publication plan first, then a
-third one-shot approval is consumed immediately before the Trino connection is
+third one-shot approval is consumed immediately before the PyIceberg writer is
 opened.  An unknown or conflicting active classification therefore cannot
-reach Silver or advance the canonical registry CAS pointer.
+advance the canonical registry CAS pointer.
 """
 
 from __future__ import annotations
@@ -722,6 +722,10 @@ def _read_canonical_registry_state(py_writer) -> tuple[int, datetime | None]:
     state = registry_publish.read_canonical_registry_state(py_writer)
     if state is None:
         return 0, None
+    if state.revision < 0 or state.promoted_at is None:
+        raise AirflowException(
+            "canonical registry state has invalid revision or missing promoted_at"
+        )
     return state.revision, state.promoted_at
 
 
@@ -1068,9 +1072,9 @@ def _publish_registry(
 
     connection = None
     try:
-        # Re-render from disk after approval consumption. A deployment or SQL
-        # edit between planning and execution invalidates the packet before a
-        # Trino connection can be opened.
+        # Re-render from disk after approval consumption. A deployment edit
+        # between planning and execution invalidates the packet before the
+        # PyIceberg writer is opened.
         revalidated = publish_fn(
             manifest,
             manifest_hash=manifest_hash,
@@ -1133,7 +1137,9 @@ def _publish_registry(
         raise
     finally:
         if connection is not None:
-            connection.close()
+            close_fn = getattr(connection, "close", None)
+            if callable(close_fn):
+                close_fn()
 
 
 def _build_dag(dag_id: str, *, manual: bool = False):
