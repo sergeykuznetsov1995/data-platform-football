@@ -191,3 +191,46 @@ def test_python_rejects_singleton_partitions(monkeypatch):
         ('s3://a', 10, 0, 'p1', 'p2'), ('s3://b', 10, 0, 'p2', 'p2')])
     with pytest.raises(RuntimeError, match='partition selection'):
         Metadata().probe()
+
+
+def test_many_two_file_partitions_are_capped_per_portion_and_advance_cursor():
+    metadata = Metadata(partitions=100, files=2, size=10)
+    first = metadata.probe()
+    assert len(first.candidates) == 64
+    assert first.next_partition_cursor == 'p031'
+    seen_partitions = []
+    portion_sizes = []
+    cursor = None
+    for _ in range(4):
+        probe = metadata.probe(partition_cursor=cursor)
+        parts = sorted({path.split('/')[2] for path, _ in probe.candidates})
+        assert len(parts) <= maintenance.COMPACTION_MAX_PARTITIONS_PER_PORTION
+        portion_sizes.append(len(parts))
+        seen_partitions.extend(parts)
+        cursor = probe.next_partition_cursor
+        metadata.db.executemany(
+            "DELETE FROM files WHERE partition = ?",
+            [(part,) for part in parts],
+        )
+    assert portion_sizes == [32, 32, 32, 4]
+    assert len(seen_partitions) == 100
+    assert len(set(seen_partitions)) == 100
+    assert cursor == 'p099'
+    assert metadata.probe().candidates == ()
+
+
+def test_python_rejects_excess_distinct_partitions(monkeypatch):
+    rows = [
+        (f's3://p{p:03}/{f}', 10, 0, f'p{p:03}', 'p032')
+        for p in range(maintenance.COMPACTION_MAX_PARTITIONS_PER_PORTION + 1)
+        for f in range(2)
+    ]
+    monkeypatch.setattr(maintenance, '_run_multi_partition_probe', lambda *a, **kw: rows)
+    with pytest.raises(RuntimeError, match='SQL bounds'):
+        Metadata().probe()
+
+
+@pytest.mark.parametrize('bad', [0, -1, True, 33])
+def test_invalid_max_partitions_rejected(bad):
+    with pytest.raises(ValueError, match='max_partitions'):
+        Metadata().probe(max_partitions=bad)
