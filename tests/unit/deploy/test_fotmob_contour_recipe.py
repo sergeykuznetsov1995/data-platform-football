@@ -216,7 +216,7 @@ def test_compose_pins_the_live_contour_shape() -> None:
     assert set(scheduler["networks"]) == {"default", "dp-storage"}
     assert "dp-backend" not in cfg["networks"], "alias postgres общей Airflow-БД — риск двойного scheduler'а"
     assert scheduler["deploy"]["resources"]["limits"]["memory"] == "10G"
-    assert services["airflow-metadb"]["deploy"]["resources"]["limits"]["memory"] == "512M"
+    assert services["airflow-metadb"]["deploy"]["resources"]["limits"]["memory"] == "768M"
     assert services["airflow-webserver"]["profiles"] == ["ui"]
     assert cfg["volumes"]["fm_airflow_pgdata"]["name"] == "fotmob_airflow_pgdata"
 

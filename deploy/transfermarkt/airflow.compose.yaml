@@ -160,6 +160,7 @@ services:
           memory: 512M
         reservations:
           memory: 128M
+    memswap_limit: 512M
 
   airflow-init:
     <<: *tm-airflow-common
@@ -186,6 +187,11 @@ services:
     depends_on:
       airflow-metadb:
         condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    memswap_limit: 2G
 
   airflow-scheduler:
     <<: *tm-airflow-common
@@ -204,9 +210,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 10G
+          memory: 5G
         reservations:
           memory: 1G
+    memswap_limit: 6G
 
   # Опциональный UI для приёмки: ... --profile ui up -d --no-deps airflow-webserver;
   # http://127.0.0.1:8084
@@ -234,6 +241,7 @@ services:
       resources:
         limits:
           memory: 2G
+    memswap_limit: 2G
 
 volumes:
   tm_airflow_pgdata:

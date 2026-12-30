@@ -110,6 +110,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 12
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 128M
+    memswap_limit: 512M
 
   # Только схема metadb и пулы = pools.json (импорт + удаление пулов, которых нет в коде, кроме
   # default_pool); паузы DAG и прочее не трогает.
@@ -139,6 +146,11 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    memswap_limit: 2G
 
   airflow-scheduler:
     <<: *espn-live-common
@@ -153,9 +165,10 @@ services:
     deploy:
       resources:
         limits:
-          memory: 8G
+          memory: 4G
         reservations:
           memory: 1G
+    memswap_limit: 5G
 
   airflow-webserver:
     <<: *espn-live-common
@@ -163,6 +176,13 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8089:8080"
+    deploy:
+      resources:
+        limits:
+          memory: 1792M
+        reservations:
+          memory: 256M
+    memswap_limit: 1792M
 
 # Тома создаёт посев (README «Доставка»): state и logs — владелец 50000:0, иначе Airflow
 # (uid 50000) не пишет в свежий том, смонтированный на отсутствующий в образе путь.
