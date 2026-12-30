@@ -75,7 +75,8 @@ DRAIN=$STATE/transfermarkt-drain.env           # дренаж полосы ид�
 # Запись попытки: transfermarkt-window-<UTC-дата>T<ЧЧММ>.env (старые — <дата>); WIN — открытая.
 WIN=""
 POOLS="transfermarkt_control transfermarkt_proxy transfermarkt_backfill_proxy transfermarkt_backfill_control"
-CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"
+# Keep dag_backfill_transfermarkt in CORE_DAGS for the 9->8 cutover and pre-#2950 rollback guard.
+CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_backfill_transfermarkt dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"
 # Полоса — непрерывный сбор порциями: у неё next_dagrun ≈ now,
 # дедлайну она не годится — её закрывает пауза дренажа.
 LANE_DAGS="dag_ingest_transfermarkt"

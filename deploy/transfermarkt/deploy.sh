@@ -30,13 +30,15 @@ GW=transfermarkt_gw
 GW_STATE="$TRANSFERMARKT_RUNTIME_DIR/gateway-state"
 INGEST=dag_ingest_transfermarkt
 DISCOVER=dag_discover_transfermarkt_registry
+# Transition/rollback guard for pre-#2950 9-DAG releases (#2950).
+BACKFILL=dag_backfill_transfermarkt
 SILVER=dag_transform_transfermarkt_silver
 MANUAL=dag_discover_transfermarkt_registry_manual
 ACHIEVEMENTS=dag_ingest_transfermarkt_achievements
 TM_DAGS=$(transfermarkt_release_dags "$RELEASE") || exit 2
 TM_DAGS_SQL=$(transfermarkt_dags_sql "$TM_DAGS")
 TM_DAG_COUNT=$(wc -w <<< "$TM_DAGS")
-GUARD_DAGS="$INGEST $DISCOVER $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"
+GUARD_DAGS="$INGEST $DISCOVER $BACKFILL $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"
 GUARD_DAGS_SQL=$(transfermarkt_dags_sql "$GUARD_DAGS")
 # Таймаут обязателен: зависший `docker exec` держал бы выкат (и автомат из cron) вечно.
 PSQL="timeout -k 5 ${TRANSFERMARKT_DEPLOY_METADB_TIMEOUT:-30} docker exec $METADB psql -U airflow -d airflow -At -c"
@@ -267,7 +269,7 @@ STEP="pauses"
 # выката в метабазе не было (первый подъём), получает дефолт решения 10 #1387:
 # ingest/discover работают, achievements/backfill/silver/manual/referees — на паузе. Откат
 # возвращает паузы из снимка — это делает автомат после этого скрипта.
-declare -A DEFAULT_PAUSED=(["$INGEST"]=f ["$DISCOVER"]=f ["$SILVER"]=t ["$MANUAL"]=t ["$ACHIEVEMENTS"]=t ["dag_ingest_transfermarkt_referees"]=t ["dag_backfill_transfermarkt_referees"]=t ["dag_dq_transfermarkt_referees"]=t)
+declare -A DEFAULT_PAUSED=(["$INGEST"]=f ["$DISCOVER"]=f ["$BACKFILL"]=t ["$SILVER"]=t ["$MANUAL"]=t ["$ACHIEVEMENTS"]=t ["dag_ingest_transfermarkt_referees"]=t ["dag_backfill_transfermarkt_referees"]=t ["dag_dq_transfermarkt_referees"]=t)
 summary=""
 for d in $TM_DAGS; do
   want="${WAS_PAUSED[$d]:-${DEFAULT_PAUSED[$d]}}"

@@ -220,7 +220,7 @@ def test_release_contract_includes_paused_achievements() -> None:
 @pytest.mark.unit
 def test_deploy_guards_and_pauses_new_achievements_dag() -> None:
     text = _code_lines(DEPLOY / "deploy.sh")
-    assert 'GUARD_DAGS="$INGEST $DISCOVER $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
+    assert 'GUARD_DAGS="$INGEST $DISCOVER $BACKFILL $SILVER $MANUAL $ACHIEVEMENTS dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
     assert '["$ACHIEVEMENTS"]=t' in text
 
 
@@ -235,6 +235,15 @@ def test_release_contract_keeps_legacy_release_compatible(tmp_path: Path) -> Non
     assert result.returncode == 0, result.stderr
     assert "dag_discover_transfermarkt_registry_manual" in result.stdout.split()
     assert "dag_ingest_transfermarkt_achievements" not in result.stdout.split()
+    assert "dag_backfill_transfermarkt" not in result.stdout.split()
+    # Pre-#2950 rollback trees carrying dag_backfill_transfermarkt.py still report it.
+    (tmp_path / "dags" / "dag_backfill_transfermarkt.py").write_text("# legacy\n", encoding="utf-8")
+    legacy = subprocess.run(
+        ["bash", "-c", f'. "{DEPLOY / "env.sh"}"; transfermarkt_release_dags "$1"', "x", str(tmp_path)],
+        capture_output=True, text=True,
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    assert "dag_backfill_transfermarkt" in legacy.stdout.split()
 
 
 @pytest.mark.unit
@@ -250,7 +259,7 @@ def test_deploy_script_order_and_pool_handling() -> None:
         "up -d --no-deps --force-recreate airflow-scheduler",
         "scrapers.transfermarkt.airflow_pools --apply",
         "last_parsed_time > TIMESTAMPTZ '$STARTED'",
-        '["$INGEST"]=f ["$DISCOVER"]=f ["$SILVER"]=t',
+        '["$INGEST"]=f ["$DISCOVER"]=f ["$BACKFILL"]=t ["$SILVER"]=t',
         'set_pause "$d" "$want"',
     ]
     positions = [text.index(marker) for marker in order]
@@ -267,7 +276,7 @@ def test_auto_deliver_window_and_contract() -> None:
     # lane_refresh добавляет уже зарегистрированные referee-расписания.
     assert "WINDOW_FROM" not in text and "set_window" not in text
     assert "NEXT_RUN_DAGS=\"'dag_discover_transfermarkt_registry'\"" in text
-    assert 'CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
+    assert 'CORE_DAGS="dag_ingest_transfermarkt dag_discover_transfermarkt_registry dag_discover_transfermarkt_registry_manual dag_backfill_transfermarkt dag_transform_transfermarkt_silver dag_ingest_transfermarkt_achievements dag_ingest_transfermarkt_referees dag_backfill_transfermarkt_referees dag_dq_transfermarkt_referees"' in text
     assert "'dag_transform_transfermarkt_silver','dag_ingest_transfermarkt_achievements'" in text
     assert 'live_dags=$(transfermarkt_release_dags "$TRANSFERMARKT_RELEASE_ROOT") || return 1' in text
     assert 'NEXT_RUN_DAGS="$NEXT_RUN_DAGS,\'dag_ingest_transfermarkt_achievements\'"' in text
