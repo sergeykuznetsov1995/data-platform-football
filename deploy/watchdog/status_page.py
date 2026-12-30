@@ -1083,10 +1083,8 @@ def _clubelo_extra() -> tuple[list[str], str, str]:
 
 def _understat_pause_reason() -> str:
     receipt_path = Path(
-        os.environ.get(
-            "UNDERSTAT_MAINTENANCE_RECEIPT",
-            "/var/lib/dpf/watchdog/understat-2278-api-receipt.json",
-        )
+        os.environ.get("UNDERSTAT_MAINTENANCE_RECEIPT")
+        or "/var/lib/dpf/watchdog/understat-2278-api-receipt.json"
     )
     if receipt_path.exists():
         return "На паузе (#2278): сам сайт understat.com на техобслуживании («We will come back soon»)."

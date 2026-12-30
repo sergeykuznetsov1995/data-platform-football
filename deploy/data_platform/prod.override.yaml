@@ -32,7 +32,7 @@ services:
       resources:
         limits:
           memory: 8G
-    memswap_limit: 10G
+    memswap_limit: 9G
     cpu_shares: 2048
 
   seaweedfs-s3:
@@ -43,7 +43,7 @@ services:
       resources:
         limits:
           memory: 3G
-    memswap_limit: 6G
+    memswap_limit: 3G
     cpu_shares: 2048
 
   seaweedfs-s3-proxy:
@@ -51,7 +51,7 @@ services:
       resources:
         limits:
           memory: 512M
-    memswap_limit: 1G
+    memswap_limit: 512M
     cpu_shares: 2048
 
   lakekeeper:
@@ -59,7 +59,7 @@ services:
       resources:
         limits:
           memory: 3G
-    memswap_limit: 6G
+    memswap_limit: 3G
     cpu_shares: 2048
 
   trino:
@@ -76,7 +76,7 @@ services:
       resources:
         limits:
           memory: 256M
-    memswap_limit: 512M
+    memswap_limit: 256M
     cpu_shares: 2048
 
   keycloak:
@@ -84,7 +84,7 @@ services:
       resources:
         limits:
           memory: 1G
-    memswap_limit: 2G
+    memswap_limit: 1G
     cpu_shares: 1024
 
   jupyterhub:
@@ -92,7 +92,7 @@ services:
       resources:
         limits:
           memory: 512M
-    memswap_limit: 1G
+    memswap_limit: 512M
     cpu_shares: 1024
 
   flaresolverr:
@@ -101,8 +101,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 4G
-    memswap_limit: 8G
+          memory: 2G
+    memswap_limit: 2G
     cpu_shares: 2048
 
   proxy_filter:
@@ -122,7 +122,7 @@ services:
       resources:
         limits:
           memory: 256M
-    memswap_limit: 512M
+    memswap_limit: 256M
     cpu_shares: 2048
 
   fbref_proxy_filter:
@@ -174,7 +174,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 512M
     memswap_limit: 512M
     cpu_shares: 2048
 
@@ -210,6 +210,6 @@ services:
     deploy:
       resources:
         limits:
-          memory: 16G
-    memswap_limit: 16G
+          memory: 8G
+    memswap_limit: 9G
     cpu_shares: 2048

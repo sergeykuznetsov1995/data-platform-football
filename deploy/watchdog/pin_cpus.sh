@@ -6,7 +6,7 @@
 #   pin_cpus.sh / pin_cpus.sh --weights  — все ядра (0..N-1) + веса cpu-shares:
 #       2048: хранилище, прокси-шлюзы, общие и главные Bronze-контуры
 #       1024: trino, webserver, keycloak, jupyterhub, whoscored-release-registry
-#        256: суточная склейка identity-* и редкий сбор sofifa-*
+#        256: суточная склейка identity-*, редкий сбор sofifa-*, выключенные/неядровые сервисы
 #   pin_cpus.sh --check                  — только показать расхождения (ничего не пишет)
 #   pin_cpus.sh --legacy-pin             — быстрый откат к старому делению (trino=0-5, остальные=6-15, shares=1024)
 #   pin_cpus.sh --undo                   — все ядра (0..N-1) и ровные shares=1024
@@ -27,7 +27,7 @@ esac
 desired_shares() {
   local name="$1"
   case "$name" in
-    identity-airflow-*|sofifa-airflow-*) echo 256 ;;
+    identity-airflow-*|sofifa-airflow-*|openmetadata-*|opensearch|superset*|redis|claude-desktop-*) echo 256 ;;
     trino|*webserver*|keycloak|jupyterhub|whoscored-release-registry) echo 1024 ;;
     *) echo 2048 ;;
   esac
@@ -69,6 +69,9 @@ done < <(docker ps -q)
 
 if [ "$mode" = --check ]; then
   echo "расхождений: $changed"
+elif [ "$mode" = --legacy-pin ]; then
+  mkdir -p "$(dirname "$LOG")"
+  echo "$(now) изменено контейнеров: $changed (mode=$mode, trino=$TRINO_CPUS, others=$OTHER_CPUS)" | tee -a "$LOG"
 else
   mkdir -p "$(dirname "$LOG")"
   echo "$(now) изменено контейнеров: $changed (mode=$mode, all_cpus=$ALL_CPUS)" | tee -a "$LOG"

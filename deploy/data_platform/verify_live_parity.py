@@ -198,6 +198,7 @@ def compare_service(
         if extra:
             diffs.append(f"mounts_only_in_live={extra}")
 
+    # One-way check on keys declared in compose; extra inherited image keys (e.g., empty PYTHONPATH='') are ignored.
     want_env = _parse_safe_env_from_compose(svc)
     got_env = _parse_safe_env_from_inspect(live)
     for k in sorted(SAFE_ENV_KEYS):

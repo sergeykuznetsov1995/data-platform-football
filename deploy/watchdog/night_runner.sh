@@ -28,27 +28,43 @@ echo "== $(now) go"
 [ -f "$ENV_FILE" ] || { echo "ABORT: env file not found: $ENV_FILE"; exit 2; }
 echo "code: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
-# Читаем только нужные переменные без печати их значений в лог.
-set -a
+# Читаем только нужные переменные без печати их значений и без экспорта промежуточного AFPW.
 TRINO_USER=$(grep -m1 -E '^TRINO_USER=' "$ENV_FILE" | cut -d= -f2- | tr -d '"'"'"' ')
 TRINO_PASSWORD=$(grep -m1 -E '^TRINO_PASSWORD=' "$ENV_FILE" | cut -d= -f2- | tr -d '"'"'"' ')
-AFPW=$(grep -m1 -E '^AIRFLOW_DB_PASSWORD=' "$ENV_FILE" | cut -d= -f2- | tr -d '"'"'"' ')
-FBREF_CONTROL_DB_URI="postgresql://airflow:${AFPW}@127.0.0.1:5432/airflow"
-set +a
+_AFPW=$(grep -m1 -E '^AIRFLOW_DB_PASSWORD=' "$ENV_FILE" | cut -d= -f2- | tr -d '"'"'"' ')
+if [ -z "$TRINO_USER" ] || [ -z "$TRINO_PASSWORD" ] || [ -z "$_AFPW" ]; then
+  echo "ABORT: missing required env keys (TRINO_USER/TRINO_PASSWORD/AIRFLOW_DB_PASSWORD) in $ENV_FILE"
+  exit 2
+fi
+FBREF_CONTROL_DB_URI="postgresql://airflow:${_AFPW}@127.0.0.1:5432/airflow"
+unset _AFPW
+export TRINO_USER TRINO_PASSWORD FBREF_CONTROL_DB_URI
 
-APPLY=--apply
-[ "${DRY:-0}" = 1 ] && APPLY=""
+APPLY=()
+[ "${DRY:-0}" != 1 ] && APPLY=(--apply)
+FINAL_RC=0
 
 cd "$REPO" || exit 2
 
+set -f
+# shellcheck disable=SC2206
+OPS_EXTRA=(${OPS_ARGS:-})
+# shellcheck disable=SC2206
+BRONZE_EXTRA=(${BRONZE_ARGS:-})
+set +f
+
 if [ "${SKIP_OPS:-0}" != 1 ]; then
   echo "-- ops maintenance dry-run $(now)"
-  "$PY" scripts/maintain_ops.py --direct --journal "$STATE_DIR/ops-direct.jsonl" --stop-file "$STATE_DIR/ops-direct.stop" --seconds 300 ${OPS_ARGS:-}
-  echo "ops dry rc=$?"
-  if [ -n "$APPLY" ]; then
+  "$PY" scripts/maintain_ops.py --direct --journal "$STATE_DIR/ops-direct.jsonl" --stop-file "$STATE_DIR/ops-direct.stop" --seconds 300 "${OPS_EXTRA[@]}"
+  ops_dry_rc=$?
+  echo "ops dry rc=$ops_dry_rc"
+  [ "$ops_dry_rc" -ne 0 ] && FINAL_RC="$ops_dry_rc"
+  if [ "${#APPLY[@]}" -gt 0 ]; then
     echo "-- ops maintenance apply $(now)"
-    "$PY" scripts/maintain_ops.py --direct --apply --journal "$STATE_DIR/ops-direct.jsonl" --stop-file "$STATE_DIR/ops-direct.stop" ${OPS_ARGS:-}
-    echo "ops rc=$?  $(now)"
+    "$PY" scripts/maintain_ops.py --direct "${APPLY[@]}" --journal "$STATE_DIR/ops-direct.jsonl" --stop-file "$STATE_DIR/ops-direct.stop" "${OPS_EXTRA[@]}"
+    ops_rc=$?
+    echo "ops rc=$ops_rc  $(now)"
+    [ "$ops_rc" -ne 0 ] && FINAL_RC="$ops_rc"
   fi
 else
   echo "-- ops maintenance skipped (SKIP_OPS=1; handled by dag_iceberg_maintenance_daily) $(now)"
@@ -72,19 +88,25 @@ if [ "${WAIT_FOR_MAINTENANCE_DAG:-0}" = 1 ] && [ "${RUN_BRONZE:-0}" = 1 ]; then
 fi
 
 if [ "${RUN_BRONZE:-0}" = 1 ]; then
+  TABLES=()
   if [ -n "${BRONZE_ONLY_TABLES:-}" ]; then
-    TABLES=""
     for t in $BRONZE_ONLY_TABLES; do
-      TABLES="$TABLES --table $t"
+      TABLES+=(--table "$t")
     done
   else
-    TABLES=$("$PY" -c "import sys; sys.path[:0]=['dags','.']; from utils.bronze_compaction import BRONZE_COMPACTION_TABLES as T; print(' '.join('--table '+t for t in dict.fromkeys(T)))")
+    mapfile -t _tbls < <("$PY" -c "import sys; sys.path[:0]=['dags','.']; from utils.bronze_compaction import BRONZE_COMPACTION_TABLES as T; print('\n'.join(dict.fromkeys(T)))")
+    for t in "${_tbls[@]}"; do
+      [ -n "$t" ] && TABLES+=(--table "$t")
+    done
   fi
-  echo "-- bronze compaction $(now) ($(echo "$TABLES" | wc -w | awk '{print $1/2}') tables)"
-  "$PY" scripts/compact_bronze.py --direct $APPLY $TABLES --state-file "$STATE_DIR/apply-state.json" --journal "$STATE_DIR/apply-journal.jsonl" --stop-file "$STATE_DIR/stop" ${BRONZE_ARGS:-}
-  echo "bronze rc=$?  $(now)"
+  echo "-- bronze compaction $(now) ($(( ${#TABLES[@]} / 2 )) tables)"
+  "$PY" scripts/compact_bronze.py --direct "${APPLY[@]}" "${TABLES[@]}" --state-file "$STATE_DIR/apply-state.json" --journal "$STATE_DIR/apply-journal.jsonl" --stop-file "$STATE_DIR/stop" "${BRONZE_EXTRA[@]}"
+  bronze_rc=$?
+  echo "bronze rc=$bronze_rc  $(now)"
+  [ "$bronze_rc" -ne 0 ] && FINAL_RC="$bronze_rc"
 fi
 
 tail -1 "$STATE_DIR/ops-direct.jsonl" 2>/dev/null | cut -c1-400 || true
 tail -1 "$STATE_DIR/apply-journal.jsonl" 2>/dev/null | cut -c1-400 || true
-echo "== $(now) done"
+echo "== $(now) done (rc=$FINAL_RC)"
+exit "$FINAL_RC"

@@ -21,8 +21,16 @@ class _ResetLoader(yaml.SafeLoader):
     pass
 
 
+def _construct_override(loader: yaml.Loader, node: yaml.Node):
+    if isinstance(node, yaml.MappingNode):
+        return loader.construct_mapping(node)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node)
+    return loader.construct_scalar(node)
+
+
 _ResetLoader.add_constructor("!reset", lambda loader, node: None)
-_ResetLoader.add_constructor("!override", lambda loader, node: loader.construct_sequence(node))
+_ResetLoader.add_constructor("!override", _construct_override)
 
 
 def _load_yaml(path: Path) -> dict:
