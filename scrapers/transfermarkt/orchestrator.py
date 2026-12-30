@@ -721,11 +721,7 @@ class CoreRun:
         elif getattr(writer, "is_pyiceberg_writer", False):
             py_writer = writer.pyiceberg_writer
         use_pyiceberg = py_writer is not None and connection_factory is None
-        prepare_plans = (
-            collect_plans is not None
-            or use_pyiceberg
-            or (writer is not None and connection_factory is not None)
-        )
+        prepare_plans = collect_plans is not None or use_pyiceberg
         # An auto-sampled extraction clock must postdate every capture of its
         # own target (donor contracts reject extracted_at < captured_at), so
         # it is sampled after each target's walk: one clock and run identity
@@ -873,25 +869,23 @@ class CoreRun:
         receipts = []
         if collect_plans is not None:
             collect_plans.extend(scope_plans)
+        elif (writer is not None or connection_factory is not None) and not use_pyiceberg:
+            raise CoreRunError(
+                "PyIcebergBronzeWriter is required for core bundle writes"
+            )
         else:
             # Check all targets before committing the first bundle.
             native_writer.validate_run_plans(scope_plans)
             from . import writer as tm_py_writer
 
             for run_id, committed_at, plans in bundles:
-                if use_pyiceberg:
-                    receipt = tm_py_writer.write_core_bundle_pyiceberg(
-                        py_writer,
-                        plans,
-                        run_id=run_id,
-                        universe_version=self._universe_version,
-                        committed_at=committed_at,
-                    )
-                else:
-                    receipt = native_writer.write_core_bundle(
-                        connection_factory, writer, plans, run_id=run_id,
-                        universe_version=self._universe_version, committed_at=committed_at,
-                    )
+                receipt = tm_py_writer.write_core_bundle_pyiceberg(
+                    py_writer,
+                    plans,
+                    run_id=run_id,
+                    universe_version=self._universe_version,
+                    committed_at=committed_at,
+                )
                 if not isinstance(receipt, dict):
                     raise CoreRunError(f"Missing receipt for capture run {run_id}")
                 receipts.append(receipt)

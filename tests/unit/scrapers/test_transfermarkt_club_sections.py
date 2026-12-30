@@ -8,7 +8,7 @@ import pytest
 from scrapers.transfermarkt import club_sections, core
 from scrapers.transfermarkt.orchestrator import CoreRun, CoreScopePlan, SectionTarget
 from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
-from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
 pytestmark = pytest.mark.unit
 
@@ -72,16 +72,15 @@ def test_stadium_and_relation_survive_offline_write_and_idempotent_replay(monkey
                                             content_hash=source.body_hash)
 
     run = CoreRun(fetch, request_raw_loader=load, extracted_at=CLOCK)
-    db = CoreDB()
-    writer = CoreWriter(db)
-    report = run.run(plan, writer=writer, connection_factory=lambda: db)
+    db = PyIcebergTestHarness(tmp_path)
+    report = run.run(plan, writer=db.writer)
     assert report.receipt['receipt_readback'] and report.dq['passed']
     assert db.sql.execute('SELECT club_id, stadium_id, stadium_observation_key, capacity, latitude FROM '
                           'transfermarkt_stadium_observations').fetchall() == [
         ('127', None, 'club:127:unidentified', 15000, 51.7)]
     assert db.sql.execute('SELECT club_id, stadium_id, valid_from, valid_to FROM '
                           'transfermarkt_club_stadium_relations').fetchall() == [('127', None, None, None)]
-    assert run.run(plan, writer=writer, connection_factory=lambda: db).receipt['receipt_readback']
+    assert run.run(plan, writer=db.writer).receipt['receipt_readback']
     assert db.sql.execute('SELECT count(*) FROM transfermarkt_club_stadium_relations').fetchone() == (1,)
 
 
@@ -117,8 +116,8 @@ def test_offline_cli_runs_saved_section_and_explicit_first_wave_target(tmp_path,
     plan_file = tmp_path / 'targets.json'
     plan_file.write_text(json.dumps({'club_value_targets': [{'competition_id': 'VIE1', 'slug': 'v-league-1'}]}))
     report_file = tmp_path / 'report.json'
-    db = CoreDB()
-    monkeypatch.setattr(cli, '_write_options', lambda _: {'writer': CoreWriter(db), 'connection_factory': lambda: db})
+    db = PyIcebergTestHarness(tmp_path)
+    monkeypatch.setattr(cli, '_write_options', lambda _: {'writer': db.writer})
     assert cli.main(['offline', '--fixtures-root', str(tmp_path), '--section-plan', str(plan_file),
                      '--league', 'L1', '--season', '2627', '--write', '--report-out', str(report_file)]) == 0
     report = json.loads(report_file.read_text())
@@ -239,9 +238,8 @@ def test_paired_stadium_404_has_two_source_proofs_on_zero_row_readback(tmp_path,
         return fetch(url, **options)
 
     runner = CoreRun(recorded, request_raw_loader=cli._fixture_raw_loader(records), extracted_at=CLOCK)
-    db = CoreDB()
-    writer = CoreWriter(db)
-    result = runner.run(plan, writer=writer, connection_factory=lambda: db)
+    db = PyIcebergTestHarness(tmp_path)
+    result = runner.run(plan, writer=db.writer)
     assert requested == [src.url for src in sources] and result.dq['passed']
     assert len(result.receipts) == 2 and all(r['receipt_readback'] for r in result.receipts)
     for table in ('stadium_observations', 'club_stadium_relations'):
@@ -256,9 +254,8 @@ def test_paired_stadium_404_has_two_source_proofs_on_zero_row_readback(tmp_path,
             assert proof[key] == {'raw_capture_id': src.capture_id, 'body_hash': src.body_hash, 'url': src.url,
                                   'captured_at': src.captured_at, 'status_code': src.status_code}
     assert db.sql.execute('SELECT club_id FROM transfermarkt_club_profile_observations').fetchall() == [('127',)]
-    writes = list(writer.writes)
-    assert runner.run(plan, writer=writer, connection_factory=lambda: db).receipts == result.receipts
-    assert writer.writes == writes and db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone() == (3,)
+    assert runner.run(plan, writer=db.writer).receipts == result.receipts
+    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone() == (3,)
 
 
 @pytest.mark.parametrize('damage', ['unplanned-profile', 'missing-profile', 'profile-club', 'stadium-rate-limit',
@@ -395,11 +392,10 @@ def test_t7_unproven_or_conflicting_response_type_cannot_write(tmp_path, monkeyp
     records = cli._load_records(tmp_path)
     plan = CoreScopePlan('L1', '2627', 's', 'c', section_targets=tuple(
         SectionTarget(source.endpoint, source.url) for source in sources))
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness(tmp_path)
     result = CoreRun(cli._fixture_fetch(records), request_raw_loader=cli._fixture_raw_loader(records),
-                     extracted_at=CLOCK).run(plan, writer=writer, connection_factory=lambda: db)
-    assert not result.receipts and not writer.writes
+                     extracted_at=CLOCK).run(plan, writer=db.writer)
+    assert not result.receipts and db.sql.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
     assert all(item['status'] in {'error', 'unknown', 'unavailable'} and item['rows'] == 0 for item in result.outcomes)
 
 

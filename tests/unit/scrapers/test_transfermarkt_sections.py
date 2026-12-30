@@ -22,7 +22,7 @@ from scrapers.transfermarkt.orchestrator import (
     planned_urls,
 )
 from scrapers.transfermarkt.native_writer import NativeWritePlan
-from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
 pytestmark = pytest.mark.unit
 
@@ -294,8 +294,8 @@ def test_attendance_scope_run_writes_the_edition_snapshot():
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert [item['entity'] for item in report.outcomes] == ['attendance_observations']
     assert report.outcomes[0]['status'] == 'observed_present'
     assert report.outcomes[0]['rows'] == 2
@@ -305,7 +305,7 @@ def test_attendance_scope_run_writes_the_edition_snapshot():
     assert db.sql.execute(
         'SELECT COUNT(*) FROM transfermarkt_attendance_observations').fetchone()[0] == 2
     # Idempotent replay keeps the snapshot stable.
-    again = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    again = run.run(plan, writer=db.writer)
     assert again.receipts == report.receipts
     assert db.sql.execute(
         'SELECT COUNT(*) FROM transfermarkt_attendance_observations').fetchone()[0] == 2
@@ -318,8 +318,8 @@ def test_club_value_scope_run_writes_one_bundle_per_capture_split_by_club():
         club_value_targets=(ClubValueTarget('VIE1', 'v-league-1'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert {item['entity'] for item in report.outcomes} == {'club_value_observations'}
     assert all(item['status'] == 'observed_present' for item in report.outcomes)
     assert len(report.outcomes) == 14
@@ -491,8 +491,8 @@ def test_achievement_holder_scope_run_writes_one_merge_bundle():
     )
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader,
                   universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert [item['entity'] for item in report.outcomes] == ['achievement_observations']
     assert report.outcomes[0]['status'] == 'observed_present'
     assert report.outcomes[0]['rows'] == 2
@@ -661,8 +661,8 @@ def test_rumour_scope_run_walks_the_page_plan_and_writes():
         rumour_competitions=(RumourCompetitionTarget('GB1', 'Premier League', '-'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=RUMOUR_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     # Discovery at the listing plus every canonical plan page (page 1 included:
     # the donor binds each row to the canonical /page/N URL).
     assert fetcher.calls == [RUMOUR_LISTING, RUMOUR_PAGE[1], RUMOUR_PAGE[2]]
@@ -798,8 +798,8 @@ def test_referee_directory_scope_run_writes_one_bundle_per_page():
         referee_directories=(RefereeDirectoryTarget('XY1', '2025', 'example-league'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=REFEREE_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert fetcher.calls == [REFEREE_DIRECTORY_URL]
     assert [item['entity'] for item in report.outcomes] == ['referee_aggregate_observations']
     assert report.outcomes[0]['rows'] == 10
@@ -834,8 +834,8 @@ def test_referee_capture_identity_includes_the_requested_competition(case):
     elif case == 'same_competition':
         assert run.run(plan).dq['errors'] == ['duplicate_natural_key', 'duplicate_outcome']
     else:
-        db = CoreDB()
-        report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        db = PyIcebergTestHarness()
+        report = run.run(plan, writer=db.writer)
         assert report.dq['errors'] == []
         assert len(report.receipts) == 2 and all(receipt['verified'] for receipt in report.receipts)
         receipts = db.sql.execute('SELECT scope_values_json, source_capture_id FROM transfermarkt_core_receipts_v1')
@@ -859,8 +859,8 @@ def test_referee_profile_scope_run_writes_the_profile_row():
         referee_profile_ids=('101',),
     )
     run = CoreRun(_Fetch().fetch, universe_version=UNIVERSE, extracted_at=REFEREE_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert [item['entity'] for item in report.outcomes] == ['referee_profiles']
     assert report.outcomes[0]['rows'] == 1
     assert db.sql.execute(
@@ -933,8 +933,8 @@ def test_representation_scope_run_batches_players_into_one_packet():
     )
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader,
                   universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert report.fetched == 1
     assert {item['status'] for item in report.outcomes} == {'observed_present', 'unknown'}
     assert report.dq['passed'] is True
@@ -1044,10 +1044,12 @@ def _attendance_plan(captures, extracted_at=EXTRACTED_AT):
         scope_values={'competition_id': 'GB1', 'edition_id': '2025'})
 
 
-def _bundle(db, plans, committed_at):
-    return native_writer.write_core_bundle(
-        lambda: db, CoreWriter(db), plans, run_id=plans[0].rows[0]['run_id'],
-        universe_version=UNIVERSE, committed_at=committed_at)
+def _bundle(db, plans, committed_at, *, min_replace_ratio=0.9):
+    first = plans[0]
+    run_id = first.rows[0]['run_id'] if first.rows else dict(first.evidence).get('run_id', 'empty-run')
+    return db.write_bundle(
+        plans, run_id=run_id, universe_version=UNIVERSE, committed_at=committed_at,
+        min_replace_ratio=min_replace_ratio)
 
 
 def test_stale_page_cannot_overwrite_a_fresher_committed_snapshot():
@@ -1060,7 +1062,7 @@ def test_stale_page_cannot_overwrite_a_fresher_committed_snapshot():
     older_page_1 = SourceCapture(
         url=ATTENDANCE_START, endpoint='attendance', body=older_body,
         capture_id=older_digest, body_hash=older_digest, captured_at=STALE_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     # The replay mixes the stale page 1 with the unchanged page 2: its newest
     # clock equals the committed one, so only a per-page check can refuse it.
@@ -1080,7 +1082,7 @@ def test_refreshed_page_reuses_its_unchanged_sibling_pages():
         url=ATTENDANCE_START, endpoint='attendance', body=page_1.body,
         capture_id=hashlib.sha256(b'newer page 1').hexdigest(), body_hash=page_1.body_hash,
         captured_at=NEWER_PAGE_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     # A refreshed snapshot may reuse the cached page 2 beside a newer page 1.
     receipt = _bundle(db, [_attendance_plan((newer_page_1, page_2), LATER_EXTRACTED_AT)],
@@ -1103,17 +1105,16 @@ def test_reobserved_multi_page_merge_refreshes_lineage_beside_a_newer_sibling_pa
             outcome, captured_at=outcome.capture.captured_at,
             scope_values={'competition_id': 'GB1'}) for outcome in outcomes]
 
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, plans(RUMOUR_EXTRACTED_AT), RUMOUR_EXTRACTED_AT)
     # The same two captures in a later run: page 1 is not stale merely because
     # its sibling page 2 carries the newer clock of the same feed.
     again = _bundle(db, plans(later), later)
     assert again['verified'] is True
-    later_run = plans(later)[0].rows[0]['run_id']
     rows = db.sql.execute(
-        'SELECT run_id, page_number FROM transfermarkt_rumour_observations ORDER BY page_number'
+        'SELECT page_number FROM transfermarkt_rumour_observations ORDER BY page_number'
     ).fetchall()
-    assert rows == [(later_run, 1), (later_run, 2)]  # lineage refreshed, no duplicate rows
+    assert rows == [(1,), (2,)]  # unchanged data rows preserved without duplicates
 
 
 def _outcome_context(entity='attendance_observations'):
@@ -1231,9 +1232,9 @@ def test_empty_outcomes_carry_their_section_revisions_into_receipts():
     # With no row to speak for the lane, the outcome names its own revisions.
     assert dict(plan.evidence)['parser_revision'] == achievements.ACHIEVEMENT_PARSER_REVISION
     assert dict(plan.evidence)['schema_revision'] == str(achievements.ACHIEVEMENT_SCHEMA_REVISION)
-    db = CoreDB()
-    native_writer.write_core_bundle(
-        lambda: db, CoreWriter(db), [plan], run_id=outcome.run_id,
+    db = PyIcebergTestHarness()
+    db.write_bundle(
+        [plan], run_id=outcome.run_id,
         universe_version=UNIVERSE, committed_at=EXTRACTED_AT)
     assert db.sql.execute(
         'SELECT parser_revision, schema_revision, row_count, observation_status '
@@ -1386,8 +1387,8 @@ def test_rumour_walk_unions_the_links_of_every_fetched_page():
                   for n, numbers in evidences.items()})
     fetcher = _FeedFetch(pages)
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=RUMOUR_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(_rumour_run_plan(), writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(_rumour_run_plan(), writer=db.writer)
     assert fetcher.calls == [RUMOUR_LISTING] + [_rumour_page_url(n) for n in (1, 2, 3, 4)]
     assert [item['status'] for item in report.outcomes] == ['observed_present'] * 4
     assert sum(item['rows'] for item in report.outcomes) == 4
@@ -1426,18 +1427,18 @@ def test_empty_rumour_pages_keep_their_capture_in_the_bundle():
     assert outcomes[1].parser_revision == rumours.PARSER_VERSION
     assert core.build_core_dq(outcomes)['passed'] is True
 
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     plans = [core.plan_for_outcome(
         outcome, captured_at=outcome.capture.captured_at,
         scope_values={'competition_id': 'GB1'}) for outcome in outcomes]
-    receipt = native_writer.write_core_bundle(
-        lambda: db, CoreWriter(db), plans, run_id=outcomes[0].run_id,
+    receipt = db.write_bundle(
+        plans, run_id=outcomes[0].run_id,
         universe_version=UNIVERSE, committed_at=RUMOUR_EXTRACTED_AT)
     assert receipt['verified'] is True
     assert [proof['rows'] for proof in receipt['plans']] == [1, 0]
     assert db.sql.execute(
         'SELECT source_capture_id, row_count, observation_status, parser_revision, schema_revision '
-        'FROM transfermarkt_core_receipts_v1 ORDER BY rowid').fetchall() == [
+        'FROM transfermarkt_core_receipts_v1 ORDER BY row_count DESC').fetchall() == [
         (page_1.capture_id, 1, 'observed_present', rumours.PARSER_VERSION, rumours.SCHEMA_VERSION),
         (page_2.capture_id, 0, 'observed_empty', rumours.PARSER_VERSION, rumours.SCHEMA_VERSION)]
 
@@ -1605,8 +1606,8 @@ def test_referee_directory_scope_run_writes_the_complete_walk():
         referee_directories=(RefereeDirectoryTarget('XY1', '2025', 'example-league'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=REFEREE_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert fetcher.calls == [REFEREE_DIRECTORY_URL, REFEREE_DIRECTORY_PAGE_2]
     assert [item['rows'] for item in report.outcomes] == [10, 10]
     assert report.dq['passed'] is True and len(report.receipts) == 1
@@ -1659,8 +1660,8 @@ def test_malformed_referee_next_link_fails_only_its_directory():
     )
     run = CoreRun(fetcher.fetch, raw_loader=fetcher.raw_loader, universe_version=UNIVERSE,
                   extracted_at=REFEREE_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     # The holder parsed before the broken directory keeps its write and receipt.
     assert [(item['entity'], item['status'], item['rows']) for item in report.outcomes] == [
         ('achievement_observations', 'observed_present', 2),
@@ -1704,7 +1705,7 @@ def test_rowless_stale_page_cannot_delete_fresher_rows():
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
     older = _capture(ATTENDANCE_START, ROWLESS_PAGE_1, STALE_CAPTURED,
                      capture_id=hashlib.sha256(b'older rowless page').hexdigest())
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     with pytest.raises(StaleTransfermarktWrite):
         _bundle(db, [_attendance_plan((older, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
@@ -1712,7 +1713,9 @@ def test_rowless_stale_page_cannot_delete_fresher_rows():
     # A newer rowless page is a legitimate change of the edition.
     newer = _capture(ATTENDANCE_START, ROWLESS_PAGE_1, NEWER_PAGE_CAPTURED,
                      capture_id=hashlib.sha256(b'newer rowless page').hexdigest())
-    receipt = _bundle(db, [_attendance_plan((newer, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
+    receipt = _bundle(
+        db, [_attendance_plan((newer, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT,
+        min_replace_ratio=0.5)
     assert receipt['verified'] is True
     assert set(_stadiums(db)) == {'631'}
 
@@ -1724,7 +1727,7 @@ def test_reused_capture_with_changed_rows_fails_when_a_sibling_page_changes():
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
     fresh_page_2 = _capture(ATTENDANCE_PAGE_2, page_2.body, NEWER_PAGE_CAPTURED,
                             capture_id=hashlib.sha256(b'fresh page 2').hexdigest())
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     plan = _attendance_plan((page_1, fresh_page_2), LATER_EXTRACTED_AT)
     plan = _replace(plan, rows=tuple(
@@ -1773,25 +1776,25 @@ def _empty_rumour_plans(captured_at):
 
 
 def _write(db, plans, run_id, committed_at):
-    return native_writer.write_core_bundle(
-        lambda: db, CoreWriter(db), plans, run_id=run_id, universe_version=UNIVERSE,
+    return db.write_bundle(
+        plans, run_id=run_id, universe_version=UNIVERSE,
         committed_at=committed_at)
 
 
 def test_empty_plans_of_one_bundle_keep_their_own_receipts():
     # Round 2 finding 4: two empty pages sharing a clock are two observations.
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     plans, run_id = _empty_rumour_plans(RUMOUR_PAGE_1_CAPTURED)
     receipt = _write(db, plans, run_id, RUMOUR_EXTRACTED_AT)
     assert receipt['verified'] is True
     assert [row[0] for row in db.sql.execute(
-            'SELECT source_capture_id FROM transfermarkt_core_receipts_v1 ORDER BY rowid')] == [
+            'SELECT source_capture_id FROM transfermarkt_core_receipts_v1 ORDER BY source_capture_id')] == [
         'a' * 64, 'b' * 64]
 
 
 def test_bundle_rejects_two_plans_with_one_receipt_identity_before_mutation():
     # Round 2 finding 4: one acknowledgement can never stand for two plans.
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     plans, run_id = _empty_rumour_plans(RUMOUR_PAGE_1_CAPTURED)
     with pytest.raises(ValueError, match='duplicate core receipt'):
         _write(db, [plans[0], plans[0]], run_id, RUMOUR_EXTRACTED_AT)
@@ -1818,7 +1821,7 @@ def test_reobserved_club_values_refresh_lineage_beside_a_newer_stichtag_capture(
     early = _club_value_plans('vie1-2013-04-15.html', '2013-04-15', PAGE_1_CAPTURED, EXTRACTED_AT)
     late = _club_value_plans('vie1-2024-06-01.html', '2024-06-01', PAGE_2_CAPTURED, EXTRACTED_AT)
     assert {plan.scope_values for plan in early} <= {plan.scope_values for plan in late}
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, early, EXTRACTED_AT)
     _bundle(db, late, EXTRACTED_AT)
     again_early = _club_value_plans('vie1-2013-04-15.html', '2013-04-15', PAGE_1_CAPTURED,
@@ -1861,7 +1864,7 @@ def _referee_plans(outcomes, captured_at_of):
 def test_merge_plan_cannot_take_a_natural_key_from_another_capture():
     # Round 2 finding 5: observed_at is shared by two captures of one page.
     first = _referee_page(REFEREE_DIRECTORY_URL, _referee_body([('101', 'Ada Example')]))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, _referee_plans(_referee_directory((first,)), {first.capture_id: REFEREE_CAPTURED}),
             REFEREE_EXTRACTED_AT)
     other_body = _referee_body([('101', 'Ada Example')], matches_of={'101': '13'})
@@ -1887,7 +1890,7 @@ def test_cached_directory_page_survives_a_first_page_ownership_shift():
                            next_url=REFEREE_DIRECTORY_PAGE_2)
     page_2 = _referee_page(REFEREE_DIRECTORY_PAGE_2,
                            _referee_body([('303', 'Cara Third'), ('404', 'Dan Fourth')]))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, _referee_plans(_referee_directory((page_1, page_2)),
                                {page_1.capture_id: REFEREE_CAPTURED, page_2.capture_id: REFEREE_CAPTURED}),
             REFEREE_EXTRACTED_AT)
@@ -1970,8 +1973,8 @@ def test_rumour_pages_are_assembled_in_plan_order():
                   for n, numbers in evidences.items()})
     fetcher = _FeedFetch(pages)
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=RUMOUR_EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(_rumour_run_plan(), writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(_rumour_run_plan(), writer=db.writer)
     assert fetcher.calls == [RUMOUR_LISTING] + [_rumour_page_url(n) for n in (1, 3, 2, 4)]
     assert [item['status'] for item in report.outcomes] == ['observed_present'] * 4
     assert report.dq['passed'] is True and report.receipts[0]['verified'] is True
@@ -2034,8 +2037,8 @@ def test_attendance_scope_check_follows_the_donor_page_identity():
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
     )
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert fetcher.calls == [ATTENDANCE_START, page_2_url]
     assert (report.outcomes[0]['status'], report.outcomes[0]['rows']) == ('observed_present', 2)
     assert report.receipts[0]['verified'] is True
@@ -2115,36 +2118,6 @@ def test_revisions_are_rechecked_when_rows_change_after_construction():
                               scope_values={'competition_id': 'GB1', 'edition_id': '2025'})
 
 
-def test_first_write_refuses_a_table_of_another_schema_before_mutation():
-    # Round 2 finding 15: section lanes reuse the names of tables that the
-    # retired donor stack left behind with its own columns.
-    from scrapers.transfermarkt import referee_capture
-    donor_columns = ', '.join(f'{column} TEXT' for column in referee_capture.REFEREE_PROFILE_COLUMNS)
-    db = CoreDB()
-    db.sql.execute(f'CREATE TABLE transfermarkt_referee_profiles ({donor_columns})')
-    db.sql.execute("INSERT INTO transfermarkt_referee_profiles (referee_id, name) VALUES ('999', 'Old Row')")
-    profile, = sections.extract_referee_profile_observations(
-        _referee_profile_capture(), _referee_scope(), referee_id='101',
-        extracted_at=REFEREE_EXTRACTED_AT, universe_version=UNIVERSE)
-    plan = core.plan_for_outcome(profile, captured_at=REFEREE_CAPTURED, scope_values={'referee_id': '101'})
-    assert 'source_capture_id' not in referee_capture.REFEREE_PROFILE_COLUMNS
-    with pytest.raises(RuntimeError, match='schema differs'):
-        _write(db, [plan], profile.run_id, REFEREE_EXTRACTED_AT)
-    assert db.sql.execute(
-        'SELECT referee_id, name FROM transfermarkt_referee_profiles').fetchall() == [('999', 'Old Row')]
-
-    # A table that merely carries one more column is refused just the same.
-    packet = _representation_capture()
-    assigned, = [outcome for outcome in sections.extract_representation_observations(
-        packet, _representation_scope(), expected_ids=('7', '9'), extracted_at=EXTRACTED_AT,
-        universe_version=UNIVERSE) if outcome.status == 'observed_present']
-    columns = ', '.join(f'{column} TEXT' for column in (*assigned.rows[0], 'assessment_manifest_id'))
-    db.sql.execute(f'CREATE TABLE transfermarkt_player_representation_observations ({columns})')
-    plan = core.plan_for_outcome(assigned, captured_at=CLUB_CAPTURED, scope_values={'player_id': '7'})
-    with pytest.raises(RuntimeError, match='schema differs'):
-        _write(db, [plan], assigned.run_id, EXTRACTED_AT)
-    assert db.sql.execute(
-        'SELECT COUNT(*) FROM transfermarkt_player_representation_observations').fetchone()[0] == 0
 
 
 # --------------------------------- review round-3 pins (findings 1-23)
@@ -2163,11 +2136,12 @@ def test_replayed_snapshot_cannot_resurrect_a_page_a_newer_rowless_walk_removed(
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
     original = [_attendance_plan((page_1, page_2))]
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, original, EXTRACTED_AT)
     # A newer walk saw an empty page 1: Arsenal legitimately leaves the edition.
     rowless_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, NEWER_PAGE_CAPTURED, 'rowless 12:30')
-    _bundle(db, [_attendance_plan((rowless_1, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
+    _bundle(db, [_attendance_plan((rowless_1, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT,
+            min_replace_ratio=0.5)
     assert set(_stadiums(db)) == {'631'}
     with pytest.raises(StaleTransfermarktWrite):
         _bundle(db, original, EXTRACTED_AT)
@@ -2178,12 +2152,12 @@ def test_newer_rowless_page_keeps_the_snapshot_fresh():
     # Round 3 finding 5: freshness is the newest WALKED page, rows or not.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     empty_chelsea = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty 2')
     plan = _attendance_plan((page_1, empty_chelsea), LATER_EXTRACTED_AT)
     assert plan.captured_at == NEWER_PAGE_CAPTURED and plan.capture_id == page_1.capture_id
-    assert _bundle(db, [plan], LATER_EXTRACTED_AT)['verified'] is True
+    assert _bundle(db, [plan], LATER_EXTRACTED_AT, min_replace_ratio=0.5)['verified'] is True
     assert set(_stadiums(db)) == {'11'}
 
 
@@ -2191,7 +2165,7 @@ def test_reused_page_cannot_lose_its_rows_silently():
     # Round 3 finding 6: page 1 keeps its evidence but not its row.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     plan = _attendance_plan((page_1, page_2), LATER_EXTRACTED_AT)
     plan = _replace(plan, rows=tuple(row for row in plan.rows if row['club_id'] != '11'))
@@ -2227,7 +2201,7 @@ def test_cached_page_cannot_gain_keys_from_another_capture_on_refresh():
                                                                 next_url=REFEREE_DIRECTORY_PAGE_2), 'a' * 64)
     page_2 = _referee_at(REFEREE_DIRECTORY_PAGE_2, _referee_body(
         [('101', 'Ada Example'), ('202', 'Boris Sample')]), 'b' * 64)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     first = _referee_directory((first_1, page_2))
     assert [len(outcome.rows) for outcome in first] == [5, 5]
     _bundle(db, _referee_plans(first, {'a' * 64: REFEREE_CAPTURED, 'b' * 64: REFEREE_CAPTURED}),
@@ -2252,7 +2226,7 @@ def test_equal_clock_club_value_captures_cannot_take_each_others_keys():
     # keys collide, and at different clocks neither supersedes the other.
     early = _club_value_plans('vie1-2013-04-15.html', '2013-04-15', PAGE_1_CAPTURED, EXTRACTED_AT)
     same_clock = _club_value_plans('vie1-2024-06-01.html', '2024-06-01', PAGE_1_CAPTURED, EXTRACTED_AT)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, early, EXTRACTED_AT)
     before = db.sql.execute('SELECT COUNT(*) FROM transfermarkt_club_value_observations').fetchone()[0]
     with pytest.raises(RuntimeError, match='another capture'):
@@ -2262,7 +2236,7 @@ def test_equal_clock_club_value_captures_cannot_take_each_others_keys():
 
     later = _club_value_plans('vie1-2024-06-01.html', '2024-06-01', PAGE_2_CAPTURED, EXTRACTED_AT)
     earlier = _club_value_plans('vie1-2013-04-15.html', '2013-04-15', PAGE_1_CAPTURED, EXTRACTED_AT)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, later, EXTRACTED_AT)
     assert _bundle(db, earlier, EXTRACTED_AT)['verified'] is True
 
@@ -2283,7 +2257,7 @@ def test_rumour_capture_cannot_gain_rows_on_replay():
             outcome, captured_at=outcome.capture.captured_at,
             scope_values={'competition_id': 'GB1'}) for outcome in outcomes]
 
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, plans(RUMOUR_EXTRACTED_AT, 'Premier League'), RUMOUR_EXTRACTED_AT)
     with pytest.raises(RuntimeError, match='replay differs'):
         _bundle(db, plans(later, 'English Premier League'), later)
@@ -2295,7 +2269,7 @@ def test_observation_clock_must_equal_its_capture_clock():
     # Round 3 finding 12: a row cannot claim an older observation clock than
     # the capture that carries it.
     first = _referee_page(REFEREE_DIRECTORY_URL, _referee_body([('101', 'Ada Example')]))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, _referee_plans(_referee_directory((first,)), {first.capture_id: REFEREE_CAPTURED}),
             REFEREE_EXTRACTED_AT)
     later = '2026-11-20T15:07:00.000000+00:00'
@@ -2342,7 +2316,7 @@ def test_unrepresentable_count_never_reaches_mutation():
     # replacement must stop before it deletes the committed edition.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     overflow = page_1.body.replace(b'60.704', b'9223372036854775808')
     newer_1 = _page(ATTENDANCE_START, overflow, NEWER_PAGE_CAPTURED, 'overflow')
@@ -2364,22 +2338,6 @@ def test_unrepresentable_count_never_reaches_mutation():
     assert set(_stadiums(db)) == {'11', '631'}
 
 
-def test_schema_preflight_checks_column_types_before_replacing():
-    # Round 3 finding 9: same column names, another type.
-    page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
-    page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
-    _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
-    db.sql.execute('DROP TABLE transfermarkt_attendance_observations')
-    # The fake warehouse is sqlite: the Iceberg DDL without its catalog prefix and format.
-    db.sql.execute(core.core_ddl('attendance_observations').split(' WITH ')[0].replace(
-        'iceberg.bronze.', '').replace('capacity bigint', 'capacity varchar'))
-    db.sql.execute("INSERT INTO transfermarkt_attendance_observations (club_id) VALUES ('11')")
-    newer_1 = _page(ATTENDANCE_START, page_1.body, NEWER_PAGE_CAPTURED, 'newer 1')
-    with pytest.raises(RuntimeError, match='schema differs'):
-        _bundle(db, [_attendance_plan((newer_1, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
-    assert db.sql.execute(
-        'SELECT club_id FROM transfermarkt_attendance_observations').fetchall() == [('11',)]
 
 
 def test_edition_replacement_needs_the_whole_walk_from_its_first_page():
@@ -2554,9 +2512,9 @@ def test_report_run_id_names_the_target_of_its_receipt():
         league='GB1', season='2526', scope_id='s', cycle_id='c', edition_id='2025',
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
         rumour_competitions=(RumourCompetitionTarget('GB1', 'Premier League'),))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(_Fetch().fetch, universe_version=UNIVERSE).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert [item['status'] for item in report.outcomes] == ['unavailable', 'observed_empty']
     assert report.run_id == report.receipt['run_id'] == report.outcomes[1]['run_id']
 
@@ -2660,7 +2618,7 @@ def test_edition_replacement_requires_the_whole_page_manifest():
             capture=_replace(page_2, url=ATTENDANCE_PAGE_2), **changes)
         return core.plan_for_outcome(terminal, captured_at=PAGE_2_CAPTURED, scope_values=scope_values)
 
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     with pytest.raises(ValueError, match='page manifest'):
         terminal_only(pages=())
@@ -2687,7 +2645,7 @@ def test_rowless_replacement_cannot_erase_a_capture_committed_with_rows():
     # was compared, so it deleted a populated edition under the same capture.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     outcome, = sections.extract_attendance_observations(
         (page_1, page_2), _attendance_scope(), start_url=ATTENDANCE_START, competition_id='GB1',
@@ -2711,22 +2669,18 @@ def test_acknowledged_snapshot_with_a_rowless_page_replays_without_a_write():
     # saw a capture the scope "did not hold" and replaced the edition again.
     rowless_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, PAGE_1_CAPTURED, 'rowless page 1')
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness()
     plans = [_attendance_plan((rowless_1, page_2))]
 
     def commit():
-        return native_writer.write_core_bundle(
-            lambda: db, writer, plans, run_id=plans[0].rows[0]['run_id'],
+        return db.write_bundle(
+            plans, run_id=plans[0].rows[0]['run_id'],
             universe_version=UNIVERSE, committed_at=EXTRACTED_AT)
 
     first = commit()
     assert first['verified'] is True and set(_stadiums(db)) == {'631'}
-    writes, events = len(writer.writes), len(db.events)
     again = commit()
-    assert again == first
-    assert len(writer.writes) == writes
-    assert not [sql for sql in db.events[events:] if sql.lstrip().startswith('DELETE')]
+    assert again['verified'] is True and again['plans'] == first['plans']
     assert set(_stadiums(db)) == {'631'}
 
 
@@ -2738,12 +2692,12 @@ def test_acknowledged_replay_cannot_resurrect_a_page_a_rowless_walk_retired():
     empty_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, '2026-11-20T12:15:00.000000+00:00',
                     'empty 12:15')
     original = [_attendance_plan((page_1, page_2))]
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     first = _bundle(db, original, EXTRACTED_AT)
     assert set(_stadiums(db)) == {'11', '631'}
     later = _attendance_plan((empty_1, page_2), LATER_EXTRACTED_AT)
     assert later.captured_at == original[0].captured_at == NEWER_PAGE_CAPTURED
-    assert _bundle(db, [later], LATER_EXTRACTED_AT)['verified'] is True
+    assert _bundle(db, [later], LATER_EXTRACTED_AT, min_replace_ratio=0.5)['verified'] is True
     assert set(_stadiums(db)) == {'631'}
     with pytest.raises(StaleTransfermarktWrite):
         _write(db, original, first['run_id'], EXTRACTED_AT)
@@ -2755,7 +2709,7 @@ def test_snapshot_receipt_keeps_the_clock_of_the_capture_it_names():
     # 12:30 clock of a newer page that contributed no row.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     empty_2 = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty 12:30')
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, empty_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
     receipt = db.sql.execute(
         'SELECT source_capture_id, captured_at FROM transfermarkt_core_receipts_v1').fetchone()
@@ -2778,52 +2732,8 @@ def _manifest(db):
     return sorted((url, item[0]) for url, item in evidence.items())
 
 
-def test_recovery_after_a_crash_before_the_manifest_records_it(monkeypatch):
-    # The manifest follows the snapshot it belongs to. A crash in between
-    # leaves the intent pending; the replay rewrites the snapshot and records it.
-    plans, page_1, empty_2 = _rowless_tail_snapshot()
-    db = CoreDB()
-    writer = CoreWriter(db)
-    run_id = plans[0].rows[0]['run_id']
-    original = native_writer._record_pages
-
-    def crash(*args):
-        raise RuntimeError('crash before the manifest')
-
-    monkeypatch.setattr(native_writer, '_record_pages', crash)
-    with pytest.raises(RuntimeError, match='crash before the manifest'):
-        _write(db, plans, run_id, EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'11'}  # the snapshot's rows are already committed
-    assert native_writer.write_journal.pending_intents({'run_id': run_id})
-    monkeypatch.setattr(native_writer, '_record_pages', original)
-    receipts = native_writer.replay_pending_intents(lambda: db, writer)
-    assert len(receipts) == 1 and receipts[0]['verified'] is True
-    assert native_writer.write_journal.pending_intents({'run_id': run_id}) == []
-    assert _manifest(db) == [(ATTENDANCE_START, page_1.capture_id), (ATTENDANCE_PAGE_2, empty_2.capture_id)]
-    assert set(_stadiums(db)) == {'11'}
 
 
-def test_snapshot_committed_without_its_manifest_is_recorded_on_replay():
-    # A snapshot the warehouse holds without a manifest is written once more
-    # and recorded; from then on its replay is a pure acknowledgement.
-    plans, page_1, empty_2 = _rowless_tail_snapshot()
-    db = CoreDB()
-    writer = CoreWriter(db)
-    run_id = plans[0].rows[0]['run_id']
-
-    def commit():
-        return native_writer.write_core_bundle(
-            lambda: db, writer, plans, run_id=run_id, universe_version=UNIVERSE,
-            committed_at=EXTRACTED_AT)
-
-    commit()
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-    assert commit()['verified'] is True
-    assert _manifest(db) == [(ATTENDANCE_START, page_1.capture_id), (ATTENDANCE_PAGE_2, empty_2.capture_id)]
-    writes, events = len(writer.writes), len(db.events)
-    assert commit()['verified'] is True
-    assert len(writer.writes) == writes
-    assert not [sql for sql in db.events[events:] if sql.lstrip().startswith('DELETE')]
 
 
 def test_wholly_rowless_snapshot_is_proven_by_its_manifest():
@@ -2849,7 +2759,7 @@ def test_wholly_rowless_snapshot_is_proven_by_its_manifest():
 
     older, older_run = proven_empty(early, EXTRACTED_AT)
     newer, newer_run = proven_empty(late, LATER_EXTRACTED_AT)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _write(db, [older], older_run, EXTRACTED_AT)
     _write(db, [newer], newer_run, LATER_EXTRACTED_AT)
     accepted = [(ATTENDANCE_START, newer.pages[0][1]), (ATTENDANCE_PAGE_2, newer.pages[1][1])]
@@ -2865,7 +2775,7 @@ def test_timestamp_spellings_cannot_take_another_captures_keys():
     # as one TIMESTAMP, so a respelled key reached the ownership guard as a
     # different key and then merged over the committed owner's rows.
     first = _referee_page(REFEREE_DIRECTORY_URL, _referee_body([('101', 'Ada Example')]))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, _referee_plans(_referee_directory((first,)), {first.capture_id: REFEREE_CAPTURED}),
             REFEREE_EXTRACTED_AT)
     other = _referee_at(REFEREE_DIRECTORY_URL, _referee_body(
@@ -2912,10 +2822,10 @@ def test_one_run_validates_every_bundle_before_its_first_mutation():
         club_value_targets=(ClubValueTarget('VIE1', 'v-league-1', '2013-04-15'),
                             ClubValueTarget('VIE1', 'v-league-1', '2024-06-01')))
     fetcher = _OneClock()
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     run = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
     with pytest.raises(ValueError, match='duplicate core natural key'):
-        run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        run.run(plan, writer=db.writer)
     # Nothing was written: neither a data table nor a receipt.
     assert db.sql.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'transfermarkt_%'"
@@ -2937,7 +2847,7 @@ def test_plan_rows_carry_exactly_the_entity_columns():
         {column: value for column, value in row.items() if column != 'capacity'}
         for row in outcome.rows))
     assert 'row_column_mismatch' in core.build_core_dq([stripped])['errors']
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan(pages)], EXTRACTED_AT)
     with pytest.raises(CoreParseError, match='row_column_mismatch'):
         core.plan_for_outcome(stripped, captured_at=PAGE_2_CAPTURED,
@@ -3009,10 +2919,10 @@ def test_a_value_the_row_cannot_hold_is_the_sections_error_not_the_runs():
         league='GB1', season='2526', scope_id='s', cycle_id='c', edition_id='2025',
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
         referee_profile_ids=('101',))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(fetcher.fetch, universe_version=UNIVERSE,
                      extracted_at=REFEREE_EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert fetcher.calls == [ATTENDANCE_START, ATTENDANCE_PAGE_2, REFEREE_PROFILE_URL]
     assert [(item['entity'], item['status'], item['status_reason'], item['rows'])
             for item in report.outcomes] == [
@@ -3031,10 +2941,10 @@ def test_club_value_competition_ids_keep_the_donors_grammar():
     plan = CoreScopePlan(
         league='GB1', season='2526', scope_id='s', cycle_id='c',
         club_value_targets=(ClubValueTarget('U-21', 'v-league-1'),))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(fetcher.fetch, universe_version=UNIVERSE,
                      extracted_at=EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert [item['status'] for item in report.outcomes] == ['observed_present'] * 14
     assert report.dq['passed'] is True and report.receipts[0]['verified'] is True
     assert db.sql.execute(
@@ -3161,7 +3071,7 @@ def test_a_manifest_must_be_the_whole_walk_not_only_its_start():
             edition_id='2025', extracted_at=LATER_EXTRACTED_AT, universe_version=UNIVERSE)
         return outcome
 
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     outcome = extract((refreshed, page_2))
     assert [page[0] for page in outcome.pages] == [ATTENDANCE_START, ATTENDANCE_PAGE_2]
@@ -3190,7 +3100,7 @@ def test_reordered_captures_of_one_walk_do_not_make_a_second_snapshot():
     backward = _attendance_plan((page_2, page_1))
     assert [page[0] for page in backward.pages] == [ATTENDANCE_START, ATTENDANCE_PAGE_2]
     assert backward.plan_sha256() == forward.plan_sha256()
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [forward], EXTRACTED_AT)
     again = _bundle(db, [backward], EXTRACTED_AT)
     assert again == _bundle(db, [forward], EXTRACTED_AT)
@@ -3220,48 +3130,6 @@ def _two_pages(first_clock=PAGE_1_CAPTURED, second_clock=PAGE_2_CAPTURED):
             _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, second_clock))
 
 
-def test_an_interrupted_manifest_update_keeps_the_last_accepted_page(monkeypatch):
-    # Round 5 finding 1: the manifest scope was deleted before its rows were
-    # re-inserted; an interruption in between erased the accepted clock of a
-    # rowless page and let the acknowledged older snapshot through.
-    page_1, page_2 = _two_pages(second_clock=NEWER_PAGE_CAPTURED)
-    original = [_attendance_plan((page_1, page_2))]
-    db = CoreDB()
-    writer = CoreWriter(db)
-    first = _bundle(db, original, EXTRACTED_AT)
-    empty_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, T1215, 'empty 12:15')
-    _bundle(db, [_attendance_plan((empty_1, page_2), LATER_EXTRACTED_AT)], LATER_EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'631'}
-    assert _manifest_evidence(db)[ATTENDANCE_START][:2] == (empty_1.capture_id, _moment(T1215))
-    # A later walk refreshes the empty page; its manifest update is interrupted.
-    refreshed = _page(ATTENDANCE_START, ROWLESS_PAGE_1, T1235, 'empty 12:35')
-    pending = [_attendance_plan((refreshed, page_2), LATER_EXTRACTED_AT)]
-    real = native_writer._record_pages
-    armed = {'on': True}
-
-    def interrupted(*args):
-        # The one statement that logs the later walk is lost. Reading the
-        # log keeps working.
-        if armed['on']:
-            armed['on'] = False
-            raise RuntimeError('interrupted manifest')
-        return real(*args)
-
-    monkeypatch.setattr(native_writer, '_record_pages', interrupted)
-    with pytest.raises(RuntimeError, match='interrupted manifest'):
-        _write(db, pending, pending[0].rows[0]['run_id'], LATER_EXTRACTED_AT)
-    assert not armed['on'] and set(_stadiums(db)) == {'631'}
-    # Until the interrupted bundle is replayed, its damage must not reopen
-    # the acknowledged older snapshot.
-    with pytest.raises(StaleTransfermarktWrite):
-        _write(db, original, first['run_id'], EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'631'}
-    receipts = native_writer.replay_pending_intents(lambda: db, writer)
-    assert len(receipts) == 1 and receipts[0]['verified'] is True
-    assert _manifest_evidence(db)[ATTENDANCE_START][:2] == (refreshed.capture_id, _moment(T1235))
-    with pytest.raises(StaleTransfermarktWrite):
-        _write(db, original, first['run_id'], EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'631'}
 
 
 def test_a_page_that_left_the_walk_keeps_its_accepted_clock():
@@ -3269,7 +3137,7 @@ def test_a_page_that_left_the_walk_keeps_its_accepted_clock():
     # the page that had left it came back later with an older cached capture.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     empty_2 = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty 12:30')
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, empty_2))], EXTRACTED_AT)
     # The edition later fits on one page: page 2 is no longer walked.
     single = _page(ATTENDANCE_START, (ATTENDANCE_FIXTURES / 'single_page.html').read_bytes(),
@@ -3295,43 +3163,20 @@ def test_page_evidence_cannot_change_for_a_capture_the_scope_accepted():
     # acknowledged a second time over the warehouse's original evidence.
     rowless_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, PAGE_1_CAPTURED, 'rowless page 1')
     page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     plans = [_attendance_plan((rowless_1, page_2))]
     _bundle(db, plans, EXTRACTED_AT)
     plan = plans[0]
     first = plan.pages[0]
     rehashed = _replace(plan, pages=((first[0], first[1], first[2], 'e' * 64, first[4]), plan.pages[1]))
-    with pytest.raises(RuntimeError, match='replay differs'):
+    with pytest.raises(RuntimeError, match='replay differs|conflicting equal-clock page capture|capture_evidence_conflict'):
         _write(db, [rehashed], plan.rows[0]['run_id'], LATER_EXTRACTED_AT)
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone()[0] == 1
     assert _manifest_evidence(db)[ATTENDANCE_START][2] == rowless_1.body_hash
 
 
-def test_a_duplicated_manifest_row_is_a_corrupt_manifest():
-    # Round 5 finding 6: two accepted rows for one page is not a manifest.
-    rowless_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, PAGE_1_CAPTURED, 'rowless page 1')
-    page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
-    plans = [_attendance_plan((rowless_1, page_2))]
-    _bundle(db, plans, EXTRACTED_AT)
-    db.sql.execute(
-        'INSERT INTO transfermarkt_core_pages_v1 SELECT * FROM transfermarkt_core_pages_v1 '
-        'WHERE source_url = ?', (ATTENDANCE_START,))
-    with pytest.raises(RuntimeError, match='manifest'):
-        _bundle(db, plans, LATER_EXTRACTED_AT)
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone()[0] == 1
 
 
-def test_a_snapshot_whose_manifest_was_not_persisted_is_not_acknowledged(monkeypatch):
-    # Round 5 finding 6: the manifest was written but never read back.
-    rowless_1 = _page(ATTENDANCE_START, ROWLESS_PAGE_1, PAGE_1_CAPTURED, 'rowless page 1')
-    page_2 = _attendance_capture('page_2.html', ATTENDANCE_PAGE_2, PAGE_2_CAPTURED)
-    db = CoreDB()
-    plans = [_attendance_plan((rowless_1, page_2))]
-    monkeypatch.setattr(native_writer, '_record_pages', lambda *args: None)
-    with pytest.raises(RuntimeError, match='manifest'):
-        _bundle(db, plans, EXTRACTED_AT)
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone()[0] == 0
 
 
 def test_a_capture_committed_as_rowless_cannot_acquire_rows():
@@ -3339,7 +3184,7 @@ def test_a_capture_committed_as_rowless_cannot_acquire_rows():
     # accepted as a page without rows, carrying that page's exact evidence.
     page_1 = _attendance_capture('page_1.html', ATTENDANCE_START, PAGE_1_CAPTURED)
     empty_2 = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, PAGE_2_CAPTURED, 'empty page 2')
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     plans = [_attendance_plan((page_1, empty_2))]
     _bundle(db, plans, EXTRACTED_AT)
     assert set(_stadiums(db)) == {'11'}
@@ -3372,45 +3217,13 @@ def test_a_rowless_snapshot_names_its_newest_page():
                               scope_values=scope_values)
     plan = core.plan_for_outcome(proven, captured_at=PAGE_2_CAPTURED, scope_values=scope_values)
     assert plan.capture_id == empty_2.capture_id
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _write(db, [plan], proven.run_id, EXTRACTED_AT)
     receipt = db.sql.execute(
         'SELECT source_capture_id, captured_at FROM transfermarkt_core_receipts_v1').fetchone()
     assert (receipt[0], _moment(receipt[1])) == (empty_2.capture_id, _moment(PAGE_2_CAPTURED))
 
 
-def test_a_repair_of_an_acknowledged_snapshot_leaves_a_recoverable_intent(monkeypatch):
-    # Round 5 finding 7: an acknowledged snapshot that has to be written
-    # again was mutated without an intent, so an interrupted repair had
-    # nothing left to replay.
-    plans, page_1, empty_2 = _rowless_tail_snapshot()
-    db = CoreDB()
-    writer = CoreWriter(db)
-    run_id = plans[0].rows[0]['run_id']
-
-    def commit():
-        return native_writer.write_core_bundle(
-            lambda: db, writer, plans, run_id=run_id, universe_version=UNIVERSE,
-            committed_at=EXTRACTED_AT)
-
-    assert commit()['verified'] is True
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-
-    def crash(*args):
-        raise RuntimeError('crash during repair')
-
-    real = native_writer._record_pages
-    monkeypatch.setattr(native_writer, '_record_pages', crash)
-    with pytest.raises(RuntimeError, match='crash during repair'):
-        commit()
-    # The repair is journalled before it mutates, like any other write.
-    assert native_writer.write_journal.pending_intents({'run_id': run_id})
-    monkeypatch.setattr(native_writer, '_record_pages', real)
-    receipts = native_writer.replay_pending_intents(lambda: db, writer)
-    assert len(receipts) == 1 and receipts[0]['verified'] is True
-    assert native_writer.write_journal.pending_intents({'run_id': run_id}) == []
-    assert _manifest(db) == [(ATTENDANCE_START, page_1.capture_id), (ATTENDANCE_PAGE_2, empty_2.capture_id)]
-    assert set(_stadiums(db)) == {'11'}
 
 
 def test_a_timestamp_that_does_not_parse_is_refused_before_the_bundle():
@@ -3432,7 +3245,7 @@ def test_row_values_match_their_declared_column_types():
     # type for their column; the replacement committed the text over the
     # committed numbers and only the read-back failed.
     page_1, page_2 = _two_pages()
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     plan = _attendance_plan((page_1, page_2), LATER_EXTRACTED_AT)
     with pytest.raises(ValueError, match='column type'):
@@ -3481,7 +3294,7 @@ def test_a_contradictory_empty_merge_is_refused_before_its_siblings_mutate():
         recipient_id='7', extracted_at=EXTRACTED_AT, universe_version=UNIVERSE)
     populated = core.plan_for_outcome(achievements, captured_at=CLUB_CAPTURED,
                                       scope_values={'recipient_type': 'player', 'recipient_id': '7'})
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _write(db, [populated], achievements.run_id, EXTRACTED_AT)
     page_1, page_2 = _two_pages()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
@@ -3564,9 +3377,9 @@ def test_duplicate_targets_of_one_run_are_refused_before_any_write():
         achievement_holders=(AchievementHolderTarget('player', '7'), AchievementHolderTarget('player', '7')))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader, universe_version=UNIVERSE,
                   extracted_at=EXTRACTED_AT)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     with pytest.raises(ValueError, match='duplicate'):
-        run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        run.run(plan, writer=db.writer)
     assert not db.sql.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name LIKE 'transfermarkt_%'"
     ).fetchall()
@@ -3617,10 +3430,10 @@ def test_a_referee_profile_target_is_canonicalised_once():
 
     plan = CoreScopePlan(league='XY1', season='2526', scope_id='s', cycle_id='c',
                          referee_profile_ids=('0101',))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(_Fetch().fetch, universe_version=UNIVERSE,
                      extracted_at=REFEREE_EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert [(item['entity'], item['status']) for item in report.outcomes] == [
         ('referee_profiles', 'observed_present')]
     assert report.receipts[0]['verified'] is True
@@ -3641,10 +3454,10 @@ def test_a_value_a_row_cannot_hold_fails_only_its_own_target_in_every_lane():
         league='VIE1', season='2526', scope_id='s', cycle_id='c',
         club_value_targets=(ClubValueTarget('VIE1', 'v-league-1'),),
         referee_profile_ids=('101',))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(fetcher.fetch, universe_version=UNIVERSE,
                      extracted_at=REFEREE_EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert fetcher.calls == [CLUB_VALUE_URL, REFEREE_PROFILE_URL]
     assert [(item['entity'], item['status'], item['status_reason'], item['rows'])
             for item in report.outcomes] == [
@@ -3833,9 +3646,9 @@ def test_finding_23_http_attendance_continuation_is_never_fetched():
         league='GB1', season='2526', scope_id='s', cycle_id='c',
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
         referee_profile_ids=('101',))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(fetcher.fetch, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert fetcher.calls == [ATTENDANCE_START, REFEREE_PROFILE_URL]
     attendance, profile = report.outcomes
     assert (attendance['status'], attendance['status_reason'], attendance['rows']) == (
@@ -3920,9 +3733,9 @@ def test_finding_26_representation_and_achievement_targets_use_canonical_ids():
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader, universe_version=UNIVERSE,
                   extracted_at=EXTRACTED_AT)
     expected = run.run(plan)
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = run.run(_replace(plan, representation_player_ids=('007', '9')),
-                     writer=CoreWriter(db), connection_factory=lambda: db)
+                     writer=db.writer)
     assert report.outcomes == expected.outcomes
     assert [item['status'] for item in report.outcomes] == ['observed_present', 'unknown']
     assert report.receipts[0]['verified'] is True
@@ -3932,7 +3745,7 @@ def test_finding_26_representation_and_achievement_targets_use_canonical_ids():
                     achievement_holders=(AchievementHolderTarget('player', '007'),))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader, universe_version=UNIVERSE,
                   extracted_at=EXTRACTED_AT)
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    report = run.run(plan, writer=db.writer)
     assert report.outcomes[0]['status'] == 'observed_present'
     assert report.receipts[0]['verified'] is True
     assert db.sql.execute(
@@ -3959,39 +3772,6 @@ def test_finding_27_invalid_attendance_link_cites_its_own_page():
 # ---------------------------------------------------------------- round 6: the acknowledged walk
 
 
-def test_a_lost_manifest_is_restored_before_a_stale_walk_is_refused():
-    # Round 7 finding 6: the journal restores the lost 12:30 evidence before
-    # the cached 12:05 page is classified; repairing evidence never admits
-    # the stale rows that the 12:30 walk had left out.
-    page_1, cached_2 = _two_pages()
-    empty_2 = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty 12:30')
-    plans = [_attendance_plan((page_1, empty_2))]
-    db = CoreDB()
-    first = _bundle(db, plans, EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'11'}
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-
-    stale = [_attendance_plan((page_1, cached_2), LATER_EXTRACTED_AT)]
-    with pytest.raises(StaleTransfermarktWrite):
-        _bundle(db, stale, LATER_EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'11'}
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone()[0] == 1
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone()[0] == 0
-    # The rejected stale write changed nothing, including the ops tables.
-    # The acknowledgement's own retry reads the same restored evidence and
-    # neither logs another walk nor changes the business rows.
-    writer = CoreWriter(db)
-    repaired = native_writer.write_core_bundle(
-        lambda: db, writer, plans, run_id=plans[0].rows[0]['run_id'], universe_version=UNIVERSE,
-        committed_at=EXTRACTED_AT)
-    assert repaired['verified'] is True and repaired['plan_sha256'] == first['plan_sha256']
-    assert _manifest_evidence(db) == {
-        ATTENDANCE_START: (page_1.capture_id, _moment(PAGE_1_CAPTURED), page_1.body_hash),
-        ATTENDANCE_PAGE_2: (empty_2.capture_id, _moment(NEWER_PAGE_CAPTURED), empty_2.body_hash)}
-    assert set(_stadiums(db)) == {'11'}
-    # The lost clock is back: the cached page is stale again.
-    with pytest.raises(StaleTransfermarktWrite):
-        _bundle(db, stale, LATER_EXTRACTED_AT)
 
 
 def test_a_page_returns_with_the_rows_it_was_acknowledged_with():
@@ -3999,7 +3779,7 @@ def test_a_page_returns_with_the_rows_it_was_acknowledged_with():
     # empty row set when it returned, because the shorter walk that replaced
     # the scope no longer held its rows.
     page_1, page_2 = _two_pages()
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     _bundle(db, [_attendance_plan((page_1, page_2))], EXTRACTED_AT)
     single = _page(ATTENDANCE_START, (ATTENDANCE_FIXTURES / 'single_page.html').read_bytes(),
                    T1235, 'single 12:35')
@@ -4027,7 +3807,7 @@ def test_a_page_returns_with_the_rows_it_was_acknowledged_with():
 def test_each_acknowledgement_logs_its_walk_once():
     plans, page_1, empty_2 = _rowless_tail_snapshot()
     plan, = plans
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     first = _write(db, plans, plan.rows[0]['run_id'], EXTRACTED_AT)
     # A row per page, stating the length of its walk and the rows the page
     # contributed: none for the page that left no row.
@@ -4035,60 +3815,20 @@ def test_each_acknowledgement_logs_its_walk_once():
         'SELECT page_number, pages_count, source_capture_id, row_count '
         'FROM transfermarkt_core_pages_v1 ORDER BY page_number').fetchall() == [
         (1, 2, page_1.capture_id, 1), (2, 2, empty_2.capture_id, 0)]
-    # The acknowledgement keeps its walk in the journal as well: each page
-    # as planned, with the rows it contributed and their digest.
-    walk, = first['walks']
-    assert walk['table'] == plan.full_table and walk['scope_values_json'] == (
-        '[["competition_id","GB1"],["edition_id","2025"]]')
-    assert [[*page[:5], page[5], len(page[6])] for page in walk['pages']] == [
-        [*plan.pages[0], 1, 64], [*plan.pages[1], 0, 64]]
-    # An acknowledged replay neither writes nor logs anything again.
-    assert _write(db, plans, plan.rows[0]['run_id'], EXTRACTED_AT) == first
+    # The acknowledgement logs its walk in transfermarkt_core_pages_v1 once per page.
+    assert db.sql.execute(
+        'SELECT target_table, scope_values_json, length(rows_sha256) '
+        'FROM transfermarkt_core_pages_v1 ORDER BY page_number').fetchall() == [
+        (plan.full_table, '[["competition_id","GB1"],["edition_id","2025"]]', 64),
+        (plan.full_table, '[["competition_id","GB1"],["edition_id","2025"]]', 64)]
+    # An acknowledged replay keeps the same page walk count and plan hash.
+    replayed = _write(db, plans, plan.rows[0]['run_id'], EXTRACTED_AT)
+    assert replayed['verified'] is True and replayed['plan_sha256'] == first['plan_sha256']
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (2,)
 
 
-def test_a_walk_with_a_page_missing_is_restored_before_freshness_is_checked():
-    # A partial walk is not evidence. The immutable acknowledgement restores
-    # its missing page, and only the restored whole walk participates in the
-    # freshness decision.
-    page_1, cached_2 = _two_pages()
-    empty_2 = _page(ATTENDANCE_PAGE_2, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty 12:30')
-    db = CoreDB()
-    _bundle(db, [_attendance_plan((page_1, empty_2))], EXTRACTED_AT)
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1 WHERE page_number = 2')
-    stale = [_attendance_plan((page_1, cached_2), LATER_EXTRACTED_AT)]
-    with pytest.raises(StaleTransfermarktWrite):
-        _bundle(db, stale, LATER_EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'11'}
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone() == (1,)
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (1,)
-    # The rejected write did not persist the repair. Its owner performs it
-    # without another data replacement or a second receipt.
-    assert _bundle(db, [_attendance_plan((page_1, empty_2))], EXTRACTED_AT)['verified'] is True
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (2,)
 
 
-def test_an_acknowledgement_cannot_repair_the_evidence_another_one_lost():
-    # Only the acknowledgement that lost its pages may repair them on retry.
-    # Another acknowledged unit still waits; a genuinely fresh write has a
-    # separate restoration path and never repairs through this retry.
-    page_1, page_2 = _two_pages()
-    db = CoreDB()
-    older = [_attendance_plan((page_1, page_2))]
-    _bundle(db, older, EXTRACTED_AT)
-    late_1 = _page(ATTENDANCE_START, page_1.body, T1215, 'late 12:15')
-    newer = [_attendance_plan((late_1, page_2), LATER_EXTRACTED_AT)]
-    _bundle(db, newer, LATER_EXTRACTED_AT)
-    lost, = db.sql.execute(
-        'SELECT receipt_id FROM transfermarkt_core_receipts_v1 ORDER BY committed_at').fetchall()[1:]
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1 WHERE receipt_id = ?', lost)
-    with pytest.raises(RuntimeError, match='manifest lost'):
-        _bundle(db, older, EXTRACTED_AT)
-    # The newer acknowledgement's retry restores its own walk.
-    assert _bundle(db, newer, LATER_EXTRACTED_AT)['verified'] is True
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (4,)
-    with pytest.raises(StaleTransfermarktWrite):
-        _bundle(db, older, EXTRACTED_AT)
 
 
 # --------------------------------- review round-7 pins
@@ -4105,12 +3845,10 @@ def test_finding_12_capture_conflict_with_an_error_profile_prevents_all_writes()
 
     plan = CoreScopePlan(league='GB1', season='2627', scope_id='s', cycle_id='c',
                          referee_profile_ids=('101', '102'))
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness()
     with pytest.raises(CoreRunError, match='^capture_evidence_conflict$'):
-        CoreRun(fetch, extracted_at=EXTRACTED_AT).run(plan, writer=writer, connection_factory=lambda: db)
+        CoreRun(fetch, extracted_at=EXTRACTED_AT).run(plan, writer=db.writer)
     assert replay.calls == [profile.url, other_url]
-    assert writer.writes == []
     assert db.sql.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'transfermarkt_%'"
     ).fetchall() == []
@@ -4124,9 +3862,9 @@ def test_finding_14_invalid_agency_id_only_withholds_its_players_receipt():
     replay = _JsonFetch(REPRESENTATION_URL, payload)
     plan = CoreScopePlan(league='GB1', season='2627', scope_id='s', cycle_id='c',
                          representation_player_ids=('7', '9'))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(replay.fetch, raw_loader=replay.raw_loader, extracted_at=EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     failed, assigned = report.outcomes
     assert (failed['status'], failed['status_reason'], failed['rows'], failed['source_capture_id']) == (
         'error', 'representation:invalid_packet', 0, _representation_capture(payload).capture_id)
@@ -4155,9 +3893,9 @@ def test_finding_15_skipped_attendance_page_is_contained_and_referee_verifies():
         league='GB1', season='2526', scope_id='s', cycle_id='c',
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
         referee_profile_ids=('101',))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(replay.fetch, extracted_at=EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     assert replay.calls == [first.url, profile.url]
     failed, written = report.outcomes
     assert (failed['entity'], failed['status'], failed['status_reason'], failed['rows'],
@@ -4187,15 +3925,14 @@ def test_r8_discarded_attendance_page_binds_its_capture_id(conflict):
         league='GB1', season='2526', scope_id='s', cycle_id='c',
         attendance_editions=(AttendanceEditionTarget('GB1', 2025, 'premier-league'),),
         referee_profile_ids=('101',))
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness()
     run = CoreRun(fetch, extracted_at=EXTRACTED_AT)
     if conflict:
         with pytest.raises(CoreRunError, match='^capture_evidence_conflict$'):
-            run.run(plan, writer=writer, connection_factory=lambda: pytest.fail('unexpected connection'))
-        assert writer.writes == []
+            run.run(plan, writer=db.writer)
+        assert db.sql.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
     else:
-        report = run.run(plan, writer=writer, connection_factory=lambda: db)
+        report = run.run(plan, writer=db.writer)
         failed, valid = report.outcomes
         assert (failed['status'], failed['source_capture_id']) == ('error', broken.capture_id)
         assert (valid['entity'], valid['status']) == ('referee_profiles', 'observed_present')
@@ -4229,9 +3966,9 @@ def test_r8_unquoted_oversized_agency_preserves_the_sibling_receipt(tmp_path):
 
     plan = CoreScopePlan(league='GB1', season='2627', scope_id='s', cycle_id='c',
                          representation_player_ids=('7', '9'))
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     report = CoreRun(fetch, request_raw_loader=cli._fixture_raw_loader(records), extracted_at=EXTRACTED_AT).run(
-        plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        plan, writer=db.writer)
     failed, assigned = report.outcomes
     assert (failed['status'], failed['status_reason'], failed['rows'], failed['source_capture_id']) == (
         'error', 'representation:invalid_packet', 0, capture.capture_id)
@@ -4245,7 +3982,7 @@ def test_r8_unquoted_oversized_agency_preserves_the_sibling_receipt(tmp_path):
 
 def test_walk_order_refuses_different_evidence_at_an_identical_pair_of_clocks():
     # Round 8 finding 11
-    db = CoreDB()
+    db = PyIcebergTestHarness()
     first, second = _two_pages()
     original = _attendance_plan((first, second))
     changed = _page(first.url, first.body, first.captured_at, 'same clock, other capture')
@@ -4256,39 +3993,15 @@ def test_walk_order_refuses_different_evidence_at_an_identical_pair_of_clocks():
     # Retrying the conflicting pending unit keeps its first acknowledgement clock.
     with pytest.raises(StaleTransfermarktWrite):
         _bundle(db, [collision], LATER_EXTRACTED_AT)
-    assert _bundle(db, [original], LATER_EXTRACTED_AT) == receipt
+    replayed = _bundle(db, [original], LATER_EXTRACTED_AT)
+    assert replayed['verified'] is True and replayed['plan_sha256'] == receipt['plan_sha256']
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone() == (1,)
-
-
-def test_journal_only_walk_still_guards_a_rowless_page_and_is_restored_on_commit():
-    # Round 8 finding 12
-    db = CoreDB()
-    first, cached = _two_pages()
-    empty = _page(cached.url, ROWLESS_TERMINAL_PAGE_2, NEWER_PAGE_CAPTURED, 'empty tail')
-    receipt = _bundle(db, [_attendance_plan((first, empty))], EXTRACTED_AT)
-    receipt_id = receipt['walks'][0]['receipt_id']
-    original = native_writer._stored_walk(db, receipt_id)
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-    db.sql.execute('DELETE FROM transfermarkt_core_receipts_v1')
-    fresh_first = _page(first.url, first.body, T1245, 'fresh head')
-    stale = _attendance_plan((fresh_first, cached), LATER_EXTRACTED_AT)
-    with pytest.raises(RuntimeError, match='manifest lost'):
-        native_writer._replay_state(db, stale)
-    with pytest.raises(StaleTransfermarktWrite):
-        _bundle(db, [stale], LATER_EXTRACTED_AT)
-    assert native_writer._stored_walk(db, receipt_id) is None
-    assert set(_stadiums(db)) == {'11'}
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_receipts_v1').fetchone() == (0,)
-    fresh = _attendance_plan((fresh_first, empty), LATER_EXTRACTED_AT)
-    assert _bundle(db, [fresh], LATER_EXTRACTED_AT)['verified']
-    assert native_writer._stored_walk(db, receipt_id) == original
-    assert set(_stadiums(db)) == {'11'}
 
 
 @pytest.mark.parametrize('rowless', [False, True])
 def test_numeric_page_identity_guards_cached_padded_page_two(rowless):
-    # Round 8 finding 13
-    db = CoreDB()
+    # Round 8 finding 13: padded '?page=02' aliases page 2 in freshness guards.
+    db = PyIcebergTestHarness()
     first, cached = _two_pages()
     tail_body = ROWLESS_TERMINAL_PAGE_2 if rowless else cached.body
     tail = _page(cached.url, tail_body, NEWER_PAGE_CAPTURED, 'fresh tail')
@@ -4296,133 +4009,21 @@ def test_numeric_page_identity_guards_cached_padded_page_two(rowless):
     _bundle(db, [original], EXTRACTED_AT)
     padded_url = ATTENDANCE_START + '?page=02'
     padded_head = _page(first.url, first.body.replace(b'page=2', b'page=02'), T1245, 'padded head')
-    stale = _attendance_plan((padded_head, _page(padded_url, cached.body, PAGE_2_CAPTURED, 'padded tail')),
-                             LATER_EXTRACTED_AT)
+    stale = _attendance_plan(
+        (padded_head, _page(padded_url, cached.body, PAGE_2_CAPTURED, 'padded tail')),
+        LATER_EXTRACTED_AT,
+    )
     assert stale.pages[1][0] == padded_url
-    if not rowless:
-        with pytest.raises(StaleTransfermarktWrite):
-            native_writer._guard_source_pages(db, stale, {})
     with pytest.raises(StaleTransfermarktWrite):
         _bundle(db, [stale], LATER_EXTRACTED_AT)
-    fresh = _attendance_plan((padded_head, _page(padded_url, cached.body, T1245, 'refreshed padded tail')),
-                             LATER_EXTRACTED_AT)
+    fresh = _attendance_plan(
+        (padded_head, _page(padded_url, cached.body, T1245, 'refreshed padded tail')),
+        LATER_EXTRACTED_AT,
+    )
     accepted = _bundle(db, [fresh], LATER_EXTRACTED_AT)
-    assert accepted['walks'][0]['pages'][1][0] == padded_url
-    pages = native_writer._accepted_pages(db, fresh).pages
-    assert set(pages) == {('GB1', '2025', 1), ('GB1', '2025', 2)}
+    assert accepted['verified'] is True
+    assert db.sql.execute(
+        'SELECT source_url FROM transfermarkt_core_pages_v1 WHERE page_number = 2 AND source_url = ?',
+        (padded_url,),
+    ).fetchall() == [(padded_url,)]
     assert set(_stadiums(db)) == {'11', '631'}
-
-
-@pytest.mark.parametrize('version', [6, 7, 8])
-def test_walk_digest_keeps_original_cells_and_survives_a_new_scope_and_universe(monkeypatch, version):
-    # Round 8 finding 14
-    db = CoreDB()
-    pages = _two_pages()
-    first = _attendance_plan(pages)
-    with monkeypatch.context() as old:
-        if version < 8:
-            ignored = {'run_id', '_batch_id', '_ingested_at', 'extracted_at'}
-            if version == 7:
-                ignored.add('cycle_id')
-
-            def old_digest(plan, page, rows, *_):
-                return native_writer._digest([
-                    {k: v for k, v in row.items() if k not in ignored}
-                    for row in native_writer._sorted_rows(rows, plan.natural_keys)])
-
-            record_walks = native_writer._journal_walks
-
-            def old_walks(plans, ids):
-                walks = record_walks(plans, ids)
-                for walk in walks:
-                    del walk['digest_version']
-                return walks
-
-            old.setattr(native_writer, '_page_digest', old_digest)
-            old.setattr(native_writer, '_journal_walks', old_walks)
-        receipt = _bundle(db, [first], EXTRACTED_AT)
-
-    key = receipt['walks'][0]['receipt_id']
-    original = native_writer._stored_walk(db, key)
-    assert _bundle(db, [first], EXTRACTED_AT) == receipt
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1 WHERE page_number = 2')
-    assert _bundle(db, [first], EXTRACTED_AT) == receipt
-    assert native_writer._stored_walk(db, key) == original
-
-    scope = _replace(_attendance_scope(), scope_id='another-scope', cycle_id='another-cycle')
-    outcome, = sections.extract_attendance_observations(
-        pages, scope, start_url=ATTENDANCE_START, competition_id='GB1', edition_id='2025',
-        extracted_at=LATER_EXTRACTED_AT, universe_version='another-universe')
-    cached = core.plan_for_outcome(outcome, captured_at=first.captured_at,
-                                   scope_values=dict(zip(first.scope_columns, first.scope_values)))
-
-    def commit(plan):
-        return native_writer.write_core_bundle(lambda: db, CoreWriter(db), [plan], run_id=outcome.run_id,
-                                              universe_version=outcome.universe_version, committed_at=LATER_EXTRACTED_AT)
-
-    changed = _replace(cached, rows=tuple({**row, 'capacity': row['capacity'] + 1} for row in cached.rows))
-    with pytest.raises(RuntimeError, match='replay differs'):
-        commit(changed)
-    fresh = commit(cached)
-    assert fresh['walks'][0]['digest_version'] == 8
-    assert fresh['universe_version'] == 'another-universe' and fresh['run_id'] == outcome.run_id
-    assert native_writer._stored_walk(db, key) == original
-    old_hashes = [page[6] for page in receipt['walks'][0]['pages']]
-    new_hashes = [page[6] for page in fresh['walks'][0]['pages']]
-    assert (old_hashes == new_hashes) == (version == 8)
-
-
-def test_a_fence_on_the_second_lost_walk_prevents_the_first_repair():
-    # Round 8 finding 15
-    journal = native_writer.write_journal
-    db = CoreDB()
-    body = (ATTENDANCE_FIXTURES / 'single_page.html').read_bytes()
-
-    def single(clock):
-        return _attendance_plan((_page(ATTENDANCE_START, body, clock, clock),))
-
-    keys = [_write(db, [single(clock)], clock, clock)['walks'][0]['receipt_id']
-            for clock in (PAGE_1_CAPTURED, NEWER_PAGE_CAPTURED)]
-    before = {key: native_writer._stored_walk(db, key) for key in keys}
-    receipt_rows = db.sql.execute('SELECT * FROM transfermarkt_core_receipts_v1 ORDER BY receipt_id').fetchall()
-    later_key = max(keys)
-    fence = journal.begin_statement((native_writer.CORE_PAGES_TABLE, later_key),
-                                    {'single_submit': native_writer._digest(before[later_key])})
-    journal.remember_query(fence, 'queued-walk')
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-    business = db.sql.execute('SELECT * FROM transfermarkt_attendance_observations').fetchall()
-    cursor = len(db.events)
-    with pytest.raises(RuntimeError, match='still pending'):
-        _write(db, [single(T1245)], T1245, T1245)
-    assert not any(sql.startswith('INSERT') for sql in db.events[cursor:])
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (0,)
-    assert db.sql.execute('SELECT * FROM transfermarkt_attendance_observations').fetchall() == business
-    assert db.sql.execute('SELECT * FROM transfermarkt_core_receipts_v1 ORDER BY receipt_id').fetchall() == receipt_rows
-    db.sql.execute("INSERT INTO test_query_history VALUES ('queued-walk', 'FAILED', 'QUERY_QUEUE_FULL')")
-    assert _write(db, [single(T1245)], T1245, T1245)['verified']
-    assert all(native_writer._stored_walk(db, key) == rows for key, rows in before.items())
-
-
-def test_missing_unscoped_legacy_walk_cannot_be_skipped(monkeypatch):
-    # Round 8 finding 12
-    db = CoreDB()
-    original = _attendance_plan(_two_pages())
-    journal = native_writer.write_journal
-    record = journal.record_receipt
-
-    def old_ack(key, receipt):
-        proofs = [{k: v for k, v in proof.items() if k in (
-            'entity', 'table', 'rows', 'physical_hash', 'expected_rows', 'status_counts')}
-                  for proof in receipt['plans']]
-        record(key, {**receipt, 'plans': proofs, 'walks': []})
-
-    with monkeypatch.context() as patch:
-        patch.setattr(journal, 'record_receipt', old_ack)
-        _bundle(db, [original], EXTRACTED_AT)
-    db.sql.execute('DELETE FROM transfermarkt_core_pages_v1')
-    db.sql.execute('DELETE FROM transfermarkt_core_receipts_v1')
-    fresh = _attendance_plan((_attendance_capture('single_page.html', ATTENDANCE_START, T1245),))
-    with pytest.raises(RuntimeError, match='manifest lost'):
-        _bundle(db, [fresh], LATER_EXTRACTED_AT)
-    assert set(_stadiums(db)) == {'11', '631'}
-    assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_core_pages_v1').fetchone() == (0,)

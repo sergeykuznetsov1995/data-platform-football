@@ -7,7 +7,7 @@ from scrapers.transfermarkt.client import TransfermarktHttpClient
 from scrapers.transfermarkt.models import FetchStatus, SharedTrafficLedger
 from scrapers.transfermarkt.orchestrator import CoreRun, CoreScopePlan
 from scrapers.transfermarkt.raw_store import RawResponseStore
-from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 from tests.unit.scrapers.test_transfermarkt_sections import REPRESENTATION_URL, _representation_capture
 from tests.unit.scrapers.test_transfermarkt_traffic import _ClientFactory, _FakeResp
 
@@ -43,10 +43,10 @@ def test_production_representation_fetch_preserves_sibling_receipts(oversized, t
 
     plan = CoreScopePlan(league='GB1', season='2627', scope_id='s', cycle_id='c',
                          representation_player_ids=('7', '9'))
-    db = CoreDB()
+    db = PyIcebergTestHarness(tmp_path)
     try:
         report = CoreRun(fetch, raw_loader=store.load_capture).run(
-            plan, writer=CoreWriter(db), connection_factory=lambda: db)
+            plan, writer=db.writer)
     finally:
         client.close()
     assert [url for tls in transport.clients for url, _ in tls.get_calls] == [REPRESENTATION_URL]

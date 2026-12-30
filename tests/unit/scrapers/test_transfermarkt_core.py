@@ -330,7 +330,7 @@ def test_squad_adapter_preserves_attribute_and_contract_club_identity():
 
 def test_dq_accepts_verified_referee_directory_aliases_at_distinct_clocks(tmp_path, monkeypatch):
     # Round 11 finding 10
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
     from tests.unit.scrapers.test_transfermarkt_sections import (
         REFEREE_DIRECTORY_URL, _bundle, _referee_body, _referee_directory, _referee_page,
     )
@@ -344,7 +344,7 @@ def test_dq_accepts_verified_referee_directory_aliases_at_distinct_clocks(tmp_pa
     original, = _referee_directory((first,))
     later, = _referee_directory((alias,))
 
-    db = CoreDB()
+    db = PyIcebergTestHarness(tmp_path)
     for outcome in (original, later):
         plan = core.plan_for_outcome(outcome, captured_at=outcome.capture.captured_at,
                                      scope_values={'competition_id': 'XY1', 'edition_id': '2025'})
@@ -565,7 +565,7 @@ def test_finding_3_empty_squad_from_another_season_cannot_replace_memberships(tm
     # Round 7 finding 3: even a proven empty squad must name the season it replaces.
     from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
     from scrapers.transfermarkt.orchestrator import ClubTarget, CoreRun, CoreScopePlan
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
     monkeypatch.setenv('TM_WRITER_LOCK_PATH', str(tmp_path / 'writer.lock'))
     monkeypatch.setenv('TM_CORE_WRITE_JOURNAL_DIR', str(tmp_path / 'journal'))
@@ -580,25 +580,22 @@ def test_finding_3_empty_squad_from_another_season_cannot_replace_memberships(tm
         return FetchOutcome(status=FetchStatus.OK, value=capture.text, raw_capture_id=capture.capture_id,
                             raw_body_hash=capture.body_hash, raw_fetched_at=capture.captured_at)
 
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness(tmp_path)
     target = ClubTarget(club_id, 'club', squad_url=current.url)
     plan = CoreScopePlan(league='GB1', season='2627', scope_id='s', cycle_id='c',
                          edition_id='2026', clubs=(target,))
     run = CoreRun(fetch, extracted_at=EXTRACTED_AT)
-    report = run.run(plan, writer=writer, connection_factory=lambda: db)
+    report = run.run(plan, writer=db.writer)
     receipt, = report.receipts
     assert receipt['verified'] is True
     count = 'SELECT COUNT(*) FROM transfermarkt_squad_memberships WHERE season = ? AND club_id = ?'
     assert db.sql.execute(count, ('2627', club_id)).fetchone() == (38,)
     receipts = 'SELECT receipt_id FROM transfermarkt_core_receipts_v1 ORDER BY receipt_id'
     before = db.sql.execute(receipts).fetchall()
-    writes = list(writer.writes)
 
     wrong = replace(plan, clubs=(replace(target, squad_url=empty.url),))
     with pytest.raises(CoreParseError, match='^row_scope_mismatch$'):
-        run.run(wrong, writer=writer, connection_factory=lambda: db)
-    assert writer.writes == writes
+        run.run(wrong, writer=db.writer)
     assert db.sql.execute(receipts).fetchall() == before
     assert db.sql.execute(count, ('2627', club_id)).fetchone() == (38,)
     unreadable = {'league': 'GB1', 'season': 'bad', 'club_id': club_id}

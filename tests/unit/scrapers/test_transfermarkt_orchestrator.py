@@ -23,7 +23,7 @@ from scrapers.transfermarkt.orchestrator import (
     transfers_url,
 )
 from tests.unit.scrapers.test_transfermarkt_core import EXTRACTED_AT, UNIVERSE, _load
-from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
 pytestmark = pytest.mark.unit
 
@@ -106,8 +106,8 @@ def test_squad_scope_run_produces_outcomes_dq_and_one_bundle_per_capture():
                                    squad_url=capture.url),))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader,
                   universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert [item['entity'] for item in report.outcomes] == [
         'squad_memberships', 'player_attribute_observations', 'player_contract_observations']
     assert all(item['status'] == 'observed_present' for item in report.outcomes)
@@ -118,7 +118,7 @@ def test_squad_scope_run_produces_outcomes_dq_and_one_bundle_per_capture():
                   'transfermarkt_player_contract_observations'):
         assert db.sql.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == report.outcomes[0]['rows']
     # Idempotent replay of the same unit returns the same verified receipt.
-    again = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    again = run.run(plan, writer=db.writer)
     assert again.receipts == report.receipts
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_squad_memberships').fetchone()[0] \
         == report.outcomes[0]['rows']
@@ -131,8 +131,8 @@ def test_career_pair_writes_one_bundle_per_capture():
     plan = _plan(clubs=(), market_value_player_ids=(player_id,))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader,
                   universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert report.outcomes[0]['entity'] == 'market_value_points'
     assert len(report.receipts) == 1
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_market_value_points').fetchone()[0] \
@@ -207,8 +207,8 @@ def test_coach_history_writes_the_club_scoped_stint_bundle():
                                    coach_history_url=capture.url),))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader,
                   universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert report.outcomes[0]['entity'] == 'coach_stints'
     assert report.dq['verified_write_coverage'] == 1.0
     assert db.sql.execute('SELECT COUNT(*) FROM transfermarkt_coach_stints').fetchone()[0] == \
@@ -333,8 +333,8 @@ def test_cli_require_complete_rejects_partial_replay(tmp_path, monkeypatch, writ
     args = ['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1',
             '--season', '2627', '--report-out', str(output)]
     if writing:
-        db = CoreDB()
-        options = {'writer': CoreWriter(db), 'connection_factory': lambda: db}
+        db = PyIcebergTestHarness(tmp_path)
+        options = {'writer': db.writer}
         monkeypatch.setattr(cli, '_write_options', lambda args: options)
         args.append('--write')
 
@@ -357,11 +357,13 @@ def test_cli_require_complete_rejects_partial_replay(tmp_path, monkeypatch, writ
 def test_cli_require_complete_checks_each_written_outcome(tmp_path, monkeypatch, damage):
     from dags.scripts import run_transfermarkt_core as cli
 
+    from scrapers.transfermarkt import writer as tm_writer
+
     _write_replay_manifest(tmp_path, [_load('squad')])
-    db = CoreDB()
-    options = {'writer': CoreWriter(db), 'connection_factory': lambda: db}
+    db = PyIcebergTestHarness(tmp_path)
+    options = {'writer': db.writer}
     monkeypatch.setattr(cli, '_write_options', lambda args: options)
-    write_bundle = orchestrator.native_writer.write_core_bundle
+    write_bundle = tm_writer.write_core_bundle_pyiceberg
 
     def write_with_damaged_receipt(*args, **kwargs):
         receipt = write_bundle(*args, **kwargs)
@@ -376,8 +378,14 @@ def test_cli_require_complete_checks_each_written_outcome(tmp_path, monkeypatch,
         elif damage == 'missing_receipt_readback':
             receipt['receipt_readback'] = False
         elif damage == 'wrong_capture':
-            db.sql.execute("UPDATE transfermarkt_core_receipts_v1 SET source_capture_id = ? "
-                           "WHERE entity = 'squad_memberships'", ('a' * 64,))
+            db.mutate_table(
+                'ops',
+                'transfermarkt_core_receipts_v1',
+                lambda rows: [
+                    {**r, 'source_capture_id': 'a' * 64} if r['entity'] == 'squad_memberships' else r
+                    for r in rows
+                ],
+            )
         elif damage == 'wrong_bundle':
             receipt['identity']['digest'] = 'a' * 64
         elif damage == 'reordered_plan_hashes':
@@ -390,15 +398,16 @@ def test_cli_require_complete_checks_each_written_outcome(tmp_path, monkeypatch,
         elif damage == 'unrelated_receipt':
             # A pinned extraction clock can produce other packets with the same run ID.
             nw = orchestrator.native_writer
-            columns = ', '.join(nw.RECEIPT_COLUMNS)
-            record = dict(zip(nw.RECEIPT_COLUMNS, db.sql.execute(
-                f"SELECT {columns} FROM transfermarkt_core_receipts_v1 LIMIT 1").fetchone(), strict=True))
-            record['receipt_id'] = nw._receipt_id(record['plan_sha256'], receipt['run_id'], 'a' * 64)
-            db.sql.execute(f"INSERT INTO transfermarkt_core_receipts_v1 ({columns}) "
-                           f"VALUES ({', '.join('?' for _ in record)})", tuple(record.values()))
+
+            def _add_unrelated(rows):
+                extra = dict(rows[0])
+                extra['receipt_id'] = nw._receipt_id(extra['plan_sha256'], receipt['run_id'], 'a' * 64)
+                return [*rows, extra]
+
+            db.mutate_table('ops', 'transfermarkt_core_receipts_v1', _add_unrelated)
         return receipt
 
-    monkeypatch.setattr(orchestrator.native_writer, 'write_core_bundle', write_with_damaged_receipt)
+    monkeypatch.setattr(tm_writer, 'write_core_bundle_pyiceberg', write_with_damaged_receipt)
     args = ['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1',
             '--season', '2627', '--write', '--require-complete']
     assert cli.main(args) == (0 if damage in {'none', 'unrelated_receipt', 'legacy_identity', 'alias_identity'} else 1)
@@ -411,21 +420,28 @@ def test_final_readback_rejects_swapped_capture_ids_for_two_coach_profiles(legac
     replay = _ReplayFetch({'coach_profile'})
     plan = _plan(clubs=(), coach_profile_ids=(('139997', 'arturo-berroa'), ('7898', 'theodore-whitmore')))
     run = CoreRun(replay.fetch, raw_loader=replay.raw_loader, universe_version=UNIVERSE, extracted_at=EXTRACTED_AT)
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert len(report.receipts) == 2 and len({r['run_id'] for r in report.receipts}) == 1
     if legacy:
         for receipt in report.receipts:
             receipt.pop('identity')
-    assert completion_error(report, lambda: db) is None
+    assert completion_error(report, db.writer) is None
 
     rows = db.sql.execute('SELECT receipt_id, source_capture_id, physical_hash FROM transfermarkt_core_receipts_v1 '
                           'ORDER BY receipt_id').fetchall()
     (id_a, source_a, hash_a), (id_b, source_b, hash_b) = rows
     assert source_a != source_b and hash_a != hash_b
-    db.sql.executemany('UPDATE transfermarkt_core_receipts_v1 SET source_capture_id = ? WHERE receipt_id = ?',
-                       [(source_b, id_a), (source_a, id_b)])
-    assert completion_error(report, lambda: db) is not None
+    swaps = {id_a: source_b, id_b: source_a}
+    db.mutate_table(
+        'ops',
+        'transfermarkt_core_receipts_v1',
+        lambda items: [
+            {**r, 'source_capture_id': swaps.get(r['receipt_id'], r['source_capture_id'])}
+            for r in items
+        ],
+    )
+    assert completion_error(report, db.writer) is not None
 
 
 def test_complete_replay_option_cannot_start_live_acquisition(monkeypatch):
@@ -564,8 +580,8 @@ def test_failed_json_fetch_binds_its_supplied_evidence_before_writes(conflict):
         with pytest.raises(CoreRunError, match='^capture_evidence_conflict$'):
             run.run(plan, writer=object(), connection_factory=lambda: pytest.fail('unexpected connection'))
     else:
-        db = CoreDB()
-        report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        db = PyIcebergTestHarness()
+        report = run.run(plan, writer=db.writer)
         failed = report.outcomes[-1]
         assert (failed['status'], failed['source_capture_id']) == ('unavailable', None)
         receipt, = report.receipts
@@ -585,8 +601,8 @@ def test_offline_career_capture_aliases_keep_both_request_records(tmp_path, monk
     transfer = replace(mv, endpoint='transfer_events', url=transfers_url('7'),
                        captured_at='2026-01-01T10:00:00.000000+00:00')
     _write_replay_manifest(tmp_path, [transfer, mv])
-    db = CoreDB()
-    options = {'writer': CoreWriter(db), 'connection_factory': lambda: db}
+    db = PyIcebergTestHarness(tmp_path)
+    options = {'writer': db.writer}
     monkeypatch.setattr(cli, '_write_options', lambda args: options)
     path = tmp_path / 'report.json'
     assert cli.main(['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1', '--season', '2627',
@@ -629,8 +645,8 @@ def test_shared_empty_squad_capture_keeps_each_requested_club(different_body):
         with pytest.raises(CoreRunError, match='^capture_evidence_conflict$'):
             run.run(plan, writer=object(), connection_factory=lambda: pytest.fail('unexpected connection'))
         return
-    db = CoreDB()
-    report = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+    db = PyIcebergTestHarness()
+    report = run.run(plan, writer=db.writer)
     assert report.dq['errors'] == []
     assert report.dq['outcome_status_counts'] == {'observed_empty': 6}
     assert len(report.receipts) == 2 and all(r['verified'] is True for r in report.receipts)
@@ -671,9 +687,8 @@ def test_finding_17_offline_cli_accounts_for_every_manifest_record(case, tmp_pat
     args = ['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1', '--season', '2627',
             '--write', '--report-out', str(report_path)]
 
-    db = CoreDB()
-    writer = CoreWriter(db)
-    monkeypatch.setattr(cli, '_write_options', lambda args: {'writer': writer, 'connection_factory': lambda: db})
+    db = PyIcebergTestHarness(tmp_path)
+    monkeypatch.setattr(cli, '_write_options', lambda args: {'writer': db.writer})
     plan_errors = {
         'club_values': "The offline replay plan cannot represent 'club_values' fixtures yet",
         'missing_start': 'attendance_first_page_missing',
@@ -684,7 +699,7 @@ def test_finding_17_offline_cli_accounts_for_every_manifest_record(case, tmp_pat
             cli.main(args)
         assert caught.value.code == 2
         assert plan_errors[case] in capsys.readouterr().err
-        assert writer.writes == []
+        assert db.sql.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
         return
 
     if case == 'unreached':
@@ -749,9 +764,8 @@ def test_r8_offline_replay_requires_every_request_and_eligible_record(case, tmp_
     report_path = tmp_path / 'report.json'
     args = ['offline', '--fixtures-root', str(tmp_path), '--league', 'GB1', '--season', '2627',
             '--write', '--report-out', str(report_path)]
-    db = CoreDB()
-    writer = CoreWriter(db)
-    monkeypatch.setattr(cli, '_write_options', lambda args: {'writer': writer, 'connection_factory': lambda: db})
+    db = PyIcebergTestHarness(tmp_path)
+    monkeypatch.setattr(cli, '_write_options', lambda args: {'writer': db.writer})
 
     if case == 'conflicting_squad':
         with pytest.raises(SystemExit) as caught:
@@ -759,7 +773,7 @@ def test_r8_offline_replay_requires_every_request_and_eligible_record(case, tmp_
         assert caught.value.code == 2
         assert capsys.readouterr().err.rstrip().endswith(
             f'Conflicting squad fixture URLs for club {club_id}: {squad.url}, {extra.url}')
-        assert writer.writes == []
+        assert db.sql.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
         return
 
     assert cli.main(args) == 2
