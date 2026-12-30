@@ -474,7 +474,7 @@ def test_full_history_bundle_writes_all_pages_and_replays_idempotently(
         CoreScopePlan,
         SectionTarget,
     )
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
     monkeypatch.setenv("TM_WRITER_LOCK_PATH", str(tmp_path / "lock"))
     monkeypatch.setenv("TM_CORE_WRITE_JOURNAL_DIR", str(tmp_path / "journal"))
@@ -517,10 +517,9 @@ def test_full_history_bundle_writes_all_pages_and_replays_idempotently(
         section_targets=(SectionTarget(pages[0].endpoint, HISTORY),),
     )
     run = CoreRun(fetch, request_raw_loader=load, extracted_at=EXTRACTED)
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness(tmp_path)
     for iteration in range(2):
-        report = run.run(plan, writer=writer, connection_factory=lambda: db)
+        report = run.run(plan, writer=db.writer)
         assert report.dq["passed"] and report.receipt["receipt_readback"]
         assert requested == [p.url for p in pages] * (iteration + 1)
         assert db.sql.execute(
@@ -534,10 +533,8 @@ def test_full_history_bundle_writes_all_pages_and_replays_idempotently(
     by_url[bad.url] = cap(
         bad.endpoint, bad.url, bad.text.replace("418560", "418561"), at=2
     )
-    other_db = CoreDB()
-    result = run.run(
-        plan, writer=CoreWriter(other_db), connection_factory=lambda: other_db
-    )
+    other_db = PyIcebergTestHarness(tmp_path, name="other")
+    result = run.run(plan, writer=other_db.writer)
     assert [(o["status"], o["rows"]) for o in result.outcomes] == [("error", 0)]
     assert not result.receipts and result.receipt is None
     assert not other_db.sql.execute(
@@ -765,14 +762,13 @@ def test_player_absence_history_keeps_corrected_and_original_observations_in_phy
     tmp_path, monkeypatch
 ):
     from scrapers.transfermarkt import native_writer
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
     monkeypatch.setenv("TM_WRITER_LOCK_PATH", str(tmp_path / "lock"))
     monkeypatch.setenv("TM_CORE_WRITE_JOURNAL_DIR", str(tmp_path / "journal"))
     monkeypatch.delenv("TM_WRITER_LOCK_SHARED_FILE_ID", raising=False)
     raw = absence_history_payload()
-    db = CoreDB()
-    writer = CoreWriter(db)
+    db = PyIcebergTestHarness(tmp_path)
     for observed in (1, 2):
         if observed == 2:
             raw["data"]["absences"][0].update(
@@ -788,9 +784,7 @@ def test_player_absence_history_keeps_corrected_and_original_observations_in_phy
         plan = core.plan_for_outcome(
             out, captured_at=source.captured_at, scope_values={"player_id": "28003"}
         )
-        receipt = native_writer.write_core_bundle(
-            lambda: db,
-            writer,
+        receipt = db.write_bundle(
             [plan],
             run_id=out.run_id,
             universe_version="v1",

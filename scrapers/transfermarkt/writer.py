@@ -36,7 +36,7 @@ from scrapers.base.pyiceberg_writer import (
     _normalize_scalar,
 )
 from scrapers.base.raw_pipeline import TableBatch
-from scrapers.transfermarkt import core, native_writer, write_journal
+from scrapers.transfermarkt import core, native_writer
 from scrapers.transfermarkt.native_writer import (  # noqa: F401 — donor facade
     PAGES_COLUMNS,
     RECEIPT_COLUMNS,
@@ -46,13 +46,9 @@ from scrapers.transfermarkt.native_writer import (  # noqa: F401 — donor facad
     StaleTransfermarktWrite,
     TrinoConnection,
     TrinoQueryError,
-    _CTAS_ANALYSIS_ERRORS,
     _LOCAL,
     _MUTATION,
-    _definite_rejection,
     _execute_committing,
-    _execute_once,
-    _target_dispatch,
     execute_statement,
     is_mutation,
     locked_write,
@@ -390,7 +386,7 @@ def _rows_match(
 
     def render(rows: Sequence[Mapping[str, Any]]) -> list[bytes]:
         return sorted(
-            write_journal._canonical({col: row.get(col) for col in cols})
+            native_writer._canonical({col: row.get(col) for col in cols})
             for row in rows
         )
 
@@ -406,7 +402,7 @@ def build_pages_rows(
     """Construct immutable ops.transfermarkt_core_pages_v1 rows for a multi-page plan."""
     if not plan.pages:
         return ()
-    scope_values_json = write_journal._canonical(
+    scope_values_json = native_writer._canonical(
         list(zip(plan.scope_columns, plan.scope_values))
     ).decode("utf-8")
     rows_by_capture: dict[str, list[dict[str, Any]]] = {}
@@ -545,7 +541,7 @@ def _guard_plan_freshness_pyiceberg(
     """Reject stale replace/merge captures or capture body contradictions via PyIceberg scans."""
     scope_filter = dict(zip(plan.scope_columns, plan.scope_values, strict=True))
     incoming_clock = native_writer._timestamp(plan.captured_at)
-    scope_values_json = write_journal._canonical(
+    scope_values_json = native_writer._canonical(
         list(zip(plan.scope_columns, plan.scope_values))
     ).decode("utf-8")
     expected_evidence = (
@@ -678,6 +674,18 @@ def _guard_plan_freshness_pyiceberg(
                     )
 
         if plan.pages and scope_receipt_ids:
+            rows_by_capture: dict[str, list[dict[str, Any]]] = {}
+            for r in plan.rows:
+                rows_by_capture.setdefault(str(r["source_capture_id"]), []).append(dict(r))
+            planned_by_capture_id: dict[str, tuple[int, str, str]] = {}
+            for page in plan.pages:
+                _page_url, cap_id, _cap_clock, cap_hash, _next = page
+                cap_rows = rows_by_capture.get(cap_id, [])
+                planned_by_capture_id[str(cap_id)] = (
+                    len(cap_rows),
+                    native_writer._page_digest(plan, page, cap_rows, 8),
+                    str(cap_hash),
+                )
             for rid in scope_receipt_ids:
                 try:
                     existing_pages = py_writer.scan_keys(
@@ -689,6 +697,8 @@ def _guard_plan_freshness_pyiceberg(
                             "source_capture_id",
                             "captured_at",
                             "source_body_hash",
+                            "row_count",
+                            "rows_sha256",
                         ),
                         scope_filter={"receipt_id": rid},
                     )
@@ -697,6 +707,22 @@ def _guard_plan_freshness_pyiceberg(
                         break
                     raise
                 for prow in existing_pages.to_pylist():
+                    p_cap_id = str(prow.get("source_capture_id") or "")
+                    if p_cap_id in planned_by_capture_id:
+                        exp_prows, exp_pdigest, exp_phash = planned_by_capture_id[p_cap_id]
+                        ex_phash = prow.get("source_body_hash")
+                        if ex_phash and str(ex_phash) != exp_phash:
+                            raise RuntimeError(
+                                f"capture_evidence_conflict for {p_cap_id} in {plan.table}"
+                            )
+                        ex_prows = prow.get("row_count")
+                        ex_pdigest = prow.get("rows_sha256")
+                        if (ex_prows is not None and int(ex_prows) != exp_prows) or (
+                            ex_pdigest and str(ex_pdigest) != exp_pdigest
+                        ):
+                            raise RuntimeError(
+                                f"core replay differs from committed capture: {plan.table}"
+                            )
                     raw_pclock = prow.get("captured_at")
                     if raw_pclock is None:
                         continue
@@ -763,6 +789,19 @@ def _guard_plan_freshness_pyiceberg(
                     )
                     inc_row = incoming_by_key.get(key_cells)
                     if inc_row is None:
+                        same_clock = (
+                            row.get("captured_at") is None
+                            or native_writer._timestamp(row["captured_at"]) == incoming_clock
+                        )
+                        if (
+                            plan.capture_id
+                            and plan.entity not in native_writer._PAGE_OWNED_ROWS_ENTITIES
+                            and same_clock
+                            and str(row.get("source_capture_id") or "") == plan.capture_id
+                        ):
+                            raise RuntimeError(
+                                f"core replay differs from committed capture: {plan.table}"
+                            )
                         continue
                     if (
                         is_capture_pinned
@@ -866,7 +905,12 @@ def _guard_plan_freshness_pyiceberg(
                 same_unit = rec_scope == scope_values_json and (
                     resolved_plan_sha is None or rec_plan_sha == resolved_plan_sha
                 )
-                if same_unit and exp_rows is not None and int(exp_rows) != len(plan.rows):
+                if (
+                    not plan.pages
+                    and same_unit
+                    and exp_rows is not None
+                    and int(exp_rows) != len(plan.rows)
+                ):
                     raise RuntimeError(
                         f"core replay differs from committed capture: {plan.table}"
                     )

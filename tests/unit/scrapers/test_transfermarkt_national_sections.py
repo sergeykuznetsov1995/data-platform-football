@@ -63,13 +63,13 @@ def test_overlap_at_same_clock_cannot_replace_another_packets_team(monkeypatch, 
     from types import SimpleNamespace
     from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
     from scrapers.transfermarkt.orchestrator import CoreRun, CoreScopePlan, SectionTarget
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
     monkeypatch.setenv('TM_WRITER_LOCK_PATH', str(tmp_path / 'lock'))
     monkeypatch.setenv('TM_CORE_WRITE_JOURNAL_DIR', str(tmp_path / 'journal'))
     monkeypatch.delenv('TM_WRITER_LOCK_SHARED_FILE_ID', raising=False)
     teams = {str(row['id']): row for row in recorded('argentina-national-teams.json.gz')['data']}
-    db = CoreDB()
+    db = PyIcebergTestHarness(tmp_path)
     def run(ids, cycle, clock=CLOCK):
         url = API + '/clubs?' + '&'.join('ids%5B%5D=' + team for team in ids)
         value = {'success': True, 'data': [teams[team] for team in ids]}
@@ -84,7 +84,7 @@ def test_overlap_at_same_clock_cannot_replace_another_packets_team(monkeypatch, 
             return body, SimpleNamespace(url=url, endpoint='national_team_reference', content_hash=digest, fetched_at=clock)
         runner = CoreRun(fetch, request_raw_loader=load, extracted_at=EXTRACTED)
         plan = CoreScopePlan('FIWC', '2526', 'national', cycle, section_targets=(SectionTarget('national_team_reference', url),))
-        return runner.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        return runner.run(plan, writer=db.writer)
     read = 'SELECT national_team_id,team_packet FROM transfermarkt_national_team_level_observations ORDER BY 1,2'
     first = run(('11940', '3437'), 'first')
     before = db.sql.execute(read).fetchall()
@@ -258,7 +258,7 @@ def test_agencies_and_national_teams_full_core_run_readback_and_replay(tmp_path,
     from scrapers.transfermarkt.models import FetchOutcome, FetchStatus
     from scrapers.transfermarkt.orchestrator import CoreRun, CoreScopePlan, SectionTarget
     from tests.unit.scrapers import test_transfermarkt_agency_sections as agencies
-    from tests.unit.scrapers.test_transfermarkt_native_writer import CoreDB, CoreWriter
+    from tests.unit.scrapers._tm_pyiceberg_test_harness import PyIcebergTestHarness
 
     monkeypatch.setenv('TM_WRITER_LOCK_PATH', str(tmp_path / 'lock'))
     monkeypatch.setenv('TM_CORE_WRITE_JOURNAL_DIR', str(tmp_path / 'journal'))
@@ -297,11 +297,11 @@ def test_agencies_and_national_teams_full_core_run_readback_and_replay(tmp_path,
     plan = CoreScopePlan('FIWC', '2526', 'agencies-and-national', 'fixture-test', edition_id='2025',
                          section_targets=tuple(SectionTarget(s.endpoint, s.url) for s in sources.values()
                                                if s is not agency_pages[1]))
-    db = CoreDB()
+    db = PyIcebergTestHarness(tmp_path)
     run = CoreRun(fetch, request_raw_loader=load, extracted_at=EXTRACTED, universe_version='archived-fixtures')
     first_receipts = None
     for iteration in (1, 2):
-        result = run.run(plan, writer=CoreWriter(db), connection_factory=lambda: db)
+        result = run.run(plan, writer=db.writer)
         assert result.fetched == len(sources) and fetched == list(sources) * iteration
         assert result.dq['passed'] and result.receipt['receipt_readback'] and result.receipt['verified']
         assert all(r['receipt_readback'] and r['verified'] for r in result.receipts)
