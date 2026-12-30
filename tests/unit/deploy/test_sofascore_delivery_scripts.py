@@ -2170,7 +2170,7 @@ def test_a_running_players_run_postpones_the_delivery_tick() -> None:
     busy = text.split("contour_busy(){", 1)[1].split("\n}", 1)[0]
     assert "'$PLAYERS'" in busy, busy
     assert "'$HIST'" not in busy, busy
-    assert "дейли/актуалки/полосы игроков/обслуживания оборван" in text
+    assert "дейли/актуалки/полосы игроков/тепловых карт/обслуживания оборван" in text
 
 
 @pytest.mark.unit

@@ -1343,5 +1343,5 @@ def test_phase_report_forwards_player_universe_source_incompleteness_markers(tmp
 
     report = cycle._phase_report(output)
 
-    assert report["player_universe_gaps"] == ["participants omitted scheduled team ids: 42"]
+    assert report["player_universe_gaps"] == 1
     assert report["source_incomplete"] is True

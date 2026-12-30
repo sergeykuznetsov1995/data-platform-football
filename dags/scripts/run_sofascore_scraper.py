@@ -3224,6 +3224,7 @@ def _run_player_capture(
             results.update(_endpoint_closure(len(specs), len(rejected_rows)))
             completeness = results["endpoint_completeness"]
             results["traffic"]["endpoint_completeness"] = completeness
+            results["traffic"]["player_universe_gaps"] = len(gaps)
             _write_results(output_path, results)
             return 0
     except ReplaceGuardError as exc:
