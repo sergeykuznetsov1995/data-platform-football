@@ -175,18 +175,7 @@ def _automatic_catalog_admission(
             "pause_states": {dag_id: True for dag_id in fotmob_runtime.EXPECTED_DAGS},
             "active_runs": {},
         },
-        "legacy_owners": {
-            dag_id: {
-                "schedule": "@daily" if dag_id == "dag_collect_fotmob_players" else None,
-                "is_paused": True,
-            }
-            for dag_id in (
-                "dag_trigger_fotmob_daily",
-                "dag_refresh_fotmob",
-                "dag_backfill_fotmob",
-                "dag_collect_fotmob_players",
-            )
-        },
+        "legacy_owners": {},
         "lane_budgets": {
             lane: {"max_proxy_mib": 0}
             for lane in ("daily", "refresh", "backfill")
@@ -324,44 +313,34 @@ def _automatic_rollout_certificate(admission, *, evidence_dir, handoff):
     }
 
 
-@pytest.mark.parametrize("changes", [{"schedule": None}, {"is_paused": False}])
-def test_automatic_admission_requires_daily_collector_to_remain_paused(changes):
+def test_automatic_admission_rejects_unexpected_legacy_owner_entry():
     payload = _automatic_catalog_admission()
-    payload["legacy_owners"]["dag_collect_fotmob_players"].update(changes)
+    payload["legacy_owners"]["dag_collect_fotmob_players"] = {
+        "schedule": "@daily",
+        "is_paused": False,
+    }
     with pytest.raises(fotmob_runtime.RuntimeBindingError, match="legacy owner"):
         fotmob_runtime.validate_automatic_catalog_admission(payload)
 
 
-def test_c1_updater_and_player_collector_are_bound_into_runtime_contract():
-    assert fotmob_runtime.EXPECTED_DAGS == publication.FOTMOB_EXPECTED_ISOLATED_DAGS
-    assert len(fotmob_runtime.EXPECTED_DAGS) == 7
-
-    collector_id = "dag_collect_fotmob_players"
-    collector_path = f"dags/{collector_id}.py"
-    assert collector_id in fotmob_runtime.LEGACY_OWNER_DAGS
-    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES[collector_id] == "@daily"
-    assert fotmob_runtime.PROJECTION_SOURCES[f"{collector_id}.py"] == collector_path
-    assert collector_path in fotmob_runtime.ISOLATED_DAG_ROOT_PATHS
-    assert collector_path in fotmob_runtime.SHARED_REQUIRED_RUNTIME_PATHS
-
-    c1_id = "dag_refresh_fotmob_c1"
-    c1_path = f"dags/{c1_id}.py"
-    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES[c1_id] == "15 * * * *"
-    assert fotmob_runtime.PROJECTION_SOURCES[f"{c1_id}.py"] == c1_path
-    assert c1_path in fotmob_runtime.ISOLATED_DAG_ROOT_PATHS
-    assert c1_path in fotmob_runtime.SHARED_REQUIRED_RUNTIME_PATHS
-    assert c1_id not in fotmob_runtime.PAUSED_SERVICE_DAGS
-    assert c1_id not in fotmob_runtime.AUTOMATIC_PAUSED_DAGS
-    assert c1_id in fotmob_runtime.AUTOMATIC_ACTIVE_DAGS
-
-
-def test_player_collector_is_bound_into_publication_runtime_identity():
-    dag_id = "dag_collect_fotmob_players"
-    dag_path = "dags/dag_collect_fotmob_players.py"
-
-    assert dag_id in publication.FOTMOB_EXPECTED_ISOLATED_DAGS
-    assert dag_path in publication.FOTMOB_ISOLATED_REQUIRED_RUNTIME_PATHS
-    assert dag_path in publication.FOTMOB_SHARED_REQUIRED_RUNTIME_PATHS
+def test_only_two_active_contour_dags_are_bound_into_runtime_contract():
+    expected = {"dag_orchestrate_fotmob", "dag_ingest_fotmob"}
+    assert fotmob_runtime.EXPECTED_DAGS == publication.FOTMOB_EXPECTED_ISOLATED_DAGS == expected
+    assert fotmob_runtime.LEGACY_OWNER_DAGS == frozenset()
+    assert fotmob_runtime.PAUSED_SERVICE_DAGS == frozenset()
+    assert fotmob_runtime.AUTOMATIC_PAUSED_DAGS == frozenset()
+    assert fotmob_runtime.AUTOMATIC_ACTIVE_DAGS == expected
+    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES == {
+        "dag_orchestrate_fotmob": "*/5 * * * *",
+        "dag_ingest_fotmob": "None",
+    }
+    for dag_id in expected:
+        dag_path = f"dags/{dag_id}.py"
+        assert fotmob_runtime.PROJECTION_SOURCES[f"{dag_id}.py"] == dag_path
+        assert dag_path in fotmob_runtime.ISOLATED_DAG_ROOT_PATHS
+        assert dag_path in fotmob_runtime.SHARED_REQUIRED_RUNTIME_PATHS
+        assert dag_path in publication.FOTMOB_ISOLATED_REQUIRED_RUNTIME_PATHS
+        assert dag_path in publication.FOTMOB_SHARED_REQUIRED_RUNTIME_PATHS
 
 
 def _ceremony_env(monkeypatch):
@@ -445,19 +424,11 @@ def _isolated_runtime_evidence(tmp_path: Path):
         "passed": True,
         "activation_state": "active",
         "kept_paused": False,
-        "paused": sorted(
-            {
-                publication.FOTMOB_ISOLATED_DAILY_DAG_ID,
-                "dag_refresh_fotmob",
-                "dag_backfill_fotmob",
-                "dag_collect_fotmob_players",
-            }
-        ),
+        "paused": [],
         "unpaused": sorted(
             {
                 publication.FOTMOB_AUTOMATIC_OWNER_DAG_ID,
                 "dag_ingest_fotmob",
-                "dag_refresh_fotmob_c1",
             }
         ),
         "container_report_path": str(report_path),
@@ -615,16 +586,8 @@ def _pending_automatic_shared_wait_report(tmp_path: Path, report: dict) -> dict:
         activation_state="pending_automatic",
         kept_paused=False,
         passed=True,
-        paused=sorted(
-            {
-                publication.FOTMOB_AUTOMATIC_OWNER_DAG_ID,
-                publication.FOTMOB_ISOLATED_DAILY_DAG_ID,
-                "dag_refresh_fotmob",
-                "dag_backfill_fotmob",
-                "dag_collect_fotmob_players",
-            }
-        ),
-        unpaused=["dag_ingest_fotmob", "dag_refresh_fotmob_c1"],
+        paused=[publication.FOTMOB_AUTOMATIC_OWNER_DAG_ID],
+        unpaused=["dag_ingest_fotmob"],
         evidence_dir=str(tmp_path.resolve()),
         generated_at="2026-08-08T13:36:00+00:00",
         scheduler_container_id=isolated_id,
@@ -1426,11 +1389,26 @@ def test_shared_runtime_attestation_rejects_active_isolated_admission(tmp_path):
         activation_state="active",
         kept_paused=False,
         paused=[],
-        unpaused=sorted(publication.FOTMOB_EXPECTED_ISOLATED_DAGS),
+        unpaused=sorted(
+            publication.FOTMOB_EXPECTED_ISOLATED_DAGS | {"dag_refresh_fotmob"}
+        ),
     )
     report_path.write_text(json.dumps(report), encoding="utf-8")
 
     with pytest.raises(Exception, match="no completed deployment admission"):
+        publication.attest_fotmob_shared_runtime(
+            environ=environment,
+            hostname="3" * 12,
+            roots=roots,
+            dag_run=dag_run,
+        )
+
+    report.update(
+        unpaused=sorted(publication.FOTMOB_EXPECTED_ISOLATED_DAGS),
+    )
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    with pytest.raises(Exception, match="automatic admission is missing or invalid"):
         publication.attest_fotmob_shared_runtime(
             environ=environment,
             hostname="3" * 12,
@@ -1470,19 +1448,11 @@ def test_pending_automatic_sofa_sensor_waits_without_claim_then_active_claims(
 
     report.update(
         activation_state="active",
-        paused=sorted(
-            {
-                publication.FOTMOB_ISOLATED_DAILY_DAG_ID,
-                "dag_refresh_fotmob",
-                "dag_backfill_fotmob",
-                "dag_collect_fotmob_players",
-            }
-        ),
+        paused=[],
         unpaused=sorted(
             {
                 publication.FOTMOB_AUTOMATIC_OWNER_DAG_ID,
                 "dag_ingest_fotmob",
-                "dag_refresh_fotmob_c1",
             }
         ),
         automatic_rollout=certificate["automatic_rollout"],
@@ -2536,36 +2506,6 @@ def test_consumer_trigger_conf_is_complete_and_uses_exact_sensor_xcom():
     assert all(
         "wait_for_fotmob_publication" in value for value in payload["binding"].values()
     )
-
-
-def test_isolated_owner_initializes_before_deterministic_exact_trigger(
-    monkeypatch,
-):
-    from airflow.operators.python import PythonOperator
-
-    monkeypatch.setenv("FOTMOB_ISOLATED_STACK", "1")
-    PythonOperator._instances.clear()
-    sys.modules.pop("dag_trigger_fotmob_daily", None)
-    sys.modules.pop("dags.dag_trigger_fotmob_daily", None)
-    module = importlib.import_module("dag_trigger_fotmob_daily")
-    tasks = {task.task_id: task for task in PythonOperator._instances}
-    initializer = tasks["initialize_fotmob_publication"]
-    trigger = tasks["trigger_fotmob_ingest"]
-    finalizer = tasks["finalize_fotmob_publication"]
-
-    assert trigger.upstream_task_ids == {initializer.task_id}
-    assert trigger._init_kwargs["trigger_run_id"].startswith("fotmob_ingest__")
-    assert trigger._init_kwargs["logical_date"] == "{{ logical_date.isoformat() }}"
-    assert trigger._init_kwargs["reset_dag_run"] is False
-    assert trigger._init_kwargs["execution_timeout"].total_seconds() == 14 * 3600
-    expected_daily = publication.fotmob_daily_trigger_conf()
-    assert {
-        key: trigger._init_kwargs["conf"][key] for key in expected_daily
-    } == expected_daily
-    assert "execution_date" not in trigger._init_kwargs
-    assert finalizer.upstream_task_ids == {trigger.task_id}
-    assert finalizer._init_kwargs["trigger_rule"] == "all_done"
-    assert module.dag._dag_kwargs["schedule"] is None
 
 
 # ---------------------------------------------------------------------------

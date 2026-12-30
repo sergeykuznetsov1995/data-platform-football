@@ -178,11 +178,6 @@ FOTMOB_EXPECTED_ISOLATED_DAGS = frozenset(
     {
         FOTMOB_AUTOMATIC_OWNER_DAG_ID,
         "dag_ingest_fotmob",
-        FOTMOB_ISOLATED_DAILY_DAG_ID,
-        "dag_refresh_fotmob",
-        "dag_backfill_fotmob",
-        FOTMOB_PLAYER_COLLECTOR_DAG_ID,
-        "dag_refresh_fotmob_c1",
     }
 )
 FOTMOB_ISOLATED_RUNTIME_ROOTS = {
@@ -213,11 +208,6 @@ FOTMOB_ISOLATED_REQUIRED_RUNTIME_PATHS = frozenset(
         "dags/.airflowignore",
         "dags/dag_ingest_fotmob.py",
         "dags/dag_orchestrate_fotmob.py",
-        "dags/dag_refresh_fotmob.py",
-        "dags/dag_backfill_fotmob.py",
-        "dags/dag_collect_fotmob_players.py",
-        "dags/dag_refresh_fotmob_c1.py",
-        "dags/dag_trigger_fotmob_daily.py",
         "dags/scripts/run_fotmob_scraper.py",
         "dags/utils/fotmob_publication.py",
         "dags/utils/fotmob_orchestration.py",
@@ -243,13 +233,8 @@ FOTMOB_SHARED_REQUIRED_RUNTIME_PATHS = frozenset(
         "dags/.airflowignore",
         "dags/dag_ingest_fotmob.py",
         "dags/dag_orchestrate_fotmob.py",
-        "dags/dag_refresh_fotmob.py",
-        "dags/dag_backfill_fotmob.py",
-        "dags/dag_collect_fotmob_players.py",
-        "dags/dag_refresh_fotmob_c1.py",
         "dags/dag_master_pipeline.py",
         "dags/dag_sofascore_pipeline.py",
-        "dags/dag_trigger_fotmob_daily.py",
         "dags/dag_transform_e3.py",
         "dags/dag_transform_e4.py",
         "dags/scripts/run_fotmob_scraper.py",
@@ -1611,21 +1596,12 @@ def attest_fotmob_isolated_runtime(
         common_admission
         and report.get("activation_state") == "active"
         and report.get("kept_paused") is False
-        and report_paused
-        == sorted(
-            {
-                FOTMOB_ISOLATED_DAILY_DAG_ID,
-                "dag_refresh_fotmob",
-                "dag_backfill_fotmob",
-                "dag_collect_fotmob_players",
-            }
-        )
+        and report_paused == []
         and report_unpaused
         == sorted(
             {
                 FOTMOB_AUTOMATIC_OWNER_DAG_ID,
                 "dag_ingest_fotmob",
-                "dag_refresh_fotmob_c1",
             }
         )
     )
@@ -1853,19 +1829,12 @@ def attest_fotmob_shared_runtime(
         activation_state == "active"
         and report.get("kept_paused") is False
         and isinstance(paused, list)
-        and set(paused)
-        == {
-            FOTMOB_ISOLATED_DAILY_DAG_ID,
-            "dag_refresh_fotmob",
-            "dag_backfill_fotmob",
-            "dag_collect_fotmob_players",
-        }
+        and set(paused) == set()
         and isinstance(unpaused, list)
         and set(unpaused)
         == {
             FOTMOB_AUTOMATIC_OWNER_DAG_ID,
             "dag_ingest_fotmob",
-            "dag_refresh_fotmob_c1",
         }
     )
     pending_automatic_wait_admission = (
@@ -1874,17 +1843,9 @@ def attest_fotmob_shared_runtime(
         and activation_state == "pending_automatic"
         and report.get("kept_paused") is False
         and isinstance(paused, list)
-        and set(paused)
-        == {
-            FOTMOB_AUTOMATIC_OWNER_DAG_ID,
-            FOTMOB_ISOLATED_DAILY_DAG_ID,
-            "dag_refresh_fotmob",
-            "dag_backfill_fotmob",
-            "dag_collect_fotmob_players",
-        }
+        and set(paused) == {FOTMOB_AUTOMATIC_OWNER_DAG_ID}
         and isinstance(unpaused, list)
-        and set(unpaused)
-        == {"dag_ingest_fotmob", "dag_refresh_fotmob_c1"}
+        and set(unpaused) == {"dag_ingest_fotmob"}
     )
     automatic_admission = None
     automatic_rollout = None

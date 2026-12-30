@@ -452,10 +452,10 @@ def _schema_from_specs(specs: Sequence[tuple[str, str]]) -> pa.Schema:
     )
 
 
-# Canonical schemas for all 22 FotMob Bronze tables (18 serving tables matching
+# Canonical schemas for all 21 FotMob Bronze tables (18 serving tables matching
 # tests/fixtures/bronze_schemas.json 1:1 for FotMob Silver v2 #2694, plus
-# fotmob_ingest_manifest, fotmob_competition_scope_observations,
-# fotmob_field_inventory, and fotmob_c1_inputs).
+# fotmob_ingest_manifest, fotmob_competition_scope_observations, and
+# fotmob_field_inventory).
 FOTMOB_TABLE_SCHEMAS: dict[str, pa.Schema] = {
     "fotmob_competition_season_history": _schema_from_specs((
         ("_entity_type", "varchar"),
@@ -1046,24 +1046,6 @@ FOTMOB_TABLE_SCHEMAS: dict[str, pa.Schema] = {
         ("_source", "varchar"),
         ("_entity_type", "varchar"),
         ("_ingested_at", "timestamp(6)"),
-    )),
-    "fotmob_c1_inputs": _schema_from_specs((
-        ("deadline_day", "date"),
-        ("competition_id", "varchar"),
-        ("source_season_key", "varchar"),
-        ("match_id", "varchar"),
-        ("kind", "varchar"),
-        ("deadline", "timestamp(6)"),
-        ("first_ingested", "timestamp(6)"),
-        ("na_runs", "bigint"),
-        ("na_spread_s", "bigint"),
-        ("success_count", "bigint"),
-        ("first_ft", "timestamp(6)"),
-        ("saw_unfinished", "bigint"),
-        ("generation", "varchar"),
-        ("complete", "boolean"),
-        ("checkpoint_json", "varchar"),
-        ("published_at", "timestamp(6)"),
     )),
 }
 

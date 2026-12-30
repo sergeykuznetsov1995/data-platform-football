@@ -28,3 +28,19 @@ def test_runtime_manifests_require_heatmap_collector_and_fail_closed_when_missin
         match="scrapers/fotmob/heatmap_collector.py",
     ):
         fotmob_runtime.shared_runtime_manifest(tmp_path)
+
+
+def test_runtime_inventory_tracks_only_the_two_active_contour_dags() -> None:
+    expected = {"dag_orchestrate_fotmob", "dag_ingest_fotmob"}
+    assert fotmob_runtime.EXPECTED_DAGS == expected
+    assert fotmob_runtime.AUTOMATIC_ACTIVE_DAGS == expected
+    assert fotmob_runtime.AUTOMATIC_DAGBAG_DAGS == expected
+    assert fotmob_runtime.LEGACY_OWNER_DAGS == frozenset()
+    assert fotmob_runtime.AUTOMATIC_EXPECTED_SCHEDULES == {
+        "dag_orchestrate_fotmob": "*/5 * * * *",
+        "dag_ingest_fotmob": "None",
+    }
+    assert fotmob_runtime.ISOLATED_DAG_ROOT_PATHS == {
+        "dags/dag_orchestrate_fotmob.py",
+        "dags/dag_ingest_fotmob.py",
+    }

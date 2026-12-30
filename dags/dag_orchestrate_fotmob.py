@@ -43,14 +43,7 @@ OWNER_DAG_ID = "dag_orchestrate_fotmob"
 AUTOMATIC_ADMITTED_DAGS = frozenset(
     {OWNER_DAG_ID, "dag_ingest_fotmob"}
 )
-LEGACY_PAUSED_DAGS = frozenset(
-    {
-        "dag_trigger_fotmob_daily",
-        "dag_refresh_fotmob",
-        "dag_backfill_fotmob",
-        "dag_collect_fotmob_players",
-    }
-)
+LEGACY_PAUSED_DAGS: frozenset[str] = frozenset()
 ORCHESTRATED_RUN_ID_PREFIX = "fotmob_orchestrated__"
 STALE_QUEUED_ALERT_THRESHOLD = timedelta(minutes=45)
 STALE_QUEUED_TELEGRAM_REPEAT = timedelta(hours=1)

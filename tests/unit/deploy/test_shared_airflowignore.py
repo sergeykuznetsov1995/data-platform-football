@@ -21,7 +21,6 @@ ISOLATED_ONLY_DAGS = (
     "dag_replay_sofascore_raw.py",
     "dag_identity_daily.py",
     "dag_orchestrate_fotmob.py",
-    "dag_collect_fotmob_players.py",
     "dag_ingest_sofifa_v2.py",
 )
 

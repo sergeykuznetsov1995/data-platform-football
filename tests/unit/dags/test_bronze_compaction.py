@@ -893,7 +893,7 @@ def test_mixed_queue_keeps_budget_result_after_fbref_busy(runner, monkeypatch):
 def test_run_compaction_prioritizes_delete_partition_even_with_clean_candidates(runner, monkeypatch):
     monkeypatch.setattr(
         maintenance, "_list_tables",
-        lambda *_a, **_kw: ["fotmob_c1_inputs"],
+        lambda *_a, **_kw: ["espn_match"],
     )
     monkeypatch.setattr(
         maintenance, "_compaction_candidates",
@@ -927,17 +927,17 @@ def test_run_compaction_prioritizes_delete_partition_even_with_clean_candidates(
         lambda: type("C", (), {"close": lambda self: None})(),
     )
 
-    assert "fotmob_c1_inputs" in compaction.BRONZE_COMPACTION_TABLES
+    assert "espn_match" in compaction.BRONZE_COMPACTION_TABLES
     result = compaction.run_compaction(
-        tables=("fotmob_c1_inputs",),
+        tables=("espn_match",),
         deadline=runner,
         max_portions=1,
     )
-    assert compacted_deletes == [("bronze", "fotmob_c1_inputs", '{"deadline_day":"2026-12-01"}')]
+    assert compacted_deletes == [("bronze", "espn_match", '{"deadline_day":"2026-12-01"}')]
     assert result["portions"] == 1
     assert result["input_bytes"] == 4096
     assert result["selected_files"] == 40
-    assert result["partition_cursors"]["fotmob_c1_inputs"] == '{"deadline_day":"2026-12-01"}'
+    assert result["partition_cursors"]["espn_match"] == '{"deadline_day":"2026-12-01"}'
     assert not result["failures"]
 
 

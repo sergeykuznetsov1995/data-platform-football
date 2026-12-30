@@ -108,20 +108,17 @@ def _layout(tmp_path: Path) -> dict[str, str]:
     }
 
 
-BARRIER_PRODUCERS = (
-    "dag_backfill_fotmob", "dag_collect_fotmob_players", "dag_orchestrate_fotmob",
-    "dag_refresh_fotmob", "dag_refresh_fotmob_c1", "dag_trigger_fotmob_daily",
-)
+BARRIER_PRODUCERS = ("dag_orchestrate_fotmob",)
 
 
 def _barrier_stub_cases(tmp_path: Path) -> str:
     external = tmp_path / "external.airflowignore"
     external.write_text("external block-list\n", encoding="utf-8")
-    snapshot = "\n".join(f"{dag}|{'t' if dag == 'dag_backfill_fotmob' else 'f'}" for dag in BARRIER_PRODUCERS)
+    snapshot = "dag_orchestrate_fotmob|f"
     return (
         f'  *"SELECT dag_id, is_paused"*) printf "%s\\n" "{snapshot}" ;;\n'
         '  *"UPDATE dag SET is_paused=true"*) echo 0 ;;\n'
-        '  *"BEGIN;"*) echo 5 ;;\n'
+        '  *"BEGIN;"*) echo 1 ;;\n'
         f'  *inspect*) echo "{external}" ;;\n'
         f'  *"md5sum /opt/airflow/dags/.airflowignore"*) md5sum "{external}" ;;\n'
     )
@@ -390,7 +387,7 @@ def test_auto_deliver_hands_lock_and_nonce_to_b6_and_accepts_against_stubs(
         '  *pgrep*) exit 1 ;;\n'                    # юнит кампании в контейнере не жив
         f'  *md5sum*) echo "{md5}  file" ;;\n'      # целевой модуль виден из контейнера
         '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
-        '  *"last_parsed_time >"*) echo 7 ;;\n'
+        '  *"last_parsed_time >"*) echo 2 ;;\n'
         '  *"FROM dag WHERE"*) echo 1 ;;\n'         # fotmob-даг перечитан планировщиком
         '  *"count(*)"*) echo 0 ;;\n'               # ни активных ранов, ни ошибок импорта
         '  *) echo "dag_x | f" ;;\n'
@@ -1456,9 +1453,9 @@ def _trace_barrier(w: dict, tmp_path: Path, failure: str = "") -> Path:
         f'    if [ ! -e "{live}" ]; then touch "{live}"; echo live >> "{events}"; echo 1;\n'
         f'    else echo drained >> "{events}"; echo 0; fi ;;\n'
         '  *"BEGIN;"*)\n'
-        # Pauses originally set by the owner must never be removed.
+        # Only the sole producer dag_orchestrate_fotmob is managed by the barrier.
         '    [[ "$*" != *"is_paused=false WHERE dag_id=\'dag_backfill_fotmob\'"* ]] || exit 43\n'
-        f'    echo release >> "{events}"; echo 5 ;;\n'
+        f'    echo release >> "{events}"; echo 1 ;;\n'
     )
     if failure in ("query", "timeout"):
         start = cases.index('  *"FROM task_instance"*)')
@@ -1490,7 +1487,7 @@ def test_checkout_barrier_drains_a_wave_born_after_the_zero_snapshot(tmp_path: P
         docker = w["stubs"] / "docker"
         text = docker.read_text().replace('case "$*" in\n', 'case "$*" in\n'
             '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
-            '  *"last_parsed_time >"*) echo 7 ;;\n', 1)
+            '  *"last_parsed_time >"*) echo 2 ;;\n', 1)
         if route == "failed-apply":
             # B6 fails after checkout at import_error, then the real auto rollback runs.
             text = text.replace('  *"count(*)"*) echo 0 ;;', '  *"FROM import_error"*) echo 1 ;;\n  *"count(*)"*) echo 0 ;;')
@@ -1545,7 +1542,7 @@ def test_checkout_barrier_recovers_original_pauses_after_sigkill(tmp_path: Path,
     proc = _run(script, env_file=w["env_file"], stubs=w["stubs"], extra_env=w["values"])
     assert proc.returncode != 0
     original = journal.read_text()
-    assert "dag_orchestrate_fotmob|f" in original and "dag_backfill_fotmob|t" in original
+    assert original.strip() == "dag_orchestrate_fotmob|f"
     if resume != "helper":
         docker.write_text(text)
         _git(w["repo"], "checkout", "-q", "--detach", w["one"])
@@ -1640,9 +1637,11 @@ def test_checkout_barrier_rebinds_ignore_unbound_by_checkout(tmp_path: Path, cas
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("live_parent", [False, True])
-def test_checkout_barrier_rolls_back_when_c1_appears_after_apply(tmp_path: Path, live_parent: bool) -> None:
-    """Execute barrier SQL: the target adds c1 after a five-producer snapshot."""
+@pytest.mark.parametrize("live_parent,initially_paused", [(False, False), (True, False), (False, True)])
+def test_checkout_barrier_preserves_producer_pause_state_across_rollback(
+    tmp_path: Path, live_parent: bool, initially_paused: bool
+) -> None:
+    """Execute barrier SQL: sole producer dag_orchestrate_fotmob keeps its original pause state."""
     import sqlite3
     import sys
 
@@ -1651,9 +1650,7 @@ def test_checkout_barrier_rolls_back_when_c1_appears_after_apply(tmp_path: Path,
     db_path = tmp_path / "metadata.sqlite"
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE dag (dag_id TEXT PRIMARY KEY, is_paused BOOLEAN)")
-        db.executemany("INSERT INTO dag VALUES (?, ?)", [
-            (dag, dag == "dag_backfill_fotmob") for dag in BARRIER_PRODUCERS if dag != "dag_refresh_fotmob_c1"
-        ])
+        db.execute("INSERT INTO dag VALUES ('dag_orchestrate_fotmob', ?)", (initially_paused,))
         db.execute("CREATE TABLE dag_run (dag_id TEXT, state TEXT)")
         db.execute("CREATE TABLE task_instance (dag_id TEXT, state TEXT)")
         db.execute("CREATE TABLE variable (key TEXT PRIMARY KEY, val TEXT, is_encrypted BOOLEAN)")
@@ -1675,36 +1672,32 @@ class BoolAnd:
 
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
 db.create_aggregate("bool_and", 1, BoolAnd)
-if sys.argv[2] == "add-c1":
-    db.execute("INSERT INTO dag VALUES ('dag_refresh_fotmob_c1', true)")
-else:
-    # Model Airflow: a paused parent cannot schedule finalize/advance after ingest.
-    # Each drain poll schedules one remaining task only while its DAG is unpaused.
-    if "FROM task_instance" in sys.argv[-1]:
-        paused = db.execute("SELECT is_paused FROM dag WHERE dag_id='dag_orchestrate_fotmob'").fetchone()[0]
-        if not paused:
-            db.execute("UPDATE task_instance SET state='success' WHERE rowid=(SELECT min(rowid) FROM task_instance WHERE state IS NULL OR state='scheduled')")
-            if not db.execute("SELECT count(*) FROM task_instance WHERE state IS NULL OR state='scheduled'").fetchone()[0]:
-                db.execute("UPDATE dag_run SET state='success'")
-    for statement in sys.argv[-1].split(";"):
-        if not statement.strip():
-            continue
-        cursor = db.execute(statement.replace(" FOR UPDATE", ""))
-        if cursor.description:
-            for row in cursor:
-                print("|".join("t" if value == 1 else "f" if value == 0 else str(value)
-                               for value in row) if len(row) == 2 else row[0])
+# Model Airflow: a paused parent cannot schedule finalize/advance after ingest.
+# Each drain poll schedules one remaining task only while its DAG is unpaused.
+if "FROM task_instance" in sys.argv[-1]:
+    paused = db.execute("SELECT is_paused FROM dag WHERE dag_id='dag_orchestrate_fotmob'").fetchone()[0]
+    if not paused:
+        db.execute("UPDATE task_instance SET state='success' WHERE rowid=(SELECT min(rowid) FROM task_instance WHERE state IS NULL OR state='scheduled')")
+        if not db.execute("SELECT count(*) FROM task_instance WHERE state IS NULL OR state='scheduled'").fetchone()[0]:
+            db.execute("UPDATE dag_run SET state='success'")
+for statement in sys.argv[-1].split(";"):
+    if not statement.strip():
+        continue
+    cursor = db.execute(statement.replace(" FOR UPDATE", ""))
+    if cursor.description:
+        for row in cursor:
+            print("|".join("t" if value == 1 else "f" if value == 0 else str(value)
+                           for value in row) if len(row) == 2 else row[0])
 ''')
     docker = w["stubs"] / "docker"
     fallback = w["stubs"] / "docker-fallback"
     shutil.copy(docker, fallback)
     _stub(w["stubs"], "docker", 'case "$*" in\n'
-          '  *psql*) exec "' + sys.executable + '" "' + str(sql_runner) + '" "' + str(db_path) + '" query "${@: -1}" ;;\n'
+          '  *psql*) exec "' + sys.executable + '" "' + str(sql_runner) + '" "' + str(db_path) + '" "${@: -1}" ;;\n'
           'esac\nexec "' + str(fallback) + '" "$@"\n')
     script = tmp_path / "barrier.sh"
     script.write_text(f'. "{DEPLOY / "delivery_barrier.sh"}"\n'
                       f'barrier_checkout -B deploy/test "{w["two"]}" || exit 11\n'
-                      f'"{sys.executable}" "{sql_runner}" "{db_path}" add-c1 || exit 12\n'
                       f'barrier_checkout -f "{w["one"]}" || exit 13\n'
                       'barrier_release || exit 14\n')
     proc = _run(script, env_file=w["env_file"], stubs=w["stubs"],
@@ -1716,7 +1709,7 @@ else:
         barrier_vars = db.execute(
             "SELECT key, val, is_encrypted FROM variable WHERE key='fotmob.delivery_barrier.v1'"
         ).fetchall()
-    assert {dag for dag, value in paused.items() if value} == {"dag_backfill_fotmob", "dag_refresh_fotmob_c1"}
+    assert paused == {"dag_orchestrate_fotmob": int(initially_paused)}
     assert barrier_vars == []
     assert not (w["state"] / "fotmob-delivery-pauses").exists()
 
@@ -1731,13 +1724,13 @@ def test_checkout_barrier_rejects_a_damaged_pause_journal(tmp_path: Path, broken
     if broken == "empty":
         rows = []
     elif broken == "duplicate":
-        rows[-1] = rows[0]
+        rows = rows + rows
     elif broken == "unknown":
         rows[-1] = "foreign_dag|f"
     journal.write_text("".join(row + "\n" for row in rows))
     if broken == "unterminated":
         with journal.open("a") as output:
-            output.write("dag_refresh_fotmob_c1|f")
+            output.write("dag_orchestrate_fotmob|f")
     if broken == "symlink":
         journal.rename(tmp_path / "journal-target")
         journal.symlink_to(tmp_path / "journal-target")
@@ -1947,7 +1940,7 @@ def test_checkout_barrier_sets_and_clears_airflow_variable_in_metadb(tmp_path: P
     with sqlite3.connect(db_path) as db:
         db.execute("CREATE TABLE dag (dag_id TEXT PRIMARY KEY, is_paused BOOLEAN)")
         db.executemany("INSERT INTO dag VALUES (?, ?)", [
-            (dag, dag == "dag_backfill_fotmob") for dag in BARRIER_PRODUCERS
+            (dag, False) for dag in BARRIER_PRODUCERS
         ])
         db.execute("CREATE TABLE dag_run (dag_id TEXT, state TEXT)")
         db.execute("CREATE TABLE task_instance (dag_id TEXT, state TEXT)")
@@ -2019,7 +2012,7 @@ def test_untouched_barrier_refusal_releases_pauses_and_resets_daily_latch(tmp_pa
     docker = w["stubs"] / "docker"
     docker.write_text(docker.read_text().replace('case "$*" in\n', 'case "$*" in\n'
         '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
-        '  *"last_parsed_time >"*) echo 7 ;;\n', 1))
+        '  *"last_parsed_time >"*) echo 2 ;;\n', 1))
     w["values"]["FOTMOB_REPOSITORY_MD5"] = w["values"]["FOTMOB_NEW_CODE_MD5"]
     _write_env(w["env_file"], **w["values"])
     (w["state"] / "fotmob-campaign.hold").touch()
@@ -2057,7 +2050,7 @@ def test_untouched_barrier_failure_escalates_when_rollback_cannot_be_confirmed(t
     docker = w["stubs"] / "docker"
     docker.write_text(docker.read_text().replace('case "$*" in\n', 'case "$*" in\n'
         '  *sha256sum*) echo "' + 'a' * 64 + '  file" ;;\n'
-        '  *"last_parsed_time >"*) echo 7 ;;\n', 1))
+        '  *"last_parsed_time >"*) echo 2 ;;\n', 1))
     w["values"]["FOTMOB_REPOSITORY_MD5"] = w["values"]["FOTMOB_NEW_CODE_MD5"]
     _write_env(w["env_file"], **w["values"])
     (w["state"] / "fotmob-campaign.hold").touch()

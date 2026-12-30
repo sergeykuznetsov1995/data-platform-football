@@ -11,9 +11,11 @@
 - Основные таблицы Bronze: `fotmob_matches`/`fotmob_matches_current` (календарь),
   `fotmob_match_payloads_current` (карточки матчей), `fotmob_ingest_manifest` (журнал волн),
   `fotmob_competition_scope_observations`, `fotmob_squad_snapshots`, `fotmob_transfer_events`,
-  `fotmob_c1_inputs`, heatmap `fotmob_heatmap_assets`/`fotmob_heatmap_points`. Связь календаря и
+  heatmap `fotmob_heatmap_assets`/`fotmob_heatmap_points`. Связь календаря и
   карточек — [текущий контракт](fotmob-current-contract.md); типизированные поля —
   [матрица проекций](fotmob-field-projection-matrix.md).
+  (Осиротевшая подсистема C1 `fotmob_c1_inputs` / `c1_inputs.py` / `dag_refresh_fotmob_c1`
+  выведена на Этапе 3; живых читателей нет после отключения `morning_report.py` 07.12.2026.)
 - Сырьё: `s3://${ICEBERG_WAREHOUSE}/raw/fotmob` (`FOTMOB_RAW_STORE_URI`), по хэшу, байт в байт
   ([raw_store.py](../../scrapers/fotmob/raw_store.py)). Транспорт только прямой, прокси нет.
 
@@ -24,20 +26,18 @@
   Рецепт — [isolated.compose.yaml](../../deploy/fotmob/isolated.compose.yaml). Код монтируется
   read-only из `${FOTMOB_RELEASE_ROOT}`; чужие DAG скрывает
   [isolated.airflowignore](../../deploy/fotmob/isolated.airflowignore) (хостовая копия вне дерева).
-- DAG контура:
+- DAG контура (ровно **2 DAG** после вывода 4 legacy DAG и `dag_refresh_fotmob_c1` на Этапе 3):
   - [dag_orchestrate_fotmob](../../dags/dag_orchestrate_fotmob.py) — `*/5 * * * *`, единственный
     автоматический владелец полос `daily`, `players`, `heatmaps`, `refresh`, `backfill`, `transfers`; создаётся только при
     `FOTMOB_ISOLATED_STACK=1`.
   - [dag_ingest_fotmob](../../dags/dag_ingest_fotmob.py) — без расписания, волны сбора по вызову оркестратора.
-  - [dag_refresh_fotmob_c1](../../dags/dag_refresh_fotmob_c1.py) — `15 * * * *`, обновляет
-    `fotmob_c1_inputs` без HTTP ([C1](../../deploy/fotmob/c1-inputs-1896.md)).
-  - Legacy, всегда на паузе: [dag_trigger_fotmob_daily](../../dags/dag_trigger_fotmob_daily.py),
-    [dag_refresh_fotmob](../../dags/dag_refresh_fotmob.py), [dag_backfill_fotmob](../../dags/dag_backfill_fotmob.py),
-    [dag_collect_fotmob_players](../../dags/dag_collect_fotmob_players.py).
+- Намеренно сохранены из-за живых потребителей:
+  - `scrapers/fotmob/load_meter_receiver.py` и `scrapers/fotmob/load_meter.py` — общий HTTP-приёмник событий Trino (`fotmob-meter-receiver.service`, обслуживает ClubElo и SofaScore; cron-поллеры FotMob выключены).
+  - `scrapers/fotmob/trino_instrumentation.py` — содержит активный Zero-Trino `FotMobIcebergWriter` и `FotMobTrinoTableManager` (ночная компакция `scrapers.fotmob.maintenance`).
+  - `dags/utils/fotmob_publication.py` — контракты и шлюзы для общих DAG (`dag_master_pipeline`, `dag_sofascore_pipeline`, `dag_transform_e3`, `dag_transform_e4`).
 - Окна оркестратора (UTC): трансферы 00:00–02:00; `refresh`/`backfill` стартуют до 11:45 (мягкий
   дедлайн 13:15); `daily` — 14:00–19:00 (дедлайн 21:00); `players` — после завершения `daily` до 18:30
-  (дедлайн 19:15, 1 800 недостающих карточек/сутки при 30 rpm; legacy `dag_collect_fotmob_players`
-  остаётся на паузе); `heatmaps` — после завершения `daily` и `players` до 18:30 (дедлайн 19:15,
+  (дедлайн 19:15, 1 800 недостающих карточек/сутки при 30 rpm); `heatmaps` — после завершения `daily` и `players` до 18:30 (дедлайн 19:15,
   до 1 800 матчей / 3 000 запросов при 30 rpm, отбор строго Zero-Trino от новых матчей к старым из
   `fotmob_matches` и `fotmob_ingest_manifest` без чтения `fotmob_match_payloads`); после 19:00 новые
   волны не стартуют. После красной волны оркестратор ждёт 30 минут.

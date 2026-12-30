@@ -62,15 +62,10 @@ SCRIPTS = (
     DEPLOY / "b6_deliver.sh",
     DEPLOY / "window_alert.sh",
 )
-# Ровно семь корневых DAG изолята (Silver FotMob удалён в #1590, C1 добавлен в #1896).
+# Ровно два корневых DAG изолята (4 legacy DAG и dag_refresh_fotmob_c1 удалены на Этапе 3).
 CONTOUR_DAGS = {
     "dag_ingest_fotmob.py",
-    "dag_trigger_fotmob_daily.py",
-    "dag_refresh_fotmob.py",
-    "dag_backfill_fotmob.py",
-    "dag_collect_fotmob_players.py",
     "dag_orchestrate_fotmob.py",
-    "dag_refresh_fotmob_c1.py",
 }
 
 # Host-side paths that must never be baked into the recipe; /home/airflow is the
@@ -302,11 +297,11 @@ def test_runbook_never_runs_compose_up_without_no_deps() -> None:
 
 
 @pytest.mark.unit
-def test_b6_deliver_checks_all_seven_contour_dags() -> None:
+def test_b6_deliver_checks_both_contour_dags() -> None:
     expected_dags = {path.removesuffix(".py") for path in CONTOUR_DAGS}
-    assert len(expected_dags) == 7
+    assert expected_dags == {"dag_ingest_fotmob", "dag_orchestrate_fotmob"}
     b6_text = (DEPLOY / "b6_deliver.sh").read_text(encoding="utf-8")
     parsed_query = next(line for line in b6_text.splitlines() if "parsed=$(" in line)
     for dag_id in expected_dags:
         assert f"'{dag_id}'" in parsed_query
-    assert '[ "$parsed" = 7 ]' in b6_text
+    assert '[ "$parsed" = 2 ]' in b6_text
