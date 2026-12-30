@@ -751,6 +751,43 @@ def test_compose_metadb_healthcheck_is_tcp():
     assert "pg_isready -h 127.0.0.1" in test[-1]
 
 
+def test_compose_renders_with_docker_compose_config_and_pids_limits(tmp_path):
+    """Compose v2.40 rejects top-level pids_limit alongside deploy.resources.limits."""
+    import shutil
+
+    doc = _compose()
+    for name, svc in doc["services"].items():
+        assert "pids_limit" not in svc, name
+        assert svc["deploy"]["resources"]["limits"]["pids"] == 4096, name
+    if shutil.which("docker") is None:
+        return
+    env = {
+        **os.environ,
+        "ESPN_RELEASE_ROOT": str(ROOT),
+        "AIRFLOW__CORE__FERNET_KEY": "x",
+        "AIRFLOW__WEBSERVER__SECRET_KEY": "x",
+        "ESPN_LIVE_DB_PASSWORD": "x",
+        "TRINO_PORT": "8080",
+        "TRINO_SRC_ESPN_PASSWORD": "x",
+        "S3_ACCESS_KEY": "x",
+        "S3_SECRET_KEY": "x",
+        "ICEBERG_WAREHOUSE": "w",
+    }
+    res = subprocess.run(
+        [
+            "docker", "compose", "-p", ad.PROJECT,
+            "--project-directory", str(tmp_path),
+            "-f", str(COMPOSE_PATH),
+            "config",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+
+
 def _constant(tree, name):
     return next(n.value.value for n in tree.body if isinstance(n, ast.Assign)
                 and getattr(n.targets[0], "id", None) == name)

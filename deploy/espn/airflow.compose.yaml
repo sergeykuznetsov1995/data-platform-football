@@ -21,7 +21,6 @@ x-espn-live-common: &espn-live-common
   image: data-platform-airflow-scheduler@sha256:5286d9cf18bf4328c8a360d6098e384d6bce8ea7bb559377ae1aad6a143617cf
   pull_policy: never
   user: "50000:0"
-  pids_limit: 4096
   shm_size: 512m
   security_opt:
     - no-new-privileges:true
@@ -85,7 +84,6 @@ services:
   airflow-metadb:
     image: postgres@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
     pull_policy: never
-    pids_limit: 4096
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -116,6 +114,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 512M
         reservations:
           memory: 128M
@@ -152,6 +151,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 2G
     memswap_limit: 2G
 
@@ -168,6 +168,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 4G
         reservations:
           memory: 1G
@@ -182,6 +183,7 @@ services:
     deploy:
       resources:
         limits:
+          pids: 4096
           memory: 1792M
         reservations:
           memory: 256M
