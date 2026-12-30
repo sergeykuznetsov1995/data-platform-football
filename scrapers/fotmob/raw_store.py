@@ -173,11 +173,18 @@ class FotMobRawStore:
 
     def _read_bytes(self, relative: str) -> bytes:
         path = self._path(relative)
-        info = self.filesystem.get_file_info(path)
-        if info.type == fs.FileType.NotFound:
-            raise RawTargetNotFound(f"Raw object not found: {relative}")
-        with self.filesystem.open_input_file(path) as stream:
-            return stream.read()
+        try:
+            with self.filesystem.open_input_file(path) as stream:
+                return stream.read()
+        except FileNotFoundError as exc:
+            raise RawTargetNotFound(f"Raw object not found: {relative}") from exc
+        except OSError as exc:
+            # S3FileSystem may surface missing keys as OSError instead of
+            # FileNotFoundError; check metadata only on failure so the happy
+            # path performs a single GET instead of HEAD+GET.
+            if self.filesystem.get_file_info(path).type == fs.FileType.NotFound:
+                raise RawTargetNotFound(f"Raw object not found: {relative}") from exc
+            raise
 
     def _write_bytes(self, relative: str, payload: bytes) -> None:
         """Commit one object, atomically for the local filesystem."""
@@ -457,10 +464,14 @@ class FotMobRawStore:
         """
 
         manifest_key = self._manifest_key(target_key)
-        if not self._exists(manifest_key):
-            raise RawTargetNotFound(f"No raw FotMob manifest for target {target_key}")
         try:
-            payload = json.loads(self._read_bytes(manifest_key).decode("utf-8"))
+            raw_manifest = self._read_bytes(manifest_key)
+        except RawTargetNotFound as exc:
+            raise RawTargetNotFound(
+                f"No raw FotMob manifest for target {target_key}"
+            ) from exc
+        try:
+            payload = json.loads(raw_manifest.decode("utf-8"))
             record = RawJsonRecord(**payload)
         except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
             raise RawTargetCorrupt(
