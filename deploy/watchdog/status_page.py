@@ -79,13 +79,23 @@ PROXY_CONTAINERS = (
     "clubelo-gw-clubelo_proxy_filter-1",
 )
 
+def _resolve_whoscored_logs() -> Path:
+    preferred = Path("/var/lib/dpf/whoscored/logs")
+    return preferred if preferred.is_dir() else Path("/root/whoscored-1017-runtime/logs")
+
+
+def _resolve_clubelo_gw_state() -> Path:
+    preferred = Path("/var/lib/dpf/clubelo/gateway-state")
+    return preferred if preferred.is_dir() else Path("/root/clubelo-runtime/gateway/state")
+
+
 PROXY_GATEWAYS: tuple[tuple[str, str, str, Path], ...] = (
     ("fbref", "FBref", "fbref_proxy_filter", Path("/root/dpf-whoscored-merge/logs/fbref/proxy_filter")),
     ("sofascore_refresh", "SofaScore refresh", "sofascore_gw_951", Path("/root/sofascore-runtime/gateway-state")),
     ("sofascore_history", "SofaScore history", "sofascore_gw_history", Path("/root/sofascore-runtime/gateway-state-history")),
     ("sofascore_players", "SofaScore players", "sofascore_gw_players", Path("/root/sofascore-runtime/gateway-state-players")),
     ("transfermarkt", "Transfermarkt", "transfermarkt_gw", Path("/root/transfermarkt-runtime/gateway-state")),
-    ("clubelo", "ClubElo", "clubelo-gw-clubelo_proxy_filter-1", Path("/root/clubelo-runtime/gateway/state")),
+    ("clubelo", "ClubElo", "clubelo-gw-clubelo_proxy_filter-1", _resolve_clubelo_gw_state()),
 )
 
 CLEANUP_TASK_PREFIXES = (
@@ -1004,15 +1014,19 @@ def _whoscored_extra() -> tuple[list[str], str, str]:
 
 def _fbref_extra() -> tuple[list[str], str, str]:
     meta: list[str] = []
-    sm = Path("/root/fbref_history_backfill/status.md")
-    if sm.is_file():
-        try:
-            txt = sm.read_text(errors="replace")
-            drains = re.findall(r"drain_left=(\d+)", txt)
-            if drains:
-                meta.append(f"Очередь drain: {drains[-1]}")
-        except OSError:
-            pass
+    for sm in (
+        Path("/var/lib/dpf/fbref/history-backfill/status.md"),
+        Path("/root/fbref_history_backfill/status.md"),
+    ):
+        if sm.is_file():
+            try:
+                txt = sm.read_text(errors="replace")
+                drains = re.findall(r"drain_left=(\d+)", txt)
+                if drains:
+                    meta.append(f"Очередь drain: {drains[-1]}")
+            except OSError:
+                pass
+            break
     return meta, "", ""
 
 
@@ -1152,9 +1166,11 @@ def resolve_source_prod_sha(site_id: str, meta: dict[str, str]) -> str:
             if rc == 0 and out.strip():
                 return out.strip()[:8]
         elif site_id == "whoscored":
-            rc, out, _ = run_cmd(["git", "-C", "/root/whoscored-1017-runtime/src", "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
-            if rc == 0 and out.strip():
-                return out.strip()[:8]
+            for ws_src in (Path("/opt/whoscored/src"), Path("/root/whoscored-1017-runtime/src")):
+                if ws_src.is_dir():
+                    rc, out, _ = run_cmd(["git", "-C", str(ws_src), "--no-optional-locks", "rev-parse", "--short=8", "HEAD"], timeout=5)
+                    if rc == 0 and out.strip():
+                        return out.strip()[:8]
         elif site_id == "sofascore":
             root = _read_env_value(Path("/etc/data-platform/sofascore.env"), "SOFASCORE_RELEASE_ROOT")
             m = re.search(r"release-([0-9a-fA-F]{7,40})", root)
@@ -1438,6 +1454,7 @@ _RUNTIME_NEEDS_OWNER_FILES: dict[str, Path] = {
     "espn": Path("/var/lib/dpf/espn/state/needs_owner.json"),
     "clubelo": Path("/root/watchdog/state/clubelo-needs-owner.json"),
     "understat": Path("/root/watchdog/state/understat-needs-owner.json"),
+    "whoscored": Path("/root/watchdog/state/whoscored-needs-owner.json"),
 }
 
 
@@ -1716,7 +1733,7 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
             title="WhoScored",
             now=now,
             metadb="whoscored-airflow-metadb",
-            log_root=Path("/root/whoscored-1017-runtime/logs"),
+            log_root=_resolve_whoscored_logs(),
             primary_dag="dag_ingest_whoscored",
             secondary_dags=("dag_backfill_whoscored",),
             required_containers=(

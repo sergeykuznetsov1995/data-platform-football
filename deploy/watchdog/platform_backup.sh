@@ -346,10 +346,19 @@ elif [ "$DRY_RUN" = 1 ]; then
     configs_ok=true; configs_reason=""
 else
     cfg_stage="$run_stage/cfg_stage"
-    mkdir -p "$cfg_stage/stack-recovery" "$cfg_stage/deploy-949" "$cfg_stage/trino"
+    mkdir -p "$cfg_stage/stack-recovery" "$cfg_stage/deploy-949" "$cfg_stage/trino" "$cfg_stage/data_platform" "$cfg_stage/systemd"
     cp -a /root/stack-recovery/*.yaml "$cfg_stage/stack-recovery/" 2>/dev/null || true
     if [ -f /root/whoscored-954-runtime/deploy-949/prod.override.yaml ]; then
         cp -a /root/whoscored-954-runtime/deploy-949/prod.override.yaml "$cfg_stage/deploy-949/"
+    fi
+    if compgen -G "/root/data-platform-football/deploy/data_platform/*.yaml" >/dev/null; then
+        cp -a /root/data-platform-football/deploy/data_platform/*.yaml "$cfg_stage/data_platform/" 2>/dev/null || true
+    fi
+    if compgen -G "/etc/systemd/system/dpf-*.service" >/dev/null; then
+        cp -a /etc/systemd/system/dpf-*.service "$cfg_stage/systemd/" 2>/dev/null || true
+    fi
+    if compgen -G "/etc/systemd/system/dpf-*.timer" >/dev/null; then
+        cp -a /etc/systemd/system/dpf-*.timer "$cfg_stage/systemd/" 2>/dev/null || true
     fi
     if [ -d /root/dpf-whoscored-merge/configs/trino ]; then
         tar -cf - -C /root/dpf-whoscored-merge/configs/trino \

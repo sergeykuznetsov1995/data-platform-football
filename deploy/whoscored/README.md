@@ -1,7 +1,9 @@
 # Контур WhoScored: compose и автомат доставки (#1473)
 
-Изолированный контур WhoScored живёт в `/root/whoscored-1017-runtime` (`$WHOSCORED_RUNTIME_DIR`) и
-не зависит от общего стека `data-platform`: свой compose-проект `whoscored-airflow` (своя метабаза
+Изолированный контур WhoScored (целевая схема `#2882`, Этап 4 Волна 2a): код живёт в
+`/opt/whoscored` (`$WHOSCORED_CODE_DIR`: `src`, `dags`, симлинк `releases/current`), живое состояние
+и логи — в `/var/lib/dpf/whoscored` (`$WHOSCORED_STATE_DIR`: `logs`, `spool`, `circuit`, `deliveries`).
+Контур не зависит от общего стека `data-platform`: свой compose-проект `whoscored-airflow` (своя метабаза
 `whoscored-airflow-metadb` + `whoscored-airflow-scheduler`) и `whoscored-gw` (свой
 `whoscored_flaresolverr`). С #1473 код в контур ставит `auto_deliver.sh` из этого каталога.
 
@@ -9,7 +11,7 @@
 
 | Файл | Что это |
 |---|---|
-| `airflow.compose.yaml` | проект `whoscored-airflow`; перенос живого `whoscored-airflow.compose.yaml` 1:1, пути хоста — через `WHOSCORED_RUNTIME_DIR` / `WHOSCORED_PROXY_HOST_FILE` с прежними значениями по умолчанию |
+| `airflow.compose.yaml` | проект `whoscored-airflow`; пути хоста — через `WHOSCORED_CODE_DIR` (`/opt/whoscored`), `WHOSCORED_STATE_DIR` (`/var/lib/dpf/whoscored`) и `WHOSCORED_PROXY_HOST_FILE`; `deploy.resources.limits.pids: 4096` на всех сервисах |
 | `gw.compose.yaml` | проект `whoscored-gw` (flaresolverr по digest); перенос `whoscored-gw.compose.yaml` 1:1 |
 | `.airflowignore` | белый список DagBag: только `dag_ingest_whoscored.py` и `dag_backfill_whoscored.py` (RE2, дополнением — см. шапку файла) |
 | `whoscored.env.example` | имена переменных compose, без значений |
@@ -49,15 +51,16 @@ $RUNTIME/{logs,spool,circuit}   состояние контура
 
 ## Автомат доставки `auto_deliver.sh`
 
-Ставится **копией** в `/root/whoscored-auto-deliver.sh`. Из `$RUNTIME/src` не запускается (скрипт
-отказывается): это worktree, `checkout` подменил бы скрипт посреди работы.
+Ставится **копией** в `/usr/local/libexec/whoscored/auto_deliver.sh` (рядом — `safe_auto_deliver_guard.py`).
+Из `$CODE_DIR/src` не запускается (скрипт отказывается): это worktree, `checkout` подменил бы скрипт посреди работы.
 
 Состояние — `/root/watchdog/state/`: `whoscored-accepted` (SHA в бою, принятый),
 `whoscored-accepted-prev`, `whoscored-inflight` (доставка идёт/ждёт приёмки), `whoscored-rejected`
 (откаченный SHA master — повторно не ставится, ждём новый коммит), выключатель
-`whoscored-auto-deliver.off`, замок `whoscored-deliver.lock`, защёлка суток
-`whoscored-auto-deliver-attempted-<UTC-дата>`. Журнал — `/root/whoscored-deliveries/{auto_deliver,journal}.log`,
-спасённые патчи — `/root/whoscored-deliveries/rescued-<ts>.patch`. Telegram — `~/.claude/telegram.env`.
+`whoscored-auto-deliver.off`, `whoscored-needs-owner.json`, `whoscored-approved-target`
+(однократное одобрение владельца для `NEEDS_OWNER` SHA), замок `whoscored-deliver.lock`, защёлка
+`whoscored-auto-deliver-attempted-<SHA>`. Журнал — `/var/lib/dpf/whoscored/deliveries/{auto_deliver,journal}.log`,
+спасённые патчи — `/var/lib/dpf/whoscored/deliveries/rescued-<ts>.patch`. Telegram — `~/.claude/telegram.env`.
 
 ### Каждый тик (cron раз в час)
 
@@ -164,7 +167,7 @@ docker exec whoscored-airflow-metadb psql -U airflow -d airflow -At -c \
 Строка crontab (время хоста не важно — окно проверяется в UTC внутри):
 
 ```
-15 * * * * /root/whoscored-auto-deliver.sh >> /root/watchdog/whoscored_auto_deliver_cron.log 2>&1
+15 * * * * /usr/local/libexec/whoscored/auto_deliver.sh >> /root/watchdog/whoscored_auto_deliver_cron.log 2>&1
 ```
 
 Выключить: `touch /root/watchdog/state/whoscored-auto-deliver.off`; включить — удалить файл (после

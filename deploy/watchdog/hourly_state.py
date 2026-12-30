@@ -125,7 +125,11 @@ def containers():
 
 def runners():
     out = []
-    for d in sorted(glob.glob("/root/*_backfill") + glob.glob("/root/*_increment")):
+    for d in sorted(
+        glob.glob("/var/lib/dpf/*/*backfill*")
+        + glob.glob("/root/*_backfill")
+        + glob.glob("/root/*_increment")
+    ):
         name = os.path.basename(d).replace("_backfill", "").replace("_increment", "")
         try:
             alive = subprocess.run(["pgrep", "-f", f"{d}/driver.sh"],
@@ -147,12 +151,12 @@ def runners():
 
 def fbref_queue():
     """Растёт очередь дренажа или убывает — по status.md, без Trino."""
-    sm = "/root/fbref_history_backfill/status.md"
-    if not os.path.exists(sm):
-        return ""
-    vals = re.findall(r"drain_left=(\d+)", open(sm, errors="replace").read())
-    if not vals:
-        return ""
+    for sm in ("/var/lib/dpf/fbref/history-backfill/status.md", "/root/fbref_history_backfill/status.md"):
+        if os.path.exists(sm):
+            vals = re.findall(r"drain_left=(\d+)", open(sm, errors="replace").read())
+            if vals:
+                return f"fbref drain_left={vals[-1]}"
+    return ""
     tail = vals[-5:]
     fails = len(re.findall(r"consec_fails=(\d+)", open(sm, errors="replace").read()))
     last_fail = re.findall(r"consec_fails=(\d+)", open(sm, errors="replace").read())

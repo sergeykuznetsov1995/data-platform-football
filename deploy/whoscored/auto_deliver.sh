@@ -4,7 +4,7 @@
 # $RUNTIME/dags, проверяет импорт и перечитывание, а приёмку делает первым завершённым
 # прогоном ежедневника после доставки. Провал — откат на прежний SHA и Telegram.
 #
-# Ставится КОПИЕЙ (README): /root/whoscored-auto-deliver.sh. Из $RUNTIME/src НЕ запускается —
+# Ставится КОПИЕЙ (README): /usr/local/libexec/whoscored/auto_deliver.sh. Из $CODE_DIR/src НЕ запускается —
 # это worktree, checkout подменил бы скрипт посреди работы.
 # Режимы: без аргумента — cron-тик; --check — все проверки без единой записи;
 # --rollback [sha] — на указанный SHA (по умолчанию — прежний принятый) тем же порядком.
@@ -15,11 +15,12 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 set -u -o pipefail
 export GIT_OPTIONAL_LOCKS=0   # git status не освежает индекс: --check не пишет даже в .git
 
-RUNTIME="${WHOSCORED_RUNTIME_DIR:-/root/whoscored-1017-runtime}"
-SRC="$RUNTIME/src"
-DAGS_DIR="$RUNTIME/dags"
+RUNTIME="${WHOSCORED_STATE_DIR:-${WHOSCORED_RUNTIME_DIR:-/var/lib/dpf/whoscored}}"
+CODE_DIR="${WHOSCORED_CODE_DIR:-${WHOSCORED_RUNTIME_DIR:-/opt/whoscored}}"
+SRC="$CODE_DIR/src"
+DAGS_DIR="$CODE_DIR/dags"
 STATE="${STATE:-/root/watchdog/state}"
-OUT="${OUT:-/root/whoscored-deliveries}"
+OUT="${OUT:-/var/lib/dpf/whoscored/deliveries}"
 METADB="${METADB:-whoscored-airflow-metadb}"
 SCHED="${SCHED:-whoscored-airflow-scheduler}"
 COMPOSE_PROJECT=whoscored-airflow
@@ -43,6 +44,7 @@ INFLIGHT="$STATE/whoscored-inflight"            # доставка идёт ил
 REJECTED="$STATE/whoscored-rejected"            # SHA master, откаченный — повторно не ставим
 OFF="$STATE/whoscored-auto-deliver.off"         # выключатель: ставит человек или сам автомат
 NEEDS_OWNER_FILE="$STATE/whoscored-needs-owner.json"  # удержанный NEEDS_OWNER вердикт для сводки
+APPROVED_TARGET_FILE="$STATE/whoscored-approved-target"  # однократное одобрение владельца для NEEDS_OWNER SHA
 LOCK="$STATE/whoscored-deliver.lock"
 DAY=$(date -u +%Y%m%d)
 TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -275,6 +277,11 @@ deploy_to() {
     cp "$SRC/deploy/whoscored/.airflowignore" "$DAGS_DIR/.airflowignore.tmp" \
       && mv -f "$DAGS_DIR/.airflowignore.tmp" "$DAGS_DIR/.airflowignore" || { REASON="копия .airflowignore"; return 1; }
   fi
+  if [ -d "${CODE_DIR:-}/releases" ] || [ "${CODE_DIR:-}" = "/opt/whoscored" ]; then
+    mkdir -p "$CODE_DIR/releases"
+    ln -sfn "../src" "$CODE_DIR/releases/.current.tmp" && mv -Tf "$CODE_DIR/releases/.current.tmp" "$CODE_DIR/releases/current"
+    put "$CODE_DIR/releases/current-sha" "$to"
+  fi
   log "  дерево и копии DAG = ${to:0:12}"
   g diff --quiet "$from" "$to" -- dags/utils || restart=1
   g diff --quiet "$from" "$to" -- "$AF_COMPOSE" || up=1
@@ -285,7 +292,8 @@ deploy_to() {
     return 1
   elif [ -n "$up" ] && [ -f "$SRC/$AF_COMPOSE" ]; then
     log "  изменён $AF_COMPOSE — пересоздаю только airflow-scheduler (allow_recreate=1)"
-    docker compose -p "$COMPOSE_PROJECT" -f "$SRC/$AF_COMPOSE" --env-file "$COMPOSE_ENV_FILE" \
+    WHOSCORED_CODE_DIR="$CODE_DIR" WHOSCORED_STATE_DIR="$RUNTIME" \
+      docker compose -p "$COMPOSE_PROJECT" -f "$SRC/$AF_COMPOSE" --env-file "$COMPOSE_ENV_FILE" \
       up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 || { REASON="compose up airflow-scheduler"; return 1; }
     restart=""
   elif [ -n "$up" ]; then
@@ -612,22 +620,30 @@ SHA=$(g rev-parse origin/master) || stop "нет origin/master"
 [ "$CHECK" = 1 ] && log "заметка: --check без fetch — пин по локальному origin/master"
 if [ "$SHA" = "$(cat "$REJECTED" 2>/dev/null)" ]; then log "пин ${SHA:0:12} уже откачен — жду нового коммита master"; exit 0; fi
 if [ "$SHA" = "$ACC" ] || g diff --quiet "$ACC" "$SHA" -- $WS_PATHS; then
-  [ "$CHECK" = 0 ] && rm -f "$NEEDS_OWNER_FILE"
+  if [ "$CHECK" = 0 ]; then
+    rm -f "$NEEDS_OWNER_FILE"
+    [ "$(cat "$APPROVED_TARGET_FILE" 2>/dev/null)" = "$SHA" ] && rm -f "$APPROVED_TARGET_FILE"
+  fi
   log "без изменений: пути WhoScored ${ACC:0:12} = ${SHA:0:12}"; exit 0   # каждый час — в журнал не пишем
 fi
 GUARD_RC=0
 run_safe_guard || GUARD_RC=$?
 if [ "$GUARD_RC" -eq 10 ]; then
-  log "удержано NEEDS_OWNER (${ACC:0:12} → ${SHA:0:12}): $GUARD_REASONS"
-  if [ "$CHECK" = 0 ]; then
-    put "$NEEDS_OWNER_FILE" "$GUARD_JSON" || stop "не записан $NEEDS_OWNER_FILE"
-    NO_MARK="$STATE/whoscored-needs-owner-notified-${SHA:0:12}"
-    if [ ! -f "$NO_MARK" ]; then
-      journal "удержано NEEDS_OWNER ${ACC:0:12} → ${SHA:0:12}: $GUARD_REASONS"
-      tg "⏸️ WhoScored: доставка ${SHA:0:7} удержана (NEEDS_OWNER): $GUARD_REASONS" && touch "$NO_MARK"
+  if [ "$(cat "$APPROVED_TARGET_FILE" 2>/dev/null)" = "$SHA" ]; then
+    log "NEEDS_OWNER подтверждён владельцем ($APPROVED_TARGET_FILE) для ${SHA:0:12} — продолжаю проверку CI и доставку"
+    [ "$CHECK" = 0 ] && rm -f "$NEEDS_OWNER_FILE"
+  else
+    log "удержано NEEDS_OWNER (${ACC:0:12} → ${SHA:0:12}): $GUARD_REASONS"
+    if [ "$CHECK" = 0 ]; then
+      put "$NEEDS_OWNER_FILE" "$GUARD_JSON" || stop "не записан $NEEDS_OWNER_FILE"
+      NO_MARK="$STATE/whoscored-needs-owner-notified-${SHA:0:12}"
+      if [ ! -f "$NO_MARK" ]; then
+        journal "удержано NEEDS_OWNER ${ACC:0:12} → ${SHA:0:12}: $GUARD_REASONS"
+        tg "⏸️ WhoScored: доставка ${SHA:0:7} удержана (NEEDS_OWNER): $GUARD_REASONS" && touch "$NO_MARK"
+      fi
     fi
+    exit 0
   fi
-  exit 0
 elif [ "$GUARD_RC" -ne 0 ]; then
   stop "ошибка safe_auto_deliver_guard (rc=$GUARD_RC${GUARD_REASONS:+: $GUARD_REASONS})"
 fi
@@ -685,6 +701,7 @@ if deploy_to "$SHA" "$ACC" 0; then
 sha=$SHA
 prev=$ACC
 at=$DELIVERED_AT" || { touch "$OFF"; tg "🆘 WhoScored: ${SHA:0:7} доставлен, но $INFLIGHT не записан — НУЖНЫ РУКИ; автомат выключен"; exit 2; }
+  [ "$(cat "$APPROVED_TARGET_FILE" 2>/dev/null)" = "$SHA" ] && rm -f "$APPROVED_TARGET_FILE"
   journal "доставлено ${ACC:0:12} → ${SHA:0:12}, ждёт приёмки прогоном"
   tg "🚚 WhoScored: доставлено ${SHA:0:7} (было ${ACC:0:7}), DAG перечитаны; приёмка — ближайшим прогоном ежедневника"
   exit 0
