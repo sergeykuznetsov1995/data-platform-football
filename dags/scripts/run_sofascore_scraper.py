@@ -1133,6 +1133,26 @@ def _verified_merged_player_redirect_ids(
     }
 
 
+def _verified_deleted_player_404_ids(replayed) -> set[str]:
+    """Return player IDs whose closed-season profile returned raw-backed HTTP 404."""
+    from scrapers.sofascore.manifest import ManifestStatus
+
+    deleted: set[str] = set()
+    for result in replayed:
+        manifest = getattr(result, "manifest", None)
+        key = getattr(manifest, "key", None) if manifest is not None else None
+        if (
+            key is None
+            or getattr(key, "endpoint", None) != "player_profile"
+            or getattr(manifest, "status", None) != ManifestStatus.NOT_SUPPORTED
+            or getattr(manifest, "http_status", None) != 404
+            or not str(getattr(manifest, "raw_blob_key", "") or "").strip()
+        ):
+            continue
+        deleted.add(str(key.target_id))
+    return deleted
+
+
 def _hold_rejected_players(replayed, mismatched, *, league: str, season: str):
     """Journal schema_error / mismatched player records (#1352).
 
@@ -3126,6 +3146,19 @@ def _run_player_capture(
                 if merged_redirect_ids and (all_player_ids - merged_redirect_ids)
                 else all_player_ids
             )
+            deleted_404_ids = _verified_deleted_player_404_ids(replayed) & expected_profile_ids
+            if deleted_404_ids:
+                results["not_supported_player_profiles"] = len(deleted_404_ids)
+            # For small rosters (< 20 players), one deleted HTTP-404 profile drops
+            # coverage below 95%. Exclude at most one proven raw-backed 404 ID
+            # while keeping at least one valid profile and leaving >= 20 rosters
+            # governed purely by the 95% gate (mass-404 outages still fail closed).
+            if (
+                len(expected_profile_ids) < 20
+                and 1 <= len(deleted_404_ids) <= max(1, int(0.05 * len(expected_profile_ids)))
+                and len(expected_profile_ids - deleted_404_ids) >= 1
+            ):
+                expected_profile_ids = expected_profile_ids - deleted_404_ids
             validate_minimum_coverage(
                 "player_profile",
                 profile_ids,

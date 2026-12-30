@@ -540,11 +540,14 @@ def build_player_spec(
             numeric_season,
         ),
         paid_proxy=paid_proxy,
-        # Profiles are required for the signed player universe. Season
-        # aggregates are optional and may genuinely be unavailable for a
-        # player/competition pair.
+        # On closed final seasons a 404 profile means SofaScore permanently
+        # deleted/never published the player page (matching build_event_spec);
+        # active weekly runs keep 404 retryable. The 95% profile gate in
+        # run_sofascore_scraper still blocks mass-404 outages.
         not_supported_http_statuses=(
-            () if endpoint == 'player_profile' else (404,)
+            (404,)
+            if endpoint != 'player_profile' or str(freshness_key) == 'final'
+            else ()
         ),
     )
 

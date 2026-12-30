@@ -341,6 +341,20 @@ def test_players_state_lives_beside_the_history_queue_not_inside_it(clean_env):
 
 
 @pytest.mark.unit
+def test_plan_players_batch_returns_empty_when_pool_is_drained(clean_env, monkeypatch):
+    module = _load_dag_module()
+    monkeypatch.setattr(module.state, "read_snapshot", lambda *a, **k: {"campaign_id": "c-1"})
+    monkeypatch.setattr(module, "_recover_players_reservation", lambda *a, **k: None)
+    monkeypatch.setattr(module, "_players_pool_slots", lambda _pool: 0)
+    monkeypatch.setattr(
+        module.state,
+        "plan_players_batch",
+        lambda *a, **k: pytest.fail("must not open reservation while pool is drained"),
+    )
+    assert module._plan_players_batch(run_id="scheduled-drained") == []
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "value"),
     [

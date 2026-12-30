@@ -1,8 +1,10 @@
 """Read-only host adapters for #1361. No Airflow import or source requests."""
 from __future__ import annotations
 
+import fcntl
 import json
 import importlib.util
+import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -22,6 +24,17 @@ red_share = _metric_module("sofascore_red_share")
 
 LANES = {"history": red_share.HISTORY_DAG_ID, "refresh": red_share.REFRESH_DAG_ID}
 POOLS = {"history": pool_wait.HISTORY_POOL, "refresh": pool_wait.REFRESH_POOL}
+AUX_LANES = {
+    "players": "dag_players_sofascore_all_mens",
+    "heatmaps": "dag_heatmaps_sofascore_all_mens",
+}
+AUX_POOLS = {
+    "players": "sofascore_players_pool",
+    "heatmaps": "sofascore_players_pool",
+}
+_HEATMAPS_HOURS_UTC = (0, 3, 6, 8, 10, 12, 14, 16, 18, 22)
+_DEPLOY_DONE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\]\s+DONE\b")
+_DEPLOY_DONE_GRACE_SECONDS = 30 * 60
 
 
 def psql(sql: str) -> str:
@@ -119,17 +132,89 @@ def history_queue(runtime: Path) -> int:
     return len(remaining)
 
 
+def _detect_delivery_since(runtime: Path, now: datetime) -> str | None:
+    """Detect active auto-delivery, active manual deploy.sh lock, or recent DONE."""
+    marker = runtime.parent / "auto-deliver/sofascore-inflight"
+    if marker.exists():
+        return datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc).isoformat()
+    lock_path = runtime.parent / "deploy.lock"
+    if lock_path.exists():
+        try:
+            with lock_path.open("rb") as handle:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # deploy.lock is opened with `>>` and never written/unlinked,
+                    # so its mtime reflects original file creation, not lock start.
+                    return now.isoformat()
+                else:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+    deploy_log = runtime / "deploy.log"
+    if deploy_log.is_file():
+        try:
+            size = deploy_log.stat().st_size
+            with deploy_log.open("rb") as handle:
+                if size > 4096:
+                    handle.seek(-4096, 2)
+                tail = handle.read().decode("utf-8", errors="replace")
+            for line in reversed(tail.splitlines()):
+                match = _DEPLOY_DONE_RE.match(line.strip())
+                if match:
+                    done_ts = datetime.fromisoformat(
+                        match.group(1).replace("Z", "+00:00")
+                    )
+                    if 0 <= (now - done_ts).total_seconds() <= _DEPLOY_DONE_GRACE_SECONDS:
+                        return done_ts.isoformat()
+                    break
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def players_queue(runtime: Path) -> int:
+    history_done = set(json.loads((runtime / "state.json").read_text())["completed"])
+    players_done = set(
+        json.loads((runtime / "players-state.json").read_text())["completed"]
+    )
+    return len(history_done - players_done)
+
+
+def heatmaps_checkpoint_ts(runtime: Path) -> str | None:
+    payload = json.loads((runtime / "heatmaps-checkpoint.json").read_text())
+    value = payload.get("updated_at")
+    if isinstance(value, str) and value.strip():
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(
+            timezone.utc
+        ).isoformat()
+    return None
+
+
 def lane_sql(lane: str) -> str:
-    dag, pool = LANES[lane], POOLS[lane]
+    all_lanes = {**LANES, **AUX_LANES}
+    all_pools = {**POOLS, **AUX_POOLS}
+    dag = all_lanes[lane]
+    pool = all_pools[lane]
+    closed_expr = (
+        f"(SELECT is_paused FROM dag WHERE dag_id = '{dag}') OR "
+        f"(SELECT slots = 0 FROM slot_pool WHERE pool = '{pool}')"
+    )
+    if lane == "heatmaps":
+        task_filter = "t.task_id IN ('plan_heatmaps','prepare_heatmaps_run','collect_heatmaps','validate_heatmaps_run')"
+    else:
+        task_filter = (
+            "(t.task_id LIKE 'run\\_%\\_scope' ESCAPE '\\' OR t.task_id IN "
+            "('plan_historical_batch','plan_refresh_batch','plan_players_batch',"
+            "'refresh_season_schedules','refill_refresh_window'))"
+        )
     return (
         "SELECT json_build_object("
-        "'closed', (SELECT is_paused FROM dag WHERE dag_id = '" + dag + "') OR "
-        "(SELECT slots = 0 FROM slot_pool WHERE pool = '" + pool + "'), "
+        "'closed', " + closed_expr + ", "
         "'demand_since', (SELECT min(coalesce(t.start_date, d.start_date, t.queued_dttm, d.execution_date)) "
         "FROM task_instance t JOIN dag_run d ON d.dag_id=t.dag_id AND d.run_id=t.run_id "
         "WHERE t.dag_id='" + dag + "' AND d.state IN ('running','queued') "
-        "AND (t.task_id LIKE 'run\\_%\\_scope' ESCAPE '\\' OR t.task_id IN "
-        "('plan_historical_batch','plan_refresh_batch','refresh_season_schedules','refill_refresh_window')) "
+        "AND " + task_filter + " "
         "AND (t.state IS NULL OR t.state IN ('scheduled','queued','running','up_for_retry'))), "
         "'last_run_end', (SELECT max(end_date) FROM dag_run WHERE dag_id='" + dag + "'), "
         "'last_run_start', (SELECT max(start_date) FROM dag_run WHERE dag_id='" + dag + "'))"
@@ -173,6 +258,7 @@ def collect(runtime: Path, coverage_daily: Path, now: datetime, query=psql) -> d
     queue = attempt("history_queue", lambda: history_queue(runtime))
     metrics = attempt("history_reports", lambda: report_metrics(runtime, now, day))
     refresh_metrics = attempt("refresh_reports", lambda: report_metrics(runtime, now, day, result_dir="refresh-results"))
+    delivery_since = _detect_delivery_since(runtime, now)
     for lane in LANES:
         sample = attempt(lane + "_door", lambda: json.loads(query(lane_sql(lane))))
         if sample is None:
@@ -196,8 +282,37 @@ def collect(runtime: Path, coverage_daily: Path, now: datetime, query=psql) -> d
             if missed:
                 sample["demand_since"] = sample["demand_since"] or due.isoformat()
             sample.update(refresh_metrics or {})
-        marker = runtime.parent / "auto-deliver/sofascore-inflight"
-        if marker.exists():
-            sample["delivery_since"] = datetime.fromtimestamp(marker.stat().st_mtime, timezone.utc).isoformat()
+        if delivery_since is not None:
+            sample["delivery_since"] = delivery_since
+        result["lanes"][lane] = sample
+    p_queue = attempt("players_queue", lambda: players_queue(runtime))
+    p_metrics = attempt(
+        "players_reports",
+        lambda: report_metrics(runtime, now, day, result_dir="players-results"),
+    )
+    h_ts = attempt("heatmaps_checkpoint", lambda: heatmaps_checkpoint_ts(runtime))
+    for lane in AUX_LANES:
+        sample = attempt(lane + "_door", lambda: json.loads(query(lane_sql(lane))))
+        if sample is None:
+            continue
+        if lane == "players":
+            sample.update(p_metrics or {})
+            sample["expected_work"] = p_queue > 0 if p_queue is not None else None
+            if p_queue:
+                sample["demand_since"] = sample["demand_since"] or sample["last_run_end"] or now.isoformat()
+        else:
+            candidates = [now.replace(hour=h, minute=30, second=0, microsecond=0) for h in _HEATMAPS_HOURS_UTC]
+            candidates += [at - timedelta(days=1) for at in candidates]
+            due = max(at for at in candidates if at <= now - timedelta(minutes=15))
+            last_start = datetime.fromisoformat(sample["last_run_start"]) if sample["last_run_start"] else None
+            missed = last_start is None or last_start < due
+            sample["expected_work"] = sample["demand_since"] is not None or missed
+            if missed:
+                sample["demand_since"] = sample["demand_since"] or due.isoformat()
+            if h_ts is not None:
+                sample["last_progress"] = h_ts
+                sample["last_paid"] = h_ts
+        if delivery_since is not None:
+            sample["delivery_since"] = delivery_since
         result["lanes"][lane] = sample
     return result

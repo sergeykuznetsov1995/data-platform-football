@@ -518,3 +518,92 @@ def test_live_transport_counts_adaptive_browser_sessions_on_failure_and_retry(mo
             transport_c.request("https://www.sofascore.com/api/v1/event/3", provider_budget=token)
     assert exc_c.value.browser_sessions == 1
     assert exc_c.value.navigations == 1
+
+
+def test_safari_capture_resets_session_on_tls_verify_error():
+    class CertificateVerifyError(RuntimeError):
+        pass
+
+    sessions = []
+
+    def _factory(_imp, _timeout):
+        if not sessions:
+            sess = _FakeSession([CertificateVerifyError("SSL certificate problem")])
+        else:
+            sess = _FakeSession([_FakeResponse(200, {"ok": True})])
+        sessions.append(sess)
+        return sess
+
+    cap = safari_capture.SofascoreSafariCapture(
+        proxy={"server": "http://gw:8080"},
+        session_factory=_factory,
+    )
+    with cap:
+        assert cap.fetch_api_json("/api/v1/player/2681878") is None
+        assert cap._last_tls_error == "CertificateVerifyError"
+        assert sessions[0].closed is True
+        rec = cap.fetch_api_json("/api/v1/player/2681878")
+    assert rec["status"] == 200
+    assert cap._last_tls_error is None
+    assert len(sessions) == 2
+    assert sessions[1].closed is True
+
+
+def test_adaptive_capture_switches_this_lease_only_after_two_tls_errors():
+    limiter = safari_capture.SafariAdaptiveRateLimiter(120)
+    calls = []
+
+    class _TlsFlakySafari(_FakeCapture):
+        _last_tls_error = None
+
+        def fetch_api_json(self, path: str):
+            calls.append(("safari", path))
+            self._source_request_count += 1
+            self._last_tls_error = "CertificateVerifyError"
+            return None
+
+    camoufox = _FakeCapture(
+        [{"status": 200, "json": {"ok": 9}, "challenge": False, "body": b'{"ok":9}', "headers": {}}],
+        used_browser=True,
+    )
+    adaptive = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        rate_limiter_obj=limiter,
+        safari_factory=lambda **kw: _TlsFlakySafari([], used_browser=False),
+        camoufox_factory=lambda **kw: camoufox,
+    )
+    with adaptive:
+        adaptive.warm_exact_json("https://www.sofascore.com/")
+        # 1st TLS error retries on Safari without starting Camoufox.
+        assert adaptive.fetch_api_json("/api/v1/player/2681878") is None
+        assert adaptive.used_browser is False
+        # 2nd consecutive TLS error switches THIS lease only to Camoufox.
+        rec = adaptive.fetch_api_json("/api/v1/player/2681878")
+    assert rec["status"] == 200
+    assert adaptive.used_browser is True
+    assert adaptive._browser_session_count == 1
+    assert safari_capture.is_safari_challenged() is False
+    assert calls == [("safari", "/api/v1/player/2681878"), ("safari", "/api/v1/player/2681878")]
+
+
+def test_adaptive_capture_resets_tls_error_streak_on_non_tls_none():
+    errors = ["CertificateVerifyError", None, "CertificateVerifyError"]
+
+    class _MixedNoneSafari(_FakeCapture):
+        _last_tls_error = None
+
+        def fetch_api_json(self, path: str):
+            self._source_request_count += 1
+            self._last_tls_error = errors.pop(0)
+            return None
+
+    adaptive = safari_capture.SofascoreAdaptiveCapture(
+        proxy={"server": "http://gw:8080"},
+        safari_factory=lambda **kw: _MixedNoneSafari([], used_browser=False),
+        camoufox_factory=lambda **kw: pytest.fail("non-consecutive TLS errors must stay on Safari"),
+    )
+    with adaptive:
+        adaptive.warm_exact_json("https://www.sofascore.com/")
+        for _ in range(3):
+            assert adaptive.fetch_api_json("/api/v1/player/1") is None
+        assert adaptive.used_browser is False

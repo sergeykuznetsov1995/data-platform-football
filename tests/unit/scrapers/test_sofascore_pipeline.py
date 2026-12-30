@@ -486,9 +486,9 @@ def test_player_fixture_specs_use_exact_urls_and_existing_flatteners(
     )
     assert spec.schema_validator(payload) is True
     assert spec.empty_predicate(payload) is False
-    assert spec.not_supported_http_statuses == (
-        () if endpoint == "player_profile" else (404,)
-    )
+    assert spec.not_supported_http_statuses == (404,)
+    if endpoint == "player_profile":
+        assert _player_spec(endpoint, freshness_key="week-2026-W53").not_supported_http_statuses == ()
     assert set(spec.parsers) == {dataset}
     rows = spec.parsers[dataset](payload)
     assert len(rows) == 1
@@ -540,7 +540,14 @@ def test_player_specs_fail_closed_on_wrong_identity_and_schema_drift():
         # этот эндпоинт (#1039): терминальный NOT_SUPPORTED, resume скипает.
         (_spec("event"), ManifestStatus.NOT_SUPPORTED, False),
         (_spec("lineups"), ManifestStatus.NOT_SUPPORTED, False),
-        (_player_spec("player_profile"), ManifestStatus.RETRYABLE_FAILURE, True),
+        # Для закрытого сезона (final) 404 профиля — удалённый на сайте игрок:
+        # терминальный NOT_SUPPORTED (гейт 95% по-прежнему ловит массовый 404).
+        (_player_spec("player_profile"), ManifestStatus.NOT_SUPPORTED, False),
+        (
+            _player_spec("player_profile", freshness_key="week-2026-W53"),
+            ManifestStatus.RETRYABLE_FAILURE,
+            True,
+        ),
         (
             _player_spec("player_season_statistics"),
             ManifestStatus.NOT_SUPPORTED,

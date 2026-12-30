@@ -179,6 +179,22 @@ def _build_proxy_url(proxy: Any) -> Optional[str]:
     raise ValueError(f"unsupported proxy specification type: {type(proxy).__name__}")
 
 
+def _is_tls_verify_error(exc: BaseException) -> bool:
+    """True when a transport exception indicates a TLS certificate verification failure."""
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        names = {cls.__name__ for cls in type(link).__mro__}
+        if "CertificateVerifyError" in names or "SSLError" in names:
+            return True
+        text = str(link)
+        if "CertificateVerifyError" in text or "SSL certificate problem" in text:
+            return True
+        link = link.__cause__ or link.__context__
+    return False
+
+
 def _default_session_factory(impersonate: str, _timeout_seconds: float) -> Any:
     from curl_cffi import requests as cfreq
 
@@ -228,17 +244,18 @@ class SofascoreSafariCapture:
         self._source_request_count = 0
         self._navigation_count = 0
         self._api_fetch_count = 0
+        self._last_tls_error: Optional[str] = None
 
-    def __enter__(self) -> "SofascoreSafariCapture":
+    def _open_session(self) -> Any:
         session = self._session_factory(self._impersonate, self._timeout_seconds)
         try:
             session.trust_env = False
         except Exception:
             pass
         self._session = session
-        return self
+        return session
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+    def _reset_session(self) -> None:
         session = self._session
         self._session = None
         if session is not None:
@@ -248,6 +265,13 @@ class SofascoreSafariCapture:
                     close()
                 except Exception:
                     pass
+
+    def __enter__(self) -> "SofascoreSafariCapture":
+        self._open_session()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self._reset_session()
         return False
 
     def warm_exact_json(self, nav_url: str) -> None:
@@ -271,6 +295,9 @@ class SofascoreSafariCapture:
             if self._proxy_url
             else {}
         )
+        self._last_tls_error = None
+        if self._session is None:
+            self._open_session()
         try:
             response = self._session.get(
                 f"{BASE}{clean_path}",
@@ -280,6 +307,9 @@ class SofascoreSafariCapture:
                 allow_redirects=False,
             )
         except Exception as exc:
+            self._reset_session()
+            if _is_tls_verify_error(exc):
+                self._last_tls_error = type(exc).__name__
             logger.info(
                 "sofascore safari fetch_api_json %s failed: %s",
                 clean_path,
@@ -357,6 +387,7 @@ class SofascoreAdaptiveCapture:
         self._base_source_requests = 0
         self._base_navigations = 0
         self._browser_session_count = 0
+        self._consecutive_safari_tls_errors = 0
         self.used_browser = False
 
     @property
@@ -476,7 +507,22 @@ class SofascoreAdaptiveCapture:
             return rec
         rec = self._safari.fetch_api_json(path)
         if rec is None:
+            if getattr(self._safari, "_last_tls_error", None):
+                self._consecutive_safari_tls_errors += 1
+                if self._consecutive_safari_tls_errors >= 2:
+                    logger.warning(
+                        "SofaScore Safari hit %d consecutive TLS verify errors (%s) on %s; "
+                        "switching this lease only to Camoufox fallback",
+                        self._consecutive_safari_tls_errors,
+                        self._safari._last_tls_error,
+                        path,
+                    )
+                    camoufox = self._ensure_camoufox(warm=True)
+                    return camoufox.fetch_api_json(path)
+            else:
+                self._consecutive_safari_tls_errors = 0
             return None
+        self._consecutive_safari_tls_errors = 0
         status = rec.get("status")
         if status == 429:
             self._step_down_limiter()
