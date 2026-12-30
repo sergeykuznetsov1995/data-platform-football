@@ -137,6 +137,8 @@ def test_airflow_compose_pins_the_contour_shape() -> None:
     assert "python -m scrapers.transfermarkt.airflow_pools --apply" in init
     assert "ingest_scraper_pool" not in init
     assert env["TM_HISTORY_STREAMS"] == "${TM_HISTORY_STREAMS:-0}"
+    assert env["TM_TMAPI_REQUESTS_PER_MINUTE"] == "${TM_TMAPI_REQUESTS_PER_MINUTE:-18}"
+    assert env["TM_DAILY_REFRESH_TMAPI_RPM"] == "${TM_DAILY_REFRESH_TMAPI_RPM:-18}"
     web = cfg["services"]["airflow-webserver"]
     assert web["profiles"] == ["ui"] and web["ports"] == ["127.0.0.1:8084:8080"]
     assert cfg["volumes"]["tm_airflow_pgdata"]["name"] == "transfermarkt_airflow_pgdata"
@@ -159,6 +161,8 @@ def test_gateway_compose_is_transfermarkt_only_without_byte_budgets() -> None:
     assert env["PROXY_FILTER_ALLOW_FILE_FALLBACK"] == "false"
     # Своё имя переменной пула: общий .env платформы несёт PROXY_POOL_JSON общего шлюза.
     assert env["PROXY_POOL_JSON"].startswith("${TRANSFERMARKT_PROXY_POOL_JSON:?")
+    assert env["TM_REQUESTS_PER_MINUTE"] == "${TM_REQUESTS_PER_MINUTE:-12}"
+    assert env["TM_TMAPI_REQUESTS_PER_MINUTE"] == "${TM_TMAPI_REQUESTS_PER_MINUTE:-18}"
     targets = {v["target"]: v for v in gw["volumes"]}
     assert targets["/opt/transfermarkt-repo"]["read_only"] is True
     assert targets["/opt/airflow/logs/proxy_filter"]["source"].endswith("}/gateway-state")

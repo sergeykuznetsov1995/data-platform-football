@@ -60,6 +60,8 @@ def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):
     monkeypatch.setenv("TM_STANDING_POLICY_ENABLED", "true")
     monkeypatch.setenv("TM_DAILY_REFRESH_MAX_PACKETS", "3")
     monkeypatch.setenv("TM_DAILY_REFRESH_PACKETS_PER_LEASE", "1")
+    monkeypatch.delenv("TM_DAILY_REFRESH_TMAPI_RPM", raising=False)
+    monkeypatch.delenv("TM_TMAPI_REQUESTS_PER_MINUTE", raising=False)
     monkeypatch.setattr(mod, "STATE_DIR", tmp_path)
 
     universe = [
@@ -82,6 +84,7 @@ def test_run_scan_task_rotates_leases_across_chunks(monkeypatch, tmp_path):
 
     def _fake_build_live_client(*, cycle_id: str, task_id: str, rate_max_requests: int = 11, lane: str = "default"):
         assert lane == "tmapi"
+        assert rate_max_requests == 18
         c = _FakeClient(cycle_id)
         clients.append(c)
         return c

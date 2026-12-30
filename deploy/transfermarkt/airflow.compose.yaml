@@ -57,6 +57,11 @@ x-tm-airflow-common: &tm-airflow-common
     TRANSFERMARKT_DENOMINATOR_REGISTRY_SNAPSHOT_ID: ${TRANSFERMARKT_DENOMINATOR_REGISTRY_SNAPSHOT_ID:-}
     TM_HISTORY_STREAMS: ${TM_HISTORY_STREAMS:-0}
     TM_REQUESTS_PER_MINUTE: ${TM_REQUESTS_PER_MINUTE:-12}
+    TM_TMAPI_REQUESTS_PER_MINUTE: ${TM_TMAPI_REQUESTS_PER_MINUTE:-18}
+    TM_DAILY_REFRESH_TMAPI_RPM: ${TM_DAILY_REFRESH_TMAPI_RPM:-18}
+    TM_DAILY_REFRESH_WEB_RPM: ${TM_DAILY_REFRESH_WEB_RPM:-11}
+    TM_WAVE2_TMAPI_RPM: ${TM_WAVE2_TMAPI_RPM:-18}
+    TM_WAVE2_WEB_RPM: ${TM_WAVE2_WEB_RPM:-11}
     # Хардкод (не из .env): общий .env платформы несёт TM_PROXY_CONTROL_URL общего
     # шлюза. В transfermarkt-net алиас transfermarkt_gw — шлюз проекта transfermarkt-gw.
     TM_PROXY_CONTROL_URL: http://transfermarkt_gw:8899

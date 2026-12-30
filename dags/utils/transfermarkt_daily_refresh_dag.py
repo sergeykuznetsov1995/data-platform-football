@@ -53,7 +53,10 @@ def run_scan_task(**context: Any) -> dict[str, Any]:
     min_rescan_hours = _float_env("TM_DAILY_REFRESH_MIN_RESCAN_HOURS", 20.0)
     max_packets = _int_env("TM_DAILY_REFRESH_MAX_PACKETS", 2500)
     packets_per_lease = max(1, _int_env("TM_DAILY_REFRESH_PACKETS_PER_LEASE", 500))
-    tmapi_rpm = _int_env("TM_DAILY_REFRESH_TMAPI_RPM", 11)
+    tmapi_rpm = _int_env(
+        "TM_DAILY_REFRESH_TMAPI_RPM",
+        _int_env("TM_TMAPI_REQUESTS_PER_MINUTE", 18),
+    )
     max_duration_seconds = _float_env("TM_DAILY_REFRESH_MAX_SCAN_MINUTES", 210.0) * 60.0
     started = time.monotonic()
 

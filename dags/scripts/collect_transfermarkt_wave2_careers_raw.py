@@ -633,7 +633,15 @@ def _build_parser() -> argparse.ArgumentParser:
     collect = sub.choices["collect"]
     collect.add_argument("--max-players", type=int)
     collect.add_argument("--max-minutes", type=float)
-    collect.add_argument("--tmapi-rpm", type=int, default=int(os.getenv("TM_WAVE2_TMAPI_RPM", "11")))
+    collect.add_argument(
+        "--tmapi-rpm",
+        type=int,
+        default=int(
+            os.getenv("TM_WAVE2_TMAPI_RPM")
+            or os.getenv("TM_TMAPI_REQUESTS_PER_MINUTE")
+            or "18"
+        ),
+    )
     collect.add_argument("--web-rpm", type=int, default=int(os.getenv("TM_WAVE2_WEB_RPM", "11")))
     collect.add_argument("--summary-out", type=Path)
     collect.add_argument(

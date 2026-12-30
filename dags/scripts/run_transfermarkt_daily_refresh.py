@@ -236,7 +236,17 @@ def main(
         )
         if args.dry_run:
             return _cmd_plan(args, writer=w)
-        live_client = client or build_live_client(cycle_id=args.cycle_id, task_id="daily_scan")
+        tmapi_rpm = int(
+            os.getenv("TM_DAILY_REFRESH_TMAPI_RPM")
+            or os.getenv("TM_TMAPI_REQUESTS_PER_MINUTE")
+            or "18"
+        )
+        live_client = client or build_live_client(
+            cycle_id=args.cycle_id,
+            task_id="daily_scan",
+            rate_max_requests=tmapi_rpm,
+            lane="tmapi",
+        )
         try:
             summary = scan_player_signals(
                 universe=universe,
