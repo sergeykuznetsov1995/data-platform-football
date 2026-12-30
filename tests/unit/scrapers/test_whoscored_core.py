@@ -1575,3 +1575,65 @@ def test_1998901_source_revision_fixture_provenance_and_exact_diff():
         }
         assert keys["old"] - keys["new"] == expected
         assert not keys["new"] - keys["old"]
+
+
+@pytest.mark.unit
+def test_raw_store_fresh_record_short_circuits_old_receipts_and_deduplicates_readbacks(
+    tmp_path,
+):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+
+    class CountingFS:
+        def __init__(self, delegate):
+            self.delegate = delegate
+            self.opens = []
+
+        def __getattr__(self, name):
+            return getattr(self.delegate, name)
+
+        def open_input_file(self, path, *args, **kwargs):
+            self.opens.append(str(path))
+            return self.delegate.open_input_file(path, *args, **kwargs)
+
+    cfs = CountingFS(fs.LocalFileSystem())
+    store = WhoScoredRawStore(cfs, str(tmp_path / "raw"))
+    target = match_page_target(1909001)
+    # Write 4 historical receipts and confirm single readback GetObject per blob/receipt.
+    for day in (1, 2, 3, 4):
+        cfs.opens.clear()
+        store.store_text(
+            target,
+            f"<html>day-{day}</html>",
+            fetched_at=f"2026-12-0{day}T10:00:00+00:00",
+        )
+        blob_reads = [p for p in cfs.opens if p.endswith(".raw.gz")]
+        receipt_reads = [p for p in cfs.opens if p.endswith(".json")]
+        assert len(blob_reads) == 1, blob_reads
+        assert len(receipt_reads) == 1, receipt_reads
+
+    # fresh_record with 12h TTL at 2026-12-05T10:00Z stops before reading any expired receipt.
+    cfs.opens.clear()
+    now = datetime(2026, 12, 5, 10, 0, 0, tzinfo=timezone.utc)
+    assert store.fresh_record(target, max_age=timedelta(hours=12), now=now) is None
+    assert cfs.opens == []
+
+    # Fresh hit returns record and load_bytes(record=...) skips manifest lookup completely.
+    cfs.opens.clear()
+    rec = store.fresh_record(target, max_age=timedelta(days=2), now=now)
+    assert rec is not None
+    assert len([p for p in cfs.opens if p.endswith(".json")]) == 1
+    cfs.opens.clear()
+    with patch.object(store, "_load_record", side_effect=AssertionError("must skip")):
+        body, loaded = store.load_bytes(target, record=rec)
+    assert body == b"<html>day-4</html>"
+    assert loaded == rec
+    assert len([p for p in cfs.opens if p.endswith(".raw.gz")]) == 1
+
+    # Corrupt receipt cap stops after DEFAULT_MAX_RECEIPT_FALLBACK_ERRORS reads.
+    receipt_dir = tmp_path / "raw" / store._target_receipt_prefix(target)
+    for rp in sorted(receipt_dir.glob("*.json")):
+        rp.write_text("{corrupt", encoding="utf-8")
+    cfs.opens.clear()
+    assert store.fresh_record(target, max_age=timedelta(days=30), now=now) is None
+    assert len([p for p in cfs.opens if p.endswith(".json")]) == 3

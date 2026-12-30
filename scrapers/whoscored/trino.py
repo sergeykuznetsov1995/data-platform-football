@@ -269,6 +269,15 @@ def shared_budget():
     return TrinoBudget(locks / "trino")
 
 
+def shared_dq_budget():
+    locks = Path(
+        os.environ.get(
+            "WHOSCORED_LOCK_DIR", Path(tempfile.gettempdir()) / "whoscored_commit_locks"
+        )
+    )
+    return TrinoBudget(locks / "trino", poll_interval=0)
+
+
 # These patterns cover the SQL emitted by the repository and IcebergWriter.
 # Ignore literals and comments: a source string may itself contain SQL text.
 _NOISE = re.compile(r"'(?:''|[^'])*'|--[^\n]*|/\*.*?\*/", re.S)

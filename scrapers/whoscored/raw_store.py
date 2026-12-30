@@ -47,6 +47,8 @@ _OBSERVED_AT_RE = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
 )
+_RECEIPT_ORDER_PREFIX_RE = re.compile(r"^(\d{8}T\d{12}Z)-")
+DEFAULT_MAX_RECEIPT_FALLBACK_ERRORS = 3
 _T = TypeVar("_T")
 
 
@@ -420,7 +422,7 @@ class WhoScoredRawStore:
                 time.sleep(delay * (0.75 + 0.5 * jitter))
         raise AssertionError("raw-store retry loop exhausted unexpectedly")
 
-    def _write_bytes(self, relative: str, payload: bytes) -> None:
+    def _write_bytes(self, relative: str, payload: bytes) -> bytes:
         """Put final bytes directly and verify the exact object after close.
 
         S3-compatible providers publish a completed PUT atomically.  There is
@@ -433,7 +435,7 @@ class WhoScoredRawStore:
             raise TypeError("Raw-store payload must be bytes")
         expected_hash = hashlib.sha256(payload).hexdigest()
 
-        def operation() -> None:
+        def operation() -> bytes:
             path = self._path(relative)
             self.filesystem.create_dir(
                 str(PurePosixPath(path).parent), recursive=True
@@ -453,21 +455,24 @@ class WhoScoredRawStore:
                 raise _RawWriteVerificationError(
                     f"Read-after-write mismatch for {relative}"
                 )
+            return stored
 
-        self._retry_io("write/verify", relative, operation)
+        return self._retry_io("write/verify", relative, operation)
 
-    def _write_immutable_bytes(self, relative: str, payload: bytes) -> None:
+    def _write_immutable_bytes(self, relative: str, payload: bytes) -> bytes:
         """Create or idempotently confirm one immutable object."""
 
         if self._exists(relative):
-            if self._read_bytes(relative) != payload:
+            existing = self._read_bytes(relative)
+            if existing != payload:
                 raise RawStoreError(f"Raw object is immutable: {relative}")
-            return
-        self._write_bytes(relative, payload)
-        # A competing writer can only use this key for the same deterministic
-        # payload.  This final comparison also covers an ambiguous PUT result.
-        if self._read_bytes(relative) != payload:
+            return existing
+        stored = self._write_bytes(relative, payload)
+        # ``_write_bytes`` already read back and verified the exact object
+        # after close.  Compare directly to avoid a duplicate S3 GetObject.
+        if stored != payload:
             raise RawStoreError(f"Immutable raw object mismatch: {relative}")
+        return stored
 
     @contextmanager
     def target_lock(
@@ -616,8 +621,15 @@ class WhoScoredRawStore:
 
     def _write_immutable_json(
         self, relative: str, payload: Mapping[str, object]
-    ) -> None:
-        self._write_immutable_bytes(relative, self._render_json(payload))
+    ) -> dict:
+        stored = self._write_immutable_bytes(relative, self._render_json(payload))
+        try:
+            parsed = json.loads(stored.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RawObjectCorrupt(f"Invalid JSON manifest: {relative}") from exc
+        if not isinstance(parsed, dict):
+            raise RawObjectCorrupt(f"Manifest is not an object: {relative}")
+        return parsed
 
     @staticmethod
     def _target_manifest_key(target: RawTarget) -> str:
@@ -629,6 +641,16 @@ class WhoScoredRawStore:
     def _target_receipt_prefix(target: RawTarget) -> str:
         digest = hashlib.sha256(target.target_id.encode("utf-8")).hexdigest()
         return f"target-history-v2/{target.page_kind}/{digest}"
+
+    @staticmethod
+    def _order_token_from_utc(observed: datetime) -> str:
+        observed_utc = observed.astimezone(timezone.utc)
+        return (
+            f"{observed_utc.year:04d}{observed_utc.month:02d}"
+            f"{observed_utc.day:02d}T{observed_utc.hour:02d}"
+            f"{observed_utc.minute:02d}{observed_utc.second:02d}"
+            f"{observed_utc.microsecond:06d}Z"
+        )
 
     @classmethod
     def _target_receipt_key(
@@ -647,13 +669,7 @@ class WhoScoredRawStore:
             observed = cls._observation_time(record_payload["fetched_at"])
         except (KeyError, RawStoreError) as exc:
             raise RawStoreError("Raw fetched_at must be an ISO-8601 timestamp") from exc
-        observed_utc = observed.astimezone(timezone.utc)
-        order_token = (
-            f"{observed_utc.year:04d}{observed_utc.month:02d}"
-            f"{observed_utc.day:02d}T{observed_utc.hour:02d}"
-            f"{observed_utc.minute:02d}{observed_utc.second:02d}"
-            f"{observed_utc.microsecond:06d}Z"
-        )
+        order_token = cls._order_token_from_utc(observed)
         return (
             f"{cls._target_receipt_prefix(target)}/{order_token}-"
             f"{record_hash}.json"
@@ -927,6 +943,8 @@ class WhoScoredRawStore:
         target: RawTarget,
         *,
         include_invalidated: bool = False,
+        min_order_token: Optional[str] = None,
+        max_fallback_errors: Optional[int] = None,
     ) -> Optional[RawObjectRecord]:
         prefix = self._target_receipt_prefix(target)
 
@@ -955,6 +973,13 @@ class WhoScoredRawStore:
         for info in receipt_infos:
             if info.type != fs.FileType.File or not info.path.endswith(".json"):
                 continue
+            if min_order_token is not None:
+                name = PurePosixPath(info.path).name
+                order_match = _RECEIPT_ORDER_PREFIX_RE.match(name)
+                if order_match is not None and order_match.group(1) < min_order_token:
+                    # Descending fixed-width UTC tokens: all remaining receipts
+                    # are older than the requested freshness horizon.
+                    break
             receipt_count += 1
             key = self._relative_path(info.path)
             try:
@@ -983,6 +1008,11 @@ class WhoScoredRawStore:
             except (RawObjectNotFound, RawObjectCorrupt) as exc:
                 receipt_errors.append(exc)
                 logger.error("Ignoring invalid WhoScored raw receipt %s: %s", key, exc)
+                if (
+                    max_fallback_errors is not None
+                    and len(receipt_errors) >= max_fallback_errors
+                ):
+                    break
         if receipt_errors and len(receipt_errors) == receipt_count:
             raise receipt_errors[-1]
         if receipt_count and invalidated_count + len(receipt_errors) == receipt_count:
@@ -991,10 +1021,20 @@ class WhoScoredRawStore:
             )
         return None
 
-    def _load_record(self, target: RawTarget) -> RawObjectRecord:
+    def _load_record(
+        self,
+        target: RawTarget,
+        *,
+        min_order_token: Optional[str] = None,
+        max_fallback_errors: Optional[int] = None,
+    ) -> RawObjectRecord:
         receipt_error: Optional[RawObjectNotFound] = None
         try:
-            receipt_record = self._latest_receipt_record(target)
+            receipt_record = self._latest_receipt_record(
+                target,
+                min_order_token=min_order_token,
+                max_fallback_errors=max_fallback_errors,
+            )
         except RawObjectNotFound as exc:
             # A partially migrated target may still have a valid legacy
             # manifest alongside a damaged v2 receipt.  Preserve that verified
@@ -1037,6 +1077,50 @@ class WhoScoredRawStore:
             raise legacy_error
         raise RawObjectNotFound(f"No raw manifest for {target.target_id}")
 
+    def fresh_record(
+        self,
+        target: RawTarget,
+        *,
+        max_age: timedelta,
+        now: Optional[datetime] = None,
+    ) -> Optional[RawObjectRecord]:
+        """Return the committed record if safe for a bounded TTL replay.
+
+        Callers can hand the returned record straight to
+        ``load_bytes(target, record=record)`` so TTL hits avoid a second
+        receipt/manifest lookup.
+        """
+        if not isinstance(max_age, timedelta):
+            raise TypeError("max_age must be a datetime.timedelta")
+        if max_age < timedelta(0):
+            raise ValueError("max_age must be non-negative")
+        reference = now or datetime.now(timezone.utc)
+        if reference.tzinfo is None or reference.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        ref_utc = reference.astimezone(timezone.utc)
+        epoch_min = datetime(1, 1, 1, tzinfo=timezone.utc)
+        if max_age >= ref_utc - epoch_min:
+            min_order_token = "00010101T000000000000Z"
+        else:
+            min_order_token = self._order_token_from_utc(ref_utc - max_age)
+        try:
+            record = self._load_record(
+                target,
+                min_order_token=min_order_token,
+                max_fallback_errors=DEFAULT_MAX_RECEIPT_FALLBACK_ERRORS,
+            )
+            fetched_at = datetime.fromisoformat(
+                record.fetched_at.strip().replace("Z", "+00:00")
+            )
+        except (RawStoreError, AttributeError, ValueError):
+            return None
+        if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
+            return None
+        age = ref_utc - fetched_at.astimezone(timezone.utc)
+        if timedelta(0) <= age <= max_age:
+            return record
+        return None
+
     def is_fresh(
         self,
         target: RawTarget,
@@ -1054,24 +1138,7 @@ class WhoScoredRawStore:
         timestamps are rejected rather than interpreted using the host
         timezone.
         """
-        if not isinstance(max_age, timedelta):
-            raise TypeError("max_age must be a datetime.timedelta")
-        if max_age < timedelta(0):
-            raise ValueError("max_age must be non-negative")
-        reference = now or datetime.now(timezone.utc)
-        if reference.tzinfo is None or reference.utcoffset() is None:
-            raise ValueError("now must be timezone-aware")
-        try:
-            record = self._load_record(target)
-            fetched_at = datetime.fromisoformat(
-                record.fetched_at.strip().replace("Z", "+00:00")
-            )
-        except (RawStoreError, AttributeError, ValueError):
-            return False
-        if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
-            return False
-        age = reference.astimezone(timezone.utc) - fetched_at.astimezone(timezone.utc)
-        return timedelta(0) <= age <= max_age
+        return self.fresh_record(target, max_age=max_age, now=now) is not None
 
     def store_bytes(
         self,
@@ -1122,6 +1189,8 @@ class WhoScoredRawStore:
         decoded_ceiling = MAX_RAW_DECODED_BYTES
         encoded_ceiling = _max_raw_encoded_bytes(MAX_RAW_DECODED_BYTES)
         blob_is_valid = False
+        verified_encoded: Optional[bytes] = None
+        verified_payload: Optional[bytes] = None
         if self._exists(blob_key):
             try:
                 existing_encoded = self._read_bytes(
@@ -1138,21 +1207,25 @@ class WhoScoredRawStore:
                 )
                 if blob_is_valid:
                     encoded = existing_encoded
+                    verified_encoded = existing_encoded
+                    verified_payload = existing
             except (RawObjectCorrupt, gzip.BadGzipFile, EOFError, OSError, zlib.error):
                 blob_is_valid = False
         if not blob_is_valid:
-            self._write_bytes(blob_key, encoded)
-        verified_encoded = self._read_bytes(blob_key, max_bytes=encoded_ceiling)
-        try:
-            verified_payload = _decompress_gzip_bounded(
-                verified_encoded,
-                max_bytes=decoded_ceiling,
-                label=blob_key,
-            )
-        except RawObjectCorrupt:
-            raise
-        except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
-            raise RawObjectCorrupt(f"Invalid gzip blob after write: {blob_key}") from exc
+            verified_encoded = self._write_bytes(blob_key, encoded)
+            try:
+                verified_payload = _decompress_gzip_bounded(
+                    verified_encoded,
+                    max_bytes=decoded_ceiling,
+                    label=blob_key,
+                )
+            except RawObjectCorrupt:
+                raise
+            except (gzip.BadGzipFile, EOFError, OSError, zlib.error) as exc:
+                raise RawObjectCorrupt(
+                    f"Invalid gzip blob after write: {blob_key}"
+                ) from exc
+        assert verified_encoded is not None and verified_payload is not None
         if (
             len(verified_encoded) != len(encoded)
             or len(verified_payload) != len(payload)
@@ -1190,13 +1263,15 @@ class WhoScoredRawStore:
         # verified receipts by source observation time.
         record_payload = asdict(record)
         receipt_key = self._target_receipt_key(target, record_payload)
-        self._write_immutable_json(
+        receipt_doc = self._write_immutable_json(
             receipt_key,
             self._receipt_payload(record_payload),
         )
+        if receipt_doc is None:
+            receipt_doc = self._read_json(receipt_key)
         committed = self._record_from_receipt(
             target,
-            self._read_json(receipt_key),
+            receipt_doc,
             receipt_key,
         )
         if committed != record:
@@ -1229,12 +1304,18 @@ class WhoScoredRawStore:
             fetcher_version=fetcher_version,
         )
 
-    def load_bytes(self, target: RawTarget) -> tuple[bytes, RawObjectRecord]:
-        try:
-            record = self._load_record(target)
-        except RawObjectCorrupt as exc:
-            self.quarantine(target, reason=str(exc))
-            raise
+    def load_bytes(
+        self,
+        target: RawTarget,
+        *,
+        record: Optional[RawObjectRecord] = None,
+    ) -> tuple[bytes, RawObjectRecord]:
+        if record is None:
+            try:
+                record = self._load_record(target)
+            except RawObjectCorrupt as exc:
+                self.quarantine(target, reason=str(exc))
+                raise
         try:
             encoded = self._read_bytes(
                 record.blob_key,

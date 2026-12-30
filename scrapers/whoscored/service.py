@@ -422,6 +422,31 @@ class _ParsedFetchSpec:
     ] = None
 
 
+def _resolve_raw_cache_allowance(
+    raw_store: Any,
+    target: RawTarget,
+    *,
+    allow_cache: bool,
+    cache_ttl: Optional[timedelta],
+) -> tuple[bool, Optional[RawObjectRecord]]:
+    if not allow_cache:
+        return False, None
+    if cache_ttl is None:
+        return True, None
+    fresh_fn = (
+        getattr(raw_store, "fresh_record", None)
+        if not (
+            "is_fresh" in type(raw_store).__dict__
+            and "fresh_record" not in type(raw_store).__dict__
+        )
+        else None
+    )
+    if callable(fresh_fn):
+        record = fresh_fn(target, max_age=cache_ttl)
+        return (record is not None), record
+    return bool(raw_store.is_fresh(target, max_age=cache_ttl)), None
+
+
 class _TargetRawCache:
     """Bind transport's string cache hook to one typed raw target."""
 
@@ -432,18 +457,30 @@ class _TargetRawCache:
         *,
         allow_load: bool,
         content_type: str,
+        prefetched_record: Optional[RawObjectRecord] = None,
     ) -> None:
         self.backend = store
         self.target = target
         self.allow_load = allow_load
         self.content_type = content_type
         self.record: Optional[RawObjectRecord] = None
+        self._prefetched_record = prefetched_record
 
     def load(self, key: str) -> Optional[CachedPayload]:
         if not self.allow_load or key != self.target.target_id:
             return None
+        prefetched = self._prefetched_record
+        self._prefetched_record = None
         try:
-            content, record = self.backend.load_bytes(self.target)
+            if prefetched is not None:
+                try:
+                    content, record = self.backend.load_bytes(
+                        self.target, record=prefetched
+                    )
+                except TypeError:
+                    content, record = self.backend.load_bytes(self.target)
+            else:
+                content, record = self.backend.load_bytes(self.target)
         except RawObjectNotFound:
             return None
         self.record = record
@@ -633,17 +670,18 @@ class WhoScoredIngestService:
         cache_ttl: Optional[timedelta] = None,
         browser_bootstrap_url: Optional[str] = None,
     ) -> tuple[TransportResponse, str]:
-        cache_is_fresh = (
-            allow_cache
-            and cache_ttl is not None
-            and self.raw_store.is_fresh(target, max_age=cache_ttl)
+        cache_load_allowed, prefetched_record = _resolve_raw_cache_allowance(
+            self.raw_store,
+            target,
+            allow_cache=allow_cache,
+            cache_ttl=cache_ttl,
         )
-        cache_load_allowed = allow_cache and (cache_ttl is None or cache_is_fresh)
         adapter = _TargetRawCache(
             self.raw_store,
             target,
             allow_load=cache_load_allowed,
             content_type=content_type,
+            prefetched_record=prefetched_record,
         )
         previous = self.transport.raw_cache
         self.transport.raw_cache = adapter
@@ -750,23 +788,23 @@ class WhoScoredIngestService:
             # held. Another task may have completed this raw group while this
             # task was waiting; using a pre-lock snapshot would duplicate all
             # of its source requests.
-            adapters = [
-                _TargetRawCache(
+            adapters = []
+            for item in items:
+                allow_load, prefetched_record = _resolve_raw_cache_allowance(
                     self.raw_store,
                     item.target,
-                    allow_load=(
-                        item.allow_cache
-                        and (
-                            item.cache_ttl is None
-                            or self.raw_store.is_fresh(
-                                item.target, max_age=item.cache_ttl
-                            )
-                        )
-                    ),
-                    content_type=item.content_type,
+                    allow_cache=item.allow_cache,
+                    cache_ttl=item.cache_ttl,
                 )
-                for item in items
-            ]
+                adapters.append(
+                    _TargetRawCache(
+                        self.raw_store,
+                        item.target,
+                        allow_load=allow_load,
+                        content_type=item.content_type,
+                        prefetched_record=prefetched_record,
+                    )
+                )
             previous = self.transport.raw_cache
             self.transport.raw_cache = _BatchRawCache(adapters)
             try:
@@ -1448,10 +1486,29 @@ class WhoScoredIngestService:
                     if requires_stage_backfill:
                         historical_stage_expected.add(key)
                     previously_active = previous_activity.get(key)
+                    previous_row = previous_season_rows.get(key)
+                    previous_end: Optional[date] = None
+                    if previous_row is not None and previous_row.get("end"):
+                        try:
+                            previous_end = date.fromisoformat(
+                                str(previous_row["end"])[:10]
+                            )
+                        except ValueError:
+                            previous_end = None
+                    season_frozen_closed = (
+                        not full_history
+                        and previously_active is False
+                        and previous_end is not None
+                        and previous_end < as_of_date - timedelta(days=45)
+                    )
                     mutable_ttl = (
-                        ACTIVE_SCHEDULE_CACHE_TTL
-                        if previously_active is not False
-                        else timedelta(days=7)
+                        None
+                        if season_frozen_closed
+                        else (
+                            ACTIVE_SCHEDULE_CACHE_TTL
+                            if previously_active is not False
+                            else timedelta(days=7)
+                        )
                     )
                     season_target = stage_page_target(
                         scope,
@@ -2763,14 +2820,18 @@ class WhoScoredIngestService:
         )
 
         def prepare() -> tuple[TransportResponse, str]:
+            allow_load, prefetched_record = _resolve_raw_cache_allowance(
+                self.raw_store,
+                target,
+                allow_cache=not final,
+                cache_ttl=STAGE_XG_REFRESH,
+            )
             adapter = _TargetRawCache(
                 self.raw_store,
                 target,
-                allow_load=(
-                    not final
-                    and self.raw_store.is_fresh(target, max_age=STAGE_XG_REFRESH)
-                ),
+                allow_load=allow_load,
                 content_type="text/html",
+                prefetched_record=prefetched_record,
             )
             previous = self.transport.raw_cache
             self.transport.raw_cache = adapter
@@ -4284,7 +4345,10 @@ class WhoScoredIngestService:
 
     def close(self) -> None:
         try:
-            if getattr(self, "transport", None) is not None:
+            if (
+                getattr(self, "_owns_transport", True)
+                and getattr(self, "transport", None) is not None
+            ):
                 self.transport.close()
         finally:
             if getattr(self, "_owns_repository", False):
