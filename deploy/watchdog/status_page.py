@@ -1515,10 +1515,13 @@ def collect_timer_contours(
     id_meta: list[str] = [
         f"Режим: {'таймер' if id_timer_enabled else ('Airflow 24/7' if id_legacy_running else 'выключен')}",
     ]
-    id_invariants_ok = ((id_metrics or {}).get("invariants") or {}).get("all_ok")
-    id_cb_ok = ((id_metrics or {}).get("lifecycle") or {}).get("circuit_breaker_ok")
-    id_entities = ((id_metrics or {}).get("lifecycle") or {}).get("active_entities_total")
-    id_open_q = ((id_metrics or {}).get("review_queue") or {}).get("open_total")
+    id_inv_obj = (id_metrics or {}).get("invariants")
+    id_life_obj = (id_metrics or {}).get("lifecycle")
+    id_rq_obj = (id_metrics or {}).get("review_queue")
+    id_invariants_ok = id_inv_obj.get("all_ok") if isinstance(id_inv_obj, dict) else None
+    id_cb_ok = id_life_obj.get("circuit_breaker_ok") if isinstance(id_life_obj, dict) else None
+    id_entities = id_life_obj.get("active_entities_total") if isinstance(id_life_obj, dict) else None
+    id_open_q = id_rq_obj.get("open_total") if isinstance(id_rq_obj, dict) else None
     if id_entities is not None:
         id_meta.append(f"Сущностей: {id_entities}")
     if id_open_q is not None:
@@ -1528,16 +1531,16 @@ def collect_timer_contours(
     )
     if id_ts is not None:
         id_meta.append(f"Последний прогон: {fmt_msk(id_ts)}")
-    if (id_last or {}).get("status") == "failed":
+    if not id_timer_enabled and not id_legacy_running:
+        id_level = "pause"
+        id_summary = "Таймер и планировщик выключены (0 МБ RAM)"
+    elif id_timer_enabled and (id_last or {}).get("status") == "failed":
         id_level = "red"
         id_step = str((id_last or {}).get("failed_step") or "")
         id_summary = f"Сбой таймера identity (шаг: {id_step or 'неизвестно'})"
     elif id_invariants_ok is False or id_cb_ok is False:
         id_level = "red"
         id_summary = "Нарушен инвариант или сработал предохранитель identity"
-    elif not id_timer_enabled and not id_legacy_running:
-        id_level = "pause"
-        id_summary = "Таймер и планировщик выключены (0 МБ RAM)"
     elif id_ts is None:
         id_level = "yellow"
         id_summary = "Нет свежего отчёта о прогоне identity"
@@ -1754,7 +1757,8 @@ def collect_snapshot(now: datetime | None = None) -> dict[str, Any]:
     ]
 
     timer_contours = collect_timer_contours(now, all_containers)
-    cards = [server_card, *sites, *timer_contours]
+    active_timer_alerts = [c for c in timer_contours if c["level"] in ("red", "yellow")]
+    cards = [server_card, *sites, *active_timer_alerts]
     counts = {
         "green": sum(1 for c in cards if c["level"] == "green"),
         "yellow": sum(1 for c in cards if c["level"] in ("yellow", "pause")),
@@ -2302,9 +2306,10 @@ def split_two_sentences(text: str) -> list[str]:
 def fallback_two_sentences(snapshot: dict[str, Any]) -> str:
     srv = snapshot["server"]
     sites = snapshot["sites"]
+    timers = [c for c in (snapshot.get("timer_contours") or []) if c.get("level") in ("red", "yellow")]
     greens = [s["title"] for s in sites if s["level"] == "green"]
-    reds = [s["title"] for s in sites if s["level"] == "red"]
-    yellows = [s["title"] for s in sites if s["level"] in ("yellow", "pause")]
+    reds = [c["title"] for c in [*sites, *timers] if c["level"] == "red"]
+    yellows = [c["title"] for c in [*sites, *timers] if c["level"] in ("yellow", "pause")]
 
     srv_txt = "Сервер в норме" if srv["level"] == "green" else f"Сервер требует внимания ({LEVEL_META[srv['level']]['badge'].lower()})"
     s1 = f"{srv_txt}, штатно работают {len(greens)} из {len(sites)} сайтов."
@@ -2330,7 +2335,11 @@ def generate_ai_two_sentences(snapshot: dict[str, Any], timeout: int = 25) -> st
             "summary": c["summary"],
             "issue": c.get("error_preview", "")[:140],
         }
-        for c in [snapshot["server"], *snapshot["sites"]]
+        for c in [
+            snapshot["server"],
+            *snapshot["sites"],
+            *[t for t in (snapshot.get("timer_contours") or []) if t.get("level") in ("red", "yellow")],
+        ]
     ]
     prompt = (
         "Ты дежурный инженер платформы данных. По JSON-срезу ниже напиши РОВНО ДВА коротких "
@@ -2392,7 +2401,8 @@ def format_telegram_message(snapshot: dict[str, Any], ai_two_sentences: str, url
     overall_emoji = LEVEL_META[snapshot["overall"]]["emoji"]
 
     by_group = {"red": [], "yellow": [], "green": []}
-    for card in [srv, *sites]:
+    active_timers = [t for t in (snapshot.get("timer_contours") or []) if t.get("level") in ("red", "yellow")]
+    for card in [srv, *sites, *active_timers]:
         key = "yellow" if card["level"] == "pause" else card["level"]
         by_group[key].append(card["title"])
 

@@ -23,17 +23,22 @@ VERIFY_PARITY="true"
 RUN_ID=""
 DRY_RUN=0
 
+require_val() {
+  local opt="$1" count="$2"
+  [ "$count" -ge 2 ] || { echo "missing value for $opt" >&2; exit 2; }
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --action) ACTION="$2"; shift 2 ;;
-    --cadence) CADENCE="$2"; shift 2 ;;
-    --roster-mode) ROSTER_MODE="$2"; shift 2 ;;
-    --roster-id) ROSTER_ID="$2"; shift 2 ;;
-    --league-ids) LEAGUE_IDS="$2"; shift 2 ;;
-    --include-changelogs) INCLUDE_CHANGELOGS="$2"; shift 2 ;;
-    --include-player-cards) INCLUDE_PLAYER_CARDS="$2"; shift 2 ;;
-    --verify-parity) VERIFY_PARITY="$2"; shift 2 ;;
-    --run-id) RUN_ID="$2"; shift 2 ;;
+    --action) require_val "$1" "$#"; ACTION="$2"; shift 2 ;;
+    --cadence) require_val "$1" "$#"; CADENCE="$2"; shift 2 ;;
+    --roster-mode) require_val "$1" "$#"; ROSTER_MODE="$2"; shift 2 ;;
+    --roster-id) require_val "$1" "$#"; ROSTER_ID="$2"; shift 2 ;;
+    --league-ids) require_val "$1" "$#"; LEAGUE_IDS="$2"; shift 2 ;;
+    --include-changelogs) require_val "$1" "$#"; INCLUDE_CHANGELOGS="$2"; shift 2 ;;
+    --include-player-cards) require_val "$1" "$#"; INCLUDE_PLAYER_CARDS="$2"; shift 2 ;;
+    --verify-parity) require_val "$1" "$#"; VERIFY_PARITY="$2"; shift 2 ;;
+    --run-id) require_val "$1" "$#"; RUN_ID="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *)
       echo "Usage: $0 [--action collect|replay|verify-parity] [--cadence list|deep|full] [--roster-mode current|history|all] [--roster-id ID] [--league-ids CSV] [--include-changelogs true|false] [--include-player-cards true|false] [--verify-parity true|false] [--run-id ID] [--dry-run]" >&2
@@ -69,6 +74,12 @@ if [ -z "$RUN_ID" ]; then
   else
     RUN_ID="timer_$(date -u +%Y%m%dT%H%M%SZ)"
   fi
+fi
+
+# Strict RUN_ID validation prevents path traversal (incl. rm -f on HOST_RECEIPT).
+if ! [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || [[ "$RUN_ID" == *".."* ]]; then
+  echo "invalid --run-id: $RUN_ID (allowed: [A-Za-z0-9_.-], no '..')" >&2
+  exit 2
 fi
 
 LOG_FILE="$SOFIFA_RUNTIME_DIR/logs/oneshot-${RUN_ID}.log"
@@ -127,7 +138,10 @@ if status not in {"success", "skipped", "dry_run"}:
 if failed > 0 or errors:
     raise SystemExit(f"failed={failed}, errors={errors}")
 if status not in {"skipped", "dry_run"}:
-    action = str(receipt.get("action") or expected_action)
+    raw_action = receipt.get("action")
+    if raw_action is not None and str(raw_action) != expected_action:
+        raise SystemExit(f"action mismatch: expected {expected_action!r}, got {raw_action!r}")
+    action = str(raw_action or expected_action)
     cadence = str(receipt.get("cadence") or expected_cadence)
     tables_rows = dict(receipt.get("tables_rows") or {})
     raw_saved = int(receipt.get("raw_saved") or 0)
@@ -199,6 +213,29 @@ except Exception:
     except OSError:
         pass
     raise
+PY
+
+# Keep at least 10 newest oneshot logs; remove older than 30 days.
+python3 - "$SOFIFA_RUNTIME_DIR/logs" <<'PY'
+import os
+import sys
+import time
+
+log_dir = sys.argv[1]
+cutoff = time.time() - 30 * 86400
+entries = []
+for name in os.listdir(log_dir):
+    if name.startswith("oneshot-") and name.endswith(".log"):
+        full = os.path.join(log_dir, name)
+        if os.path.isfile(full):
+            entries.append((os.path.getmtime(full), full))
+entries.sort(reverse=True)
+for mtime, full in entries[10:]:
+    if mtime < cutoff:
+        try:
+            os.unlink(full)
+        except OSError:
+            pass
 PY
 
 exit "$RC"

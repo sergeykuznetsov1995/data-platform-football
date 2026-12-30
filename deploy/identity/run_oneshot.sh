@@ -69,6 +69,10 @@ for sub in logs state spill human_backup monitoring slices; do
 done
 
 LOCK_FILE="$IDENTITY_RUNTIME_DIR/state/oneshot.lock"
+if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+  echo "identity oneshot lock is not a regular file ($LOCK_FILE)" >&2
+  exit 2
+fi
 exec 9>>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "identity oneshot lock is busy ($LOCK_FILE)" >&2
@@ -83,12 +87,18 @@ if [ -z "$RUN_ID" ]; then
   fi
 fi
 
+# Strict RUN_ID validation prevents path traversal and shell injection.
+if ! [[ "$RUN_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || [[ "$RUN_ID" == *".."* ]]; then
+  echo "invalid --run-id: $RUN_ID (allowed: [A-Za-z0-9_.-], no '..')" >&2
+  exit 2
+fi
+
 LOG_FILE="$IDENTITY_RUNTIME_DIR/logs/oneshot-${RUN_ID}.log"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 T0="$(date +%s)"
 
 PRE_ARGS="preflight"
-RUN_ARGS="run --run-id '$RUN_ID'"
+RUN_ARGS='run --run-id "$1"'
 VIEWS_ARGS="sync-views"
 if [ "$SKIP_WINDOW_CHECK" = "1" ]; then
   PRE_ARGS="$PRE_ARGS --skip-window-check"
@@ -118,7 +128,7 @@ docker compose -p identity-oneshot \
   --project-directory "$IDENTITY_RELEASE_ROOT" \
   --env-file "$ENV_FILE" \
   -f "$COMPOSE_FILE" \
-  run --rm --no-deps identity-runner /bin/bash -ceu "$STEP_CMD" >"$LOG_FILE" 2>&1 9>&-
+  run --rm --no-deps identity-runner /bin/bash -ceu "$STEP_CMD" _ "$RUN_ID" >"$LOG_FILE" 2>&1 9>&-
 RC=$?
 set -e
 
@@ -129,7 +139,7 @@ FAILED_STEP=""
 if [ "$RC" -eq 0 ]; then
   STATUS="success"
 else
-  FAILED_STEP="$(grep -o 'step=[a-z-]*' "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2 || true)"
+  FAILED_STEP="$(grep -oE '^\[identity-oneshot\] step=[a-z-]+$' "$LOG_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2 || true)"
 fi
 
 if [ "$DRY_RUN" = "1" ] || [ "$PREFLIGHT_ONLY" = "1" ]; then

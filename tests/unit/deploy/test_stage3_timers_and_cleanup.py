@@ -57,6 +57,7 @@ def test_identity_oneshot_compose_and_systemd_contracts() -> None:
     assert "dp-backend" not in cfg["networks"]
     assert cfg["networks"]["dp-storage"]["external"] is True
     svc = cfg["services"]["identity-runner"]
+    assert svc["entrypoint"] == ["/usr/bin/dumb-init", "--"]
     assert svc["restart"] == "no"
     assert svc["cpu_shares"] == 256
     assert svc["deploy"]["resources"]["limits"]["memory"] == "6G"
@@ -86,6 +87,7 @@ def test_sofifa_oneshot_compose_and_systemd_contracts() -> None:
     assert "dp-backend" not in cfg["networks"]
     assert cfg["networks"]["dp-storage"]["external"] is True
     svc = cfg["services"]["sofifa-runner"]
+    assert svc["entrypoint"] == ["/usr/bin/dumb-init", "--"]
     assert svc["restart"] == "no"
     assert svc["cpu_shares"] == 256
     assert svc["deploy"]["resources"]["limits"]["memory"] == "4G"
@@ -232,6 +234,16 @@ exit "${FAKE_DOCKER_RC:-0}"
     last_fail = json.loads((rt / "monitoring" / "timer_last.json").read_text(encoding="utf-8"))
     assert last_fail["status"] == "failed" and last_fail["rc"] == 7
 
+    # 5. Malformed / traversal / injection --run-id rejected with exit 2
+    for bad_id in ("../escape", "a;id", "bad'quote", "has space", "a..b"):
+        res_bad_id = subprocess.run(
+            ["bash", str(ID_DIR / "run_oneshot.sh"), "--run-id", bad_id],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert res_bad_id.returncode == 2, (bad_id, res_bad_id.returncode, res_bad_id.stderr)
+
 
 def test_sofifa_run_oneshot_behavioral_paths(tmp_path: Path) -> None:
     rel = tmp_path / "rel"
@@ -345,6 +357,71 @@ exit "${FAKE_DOCKER_RC:-0}"
         )
         assert res_busy.returncode == 4
 
+    # Missing flag value -> exit 2 (not set -u crash exit 1)
+    res_missing_val = subprocess.run(
+        ["bash", str(SF_DIR / "run_oneshot.sh"), "--action"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_missing_val.returncode == 2
+
+    # Traversal --run-id rejected with exit 2 and does NOT delete target file
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"keep":true}', encoding="utf-8")
+    res_trav = subprocess.run(
+        ["bash", str(SF_DIR / "run_oneshot.sh"), "--run-id", "../../victim"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_trav.returncode == 2
+    assert victim.is_file()
+
+    # Action mismatch in receipt -> rc=6
+    mismatch_receipt = json.dumps(
+        {
+            "action": "replay",
+            "cadence": "list",
+            "status": "success",
+            "failed": 0,
+            "errors": [],
+            "raw_saved": 3,
+            "tables_rows": {"sofifa_roster": 1, "sofifa_league": 1, "sofifa_player": 10},
+            "verify_parity_requested": True,
+            "replay_parity_verified": True,
+        }
+    )
+    res_mismatch = subprocess.run(
+        ["bash", str(SF_DIR / "run_oneshot.sh"), "--action", "collect", "--run-id", "sf_mismatch"],
+        env={**base_env, "FAKE_RECEIPT_JSON": mismatch_receipt},
+        capture_output=True,
+        text=True,
+    )
+    assert res_mismatch.returncode == 6
+
+    # Missing parity verification -> rc=6
+    no_parity = json.dumps(
+        {
+            "action": "collect",
+            "cadence": "list",
+            "status": "success",
+            "failed": 0,
+            "errors": [],
+            "raw_saved": 3,
+            "tables_rows": {"sofifa_roster": 1, "sofifa_league": 1, "sofifa_player": 10},
+            "verify_parity_requested": True,
+            "replay_parity_verified": False,
+        }
+    )
+    res_np = subprocess.run(
+        ["bash", str(SF_DIR / "run_oneshot.sh"), "--run-id", "sf_noparity"],
+        env={**base_env, "FAKE_RECEIPT_JSON": no_parity},
+        capture_output=True,
+        text=True,
+    )
+    assert res_np.returncode == 6
+
 
 def test_stage3_cutover_check_and_pin_cpus_pattern(tmp_path: Path) -> None:
     pin_text = (WD_DIR / "pin_cpus.sh").read_text(encoding="utf-8")
@@ -363,6 +440,102 @@ def test_stage3_cutover_check_and_pin_cpus_pattern(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert "DRY-RUN complete" in res.stdout
+
+
+def test_stage3_cutover_rollback_respects_busy_lock(tmp_path: Path) -> None:
+    id_rt = tmp_path / "id_rt"
+    (id_rt / "state").mkdir(parents=True)
+    lock_file = id_rt / "state" / "oneshot.lock"
+    with lock_file.open("a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = subprocess.run(
+            ["bash", str(WD_DIR / "stage3_timers_cutover.sh"), "--rollback", "--contour", "identity"],
+            env={
+                **os.environ,
+                "DPF_REPO": str(ROOT),
+                "IDENTITY_RUNTIME_DIR": str(id_rt),
+            },
+            capture_output=True,
+            text=True,
+        )
+    assert res.returncode == 4
+    assert "lock busy" in res.stderr
+
+
+def test_stage3_cutover_apply_smokes_before_repin_and_reverts_on_failure(tmp_path: Path) -> None:
+    # Build tiny git repo with required files
+    repo = tmp_path / "repo"
+    (repo / "deploy" / "identity").mkdir(parents=True)
+    (repo / "deploy" / "watchdog").mkdir(parents=True)
+    shutil.copy2(ID_DIR / "oneshot.compose.yaml", repo / "deploy" / "identity" / "oneshot.compose.yaml")
+    shutil.copy2(ID_DIR / "dpf-identity-daily.service", repo / "deploy" / "identity" / "dpf-identity-daily.service")
+    shutil.copy2(ID_DIR / "dpf-identity-daily.timer", repo / "deploy" / "identity" / "dpf-identity-daily.timer")
+    # Fake run_oneshot.sh that checks current symlink still points to old_rel during smoke test!
+    old_rel = tmp_path / "id_releases" / "old"
+    old_rel.mkdir(parents=True)
+    id_releases = tmp_path / "id_releases"
+    current_link = id_releases / "current"
+    current_link.symlink_to(old_rel)
+    (repo / "deploy" / "identity" / "run_oneshot.sh").write_text(
+        f"""#!/usr/bin/env bash
+if [ "$(readlink -f "{current_link}")" != "$(readlink -f "{old_rel}")" ]; then
+  echo "PREMATURE_REPIN" >&2
+  exit 9
+fi
+exit "${{SMOKE_RC:-0}}"
+""",
+        encoding="utf-8",
+    )
+    (repo / "deploy" / "identity" / "run_oneshot.sh").chmod(0o755)
+    for wd in ("pin_cpus.sh", "status_page.py"):
+        (repo / "deploy" / "watchdog" / wd).write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (repo / "deploy" / "watchdog" / wd).chmod(0o755)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("docker", "systemctl"):
+        p = bin_dir / tool
+        p.write_text(
+            '#!/usr/bin/env bash\n'
+            'if [ "$1" = "inspect" ]; then echo "false"; exit 0; fi\n'
+            'exit "${FAIL_SYS_RC:-0}"\n',
+            encoding="utf-8",
+        )
+        p.chmod(0o755)
+    id_rt = tmp_path / "id_rt"
+    (id_rt / "state").mkdir(parents=True)
+    id_env = tmp_path / "identity.env"
+    id_env.write_text("X=1\n", encoding="utf-8")
+    wd_dst = tmp_path / "wd_dst"
+    wd_dst.mkdir()
+    sys_dir = tmp_path / "systemd"
+    sys_dir.mkdir()
+
+    # Smoke failure leaves current pointing to old_rel
+    res_fail = subprocess.run(
+        ["bash", str(WD_DIR / "stage3_timers_cutover.sh"), "--apply", "--contour", "identity"],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+            "DPF_REPO": str(repo),
+            "IDENTITY_RELEASES_DIR": str(id_releases),
+            "IDENTITY_RUNTIME_DIR": str(id_rt),
+            "IDENTITY_ENV_FILE": str(id_env),
+            "WATCHDOG_DST": str(wd_dst),
+            "SYSTEMD_DIR": str(sys_dir),
+            "STATE_WD": str(tmp_path / "state_wd"),
+            "SMOKE_RC": "5",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_fail.returncode == 5
+    assert os.path.realpath(current_link) == os.path.realpath(old_rel)
 
 
 def test_audit_local_cleanup_classifies_and_never_deletes(tmp_path: Path) -> None:
@@ -397,3 +570,16 @@ def test_audit_local_cleanup_classifies_and_never_deletes(tmp_path: Path) -> Non
     assert (tasks / "old-unreferenced" / "data.txt").is_file()
     assert "rmtree" not in (WD_DIR / "audit_local_cleanup.py").read_text(encoding="utf-8")
     assert "unlink" not in (WD_DIR / "audit_local_cleanup.py").read_text(encoding="utf-8")
+
+    # Fail-closed when reference sources are incomplete
+    res_inc = mod.audit_tasks(
+        tasks_dir=tasks,
+        keep_days=14,
+        corpus=corpus,
+        measure_sizes=False,
+        now_ts=now,
+        sources_complete=False,
+        source_warnings=["docker_inspect_unavailable"],
+    )
+    assert res_inc["safe_to_delete_count"] == 0
+    assert {r["name"] for r in res_inc["unknown"]} == {"old-unreferenced"}

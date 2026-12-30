@@ -54,13 +54,38 @@ check_running_dag_runs() {
   fi
   local active
   active="$(docker exec "$metadb" psql -U airflow -d airflow -tAc \
-    "SELECT count(*) FROM dag_run WHERE state IN ('running','queued');" 2>/dev/null | tr -d '[:space:]' || echo "ERR")"
-  if [ "$active" = "ERR" ]; then
+    "SELECT (SELECT count(*) FROM dag_run WHERE state IN ('running','queued')) + (SELECT count(*) FROM task_instance WHERE state IN ('queued','running','restarting'));" \
+    2>/dev/null | tr -d '[:space:]' || echo "ERR")"
+  if [ "$active" = "ERR" ] || ! [[ "$active" =~ ^[0-9]+$ ]]; then
     echo "WARN $metadb query failed"
     return 1
   fi
-  echo "INFO $metadb active_or_queued_dag_runs=$active"
+  echo "INFO $metadb active_or_queued_runs_and_tasks=$active"
   [ "$active" = "0" ] || return 4
+}
+
+check_lock_free() {
+  local lock_file="$1" label="$2"
+  if [ -e "$lock_file" ]; then
+    if [ -L "$lock_file" ] || [ ! -f "$lock_file" ]; then
+      echo "ABORT: $label lock is not a regular file ($lock_file)" >&2
+      return 2
+    fi
+    flock -n "$lock_file" true || { echo "ABORT: $label lock busy ($lock_file)" >&2; return 4; }
+  fi
+  return 0
+}
+
+wait_for_metadb() {
+  local metadb="$1"
+  for _ in $(seq 1 30); do
+    if docker exec "$metadb" pg_isready -U airflow >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "ABORT: $metadb failed to become ready" >&2
+  return 1
 }
 
 print_recent_runs() {
@@ -86,16 +111,17 @@ export_release_from_repo() {
   sha8="$(git -C "$REPO" rev-parse --short=8 HEAD)"
   target="$dst_root/release-${sha8}"
   if [ -d "$target" ]; then
-    echo "INFO release already exists: $target"
+    echo "INFO release already exists: $target" >&2
     echo "$target"
     return 0
   fi
   mkdir -p "$dst_root"
   tmp="$(mktemp -d "$dst_root/.stage3-export.XXXXXX")"
-  chmod 0755 "$tmp"
-  git -C "$REPO" archive HEAD | tar -xf - -C "$tmp"
-  chmod -R a+rX "$tmp"
-  mv "$tmp" "$target"
+  if ! (chmod 0755 "$tmp" && git -C "$REPO" archive HEAD | tar -xf - -C "$tmp" && chmod -R a+rX "$tmp" && mv "$tmp" "$target"); then
+    rm -rf -- "$tmp"
+    echo "ABORT: failed to export release to $target" >&2
+    return 1
+  fi
   echo "$target"
 }
 
@@ -107,14 +133,14 @@ atomic_symlink() {
 }
 
 copy_watchdog_atomic() {
-  local name="$1"
+  local src_root="$1" name="$2"
   if [ -f "$WATCHDOG_DST/$name" ]; then
     cp -p "$WATCHDOG_DST/$name" "$BACKUP_DIR/$name.before"
   fi
-  cp "$REPO/deploy/watchdog/$name" "$WATCHDOG_DST/.$name.tmp.$$"
+  cp "$src_root/deploy/watchdog/$name" "$WATCHDOG_DST/.$name.tmp.$$"
   chmod 0755 "$WATCHDOG_DST/.$name.tmp.$$"
   mv -f "$WATCHDOG_DST/.$name.tmp.$$" "$WATCHDOG_DST/$name"
-  echo "UPDATED: $WATCHDOG_DST/$name"
+  echo "UPDATED: $WATCHDOG_DST/$name (from $src_root)"
 }
 
 if [ "$MODE" = "--check" ]; then
@@ -146,14 +172,24 @@ fi
 
 if [ "$MODE" = "--rollback" ]; then
   if [ "$do_identity" = "1" ]; then
+    check_lock_free "$IDENTITY_RUNTIME/state/oneshot.lock" identity
+  fi
+  if [ "$do_sofifa" = "1" ]; then
+    check_lock_free "$SOFIFA_RUNTIME/deploy.lock" sofifa
+  fi
+  if [ "$do_identity" = "1" ]; then
     systemctl disable --now dpf-identity-daily.timer 2>/dev/null || true
-    docker start identity-airflow-metadb identity-airflow-scheduler
-    echo "ROLLBACK identity: timer disabled, 24/7 metadb+scheduler started"
+    docker start identity-airflow-metadb
+    wait_for_metadb identity-airflow-metadb
+    docker start identity-airflow-scheduler
+    echo "ROLLBACK identity: timer disabled, 24/7 metadb+scheduler started (restore $IDENTITY_RELEASES/current from backup if needed)"
   fi
   if [ "$do_sofifa" = "1" ]; then
     systemctl disable --now dpf-sofifa-collect.timer 2>/dev/null || true
-    docker start sofifa-airflow-metadb sofifa-airflow-scheduler
-    echo "ROLLBACK sofifa: timer disabled, 24/7 metadb+scheduler started"
+    docker start sofifa-airflow-metadb
+    wait_for_metadb sofifa-airflow-metadb
+    docker start sofifa-airflow-scheduler
+    echo "ROLLBACK sofifa: timer disabled, 24/7 metadb+scheduler started (restore $SOFIFA_RELEASES/current and SOFIFA_RELEASE_ROOT from backup if needed)"
   fi
   exit 0
 fi
@@ -161,27 +197,62 @@ fi
 # --apply path (explicit owner approval required)
 mkdir -p "$BACKUP_DIR"
 
+ID_REPINNED=0
+ID_OLD_CURRENT=""
+SF_REPINNED=0
+SF_OLD_CURRENT=""
+SF_ENV_BACKED_UP=0
+APPLY_DONE=0
+
+cleanup_on_fail() {
+  local rc=$?
+  [ "$APPLY_DONE" = "1" ] && return 0
+  [ "$rc" -eq 0 ] && return 0
+  set +e
+  echo "ERROR: cutover failed (rc=$rc); attempting rollback of repinned pointers..." >&2
+  if [ "$ID_REPINNED" = "1" ] && [ -n "$ID_OLD_CURRENT" ]; then
+    atomic_symlink "$ID_OLD_CURRENT" "$IDENTITY_RELEASES/current"
+    echo "REVERTED: $IDENTITY_RELEASES/current -> $ID_OLD_CURRENT" >&2
+  fi
+  if [ "$SF_REPINNED" = "1" ] && [ -n "$SF_OLD_CURRENT" ]; then
+    atomic_symlink "$SF_OLD_CURRENT" "$SOFIFA_RELEASES/current"
+    echo "REVERTED: $SOFIFA_RELEASES/current -> $SF_OLD_CURRENT" >&2
+  fi
+  if [ "$SF_ENV_BACKED_UP" = "1" ] && [ -f "$BACKUP_DIR/sofifa.env.before" ]; then
+    cp -p "$BACKUP_DIR/sofifa.env.before" "$SOFIFA_ENV"
+    echo "REVERTED: $SOFIFA_ENV from $BACKUP_DIR/sofifa.env.before" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup_on_fail EXIT
+
 if [ "$do_identity" = "1" ]; then
   check_running_dag_runs identity-airflow-metadb || { echo "ABORT: identity contour busy or unreachable" >&2; exit 4; }
-  if [ -e "$IDENTITY_RUNTIME/state/oneshot.lock" ]; then
-    flock -n "$IDENTITY_RUNTIME/state/oneshot.lock" true || { echo "ABORT: identity oneshot.lock busy" >&2; exit 4; }
-  fi
+  check_lock_free "$IDENTITY_RUNTIME/state/oneshot.lock" identity
 fi
 if [ "$do_sofifa" = "1" ]; then
   check_running_dag_runs sofifa-airflow-metadb || { echo "ABORT: sofifa contour busy or unreachable" >&2; exit 4; }
-  if [ -e "$SOFIFA_RUNTIME/deploy.lock" ]; then
-    flock -n "$SOFIFA_RUNTIME/deploy.lock" true || { echo "ABORT: sofifa deploy.lock busy" >&2; exit 4; }
-  fi
+  check_lock_free "$SOFIFA_RUNTIME/deploy.lock" sofifa
 fi
 
-if [ "$do_identity" = "1" ]; then
-  [ -L "$IDENTITY_RELEASES/current" ] && readlink -f "$IDENTITY_RELEASES/current" > "$BACKUP_DIR/identity-current.before" || true
-  ID_REL="$(export_release_from_repo "$IDENTITY_RELEASES" | tail -n 1)"
-  atomic_symlink "$ID_REL" "$IDENTITY_RELEASES/current"
-  echo "IDENTITY release pinned: $IDENTITY_RELEASES/current -> $ID_REL"
+ID_REL=""
+SF_REL=""
 
-  IDENTITY_ENV_FILE="$IDENTITY_ENV" \
+if [ "$do_identity" = "1" ]; then
+  if [ -L "$IDENTITY_RELEASES/current" ]; then
+    ID_OLD_CURRENT="$(readlink -f "$IDENTITY_RELEASES/current")"
+    printf '%s\n' "$ID_OLD_CURRENT" > "$BACKUP_DIR/identity-current.before"
+  fi
+  ID_REL="$(export_release_from_repo "$IDENTITY_RELEASES")"
+  # Smoke-test FIRST using override before touching live symlink!
+  IDENTITY_ENV_FILE="$IDENTITY_ENV" IDENTITY_RELEASE_ROOT_OVERRIDE="$ID_REL" \
     bash "$ID_REL/deploy/identity/run_oneshot.sh" --preflight-only --dry-run --skip-window-check --skip-trino-check
+  # Re-check idle right before stopping legacy scheduler
+  check_running_dag_runs identity-airflow-metadb || { echo "ABORT: identity became busy before stop" >&2; exit 4; }
+
+  atomic_symlink "$ID_REL" "$IDENTITY_RELEASES/current"
+  ID_REPINNED=1
+  echo "IDENTITY release pinned: $IDENTITY_RELEASES/current -> $ID_REL"
 
   cp "$ID_REL/deploy/identity/dpf-identity-daily.service" "$SYSTEMD_DIR/dpf-identity-daily.service"
   cp "$ID_REL/deploy/identity/dpf-identity-daily.timer" "$SYSTEMD_DIR/dpf-identity-daily.timer"
@@ -193,15 +264,23 @@ if [ "$do_identity" = "1" ]; then
 fi
 
 if [ "$do_sofifa" = "1" ]; then
-  [ -L "$SOFIFA_RELEASES/current" ] && readlink -f "$SOFIFA_RELEASES/current" > "$BACKUP_DIR/sofifa-current.before" || true
+  if [ -L "$SOFIFA_RELEASES/current" ]; then
+    SF_OLD_CURRENT="$(readlink -f "$SOFIFA_RELEASES/current")"
+    printf '%s\n' "$SF_OLD_CURRENT" > "$BACKUP_DIR/sofifa-current.before"
+  fi
+  SF_REL="$(export_release_from_repo "$SOFIFA_RELEASES")"
+  # Smoke-test FIRST using override before touching live symlink or sofifa.env!
+  SOFIFA_ENV_FILE="$SOFIFA_ENV" SOFIFA_RELEASE_ROOT_OVERRIDE="$SF_REL" \
+    bash "$SF_REL/deploy/sofifa/run_oneshot.sh" --dry-run
+  # Re-check idle right before stopping legacy scheduler
+  check_running_dag_runs sofifa-airflow-metadb || { echo "ABORT: sofifa became busy before stop" >&2; exit 4; }
+
   cp -p "$SOFIFA_ENV" "$BACKUP_DIR/sofifa.env.before"
-  SF_REL="$(export_release_from_repo "$SOFIFA_RELEASES" | tail -n 1)"
+  SF_ENV_BACKED_UP=1
   atomic_symlink "$SF_REL" "$SOFIFA_RELEASES/current"
+  SF_REPINNED=1
   bash -c '. "$1/deploy/sofifa/env.sh"; sofifa_set_env_var "$2" SOFIFA_RELEASE_ROOT "$3"' _ "$SF_REL" "$SOFIFA_ENV" "$SF_REL"
   echo "SOFIFA release pinned: $SOFIFA_RELEASES/current -> $SF_REL"
-
-  SOFIFA_ENV_FILE="$SOFIFA_ENV" \
-    bash "$SF_REL/deploy/sofifa/run_oneshot.sh" --dry-run
 
   cp "$SF_REL/deploy/sofifa/dpf-sofifa-collect.service" "$SYSTEMD_DIR/dpf-sofifa-collect.service"
   cp "$SF_REL/deploy/sofifa/dpf-sofifa-collect.timer" "$SYSTEMD_DIR/dpf-sofifa-collect.timer"
@@ -213,6 +292,8 @@ if [ "$do_sofifa" = "1" ]; then
   echo "SOFIFA cutover complete (timer installed & DISABLED, legacy containers stopped and preserved for rollback)"
 fi
 
-copy_watchdog_atomic pin_cpus.sh
-copy_watchdog_atomic status_page.py
+WD_SRC="${ID_REL:-$SF_REL}"
+copy_watchdog_atomic "$WD_SRC" pin_cpus.sh
+copy_watchdog_atomic "$WD_SRC" status_page.py
+APPLY_DONE=1
 echo "APPLY complete. Backups saved in $BACKUP_DIR"

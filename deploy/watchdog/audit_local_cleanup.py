@@ -20,7 +20,19 @@ GIB = 1024**3
 
 
 def _dir_allocated_bytes(path: Path) -> int:
-    """Fast allocated disk usage using os.scandir (follows no symlinks)."""
+    """Fast allocated disk usage (uses `du -x -s -B1` with os.scandir fallback)."""
+    try:
+        proc = subprocess.run(
+            ["du", "-x", "-s", "-B1", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            errors="replace",
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return int(proc.stdout.split()[0])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
     try:
         st = os.lstat(path)
     except OSError:
@@ -90,7 +102,7 @@ def _collect_reference_corpus(
         for root, dirs, files in os.walk(d):
             dirs[:] = [x for x in dirs if x != "__pycache__"]
             for fname in files:
-                if fname.endswith((".py", ".sh", ".service", ".timer", ".yaml", ".yml", ".conf")):
+                if fname.endswith((".py", ".sh", ".service", ".timer", ".yaml", ".yml", ".conf")) or d == Path("/etc/cron.d"):
                     fp = Path(root) / fname
                     corpus.append((f"host:{fp}", _read_text_safe(fp)))
     return corpus
@@ -119,45 +131,51 @@ def _exact_boundary(text: str, needle: str) -> bool:
         idx = pos + 1
 
 
-def _collect_docker_info() -> tuple[str, list[dict[str, Any]], str]:
+def _collect_docker_info() -> tuple[str, list[dict[str, Any]], str, bool]:
     rc_ps, ps_out = _run_cmd(["docker", "ps", "-aq"], timeout=15)
-    if rc_ps != 0 or not ps_out.strip():
-        return "", [], ""
+    if rc_ps != 0:
+        return "", [], "", False
+    if not ps_out.strip():
+        _, df_out = _run_cmd(["docker", "system", "df"], timeout=60)
+        return "", [], df_out.strip(), True
     cids = ps_out.split()
     rc_ins, ins_out = _run_cmd(["docker", "inspect", *cids], timeout=30)
+    if rc_ins != 0 or not ins_out.strip():
+        return "", [], "", False
     inspect_lines: list[str] = []
     stopped: list[dict[str, Any]] = []
-    if rc_ins == 0 and ins_out.strip():
-        try:
-            objs = json.loads(ins_out)
-        except ValueError:
-            objs = []
-        for obj in objs:
-            name = str(obj.get("Name") or "").lstrip("/")
-            state = str((obj.get("State") or {}).get("Status") or "unknown")
-            labels = (obj.get("Config") or {}).get("Labels") or {}
-            project = str(labels.get("com.docker.compose.project") or "")
-            cfgs = str(labels.get("com.docker.compose.project.config_files") or "")
-            wdir = str(labels.get("com.docker.compose.project.working_dir") or "")
-            mounts = [str(m.get("Source") or "") for m in (obj.get("Mounts") or [])]
-            inspect_lines.append(f"{name} {cfgs} {wdir} " + " ".join(mounts))
-            if state != "running":
-                stopped.append(
-                    {
-                        "name": name,
-                        "image": str((obj.get("Config") or {}).get("Image") or ""),
-                        "status": state,
-                        "exit_code": (obj.get("State") or {}).get("ExitCode"),
-                        "finished_at": str((obj.get("State") or {}).get("FinishedAt") or ""),
-                        "project": project,
-                        "has_local_ref": ".local/" in cfgs or ".local/" in wdir or any(".local/" in m for m in mounts),
-                    }
-                )
+    try:
+        objs = json.loads(ins_out)
+    except ValueError:
+        return "", [], "", False
+    for obj in objs:
+        name = str(obj.get("Name") or "").lstrip("/")
+        state = str((obj.get("State") or {}).get("Status") or "unknown")
+        cfg = obj.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        project = str(labels.get("com.docker.compose.project") or "")
+        cfgs = str(labels.get("com.docker.compose.project.config_files") or "")
+        wdir = str(labels.get("com.docker.compose.project.working_dir") or "")
+        cmd_parts = [str(x) for x in (cfg.get("Entrypoint") or [])] + [str(x) for x in (cfg.get("Cmd") or [])]
+        mounts = [str(m.get("Source") or "") for m in (obj.get("Mounts") or [])]
+        inspect_lines.append(f"{name} {cfgs} {wdir} " + " ".join(cmd_parts) + " " + " ".join(mounts))
+        if state != "running":
+            stopped.append(
+                {
+                    "name": name,
+                    "image": str(cfg.get("Image") or ""),
+                    "status": state,
+                    "exit_code": (obj.get("State") or {}).get("ExitCode"),
+                    "finished_at": str((obj.get("State") or {}).get("FinishedAt") or ""),
+                    "project": project,
+                    "has_local_ref": ".local/" in cfgs or ".local/" in wdir or any(".local/" in m for m in mounts),
+                }
+            )
     _, df_out = _run_cmd(["docker", "system", "df"], timeout=60)
-    return "\n".join(inspect_lines), stopped, df_out.strip()
+    return "\n".join(inspect_lines), stopped, df_out.strip(), True
 
 
-def _collect_worktrees(repo_root: Path, active_branches: set[str]) -> list[dict[str, Any]]:
+def _collect_worktrees(repo_root: Path, active_branches: set[str], *, gh_ok: bool = True) -> list[dict[str, Any]]:
     wt_root = repo_root / ".local" / "worktrees"
     if not wt_root.is_dir():
         return []
@@ -168,7 +186,8 @@ def _collect_worktrees(repo_root: Path, active_branches: set[str]) -> list[dict[
         for line in out.splitlines() + [""]:
             if not line.strip():
                 if "worktree" in cur:
-                    registered[cur["worktree"]] = cur
+                    resolved = str(Path(cur["worktree"]).resolve())
+                    registered[resolved] = cur
                 cur = {}
             elif line.startswith("worktree "):
                 cur["worktree"] = line.split(" ", 1)[1].strip()
@@ -178,16 +197,22 @@ def _collect_worktrees(repo_root: Path, active_branches: set[str]) -> list[dict[
     for entry in sorted(wt_root.iterdir(), key=lambda p: p.name):
         if not entry.is_dir():
             continue
-        meta = registered.get(str(entry), {})
+        meta = registered.get(str(entry.resolve()), {})
         branch = meta.get("branch", "")
         is_active = bool(branch and branch in active_branches) or entry.name.startswith("infra-")
+        if is_active:
+            cls = "PROTECTED"
+        elif not gh_ok:
+            cls = "UNKNOWN_UNVERIFIED"
+        else:
+            cls = "REVIEW_FOR_PRUNE"
         items.append(
             {
                 "name": entry.name,
                 "path": str(entry),
                 "registered_git_worktree": bool(meta),
                 "branch": branch,
-                "classification": "PROTECTED" if is_active else "REVIEW_FOR_PRUNE",
+                "classification": cls,
             }
         )
     return items
@@ -200,14 +225,36 @@ def audit_tasks(
     corpus: list[tuple[str, str]],
     measure_sizes: bool = True,
     now_ts: float | None = None,
+    sources_complete: bool = True,
+    source_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     now = now_ts if now_ts is not None else time.time()
     cutoff_sec = keep_days * 86400
     protected: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+    warnings = list(source_warnings or [])
 
     if not tasks_dir.is_dir():
-        return {"total_entries": 0, "protected": [], "safe_to_delete": [], "safe_bytes": 0, "protected_bytes": 0}
+        return {
+            "total_entries": 0,
+            "keep_days": keep_days,
+            "protected_count": 0,
+            "protected_bytes": 0,
+            "protected_gib": 0.0,
+            "safe_to_delete_count": 0,
+            "safe_bytes": 0,
+            "safe_gib": 0.0,
+            "unknown_count": 0,
+            "unknown_bytes": 0,
+            "unknown_gib": 0.0,
+            "source_warnings": warnings,
+            "top_safe_to_delete": [],
+            "top_protected": [],
+            "safe_to_delete": [],
+            "protected": [],
+            "unknown": [],
+        }
 
     for entry in sorted(tasks_dir.iterdir(), key=lambda p: p.name):
         try:
@@ -234,15 +281,20 @@ def audit_tasks(
         }
         if reasons:
             protected.append(rec)
+        elif not sources_complete:
+            rec["reasons"] = [f"unverified_sources:{','.join(warnings)}"]
+            unknown.append(rec)
         else:
             candidates.append(rec)
 
     candidates.sort(key=lambda r: r["size_bytes"], reverse=True)
     protected.sort(key=lambda r: r["size_bytes"], reverse=True)
+    unknown.sort(key=lambda r: r["size_bytes"], reverse=True)
     safe_bytes = sum(r["size_bytes"] for r in candidates)
     prot_bytes = sum(r["size_bytes"] for r in protected)
+    unk_bytes = sum(r["size_bytes"] for r in unknown)
     return {
-        "total_entries": len(protected) + len(candidates),
+        "total_entries": len(protected) + len(candidates) + len(unknown),
         "keep_days": keep_days,
         "protected_count": len(protected),
         "protected_bytes": prot_bytes,
@@ -250,10 +302,15 @@ def audit_tasks(
         "safe_to_delete_count": len(candidates),
         "safe_bytes": safe_bytes,
         "safe_gib": round(safe_bytes / GIB, 2),
+        "unknown_count": len(unknown),
+        "unknown_bytes": unk_bytes,
+        "unknown_gib": round(unk_bytes / GIB, 2),
+        "source_warnings": warnings,
         "top_safe_to_delete": candidates[:25],
         "top_protected": protected[:25],
         "safe_to_delete": candidates,
         "protected": protected,
+        "unknown": unknown,
     }
 
 
@@ -261,25 +318,33 @@ def render_markdown(report: dict[str, Any]) -> str:
     tasks = report["tasks"]
     stopped = report["stopped_containers"]
     wts = report["worktrees"]
+    warnings = tasks.get("source_warnings") or []
     lines = [
         "# Инвентаризация очистки (read-only)",
         "",
         f"- **Сформировано (UTC):** `{report['generated_at_utc']}`",
         f"- **Порог свежести `.local/tasks/`:** `{tasks['keep_days']}` дн.",
-        "",
-        "## Сводка по `.local/tasks/`",
-        "",
-        "| Категория | Записей | Объём (ГиБ) |",
-        "| --- | ---: | ---: |",
-        f"| `SAFE_TO_DELETE` (старше {tasks['keep_days']} дн., без ссылок) | {tasks['safe_to_delete_count']} | {tasks['safe_gib']:.2f} |",
-        f"| `PROTECTED` (свежие или со ссылками) | {tasks['protected_count']} | {tasks['protected_gib']:.2f} |",
-        f"| **Итого** | **{tasks['total_entries']}** | **{tasks['safe_gib'] + tasks['protected_gib']:.2f}** |",
-        "",
-        "## Топ-25 кандидатов на удаление (`SAFE_TO_DELETE`)",
-        "",
-        "| Папка / файл | Возраст (дн.) | Объём (ГиБ) |",
-        "| --- | ---: | ---: |",
     ]
+    if warnings:
+        lines.append(f"- **Предупреждения (fail-closed):** `{', '.join(warnings)}`")
+    lines.extend(
+        [
+            "",
+            "## Сводка по `.local/tasks/`",
+            "",
+            "| Категория | Записей | Объём (ГиБ) |",
+            "| --- | ---: | ---: |",
+            f"| `SAFE_TO_DELETE` (старше {tasks['keep_days']} дн., без ссылок) | {tasks['safe_to_delete_count']} | {tasks['safe_gib']:.2f} |",
+            f"| `UNKNOWN_UNVERIFIED` (неполные источники ссылок) | {tasks.get('unknown_count', 0)} | {tasks.get('unknown_gib', 0.0):.2f} |",
+            f"| `PROTECTED` (свежие или со ссылками) | {tasks['protected_count']} | {tasks['protected_gib']:.2f} |",
+            f"| **Итого** | **{tasks['total_entries']}** | **{tasks['safe_gib'] + tasks.get('unknown_gib', 0.0) + tasks['protected_gib']:.2f}** |",
+            "",
+            "## Топ-25 кандидатов на удаление (`SAFE_TO_DELETE`)",
+            "",
+            "| Папка / файл | Возраст (дн.) | Объём (ГиБ) |",
+            "| --- | ---: | ---: |",
+        ]
+    )
     for r in tasks["top_safe_to_delete"]:
         lines.append(f"| `{r['name']}` | {r['age_days']:.1f} | {r['size_gib']:.3f} |")
 
@@ -346,6 +411,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     active_branches = {b.strip() for b in args.active_branches.split(",") if b.strip()}
+    gh_ok = True
+    source_warnings: list[str] = []
+
     if not active_branches and not args.skip_docker:
         rc_pr, pr_out = _run_cmd(
             ["gh", "pr", "list", "--repo", "sergeykuznetsov1995/data-platform-football", "--state", "open", "--json", "headRefName"],
@@ -357,16 +425,28 @@ def main(argv: list[str] | None = None) -> int:
                     if item.get("headRefName"):
                         active_branches.add(str(item["headRefName"]))
             except ValueError:
-                pass
+                gh_ok = False
+                source_warnings.append("gh_pr_list_parse_error")
+        else:
+            gh_ok = False
+            source_warnings.append("gh_pr_list_unavailable")
 
     if args.skip_docker:
         docker_text, stopped, docker_df = "", [], ""
         crontab_text = ""
         text_dirs: list[Path] = []
+        sources_complete = True
     else:
-        docker_text, stopped, docker_df = _collect_docker_info()
-        _, crontab_text = _run_cmd(["crontab", "-l"], timeout=10)
-        text_dirs = [Path("/etc/systemd/system"), Path("/root/watchdog"), Path("/usr/local/libexec")]
+        docker_text, stopped, docker_df, docker_ok = _collect_docker_info()
+        if not docker_ok:
+            source_warnings.append("docker_inspect_unavailable")
+        rc_cron, crontab_text = _run_cmd(["crontab", "-l"], timeout=10)
+        cron_ok = rc_cron == 0
+        if not cron_ok:
+            crontab_text = ""
+            source_warnings.append("crontab_unavailable")
+        sources_complete = docker_ok and cron_ok
+        text_dirs = [Path("/etc/systemd/system"), Path("/etc/cron.d"), Path("/root/watchdog"), Path("/usr/local/libexec")]
 
     corpus = _collect_reference_corpus(
         handoffs_dir=args.handoffs_dir,
@@ -379,14 +459,17 @@ def main(argv: list[str] | None = None) -> int:
         keep_days=args.keep_days,
         corpus=corpus,
         measure_sizes=not args.skip_sizes,
+        sources_complete=sources_complete,
+        source_warnings=[w for w in source_warnings if w != "gh_pr_list_unavailable" and w != "gh_pr_list_parse_error"],
     )
-    worktrees_report = _collect_worktrees(args.repo_root, active_branches)
+    worktrees_report = _collect_worktrees(args.repo_root, active_branches, gh_ok=gh_ok)
 
     report = {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tasks": tasks_report,
         "stopped_containers": stopped,
         "worktrees": worktrees_report,
+        "source_warnings": source_warnings,
         "docker_system_df": docker_df,
     }
 
@@ -400,8 +483,9 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"READ-ONLY AUDIT: safe_to_delete={tasks_report['safe_to_delete_count']} ({tasks_report['safe_gib']:.2f} GiB), "
+        f"unknown={tasks_report['unknown_count']} ({tasks_report['unknown_gib']:.2f} GiB), "
         f"protected={tasks_report['protected_count']} ({tasks_report['protected_gib']:.2f} GiB), "
-        f"stopped_containers={len(stopped)}, worktrees={len(worktrees_report)}"
+        f"stopped_containers={len(stopped)}, worktrees={len(worktrees_report)}, warnings={source_warnings}"
     )
     return 0
 

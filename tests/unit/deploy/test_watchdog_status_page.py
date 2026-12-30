@@ -456,3 +456,26 @@ class StatusPageUnitTests(unittest.TestCase):
             )
             self.assertEqual(cards_old[0]["level"], "yellow")
             self.assertIn("36 ч", cards_old[0]["summary"])
+
+            # 4. Telegram & fallback summary include active red/yellow timer alerts (not disabled pause)
+            snap = {
+                "generated_at_utc": "2026-12-30T12:00:00Z",
+                "generated_at_msk": status_page.fmt_msk(now),
+                "generated_epoch": int(now.timestamp()),
+                "overall": "red",
+                "counts": {"green": 1, "yellow": 0, "red": 1},
+                "server": {
+                    "id": "server",
+                    "title": "Сервер",
+                    "level": "green",
+                    "summary": "OK",
+                    "meta": [],
+                },
+                "sites": [],
+                "timer_contours": cards_red,
+            }
+            fb = status_page.fallback_two_sentences(snap)
+            tg = status_page.format_telegram_message(snap, fb)
+            self.assertIn("Identity (суточная склейка)", fb)
+            self.assertIn("Identity (суточная склейка)", tg)
+            self.assertNotIn("SoFIFA v2", tg)

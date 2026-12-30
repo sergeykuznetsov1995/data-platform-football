@@ -12,6 +12,7 @@ x-id-logging: &id-logging
 services:
   identity-runner:
     image: ${IDENTITY_AIRFLOW_IMAGE:?set the pinned identity Airflow image}
+    entrypoint: ["/usr/bin/dumb-init", "--"]
     shm_size: '512m'
     security_opt:
       - no-new-privileges:true

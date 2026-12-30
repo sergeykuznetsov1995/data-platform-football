@@ -11,6 +11,7 @@ x-sf-logging: &sf-logging
 services:
   sofifa-runner:
     image: ${SOFIFA_AIRFLOW_IMAGE:?set the pinned SoFIFA Airflow image}
+    entrypoint: ["/usr/bin/dumb-init", "--"]
     shm_size: '512m'
     security_opt:
       - no-new-privileges:true
