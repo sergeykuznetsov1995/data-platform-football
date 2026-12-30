@@ -89,6 +89,7 @@ _CONF_KEYS = (
     "max_proxy_mib",
     "competition_limit",
     "season_limit",
+    "match_limit",
     "player_limit",
     "requests_per_minute",
     "deadline",
@@ -201,8 +202,8 @@ def _ingest_child_active(now: datetime | None = None) -> bool:
 
 def _ingest_child_observations(
     now: datetime | None = None,
-) -> tuple[bool, datetime | None, bool]:
-    """Read today's refresh/players success and the last finished child failure.
+) -> tuple[bool, datetime | None, bool, bool]:
+    """Read today's refresh/players/heatmaps success and the last finished child failure.
 
     Оба факта — наблюдения метабазы, а не поля состояния планировщика: форма
     Variable ``fotmob.scheduler.state.v1`` (четыре ключа) сверяется на равенство
@@ -246,6 +247,7 @@ def _ingest_child_observations(
 
     refresh_done_today = False
     players_done_today = False
+    heatmaps_done_today = False
     last_failure_ended_at: Any = None
     for run in runs:
         raw_state = getattr(run, "state", None)
@@ -271,29 +273,35 @@ def _ingest_child_observations(
             refresh_done_today = True
         elif normalized_mode == FotMobLane.PLAYERS.value:
             players_done_today = True
+        elif normalized_mode == FotMobLane.HEATMAPS.value:
+            heatmaps_done_today = True
     if last_failure_ended_at is not None:
         last_failure_ended_at = _utc_now(last_failure_ended_at)
-    return refresh_done_today, last_failure_ended_at, players_done_today
+    return refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today
 
 
 def _context_child_observations(
     context: Mapping[str, Any],
-) -> tuple[bool, datetime | None, bool]:
+) -> tuple[bool, datetime | None, bool, bool]:
     """Read the metadb observations, with deterministic test hooks."""
 
     if (
         "refresh_done_today" in context
         or "last_failure_ended_at" in context
         or "players_done_today" in context
+        or "heatmaps_done_today" in context
     ):
         return (
             bool(context.get("refresh_done_today")),
             context.get("last_failure_ended_at"),
             bool(context.get("players_done_today")),
+            bool(context.get("heatmaps_done_today")),
         )
     observed = _ingest_child_observations()
     if len(observed) == 2:
-        return observed[0], observed[1], False
+        return observed[0], observed[1], False, False
+    if len(observed) == 3:
+        return observed[0], observed[1], observed[2], False
     return observed
 
 
@@ -423,7 +431,7 @@ def select_fotmob_lane(**context: Any) -> dict[str, Any] | bool:
     if _delivery_barrier_active(context):
         LOGGER.info("FotMob delivery barrier is active; skipping lane selection")
         return False
-    refresh_done_today, last_failure_ended_at, players_done_today = (
+    refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today = (
         _context_child_observations(context)
     )
     transfer_status = _context_transfer_status(context, use_report=True)
@@ -440,6 +448,7 @@ def select_fotmob_lane(**context: Any) -> dict[str, Any] | bool:
         child_running,
         refresh_done_today=refresh_done_today,
         players_done_today=players_done_today,
+        heatmaps_done_today=heatmaps_done_today,
         last_failure_ended_at=last_failure_ended_at,
         **_transfer_admission(transfer_status, now),
     )
@@ -493,7 +502,7 @@ def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
             raise AirflowException("FotMob background deadline is invalid")
         deadline = deadline.astimezone(UTC)
 
-    refresh_done_today, last_failure_ended_at, players_done_today = (
+    refresh_done_today, last_failure_ended_at, players_done_today, heatmaps_done_today = (
         _context_child_observations(context)
     )
     transfer_status = _context_transfer_status(context)
@@ -513,6 +522,7 @@ def _launch_still_admitted(context: Mapping[str, Any]) -> bool:
             child_active,
             refresh_done_today=refresh_done_today,
             players_done_today=players_done_today,
+            heatmaps_done_today=heatmaps_done_today,
             last_failure_ended_at=last_failure_ended_at,
             **_transfer_admission(transfer_status, now),
         ).lane

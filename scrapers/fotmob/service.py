@@ -4051,6 +4051,8 @@ class FotMobIngestService:
         identity_only: bool = False,
         replay_only: bool = False,
         skip_terminal: bool = True,
+        record_url_missing: bool = False,
+        capture_terminal_outcomes: bool = False,
     ) -> OperationResult:
         """Backfill historical heatmaps or repair identities from saved parent raw."""
 
@@ -4071,6 +4073,8 @@ class FotMobIngestService:
             identity_only=identity_only,
             replay_only=replay_only,
             skip_terminal=skip_terminal,
+            record_url_missing=record_url_missing,
+            capture_terminal_outcomes=capture_terminal_outcomes,
         )
 
     @staticmethod

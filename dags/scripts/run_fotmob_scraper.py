@@ -47,6 +47,19 @@ from scrapers.fotmob.scope_codec import format_scope_token, parse_scope_groups
 from scrapers.fotmob.source_refresh import (
     REPLAY_MISSING_INPUT_PROOF_SCHEMA as REPLAY_MISSING_INPUT_SCHEMA,
 )
+from scrapers.fotmob.heatmap_collector import (
+    HEATMAP_COLLECTOR_DEADLINE,
+    HEATMAP_COLLECTOR_ENTITIES,
+    HEATMAP_COLLECTOR_MATCH_LIMIT,
+    HEATMAP_COLLECTOR_MAX_DIRECT_MIB,
+    HEATMAP_COLLECTOR_MAX_REQUESTS,
+    HEATMAP_COLLECTOR_MODE,
+    HEATMAP_COLLECTOR_PROFILE,
+    HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE,
+    heatmap_collector_matches_sha256,
+    heatmap_collector_plan_signature,
+    normalize_heatmap_collector_matches,
+)
 from scrapers.fotmob.player_collector import (
     PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
@@ -92,6 +105,7 @@ NATIVE_MODES = (
     "replay",
     "refresh",
     PLAYER_COLLECTOR_MODE,
+    HEATMAP_COLLECTOR_MODE,
     TRANSFER_MODE,
 )
 NATIVE_ENTITIES = frozenset(
@@ -463,6 +477,15 @@ def _load_source_refresh_contract(args) -> dict[str, Any] | None:
 def _selected_native_entities(args) -> frozenset[str]:
     if getattr(args, "source_refresh_contract", None) is not None:
         return frozenset({"players"})
+    if getattr(args, "mode", None) == HEATMAP_COLLECTOR_MODE:
+        selected = {
+            item.strip().lower()
+            for item in str(args.entities or "").split(",")
+            if item.strip()
+        }
+        if selected != set(HEATMAP_COLLECTOR_ENTITIES):
+            raise ValueError("heatmap collector entities must be exactly heatmaps")
+        return frozenset(HEATMAP_COLLECTOR_ENTITIES)
     entities = _parse_native_entities(args.entities)
     # Waves never collect cards (#1297). Backfill keeps them: the #930 coordinator
     # contract still lists players; orchestrated backfill profiles omit them.
@@ -1223,6 +1246,12 @@ def _build_native_service(args, run_id: str):
             "transfers_page",
             "competition_completion",
         )
+    elif args.mode == HEATMAP_COLLECTOR_MODE:
+        service_kwargs["preload_target_types"] = (
+            "match",
+            "heatmap",
+            "heatmap_identity",
+        )
     service = FotMobIngestService(
         transport=transport,
         repository=repository,
@@ -1230,7 +1259,8 @@ def _build_native_service(args, run_id: str):
         # 1-year transfer window).  See NATIVE_MODES.
         mode=RunMode(
             "daily"
-            if args.mode in {"refresh", PLAYER_COLLECTOR_MODE, TRANSFER_MODE}
+            if args.mode
+            in {"refresh", PLAYER_COLLECTOR_MODE, HEATMAP_COLLECTOR_MODE, TRANSFER_MODE}
             else args.mode
         ),
         budget=budget,
@@ -1830,6 +1860,123 @@ def _run_native_wave(
         }
         if deferred > 0 and deadline_deferred:
             selection_payload["deferred_reason"] = "deadline"
+            selection_payload["deferred_count"] = deferred
+            if rc == 0 and payload.get("stop_reason") != "ban":
+                payload["status"] = "partial_success"
+                payload["complete"] = False
+        payload["selection"] = selection_payload
+        return rc, payload
+
+    if args.mode == HEATMAP_COLLECTOR_MODE:
+        service.deadline_at = getattr(args, "deadline_at", None)
+        raw_matches = service.repository.missing_heatmap_matches(args.match_limit)
+        matches = list(normalize_heatmap_collector_matches(raw_matches))
+        if matches != raw_matches or len(matches) > args.match_limit:
+            raise RuntimeError("heatmap collector repository selection is not canonical")
+        match_ids = [int(item["match_id"]) for item in matches]
+        heatmap_operation = service.sync_heatmap_backfill(
+            matches,
+            record_url_missing=True,
+            capture_terminal_outcomes=True,
+        )
+        operations.append(heatmap_operation)
+        raw_outcomes = heatmap_operation.metadata.get("terminal_outcomes")
+        deferred_reason = str(
+            heatmap_operation.metadata.get("deferred_reason") or ""
+        ).strip()
+        is_deferred = deferred_reason in {"deadline", "budget_exhausted"}
+        allowed_statuses = (
+            {"success", "not_available", "deferred"}
+            if is_deferred
+            else {"success", "not_available"}
+        )
+        valid_outcomes = (
+            isinstance(raw_outcomes, list)
+            and len(raw_outcomes) == len(matches)
+            and all(
+                isinstance(item, Mapping)
+                and set(item) == {"match_id", "status"}
+                and type(item.get("match_id")) is int
+                and item.get("status") in allowed_statuses
+                for item in raw_outcomes
+            )
+        )
+        target_outcomes = list(raw_outcomes) if valid_outcomes else []
+        outcome_ids = (
+            [int(item["match_id"]) for item in target_outcomes]
+            if valid_outcomes
+            else []
+        )
+        matches_sha256 = heatmap_collector_matches_sha256(matches)
+        contract_operation = OperationResult(
+            "heatmap_collector_contract",
+            attempted=len(matches),
+            metadata={
+                "profile": HEATMAP_COLLECTOR_PROFILE,
+                "matches_sha256": matches_sha256,
+                "target_outcomes": target_outcomes,
+            },
+        )
+        unavailable = sum(
+            item["status"] == "not_available" for item in target_outcomes
+        )
+        deferred = sum(
+            item["status"] == "deferred" for item in target_outcomes
+        )
+        deferred_meta = int(
+            heatmap_operation.metadata.get("deferred_by_deadline") or 0
+        ) + int(heatmap_operation.metadata.get("deferred_by_budget") or 0)
+        typed_asset_writes = heatmap_operation.metadata.get("typed_asset_writes")
+        backfill_summary = heatmap_operation.metadata.get("backfill_summary") or {}
+        identity_repaired = int(backfill_summary.get("identity_repaired") or 0)
+        skipped_terminal_success = int(
+            backfill_summary.get("skipped_terminal_success") or 0
+        )
+        if (
+            not valid_outcomes
+            or outcome_ids != match_ids
+            or heatmap_operation.attempted != len(matches)
+            or heatmap_operation.succeeded
+            + skipped_terminal_success
+            + heatmap_operation.not_available
+            + deferred
+            != len(matches)
+            or heatmap_operation.not_available != unavailable
+            or deferred_meta != deferred
+            or type(typed_asset_writes) is not int
+            or typed_asset_writes + identity_repaired != heatmap_operation.succeeded
+            or skipped_terminal_success < 0
+        ):
+            contract_operation.errors.append(
+                "heatmap collector did not produce one terminal outcome per target"
+            )
+        else:
+            contract_operation.succeeded = len(matches)
+            contract_operation.counts["terminal_targets"] = len(matches)
+        operations.append(contract_operation)
+        rc, payload = finish()
+        selection_payload = {
+            "profile": HEATMAP_COLLECTOR_PROFILE,
+            "entities": list(HEATMAP_COLLECTOR_ENTITIES),
+            "explicit_scopes": [],
+            "competition_limit": 0,
+            "season_limit": 0,
+            "planned_scopes": [],
+            "completed_scopes": [],
+            "completed_transfer_competition_ids": [],
+            "requests_per_minute": args.requests_per_minute,
+            "scope_plan_signature": heatmap_collector_plan_signature(matches),
+            "heatmap_collector": {
+                "profile": HEATMAP_COLLECTOR_PROFILE,
+                "matches": matches,
+                "match_count": len(matches),
+                "matches_sha256": matches_sha256,
+                "match_limit": args.match_limit,
+            },
+            "target_outcomes": target_outcomes,
+        }
+        if deferred > 0 and is_deferred:
+            selection_payload["deferred_reason"] = deferred_reason
             selection_payload["deferred_count"] = deferred
             if rc == 0 and payload.get("stop_reason") != "ban":
                 payload["status"] = "partial_success"
@@ -4268,6 +4415,60 @@ def _validate_args(
         if violations:
             parser.error(
                 "invalid FotMob player collector: " + ", ".join(violations)
+            )
+    if args.mode == HEATMAP_COLLECTOR_MODE:
+        literal_entities = tuple(
+            sorted(
+                {
+                    item.strip().casefold()
+                    for item in str(args.entities or "").split(",")
+                    if item.strip()
+                }
+            )
+        )
+        violations = []
+        if automatic_catalog:
+            violations.append("catalog contract must be empty")
+        if source_refresh is not None:
+            violations.append("source refresh must be empty")
+        if any(daily_contract_fields):
+            violations.append("daily contract fields must be empty")
+        if _parse_scopes(args.scope):
+            violations.append("exact season scope must be empty")
+        if literal_entities != HEATMAP_COLLECTOR_ENTITIES:
+            violations.append("entities must be exactly heatmaps")
+        if any(
+            value != 0
+            for value in (
+                args.competition_limit,
+                args.season_limit,
+                args.team_limit,
+                args.player_limit,
+            )
+        ):
+            violations.append("non-match planner limits must be zero")
+        if args.match_limit != HEATMAP_COLLECTOR_MATCH_LIMIT:
+            violations.append("match limit")
+        if args.max_requests != HEATMAP_COLLECTOR_MAX_REQUESTS:
+            violations.append("request budget")
+        if args.max_direct_mib != HEATMAP_COLLECTOR_MAX_DIRECT_MIB:
+            violations.append("direct-byte budget")
+        if args.requests_per_minute != HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE:
+            violations.append("request rate")
+        if args.max_attempts != 4:
+            violations.append("max attempts")
+        if args.workers != 4:
+            violations.append("workers")
+        if args.next_build_id:
+            violations.append("Next build override must be empty")
+        if args.deadline and (
+            args.deadline_at is None
+            or args.deadline_at.time() != HEATMAP_COLLECTOR_DEADLINE
+        ):
+            violations.append("heatmap collector deadline must be empty or 19:15 UTC")
+        if violations:
+            parser.error(
+                "invalid FotMob heatmap collector: " + ", ".join(violations)
             )
     if automatic_catalog:
         violations = []

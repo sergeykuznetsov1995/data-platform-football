@@ -89,9 +89,18 @@ def test_daily_is_selected_only_once_after_its_success():
     players = choose_lane(_at(14, 45), advanced, child_running=False)
     assert players.lane is FotMobLane.PLAYERS
     assert players.reason == "players_daily_guarantee"
+    heatmaps = choose_lane(
+        _at(14, 45), advanced, child_running=False, players_done_today=True
+    )
+    assert heatmaps.lane is FotMobLane.HEATMAPS
+    assert heatmaps.reason == "heatmaps_daily_guarantee"
     assert (
         choose_lane(
-            _at(14, 45), advanced, child_running=False, players_done_today=True
+            _at(14, 45),
+            advanced,
+            child_running=False,
+            players_done_today=True,
+            heatmaps_done_today=True,
         ).lane
         is None
     )
@@ -231,7 +240,11 @@ def test_daily_start_window_closes_before_the_nightly_delivery_window():
 def test_daily_is_not_repeated_after_its_success_in_the_same_day():
     done = _state(daily_date=date(2026, 8, 8))
     decision = choose_lane(
-        _at(16), done, child_running=False, players_done_today=True
+        _at(16),
+        done,
+        child_running=False,
+        players_done_today=True,
+        heatmaps_done_today=True,
     )
     assert decision.lane is None
     assert decision.reason == "daily_already_completed"
@@ -348,6 +361,7 @@ def test_every_lane_gets_a_cooperative_deadline():
         now = {
             FotMobLane.DAILY: _at(14),
             FotMobLane.PLAYERS: _at(15),
+            FotMobLane.HEATMAPS: _at(15),
             FotMobLane.TRANSFERS: _at(0),
         }.get(lane, _at(9))
         deadline = build_child_conf(lane, now)["deadline"]
@@ -368,6 +382,7 @@ def test_lane_request_caps_are_reachable():
         CHILD_TIMEOUT_MINUTES,
         DAILY_DEADLINE,
         DAILY_WINDOW_START,
+        HEATMAPS_DEADLINE,
         _LANE_CAPS,
     )
 
@@ -376,9 +391,10 @@ def test_lane_request_caps_are_reachable():
 
     windows = {
         FotMobLane.TRANSFERS: _minutes(TRANSFER_WINDOW_START, TRANSFER_DEADLINE),
-        # фоновые полосы стартуют с полуночи, дневная и паспорта — не раньше дневного окна
+        # фоновые полосы стартуют с полуночи, дневная, паспорта и тепловые карты — не раньше дневного окна
         FotMobLane.DAILY: _minutes(DAILY_WINDOW_START, DAILY_DEADLINE),
         FotMobLane.PLAYERS: _minutes(DAILY_WINDOW_START, PLAYERS_DEADLINE),
+        FotMobLane.HEATMAPS: _minutes(DAILY_WINDOW_START, HEATMAPS_DEADLINE),
         FotMobLane.REFRESH: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.BACKFILL: _minutes(time(0, 0), BACKGROUND_DEADLINE),
     }
@@ -405,6 +421,7 @@ def test_hard_timeout_outlasts_every_lane_window():
         CHILD_TIMEOUT_MINUTES,
         DAILY_DEADLINE,
         DAILY_WINDOW_START,
+        HEATMAPS_DEADLINE,
     )
 
     def _minutes(start, end) -> int:
@@ -412,11 +429,12 @@ def test_hard_timeout_outlasts_every_lane_window():
 
     windows = {
         FotMobLane.TRANSFERS: _minutes(TRANSFER_WINDOW_START, TRANSFER_DEADLINE),
-        # фоновая полоса допускается к старту с полуночи, дневная и паспорта — с 14:00
+        # фоновая полоса допускается к старту с полуночи, дневная, паспорта и тепловые карты — с 14:00
         FotMobLane.REFRESH: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.BACKFILL: _minutes(time(0, 0), BACKGROUND_DEADLINE),
         FotMobLane.DAILY: _minutes(DAILY_WINDOW_START, DAILY_DEADLINE),
         FotMobLane.PLAYERS: _minutes(DAILY_WINDOW_START, PLAYERS_DEADLINE),
+        FotMobLane.HEATMAPS: _minutes(DAILY_WINDOW_START, HEATMAPS_DEADLINE),
     }
     for lane, window in windows.items():
         assert CHILD_TIMEOUT_MINUTES > window, (
@@ -552,7 +570,20 @@ def test_players_lane_runs_after_daily_before_cutoff_without_mutating_rollback_s
         _at(15, 29), done, child_running=False, last_failure_ended_at=_at(15)
     ).reason == "failure_backoff"
     assert choose_lane(cutoff, done, child_running=False).lane is None
-    assert choose_lane(_at(15), done, child_running=False, players_done_today=True).lane is None
+    assert (
+        choose_lane(_at(15), done, child_running=False, players_done_today=True).lane
+        is FotMobLane.HEATMAPS
+    )
+    assert (
+        choose_lane(
+            _at(15),
+            done,
+            child_running=False,
+            players_done_today=True,
+            heatmaps_done_today=True,
+        ).lane
+        is None
+    )
 
     conf = build_child_conf(FotMobLane.PLAYERS, _at(15))
     assert PLAYER_COLLECTOR_PLAYER_LIMIT == 1_800
@@ -570,6 +601,7 @@ def test_players_lane_runs_after_daily_before_cutoff_without_mutating_rollback_s
         "max_proxy_mib": 0,
         "competition_limit": 0,
         "season_limit": 0,
+        "match_limit": 0,
         "player_limit": PLAYER_COLLECTOR_PLAYER_LIMIT,
         "requests_per_minute": PLAYER_COLLECTOR_REQUESTS_PER_MINUTE,
         "deadline": _on(PLAYERS_DEADLINE).isoformat(),

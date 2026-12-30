@@ -25,6 +25,15 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 from scrapers.fotmob.scope_codec import parse_scope_token, validate_scope_tokens
+from scrapers.fotmob.heatmap_collector import (
+    HEATMAP_COLLECTOR_DEADLINE,
+    HEATMAP_COLLECTOR_ENTITIES,
+    HEATMAP_COLLECTOR_MATCH_LIMIT,
+    HEATMAP_COLLECTOR_MAX_DIRECT_MIB,
+    HEATMAP_COLLECTOR_MAX_REQUESTS,
+    HEATMAP_COLLECTOR_MODE,
+    HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE,
+)
 from scrapers.fotmob.player_collector import (
     PLAYER_COLLECTOR_DEADLINE,
     PLAYER_COLLECTOR_ENTITIES,
@@ -218,6 +227,7 @@ FOTMOB_ISOLATED_REQUIRED_RUNTIME_PATHS = frozenset(
         "scrapers/fotmob/repository.py",
         "scrapers/fotmob/service.py",
         "scrapers/fotmob/match_refresh.py",
+        "scrapers/fotmob/heatmap_collector.py",
         "scrapers/fotmob/player_collector.py",
         "scrapers/fotmob/scope_codec.py",
         "scrapers/fotmob/source_refresh.py",
@@ -258,6 +268,7 @@ FOTMOB_SHARED_REQUIRED_RUNTIME_PATHS = frozenset(
         "scrapers/fotmob/repository.py",
         "scrapers/fotmob/service.py",
         "scrapers/fotmob/match_refresh.py",
+        "scrapers/fotmob/heatmap_collector.py",
         "scrapers/fotmob/player_collector.py",
         "scrapers/fotmob/scope_codec.py",
         "scrapers/fotmob/source_refresh.py",
@@ -653,6 +664,7 @@ def _active_owner_writer_authorization(
                         "backfill",
                         "transfers",
                         PLAYER_COLLECTOR_MODE,
+                        HEATMAP_COLLECTOR_MODE,
                     }
                     or conf.get("mode") != lane
                 )
@@ -729,6 +741,7 @@ def _validate_active_automatic_writer(
     if not isinstance(authorized_conf, Mapping):
         raise _airflow_exception("FotMob active writer profile is missing")
     collector_lane = authorization.get("lane") == PLAYER_COLLECTOR_MODE
+    heatmap_collector_lane = authorization.get("lane") == HEATMAP_COLLECTOR_MODE
 
     def normalized_entities(value: Any) -> list[str]:
         return sorted(
@@ -762,12 +775,14 @@ def _validate_active_automatic_writer(
                 return True
             return type(raw) is int and raw == expected
 
-        raw_scopes = value.get("scopes", value.get("scope", ""))
-        scopes = (
-            [item for item in raw_scopes.split(",") if item]
-            if isinstance(raw_scopes, str)
-            else list(raw_scopes or ())
-        )
+        raw_scopes_list = []
+        for scope_key in ("scopes", "scope"):
+            raw_scope = value.get(scope_key, "")
+            if isinstance(raw_scope, str):
+                raw_scopes_list.extend(item for item in raw_scope.split(",") if item)
+            elif raw_scope:
+                raw_scopes_list.extend(raw_scope)
+        scopes = raw_scopes_list
         deadline_raw = str(value.get("deadline") or "")
         if expected_deadline is not None:
             deadline_ok = deadline_raw == expected_deadline
@@ -820,6 +835,77 @@ def _validate_active_automatic_writer(
         authorized_conf, allow_omitted_defaults=orchestrated_collector
     ):
         raise _airflow_exception("FotMob player collector profile differs")
+
+    def _valid_orchestrated_heatmap_deadline(raw: Any) -> bool:
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return False
+        return parsed.astimezone(timezone.utc).time() == HEATMAP_COLLECTOR_DEADLINE
+
+    def exact_heatmap_collector_profile(
+        value: Mapping[str, Any],
+        *,
+        allow_omitted_defaults: bool = False,
+        expected_deadline: Any = None,
+    ) -> bool:
+        def exact_int(key: str, expected: int, *, optional: bool = False) -> bool:
+            raw = value.get(key)
+            if raw is None and optional:
+                return True
+            return type(raw) is int and raw == expected
+
+        raw_scopes_list = []
+        for scope_key in ("scopes", "scope"):
+            raw_scope = value.get(scope_key, "")
+            if isinstance(raw_scope, str):
+                raw_scopes_list.extend(item for item in raw_scope.split(",") if item)
+            elif raw_scope:
+                raw_scopes_list.extend(raw_scope)
+        scopes = raw_scopes_list
+        deadline_raw = str(value.get("deadline") or "")
+        if expected_deadline is not None:
+            deadline_ok = deadline_raw == expected_deadline
+        else:
+            deadline_ok = _valid_orchestrated_heatmap_deadline(value.get("deadline"))
+        return (
+            not scopes
+            and normalized_entities(value.get("entities"))
+            == list(HEATMAP_COLLECTOR_ENTITIES)
+            and str(value.get("mode") or "") == HEATMAP_COLLECTOR_MODE
+            and str(value.get("catalog_contract") or "") == ""
+            and exact_int("max_requests", HEATMAP_COLLECTOR_MAX_REQUESTS)
+            and exact_int("max_direct_mib", HEATMAP_COLLECTOR_MAX_DIRECT_MIB)
+            and exact_int("max_proxy_mib", 0)
+            and all(
+                exact_int(key, expected)
+                for key, expected in (
+                    ("competition_limit", 0),
+                    ("season_limit", 0),
+                    ("match_limit", HEATMAP_COLLECTOR_MATCH_LIMIT),
+                    ("player_limit", 0),
+                )
+            )
+            and exact_int("team_limit", 0, optional=allow_omitted_defaults)
+            and exact_int(
+                "requests_per_minute", HEATMAP_COLLECTOR_REQUESTS_PER_MINUTE
+            )
+            and exact_int("max_attempts", 4, optional=allow_omitted_defaults)
+            and deadline_ok
+            and str(value.get("next_build_id") or "") == ""
+            and str(value.get("source_refresh_profile") or "") == ""
+            and str(value.get("source_refresh_targets_sha256") or "") == ""
+            and value.get("source_refresh_target_count") in {None, "", 0, "0"}
+        )
+
+    if heatmap_collector_lane and not exact_heatmap_collector_profile(
+        authorized_conf, allow_omitted_defaults=True
+    ):
+        raise _airflow_exception("FotMob heatmap collector profile differs")
     component = str(identity.get("component") or "")
     dag_id = str(identity.get("dag_id") or "")
     run_id = str(identity.get("run_id") or "")
@@ -845,6 +931,20 @@ def _validate_active_automatic_writer(
             ),
         ):
             raise _airflow_exception("FotMob player collector profile differs")
+        return {
+            "generation_id": generation_id,
+            "owner_run_id": authorization["owner_run_id"],
+            "ingest_run_id": expected_ingest,
+            "lane": authorization["lane"],
+        }
+
+    if heatmap_collector_lane:
+        if not exact_heatmap_collector_profile(
+            identity,
+            allow_omitted_defaults=component == "airflow_task",
+            expected_deadline=str(authorized_conf.get("deadline") or ""),
+        ):
+            raise _airflow_exception("FotMob heatmap collector profile differs")
         return {
             "generation_id": generation_id,
             "owner_run_id": authorization["owner_run_id"],
