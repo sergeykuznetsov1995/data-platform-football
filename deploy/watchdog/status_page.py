@@ -1082,10 +1082,11 @@ def _clubelo_extra() -> tuple[list[str], str, str]:
 
 
 def _understat_pause_reason() -> str:
-    receipts = sorted(
-        glob.glob("/root/data-platform-football/.local/tasks/2278-understat-recovery/*/api-receipt.json")
+    receipt_path = Path(
+        os.environ.get("UNDERSTAT_MAINTENANCE_RECEIPT")
+        or "/var/lib/dpf/watchdog/understat-2278-api-receipt.json"
     )
-    if receipts:
+    if receipt_path.exists():
         return "На паузе (#2278): сам сайт understat.com на техобслуживании («We will come back soon»)."
     return "На паузе: сбор остановлен до восстановления ответа API understat.com (#2278)."
 

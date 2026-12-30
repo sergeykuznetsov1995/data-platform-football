@@ -1,0 +1,22 @@
+# Декларативный рецепт для standalone-реестра образов ws954 (127.0.0.1:5000).
+# Перенесён в Git на этапе 2 ревью инфраструктуры из /root/stack-recovery/.
+name: whoscored-registry
+services:
+  whoscored-release-registry:
+    image: registry:2.8.3
+    container_name: whoscored-release-registry
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - type: bind
+        source: ${WHOSCORED_REGISTRY_DATA_DIR:-/root/whoscored-954-runtime/registry-data}
+        target: /var/lib/registry
+        bind:
+          create_host_path: false
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    memswap_limit: 512M
+    cpu_shares: 1024
