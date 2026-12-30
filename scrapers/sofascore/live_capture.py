@@ -286,6 +286,8 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         self._proxy_exit_hash: Optional[str] = None
         self._browser_started = False
         self._browser_reported = False
+        self._last_teardown_browser_sessions = 0
+        self._last_teardown_navigations = 0
         self._upstream_fingerprint: Optional[str] = None
         self._observed_upstream_repins = 0
         self._endpoint_request_provider_bytes: dict[str, list[int]] = {}
@@ -612,7 +614,7 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                 raise
             self._needs_rewarm = False
             if hasattr(self._capture, "_browser_session_count"):
-                return 0, 0
+                return 0, int(getattr(self._capture, "_navigation_count", 0) or 0)
             used_browser = bool(getattr(self._capture, "used_browser", True))
             if not used_browser:
                 self._browser_started = False
@@ -637,6 +639,17 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
 
     def _teardown_capture(self) -> None:
         """Best-effort browser teardown that leaves the transport re-launchable."""
+        active = self._capture if self._capture is not None else self._capture_cm
+        if active is not None:
+            if hasattr(active, "_browser_session_count"):
+                self._last_teardown_browser_sessions = max(
+                    self._last_teardown_browser_sessions,
+                    int(getattr(active, "_browser_session_count", 0) or 0),
+                )
+            self._last_teardown_navigations = max(
+                self._last_teardown_navigations,
+                int(getattr(active, "_navigation_count", 0) or 0),
+            )
         if self._capture_cm is not None:
             try:
                 self._capture_cm.__exit__(None, None, None)
@@ -874,6 +887,8 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
         browser_sessions_before = int(
             getattr(self._capture, "_browser_session_count", 0) or 0
         )
+        self._last_teardown_browser_sessions = 0
+        self._last_teardown_navigations = 0
         try:
             if self._retains_tail_owner:
                 prepared = self._prepared_boundary
@@ -918,14 +933,20 @@ class LeaseBackedCamoufoxTransport(AbstractContextManager):
                     getattr(active_capture, "_browser_session_count", 0) or 0
                 )
                 sessions = max(0, browser_sessions_after - browser_sessions_before)
+            elif self._last_teardown_browser_sessions > 0:
+                sessions = max(
+                    sessions,
+                    max(0, self._last_teardown_browser_sessions - browser_sessions_before),
+                )
             else:
                 if bool(getattr(active_capture, "used_browser", self._browser_started)):
                     self._browser_started = True
                 if self._browser_started and not self._browser_reported:
                     sessions = 1
                     self._browser_reported = True
-            navigation_after = int(
-                getattr(self._capture, "_navigation_count", navigation_before) or 0
+            navigation_after = max(
+                int(getattr(self._capture, "_navigation_count", navigation_before) or 0),
+                self._last_teardown_navigations,
             )
             # ``_ensure_capture`` normally returns the warm-up delta.  When the
             # warm itself fails, it cannot return, but the attempted navigation

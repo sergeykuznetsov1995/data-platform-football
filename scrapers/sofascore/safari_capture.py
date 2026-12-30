@@ -482,7 +482,12 @@ class SofascoreAdaptiveCapture:
             self._step_down_limiter()
             return rec
         headers = rec.get("headers") or {}
-        location = str(headers.get("location") or headers.get("Location") or "")
+        location = str(
+            next(
+                (v for k, v in headers.items() if str(k).lower() == "location"),
+                "",
+            )
+        )
         captcha_redirect = status in (301, 302, 303, 307, 308) and "/captcha.html" in location
         challenged = status == 403 or bool(rec.get("challenge")) or captcha_redirect
         if not challenged:

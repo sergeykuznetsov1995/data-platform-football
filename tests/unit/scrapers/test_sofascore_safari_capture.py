@@ -490,3 +490,31 @@ def test_live_transport_counts_adaptive_browser_sessions_on_failure_and_retry(mo
     assert exc_b1.value.browser_sessions == 1
     assert payload.browser_sessions == 1
     assert payload.status_code == 200
+
+    # (c) Already-challenged direct Camoufox dead-exit during warm reports browser_sessions=1.
+    assert safari_capture.is_safari_challenged() is True
+
+    class _DeadWarmCam(_FakeCapture):
+        def warm_exact_json(self, nav_url: str):
+            self._navigation_count += 1
+            raise ProxyConnectivityError("dead exit on warm")
+
+    transport_c = LeaseBackedCamoufoxTransport(
+        engine,
+        canonical_url="https://www.sofascore.com/",
+        scope="s",
+        entity="e",
+        mode="canary",
+        control_url="http://control:8899",
+        lease_client_factory=_FakeLeaseClient,
+        capture_factory=lambda **kw: safari_capture.SofascoreAdaptiveCapture(
+            safari_factory=lambda **_sk: pytest.fail("Safari must be skipped when latched"),
+            camoufox_factory=lambda **_ck: _DeadWarmCam([], used_browser=True),
+            **kw,
+        ),
+    )
+    with transport_c:
+        with pytest.raises(TransportError) as exc_c:
+            transport_c.request("https://www.sofascore.com/api/v1/event/3", provider_budget=token)
+    assert exc_c.value.browser_sessions == 1
+    assert exc_c.value.navigations == 1
