@@ -6942,23 +6942,30 @@ class FotMobRepository:
                 SELECT CAST(competition_id AS BIGINT) AS competition_id
                 FROM {self.catalog}.{self.schema}.{SCOPE_OBSERVATIONS_TABLE}_current
                 WHERE LOWER(decision) = '{ScopeDecision.INCLUDED.value}'
-            ), parent_matches AS (
+            ), parent_ranked AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
-                       MAX_BY(
-                           content_hash,
-                           COALESCE(
-                               TRY(FROM_ISO8601_TIMESTAMP(json_extract_scalar(capabilities_json, '$.source_observed_at'))),
-                               fetched_at,
-                               completed_at
-                           )
-                       ) AS parent_hash
+                       status,
+                       content_hash,
+                       raw_uri,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY TRY_CAST(entity_id AS BIGINT)
+                           ORDER BY {SOURCE_OBSERVATION_ORDER}
+                                    completed_at DESC,
+                                    batch_id DESC,
+                                    target_key DESC
+                       ) AS rn
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'match'
                   AND parser_version = '{PARSER_VERSION}'
+                  AND status IN ('success', 'not_modified', 'not_available')
+            ), parent_matches AS (
+                SELECT match_id,
+                       content_hash AS parent_hash
+                FROM parent_ranked
+                WHERE rn = 1
                   AND status IN ('success', 'not_modified')
                   AND content_hash IS NOT NULL AND TRIM(content_hash) <> ''
                   AND raw_uri IS NOT NULL AND TRIM(raw_uri) <> ''
-                GROUP BY TRY_CAST(entity_id AS BIGINT)
             ), hm_attempts AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
                        MAX(CASE WHEN status IN ('success', 'not_modified', 'not_available')
@@ -6969,28 +6976,62 @@ class FotMobRepository:
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'heatmap' AND parser_version = '{PARSER_VERSION}'
                 GROUP BY TRY_CAST(entity_id AS BIGINT)
-            ), hm_terminal AS (
+            ), hm_terminal_ranked AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
-                       MAX_BY(status, COALESCE(completed_at, fetched_at)) AS status,
-                       MAX_BY(error_code, COALESCE(completed_at, fetched_at)) AS error_code,
-                       MAX_BY(batch_id, COALESCE(completed_at, fetched_at)) AS batch_id,
-                       MAX_BY(capabilities_json, COALESCE(completed_at, fetched_at)) AS capabilities_json,
-                       MAX(COALESCE(completed_at, fetched_at)) AS completed_at
+                       status,
+                       error_code,
+                       batch_id,
+                       target_key,
+                       content_hash,
+                       raw_uri,
+                       capabilities_json,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY TRY_CAST(entity_id AS BIGINT)
+                           ORDER BY {SOURCE_OBSERVATION_ORDER}
+                                    completed_at DESC,
+                                    batch_id DESC,
+                                    target_key DESC
+                       ) AS rn
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'heatmap'
                   AND parser_version = '{PARSER_VERSION}'
                   AND status IN ('success', 'not_modified', 'not_available')
-                GROUP BY TRY_CAST(entity_id AS BIGINT)
-            ), hm_identity AS (
+            ), hm_terminal AS (
+                SELECT match_id,
+                       status,
+                       error_code,
+                       batch_id,
+                       target_key,
+                       content_hash,
+                       raw_uri,
+                       capabilities_json
+                FROM hm_terminal_ranked
+                WHERE rn = 1
+            ), hm_identity_ranked AS (
                 SELECT TRY_CAST(entity_id AS BIGINT) AS match_id,
-                       MAX_BY(json_extract_scalar(capabilities_json, '$.heatmap_batch_id'), COALESCE(completed_at, fetched_at)) AS heatmap_batch_id,
-                       MAX_BY(json_extract_scalar(capabilities_json, '$.parent_content_hash'), COALESCE(completed_at, fetched_at)) AS parent_content_hash,
-                       MAX_BY(json_extract_scalar(capabilities_json, '$.resolver_version'), COALESCE(completed_at, fetched_at)) AS resolver_version
+                       status,
+                       json_extract_scalar(capabilities_json, '$.heatmap_batch_id') AS heatmap_batch_id,
+                       json_extract_scalar(capabilities_json, '$.parent_content_hash') AS parent_content_hash,
+                       json_extract_scalar(capabilities_json, '$.resolver_version') AS resolver_version,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY TRY_CAST(entity_id AS BIGINT)
+                           ORDER BY {SOURCE_OBSERVATION_ORDER}
+                                    completed_at DESC,
+                                    batch_id DESC,
+                                    target_key DESC
+                       ) AS rn
                 FROM {self.catalog}.{self.schema}.{MANIFEST_TABLE}
                 WHERE target_type = 'heatmap_identity'
                   AND parser_version = '{PARSER_VERSION}'
+                  AND status IN ('success', 'not_modified', 'not_available')
+            ), hm_identity AS (
+                SELECT match_id,
+                       heatmap_batch_id,
+                       parent_content_hash,
+                       resolver_version
+                FROM hm_identity_ranked
+                WHERE rn = 1
                   AND status IN ('success', 'not_modified')
-                GROUP BY TRY_CAST(entity_id AS BIGINT)
             )
             SELECT DISTINCT
                    CAST(m.match_id AS BIGINT) AS match_id,
@@ -7010,7 +7051,7 @@ class FotMobRepository:
               ON hi.match_id = CAST(m.match_id AS BIGINT)
             WHERE m.finished = true
               AND COALESCE(m.cancelled, false) = false
-              AND NOT (
+              AND NOT COALESCE((
                   (ht.status = 'not_available' AND ht.error_code = 'resource_unavailable')
                   OR (
                       ht.status = 'not_available'
@@ -7019,11 +7060,14 @@ class FotMobRepository:
                   )
                   OR (
                       ht.status IN ('success', 'not_modified')
+                      AND ht.content_hash IS NOT NULL AND TRIM(ht.content_hash) <> ''
+                      AND ht.raw_uri IS NOT NULL AND TRIM(ht.raw_uri) <> ''
+                      AND ht.target_key IS NOT NULL AND TRIM(ht.target_key) <> ''
                       AND hi.heatmap_batch_id = ht.batch_id
                       AND hi.parent_content_hash = pm.parent_hash
                       AND hi.resolver_version = '{HEATMAP_IDENTITY_RESOLVER_VERSION}'
                   )
-              )
+              ), false)
               AND (
                   ha.last_failed IS NULL
                   OR ha.last_failed <= TIMESTAMP '{cooldown_ts}'
