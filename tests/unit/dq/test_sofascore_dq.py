@@ -713,6 +713,10 @@ def test_partition_sql_contract_contains_all_hard_gates_and_is_injection_safe():
     )
     assert ops_manifest.expected_value == 0
     assert "FROM iceberg.ops.sofascore_capture_manifest" in ops_manifest.sql
+    assert (
+        "WHERE source_tournament_id = '17' AND source_season_id = '76986'"
+        in ops_manifest.sql
+    )
     assert "freshness_key" in ops_manifest.sql
     assert "HAVING COUNT(*) > 1" in ops_manifest.sql
     schedule_season_query = next(

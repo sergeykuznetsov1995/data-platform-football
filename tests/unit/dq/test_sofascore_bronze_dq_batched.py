@@ -89,7 +89,7 @@ def test_batched_bronze_dq_physical_scan_budget():
         "SS-7", "2627", 7, 96518, require_complete=True, require_player_universe=True
     )
     assert len(canonical) == 66
-    assert len(batches) <= 20
+    assert len(batches) <= 19
 
     # Count physical FROM/JOIN references to each iceberg.(bronze|ops).sofascore_* table.
     scans = Counter()
@@ -97,9 +97,17 @@ def test_batched_bronze_dq_physical_scan_budget():
         for tbl in re.findall(r"iceberg\.(?:bronze|ops)\.sofascore_[a-z0-9_]+", batch.sql):
             scans[tbl] += 1
 
-    assert scans["iceberg.bronze.sofascore_schedule"] == 2
+    assert scans["iceberg.bronze.sofascore_schedule"] == 1
     assert scans["iceberg.ops.sofascore_capture_manifest"] == 1
     assert scans["iceberg.bronze.sofascore_rejected_rows"] == 1
+    manifest_batch = next(
+        b for b in batches if b.name == "batch[cross_table_schedule_children_manifest]"
+    )
+    assert (
+        "FROM iceberg.ops.sofascore_capture_manifest "
+        "WHERE source_tournament_id = '7' AND source_season_id = '96518'"
+        in manifest_batch.sql
+    )
     for child in (
         "iceberg.bronze.sofascore_player_ratings",
         "iceberg.bronze.sofascore_event_player_stats",
@@ -109,7 +117,6 @@ def test_batched_bronze_dq_physical_scan_budget():
         assert scans[child] == 2
     for tbl, count in scans.items():
         if tbl not in (
-            "iceberg.bronze.sofascore_schedule",
             "iceberg.bronze.sofascore_player_ratings",
             "iceberg.bronze.sofascore_event_player_stats",
             "iceberg.bronze.sofascore_match_stats",
@@ -117,7 +124,7 @@ def test_batched_bronze_dq_physical_scan_budget():
         ):
             assert count == 1, f"{tbl} scanned {count} times"
 
-    # Partial refresh mode (require_complete=False) also keeps schedule=2 and manifest=1
+    # Partial refresh mode (require_complete=False) also keeps schedule=1 and manifest=1
     partial_batches = dq.build_batched_bronze_partition_dq_queries(
         "SS-7", "2627", 7, 96518, require_complete=False, require_player_universe=False
     )
@@ -125,7 +132,7 @@ def test_batched_bronze_dq_physical_scan_budget():
     for batch in partial_batches:
         for tbl in re.findall(r"iceberg\.(?:bronze|ops)\.sofascore_[a-z0-9_]+", batch.sql):
             partial_scans[tbl] += 1
-    assert partial_scans["iceberg.bronze.sofascore_schedule"] == 2
+    assert partial_scans["iceberg.bronze.sofascore_schedule"] == 1
     assert partial_scans["iceberg.ops.sofascore_capture_manifest"] == 1
     assert partial_scans["iceberg.bronze.sofascore_rejected_rows"] == 0
 
@@ -335,7 +342,7 @@ def test_batched_equivalence_all_defect_classes():
     rep = _assert_equivalent(model, part, require_complete=True, require_player_universe=True)
     assert rep["status"] == "failed"
     viol_map = {v["name"]: v["observed"] for v in rep["violations"]}
-    assert viol_map["duplicate_natural_key[ops.sofascore_capture_manifest]"] == 2
+    assert viol_map["duplicate_natural_key[ops.sofascore_capture_manifest]"] == 1
     assert viol_map["duplicate_natural_key[bronze.sofascore_schedule]"] >= 1
     assert viol_map["schedule_game_id_season_conflicts"] == 1
     assert viol_map["adult_men_gender_tripwire"] == 1
@@ -418,3 +425,25 @@ def test_manifest_batch_size_default_is_2000_and_env_overridable(monkeypatch, tm
     store_one = ss_pipeline.build_manifest_store("trino")
     assert store_one.max_pending == 1
     assert isinstance(store_one.inner, PyIcebergManifestStore)
+
+
+def test_out_of_scope_manifest_duplicate_does_not_poison_clean_scope():
+    model = shared._shared_partition(first_matches=3, second_matches=1)
+    part = ActiveRegistryPartition(
+        shared.LEAGUE, shared.SEASON, shared.TOURNAMENT, shared.FIRST, (shared.SECOND,)
+    )
+    foreign_dup = {
+        "source_tournament_id": "999999",
+        "source_season_id": "888888",
+        "target_type": "event",
+        "target_id": "42",
+        "endpoint": "event",
+        "freshness_key": "final",
+        "status": "success",
+        "updated_at": "2026-11-28T09:00:00.000000Z",
+        "attempts": 1,
+    }
+    model.add("iceberg_ops_sofascore_capture_manifest", [foreign_dup, dict(foreign_dup)])
+    rep = _assert_equivalent(model, part, require_complete=True, require_player_universe=True)
+    assert rep["status"] == "success"
+    assert rep["violations"] == []

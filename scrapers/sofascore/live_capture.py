@@ -1382,6 +1382,29 @@ def capture_live_specs(
         raise ValueError("SofaScore live capture plan has duplicate manifest keys")
     captured_by_key: dict[Any, Any] = {}
     network_specs: list[Any] = []
+    prewarm_specs = [
+        spec
+        for spec in ordered_specs
+        if spec.supported
+        and not bool(
+            (existing := engine.manifest_store.get(spec.key)) and existing.is_terminal
+        )
+    ]
+    if len(prewarm_specs) > 1 and hasattr(engine.raw_store, "load_bytes"):
+        from concurrent.futures import ThreadPoolExecutor
+        from scrapers.sofascore.raw_store import RawPayloadNotFound
+
+        def _prewarm(spec: Any) -> None:
+            try:
+                engine.raw_store.load_bytes(spec.raw_target)
+            except RawPayloadNotFound:
+                return
+            except Exception:
+                # Re-raised deterministically during the sequential loop below.
+                return
+
+        with ThreadPoolExecutor(max_workers=min(8, len(prewarm_specs))) as pool:
+            list(pool.map(_prewarm, prewarm_specs))
     for spec in ordered_specs:
         existing = engine.manifest_store.get(spec.key)
         replayable = bool(existing and existing.is_terminal) or not spec.supported

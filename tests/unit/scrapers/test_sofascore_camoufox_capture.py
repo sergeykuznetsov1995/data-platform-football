@@ -1469,3 +1469,74 @@ class TestManagedVirtualDisplay:
             mod.SofascoreCamoufoxCapture(proxy={"server": "http://exit:1"}, headless=True).__enter__()
             assert fake_sync_api.Camoufox.call_args.kwargs["headless"] is True
             assert "virtual_display" not in fake_sync_api.Camoufox.call_args.kwargs
+
+    def test_browser_host_reuses_xvfb_and_playwright_across_allocations(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock, patch
+
+        from scrapers.sofascore import camoufox_capture as mod
+
+        vds = []
+        pw_cms = []
+        browsers = []
+
+        class FakeVD:
+            def __init__(self, *, xvfb_path, start_timeout_s=10.0):
+                self.closed = 0
+                vds.append(self)
+
+            def start(self):
+                return ":23"
+
+            def close(self):
+                self.closed += 1
+
+        def fake_sync_playwright():
+            cm = MagicMock()
+            cm.__enter__.return_value = MagicMock(name="playwright")
+            pw_cms.append(cm)
+            return cm
+
+        def fake_new_browser(playwright, **kwargs):
+            browser = MagicMock(name=f"browser-{len(browsers)}")
+            browser.new_page.return_value = MagicMock(name="page")
+            browsers.append((browser, kwargs))
+            return browser
+
+        fake_camoufox_sync = MagicMock(NewBrowser=fake_new_browser)
+        fake_pw_sync = MagicMock(sync_playwright=fake_sync_playwright)
+        fake_ip = MagicMock()
+
+        monkeypatch.setattr(mod.sys, "platform", "linux")
+        monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/Xvfb")
+        monkeypatch.setattr(mod, "_ManagedVirtualDisplay", FakeVD)
+
+        with patch.dict(
+            sys.modules,
+            {
+                "camoufox": MagicMock(sync_api=fake_camoufox_sync, ip=fake_ip),
+                "camoufox.sync_api": fake_camoufox_sync,
+                "camoufox.ip": fake_ip,
+                "playwright": MagicMock(sync_api=fake_pw_sync),
+                "playwright.sync_api": fake_pw_sync,
+            },
+        ):
+            with mod.SofascoreBrowserHost():
+                for idx in range(3):
+                    with mod.SofascoreCamoufoxCapture(
+                        proxy={"server": f"http://exit-{idx}:1"}
+                    ):
+                        pass
+                    assert browsers[idx][0].close.call_count == 1
+                    assert vds[0].closed == 0
+                    assert pw_cms[0].__exit__.call_count == 0
+
+        assert len(vds) == 1
+        assert vds[0].closed == 1
+        assert len(pw_cms) == 1
+        assert pw_cms[0].__exit__.call_count == 1
+        assert len(browsers) == 3
+        for _, launch_kwargs in browsers:
+            assert launch_kwargs["headless"] is False
+            assert launch_kwargs["virtual_display"] == ":23"
+        assert fake_ip.public_ip.cache_clear.call_count >= 1

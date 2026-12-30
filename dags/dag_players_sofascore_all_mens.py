@@ -23,6 +23,7 @@ replaces the former 13 h overnight idle gap.  ``max_active_runs=1`` and
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -35,8 +36,10 @@ from airflow.exceptions import AirflowException
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 
+from scrapers.sofascore import players_worker
 from utils import sofascore_all_mens_state as state
 from utils.default_args import DEFAULT_ARGS
+from utils.sofascore_dq import summarize_bronze_dq_reports
 
 
 DAG_ID = "dag_players_sofascore_all_mens"
@@ -58,6 +61,7 @@ STATE_PATH = os.environ.get(
     "/opt/airflow/runtime/sofascore/all-men/players-state.json",
 )
 FAILURES_PATH = str(Path(STATE_PATH).with_name("players-failures.json"))
+CONTROLLER_PATH = str(Path(STATE_PATH).with_name("players-controller.json"))
 RESULT_DIR = (
     os.environ.get("SOFASCORE_PLAYERS_RESULT_DIR", "").strip()
     or state.DEFAULT_PLAYERS_RESULT_DIR
@@ -95,6 +99,10 @@ PLAYERS_BOOKING_RESERVE = timedelta(minutes=20)
 PLAYERS_MAX_ACTIVE_TASKS = state.env_int(
     "SOFASCORE_PLAYERS_MAX_ACTIVE_TASKS", 3, 1, 16
 )
+PLAYERS_SLOT_QUEUE_SIZE = state.env_int(
+    "SOFASCORE_PLAYERS_SLOT_QUEUE_SIZE", 90, 1, 256
+)
+PLAYERS_WORKER_TIMEOUT = PLAYERS_DAGRUN_TIMEOUT - PLAYERS_BOOKING_RESERVE
 PLAYERS_BATCH_WAVES_FIT = int(
     PLAYERS_DAGRUN_TIMEOUT / (PLAYERS_SCOPE_TIMEOUT * PLAYERS_SCOPE_ATTEMPTS)
 )
@@ -158,9 +166,50 @@ UNSTARTED_SEASON_REASON = "season_has_no_finished_matches"
 NO_PLAYERS_IN_SOURCE_REASON = "no_players_in_source"
 
 
+def _recover_players_reservation(snapshot: dict[str, Any], run_id: str) -> None:
+    if not Path(CONTROLLER_PATH).exists():
+        return
+    report = players_worker.read_summary(CONTROLLER_PATH, snapshot["campaign_id"])
+    previous = report.get("run")
+    if not previous or previous["finalized"] or previous["run_id"] == run_id:
+        return
+    from airflow.models.dagrun import DagRun
+    from airflow.utils.session import create_session
+
+    with create_session() as session:
+        old = session.query(DagRun).filter(
+            DagRun.dag_id == DAG_ID, DagRun.run_id == previous["run_id"],
+        ).one_or_none()
+        if old is None or _task_state(old) not in {"success", "failed"}:
+            raise AirflowException("previous players reservation has no terminal DagRun")
+
+        class RecoveredTI:
+            def xcom_pull(self, **kwargs):
+                return previous["plan"]
+
+            def xcom_push(self, **kwargs):
+                pass
+
+        _finalize_players_run(ti=RecoveredTI(), dag_run=old, run_id=previous["run_id"])
+
+
 def _plan_players_batch(**context: Any) -> list[dict[str, str]]:
     snapshot = state.read_snapshot(SNAPSHOT_PATH, policy_path=POLICY_PATH)
     campaign_id = str(snapshot.get("campaign_id") or "")
+    run_id = str(context.get("run_id") or "manual")
+    _recover_players_reservation(snapshot, run_id)
+    dag_run = context.get("dag_run")
+    deadline = (
+        (dag_run.start_date + PLAYERS_DAGRUN_TIMEOUT).isoformat()
+        if dag_run is not None and getattr(dag_run, "start_date", None)
+        else None
+    )
+    # Honor an explicit SOFASCORE_PLAYERS_BATCH_SIZE override as a hard queue cap.
+    slot_queue_size = (
+        PLAYERS_BATCH_SIZE
+        if os.environ.get("SOFASCORE_PLAYERS_BATCH_SIZE", "").strip()
+        else PLAYERS_SLOT_QUEUE_SIZE
+    )
     # No ``exclude_tournament_ids``: the denominator decides which tournaments
     # belong to the daily ingest and which queue tier the rest sit in.
     return state.plan_players_batch(
@@ -174,12 +223,51 @@ def _plan_players_batch(**context: Any) -> list[dict[str, str]]:
         policy_path=POLICY_PATH,
         result_dir=RESULT_DIR,
         workload_artifact=WORKLOAD_ARTIFACT,
-        dag_run_id=str(context.get("run_id") or "manual"),
-        task_env=PLAYERS_TASK_ENV,
+        dag_run_id=run_id,
+        task_env={
+            **PLAYERS_TASK_ENV,
+            "SOFASCORE_PLAYERS_STATE": STATE_PATH,
+            "SOFASCORE_PLAYERS_FAILURES": FAILURES_PATH,
+            "SOFASCORE_PLAYERS_POOL": PLAYERS_POOL,
+        },
+        controller_path=CONTROLLER_PATH,
+        players_slots=PLAYERS_MAX_ACTIVE_TASKS,
+        players_deadline=deadline,
+        slot_queue_size=slot_queue_size,
     )
 
 
+def _read_scope_dq_report(environment: dict[str, Any]) -> dict[str, Any] | None:
+    path = environment.get("SOFASCORE_SCOPE_RESULT_PATH")
+    if not path:
+        return None
+    try:
+        result = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    report = result.get("bronze_dq") if isinstance(result, dict) else None
+    return report if isinstance(report, dict) else None
+
+
 def _validate_players_scope(**environment: str) -> dict[str, Any]:
+    if "SOFASCORE_PLAYERS_SLOT" in environment:
+        run = players_worker.read_summary(
+            environment["SOFASCORE_PLAYERS_CONTROLLER"],
+            environment["SOFASCORE_EXPECTED_CAMPAIGN_ID"],
+        )["run"]
+        slot = environment["SOFASCORE_PLAYERS_SLOT"]
+        if (
+            run.get("mode") != "slots"
+            or run["run_id"] != environment["SOFASCORE_PLAYERS_RUN_ID"]
+            or run["slots"].get(slot) is not None
+            or any(
+                not item["accounted"]
+                for item in run["items"].values()
+                if item["slot"] == slot
+            )
+        ):
+            raise AirflowException("players slot accounting incomplete")
+        return {"status": "slot_accounted", "slot": slot}
     result_path = Path(environment["SOFASCORE_SCOPE_RESULT_PATH"])
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -262,10 +350,129 @@ def _task_state(task_instance: Any) -> str:
     return str(value or "none").casefold().split(".")[-1]
 
 
+def _finalize_players_slots(
+    reservation: dict[str, Any],
+    snapshot: dict[str, Any],
+    context: dict[str, Any],
+    release: str,
+) -> dict[str, Any]:
+    campaign, run_id = snapshot["campaign_id"], reservation["run_id"]
+    dag_run = context.get("dag_run")
+    for index, item in reservation["items"].items():
+        if item["accounted"]:
+            continue
+        ti = (
+            dag_run.get_task_instance("run_players_scope", map_index=int(item["slot"]))
+            if dag_run
+            else None
+        )
+        if ti is None or _task_state(ti) not in {
+            "success", "failed", "upstream_failed", "skipped", "removed",
+        }:
+            raise AirflowException("players slot is not terminal; cannot reconcile")
+        environment = reservation["plan"][item["plan_index"]]
+        outcome = item["outcome"]
+        if outcome is None and item["attempts"] > 0:
+            saved = players_worker.scope_outcome(environment, 0)
+            if saved["status"] in {"success", "deferred"}:
+                outcome = saved
+        outcome = outcome or {
+            "status": "not_started" if item["attempts"] == 0 else "failed",
+            "reason": "players worker interrupted before accounting",
+            "source_requests": 0 if item["attempts"] == 0 else None,
+        }
+        players_worker.record_scope(
+            CONTROLLER_PATH,
+            campaign_id=campaign,
+            run_id=run_id,
+            slot=item["slot"],
+            index=int(index),
+            outcome=outcome,
+        )
+        current = players_worker.read_summary(CONTROLLER_PATH, campaign)["run"]["items"][index]
+        players_worker.stamp_result(environment, current, outcome, run_id)
+        players_worker.account_scope(
+            environment,
+            outcome,
+            state_path=STATE_PATH,
+            failures_path=FAILURES_PATH,
+            release=release,
+        )
+        players_worker.record_scope(
+            CONTROLLER_PATH,
+            campaign_id=campaign,
+            run_id=run_id,
+            slot=item["slot"],
+            index=int(index),
+            accounted=True,
+        )
+    reservation = players_worker.read_summary(CONTROLLER_PATH, campaign)["run"]
+    reports = []
+    for item in reservation["items"].values():
+        outcome = item.get("outcome")
+        report = outcome.get("bronze_dq") if isinstance(outcome, dict) else None
+        if not isinstance(report, dict):
+            report = _read_scope_dq_report(reservation["plan"][item["plan_index"]])
+        if isinstance(report, dict):
+            reports.append(report)
+    bronze_dq = summarize_bronze_dq_reports(reports)
+    receipt = {
+        "players_slots_receipt": True,
+        "dag_run_id": run_id,
+        "campaign_id": campaign,
+        "finalized": True,
+        "claimed_count": reservation["cursor"],
+        "plan_digest": reservation["plan_digest"],
+        "plan_length": len(reservation["plan"]),
+        "items": [
+            dict(item, index=int(index), environment=reservation["plan"][item["plan_index"]])
+            for index, item in reservation["items"].items()
+        ],
+        "bronze_dq": bronze_dq,
+    }
+    destination = Path(RESULT_DIR) / (
+        "players-slots-" + hashlib.sha256(run_id.encode()).hexdigest()[:20] + ".json"
+    )
+    receipt["receipt_digest"] = hashlib.sha256(
+        json.dumps(receipt, sort_keys=True).encode()
+    ).hexdigest()
+    state._write_document_atomically(destination, receipt)
+    descriptor = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    players_worker.finalize(CONTROLLER_PATH, campaign_id=campaign, run_id=run_id)
+    failed = sum(
+        1
+        for item in reservation["items"].values()
+        if isinstance(item.get("outcome"), dict)
+        and item["outcome"].get("status") == "failed"
+    )
+    return {
+        "planned": len(reservation["plan"]),
+        "claimed": reservation["cursor"],
+        "failed": failed,
+        "receipt": str(destination),
+        "bronze_dq": bronze_dq,
+    }
+
+
 def _finalize_players_run(**context: Any) -> dict[str, Any]:
     planned = context["ti"].xcom_pull(task_ids="plan_players_batch") or []
     dag_run = context.get("dag_run")
     release = state.current_release()
+    run_id = str(context.get("run_id") or "manual")
+    if Path(CONTROLLER_PATH).exists():
+        snapshot = state.read_snapshot(SNAPSHOT_PATH, policy_path=POLICY_PATH)
+        report = players_worker.read_summary(CONTROLLER_PATH, snapshot["campaign_id"])
+        reservation = report.get("run")
+        if (
+            reservation
+            and reservation.get("mode") == "slots"
+            and reservation["run_id"] == run_id
+        ):
+            return _finalize_players_slots(reservation, snapshot, context, release)
     failed = 0
     for index, environment in enumerate(planned):
         scope_key = environment.get("SOFASCORE_SCOPE_KEY")
@@ -321,6 +528,14 @@ def _propagate_status(**context: Any) -> dict[str, Any]:
 RUN_SCOPE_COMMAND = """
 set -euo pipefail
 cd /opt/airflow
+if [ -n "${SOFASCORE_PLAYERS_SLOT:-}" ]; then
+  exec /opt/legacy-scraper-venv/bin/python -m scrapers.sofascore.players_worker \
+    --checkpoint "${SOFASCORE_PLAYERS_CONTROLLER}" \
+    --campaign-id "${SOFASCORE_EXPECTED_CAMPAIGN_ID}" \
+    --run-id "${AIRFLOW_CTX_DAG_RUN_ID}" --slot "${SOFASCORE_PLAYERS_SLOT}" \
+    --state "${SOFASCORE_PLAYERS_STATE}" --failures "${SOFASCORE_PLAYERS_FAILURES}" \
+    --dag-id "${AIRFLOW_CTX_DAG_ID}" --pool "${SOFASCORE_PLAYERS_POOL}"
+fi
 /opt/legacy-scraper-venv/bin/python \
   dags/scripts/run_sofascore_scope_cycle.py \
   --snapshot "${SOFASCORE_CAMPAIGN_SNAPSHOT}" \
@@ -369,7 +584,7 @@ with DAG(
         # and finished allocations replay from raw for free.
         retries=1,
         retry_delay=timedelta(minutes=2),
-        execution_timeout=PLAYERS_SCOPE_TIMEOUT,
+        execution_timeout=PLAYERS_WORKER_TIMEOUT,
     ).expand(env=plan.output)
     validate = PythonOperator.partial(
         task_id="validate_players_scope",

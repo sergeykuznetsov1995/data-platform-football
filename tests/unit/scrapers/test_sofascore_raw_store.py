@@ -146,3 +146,60 @@ def test_load_record_rejects_blob_key_path_traversal_and_oversized_gzip(
     store._write_bytes(record.blob_key, oversized)
     with pytest.raises(RawPayloadCorrupt, match="exceeds maximum size"):
         store.load_record(record)
+
+
+def test_load_bytes_avoids_head_and_caches_verified_payloads(tmp_path):
+    from scrapers.sofascore.raw_store import RawPayloadNotFound
+
+    inner = fs.LocalFileSystem()
+    counts = {"get_file_info": 0, "open_input_file": 0}
+
+    class CountingFS:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def get_file_info(self, *args, **kwargs):
+            counts["get_file_info"] += 1
+            return inner.get_file_info(*args, **kwargs)
+
+        def open_input_file(self, *args, **kwargs):
+            counts["open_input_file"] += 1
+            return inner.open_input_file(*args, **kwargs)
+
+    store = RawPayloadStore(CountingFS(), str(tmp_path / "raw"))
+    target = _target()
+
+    # Cold miss: 0 HEAD calls, 1 open_input_file call.
+    with pytest.raises(RawPayloadNotFound):
+        store.load_bytes(target)
+    assert counts == {"get_file_info": 0, "open_input_file": 1}
+
+    # Write payload and do cold read: 0 HEAD calls, 2 GETs (pointer + blob).
+    counts["get_file_info"] = 0
+    counts["open_input_file"] = 0
+    store.store_bytes(
+        target,
+        b'{"v": 1}',
+        request_url="https://example.invalid/api",
+        http_status=200,
+    )
+    counts["get_file_info"] = 0
+    counts["open_input_file"] = 0
+    body1, _ = store.load_bytes(target)
+    assert body1 == b'{"v": 1}'
+    assert counts == {"get_file_info": 0, "open_input_file": 2}
+
+    # Warm re-read: 0 additional S3/FS calls.
+    body2, _ = store.load_bytes(target)
+    assert body2 == b'{"v": 1}'
+    assert counts == {"get_file_info": 0, "open_input_file": 2}
+
+    # Overwriting pointer invalidates cache immediately.
+    store.store_bytes(
+        target,
+        b'{"v": 2}',
+        request_url="https://example.invalid/api",
+        http_status=200,
+    )
+    body3, _ = store.load_bytes(target)
+    assert body3 == b'{"v": 2}'

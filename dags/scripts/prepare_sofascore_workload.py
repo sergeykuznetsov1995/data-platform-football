@@ -504,11 +504,37 @@ def _needs_network(runtime, spec) -> bool:
 
 
 def _pending_targets(runtime, ids: Iterable[str], build_specs) -> tuple[str, ...]:
-    pending = []
-    for target_id in sorted({str(value) for value in ids}, key=int):
-        if any(_needs_network(runtime, spec) for spec in build_specs(target_id)):
-            pending.append(target_id)
-    return tuple(pending)
+    from concurrent.futures import ThreadPoolExecutor
+
+    ordered_ids = sorted({str(value) for value in ids}, key=int)
+    to_probe: list[tuple[str, Any]] = []
+    for target_id in ordered_ids:
+        for spec in build_specs(target_id):
+            existing = runtime.manifest_store.get(spec.key)
+            if (existing and existing.is_terminal) or not spec.supported:
+                continue
+            to_probe.append((target_id, spec))
+
+    if not to_probe:
+        return ()
+
+    def _probe(spec) -> bool:
+        try:
+            _, raw = runtime.raw_store.load_bytes(spec.raw_target)
+        except RawPayloadNotFound:
+            return True
+        return not spec.raw_replays_offline(raw.http_status)
+
+    if len(to_probe) == 1:
+        results = [_probe(to_probe[0][1])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(to_probe))) as pool:
+            results = list(pool.map(lambda item: _probe(item[1]), to_probe))
+
+    pending_ids = {
+        target_id for (target_id, _spec), needed in zip(to_probe, results) if needed
+    }
+    return tuple(target_id for target_id in ordered_ids if target_id in pending_ids)
 
 
 def _scope_max_matches() -> Optional[int]:

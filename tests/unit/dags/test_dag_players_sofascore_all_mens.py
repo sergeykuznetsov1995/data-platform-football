@@ -88,7 +88,7 @@ def test_players_dag_runs_seven_times_a_day_with_one_bounded_serial_batch(clean_
     assert module.PLAYERS_BATCH_SIZE == 9
     assert run._init_kwargs["retries"] == 1
     assert run._init_kwargs["retry_delay"] == timedelta(minutes=2)
-    assert run._init_kwargs["execution_timeout"] == timedelta(minutes=40)
+    assert run._init_kwargs["execution_timeout"] == module.PLAYERS_WORKER_TIMEOUT == timedelta(hours=4, minutes=10)
     assert run._init_kwargs["priority_weight"] == 1
     assert run._init_kwargs["do_xcom_push"] is False
     assert run._init_kwargs["max_active_tis_per_dag"] == 3
@@ -290,7 +290,15 @@ def test_plan_task_feeds_both_state_files_and_lets_the_denominator_decide(
     assert kwargs["result_dir"] == module.RESULT_DIR
     assert kwargs["workload_artifact"] == module.WORKLOAD_ARTIFACT
     assert kwargs["dag_run_id"] == "scheduled-1"
-    assert kwargs["task_env"] is module.PLAYERS_TASK_ENV
+    assert kwargs["task_env"] == {
+        **module.PLAYERS_TASK_ENV,
+        "SOFASCORE_PLAYERS_STATE": module.STATE_PATH,
+        "SOFASCORE_PLAYERS_FAILURES": module.FAILURES_PATH,
+        "SOFASCORE_PLAYERS_POOL": module.PLAYERS_POOL,
+    }
+    assert kwargs["controller_path"] == module.CONTROLLER_PATH
+    assert kwargs["players_slots"] == module.PLAYERS_MAX_ACTIVE_TASKS
+    assert kwargs["slot_queue_size"] == module.PLAYERS_SLOT_QUEUE_SIZE
 
 
 @pytest.mark.unit
@@ -313,6 +321,8 @@ def test_players_lane_knobs_come_from_env(monkeypatch):
     assert module.RESULT_DIR == "/tmp/lane/results"
     kwargs = _planner_kwargs(module, monkeypatch)
     assert kwargs["batch_size"] == 2
+    assert kwargs["slot_queue_size"] == 2
+    assert kwargs["players_slots"] == 2
     assert kwargs["max_scope_attempts"] == 5
     assert kwargs["result_dir"] == "/tmp/lane/results"
 
