@@ -3223,3 +3223,79 @@ def test_pyiceberg_cleans_superseded_scope_and_catalog_batches_safely(tmp_path):
     # Full lineage validation to genesis still succeeds!
     loaded_gen, _ = repo.load_catalog_generation_snapshot(batch_id=g3[0])
     assert loaded_gen["catalog_batch_id"] == g3[0]
+
+    # 5. Stage feed (team + player) cleanup + idempotent retry under STAGE_XG_FEED_POLICY
+    from scrapers.whoscored.repository import STAGE_XG_FEED_POLICY
+
+    feed_states = {
+        "10:team:xg-teamstats:summary": "available",
+        "10:player:xg-stats:summary": "available",
+    }
+    feed_checks = {
+        "10": {"checked_at": "2026-10-01T10:00:00+00:00", "final": True}
+    }
+
+    def _xg_rows(table, key_prefix, count, category):
+        return [
+            {
+                "league": league,
+                "season": season,
+                "stage_id": 10,
+                "source_category": category,
+                "entity_key": f"{key_prefix}-{i}",
+            }
+            for i in range(count)
+        ]
+
+    b_xg_1 = repo.commit_scope_bundle(
+        league=league,
+        season=season,
+        entity_group="stages",
+        datasets={
+            "whoscored_team_stage_stats": _xg_rows(
+                "whoscored_team_stage_stats", "t", 2, "xg-teamstats"
+            ),
+            "whoscored_player_stage_stats": _xg_rows(
+                "whoscored_player_stage_stats", "p", 2, "xg-stats"
+            ),
+        },
+        distinct_keys={
+            "whoscored_team_stage_stats": "entity_key",
+            "whoscored_player_stage_stats": "entity_key",
+        },
+        payload_sha256="4" * 64,
+        raw_uris=["s3://raw/xg-1.json.gz"],
+        feed_states=feed_states,
+        feed_policy=STAGE_XG_FEED_POLICY,
+        feed_checks=feed_checks,
+    )
+    xg_2_args = dict(
+        league=league,
+        season=season,
+        entity_group="stages",
+        datasets={
+            "whoscored_team_stage_stats": _xg_rows(
+                "whoscored_team_stage_stats", "t", 3, "xg-teamstats"
+            ),
+            "whoscored_player_stage_stats": _xg_rows(
+                "whoscored_player_stage_stats", "p", 3, "xg-stats"
+            ),
+        },
+        distinct_keys={
+            "whoscored_team_stage_stats": "entity_key",
+            "whoscored_player_stage_stats": "entity_key",
+        },
+        payload_sha256="5" * 64,
+        raw_uris=["s3://raw/xg-2.json.gz"],
+        feed_states=feed_states,
+        feed_policy=STAGE_XG_FEED_POLICY,
+        feed_checks=feed_checks,
+    )
+    b_xg_2 = repo.commit_scope_bundle(**xg_2_args)
+    assert repo.commit_scope_bundle(**xg_2_args) == b_xg_2
+    for tbl in ("whoscored_team_stage_stats", "whoscored_player_stage_stats"):
+        tbl_batches = repo.pyiceberg_writer.scan_table("bronze", tbl)[
+            "_scope_batch_id"
+        ].to_pylist()
+        assert b_xg_1 not in tbl_batches
+        assert tbl_batches.count(b_xg_2) == 3

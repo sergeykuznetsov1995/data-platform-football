@@ -6009,3 +6009,20 @@ def test_sync_profiles_chunks_large_commit_batches(tmp_path, monkeypatch):
     }
     assert len(res.committed_batches["profile"]) == 5
     assert res.errors == []
+
+    # Partial failure on chunk 2 preserves chunk 1's committed accounting.
+    calls = {"n": 0}
+
+    def fail_second_chunk(commits):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("trino blip")
+        return tuple(c.batch_id for c in commits)
+
+    monkeypatch.setattr(repo, "commit_profiles", fail_second_chunk)
+    res_partial = service.sync_profiles(limit=5, player_ids=[1, 2, 3, 4, 5])
+    assert res_partial.succeeded == 2
+    assert len(res_partial.committed_batches["profile"]) == 2
+    assert res_partial.counts["player_profile_versions"] == 2
+    assert len(res_partial.errors) == 1
+    assert "trino blip" in res_partial.errors[0]

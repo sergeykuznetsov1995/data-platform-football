@@ -2865,7 +2865,12 @@ def test_weekly_profiles_daily_part_and_history_include_profiles_flag(
     assert service_cls.instances == []
     assert report["rows"] == 0
 
-    # 3. Weekly gate open runs list_profile_candidates + sync_profiles across scopes.
+    # 3. Weekly gate open sorts/dedupes priority-ordered IDs and probes egress.
+    monkeypatch.setattr(
+        _Repository,
+        "list_profile_candidates",
+        lambda self, *, scopes, limit=500, once=False: [200, 50, 120, 50][: int(limit)],
+    )
     rc, report, service_cls, _ = _run(
         monkeypatch,
         tmp_path,
@@ -2881,4 +2886,18 @@ def test_weekly_profiles_daily_part_and_history_include_profiles_flag(
     )
     assert rc == 0
     assert report["profile_candidates"]["limit"] == 500
-    assert len(service_cls.instances) <= 1
+    assert report["profile_candidates"]["count"] == 3
+    assert len(service_cls.instances) == 1
+    assert service_cls.instances[0].probes == 1
+    assert service_cls.instances[0].calls[0][0] == "profiles"
+    assert service_cls.instances[0].calls[0][1] == 500
+    assert service_cls.instances[0].calls[0][3] == (50, 120, 200)
+
+    # 4. --daily-part profiles rejected on non-daily command.
+    with pytest.raises(SystemExit):
+        runner._validate_args(
+            runner._build_parser(),
+            runner._build_parser().parse_args(
+                ["history", "--daily-part", "profiles", "--transport-policy", "direct_only"]
+            ),
+        )

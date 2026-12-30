@@ -7,7 +7,12 @@ Defaults to ``--dry-run`` (strictly read-only: no locks, no DML, no OPTIMIZE).
 
 - Captures pre-DML Iceberg snapshot ID and ``*_current`` row-count/checksum
   fingerprints before any write.
-- Holds repository commit locks matching live writers.
+- Holds repository commit locks matching live writers (nested outer
+  ``scope:*`` / ``scope-stage:*`` before inner ``scope-table:*`` for scope
+  tables to match ``commit_scope_bundle`` lock ordering; ``catalog`` for
+  catalog tables). Profile tables are append-only and perform zero ``DELETE``s,
+  using non-destructive ``EXECUTE optimize`` without auto-rolling back
+  concurrent appends.
 - Routes every Trino write (``DELETE`` / ``EXECUTE optimize``) through
   ``trino.budget.statement(['commit:iceberg.bronze.<table>'], ...)``.
 - Never calls ``expire_snapshots`` or ``remove_orphan_files`` (preserves full
@@ -453,12 +458,20 @@ def run_execute_compaction(
             receipt["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
             return receipt
         receipt["targets"] = [f"{lg}={sn}" for lg, sn in target_scopes]
-        entity_group = "stages" if family == "stage_feeds" else "season"
-        lock_keys = tuple(
-            [f"scope:{lg}:{sn}:{entity_group}" for lg, sn in target_scopes]
-            + [f"scope-table:{table}"]
-        )
-        with repo._commit_locks(lock_keys):
+        outer_locks: list[str] = []
+        if family == "stage_feeds":
+            for lg, sn in target_scopes:
+                outer_locks.append(f"scope:{lg}:{sn}:stages")
+                outer_locks.append(f"scope-stage:{lg}:{sn}")
+        else:
+            for lg, sn in target_scopes:
+                outer_locks.append(f"scope:{lg}:{sn}:season")
+                outer_locks.append(f"scope:{lg}:{sn}:schedule")
+        # Nest outer scope locks BEFORE inner scope-table lock to match
+        # commit_scope_bundle ordering (note: '-' sorts before ':' in a single call).
+        with repo._commit_locks(tuple(outer_locks)), repo._commit_locks(
+            (f"scope-table:{table}",)
+        ):
             pre_snapshot = _snapshot_id(trino, table)
             receipt["pre_snapshot_id"] = pre_snapshot
             receipt["pre_files"] = _file_summary(trino, table)
@@ -572,6 +585,9 @@ def run_execute_compaction(
                 return receipt
     else:
         # Profiles are append-only: optimize tiny bucket files only, zero DELETEs.
+        # Live profile writers lock per player_id rather than table-wide, so a
+        # strictly larger row/distinct-key count with zero delete files reflects
+        # concurrent appends and MUST NOT be rolled back.
         pre_snapshot = _snapshot_id(trino, table)
         receipt["pre_snapshot_id"] = pre_snapshot
         receipt["pre_files"] = _file_summary(trino, table)
@@ -589,13 +605,45 @@ def run_execute_compaction(
         receipt["post_snapshot_id"] = _snapshot_id(trino, table)
         receipt["post_files"] = post_files
         receipt["post_fingerprints"] = post_fp
-        if post_fp != pre_fp or post_files["delete_files"] > 0:
+        shrank = (
+            post_fp["rows"] < pre_fp["rows"]
+            or post_fp["distinct_keys"] < pre_fp["distinct_keys"]
+            or (
+                post_fp["rows"] == pre_fp["rows"]
+                and post_fp != pre_fp
+            )
+        )
+        rollback_reason = "fingerprint shrink or mismatch" if shrank else ""
+        if (
+            not shrank
+            and post_files["delete_files"] == 0
+            and post_fp["rows"] > pre_fp["rows"]
+        ):
+            lost_rows = _q(
+                trino,
+                "SELECT count(*) FROM ("
+                "SELECT player_id, count(*) AS cnt "
+                f"FROM iceberg.bronze.{table} FOR VERSION AS OF {pre_snapshot} "
+                "GROUP BY 1"
+                ") pre LEFT JOIN ("
+                "SELECT player_id, count(*) AS cnt "
+                f"FROM iceberg.bronze.{table} "
+                "GROUP BY 1"
+                ") post ON post.player_id = pre.player_id "
+                "WHERE post.player_id IS NULL OR post.cnt < pre.cnt",
+            )
+            lost_players = int(lost_rows[0][0]) if lost_rows else 0
+            receipt["lost_players_vs_pre_snapshot"] = lost_players
+            if lost_players > 0:
+                shrank = True
+                rollback_reason = f"lost {lost_players} players vs pre-snapshot"
+            else:
+                receipt["concurrent_appends_detected"] = True
+        if shrank or post_files["delete_files"] > 0:
             _rollback_snapshot(trino, table, pre_snapshot, rejected=rejected)
             receipt["rolled_back"] = True
             receipt["status"] = "rolled_back"
-            receipt["reason"] = (
-                "fingerprint mismatch" if post_fp != pre_fp else "delete files remain"
-            )
+            receipt["reason"] = rollback_reason or "delete files remain"
             receipt["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
             return receipt
 

@@ -504,9 +504,11 @@ def _validate_args(
         parser.error("--skip-profiles/--profiles-only are valid only for daily")
     if args.skip_profiles and args.profiles_only:
         parser.error("--skip-profiles and --profiles-only are mutually exclusive")
-    if args.daily_part == "profiles" and (args.skip_profiles or args.profiles_only):
+    if args.daily_part == "profiles" and (
+        args.command != "daily" or args.skip_profiles or args.profiles_only
+    ):
         parser.error(
-            "--daily-part profiles cannot be combined with --skip-profiles/--profiles-only"
+            "--daily-part profiles is valid only for daily without --skip-profiles/--profiles-only"
         )
     if args.daily_part == "stages" and (
         args.command != "daily" or not args.skip_profiles
@@ -2918,10 +2920,16 @@ def _run_scoped_workflow(
                     for _wire_scope, runtime_scope in profile_selected
                 )
                 profile_player_ids = tuple(
-                    repository.list_profile_candidates(
-                        scopes=candidate_scopes,
-                        limit=int(args.profiles_limit),
-                        once=False,
+                    sorted(
+                        {
+                            pid
+                            for pid in repository.list_profile_candidates(
+                                scopes=candidate_scopes,
+                                limit=int(args.profiles_limit),
+                                once=False,
+                            )
+                            if type(pid) is int and pid > 0
+                        }
                     )
                 )
                 report["profile_candidates"] = {
