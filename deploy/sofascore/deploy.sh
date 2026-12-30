@@ -290,8 +290,8 @@ wait_drained() {  # wait_drained <секунд>; 0 — контур осушён
       local p_runs
       p_runs=$(printf '%s' "$DRAIN_ROW" | cut -d'|' -f1)
       if [ "$p_runs" = "0" ]; then
-        pause_dag "$PLAYERS"
         PLAYERS_PAUSED_BY_DEPLOY=1
+        pause_dag "$PLAYERS"
       fi
     fi
     [ "${DRAIN_ROW:-x}" = "0|0|0|0|0|0" ] && return 0
@@ -612,9 +612,9 @@ HIST_WAS_PAUSED=$(is_paused "$HIST")
 MAINT_WAS_PAUSED=$(is_paused "$MAINT")
 COMPACT_WAS_PAUSED=$(is_paused "$COMPACT")
 case "$COMPACT_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $COMPACT pause"; exit 7 ;; esac
-HEATMAPS_WAS_PAUSED=$(is_paused "$HEATMAPS" || true)
+HEATMAPS_WAS_PAUSED=$(is_paused "$HEATMAPS")
 case "$HEATMAPS_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $HEATMAPS pause"; exit 7 ;; esac
-PLAYERS_WAS_PAUSED=$(is_paused "$PLAYERS" || true)
+PLAYERS_WAS_PAUSED=$(is_paused "$PLAYERS")
 case "$PLAYERS_WAS_PAUSED" in t|f|'') ;; *) log "cannot read $PLAYERS pause"; exit 7 ;; esac
 log "drain: $HIST_POOL/$PLAYERS_POOL -> 0 slots, pause $REFRESH (was paused=$REFRESH_WAS_PAUSED), $MAINT (was paused=$MAINT_WAS_PAUSED), $HEATMAPS (was paused=$HEATMAPS_WAS_PAUSED), wait up to ${IDLE_WAIT}s"
 # POOL_DRAINED — ДО первого set_pool: обрыв между двумя set_pool оставил бы вторую полосу
@@ -629,8 +629,8 @@ pause_dag "$MAINT"
 if [ "$PLAYERS_WAS_PAUSED" = "f" ]; then
   players_active=$($PSQL "SELECT count(*) FROM dag_run WHERE dag_id='$PLAYERS' AND state IN ('queued','running');" || true)
   if [ "${players_active:-x}" = "0" ]; then
-    pause_dag "$PLAYERS"
     PLAYERS_PAUSED_BY_DEPLOY=1
+    pause_dag "$PLAYERS"
   fi
 fi
 # `|| true` внутри hist_scope_row обязателен: без него отказ метабазы под `set -e` вышел бы

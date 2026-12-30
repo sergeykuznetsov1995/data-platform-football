@@ -561,11 +561,11 @@ rollback_to_old(){  # rollback_to_old <старое дерево> <StartedAt sch
     log "ОТКАТ БЕЗ ПАУЗЫ ОБСЛУЖИВАНИЯ: $MAINT не запаузился"
   fi
   left=$(( ${ROLLBACK_IDLE_WAIT:-300} ))
-  while [ "$left" -gt 0 ] && [ "$(contour_busy)" != 0 ]; do sleep 30; left=$(( left - 30 )); done
-  busy_now=$(contour_busy)
+  while [ "$left" -gt 0 ] && [ "$(rollback_busy)" != 0 ]; do sleep 30; left=$(( left - 30 )); done
+  busy_now=$(rollback_busy)
   if [ "$busy_now" != 0 ]; then
-    ROLLBACK_NOTE="$ROLLBACK_NOTE ВНИМАНИЕ: откат пересоздавал контейнеры при непустом контуре (dag_run в работе: '$busy_now') — идущий прогон дейли/актуалки/полосы игроков/обслуживания оборван, его трафик оплачен впустую."
-    log "ОТКАТ ПРИ ЗАНЯТОМ КОНТУРЕ (dag_run: '$busy_now') — идущий прогон будет оборван"
+    ROLLBACK_NOTE="$ROLLBACK_NOTE ВНИМАНИЕ: откат пересоздавал контейнеры при непустом контуре (dag_run/task в работе: '$busy_now') — идущий прогон дейли/актуалки/полосы игроков/тепловых карт/обслуживания оборван, его трафик оплачен впустую."
+    log "ОТКАТ ПРИ ЗАНЯТОМ КОНТУРЕ (dag_run/task: '$busy_now') — идущий прогон будет оборван"
   fi
   compact_busy=$(metadb "SELECT count(*) FROM dag_run WHERE dag_id='$COMPACT' AND state IN ('queued','running');")
   [ "$compact_busy" = 0 ] || { log "откат отложен: $COMPACT ещё работает или метабаза недоступна"; return 1; }
@@ -612,6 +612,20 @@ acceptance_rollback(){
   [ -n "$started" ] && [ "$started" != "$2" ] || { echo 0; return; }
   acceptance_seen "$1" "$started"
 }
+rollback_busy(){
+  # $HEATMAPS уже поставлен на паузу перед ожиданием отката, поэтому его активный dag_run
+  # не продвинется после завершения текущей задачи — ждём именно task_instance.
+  local runs hm_tasks
+  runs=$(metadb "SELECT count(*) FROM dag_run WHERE dag_id IN ('$DAILY','$REFRESH','$MAINT','$COMPACT','$PLAYERS') AND state IN ('queued','running');")
+  hm_tasks=$(metadb "SELECT count(*) FROM task_instance WHERE dag_id='$HEATMAPS' AND state IN ('queued','running');")
+  case "$runs$hm_tasks" in *X*) echo X; return ;; esac
+  if [ "$runs" = 0 ] && [ "$hm_tasks" = 0 ]; then
+    echo 0
+  else
+    printf '%s+%s' "$runs" "$hm_tasks"
+  fi
+}
+
 contour_busy(){
   # Историю сюда НЕ включаем: ею занимается шаг drain внутри deploy.sh. Ручной ingest
   # ($DAILY) — включаем: пересоздание scheduler'а оборвало бы его прогон. Полосы игроков
