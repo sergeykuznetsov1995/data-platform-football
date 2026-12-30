@@ -42,6 +42,7 @@ ACCEPTED_PREV="$STATE/whoscored-accepted-prev"  # прежний приняты�
 INFLIGHT="$STATE/whoscored-inflight"            # доставка идёт или ждёт приёмки прогоном
 REJECTED="$STATE/whoscored-rejected"            # SHA master, откаченный — повторно не ставим
 OFF="$STATE/whoscored-auto-deliver.off"         # выключатель: ставит человек или сам автомат
+NEEDS_OWNER_FILE="$STATE/whoscored-needs-owner.json"  # удержанный NEEDS_OWNER вердикт для сводки
 LOCK="$STATE/whoscored-deliver.lock"
 DAY=$(date -u +%Y%m%d)
 TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -49,13 +50,12 @@ LOG="$OUT/auto_deliver.log"
 SHA=""
 CHECK=0; [ "$MODE" = --check ] && CHECK=1
 
-# --- приёмка прогона ежедневника: обе формы DAG — до #1474 (ingest_daily) и после
-# (ingest_matches). discover_catalog после #1474 работает раз в неделю, но в остальные
-# прогоны раннер выходит по недельному гейту с rc=0 — задача всё равно success.
+# --- приёмка прогона ежедневника: актуальный 5-задачный DAG (включая validate_data,
+# validate_bronze_freshness и ingest_stages) и legacy-форма до #1474 с validate_data.
 tasks_ok() {
   case "$1" in
-    "discover_catalog=success ingest_daily=success" | \
-    "discover_catalog=success ingest_matches=success") return 0 ;;
+    "discover_catalog=success ingest_matches=success ingest_stages=success validate_bronze_freshness=success validate_data=success" | \
+    "discover_catalog=success ingest_daily=success validate_data=success") return 0 ;;
   esac
   return 1
 }
@@ -82,11 +82,21 @@ is_sha() { [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]] && g cat-file -e "$1^{commit}" 2>/de
 put() { echo "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"; }   # атомарная запись маркера
 iget() { sed -n "s/^$1=//p" "$INFLIGHT" 2>/dev/null | head -1; }
 
-# Строки bronze, записанные после момента $1 (время метабазы, UTC; _ingested_at — UTC без зоны):
-# «матчи события манифест»; при ошибке — ненулевой код и безопасная диагностика. Приёмка — по матчам/событиям,
-# манифест только в отчёт: его рост без новых матчей и событий доставку не принимает.
+# Строки bronze, записанные после момента $1 (1 аргумент) или в окне [$1, $2] (2 аргумента)
+# (время метабазы, UTC; _ingested_at — UTC без зоны): «матчи события манифест»; при ошибке —
+# ненулевой код и безопасная диагностика. Приёмка — по матчам/событиям, манифест только в отчёт.
 measure() {
-  python3 - "$1" "$SCHED" <<'PYMEASURE'
+  if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    echo "measure: invalid timestamp window" >&2
+    return 1
+  fi
+  if [ "$#" -eq 2 ] && [ -z "$2" ]; then
+    echo "measure: invalid timestamp window" >&2
+    return 1
+  fi
+  local end_arg=""
+  [ "$#" -eq 2 ] && end_arg="$2"
+  python3 - "$1" "$SCHED" "$end_arg" <<'PYMEASURE'
 import csv
 from datetime import datetime, timezone
 import io
@@ -101,22 +111,40 @@ def fail(message):
     sys.exit(1)
 
 
-# Validate the whole argument before constructing the fixed read-only query.
-raw, scheduler = sys.argv[1:]
-if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?", raw):
-    fail("invalid timestamp")
-try:
-    at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    if at.tzinfo is not None:
-        at = at.astimezone(timezone.utc).replace(tzinfo=None)
-    timestamp = at.isoformat(sep=" ", timespec="microseconds")
-except ValueError:
-    fail("invalid timestamp")
+TS_RE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)?"
+
+
+def parse_ts(raw):
+    if not re.fullmatch(TS_RE, raw):
+        fail("invalid timestamp")
+    try:
+        at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if at.tzinfo is not None:
+            at = at.astimezone(timezone.utc).replace(tzinfo=None)
+        return at
+    except ValueError:
+        fail("invalid timestamp")
+
+
+if len(sys.argv) not in (3, 4):
+    fail("invalid timestamp window")
+raw_start, scheduler = sys.argv[1], sys.argv[2]
+raw_end = sys.argv[3] if len(sys.argv) == 4 else ""
+start_at = parse_ts(raw_start)
+start_ts = start_at.isoformat(sep=" ", timespec="microseconds")
+end_ts = ""
+if raw_end:
+    end_at = parse_ts(raw_end)
+    if end_at < start_at:
+        fail("invalid timestamp window")
+    end_ts = end_at.isoformat(sep=" ", timespec="microseconds")
 
 if not shutil.which("docker"):
     fail("docker executable missing")
 command = ["docker", "exec", "-i", "-e", "PYTHONPATH=/opt/whoscored-src",
-           scheduler, "python", "-B", "-", timestamp]
+           scheduler, "python", "-B", "-", start_ts]
+if end_ts:
+    command.append(end_ts)
 program = r"""
 import signal
 import sys
@@ -128,14 +156,25 @@ def expired(*_):
 signal.signal(signal.SIGALRM, expired)
 signal.alarm(55)
 try:
-    timestamp = datetime.fromisoformat(sys.argv[1]).isoformat(sep=" ", timespec="microseconds")
+    start_at = datetime.fromisoformat(sys.argv[1])
+    start_ts = start_at.isoformat(sep=" ", timespec="microseconds")
+    if len(sys.argv) >= 3 and sys.argv[2]:
+        end_at = datetime.fromisoformat(sys.argv[2])
+        if end_at < start_at:
+            raise ValueError("invalid timestamp window")
+        end_ts = end_at.isoformat(sep=" ", timespec="microseconds")
+        predicate = (
+            " where _ingested_at >= timestamp '" + start_ts + "'"
+            + " and _ingested_at <= timestamp '" + end_ts + "'"
+        )
+    else:
+        predicate = " where _ingested_at > timestamp '" + start_ts + "'"
     from scrapers.whoscored.trino import WhoScoredTrinoManager
     with WhoScoredTrinoManager(
         session_properties={"enable_dynamic_filtering": "false"}, query_max_run_seconds=50,
     ) as manager:
         rows = manager.execute_query("select " + ", ".join(
-            "(select count(*) from iceberg.bronze." + table
-            + " where _ingested_at > timestamp '" + timestamp + "')"
+            "(select count(*) from iceberg.bronze." + table + predicate + ")"
             for table in ("whoscored_matches", "whoscored_events", "whoscored_match_ingest_manifest")
         ))
         if len(rows) != 1 or len(rows[0]) != 3 or any(type(v) is not int or v < 0 for v in rows[0]):
@@ -218,9 +257,10 @@ rescue() {
 }
 
 # Ставит $1 (цель) поверх $2 (что стоит сейчас): checkout → копии DAG → import-check →
-# рестарт scheduler при смене dags/utils или compose → ждём перечитывания. 0 — успех, иначе REASON.
+# рестарт scheduler при смене dags/utils (compose пересоздаётся только при allow_recreate=1,
+# т.е. на откате) → ждём перечитывания. 0 — успех, иначе REASON.
 deploy_to() {
-  local to="$1" from="$2" f cut i r ok restart="" up=""
+  local to="$1" from="$2" allow_recreate="${3:-0}" f cut i r ok restart="" up=""
   REASON=""
   if [ -n "$(g status --porcelain)" ]; then
     log "  дерево грязное перед checkout — патч $(rescue)"
@@ -237,10 +277,13 @@ deploy_to() {
   log "  дерево и копии DAG = ${to:0:12}"
   g diff --quiet "$from" "$to" -- dags/utils || restart=1
   g diff --quiet "$from" "$to" -- "$AF_COMPOSE" || up=1
-  # Контейнер приводится к конфигурации цели ДО import-check: при откате с compose, на котором
-  # scheduler не поднялся, импорт в неисправном контейнере невозможен — сначала пересоздание.
-  if [ -n "$up" ] && [ -f "$SRC/$AF_COMPOSE" ]; then
-    log "  изменён $AF_COMPOSE — пересоздаю только airflow-scheduler"
+  # Контейнер приводится к конфигурации цели ДО import-check только при откате (allow_recreate=1).
+  # Автоматическое пересоздание на прямой доставке запрещено контрактом автодоставки.
+  if [ -n "$up" ] && [ "$allow_recreate" != 1 ]; then
+    REASON="изменён $AF_COMPOSE (пересоздание контейнера автоматом запрещено)"
+    return 1
+  elif [ -n "$up" ] && [ -f "$SRC/$AF_COMPOSE" ]; then
+    log "  изменён $AF_COMPOSE — пересоздаю только airflow-scheduler (allow_recreate=1)"
     docker compose -p "$COMPOSE_PROJECT" -f "$SRC/$AF_COMPOSE" --env-file "$COMPOSE_ENV_FILE" \
       up -d --no-deps --force-recreate airflow-scheduler >> "$LOG" 2>&1 || { REASON="compose up airflow-scheduler"; return 1; }
     restart=""
@@ -278,11 +321,117 @@ deploy_to() {
   return 1
 }
 
+# Проверка зелёного GitHub CI на целевом $SHA (0 — зелёный или не-GitHub remote;
+# 11 — красный; 12 — ещё идёт или API недоступен). Причина пишется в CI_REASON.
+check_github_ci() {
+  local gh_repo="${WHOSCORED_GITHUB_REPO:-}" remote_url="" api_out="" parse_rc=0
+  CI_REASON=""
+  if [ -z "$gh_repo" ]; then
+    remote_url=$(g remote get-url origin 2>/dev/null || true)
+    if [[ "$remote_url" =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]]; then
+      gh_repo="${BASH_REMATCH[1]}"
+    else
+      return 0
+    fi
+  fi
+  if ! command -v gh >/dev/null 2>&1; then
+    CI_REASON="gh CLI не найден"
+    return 12
+  fi
+  if ! api_out=$(timeout 20 gh api "repos/$gh_repo/commits/$SHA/check-runs?per_page=100" 2>/dev/null); then
+    CI_REASON="GitHub API недоступен для $gh_repo"
+    return 12
+  fi
+  CI_REASON=$(printf '%s' "$api_out" | python3 -I -c '
+import json, sys
+BAD = {"failure", "timed_out", "cancelled", "action_required", "startup_failure"}
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("некорректный ответ GitHub API")
+    sys.exit(12)
+runs = data.get("check_runs")
+if not isinstance(runs, list):
+    print("нет check_runs в ответе GitHub API")
+    sys.exit(12)
+failed = sorted({
+    str(r.get("name") or "?")
+    for r in runs
+    if r.get("status") == "completed" and r.get("conclusion") in BAD
+})
+if failed:
+    print("красные проверки: " + ", ".join(failed))
+    sys.exit(11)
+unit_ok = any(
+    r.get("name") == "unit-suite"
+    and r.get("status") == "completed"
+    and r.get("conclusion") == "success"
+    for r in runs
+)
+if not unit_ok:
+    print("unit-suite ещё не завершён успехом")
+    sys.exit(12)
+pending = sorted({
+    str(r.get("name") or "?")
+    for r in runs
+    if r.get("name") != "nightly-unit-suite" and r.get("status") != "completed"
+})
+if pending:
+    print("в работе: " + ", ".join(pending))
+    sys.exit(12)
+' 2>/dev/null) || parse_rc=$?
+  return "$parse_rc"
+}
+
+# Классификация Safe Auto-Deliver ($ACC..$SHA): 0 — AUTO_SAFE / NO_SOURCE_CHANGES,
+# 10 — NEEDS_OWNER (пишет GUARD_JSON и GUARD_REASONS), 2 — ошибка.
+run_safe_guard() {
+  local self_dir guard_script="" rc=0
+  GUARD_JSON=""
+  GUARD_REASONS=""
+  self_dir=$(dirname "$SELF")
+  if [ -n "${WHOSCORED_SAFE_GUARD:-}" ]; then
+    if [ ! -f "$WHOSCORED_SAFE_GUARD" ]; then
+      GUARD_REASONS="WHOSCORED_SAFE_GUARD не найден: $WHOSCORED_SAFE_GUARD"
+      return 2
+    fi
+    guard_script="$WHOSCORED_SAFE_GUARD"
+  elif [ -f "$SRC/deploy/whoscored/safe_auto_deliver_guard.py" ]; then
+    guard_script="$SRC/deploy/whoscored/safe_auto_deliver_guard.py"
+  elif [ -f "$self_dir/safe_auto_deliver_guard.py" ]; then
+    guard_script="$self_dir/safe_auto_deliver_guard.py"
+  fi
+  if [ -n "$guard_script" ]; then
+    GUARD_JSON=$(python3 "$guard_script" --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>/dev/null) || rc=$?
+  elif g cat-file -e "$SHA:deploy/whoscored/safe_auto_deliver_guard.py" 2>/dev/null; then
+    GUARD_JSON=$(g show "$SHA:deploy/whoscored/safe_auto_deliver_guard.py" | python3 - --repo "$SRC" --prod-sha "$ACC" --target-sha "$SHA" --json 2>/dev/null) || rc=$?
+  else
+    if ! g diff --quiet "$ACC" "$SHA" -- "$AF_COMPOSE" "$GW_COMPOSE"; then
+      GUARD_REASONS="deploy_recipe_or_env_change: compose"
+      GUARD_JSON=$(python3 -I -c 'import json,sys; print(json.dumps({"verdict":"NEEDS_OWNER","source":"whoscored","prod_sha":sys.argv[1],"target_sha":sys.argv[2],"source_paths":[],"owner_reasons":["deploy_recipe_or_env_change: compose"]}, ensure_ascii=False))' "$ACC" "$SHA")
+      return 10
+    fi
+    return 0
+  fi
+  if [ "$rc" -eq 10 ]; then
+    GUARD_REASONS=$(printf '%s' "$GUARD_JSON" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    print("; ".join(str(x) for x in d.get("owner_reasons") or [])[:400])
+except Exception:
+    print("см. whoscored-needs-owner.json")
+' 2>/dev/null)
+    [ -n "$GUARD_REASONS" ] || GUARD_REASONS="см. whoscored-needs-owner.json"
+  fi
+  return "$rc"
+}
+
 # Откат на $1 с причиной $2 (текущий HEAD — непринятый $3). Успех — 🔴 и REJECTED; провал — 🆘 и .off.
 auto_rollback() {
   local to="$1" why="$2" bad="$3"
   log "откат на ${to:0:12}: $why"
-  if deploy_to "$to" "$bad"; then
+  if deploy_to "$to" "$bad" 1; then
     put "$REJECTED" "$bad"; put "$ACCEPTED" "$to"; rm -f "$INFLIGHT"
     journal "отклонено ${bad:0:12} ($why), откачено на ${to:0:12}"
     tg "🔴 WhoScored: доставка ${bad:0:7} отклонена ($why), откачено на ${to:0:7}, DAG перечитаны"
@@ -315,7 +464,7 @@ if [ "$MODE" = --rollback ]; then
   put "$INFLIGHT" "phase=rollback
 sha=$SHA
 prev=$CUR" || stop "--rollback: не записан $INFLIGHT — бой не тронут"
-  if deploy_to "$SHA" "$CUR"; then
+  if deploy_to "$SHA" "$CUR" 1; then
     put "$ACCEPTED_PREV" "$CUR"; put "$ACCEPTED" "$SHA"; rm -f "$INFLIGHT"
     MASTER=$(g rev-parse origin/master)
     if [ "$SHA" = "$MASTER" ]; then rm -f "$REJECTED"; else put "$REJECTED" "$MASTER"; fi
@@ -375,18 +524,19 @@ if [ -f "$INFLIGHT" ]; then
     exit 0
   fi
   RID=${RUN%|*}
-  TASKS=$(q "select string_agg(task_id || '=' || coalesce(state,'none'), ' ' order by task_id) from task_instance where dag_id='dag_ingest_whoscored' and run_id='$RID' and task_id in ('discover_catalog','ingest_daily','ingest_matches')")
+  TASKS=$(q "select string_agg(task_id || '=' || coalesce(state,'none'), ' ' order by task_id) from task_instance where dag_id='dag_ingest_whoscored' and run_id='$RID' and task_id in ('discover_catalog','ingest_daily','ingest_matches','ingest_stages','validate_data','validate_bronze_freshness')")
   IE=$(q "select count(*) from import_error")
   HIE=$(q "select count(*) from dag where dag_id in ($DAG_IDS) and has_import_errors")
   log "приёмка ${SHA:0:12} прогоном $RID: $TASKS; import_error=$IE; DAG с ошибкой импорта=$HIE"
-  # validate_data в приёмку не входит до #1476 (сейчас красный всегда).
   if ! tasks_ok "$TASKS" || [ "$IE" != "0" ] || [ "$HIE" != "0" ]; then
     WHY="прогон $RID: ${TASKS:-задач нет}; import_error=${IE:-?}"
     [ "$CHECK" = 1 ] && { log "заметка: приёмка провалена ($WHY) — cron-тик откатит на ${PREV:0:12}"; exit 0; }
     BUSY=$(busy_reason); [ -z "$BUSY" ] || { log "приёмка провалена, откат ждёт: $BUSY"; exit 0; }
     auto_rollback "$PREV" "$WHY" "$SHA"
   fi
-  NOW=$(measure "$AT") || { log "Trino не ответил — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
+  RUN_WINDOW=$(q "select start_date || '|' || coalesce(end_date, now()) from dag_run where dag_id='dag_ingest_whoscored' and run_id='$RID'")
+  [ -n "$RUN_WINDOW" ] && [[ "$RUN_WINDOW" == *"|"* ]] || { log "метабаза не ответила (окно прогона $RID) — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
+  NOW=$(measure "${RUN_WINDOW%|*}" "${RUN_WINDOW#*|}") || { log "Trino не ответил — приёмка ${SHA:0:12} повторится следующим тиком"; exit 0; }
   read -r NM NE NF <<< "$NOW"
   if [ "$NM" -le 0 ] && [ "$NE" -le 0 ]; then
     # Задачи зелёные, а строк нет: источник мог быть пуст — без отката, но и НЕ принято.
@@ -431,6 +581,48 @@ if [ "$SHA" = "$(cat "$REJECTED" 2>/dev/null)" ]; then log "пин ${SHA:0:12} �
 if [ "$SHA" = "$ACC" ] || g diff --quiet "$ACC" "$SHA" -- $WS_PATHS; then
   log "без изменений: пути WhoScored ${ACC:0:12} = ${SHA:0:12}"; exit 0   # каждый час — в журнал не пишем
 fi
+GUARD_RC=0
+run_safe_guard || GUARD_RC=$?
+if [ "$GUARD_RC" -eq 10 ]; then
+  log "удержано NEEDS_OWNER (${ACC:0:12} → ${SHA:0:12}): $GUARD_REASONS"
+  if [ "$CHECK" = 0 ]; then
+    put "$NEEDS_OWNER_FILE" "$GUARD_JSON" || stop "не записан $NEEDS_OWNER_FILE"
+    NO_MARK="$STATE/whoscored-needs-owner-notified-${SHA:0:12}"
+    if [ ! -f "$NO_MARK" ]; then
+      journal "удержано NEEDS_OWNER ${ACC:0:12} → ${SHA:0:12}: $GUARD_REASONS"
+      tg "⏸️ WhoScored: доставка ${SHA:0:7} удержана (NEEDS_OWNER): $GUARD_REASONS" && touch "$NO_MARK"
+    fi
+  fi
+  exit 0
+elif [ "$GUARD_RC" -ne 0 ]; then
+  stop "ошибка safe_auto_deliver_guard (rc=$GUARD_RC${GUARD_REASONS:+: $GUARD_REASONS})"
+fi
+[ "$CHECK" = 0 ] && rm -f "$NEEDS_OWNER_FILE"
+
+CI_RC=0
+check_github_ci || CI_RC=$?
+if [ "$CI_RC" -eq 11 ]; then
+  if [ "$CHECK" = 1 ]; then
+    stop "GitHub CI для ${SHA:0:12} красный: $CI_REASON"
+  fi
+  log "GitHub CI для ${SHA:0:12} красный: $CI_REASON"
+  CI_MARK="$STATE/whoscored-ci-failed-${SHA:0:12}"
+  if [ ! -f "$CI_MARK" ]; then
+    journal "отложено CI красный ${SHA:0:12}: $CI_REASON"
+    tg "⚠️ WhoScored: доставка ${SHA:0:7} отложена — GitHub CI красный ($CI_REASON)" && touch "$CI_MARK"
+  fi
+  exit 0
+elif [ "$CI_RC" -eq 12 ]; then
+  if [ "$CHECK" = 1 ]; then
+    log "заметка: GitHub CI для ${SHA:0:12} не готов: $CI_REASON"
+  else
+    log "GitHub CI для ${SHA:0:12} не готов: $CI_REASON — повтор следующим тиком"
+    exit 0
+  fi
+elif [ "$CI_RC" -ne 0 ]; then
+  stop "ошибка проверки GitHub CI (rc=$CI_RC)"
+fi
+
 LATCH="$STATE/whoscored-auto-deliver-attempted-${SHA:0:12}"   # одна попытка на SHA, не на сутки
 if [ "$CHECK" = 0 ] && [ -f "$LATCH" ]; then log "попытка доставки ${SHA:0:12} уже была — жду нового коммита master"; exit 0; fi
 [ "$CHECK" = 0 ] && touch "$LATCH"
@@ -454,7 +646,7 @@ if [ "$CHECK" = 1 ]; then log "проверки пройдены (--check, ни�
 put "$INFLIGHT" "phase=deploying
 sha=$SHA
 prev=$ACC" || stop "не записан $INFLIGHT — бой не тронут"
-if deploy_to "$SHA" "$ACC"; then
+if deploy_to "$SHA" "$ACC" 0; then
   put "$INFLIGHT" "phase=delivered
 sha=$SHA
 prev=$ACC

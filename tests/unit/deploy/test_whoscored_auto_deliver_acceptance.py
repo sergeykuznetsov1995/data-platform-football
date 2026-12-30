@@ -28,11 +28,32 @@ def _tasks_ok(tasks: str) -> bool:
 @pytest.mark.parametrize(
     ("tasks", "accepted"),
     [
-        # Before #1474: one daily task, discover every run.
-        ("discover_catalog=success ingest_daily=success", True),
-        # After #1474: renamed task; discover outside Monday exits via the
-        # weekly gate with rc=0, so the task is still success.
-        ("discover_catalog=success ingest_matches=success", True),
+        # Current 5-task daily DAG: every check including DQ, freshness, and stages must succeed.
+        (
+            "discover_catalog=success ingest_matches=success ingest_stages=success "
+            "validate_bronze_freshness=success validate_data=success",
+            True,
+        ),
+        # Legacy pre-#1474 daily shape still requires validate_data=success.
+        ("discover_catalog=success ingest_daily=success validate_data=success", True),
+        # Missing or failed DQ / freshness / stage checks must be rejected.
+        ("discover_catalog=success ingest_matches=success", False),
+        ("discover_catalog=success ingest_daily=success", False),
+        (
+            "discover_catalog=success ingest_matches=success ingest_stages=success "
+            "validate_bronze_freshness=success validate_data=failed",
+            False,
+        ),
+        (
+            "discover_catalog=success ingest_matches=success ingest_stages=success "
+            "validate_bronze_freshness=failed validate_data=success",
+            False,
+        ),
+        (
+            "discover_catalog=success ingest_matches=success ingest_stages=failed "
+            "validate_bronze_freshness=success validate_data=success",
+            False,
+        ),
         ("discover_catalog=success ingest_matches=failed", False),
         ("discover_catalog=failed ingest_matches=success", False),
         ("discover_catalog=success ingest_daily=failed", False),
@@ -48,8 +69,12 @@ def test_acceptance_takes_the_old_and_the_new_daily_dag(tasks, accepted):
 @pytest.mark.unit
 def test_acceptance_query_reads_both_task_names():
     text = SCRIPT.read_text(encoding="utf-8")
-    assert "task_id in ('discover_catalog','ingest_daily','ingest_matches')" in text
+    assert (
+        "task_id in ('discover_catalog','ingest_daily','ingest_matches',"
+        "'ingest_stages','validate_data','validate_bronze_freshness')"
+    ) in text
     assert 'if ! tasks_ok "$TASKS"' in text
+    assert 'measure "${RUN_WINDOW%|*}" "${RUN_WINDOW#*|}"' in text
 
 
 # --- measure(): fixed Trino SELECT through docker exec, fail closed (#1473).
@@ -81,7 +106,7 @@ with open(prog, "w") as fh:
     fh.write(program)
 env = dict(os.environ)
 env["PYTHONPATH"] = os.environ["TRINO_STUB_DIR"]
-completed = subprocess.run([sys.executable, "-B", prog, args[-1]], env=env, check=False)
+completed = subprocess.run([sys.executable, "-B", prog, *args[8:]], env=env, check=False)
 sys.exit(completed.returncode)
 '''
 
@@ -158,11 +183,25 @@ class _MeasureStand:
         (stub / "__init__.py").write_text("", encoding="utf-8")
         (stub / "trino.py").write_text(TRINO_MANAGER_STUB, encoding="utf-8")
 
-    def run(self, timestamp: str, trino_ro: str = "") -> subprocess.CompletedProcess:
+    def run(
+        self, timestamp: str, trino_ro: str = "", end_timestamp: str | None = None
+    ) -> subprocess.CompletedProcess:
         env = dict(self.env, MEASURE_TS=timestamp, MEASURE_TRINO_RO=trino_ro)
+        if end_timestamp is not None:
+            env["MEASURE_END_TS"] = end_timestamp
+            cmd = (
+                _measure_function()
+                + 'SCHED="$MEASURE_SCHED" TRINO_RO="$MEASURE_TRINO_RO" '
+                'measure "$MEASURE_TS" "$MEASURE_END_TS"'
+            )
+        else:
+            cmd = (
+                _measure_function()
+                + 'SCHED="$MEASURE_SCHED" TRINO_RO="$MEASURE_TRINO_RO" '
+                'measure "$MEASURE_TS"'
+            )
         return subprocess.run(
-            ["bash", "-c", _measure_function()
-             + 'SCHED="$MEASURE_SCHED" TRINO_RO="$MEASURE_TRINO_RO" measure "$MEASURE_TS"'],
+            ["bash", "-c", cmd],
             env=env, capture_output=True, text=True, check=False, timeout=30,
         )
 
@@ -318,3 +357,40 @@ def test_measure_bounds_client_and_container_time():
     assert "timeout=60" in program
     assert "signal.alarm(55)" in program
     assert "query_max_run_seconds=50" in program
+
+
+@pytest.mark.unit
+def test_measure_two_arg_window_bounds_query_to_dag_run(tmp_path):
+    stand = _MeasureStand(tmp_path, counts="4,120,4")
+    completed = stand.run(
+        "2026-12-30T10:00:00+00:00",
+        end_timestamp="2026-12-30T13:20:00+03:00",
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "4 120 4"
+    sql = next(
+        line for line in stand.sql_capture.read_text(encoding="utf-8").splitlines()
+        if line.startswith("sql=")
+    )[len("sql="):]
+    expected_pred = (
+        "_ingested_at >= timestamp '2026-12-30 10:00:00.000000'"
+        " and _ingested_at <= timestamp '2026-12-30 10:20:00.000000'"
+    )
+    assert sql.count(expected_pred) == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("start_ts", "end_ts"),
+    [
+        ("2026-12-30T11:00:00Z", "2026-12-30T10:00:00Z"),
+        ("2026-12-30T10:00:00Z", ""),
+        ("2026-12-30T10:00:00Z", "bad-ts"),
+    ],
+)
+def test_measure_rejects_invalid_two_arg_window(tmp_path, start_ts, end_ts):
+    stand = _MeasureStand(tmp_path)
+    completed = stand.run(start_ts, end_timestamp=end_ts)
+    assert completed.returncode != 0
+    assert completed.stdout == ""
+    assert not stand.args_capture.exists()
